@@ -112,7 +112,10 @@
 
   // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
   // shared rule on `[data-link-fault]`); this layout has no status bar, its
-  // `.m-radio-link-line` states the fault and is exempt from the filter there.
+  // `.m-radio-link-line` states the fault. In landscape the line lives in the
+  // `.m-ls-overlay` column; app.css skips the column and filters its children
+  // instead, so the stale bar veils with the face and only the line keeps
+  // its colour.
   let linkFault = $derived(deriveLinkFault({
     everConnected: hasEverConnected(),
     wsConnected: getWsConnected(),
@@ -658,21 +661,109 @@
     finiteValue(meter.rfPower) !== null && finiteValue(meter.swr) !== null
       && finiteValue(meter.alc) !== null
   );
+  // MOR-6056 web part: keeps `--m-line-h` on the portrait overlay host at
+  // the live height of whichever status line it currently holds (the lines
+  // swap: link-loss paragraph ↔ RX-audio component ↔ none). The sticky
+  // anchor's `top` is computed from that height, so the line lets go of the
+  // panorama's lower edge exactly when its own top edge reaches the top of
+  // the scroll area. The host itself is zero-height, so a MutationObserver
+  // re-arms the ResizeObserver on each new line element.
+  function overlayLineHeight(host: HTMLElement) {
+    let observed: Element | null = null;
+    // ResizeObserver is absent in the component-test DOM (happy-dom): there
+    // the fallback 56 px stands; in the browser the observer keeps
+    // --m-line-h exact.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    const mutations = new MutationObserver(() => sync());
+    function sync() {
+      const child = host.firstElementChild;
+      if (child !== observed) {
+        resize?.disconnect();
+        observed = child;
+        if (child) resize?.observe(child);
+      }
+      host.style.setProperty('--m-line-h', `${child ? child.getBoundingClientRect().height : 56}px`);
+    }
+    mutations.observe(host, { childList: true });
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        mutations.disconnect();
+      },
+    };
+  }
+
+  // MOR-6056 web part: publishes the LOWER edge of the landscape overlay
+  // column (the bar plus whichever status line shows) as
+  // `--m-ls-overlay-bottom` on the landscape root, in viewport pixels, at
+  // its live height — the column stands at the safe-area inset, so the
+  // edge includes it. The scope's own messages read it (SpectrumPanel's
+  // landscape rule) and keep 6 px below it; no fixed number for a line's
+  // height anywhere.
+  function overlayColumnBottom(column: HTMLElement) {
+    // The column is rendered only inside the landscape root (the one
+    // `{#if isLandscape}` branch), so the root always exists here.
+    const root = column.closest<HTMLElement>('.m-landscape')!;
+    // Only the VISIBLE parts of the column count: the restoring line keeps
+    // its layout space during its 1 s delayed appearance
+    // (`visibility: hidden`), and a recovery that ends before that must
+    // not move a scope message.
+    const sync = () => {
+      let bottom = column.getBoundingClientRect().top;
+      for (const part of Array.from(column.children)) {
+        if (getComputedStyle(part).visibility === 'hidden') continue;
+        bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
+      }
+      root.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
+    };
+    // The line's appearance changes no size, so the ResizeObserver stays
+    // silent then; its `animationend` bubbles to the column and the edge
+    // follows at once — no timer, no second copy of the 1 s.
+    // ResizeObserver is absent in the component-test DOM (happy-dom):
+    // there the edge is read once, on mount.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    // A line swapped for another of the same height changes no size and
+    // ends no animation either (the link-loss line replaces the restoring
+    // line while that is still hidden in its first second, and the removed
+    // line never fires `animationend`), so the swap itself is watched: the
+    // column's child list, the way the portrait host's action above does.
+    const mutations = new MutationObserver(() => sync());
+    resize?.observe(column);
+    mutations.observe(column, { childList: true });
+    column.addEventListener('animationend', sync);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        mutations.disconnect();
+        column.removeEventListener('animationend', sync);
+      },
+    };
+  }
 </script>
+
+<!-- MOR-6056: the ONE definition of a status line — the link-loss line or
+     the RX-audio line, never both; the link-loss line wins. Both
+     orientations render it: landscape from the overlay column directly
+     under the bar, portrait from one host (in the flow without a spectrum,
+     the zero-height sticky anchor over a spectrum). Same DOM and test ids
+     from either branch. -->
+{#snippet statusLine()}
+  {#if radioLinkLine}
+    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+  {:else}
+    <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+  {/if}
+{/snippet}
 
 {#if isLandscape}
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
 <div class="m-landscape" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
-  <!-- Radio-link reason line: in the layout flow, so .m-ls-body (spectrum and
-       overlay bar) starts below it. -->
-  {#if radioLinkLine}
-    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-  {/if}
-  <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   <div class="m-ls-body">
   <!-- MOR-2511 — a radio without a spectrum renders no stage at all; the
-       overlay below is absolutely positioned inside .m-ls-body and does not
+       overlay below is absolutely positioned over .m-ls-body and does not
        depend on this element. Pinned by the no-spectrum orientation tests in
        MobileRadioLayout.component.svelte.test.ts. -->
   {#if hasSpectrum()}
@@ -683,7 +774,7 @@
       <SemanticRadioSurfaces>
         {#snippet children(instruments: InstrumentComposition)}
           {#key getScopeViewEpoch()}
-          <SpectrumPanel hideAutoStepToggle={true}
+          <SpectrumPanel hideAutoStepToggle={true} messageLayer={true}
             scopeRegion={instruments.managedScope}
             scopeDemanded={instruments.managedScope?.demanded ?? true}
             onScopeDemandChange={instruments.managedScope?.setDemand} />
@@ -692,7 +783,14 @@
       </SemanticRadioSurfaces>
     </div>
   {/if}
-  <div class="m-ls-overlay">
+  </div>
+  <!-- MOR-6056: the top overlay is ONE absolutely positioned column holding
+       the bar first and, below it, whichever status line is showing — the
+       link-loss line or the RX-audio line, never both. The line takes no
+       layout space (it is drawn over the scope), so the bar — the mode keys,
+       tuning, UNKEY and PTT — never moves when a line shows or hides. -->
+  <div class="m-ls-overlay" use:overlayColumnBottom>
+    <div class="m-ls-bar">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
@@ -763,7 +861,10 @@
         {/if}
       {/if}
     </div>
-  </div>
+    </div>
+    <!-- MOR-6056: the one status line (the top-level `statusLine` snippet),
+         directly under the bar and never on top of a key of the bar. -->
+    {@render statusLine()}
   </div>
   {#if stepPickerOpen}
     <div
@@ -892,12 +993,17 @@
         {/if}
       </div>
 
-      <!-- Radio-link reason line: outside the scrolling .m-content, directly
-           under the S-meter bar. -->
-      {#if radioLinkLine}
-        <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+      <!-- MOR-6056 web part: the phone's status lines come from the ONE
+           top-level `statusLine` snippet and are rendered by ONE host at a
+           time. Without a spectrum the host keeps its old place in the
+           layout flow, directly under the S-meter bar: the first thing
+           below is the chip row and a line over it would cover keys. With a
+           spectrum the host is the zero-height sticky anchor inside
+           .m-content below — the two branches never render together, so
+           there is never a second copy of the line. -->
+      {#if !hasSpectrum()}
+        <div class="m-line-host">{@render statusLine()}</div>
       {/if}
-      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
 
       <!-- ═══ SCROLLABLE CONTENT ═══ -->
       <main class="m-content">
@@ -915,6 +1021,25 @@
               onScopeDemandChange={managedScopeRegion?.setDemand} />
             {/key}
           </section>
+          <!-- MOR-6056 web part: over a spectrum the one status line lives
+               at the LOWER edge of the panorama block, over the waterfall
+               (the bottom ≤80 px band, always waterfall thanks to
+               MIN_WATERFALL_HEIGHT), directly above the TX fault line and
+               the chip row. The host is a zero-height sticky anchor right
+               after the panorama: the line is bottom-anchored to it (bottom:
+               100%), takes no layout space and nothing moves when it comes
+               or goes — and the anchor sits OUTSIDE the keyed panel above,
+               so a scope remount never costs the line its state (pending
+               Retry, refusal). The anchor sticks at top: H (H = the live
+               line height in --m-line-h, kept current by the
+               overlayLineHeight action): while the panorama scrolls up the
+               line rides its lower edge, and once the line's own top edge
+               would pass the top of the scroll area the anchor sticks and
+               the line stays there like a sticky heading while the keys
+               scroll out from under it. -->
+          <div class="m-line-host m-line-overlay" use:overlayLineHeight>
+            {@render statusLine()}
+          </div>
         {/if}
 
         <!-- MOR-2816 (owner ruling 2026-09-28): the portrait VFO / RX-TX deck
@@ -1402,8 +1527,9 @@
     flex-direction: column;
   }
 
-  /* Everything below the radio-link line: the spectrum and, absolutely
-     positioned inside it, the overlay bar. */
+  /* The landscape body: the spectrum fills it. The overlay bar and the one
+     status line float above it (see .m-ls-overlay) — nothing inside this
+     box moves when a line shows or hides. */
   .m-ls-body {
     flex: 1;
     min-height: 0;
@@ -1426,19 +1552,44 @@
     border-radius: 0 !important;
   }
 
+  /* MOR-6056: the overlay is the one absolutely positioned top COLUMN — the
+     bar row (.m-ls-bar) first, then whichever status line is showing. The
+     placement is what the bar always had — safe-area insets, z-index — so
+     the bar keeps its place and size whether or not a line shows. The column
+     itself paints nothing and catches nothing: while the restoring line is
+     only `visibility: hidden` (its 1 s delayed appearance) it already has
+     height, and a black, tap-catching column would cover the top of the
+     scope for that second — the black strip and the taps belong to the
+     visible parts below, never to the column. */
   .m-ls-overlay {
     position: absolute;
     top: env(safe-area-inset-top, 0px);
     left: env(safe-area-inset-left, 0px);
     right: env(safe-area-inset-right, 0px);
     display: flex;
+    flex-direction: column;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  /* The visible parts of the column — the bar and whichever line shows —
+     take their own taps; a line that is only `visibility: hidden` hit-tests
+     nothing, so the tap there falls through to the scope. */
+  .m-ls-overlay > :global(*) {
+    pointer-events: auto;
+  }
+
+  .m-ls-bar {
+    display: flex;
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
-    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
-    background: rgb(0, 0, 0);
-    z-index: 60;
     pointer-events: auto;
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone;
+       stays dark in every theme — its text is hard-coded for a dark bar.
+       MOR-6056: the strip lives on the bar row, not the column, so the
+       not-yet-visible restoring line shows no band over the scope. */
+    background: rgb(0, 0, 0);
   }
 
   .m-ls-vfo {
@@ -1874,6 +2025,66 @@
     border-bottom: 1px solid var(--v2-border-darker, #1a1a2e);
   }
 
+  /* ── MOR-6056 web part: the phone status-line host ──
+     One wrapper holds whichever line is showing (link loss or the RX-audio
+     line). Without a spectrum it stays in the flow directly under the
+     S-meter bar, as before. With a spectrum it is a zero-height sticky
+     anchor directly after the panorama section: the line is bottom-anchored
+     to it — the lower edge of the 260 px panorama block, over the
+     waterfall, directly above the TX fault line and the chip row — and
+     takes no layout space, so nothing moves when a line comes or goes. The
+     anchor sticks at top: H (H = the live line height in --m-line-h, kept
+     current by the overlayLineHeight action): while the panorama scrolls up
+     the line rides its lower edge, and once the line's own top edge would
+     pass the top of the scroll area the anchor sticks and the line stays
+     there like a sticky heading while the keys scroll out from under it.
+     The host itself never catches taps — only the line inside it does. */
+  .m-line-host {
+    flex-shrink: 0;
+  }
+
+  .m-line-overlay {
+    position: sticky;
+    top: var(--m-line-h, 56px);
+    height: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  /* MOR-6056 web part: the TX-fault warning — the shared wiring's one
+     line (`txFaultRecovery`), mounted in the flow right after the
+     panorama — is painted ABOVE the pinned status line whenever the two
+     meet: with the page scrolled, the warning's place lies under the
+     pinned line, and a fault that appears then must not hide under it.
+     Same box, same size, same taps as before: only the paint order
+     changes (the line host is z-index 20). Done here, at the mount's
+     stylesheet, not in the shared wiring. */
+  .m-content :global(.tx-fault-recovery) {
+    position: relative;
+    z-index: 21;
+    /* MOR-6056 web part: opaque. Painted above the pinned line, a
+       transparent box let both texts show through each other. The page
+       behind it is the layout's gradient; the warning can meet the pinned
+       line only in the first line-height of the scroll area, where the
+       page shows the gradient's top stop — the token used here, so the
+       warning paints the page's own colour where the two meet. */
+    background: var(--v2-bg-gradient-start);
+  }
+
+  .m-line-overlay > :global(*) {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 100%;
+    /* The waterfall is always at least 80 px tall (MIN_WATERFALL_HEIGHT in
+       SpectrumPanel.svelte), and the e2e clearance suite caps every line's
+       real content at 80 px (scrollHeight and the box), so a line always
+       stays over the waterfall, also with the divider dragged fully down.
+       No max-height here: a fixed limit would HIDE an overflow instead of
+       preventing it — and would empty the 80 px test. */
+    pointer-events: auto;
+  }
+
   /* ── Radio-link reason line: plain text, no icon, no animation ──
      One class in both orientations. The first letter is capitalized by CSS
      only; the text stays the catalog string. */
@@ -2173,16 +2384,22 @@
   }
 
   /* ── Tuning strip ── */
+  /* MOR-6379: the single source for the bottom-bar height. The strip uses it,
+     and collapsed extension pills read it (only while the strip is in the DOM)
+     to sit above the bar instead of over the PTT button. */
+  :global(:root) {
+    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
+       flex sibling of the tuning keys — the FAB's own reserved place in
+       the bottom chrome, outside the one scroller, so nothing can ever
+       scroll under it. */
+    --rp-bottom-bar-height: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
   .m-tuning-strip {
     position: relative;
     flex-shrink: 0;
     display: flex;
     align-items: stretch;
-    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
-       flex sibling of the tuning keys — the FAB's own reserved place in
-       the bottom chrome, outside the one scroller, so nothing can ever
-       scroll under it. */
-    height: calc(76px + env(safe-area-inset-bottom, 0px));
+    height: var(--rp-bottom-bar-height);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--v2-bg-card, #111);
     border-top: 1px solid var(--v2-border-panel, #333);

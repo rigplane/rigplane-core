@@ -555,10 +555,6 @@
     "button {latched && claim === 'on-air' ? 'TX 🔒' : latched && claim === 'unconfirmed' ? ": {
       "count": 1,
       "reason": "TX control without tooltip"
-    },
-    "input data-testid=\"auto-lan-toggle\"": {
-      "count": 1,
-      "reason": "TX control without tooltip"
     }
   },
   "../../components-v2/panels/VoxPanel.svelte": {

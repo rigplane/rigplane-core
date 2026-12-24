@@ -2359,22 +2359,32 @@ describe('MobileRadioLayout radio-link line', () => {
     const line = lineIn(root)!;
     expect(line.textContent).toBe('radio link lost');
     expect(line.closest('.m-content')).toBeNull();
+    // MOR-6056: the line lives in the one status-line host. This suite mocks
+    // hasSpectrum() to false, so the host keeps the flow placement — over a
+    // spectrum it would carry .m-line-overlay instead (zero height, line
+    // drawn over .m-content; pinned by mobile-status-line-clearance.spec.ts).
+    expect(line.parentElement!.classList.contains('m-line-host')).toBe(true);
+    expect(line.parentElement!.classList.contains('m-line-overlay')).toBe(false);
     const meterBar = root.querySelector('.m-smeter-bar')!;
     const content = root.querySelector('.m-content')!;
     expect(meterBar.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(line.compareDocumentPosition(content) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('shows the same text in landscape, in the layout flow ahead of the overlay body', () => {
+  it('shows the same text in landscape, in the overlay column directly under the bar', () => {
     loseRadioLink();
     receiveState();
     const line = lineIn(mountLandscape())!;
     expect(line.textContent).toBe('radio link lost');
-    expect(line.parentElement!.classList.contains('m-landscape')).toBe(true);
-    const stage = line.nextElementSibling!;
-    expect(stage.classList.contains('m-ls-body')).toBe(true);
-    expect(stage.querySelector('.m-ls-overlay')).not.toBeNull();
-    expect(line.closest('.m-ls-overlay')).toBeNull();
+    // MOR-6056: the line lives in the absolutely positioned overlay column,
+    // directly under the bar row — drawn over the scope, taking no layout
+    // space, so the bar never moves.
+    const column = line.parentElement!;
+    expect(column.classList.contains('m-ls-overlay')).toBe(true);
+    expect(column.parentElement!.classList.contains('m-landscape')).toBe(true);
+    expect(line.previousElementSibling!.classList.contains('m-ls-bar')).toBe(true);
+    expect(line.closest('.m-ls-bar')).toBeNull();
+    expect(line.closest('.m-ls-body')).toBeNull();
   });
 
   it('keeps the line across a rotation', () => {

@@ -2986,7 +2986,9 @@ class ControlHandler:
                 }
             case "set_band":
                 band = _int_param(params["band"], "band")
-                q.put(SetBand(band))
+                rx = _int_param(params.get("receiver", 0), "receiver")
+                _refuse_unsupported_receiver(self._radio, rx, operation="set_band")
+                q.put(SetBand(band, receiver=rx))
                 return {"band": band}
             case "set_freq":
                 freq = _int_param(params["freq"], "freq")

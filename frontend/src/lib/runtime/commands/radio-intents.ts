@@ -52,7 +52,7 @@ const intentSpecs = [
   { names: ['set_key_speed', 'set_scope_speed'], params: { speed: 'integer' } },
   { names: ['scan_start'], params: { type: 'integer' } },
   { names: ['set_attenuator'], params: { db: 'integer', receiver: 'receiver' } },
-  { names: ['set_band'], params: { band: 'integer' } },
+  { names: ['set_band'], params: { band: 'integer', receiver: 'receiver?' } },
   { names: ['set_dash_ratio'], params: { value: 'integer' } },
   { names: ['set_filter'], params: { filter: 'integer', receiver: 'receiver?' } },
   { names: ['set_filter_shape'], params: { shape: 'integer', receiver: 'receiver' } },

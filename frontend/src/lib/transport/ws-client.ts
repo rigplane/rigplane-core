@@ -5,7 +5,7 @@ import { managedTxRefusalToastCode } from '../types/managed-transmit';
 import { messageFromReasonCode } from '../i18n';
 import { refusalBlockedReason, type KeyBlockedReason } from '../../semantic/rx-tx-surface';
 import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
-import { setRxSilent } from '../stores/rx-silence.svelte';
+import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
 import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
@@ -1100,6 +1100,8 @@ _ctrl.onStateChange((s) => {
     holdScope();
     resetRadioState();
     clearCapabilities();
+    // MOR-6056: a link-bound "restoring" must not survive the link.
+    setAudioSessionState(null);
     // MOR-1526 (F1 verifier finding): a WS drop that never gets a terminal
     // `connection_status` event (server restart; reconnect_loop hitting
     // asyncio.CancelledError on either exit path in radio_reconnect.py)
@@ -1175,6 +1177,9 @@ function resetForProviderGeneration(generation: number): void {
   _expectedProviderGeneration = generation;
   resetRadioState();
   clearCapabilities();
+  // MOR-6056: the new provider's audio session starts unreported, so a
+  // "restoring" left over from the replaced radio must not stay.
+  setAudioSessionState(null);
 }
 
 function commitCurrentState(): boolean {
@@ -1372,6 +1377,10 @@ _ctrl.onMessage((msg) => {
     if (ev.name === 'audio_session') {
       const silent = ev.data?.rxSilent;
       if (typeof silent === 'boolean') setRxSilent(silent);
+      // MOR-6056: keep the session state so the page can say audio is being
+      // restored. A payload without a usable state counts as "not restoring".
+      const sessionState = ev.data?.state;
+      setAudioSessionState(typeof sessionState === 'string' ? sessionState : null);
     }
   }
   // Companion-injected state (RC-28 tuning step, etc.)

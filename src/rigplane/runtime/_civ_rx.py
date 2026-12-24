@@ -4859,14 +4859,14 @@ class CivRuntime:
             )
 
     def _handoff_in_progress(self) -> bool:
-        """The data watchdog's detached recovery still owes the lifecycle its
-        recovery (``_watchdog_recover``): it is live and no lifecycle recovery
-        is running yet.
-        """
+        """A login is in flight or the watchdog still owes its recovery handoff."""
+        lifecycle = self._host._session_lifecycle
+        if lifecycle.connect_in_flight():
+            return True
         live = self._reconnect_task
         if live is None or live.done():
             return False
-        return not self._host._session_lifecycle.recovery_in_flight()
+        return not lifecycle.recovery_in_flight()
 
     async def _wait_for_civ_transport_recovery(
         self, timeout: "float | None" = None

@@ -237,7 +237,7 @@ _TABLE: dict[str, CommandMetadata] = {
         _p("expected_active_slot", "vfo-slot"),
         _p("provider_generation", "integer"),
     ),
-    "set_band": _int("band"),
+    "set_band": _cmd(_SWITCH, _p("band", "integer"), _rx(required=False)),
     "set_mode": _cmd(
         _SWITCH,
         _p("mode", "string"),

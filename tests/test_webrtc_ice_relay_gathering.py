@@ -359,15 +359,14 @@ def test_component_hook_does_not_access_private_connection_fields() -> None:
     nomination_reads = {
         node
         for function in source.body
-        if isinstance(function, ast.FunctionDef)
-        and function.name == "_uses_turn_allocation"
+        if isinstance(function, ast.FunctionDef) and function.name == "_nominated_pairs"
         for node in ast.walk(function)
         if isinstance(node, ast.Attribute)
         and node.attr == "_nominated"
         and isinstance(node.ctx, ast.Load)
     }
-    # Only the allocation-loss decision may read the selected pairs.
-    assert len(nomination_reads) <= 1
+    # ICE diagnostics and TURN recovery share one read of the selected pairs.
+    assert len(nomination_reads) == 1
     accesses = [
         node.attr
         for node in ast.walk(source)

@@ -40,6 +40,19 @@
     return audioConnected ? 'connected' : 'connecting';
   }
 
+  // MOR-6056: while Core rebuilds silent receive audio, a dot that claims
+  // audio is fine must stop claiming it — but restoring never masks a real
+  // state: 'connecting' may replace only 'connected'; a latched browser
+  // failure ('failed'), powered-off ('disconnected') and no-demand
+  // ('inactive') stay as they are. Pinned in
+  // StatusBar.audio-chip.component.test.ts.
+  export function applyRxRestoring(
+    state: AudioIndicatorState,
+    isRestoring: boolean,
+  ): AudioIndicatorState {
+    return isRestoring && state === 'connected' ? 'connecting' : state;
+  }
+
   export function deriveScopeIndicatorState(
     status: DefaultScopeStatus,
     isPoweredOff: boolean,
@@ -111,6 +124,7 @@
   import { getActiveFrequencyHz } from '$lib/runtime/adapters/panel-adapters';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { getAudioState } from '$lib/stores/audio.svelte';
+  import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
   import { hasAnyScope, hasAudio, hasSpectrum, hasCapability } from '$lib/stores/capabilities.svelte';
   import { getLayoutMode, setLayoutMode, type LayoutMode } from '$lib/stores/layout.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -196,9 +210,19 @@
   let rxRestoreFailed = $derived(
     runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
   );
+  // MOR-6056: while Core rebuilds silent receive audio, the dot must not
+  // keep claiming "connected" — applyRxRestoring turns only a healthy
+  // 'connected' into the in-progress 'connecting' (yellow); a latched
+  // failure, powered-off and no-demand states survive. rxRestoreFailed
+  // still wins over everything.
+  let rxRestoring = $derived(isRxRestoring());
   let audioState = $derived(
-    rxRestoreFailed ? 'failed'
-      : deriveAudioIndicatorState(getAudioState(), isAudioConnected(), isPoweredOff),
+    rxRestoreFailed
+      ? 'failed'
+      : applyRxRestoring(
+          deriveAudioIndicatorState(getAudioState(), isAudioConnected(), isPoweredOff),
+          rxRestoring,
+        ),
   );
   let audioTooltip = $derived(t(`core.statusbar.audio.${audioState}`));
   // MOR-1791: the server cannot decode Opus, so browser TX runs on the PCM16

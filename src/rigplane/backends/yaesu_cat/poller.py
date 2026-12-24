@@ -1218,9 +1218,9 @@ class YaesuCatPoller:
                 await radio.set_freq(freq, receiver=rx)
             case SetMode(mode=mode, receiver=rx):
                 await radio.set_mode(mode, receiver=rx)
-            case SetBand(band=band):
+            case SetBand(band=band, receiver=rx):
                 yaesu_band = self._CIV_TO_YAESU_BAND.get(band, band)
-                await radio.set_band(yaesu_band)
+                await radio.set_band(yaesu_band, receiver=rx)
             case SelectVfo(vfo=vfo):
                 normalized = vfo.strip().upper()
                 receiver_count = radio.receiver_count
