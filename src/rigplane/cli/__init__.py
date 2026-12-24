@@ -3308,6 +3308,10 @@ def _print_audio_stats(stats: dict[str, bool | int | float | str]) -> None:
     print(f"  jitter_buffer_pending_packets: {stats['jitter_buffer_pending_packets']}")
     print(f"  duplicates_dropped: {stats['duplicates_dropped']}")
     print(f"  stale_packets_dropped: {stats['stale_packets_dropped']}")
+    if "late_playout_packets_dropped" in stats:
+        print(
+            f"  late_playout_packets_dropped: {stats['late_playout_packets_dropped']}"
+        )
     print(f"  out_of_order_packets: {stats['out_of_order_packets']}")
 
 
