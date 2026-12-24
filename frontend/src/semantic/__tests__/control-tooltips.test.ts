@@ -115,9 +115,9 @@ describe('desktop control tooltips', () => {
   it('is translated: no Russian or Japanese text repeats the English one', () => {
     const keys = Object.keys(enUS).filter((key) => key.startsWith('core.tooltips.desktop.'));
     expect(keys.length).toBeGreaterThan(0);
-    for (const catalog of [ruRU, jaJP] as Array<Record<string, string>>) {
-      expect(keys.filter((key) => !catalog[key]
-        || catalog[key] === (enUS as Record<string, string>)[key])).toEqual([]);
+    const texts = (catalog: object) => catalog as Record<string, unknown>;
+    for (const catalog of [texts(ruRU), texts(jaJP)]) {
+      expect(keys.filter((key) => !catalog[key] || catalog[key] === texts(enUS)[key])).toEqual([]);
     }
   });
 });

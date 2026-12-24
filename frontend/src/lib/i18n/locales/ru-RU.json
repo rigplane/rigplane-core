@@ -513,7 +513,7 @@
   "core.tooltips.desktop.rfGainReduced": "Усиление приёма убавлено.",
   "core.tooltips.desktop.frequencyReadout": "Крутите колесо над цифрой, чтобы перестроиться; щёлкните, чтобы ввести частоту.",
   "core.tooltips.desktop.frequencyDigit": "Щёлкните или крутите колесо, чтобы менять этот разряд.",
-  "core.tooltips.desktop.rfSql": "Левая половина убавляет усиление приёма, правая поднимает порог шумоподавителя.",
+  "core.tooltips.desktop.rfSql": "Левая половина убавляет усиление приёма, правая поднимает порог squelch.",
   "core.tooltips.desktop.rfGain": "Чувствительность приёма; убавьте при перегрузке сильными сигналами.",
   "core.tooltips.desktop.squelch": "Глушит шум, пока не появится сигнал.",
   "core.tooltips.desktop.attenuator": "Ослабляет сигнал, когда мощные станции перегружают приём.",

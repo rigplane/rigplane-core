@@ -522,7 +522,7 @@
   "core.tooltips.desktop.rfGainReduced": "受信ゲインを下げています。",
   "core.tooltips.desktop.frequencyReadout": "桁の上でホイールを回すと同調、クリックで周波数を入力します。",
   "core.tooltips.desktop.frequencyDigit": "クリックまたはホイールでこの桁を変更します。",
-  "core.tooltips.desktop.rfSql": "左半分で受信ゲインを下げ、右半分でスケルチを上げます。",
+  "core.tooltips.desktop.rfSql": "左半分で受信ゲインを下げ、右半分で squelch を上げます。",
   "core.tooltips.desktop.rfGain": "受信感度です。強い信号で飽和するときは下げます。",
   "core.tooltips.desktop.squelch": "信号が入るまで雑音を消します。",
   "core.tooltips.desktop.attenuator": "強力な局で受信が飽和するときに入力を弱めます。",
