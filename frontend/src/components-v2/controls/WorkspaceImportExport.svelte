@@ -11,7 +11,7 @@
    * `exportWorkspace` (`serializeWorkspace` verbatim) — versioned by
    * construction, no extra fields (carry-forward 5).
    *
-   * MOR-6325 — the shared window elements: the browser's own file control is
+   * MOR-6325 — import is from a file only: the browser's own file control is
    * replaced by our button with a translated label and the chosen file name
    * beside it (build point 5).
    */
@@ -21,9 +21,6 @@
   import UiButton from '../ui/UiButton.svelte';
   import UiTextField from '../ui/UiTextField.svelte';
 
-  const uid = $props.id();
-
-  let pasteText = $state('');
   let rejections = $state<readonly WorkspaceRejection[] | null>(null);
   /** The file picked through our button; the native control stays hidden. */
   let fileName = $state('');
@@ -33,12 +30,6 @@
     const result = importWorkspace(text);
     const rejected = result.outcome === 'version-discarded' || result.rejections.length > 0;
     rejections = rejected ? result.rejections : null;
-    if (!rejected) pasteText = '';
-  }
-
-  function handlePasteImport(): void {
-    if (pasteText.trim() === '') return;
-    runImport(pasteText);
   }
 
   function handleFileChange(ev: Event): void {
@@ -99,18 +90,6 @@
     </div>
   </div>
 
-  <div class="ws-io-full">
-    <!-- MOR-6325 review: the caption labels the paste box, so the textarea
-         keeps its accessible name without repeating visible text. -->
-    <label class="ws-io-title" for={`${uid}-workspace-paste`}>{t('core.settings.workspace.importPasteLabel')}</label>
-    <textarea class="ui-focus-ring" id={`${uid}-workspace-paste`} rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
-    <div class="ws-io-import-button">
-      <UiButton testid="workspace-import-button" onclick={handlePasteImport}>
-        {#snippet children()}{t('core.settings.workspace.importButton')}{/snippet}
-      </UiButton>
-    </div>
-  </div>
-
   {#if rejections}
     <div class="ws-io-full" role="alert" data-testid="workspace-import-rejected">
       <div class="ws-io-rejected">
@@ -127,7 +106,7 @@
 
 <style>
   /* MOR-6325: blocks of the dialog card, separated by lines — button rows,
-     the import-from-file row, the full-width paste box. */
+     the import-from-file row, the full-width rejection box. */
   .ws-io {
     min-width: 0;
     font-size: 14px;
@@ -175,22 +154,6 @@
     min-width: 0;
     padding: 13px 18px;
     border-top: 1px solid var(--ui-line);
-  }
-  .ws-io-import-button {
-    display: flex;
-  }
-  .ws-io textarea {
-    box-sizing: border-box;
-    width: 100%;
-    min-width: 0;
-    padding: 6px 10px;
-    border: 1px solid var(--ui-line);
-    border-radius: var(--ui-radius);
-    background: var(--ui-field);
-    color: var(--ui-text);
-    font: inherit;
-    font-size: 14px;
-    resize: vertical;
   }
   .ws-io-rejected {
     border: 1px solid var(--ui-danger);

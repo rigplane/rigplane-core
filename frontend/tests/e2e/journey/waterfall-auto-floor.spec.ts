@@ -337,16 +337,20 @@ async function importWorkspaceJson(page: Page, json: string) {
     // MOR-6325: the workspace controls live on the 'Appearance and tuning' page of the section menu.
     await settings.getByRole('button', { name: 'Appearance and tuning', exact: true }).click({ timeout: 10_000 });
 
-    const textarea = settings.getByTestId('workspace-import-textarea');
-    const importButton = settings.getByTestId('workspace-import-button');
+    const fileInput = settings.getByTestId('workspace-import-file');
+    const fileName = settings.getByTestId('workspace-import-file-name');
     const rejection = settings.getByTestId('workspace-import-rejected');
-    await textarea.fill(json);
+    await fileInput.setInputFiles({
+      name: 'workspace.json', mimeType: 'application/json', buffer: Buffer.from(json),
+    });
 
+    // The change handler names the chosen file synchronously; the FileReader
+    // import lands a tick later.
+    await expect.poll(() => fileName.inputValue(), { timeout: 10_000 }).toBe('workspace.json');
     await pageAnswers(page);
-    await importButton.click({ timeout: 10_000 });
     await expect.poll(async () => {
       if (await rejection.isVisible()) return 'rejected';
-      return (await textarea.inputValue()) === '' ? 'imported' : 'pending';
+      return 'imported';
     }, { timeout: 10_000 }).not.toBe('pending');
     if (await rejection.isVisible()) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
 

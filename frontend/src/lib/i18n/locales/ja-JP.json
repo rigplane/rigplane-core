@@ -142,8 +142,6 @@
   "core.settings.workspace.importFileLabel": "ファイルからインポート",
   "core.settings.workspace.importFileButton": "ファイルを選択",
   "core.settings.workspace.importFileHint": "RigPlane からエクスポートしたワークスペースファイルを読み込みます。現在のワークスペース設定はすぐに置き換わります。",
-  "core.settings.workspace.importPasteLabel": "またはワークスペース JSON を貼り付け",
-  "core.settings.workspace.importButton": "インポート",
   "core.settings.workspace.importRejectedTitle": "インポートは拒否されました",
   "core.settings.section.appearance": "外観と調整",
   "core.settings.section.transmit": "送信",

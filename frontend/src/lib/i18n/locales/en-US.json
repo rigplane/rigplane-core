@@ -115,8 +115,6 @@
   "core.settings.workspace.importFileLabel": "Import from file",
   "core.settings.workspace.importFileButton": "Choose file",
   "core.settings.workspace.importFileHint": "Loads a workspace file exported from RigPlane. It replaces the current workspace settings at once.",
-  "core.settings.workspace.importPasteLabel": "Or paste workspace JSON",
-  "core.settings.workspace.importButton": "Import",
   "core.settings.workspace.importRejectedTitle": "Import rejected",
   "core.settings.section.appearance": "Appearance and tuning",
   "core.settings.section.transmit": "Transmit",

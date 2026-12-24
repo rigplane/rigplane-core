@@ -52,8 +52,8 @@ for (const width of [1280, 660]) {
     }
     await expect(title).toHaveText('Appearance and tuning', { timeout: 5_000 });
     await expect(settings.getByTestId('settings-page-appearance')).toBeVisible({ timeout: 5_000 });
-    await expect(settings.getByTestId('workspace-import-textarea'))
-      .toHaveAccessibleName('Or paste workspace JSON', { timeout: 5_000 });
+    await expect(settings.getByTestId('workspace-import-file-button'))
+      .toHaveText('Choose file', { timeout: 5_000 });
     await settings.getByRole('button', { name: 'Close', exact: true }).click({ timeout: 5_000 });
 
     // Standard adjusts mic gain in a popover. The shared TX LEVELS dialog's

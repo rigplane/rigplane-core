@@ -115,8 +115,6 @@
   "core.settings.workspace.importFileLabel": "Импорт из файла",
   "core.settings.workspace.importFileButton": "Выбрать файл",
   "core.settings.workspace.importFileHint": "Загружает файл рабочей области, сохранённый из RigPlane. Он сразу заменяет текущие настройки рабочей области.",
-  "core.settings.workspace.importPasteLabel": "Или вставьте JSON рабочей области",
-  "core.settings.workspace.importButton": "Импортировать",
   "core.settings.workspace.importRejectedTitle": "Импорт отклонён",
   "core.settings.section.appearance": "Оформление и настройка",
   "core.settings.section.transmit": "Передача",

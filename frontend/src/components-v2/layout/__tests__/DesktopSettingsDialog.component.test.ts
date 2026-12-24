@@ -337,14 +337,20 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     expect(appearance.hasAttribute('inert')).toBe(true);
   });
 
-  it('a pasted workspace draft survives switching sections', async () => {
+  it('a chosen workspace import file survives switching sections', async () => {
     open({ initialSection: 'appearance' });
 
-    const draft = '{"theme":"gruvbox-dark"';
-    const textarea = target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement;
-    textarea.value = draft;
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
+    const input = target.querySelector('[data-testid="workspace-import-file"]') as HTMLInputElement;
+    const file = new File(['{"theme":"gruvbox-dark"'], 'w.json', { type: 'application/json' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        (target.querySelector('[data-testid="workspace-import-file-name"]') as HTMLInputElement)?.value,
+      ).toBe('w.json');
+    });
+    await tick();
 
     menuButtons()[0].click();
     flushSync();
@@ -354,8 +360,8 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     await tick();
 
     expect(
-      (target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement).value,
-    ).toBe(draft);
+      (target.querySelector('[data-testid="workspace-import-file-name"]') as HTMLInputElement).value,
+    ).toBe('w.json');
   });
 
   it('a workspace reset and its Undo survive switching sections', async () => {
