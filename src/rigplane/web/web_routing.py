@@ -628,9 +628,10 @@ async def _handle_route_eibi_identify(
 ) -> None:
     """Answer the EiBi identify query, with the FCC fallback for US AM."""
     from . import server as _server_mod  # noqa: TID251
+    from .eibi import IDENTIFY_TOLERANCE_HZ  # noqa: TID251
 
     freq = int((query or {}).get("freq", ["0"])[0])
-    tol = int((query or {}).get("tolerance", ["5000"])[0])
+    tol = int((query or {}).get("tolerance", [IDENTIFY_TOLERANCE_HZ])[0])
     matches = server._eibi.identify(freq, tol)
 
     # Fallback to FCC for US AM stations if no EiBi match

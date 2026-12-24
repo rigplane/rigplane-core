@@ -226,6 +226,22 @@ def test_playout_arms() -> None:
     assert retransmit["delivered_real_seconds"] >= 0.99 * retransmit["arrived_seconds"]
 
 
+def test_a_loop_that_always_wakes_late_loses_no_held_media() -> None:
+    """MOR-6504: late by more than one and by several datagrams (5.8/14.2 ms)."""
+    duration = 60.0
+    for latency in (0.020, 0.050):
+        full = replay(pairs(duration, 50), duration, pop_latency=latency)
+        assert full["delivered_real_seconds"] == duration, latency
+        assert full["concealed_seconds"] == 0, latency
+        assert full["delay_ms_max"] == 120, latency
+        slow = replay(
+            pairs(duration, 41), duration, pop_latency=latency, include_paced=True
+        )
+        assert slow["paced"] == 1, latency
+        assert slow["delivered_real_seconds"] >= 0.99 * slow["arrived_seconds"], latency
+        assert slow["delay_ms_final"] <= 150, latency
+
+
 def test_full_rate_grace_hold_lag_is_repaid() -> None:
     clock = ManualClock()
     buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)

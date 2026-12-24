@@ -15,6 +15,9 @@ export interface FrequencyEntryRendererView {
   readonly hint: string;
   readonly rangeText: string;
   readonly unavailableReason?: string;
+  /** MOR-6382: why the current draft parses to nothing — shown while the
+   *  draft is kept, so a grey Set always has a reason next to it. */
+  readonly rejectedReason?: string;
 }
 
 export interface FrequencyEntryRendererLease {

@@ -523,12 +523,19 @@ class SerialCivLink:
                     raise
                 continue
             except asyncio.TimeoutError:
-                if self._codec.expire_partial():
-                    self._healthy = False
-                    raise SerialFrameTimeoutError(
-                        "Timed out waiting for complete frame."
-                    )
-                return None
+                # The deadline cancels this coroutine through the awaited
+                # read_task, so read_task is finished here: cancelled, or done.
+                if read_task.cancelled():
+                    if self._codec.expire_partial():
+                        self._healthy = False
+                        raise SerialFrameTimeoutError(
+                            "Timed out waiting for complete frame."
+                        )
+                    return None
+                # The read finished in the same loop turn the deadline fired:
+                # its bytes have left the stream reader and exist only here,
+                # so returning None would lose a radio answer (MOR-6489).
+                chunk = read_task.result()
             finally:
                 if self._read_task is read_task:
                     self._read_task = None

@@ -742,6 +742,37 @@ async def test_partial_frame_timeout_raises(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_receive_keeps_the_frame_read_as_its_deadline_fires(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6489: a frame read in the loop turn the deadline fires is not lost.
+
+    One slow callback is enough: the bytes arrive before the deadline, the
+    deadline passes before the loop turns again, and the next turn runs the
+    read to completion and then the timeout. The bytes have left the stream
+    by then, so no later ``receive`` can return them.
+    """
+    virtual_clock.scope_to(monkeypatch, serial_link_module)
+    monkeypatch.setattr(serial_link_module, "asyncio", asyncio)
+    link, reader, _ = await _make_link()
+    receiving = asyncio.create_task(link.receive(timeout=0.2))
+    try:
+        await virtual_clock.elapse(0.1)
+        assert not receiving.done()
+
+        def arrive_during_a_slow_callback() -> None:
+            reader.push(b"\xfe\xfe\xe0\x98\xfb\xfd")
+            virtual_clock.advance(0.2)
+
+        asyncio.get_running_loop().call_soon(arrive_during_a_slow_callback)
+        assert await receiving == b"\xfe\xfe\xe0\x98\xfb\xfd"
+    finally:
+        receiving.cancel()
+        await _cleanup_writes(link, [receiving])
+
+
+@pytest.mark.asyncio
 async def test_overflow_guard_raises() -> None:
     codec = SerialFrameCodec(max_frame_len=6, frame_timeout_s=0.1)
     link, reader, _ = await _make_link(codec=codec)
