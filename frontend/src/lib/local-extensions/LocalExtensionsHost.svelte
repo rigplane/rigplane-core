@@ -724,6 +724,18 @@
     max-width: calc(100vw - 24px);
   }
 
+  /* MOR-6379: the collapsed pills sit above the phone bottom bar (PTT)
+     instead of over it; without a bar the offset is exactly as before. */
+  :global(:root:has(.m-tuning-strip)) .local-extension-stack--collapsed {
+    bottom: calc(var(--rp-bottom-bar-height, 0px) + 12px);
+  }
+
+  /* MOR-6379: while a modal bottom sheet (TX settings) is open the
+     collapsed pills hide so they cannot cover the sheet's controls. */
+  :global(:root:has(.m-sheet-backdrop)) .local-extension-stack--collapsed {
+    visibility: hidden;
+  }
+
   .local-extension-panel {
     position: relative;
     display: flex;
@@ -921,11 +933,23 @@
       justify-content: flex-end;
     }
 
+    /* MOR-6379: same bar clearance as above, with the narrow 8px offset. */
+    :global(:root:has(.m-tuning-strip)) .local-extension-stack--collapsed {
+      bottom: calc(var(--rp-bottom-bar-height, 0px) + 8px);
+    }
+
     .local-extension-panel,
     .local-extension-stack--dock-bottom .local-extension-panel {
       min-width: 0;
       min-height: min(180px, 52dvh, calc(100dvh - var(--rp-chrome-top, 0px) - 16px));
       max-height: min(52dvh, 420px, calc(100dvh - var(--rp-chrome-top, 0px) - 16px));
+    }
+
+    /* MOR-6379: this later rule wins over the collapsed min-height above
+       on equal specificity, stretching pills to 180px over the PTT bar —
+       the double class keeps collapsed panels at min-height 0 here. */
+    .local-extension-panel.local-extension-panel--collapsed {
+      min-height: 0;
     }
 
     .local-extension-stack--floating .local-extension-panel {
