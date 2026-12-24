@@ -773,7 +773,12 @@ class YaesuCatTransport:
                 # ── ?; = command rejected ──
                 if response == "?":
                     if response_is_current():
-                        self._record_refusal(timeout)
+                        if expect_rejection:
+                            # ``?;`` is this read's normal answer (an empty
+                            # memory), no evidence that the radio is off.
+                            self._link_health.record_reply(time.monotonic())
+                        else:
+                            self._record_refusal(timeout)
                     if not expect_rejection:
                         self._stats.record_rejection(f"rejected: {command}")
                     raise CatCommandRejected(

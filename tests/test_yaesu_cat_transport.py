@@ -632,6 +632,26 @@ class TestYaesuCatTransport:
         assert transport.stats.consecutive_errors == 1 + errors
         assert transport.stats.timeouts == timeouts
 
+    async def test_an_expected_rejection_is_no_sign_of_a_switched_off_radio(
+        self,
+    ) -> None:
+        """Empty memories answer ``?;``; reading them refuses nothing (MOR-5777)."""
+        transport = YaesuCatTransport(device="/dev/test")
+        transport._reader = FakeStreamReader([b"?;", b"?;"])  # type: ignore[assignment]
+        transport._writer = FakeStreamWriter()  # type: ignore[assignment]
+        transport._connected = True
+        health = transport._link_health
+        health.TIMEOUT_THRESHOLD = 1
+        health.silence_limit_s = lambda *_: 0.0  # type: ignore[method-assign]
+
+        with pytest.raises(CatCommandRejected):
+            await transport.query("MR00025;", expect_rejection=True)
+        assert not transport.refusing
+
+        with pytest.raises(CatCommandRejected):
+            await transport.query("FA;")
+        assert transport.refusing
+
     @pytest.mark.parametrize(
         ("response", "error", "reopens"),
         [
