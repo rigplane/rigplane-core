@@ -77,7 +77,7 @@
     getModeArmed, getAgcArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
-    getMemoryActionState, requestRadioClear, requestRadioStore,
+    getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
   import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
   import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
@@ -903,14 +903,23 @@
    * MOR-6204: tuning the VFO to a local catalogue channel through the shipped
    * absolute VFO + mode intents (the same `tuneFrequency` every digit path
    * funnels through). The active receiver gates it, exactly like `selectBand`.
+   * MOR-6388: `localTuneBlockedReason` is that gate for the row and the send
+   * alike, so a row that would send nothing is off and says why.
    */
+  let localTuneReceiver = $derived.by(() => {
+    const active = toRadioViewModel(runtime.state, runtime.caps)?.activeReceiver;
+    return active?.status === 'known' ? active.receiver : null;
+  });
+  let localTuneBlockedReason = $derived.by(() =>
+    controlSession.state !== 'connected' || !isLiveRadioAvailable()
+      ? 'core.memory.window.tuneOffline' : getLocalTuneBlockedReason(localTuneReceiver),
+  );
   function tuneLocalChannel(frequencyHz: number, mode: string): boolean {
     if (!Number.isFinite(frequencyHz) || typeof mode !== 'string' || mode.length === 0) return false;
-    const model = toRadioViewModel(runtime.state, runtime.caps);
-    const active = model?.activeReceiver;
-    if (active?.status !== 'known') return false;
-    tuneFrequency(active.receiver, frequencyHz, 'jump');
-    vfo.onModeChange(mode, active.receiver === 'MAIN' ? 0 : 1);
+    const receiver = localTuneReceiver;
+    if (receiver === null || localTuneBlockedReason !== null) return false;
+    tuneFrequency(receiver, frequencyHz, 'jump');
+    vfo.onModeChange(mode, receiver === 'MAIN' ? 0 : 1);
     return true;
   }
   /**
@@ -2221,7 +2230,7 @@
         radio={memoryRadio}
         radioActions={controlSession.state === 'connected' ? getMemoryActionState() : undefined}
         radioKey={memoryRadioKey}
-        local={{ onTune: tuneLocalChannel, modes: runtime.caps?.modes }}
+        local={{ onTune: tuneLocalChannel, modes: runtime.caps?.modes, tuneBlockedReason: localTuneBlockedReason }}
         rx={memoryRx}
         vfo={memoryVfo}
         lastCommandedSource={runtime.state?.lastCommandedSource}

@@ -471,6 +471,8 @@
   "core.memory.window.storeTitle": "Store into radio",
   "core.memory.window.tune": "Tune",
   "core.memory.window.tuneByNumber": "Tune by number",
+  "core.memory.window.tuneNotSent": "{slot} was not tuned — nothing was sent to the radio. Try again.",
+  "core.memory.window.tuneOffline": "The radio is not connected — this channel cannot be tuned now.",
   "core.memory.window.undo": "Undo",
   "core.memory.window.unreadable": "Unreadable",
   "core.memory.window.bandLabel": "Band {number}",

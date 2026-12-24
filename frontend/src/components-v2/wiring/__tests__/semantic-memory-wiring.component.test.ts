@@ -894,6 +894,33 @@ it('a radio change while unavailable drops the old rows but keeps the notice', a
   expect(recallOf()?.disabled).toBe(true);
 });
 
+describe('MOR-6388 dual receivers without an A/B slot, through the page', () => {
+  const noSlot = (unread: string[] = []): ServerState => {
+    const state = liveState();
+    const fields = state.fieldStatus as Record<string, unknown>;
+    for (const path of Object.keys(fields)) if (/activeSlot|vfo[AB]/.test(path) || unread.includes(path)) fields[path] = { ...fresh, observed: false, freshness: 'unknown', availability: 'missing' };
+    return { ...state, providerGeneration: Number(getCapabilities()?.providerGeneration ?? 0) } as ServerState;
+  };
+  const withGeneration = (caps: Capabilities) => ({ ...caps, providerGeneration: Number(getCapabilities()?.providerGeneration ?? 0) });
+  it('IC-7610 number grid: a click recalls', () => {
+    useState(noSlot(), withGeneration(recallCaps('IC-7610', ['memory_write', 'memory_clear'])));
+    renderHosted(); const dialog = openMemory();
+    press(dialog.querySelector<HTMLElement>('[data-testid="mw-slot-5"]')!); flushSync();
+    expect(commands()).toEqual([{ name: 'set_memory_mode', params: { channel: 5, recall: true } }]);
+    for (const id of ['mw-store', 'mw-clear-open']) expect(dialog.querySelector(`[data-testid="${id}"]`)!.getAttribute('aria-disabled')).toBeNull();
+  });
+  it.each([[[], null], [['active'], 'which receiver'], [['main.mode'], 'frequency and mode']] as const)('RigPlane row with %j unread', (unread, reason) => {
+    useState(noSlot([...unread]), withGeneration(liveCaps()));
+    persistMemoryChannels(new Map([[5, { freq: 14_074_000, mode: 'USB', name: '' }]]));
+    renderHosted(); const dialog = openMemory();
+    const row = dialog.querySelector<HTMLButtonElement>('[data-testid="mw-row-local/5"] button')!;
+    if (reason !== null) expect(row.title).toContain(reason);
+    expect(row.getAttribute('aria-disabled')).toBe(reason === null ? null : 'true');
+    press(row); flushSync();
+    expect(commands()).toHaveLength(reason === null ? 2 : 0);
+  });
+});
+
 // The FTX-1 reports its memory mode; the Icom radios only acknowledge ours.
 it.each([
   ['IC-705', { lastCommandedSource: 'memory', lastRecalledGroup: 12, lastRecalledChannel: 4 }, 'MEM 4'],
