@@ -245,6 +245,7 @@ from rigplane.profiles import (
     MemoryProfile,
     RadioProfile,
     admit_cw_text,
+    admit_memory_clear,
     admit_memory_write,
     await_fenced_cw_text,
     cw_text_cancelled,
@@ -6638,16 +6639,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         profile's memory is addressed by; a grouped radio REFUSES a clear
         without one (never silently group 0), the channel-only radios
         keep group 0. MOR-3644: refused unless the profile's ``[memory]``
-        section declares a verified write layout; the clear frame itself
-        is the profile's declared form; nothing is sent otherwise. The
-        clear awaits the radio's answer: a NAK raises
+        section declares a verified write layout with the documented clear
+        form (:func:`~rigplane.profiles.admit_memory_clear`); nothing is
+        sent otherwise. The clear awaits the radio's answer: a NAK raises
         :class:`CommandRejectedError`, silence a timeout -- a refused
         clear never reports success.
         """
         self._check_connected()
-        admit_memory_write(self._profile)
+        admit_memory_clear(self._profile)
         memory = self._profile.memory
-        assert memory is not None  # admit_memory_write just verified it
+        assert memory is not None  # admit_memory_clear just verified it
         async with memory_slot_operation(self):
             self._check_connected()
             resp = await self._send_civ_expect(
