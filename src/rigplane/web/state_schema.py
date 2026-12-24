@@ -843,10 +843,12 @@ class ServerStatePublic(_Strict):
     memoryChannelName: str | None = None
     # What we last commanded (MOR-5759 A2), the radio's ACK of our own
     # select/recall — never the radio's reported mode. ``lastCommandedSource``
-    # is the source of the last ACKed select/recall; ``lastRecalledChannel``
-    # is the channel of the last ACKed recall (``None`` after a VFO or bare
-    # memory select). A front-panel change can silently invalidate both.
+    # is the source of the last ACKed select/recall; ``lastRecalledGroup`` /
+    # ``lastRecalledChannel`` name the slot of the last ACKed recall
+    # (``None`` after a VFO or bare memory select). They go back to ``None``
+    # on a panel change Core can see (MOR-5861).
     lastCommandedSource: str | None = None
+    lastRecalledGroup: int | None = None
     lastRecalledChannel: int | None = None
     # Opaque compatibility only; generic controls must not treat it as truth.
     yaesu: dict[str, int | None] | None = None
