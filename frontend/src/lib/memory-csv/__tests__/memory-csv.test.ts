@@ -57,27 +57,54 @@ const dtcsSimplex = (): MemoryCsvChannel => ({
   dtcsPolarity: 0,
 });
 
+/** The file's cells by column name, for a 1-based data row. */
+function written(csv: string, row = 1): Record<string, string> {
+  const parsed = parseCsvRows(csv, ',');
+  if (!parsed.ok) throw new Error('bad quotes');
+  const [header, ...rows] = parsed.rows.map((item) => item.cells);
+  expect(rows[row - 1]).toHaveLength(header.length);
+  return Object.fromEntries(header.map((column, at) => [column, rows[row - 1][at]]));
+}
+
+/** All 21 columns of the layout, as CHIRP itself writes them. */
 const HEADER =
   'Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,cToneFreq,DtcsCode,' +
   'DtcsPolarity,RxDtcsCode,CrossMode,Mode,TStep,Skip,Power,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE';
 
 describe('exportMemoryCsv', () => {
-  it('writes the canonical CHIRP header and one exact row', () => {
+  it('leaves out the four columns CHIRP refuses when they are blank', () => {
+    const [header, line] = exportMemoryCsv([{ ...dtcsSimplex(), toneCentiHz: 8_850, tsqlCentiHz: 8_850 }]).csv.split('\n');
+    expect(header).toBe(
+      'Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,cToneFreq,DtcsCode,DtcsPolarity,'
+      + 'Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE',
+    );
+    expect(line).toBe('3,North Ridge,433.200000,,0.000000,DTCS,88.5,88.5,023,NN,FM,,,,,,');
+  });
+
+  it('leaves out a tone or DTCS column no channel has a value for, as in the RigPlane list', () => {
+    const header = exportMemoryCsv([simplex()]).csv.split('\n')[0];
+    expect(header).toBe('Location,Name,Frequency,Duplex,Offset,Tone,Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE');
+    const both = exportMemoryCsv([simplex(), repeater()]).csv;
+    expect(both.split('\n')[0]).toContain(',rToneFreq,Mode,');
+    expect(written(both, 1).rToneFreq).toBe('');
+    expect(written(both, 2).rToneFreq).toBe('88.5');
+  });
+
+  it('writes one exact row under its header', () => {
     const result = exportMemoryCsv([repeater()]);
     expect(result.fileNotes).toEqual([]);
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0]).toMatchObject({ row: 0, ok: true, error: null });
     expect(result.rows[0]?.notes).toEqual([]);
     const [header, line] = result.csv.split('\n');
-    expect(header).toBe(HEADER);
-    expect(line?.split(',')).toHaveLength(21);
-    expect(line).toBe('2,Testville RPT,145.600000,-,0.600000,Tone,88.5,,,,,,FM,,,,,,,,');
+    expect(header).toBe('Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE');
+    expect(line).toBe('2,Testville RPT,145.600000,-,0.600000,Tone,88.5,FM,,,,,,');
   });
 
   it('writes a simplex channel with blank duplex, zero offset and blank polarity', () => {
     const result = exportMemoryCsv([simplex()]);
     const line = result.csv.split('\n')[1];
-    expect(line).toBe('1,Testville Call,145.500000,,0.000000,,,,,,,,FM,,,,,,,,');
+    expect(line).toBe('1,Testville Call,145.500000,,0.000000,,FM,,,,,,');
   });
 
   it('skips empty entries with a machine-readable note instead of dropping them silently', () => {
@@ -134,8 +161,8 @@ describe('exportMemoryCsv', () => {
   it.each(['=HYPERLINK("http://x")', '+1', '-1', '@SUM(A1)'])('makes a formula-looking mode inert: %s', (mode) => {
     const imported = importMemoryCsv(`Location,Frequency,Mode\n1,145.5,"${mode.replaceAll('"', '""')}"`).channels[0];
     const result = exportMemoryCsv([imported as MemoryCsvChannel]);
-    const cell = parseCsvRows(result.csv, ',');
-    expect(cell.ok && cell.rows[1].cells[12]).toBe(`'${mode.toUpperCase()}`);
+    const cell = written(result.csv);
+    expect(cell.Mode).toBe(`'${mode.toUpperCase()}`);
     expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([['value-changed', 'Mode']]);
     expect(importMemoryCsv(result.csv).channels[0]?.mode).toBe(mode.toUpperCase());
   });
@@ -155,7 +182,8 @@ describe('exportMemoryCsv', () => {
 
   it('leaves a shift or tone the radio does not report blank and says so (FTX-1)', () => {
     const result = exportMemoryCsv([{ ...repeater(), offsetHz: null, toneCentiHz: null }]);
-    expect(result.csv.split('\n')[1]?.split(',').slice(3, 7)).toEqual(['-', '', 'Tone', '']);
+    expect(written(result.csv)).toMatchObject({ Duplex: '-', Offset: '', Tone: 'Tone' });
+    expect(written(result.csv)).not.toHaveProperty('rToneFreq');
     expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([
       ['value-unknown', 'Offset'],
       ['value-unknown', 'rToneFreq'],
@@ -164,7 +192,7 @@ describe('exportMemoryCsv', () => {
 
   it('blanks an unrepresentable tone mode and reports it', () => {
     const result = exportMemoryCsv([{ ...simplex(), toneMode: 'pr_freq' }]);
-    expect(result.csv.split('\n')[1]?.split(',')[6]).toBe('');
+    expect(written(result.csv).Tone).toBe('');
     expect(result.rows[0]?.notes).toEqual([
       { row: 0, column: 'Tone', field: 'toneMode', code: 'value-dropped', from: 'pr_freq', to: null },
     ]);
@@ -172,9 +200,7 @@ describe('exportMemoryCsv', () => {
 
   it('writes a comment from commentFor and guards it like a name', () => {
     const result = exportMemoryCsv([simplex()], { commentFor: () => '@watch' });
-    const cells = result.csv.split('\n')[1]?.split(',');
-    expect(cells).toHaveLength(21);
-    expect(cells?.[16]).toBe(`'@watch`);
+    expect(written(result.csv).Comment).toBe(`'@watch`);
   });
 
   it('fails a row that has no frequency instead of inventing one', () => {
@@ -189,8 +215,7 @@ describe('exportMemoryCsv', () => {
 
   it('exports a DTCS channel with a zero-padded code and NN polarity', () => {
     const result = exportMemoryCsv([dtcsSimplex()]);
-    const line = result.csv.split('\n')[1];
-    expect(line?.split(',').slice(5, 13)).toEqual(['DTCS', '', '', '023', 'NN', '', '', 'FM']);
+    expect(written(result.csv)).toMatchObject({ Tone: 'DTCS', DtcsCode: '023', DtcsPolarity: 'NN', Mode: 'FM' });
   });
 
   it.each([
@@ -200,7 +225,7 @@ describe('exportMemoryCsv', () => {
     [17, 'RR'],
   ])('writes polarity byte %i as %s with no note', (dtcsPolarity, spelling) => {
     const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
-    expect(result.csv.split('\n')[1]?.split(',')[9]).toBe(spelling);
+    expect(written(result.csv).DtcsPolarity).toBe(spelling);
     expect(result.rows[0]).toMatchObject({ ok: true, error: null });
     expect(result.rows[0]?.notes).toEqual([]);
   });
@@ -209,7 +234,7 @@ describe('exportMemoryCsv', () => {
     'never writes polarity byte %i, which is not one of the four, as NN: the cell is blank and the loss is reported',
     (dtcsPolarity) => {
       const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
-      expect(result.csv.split('\n')[1]?.split(',')[9]).toBe('');
+      expect(written(result.csv).DtcsPolarity ?? '').toBe('');
       expect(result.rows[0]).toMatchObject({ ok: true, error: null });
       expect(result.rows[0]?.notes).toEqual([
         {
@@ -240,6 +265,12 @@ describe('importMemoryCsv', () => {
     '2,Testville RPT,145.600000,-,0.600000,Tone,88.5,,,,,,FM,,,,,,,,',
     '3,North Ridge,433.200000,,0.000000,DTCS,,,023,NN,,,FM,,,,,,,,',
   ].join('\n');
+
+  it('reads the same channels from its own export and from a file with all 21 columns', () => {
+    const channels = importMemoryCsv(canonical).channels;
+    expect(channels).toHaveLength(3);
+    expect(importMemoryCsv(exportMemoryCsv(channels).csv).channels).toEqual(channels);
+  });
 
   it('reads canonical CHIRP rows into channels', () => {
     const result = importMemoryCsv(canonical);
@@ -497,7 +528,7 @@ describe('importMemoryCsv', () => {
       const channel = importMemoryCsv(`Location,Frequency,Mode\n1,7.1,${csv}`).channels[0];
       expect(channel?.mode).toBe(mode);
       const back = exportMemoryCsv([channel as MemoryCsvChannel]);
-      expect(back.csv.split('\n')[1]?.split(',')[12]).toBe(csv.toUpperCase());
+      expect(written(back.csv).Mode).toBe(csv.toUpperCase());
       expect(back.rows[0]?.notes).toEqual([]);
     },
   );
@@ -619,7 +650,7 @@ describe('round trip', () => {
     const exported = exportMemoryCsv(channels);
     expect(exported.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
     expect(exported.rows.flatMap((row) => row.notes)).toEqual([]);
-    expect(exported.csv.split('\n').slice(1).map((line) => line.split(',')[9])).toEqual([
+    expect(channels.map((_, at) => written(exported.csv, at + 1).DtcsPolarity)).toEqual([
       'NN',
       'NR',
       'RN',
