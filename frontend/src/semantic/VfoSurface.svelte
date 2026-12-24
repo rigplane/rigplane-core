@@ -931,6 +931,7 @@
           {...(appearance === 'semantic' ? freq?.attributes ?? {} : {})}
           data-vfo-freq
           data-freq-tunable={!readoutDisabled(vfo)}
+          title={hasDigitReadout(vfo) && !readoutDisabled(vfo) ? controlTooltip('frequencyDigit') : undefined}
           data-display-state={vfo.display?.frequencyHz.state}
           aria-disabled={hasDigitReadout(vfo) && readoutDisabled(vfo) ? 'true' : undefined}
         >

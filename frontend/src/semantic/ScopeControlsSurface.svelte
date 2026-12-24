@@ -113,6 +113,11 @@
   } from '../primitives/control-instruments/control-instrument-renderer.svelte';
   import type { RadioViewModel } from './radio-view-model';
 
+  /** MOR-6159: a row key explains itself with the hint its MORE row shows,
+   *  followed by the reason while it is unavailable. */
+  const scopeRowTooltip = (field: 'mode' | 'span' | 'ref' | 'hold' | 'receiver', reason?: string): string =>
+    [moreText(`${field}.hint`), reason].filter(Boolean).join('\n');
+
   interface ExistingProps {
     view: RadioViewModel;
     onToggleChange?: (field: ScopeToggleField, next: boolean) => void;

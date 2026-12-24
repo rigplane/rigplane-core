@@ -607,6 +607,8 @@
   "core.tooltips.desktop.meterSource": "Changes what the meter shows.",
   "core.tooltips.desktop.supplyVoltage": "Supply voltage at the radio.",
   "core.tooltips.desktop.drainCurrent": "Current drawn by the transmitter's final stage.",
+  "core.tooltips.desktop.holdForSettings": "Hold for its settings.",
+  "core.tooltips.desktop.doubleClickReset": "Double-click returns it to the default.",
   "core.tooltips.desktop.faceKeyUnavailable": "This key does not work in this layout yet.",
   "core.vfo.toggleVfoMemory": "Switch between VFO and memory mode",
   "core.vfo.ops.equalize": "Equalize VFOs",

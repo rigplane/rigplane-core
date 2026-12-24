@@ -607,6 +607,8 @@
   "core.tooltips.desktop.meterSource": "Меняет то, что показывает шкала.",
   "core.tooltips.desktop.supplyVoltage": "Напряжение питания радио.",
   "core.tooltips.desktop.drainCurrent": "Ток выходного каскада передатчика.",
+  "core.tooltips.desktop.holdForSettings": "Удерживайте, чтобы открыть настройки.",
+  "core.tooltips.desktop.doubleClickReset": "Двойной щелчок возвращает исходное значение.",
   "core.tooltips.desktop.faceKeyUnavailable": "В этой раскладке кнопка пока не работает.",
   "core.vfo.toggleVfoMemory": "Переключить между VFO и памятью",
   "core.vfo.ops.equalize": "Уравнять VFO",

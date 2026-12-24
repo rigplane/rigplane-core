@@ -616,6 +616,8 @@
   "core.tooltips.desktop.meterSource": "メーターの表示内容を切り替えます。",
   "core.tooltips.desktop.supplyVoltage": "無線機の電源電圧です。",
   "core.tooltips.desktop.drainCurrent": "送信終段の消費電流です。",
+  "core.tooltips.desktop.holdForSettings": "長押しで設定を開きます。",
+  "core.tooltips.desktop.doubleClickReset": "ダブルクリックで初期値に戻します。",
   "core.tooltips.desktop.faceKeyUnavailable": "このレイアウトではまだ使えないキーです。",
   "core.vfo.toggleVfoMemory": "VFO とメモリーを切り替える",
   "core.band.tx.defaultPermit.unread": "{frequency} での TX:",

@@ -578,7 +578,7 @@
         class:power-unknown={radioPowerOn === null}
         disabled={radioPowerOn === null}
         onclick={handlePowerToggle}
-        title={powerTooltip || undefined}
+        title={powerTooltip || t('core.settings.power.disabledReason')}
         aria-label={radioPowerOn === null ? undefined : powerTooltip}
       >
         <Power size={14} strokeWidth={2} />
@@ -773,20 +773,19 @@
     border: 0;
   }
 
-  .control-btn:hover {
+  .control-btn:hover:not(:disabled) {
     background: var(--v2-bg-card, #252540);
     border-color: var(--v2-accent-cyan, #06b6d4);
     color: var(--v2-text-primary, #fff);
   }
 
-  .control-btn:active {
+  .control-btn:active:not(:disabled) {
     transform: scale(0.95);
   }
 
   .control-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-    pointer-events: none;
   }
 
   .power-toggle-btn {
