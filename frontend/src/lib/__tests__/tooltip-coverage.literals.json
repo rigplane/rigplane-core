@@ -5,12 +5,6 @@
       "reason": "Untranslated tooltip string"
     }
   },
-  "../../components-v2/layout/MobileRadioLayout.svelte": {
-    "Unkey transmitter": {
-      "count": 2,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components-v2/panels/AudioRoutingControl.svelte": {
     "Route MAIN to left channel, SUB to right channel": {
       "count": 1,

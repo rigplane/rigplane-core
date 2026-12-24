@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '$lib/i18n';
   import RnnControl from './RnnControl.svelte';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   /**
@@ -142,16 +143,17 @@
       disabled={!splitKnown}
       indicator="edge-left"
       color={vfoOps.splitActive ? 'yellow' : 'muted'}
+      title={t('core.tooltips.phone.split')}
       onclick={onSplitToggle}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
     >
       SPLIT
     </HardwareButton>
-    <HardwareButton indicator="edge-left" color="cyan" onclick={onSwap}
+    <HardwareButton indicator="edge-left" color="cyan" title={t('core.tooltips.phone.vfoSwap')} onclick={onSwap}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A↔B
     </HardwareButton>
-    <HardwareButton indicator="edge-left" color="cyan" onclick={onEqual}
+    <HardwareButton indicator="edge-left" color="cyan" title={t('core.tooltips.phone.vfoEqualize')} onclick={onEqual}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A=B
     </HardwareButton>
@@ -169,7 +171,7 @@
         {m}
       </HardwareButton>
     {/each}
-    <HardwareButton indicator="edge-left" color="muted" onclick={onModeMore}>
+    <HardwareButton indicator="edge-left" color="muted" title={t('core.tooltips.phone.allModes')} onclick={onModeMore}>
       More…
     </HardwareButton>
   </div>
@@ -181,12 +183,13 @@
         active={filter.currentFilter === idx + 1}
         indicator="edge-left"
         color="cyan"
+        title={t('core.tooltips.phone.filterPreset')}
         onclick={() => onFilterChange(idx + 1)}
       >
         {label}
       </HardwareButton>
     {/each}
-    <HardwareButton indicator="edge-left" color="muted" onclick={onFilterMore}>
+    <HardwareButton indicator="edge-left" color="muted" title={t('core.tooltips.phone.filterSettings')} onclick={onFilterMore}>
       More…
     </HardwareButton>
   </div>
@@ -198,6 +201,8 @@
         active={rxAudio.monitorMode === opt}
         indicator="edge-left"
         color={opt === 'mute' ? 'red' : 'cyan'}
+        title={t(opt === 'local' ? 'core.tooltips.phone.monitorLocal'
+          : opt === 'live' ? 'core.tooltips.phone.monitorLive' : 'core.tooltips.phone.monitorMute')}
         onclick={() => onMonitorModeChange(opt)}
       >
         {opt === 'local' ? 'LOCAL' : opt === 'live' ? 'LIVE' : 'MUTE'}
@@ -209,6 +214,7 @@
   <ValueControl
     {...feedbackIntegratedControl}
     label="AF Level"
+    title={t('core.tooltips.phone.afLevel')}
     binding={afLevelBinding}
     renderer="hbar"
     displayFn={formatAfLevelDisplay}
@@ -224,6 +230,7 @@
       disabled={!nbKnown}
       indicator="edge-left"
       color={dsp.nbActive ? 'green' : 'muted'}
+      title={t('core.tooltips.phone.noiseBlanker')}
       onclick={() => onNbToggle(!dsp.nbActive)}
     >
       NB
@@ -234,6 +241,7 @@
       disabled={!nrKnown}
       indicator="edge-left"
       color={dsp.nrMode > 0 ? 'green' : 'muted'}
+      title={t('core.tooltips.phone.noiseReduction')}
       onclick={() => onNrModeChange(dsp.nrMode > 0 ? 0 : 1)}
     >
       NR
@@ -244,6 +252,7 @@
       disabled={!notchKnown}
       indicator="edge-left"
       color={dsp.notchMode !== 'off' ? 'green' : 'muted'}
+      title={t('core.tooltips.phone.autoNotch')}
       onclick={() => onNotchModeChange(dsp.notchMode !== 'off' ? 'off' : 'auto')}
     >
       NOTCH

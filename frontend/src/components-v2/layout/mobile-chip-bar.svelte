@@ -5,7 +5,7 @@
    */
   import { t } from '$lib/i18n';
 
-  type ChipItem = { id: string; label: string };
+  type ChipItem = { id: string; label: string; title: string };
 
   interface Props {
     chips: ChipItem[];
@@ -25,6 +25,7 @@
       class:m-chip-active={chip.id === activeId}
       aria-selected={chip.id === activeId}
       aria-controls="m-chip-panel-{chip.id}"
+      title={chip.title}
       onclick={() => onSelect(chip.id)}
     >
       {chip.label}

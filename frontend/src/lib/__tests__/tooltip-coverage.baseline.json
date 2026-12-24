@@ -37,12 +37,6 @@
       "reason": "Transmit-timeout status control without tooltip"
     }
   },
-  "../../components-v2/controls/PttFab.svelte": {
-    "button aria-label={mode === 'latched' ? 'Release TX lock' : 'Push to talk'}": {
-      "count": 1,
-      "reason": "Push-to-talk button without tooltip"
-    }
-  },
   "../../components-v2/controls/RxAudioRestoreStatus.svelte": {
     "button {t('core.statusbar.audio.retry')}": {
       "count": 1,
@@ -59,100 +53,6 @@
     "button onclick={() => { activeTab = tab.id; }}": {
       "count": 1,
       "reason": "Navigation tab without tooltip"
-    }
-  },
-  "../../components-v2/layout/MobileRadioLayout.svelte": {
-    "ScopeFlatKey label=\"AVG\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "ScopeFlatKey label=\"BANDS\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "ScopeFlatKey label=\"PEAK\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "ScopeFlatKey label=\"SMTH\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "ScopeFlatKey label=\"VIEW\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "ValueControl label=\"RF Power\"": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button ATU": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button aria-label={t('core.mobile.setupButton')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button aria-label={t('core.mobile.tune.downFast')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button aria-label={t('core.mobile.tune.downStep')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button aria-label={t('core.mobile.tune.upFast')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button aria-label={t('core.mobile.tune.upStep')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button onclick={() => (powerModalOpen = true)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button onclick={() => (txSettingsOpen = true)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button onclick={() => tuneBy(-1)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button onclick={() => tuneBy(1)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {formatStep(s)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {formatStep(step)}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {formatStep(tuningStep)}": {
-      "count": 2,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {powerLabel}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {receiverLabel('MAIN')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "button {receiverLabel('SUB')}": {
-      "count": 1,
-      "reason": "Mobile radio control without tooltip"
-    },
-    "div aria-label={t('core.mobile.closeStepPicker')}": {
-      "count": 2,
-      "reason": "Click-through backdrop without tooltip"
     }
   },
   "../../components-v2/layout/RadioLayout.svelte": {
@@ -193,12 +93,6 @@
     "button onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)}": {
       "count": 1,
       "reason": "Now-playing toggle without tooltip"
-    }
-  },
-  "../../components-v2/layout/mobile-chip-bar.svelte": {
-    "button {chip.label}": {
-      "count": 1,
-      "reason": "Navigation chip without tooltip"
     }
   },
   "../../components-v2/panels/AgcPanel.svelte": {
@@ -253,20 +147,6 @@
       "reason": "CW control without tooltip"
     }
   },
-  "../../components-v2/panels/DockMeterPanel.svelte": {
-    "button Po": {
-      "count": 1,
-      "reason": "Meter source key without tooltip"
-    },
-    "button S": {
-      "count": 1,
-      "reason": "Meter source key without tooltip"
-    },
-    "button SWR": {
-      "count": 1,
-      "reason": "Meter source key without tooltip"
-    }
-  },
   "../../components-v2/panels/DspPanel.svelte": {
     "HardwareButton MID": {
       "count": 1,
@@ -315,48 +195,6 @@
     "button aria-label=\"Close DSP settings\"": {
       "count": 1,
       "reason": "Click-through backdrop without tooltip"
-    }
-  },
-  "../../components-v2/panels/EssentialsPanel.svelte": {
-    "HardwareButton A=B": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton A↔B": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton More…": {
-      "count": 2,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton NB": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton NOTCH": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton NR": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton SPLIT": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton {label}": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "HardwareButton {opt === 'local' ? 'LOCAL' : opt === 'live' ? 'LIVE' : 'MUTE'}": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
-    },
-    "ValueControl label=\"AF Level\"": {
-      "count": 1,
-      "reason": "Essentials control without tooltip"
     }
   },
   "../../components-v2/panels/FilterPanel.svelte": {
