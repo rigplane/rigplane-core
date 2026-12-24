@@ -13,7 +13,8 @@ import pytest
 from _caps import FULL_ICOM_CAPS
 from test_radio import MockTransport
 
-from rigplane.commands import CONTROLLER_ADDR
+from _helpers import wrap_civ_in_udp
+from rigplane.commands import CONTROLLER_ADDR, build_cmd29_frame
 from rigplane.core.acquisition_scheduler import (
     AcquisitionPriority,
     AcquisitionScheduler,
@@ -7617,3 +7618,157 @@ async def test_stale_state_cached_read_refusal_logged_once(
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
+
+
+# ---------------------------------------------------------------------------
+# MOR-6498: AF / RF / SQL addressed to SUB must act on SUB
+# ---------------------------------------------------------------------------
+#
+# On the built-in (non-Yaesu) path the write only forwarded the resolved
+# receiver for NB / NR, so ``L VFOB AF 0.5`` answered success and moved MAIN.
+# AF / RF / SQL are per-receiver on dual-RX Icoms — the shipped IC-7610
+# profile declares a cmd29 route for 0x14 0x01/0x02/0x03 while MICGAIN,
+# COMP and MONITOR_GAIN are deliberately global — so they follow the named
+# receiver on read and on write, through the same receiver= mechanism NB /
+# NR already use. Real ``IcomRadio`` over ``MockTransport``: the tests pin
+# the exact CI-V bytes for VFOA and VFOB, no sleeps anywhere.
+
+
+_LEVEL_SUB_BY_NAME = {"AF": 0x01, "RF": 0x02, "SQL": 0x03}
+
+
+def _bcd_level(value: int) -> bytes:
+    """Pack a 0-255 level as two BCD bytes, like the radio wire format."""
+    text = f"{value:04d}"
+    return bytes(
+        [
+            (int(text[0]) << 4) | int(text[1]),
+            (int(text[2]) << 4) | int(text[3]),
+        ]
+    )
+
+
+def _dual_rx_level_radio() -> tuple[IcomRadio, MockTransport]:
+    """A real IC-7610 radio on a silent mock transport (MOR-6498).
+
+    ``timeout=2.0`` is the production default cap: reads resolve as soon as
+    the queued reply is processed, and no assertion depends on a delay.
+    """
+    transport = MockTransport()
+    radio = IcomRadio("192.168.1.100", timeout=2.0, model="IC-7610")
+    radio._civ_transport = transport  # type: ignore[attr-defined]
+    radio._ctrl_transport = transport  # type: ignore[attr-defined]
+    fake_connected(radio)
+    return radio, transport
+
+
+def _level_reply(radio: IcomRadio, sub: int, value: int, receiver: int) -> bytes:
+    """A cmd29-wrapped 0x14 level answer from the radio's own address."""
+    civ = build_cmd29_frame(
+        CONTROLLER_ADDR,
+        radio._radio_addr,  # type: ignore[attr-defined]
+        0x14,
+        sub=sub,
+        data=_bcd_level(value),
+        receiver=receiver,
+    )
+    return wrap_civ_in_udp(civ)
+
+
+class TestSubReceiverAfRfSql:
+    """AF / RF / SQL follow the named receiver on the IC-7610 (MOR-6498)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
+    async def test_set_level_vfob_sends_sub_frame(
+        self, level: str, sub: int
+    ) -> None:
+        radio, transport = _dual_rx_level_radio()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(
+                _vfo_set_cmd("set_level", "VFOB", level, "0.5")
+            )
+            assert resp.ok
+            # round(0.5 * 255) == 128 -> BCD 01 28, cmd29 receiver byte 01.
+            expected = bytes.fromhex(
+                f"fefe98e0290114{sub:02x}0128fd"
+            )
+            assert bytes(transport.sent_packets[-1]).endswith(expected)
+        finally:
+            radio._connected = False  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
+    async def test_set_level_vfoa_sends_main_frame(
+        self, level: str, sub: int
+    ) -> None:
+        radio, transport = _dual_rx_level_radio()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(
+                _vfo_set_cmd("set_level", "VFOA", level, "0.5")
+            )
+            assert resp.ok
+            expected = bytes.fromhex(
+                f"fefe98e0290014{sub:02x}0128fd"
+            )
+            assert bytes(transport.sent_packets[-1]).endswith(expected)
+        finally:
+            radio._connected = False  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
+    async def test_get_level_vfob_reads_sub(
+        self, level: str, sub: int
+    ) -> None:
+        radio, transport = _dual_rx_level_radio()
+        try:
+            transport.queue_response(_level_reply(radio, sub, 100, receiver=1))
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(_vfo_get_cmd("get_level", "VFOB", level))
+            assert resp.ok
+            assert resp.values == [f"{100 / 255.0:.6f}"]
+            expected = bytes.fromhex(f"fefe98e0290114{sub:02x}fd")
+            assert bytes(transport.sent_packets[-1]).endswith(expected)
+        finally:
+            radio._connected = False  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
+    async def test_get_level_vfoa_reads_main(
+        self, level: str, sub: int
+    ) -> None:
+        radio, transport = _dual_rx_level_radio()
+        try:
+            transport.queue_response(_level_reply(radio, sub, 200, receiver=0))
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(_vfo_get_cmd("get_level", "VFOA", level))
+            assert resp.ok
+            assert resp.values == [f"{200 / 255.0:.6f}"]
+            expected = bytes.fromhex(f"fefe98e0290014{sub:02x}fd")
+            assert bytes(transport.sent_packets[-1]).endswith(expected)
+        finally:
+            radio._connected = False  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    async def test_set_level_vfob_single_rx_refuses_without_wire(self) -> None:
+        """VFOB on the single-receiver IC-7300 errors and sends nothing.
+
+        The refusal predates this change; the point is the write never
+        silently lands on MAIN.
+        """
+        transport = MockTransport()
+        radio = IcomRadio("192.168.1.100", timeout=2.0, model="IC-7300")
+        radio._civ_transport = transport  # type: ignore[attr-defined]
+        radio._ctrl_transport = transport  # type: ignore[attr-defined]
+        fake_connected(radio)
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(
+                _vfo_set_cmd("set_level", "VFOB", "AF", "0.5")
+            )
+            assert resp.error == HamlibError.EVFO
+            assert transport.sent_packets == []
+        finally:
+            radio._connected = False  # type: ignore[attr-defined]

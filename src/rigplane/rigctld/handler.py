@@ -2962,9 +2962,10 @@ class RigctldHandler:
         # Simple 0-255 → 0.0-1.0 float levels
         if level in _GET_LEVEL_FLOAT:
             method = getattr(self._radio, _GET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms — pass receiver=
-            # when targeting SUB. Other levels are radio-global.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes) — pass receiver= when targeting SUB.
+            # COMP / MICGAIN / MONITOR_GAIN stay radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 raw = await method(receiver=receiver)
             else:
                 raw = await method()
@@ -3133,8 +3134,10 @@ class RigctldHandler:
         if level in _SET_LEVEL_FLOAT:
             raw = max(0, min(255, round(value * 255)))
             method = getattr(self._radio, _SET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes). COMP / MICGAIN / MONITOR_GAIN stay
+            # radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 await method(raw, receiver=receiver)
             else:
                 await method(raw)
