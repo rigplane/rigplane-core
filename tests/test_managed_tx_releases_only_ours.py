@@ -1,0 +1,310 @@
+"""MOR-6200: Core releases by itself only a transmission of its own.
+
+Every place that ends a transmission without being asked is driven twice, on
+two rig profiles: with our key on (PTT-off is written) and with the operator
+keying the radio at its front panel (nothing is written). The foreign rows are
+strict xfails: they reproduce what Core does today, and the fix has to remove
+the mark. The other rows guard our own release and must never turn red.
+
+``tests/integration/test_leaves_foreign_tx.py`` covers a dropped LAN link and
+the audio socket over the full web stack. A radio keyed when the process
+starts is ``tests/test_mor4186_startup_unkey.py``.
+
+FAKE RADIOS ONLY: the LAN simulator and the FTX-1 wire fake.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from _perf_helpers import fast_connect
+from test_managed_tx_web_projection import _GatePort
+from test_mor4186_startup_unkey import _YaesuStartupFake
+from test_web_controller import remote
+
+from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
+from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
+from rigplane.runtime.managed_tx_state import ManagedTxOutcome, ReleaseGivenUp
+from rigplane.runtime.radio import IcomRadio
+from rigplane.web.server import WebConfig, WebServer
+from rigplane_testkit.icom import MockIcomRadio
+
+
+class _ForeignTxCut(AssertionError):
+    """PTT-off was written under the operator's transmission.
+
+    The only failure an xfail row expects: a setup step that fails stays red.
+    """
+
+
+class _Ftx1(_YaesuStartupFake):
+    """The FTX-1 fake, able to ignore PTT-off as a stuck transmitter does."""
+
+    ignore_off = False
+
+    async def _write(self, command: str, **params: object) -> None:
+        before = self.ptt_token
+        await super()._write(command, **params)  # type: ignore[arg-type]
+        if command == "set_ptt" and params["state"] == "0" and self.ignore_off:
+            self.ptt_token = before
+
+
+@dataclass
+class _Rig:
+    composition: ManagedTxComposition
+    store: StateStore
+    #: Keys the radio with no command of ours: front panel, or its own keyer.
+    key_at_radio: Callable[[], None]
+    transmitting: Callable[[], bool]
+    offs: Callable[[], int]
+
+
+@pytest.fixture(params=["FTX-1", "IC-7610"])
+async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_Rig]:
+    store = StateStore()
+    store.begin_provider_generation()
+    config_path = tmp_path / "tx.json"
+    if request.param == "FTX-1":
+        fake = _Ftx1()
+        composition = ManagedTxComposition(fake, config_path=config_path)
+        await composition.transport_ready(fake)
+        await composition.bind_state_store(store)
+        yield _Rig(
+            composition,
+            store,
+            lambda: setattr(fake, "ptt_token", "1"),
+            lambda: fake.ptt_token == "1",
+            lambda: fake.set_ptt_writes.count("0"),
+        )
+        await composition.shutdown(asyncio.Event())
+        return
+    sim = MockIcomRadio(stateful_ptt=True)
+    await sim.start()
+    radio = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+    composition = ManagedTxComposition(radio, config_path=config_path)
+    install_managed_tx_composition(radio, composition)
+    try:
+        with fast_connect():
+            await radio.connect()
+        await composition.bind_state_store(store)
+        yield _Rig(
+            composition,
+            store,
+            lambda: sim._set_simulated_ptt(True, wire_set=False),  # noqa: SLF001
+            lambda: sim.ptt_on,
+            lambda: sum(1 for _, on in sim.ptt_set_writes if not on),
+        )
+    finally:
+        await composition.shutdown(asyncio.Event())
+        await radio.disconnect()
+        await sim.stop()
+
+
+async def _disconnect(rig: _Rig) -> None:
+    """The one step every backend's disconnect runs before it closes the port."""
+    await rig.composition.release_command_path(
+        rig.composition.command_path_identity, 5.0, eligible=True
+    )
+
+
+async def _quit(rig: _Rig) -> None:
+    await rig.composition.shutdown(asyncio.Event())
+
+
+async def _reconnect(rig: _Rig) -> None:
+    """The link died without a word and a new session is up."""
+    before = rig.composition.authority.snapshot_nowait().provider_generation
+    rig.store.begin_provider_generation()
+    await rig.composition.transport_ready(object())
+    after = rig.composition.authority.snapshot_nowait().provider_generation
+    assert after is not None and after != before
+
+
+_AUTOMATIC = pytest.mark.parametrize(
+    "act",
+    [
+        pytest.param(_disconnect, id="disconnect"),
+        pytest.param(_quit, id="quit"),
+        pytest.param(_reconnect, id="reconnect"),
+    ],
+)
+_Act = Callable[[_Rig], Awaitable[None]]
+_TODAY = pytest.mark.xfail(
+    strict=True, raises=_ForeignTxCut, reason="MOR-6200: Core releases it today"
+)
+
+
+def _expect_left_alone(rig: _Rig, offs_before: int) -> None:
+    if rig.offs() != offs_before or not rig.transmitting():
+        raise _ForeignTxCut("PTT-off written under the operator's transmission")
+
+
+def _expect_released(rig: _Rig, offs_before: int) -> None:
+    assert rig.offs() > offs_before
+    assert not rig.transmitting()
+
+
+@_TODAY
+@_AUTOMATIC
+async def test_foreign_transmission_is_left_alone(rig: _Rig, act: _Act) -> None:
+    rig.key_at_radio()
+    before = rig.offs()
+    await act(rig)
+    _expect_left_alone(rig, before)
+
+
+@_AUTOMATIC
+async def test_our_own_key_is_released(rig: _Rig, act: _Act) -> None:
+    outcome = await rig.composition.authority.ptt_down("client")
+    assert outcome is ManagedTxOutcome.ACCEPTED
+    assert rig.transmitting()
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+@_AUTOMATIC
+async def test_our_latched_transmit_is_released(rig: _Rig, act: _Act) -> None:
+    outcome = await rig.composition.authority.transmit_on()
+    assert outcome is ManagedTxOutcome.ACCEPTED
+    assert rig.transmitting()
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+@_AUTOMATIC
+async def test_radio_still_playing_our_cw_or_tune_is_released(
+    rig: _Rig, act: _Act
+) -> None:
+    """CW text and tune go through this runner; the radio then keys itself.
+
+    No PTT intent ever shows them, and the command is long written when the
+    link goes.
+    """
+
+    async def send(is_current: Callable[[], bool]) -> None:
+        assert is_current()
+        rig.key_at_radio()
+
+    await rig.composition.local_tx_work_runner.run(send)
+    assert rig.transmitting()
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+@pytest.mark.parametrize("rig", ["FTX-1"], indirect=True)
+@_AUTOMATIC
+async def test_key_whose_release_was_given_up_is_released(rig: _Rig, act: _Act) -> None:
+    """Core stopped repeating an unconfirmed PTT-off: the key may still be ours."""
+    authority = rig.composition.authority
+    fake = rig.composition._actuator  # noqa: SLF001
+    assert isinstance(fake, _Ftx1)
+    assert await authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+    fake.ignore_off = True
+    await authority.ptt_up("client")
+    assert rig.transmitting()
+    async with authority._lock:  # noqa: SLF001 -- the scheduler's own step
+        given_up = authority._reduce_locked(ReleaseGivenUp())  # noqa: SLF001
+    assert given_up.outcome is ManagedTxOutcome.APPLIED
+    assert not given_up.state.release_required
+    fake.ignore_off = False
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+async def _remote_station(rig: _Rig) -> tuple[WebServer, str, object]:
+    """A real web server in remote mode over this rig's authority."""
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    server._production_managed_tx_port = _GatePort(rig.composition.authority)
+    server._controller_installed = True
+    server._controller_enforcement_ready = True
+    store = server.command_state_store
+    store.apply_current(
+        Observation(
+            path=OBSERVED_PTT_PATH,
+            value=ObservedPtt.OFF,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=store._freshness_clock.now(),  # noqa: SLF001
+            max_age=60,
+        )
+    )
+    key, primary = await remote(server)
+    return server, key, primary
+
+
+async def _end_session(server: WebServer, _key: str) -> None:
+    server._controller.disconnect_control("native")  # noqa: SLF001
+    await server._controller.settle()  # noqa: SLF001
+
+
+async def _stop_remote_audio(server: WebServer, key: str) -> None:
+    controller = server._controller  # noqa: SLF001
+    ticket, source = controller.attach(key, "auxiliary", "audio"), object()
+    controller.claim_audio(ticket, source)
+    await server._controller_audio_loss(ticket, source)  # noqa: SLF001
+    assert controller.release_audio(ticket, source)
+
+
+_REMOTE = pytest.mark.parametrize(
+    "act",
+    [
+        pytest.param(_end_session, id="session-end"),
+        pytest.param(_stop_remote_audio, id="audio-stop"),
+    ],
+)
+_RemoteAct = Callable[[WebServer, str], Awaitable[None]]
+
+
+async def _close(server: WebServer) -> None:
+    server._controller.revoke()  # noqa: SLF001
+    await server._controller.settle()  # noqa: SLF001
+
+
+@_TODAY
+@_REMOTE
+async def test_remote_end_leaves_a_foreign_transmission_alone(
+    rig: _Rig, act: _RemoteAct
+) -> None:
+    server, key, _primary = await _remote_station(rig)
+    rig.key_at_radio()
+    before = rig.offs()
+    try:
+        await act(server, key)
+        _expect_left_alone(rig, before)
+    finally:
+        await _close(server)
+
+
+@_REMOTE
+async def test_remote_end_releases_the_sessions_own_key(
+    rig: _Rig, act: _RemoteAct
+) -> None:
+    server, key, primary = await _remote_station(rig)
+    try:
+        with server._controller.bind(primary):  # noqa: SLF001
+            outcome = await rig.composition.authority.ptt_down("native")
+        assert outcome is ManagedTxOutcome.ACCEPTED
+        assert rig.transmitting()
+        before = rig.offs()
+        await act(server, key)
+        _expect_released(rig, before)
+    finally:
+        await _close(server)
