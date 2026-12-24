@@ -435,6 +435,7 @@
   "core.toast.unknown": "問題が発生しました。しばらくしてから再試行してください。",
   "core.memory.open": "メモリー",
   "core.memory.returnToVfo": "VFO に戻る",
+  "core.memory.selectedByRigPlane": "RigPlane で選択しました。この無線機はメモリーモードを通知しません。",
   "core.memory.window.allChannels": "すべてのチャンネル",
   "core.memory.window.channelEmpty": "空き",
   "core.memory.window.clear": "クリア",

@@ -408,6 +408,7 @@
   "core.toast.unknown": "Что-то пошло не так. Попробуйте позже.",
   "core.memory.open": "Память",
   "core.memory.returnToVfo": "Вернуться к VFO",
+  "core.memory.selectedByRigPlane": "Выбрано в RigPlane. Это радио не сообщает, что оно в режиме памяти.",
   "core.memory.window.allChannels": "Все каналы",
   "core.memory.window.channelEmpty": "Пусто",
   "core.memory.window.clear": "Очистить",
