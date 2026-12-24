@@ -2044,7 +2044,7 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
       return true;
     case 'cycle_data_mode': {
       const count = context.caps.dataModeCount;
-      if (keyboardReceiverField(context, 'dataMode') && typeof count === 'number' && Number.isSafeInteger(count) && count > 0
+      if (has('data_mode') && keyboardReceiverField(context, 'dataMode') && typeof count === 'number' && Number.isSafeInteger(count) && count > 0
         && typeof rx?.dataMode === 'number' && Number.isSafeInteger(rx.dataMode)
         && rx.dataMode >= 0 && rx.dataMode < count) {
         makeModeHandlers().onDataModeChange((rx.dataMode + 1) % count);

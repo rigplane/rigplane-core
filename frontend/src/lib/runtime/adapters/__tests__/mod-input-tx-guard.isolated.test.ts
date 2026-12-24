@@ -377,7 +377,8 @@ describe('one-click Set LAN (MOR-617)', () => {
 describe('a radio that numbers its inputs differently (Xiegu G7250)', () => {
   const warn = (source: number): void => {
     setCapabilities({
-      capabilities: ['data_mode'],
+      // Over LAN this radio offers its inputs but not DATA.
+      capabilities: ['mod_input_routing'],
       dataModeCount: 1,
       dataModeInputs: [{ value: 0, label: 'MIC' }, { value: 3, label: 'LAN' }],
       audioTx: true,

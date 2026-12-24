@@ -44,6 +44,17 @@ export function requiredLanSource(
   return caps?.audioTxRoute === 'lan' ? caps.audioTxRequiredModInputSource ?? null : null;
 }
 
+/**
+ * Whether the radio's MOD inputs can be read and set on this link. The server
+ * drops `mod_input_routing` on a link that refuses them and publishes no
+ * inputs there; DATA itself may be missing on a link that has them (the G7250
+ * over LAN).
+ */
+export function modInputsOffered(caps: Pick<Capabilities, 'capabilities'> | null): boolean {
+  const tags = caps?.capabilities ?? [];
+  return tags.includes('data_mode') || tags.includes('mod_input_routing');
+}
+
 /** camelCase `ServerState` keys of the four DATA-group sources. */
 export type ModInputStateKey =
   | 'dataOffModInput'
