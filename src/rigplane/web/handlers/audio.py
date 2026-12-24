@@ -2728,6 +2728,7 @@ class AudioHandler:
         | None = None,
         managed_tx_authority: ManagedTxAuthority | None = None,
         server: Any = None,
+        on_rx_start: Callable[[str | None], Awaitable[None]] | None = None,
     ) -> None:
         self._ws = ws
         self._radio = radio
@@ -2740,6 +2741,7 @@ class AudioHandler:
         self._controller_audio_loss = controller_audio_loss
         self._controller_track_stop = controller_track_stop
         self._managed_tx_authority = managed_tx_authority
+        self._on_rx_start = on_rx_start
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
@@ -2890,9 +2892,12 @@ class AudioHandler:
                 if suppression is None:
                     await self._send_rx_noise_suppression_type_error(msg)
                     return
+                identity = _parse_client_identity(msg)
+                if self._on_rx_start is not None:
+                    await self._on_rx_start(identity)
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
-                    identity=_parse_client_identity(msg),
+                    identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
                     listening_focus=_parse_listening_focus(msg) or "both",

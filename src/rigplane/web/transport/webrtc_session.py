@@ -46,6 +46,8 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
 from ...runtime.controller_authority import ControllerError  # noqa: TID251
@@ -93,6 +95,7 @@ _INSTALL_HINT: Final = "WebRTC backend unavailable; install rigplane[webrtc]."
 # A data channel that never sends its attach frame is closed after this;
 # a split kind's half whose partner never arrives is closed after it too.
 _ATTACH_TIMEOUT_S: Final = 5.0
+_AUDIO_SUPERSESSION_TIMEOUT_S: Final = 5.0
 
 # How often a scope/audio attach that arrived before its session's
 # control attach is re-checked (K5: held, never closed, until control
@@ -102,6 +105,14 @@ _EARLY_ATTACH_RECHECK_S: Final = 0.05
 
 class WebRtcSessionError(RuntimeError):
     """Raised when a session operation fails (bad SDP, unknown session)."""
+
+
+@dataclass
+class _AudioAttachment:
+    task: asyncio.Task[None]
+    # None until RX starts; then whether that start carried a ``client_id``.
+    rx_named: bool | None = None
+    superseded: bool = False
 
 
 class _Session:
@@ -145,11 +156,44 @@ class _Session:
         # peer's audio sender even when it holds no controller owner
         # (remote mode mints ownerless tickets, leaving the owner sets
         # empty and the fence with no session to end).
-        self.audio_conns: set[WebRtcDataChannelConnection] = set()
+        self.audio_attachments: dict[WebRtcDataChannelConnection, _AudioAttachment] = {}
         self.primary_controls: set[WebRtcDataChannelConnection] = set()
         # The split-kind half (scope/audio) waiting for its partner, at most
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
+
+    async def start_audio_rx(
+        self, conn: WebRtcDataChannelConnection, identity: str | None
+    ) -> None:
+        """Retire this peer's earlier RX attachments in the same consumer slot.
+
+        A peer has two slots: RX starts that carry a ``client_id`` (the
+        browser window) and RX starts that carry none (the companion's audio
+        bridge). The id's value is not compared: a reloaded window sends a new
+        one, and its earlier attachment may still hold the TX audio claim.
+        """
+        current = self.audio_attachments[conn]
+        # An aborted channel can still have a queued RX start to read.
+        if current.superseded:
+            raise EOFError("audio attachment superseded")
+        named = identity is not None
+        current.rx_named = named
+        retiring: list[asyncio.Task[None]] = []
+        for old_conn, old in self.audio_attachments.items():
+            if old_conn is conn or old.rx_named is not named:
+                continue
+            # Include attachments already retiring: an overlapping restart
+            # must wait for the earlier TX claim too.
+            retiring.append(old.task)
+            if not old.superseded:
+                old.superseded = True
+                old_conn.abort()
+        if retiring:
+            # Let normal teardown release the RX subscription and TX claim
+            # before this reader handles a queued TX start.
+            await asyncio.wait(retiring, timeout=_AUDIO_SUPERSESSION_TIMEOUT_S)
+        if current.superseded:
+            raise EOFError("audio attachment superseded")
 
     async def close(
         self, reason: WebRtcSessionEndReason = WebRtcSessionEndReason.CLOSE_REQUESTED
@@ -499,7 +543,7 @@ class WebRtcSessionManager:
                 server._controller._end_session(owner, reason="peer_closed")  # noqa: SLF001
             except Exception:
                 logger.debug("webrtc: fence failed", exc_info=True)
-        for conn in tuple(session.audio_conns):
+        for conn in tuple(session.audio_attachments):
             try:
                 conn.abort()
             except Exception:
@@ -513,10 +557,10 @@ class WebRtcSessionManager:
         A ``control``/``api`` channel is served alone. A split kind's half
         (``scope``/``audio`` binary, or its ``*-text`` companion) is paired
         with the other half of its kind, whatever order they arrive in; the
-        pair becomes ONE connection. A client opens one pair per kind at a
-        time, so at most one half waits per (kind, carriage): a second
-        simultaneous half of the same key is closed at once. The half that
-        arrives first is wrapped immediately, so every frame it receives
+        pair becomes ONE connection. At most one half waits per
+        (kind, carriage): a second simultaneous half of the same key is
+        closed at once. The half that arrives first is wrapped immediately,
+        so every frame it receives
         before its partner (the attach frame included) is kept. A half
         whose partner does not arrive within the attach bound is closed,
         and so is a channel whose label is outside the channel set.
@@ -686,18 +730,12 @@ class WebRtcSessionManager:
             conn.serving = True  # past the attach: the handler reads freely
             attachment_owners: set[str] = set()
             session.controller_owners[conn] = attachment_owners
+            on_rx_start = None
             if kind == "audio":
-                session.audio_conns.add(conn)
-                # MOR-4676: one audio pair per peer — a newly served audio
-                # attachment supersedes a silently stale one (its lossy
-                # channels died without a close event while control stayed
-                # up, so no other teardown ends it). Aborting the stale
-                # conn runs its normal exit path (sender cancelled,
-                # unsubscribe, unregister) through the single session
-                # teardown; the live peer sees the close and re-attaches.
-                for old in tuple(session.audio_conns):
-                    if old is not conn:
-                        old.abort()
+                task = asyncio.current_task()
+                assert task is not None
+                session.audio_attachments[conn] = _AudioAttachment(task)
+                on_rx_start = partial(session.start_audio_rx, conn)
             if kind == "control" and params.controller_role == "primary":
                 session.primary_controls.add(conn)
             try:
@@ -708,6 +746,7 @@ class WebRtcSessionManager:
                     (session_id, 0),
                     transport="datachannel",
                     track_owners=attachment_owners,
+                    on_rx_start=on_rx_start,
                 )
             except ControllerError as exc:
                 if (
@@ -734,6 +773,6 @@ class WebRtcSessionManager:
                         await conn.close(1008, "refused")
             finally:
                 session.primary_controls.discard(conn)
-                session.audio_conns.discard(conn)
+                session.audio_attachments.pop(conn, None)
                 del session.controller_owners[conn]
             return
