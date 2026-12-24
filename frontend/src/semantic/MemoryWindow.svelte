@@ -74,6 +74,8 @@
     onTune: (frequencyHz: number, mode: string) => boolean;
     /** The radio's modes, offered when a local channel is edited (MOR-6204). */
     modes?: readonly string[];
+    /** MOR-6388: message key of why no channel can be tuned now; null = it can. */
+    tuneBlockedReason?: string | null;
   }
 
   export interface MemoryWindowProps {
@@ -180,6 +182,7 @@
     retrySlot = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   });
 
   // MOR-6205: the wiring's identity is finer than the layout above (it
@@ -196,6 +199,7 @@
     retrySlot = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   });
 
   // The local catalogue lives in the browser under the shared storage key;
@@ -475,6 +479,12 @@
       : radioActions?.blockedReason ? t(radioActions.blockedReason) : undefined,
   );
 
+  /** MOR-6388: why the shown place cannot tune; every tune path reads this. */
+  let tuneBlockedReason = $derived(
+    place === 'radio' ? radioDisabledReason
+      : local.tuneBlockedReason ? t(local.tuneBlockedReason) : undefined,
+  );
+
   // MOR-6204: a view-only list (a lost connection, or a profile that cannot
   // recall) never pairs "click to tune" with "read only" in the footer —
   // the tune hints only show when a click can actually tune.
@@ -482,8 +492,8 @@
     place === 'radio' && radio !== null && book?.status === 'ready' && (!book.recall || !radio.live),
   );
   let tuneHints = $derived(
-    place !== 'radio'
-      || (radio !== null && radioDisabledReason === undefined && (book === undefined || book.status !== 'ready' || book.recall)),
+    tuneBlockedReason === undefined && (place !== 'radio'
+      || radio !== null && (book === undefined || book.status !== 'ready' || book.recall)),
   );
 
   // MOR-6318: on a band-addressed radio (IC-9700) the groups ARE its bands.
@@ -507,6 +517,7 @@
     storeDialog = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   }
 
   function handleSort(column: MemoryColumnId): void {
@@ -524,18 +535,32 @@
     if (groupFilter !== 'all') radio?.book.prioritize(groupFilter);
   }
 
+  /** MOR-6388: why the last tune request sent nothing; null once one is sent. */
+  let tuneNotice = $state<string | null>(null);
+  $effect(() => {
+    void tuneBlockedReason; // the reason came, went or changed: the old notice is out of date
+    tuneNotice = null;
+  });
+
+  /** Every tune request of the window ends here: sent, or said why not. */
+  function requestTune(slot: string, send: () => boolean): boolean {
+    const sent = tuneBlockedReason === undefined && send();
+    tuneNotice = sent ? null : tuneBlockedReason ?? t('core.memory.window.tuneNotSent', { slot });
+    return sent;
+  }
+
   function tune(row: MemoryRow): void {
     if (!row.tunable) return;
     if (place === 'radio') {
-      // A view-only book (its connection lost) never recalls.
-      if (radio?.live && radioDisabledReason === undefined) radio.onTune(row.group, row.channel);
-    } else if (row.frequencyHz !== null) {
-      local.onTune(row.frequencyHz, row.mode);
+      requestTune(slotLabel(row.group, row.channel), () => radio?.onTune(row.group, row.channel) ?? false);
+    } else {
+      requestTune(slotLabel(null, row.channel),
+        () => row.frequencyHz !== null && local.onTune(row.frequencyHz, row.mode));
     }
   }
 
   function tuneNumber(channel: number): boolean {
-    return radio?.live === true && radioDisabledReason === undefined && radio.onTuneNumber(channel);
+    return requestTune(slotLabel(null, channel), () => radio?.onTuneNumber(channel) ?? false);
   }
 
   // ── MOR-6205: Store into the radio / Clear a channel ──
@@ -1283,6 +1308,10 @@
     <p class="mw-write-notice" role="status" data-testid="mw-write-notice">{writeNotice}</p>
   {/if}
 
+  {#if tuneNotice !== null}
+    <p class="mw-write-notice" role="status" data-testid="mw-tune-notice">{tuneNotice}</p>
+  {/if}
+
   {#if numberGrid && radio?.numberSelect}
     <MemoryNumberGrid
       first={radio.numberSelect.first}
@@ -1388,7 +1417,7 @@
               {groupHeading}
               onSort={handleSort}
               onTune={tune}
-              tuneDisabledReason={place === 'radio' ? radioDisabledReason : undefined}
+              tuneDisabledReason={tuneBlockedReason}
               onEdit={place === 'local' ? openLocalEdit : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
               onClear={showClearRow ? openClearRow : undefined}
