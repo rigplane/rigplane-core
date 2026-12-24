@@ -12,7 +12,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Mapping
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
@@ -5306,19 +5306,11 @@ class YaesuCatRadio:
         """
         if self._restores_vfo_itself():
             return None
-
-        async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
-            try:
-                return await read()
-            except (CommandError, CatTransportError, CatParseError):
-                return None
-
         # A failed read here must not cost the operator the recall itself.
         try:
             if str((await self._query("get_if_status"))["vfo"]) != "0":
                 return self._vfo_before_memory
-            freq = await self.read_freq()
-            mode, _ = await self.read_mode(require_assigned=True)
+            return await self._read_tuning_settings()
         except (CatTransportError, CatParseError) as exc:
             logger.warning(
                 "%s: the VFO could not be read before a memory recall: %s",
@@ -5326,6 +5318,18 @@ class YaesuCatRadio:
                 exc,
             )
             return self._vfo_before_memory or _VfoBeforeMemory()
+
+    async def _read_tuning_settings(self) -> _VfoBeforeMemory:
+        """MAIN's frequency, mode, shift and tones as the radio reports them now."""
+
+        async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
+            try:
+                return await read()
+            except (CommandError, CatTransportError, CatParseError):
+                return None
+
+        freq = await self.read_freq()
+        mode, _ = await self.read_mode(require_assigned=True)
         return _VfoBeforeMemory(
             freq=freq,
             mode=mode,
@@ -5389,15 +5393,52 @@ class YaesuCatRadio:
                 f"restored: {', '.join(failed)}"
             )
 
+    async def _read_channel_being_left(self) -> _VfoBeforeMemory | None:
+        """The settings of the memory a return is about to leave.
+
+        Read only when nothing was saved to put back: the memory was entered
+        at the radio, or before this connection. ``None`` when the radio is
+        not in memory mode; empty when it could not be read.
+        """
+        try:
+            if str((await self._query("get_if_status"))["vfo"]) != "1":
+                return None
+            return await self._read_tuning_settings()
+        except (CommandError, CatTransportError, CatParseError):
+            return _VfoBeforeMemory()
+
+    async def _report_a_kept_channel(self, channel: _VfoBeforeMemory) -> None:
+        """Say so when the VFO still carries the settings of the memory it left."""
+        try:
+            vfo = await self._read_tuning_settings()
+        except (CommandError, CatTransportError, CatParseError):
+            vfo = _VfoBeforeMemory()
+        pairs = zip(astuple(channel), astuple(vfo), strict=True)
+        if all(old is None or new is None or old == new for old, new in pairs):
+            raise VfoNotRestoredError(
+                "The radio is back on the VFO with the memory channel's "
+                "settings: its earlier settings are not known"
+            )
+
     async def _select_tuning_source(
         self, source: TuningSource, *, chan: str | None = None
     ) -> None:
         if source is TuningSource.MEMORY:
             saved = await self._read_vfo_before_memory()
-            await self._switch_tuning_source(source, chan=chan)
-            self._vfo_before_memory = saved
+            identity = self._identity_generation
+            try:
+                await self._switch_tuning_source(source, chan=chan)
+            finally:
+                # Also when only the confirmation was lost: the radio may be
+                # in the memory already. Set last, because a state poll that
+                # saw the VFO just before the switch clears it.
+                if identity == self._identity_generation:
+                    self._vfo_before_memory = saved
             return
         restore = self._vfo_before_memory
+        left: _VfoBeforeMemory | None = None
+        if restore is None and not self._restores_vfo_itself():
+            left = await self._read_channel_being_left()
         if (
             restore is not None
             and str((await self._query("get_if_status"))["vfo"]) != "1"
@@ -5408,6 +5449,8 @@ class YaesuCatRadio:
         self._vfo_before_memory = None
         if restore is not None:
             await self._restore_vfo_before_memory(restore)
+        elif left is not None:
+            await self._report_a_kept_channel(left)
 
     async def _switch_tuning_source(
         self, source: TuningSource, *, chan: str | None = None
