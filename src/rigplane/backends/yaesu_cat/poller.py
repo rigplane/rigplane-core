@@ -266,16 +266,23 @@ class YaesuCatPoller:
         logger.info("YaesuCatPoller: stopped")
 
     def _current_connection_generation(self) -> object:
-        """The CAT link a command is meant for; a lost link is never one.
+        """The CAT link a command is meant for; a lost one never matches.
 
-        A reconnect counts the link before the port opens, so what is admitted
-        until then must not match the link it becomes (MOR-6296).
+        A reconnect counts the link before the port opens, so the count alone
+        does not tell work admitted during the outage from work admitted after
+        it. A radio silent on an open port keeps its link (MOR-6296).
         """
         generation = self._current_tx_target_generation()
-        transport = getattr(self._radio, "_transport", None)
-        if getattr(transport, "connected", None) is False:
-            return ("link down", generation)
+        if self._link_lost():
+            return ("link lost", generation)
         return generation
+
+    def _link_lost(self) -> bool:
+        transport = getattr(self._radio, "_transport", None)
+        return (
+            self._outage_generation_begun
+            and getattr(transport, "last_valid_frame_monotonic", None) is None
+        )
 
     def _bind_connection_generation(self) -> None:
         if self._command_queue is None or self._connection_generation_bound:
@@ -677,10 +684,7 @@ class YaesuCatPoller:
         self._cancel_deferred_entry("serial reconnect")
         # MOR-6296: one provider generation per outage. A repeated attempt has
         # nothing new to void and would end the keys clients just re-claimed.
-        same_outage = (
-            self._outage_generation_begun
-            and getattr(transport, "last_valid_frame_monotonic", None) is None
-        )
+        same_outage = self._link_lost()
         transport.last_valid_frame_monotonic = None
         advance = None if same_outage else self._advance_provider_generation
         provider_generation = None if advance is None else advance()

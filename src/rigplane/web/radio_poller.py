@@ -995,15 +995,15 @@ class RadioPoller:
         logger.info("radio-poller: started")
 
     def _current_connection_generation(self) -> object | None:
-        """The CI-V session a command is meant for; a lost link is never one.
+        """The CI-V session a command is meant for; a lost one never matches.
 
-        A serial reopen counts the session before the radio answers, so what
-        is admitted until then must not match the session it becomes
+        See ``CivRuntime.session_lost``. A stall the session survives keeps it
         (MOR-6296).
         """
         epoch = getattr(self._radio, "_civ_epoch", None)
-        if epoch is not None and getattr(self._radio, "connected", None) is False:
-            return ("link down", epoch)
+        runtime = getattr(self._radio, "_civ_runtime", None)
+        if getattr(runtime, "session_lost", None) is True:
+            return ("session lost", epoch)
         return epoch
 
     def _bind_connection_generation(self) -> None:

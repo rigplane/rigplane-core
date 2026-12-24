@@ -1242,14 +1242,22 @@ class CivRuntime:
         # later wait start a fresh kick instead of reusing a stale one.
         self._fast_reconnect_task = None
 
+    @property
+    def session_lost(self) -> bool:
+        """The link is lost and the radio has not answered an attempt yet.
+
+        A serial attempt advances the epoch before the port opens, so the epoch
+        alone does not tell work sent during the outage from work sent after it.
+        """
+        return (
+            self._outage_generation_begun
+            and self._host.last_valid_frame_monotonic is None
+        )
+
     def advance_generation(self, reason: str) -> None:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
-        same_outage = (
-            reason in _OUTAGE_REASONS
-            and self._outage_generation_begun
-            and self._host.last_valid_frame_monotonic is None
-        )
+        same_outage = reason in _OUTAGE_REASONS and self.session_lost
         self._outage_generation_begun = reason in _OUTAGE_REASONS
         self._host.last_valid_frame_monotonic = None
         self.reply_health.last_reply_monotonic = None
@@ -5014,26 +5022,25 @@ class CivRuntime:
                 )
             )
             tx_family = classify_raw_civ_frame_tx_family(civ_frame) is not False
+            if cw_start or (tx_family and not is_exact_raw_dekey_frame(civ_frame)):
+                raise StaleBeforeWireError("CI-V transport unavailable before dispatch")
+            # Reads, stops and a power switch may go out on a new session.
             frame = parse_civ_frame(civ_frame)
-            # MOR-6296: a setting sent while the link is down must not land on
-            # the session after it. Reads, stops and a power switch still wait.
             setting = (
                 not tx_family
                 and frame.command not in (0x17, 0x18)
                 and not self._civ_expects_response(frame)
             )
-            if (
-                cw_start
-                or setting
-                or (tx_family and not is_exact_raw_dekey_frame(civ_frame))
-            ):
-                raise StaleBeforeWireError("CI-V transport unavailable before dispatch")
+            admitted = (self._host._civ_epoch, self.session_lost)
             try:
                 await self._wait_for_civ_transport_recovery(timeout=timeout)
             except (ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
                 raise StaleBeforeWireError(
                     "CI-V transport unavailable before dispatch"
                 ) from exc
+            if setting and admitted != (self._host._civ_epoch, self.session_lost):
+                # MOR-6296: it was meant for the session that ended.
+                raise StaleBeforeWireError("CI-V transport unavailable before dispatch")
         assert self._host._civ_transport is not None
         self._ensure_civ_runtime()
 
