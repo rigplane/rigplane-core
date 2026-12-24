@@ -34,13 +34,17 @@ function setup() {
   return { target, component };
 }
 
-async function submitPaste(target: HTMLElement, text: string): Promise<void> {
-  const textarea = target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement;
-  textarea.value = text;
-  textarea.dispatchEvent(new Event('input', { bubbles: true }));
-  flushSync();
-  (target.querySelector('[data-testid="workspace-import-button"]') as HTMLButtonElement).click();
-  flushSync();
+async function submitFile(target: HTMLElement, text: string, name = 'w.json'): Promise<void> {
+  const input = target.querySelector('[data-testid="workspace-import-file"]') as HTMLInputElement;
+  const file = new File([text], name, { type: 'application/json' });
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => {
+    flushSync();
+    expect(
+      (target.querySelector('[data-testid="workspace-import-file-name"]') as HTMLInputElement)?.value,
+    ).toBe(name);
+  });
   await tick();
 }
 
@@ -53,14 +57,16 @@ afterEach(() => {
 });
 
 describe('WorkspaceImportExport (MOR-1080)', () => {
-  it('imports a valid pasted document and clears the textarea', async () => {
+  it('imports a valid document from a file', async () => {
     const { target, component } = setup();
 
-    await submitPaste(target, JSON.stringify({ ...DEFAULT_WORKSPACE, theme: 'nord' }));
+    await submitFile(target, JSON.stringify({ ...DEFAULT_WORKSPACE, theme: 'nord' }));
 
-    expect(getWorkspace().theme).toBe('nord');
+    await vi.waitFor(() => {
+      flushSync();
+      expect(getWorkspace().theme).toBe('nord');
+    });
     expect(target.querySelector('[data-testid="workspace-import-rejected"]')).toBeNull();
-    expect((target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement).value).toBe('');
     unmount(component);
   });
 
@@ -68,37 +74,39 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
     setTheme('gruvbox-dark');
     const { target, component } = setup();
 
-    await submitPaste(target, JSON.stringify({ ...DEFAULT_WORKSPACE, theme: 'not-a-real-theme' }));
+    await submitFile(target, JSON.stringify({ ...DEFAULT_WORKSPACE, theme: 'not-a-real-theme' }));
 
     expect(getWorkspace().theme).toBe('gruvbox-dark');
+    await vi.waitFor(() => {
+      flushSync();
+      expect(target.querySelector('[data-testid="workspace-import-rejected"]')).not.toBeNull();
+    });
     const rejected = target.querySelector('[data-testid="workspace-import-rejected"]');
-    expect(rejected).not.toBeNull();
     expect(rejected!.getAttribute('role')).toBe('alert');
     expect(rejected!.textContent).toContain('theme');
     expect(rejected!.textContent).toContain('unknown-id');
     unmount(component);
   });
 
-  it('rejects malformed JSON text without touching the store', async () => {
+  it('rejects a malformed JSON file without touching the store', async () => {
     setTheme('nord');
     const { target, component } = setup();
 
-    await submitPaste(target, 'not json{{{');
+    await submitFile(target, 'not json{{{');
 
     expect(getWorkspace().theme).toBe('nord');
-    expect(target.querySelector('[data-testid="workspace-import-rejected"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(target.querySelector('[data-testid="workspace-import-rejected"]')).not.toBeNull();
+    });
     unmount(component);
   });
 
-  it('imports from a file, same validation path as paste', async () => {
+  it('imports a layout change from a file', async () => {
     const { target, component } = setup();
-    const input = target.querySelector('[data-testid="workspace-import-file"]') as HTMLInputElement;
-    const file = new File([JSON.stringify({ ...DEFAULT_WORKSPACE, layout: 'lcd-cockpit' })], 'w.json', {
-      type: 'application/json',
-    });
-    Object.defineProperty(input, 'files', { value: [file], configurable: true });
 
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await submitFile(target, JSON.stringify({ ...DEFAULT_WORKSPACE, layout: 'lcd-cockpit' }));
+
     await vi.waitFor(() => {
       flushSync();
       expect(getWorkspace().layout).toBe('lcd-cockpit');
@@ -130,15 +138,6 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
     unmount(component);
   });
 
-  it('the paste box carries the caption as its accessible name', () => {
-    const { target, component } = setup();
-
-    const textarea = target.querySelector<HTMLTextAreaElement>('[data-testid="workspace-import-textarea"]');
-    expect(Array.from(textarea?.labels ?? [], (label) => label.textContent?.trim()))
-      .toEqual(['Or paste workspace JSON']);
-    unmount(component);
-  });
-
   it('exports the current workspace verbatim via a download', async () => {
     setTheme('nord', true);
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob://test');
@@ -161,7 +160,7 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
   it('catalog source ships every key the component reads', () => {
     const required = [
       'core.settings.workspace.exportButton', 'core.settings.workspace.importFileLabel',
-      'core.settings.workspace.importPasteLabel', 'core.settings.workspace.importButton',
+      'core.settings.workspace.importFileButton',
       'core.settings.workspace.importRejectedTitle',
     ];
     const catalog = enUS as Record<string, unknown>;

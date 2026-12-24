@@ -110,8 +110,6 @@
   "core.settings.workspace.exportButton": "Export workspace",
   "core.settings.workspace.importFileLabel": "Import from file",
   "core.settings.workspace.importFileButton": "Choose file",
-  "core.settings.workspace.importPasteLabel": "Or paste workspace JSON",
-  "core.settings.workspace.importButton": "Import",
   "core.settings.workspace.importRejectedTitle": "Import rejected",
   "core.settings.section.appearance": "Appearance and tuning",
   "core.settings.section.transmit": "Transmit",

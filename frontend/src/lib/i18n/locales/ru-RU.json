@@ -110,8 +110,6 @@
   "core.settings.workspace.exportButton": "Экспортировать рабочую область",
   "core.settings.workspace.importFileLabel": "Импорт из файла",
   "core.settings.workspace.importFileButton": "Выбрать файл",
-  "core.settings.workspace.importPasteLabel": "Или вставьте JSON рабочей области",
-  "core.settings.workspace.importButton": "Импортировать",
   "core.settings.workspace.importRejectedTitle": "Импорт отклонён",
   "core.settings.section.appearance": "Оформление и настройка",
   "core.settings.section.transmit": "Передача",

@@ -76,10 +76,11 @@
     initialSection === 'radio' && !hasRadioControls ? 'transmit' : initialSection;
   let section = $state<SettingsSection>(startSection);
   /**
-   * MOR-6325 review: every visited page stays mounted (a pasted workspace
-   * draft, a reset with its Undo, a pending band-plan request with its guard
-   * and its error all survive a section switch) and only hides. A hidden
-   * page is inert: out of the tab order and out of the accessibility tree.
+   * MOR-6325 review: every visited page stays mounted (a chosen workspace
+   * import file, a reset with its Undo, a pending band-plan request with its
+   * guard and its error all survive a section switch) and only hides. A
+   * hidden page is inert: out of the tab order and out of the accessibility
+   * tree.
    */
   let visited = $state<SettingsSection[]>([startSection]);
   const NarrowIcon = $derived(SECTION_ICONS[section]);
