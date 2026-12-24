@@ -40,7 +40,7 @@ it.each(profilesWithoutSlotReadback)('dispatches Recall, Store and Clear with no
     stateContractVersion: 1, providerGeneration, vfoScheme: scheme, receivers,
     capabilities: receivers === 2 ? ['dual_rx'] : [], modes: ['USB'],
     memory: { recall } as Capabilities['memory'],
-  } as Capabilities;
+  } as unknown as Capabilities;
   const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
   // The retained A value and its readings may differ from the receiver readout.
   h.state = {

@@ -635,7 +635,13 @@ it.each([
   const caps: Capabilities = {
     ...liveCaps(), capabilities: ['dual_rx', 'memory_write', 'memory_clear'],
   };
-  useState(liveState(), caps);
+  // The capabilities store keeps the newest provider generation between
+  // cases, so each case starts from it and state and capabilities agree.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
   renderHosted();
   const dialog = openMemory();
   const button = dialog.querySelector<HTMLButtonElement>(`[data-testid="${opener}"]`);
@@ -647,7 +653,10 @@ it.each([
   expect(pendingDialog()).not.toBeNull();
 
   // Keep the radio model, layout and control session fixed.
-  useState({ ...liveState(), providerGeneration: 1 }, { ...caps, providerGeneration: 1 });
+  useState(
+    { ...liveState(), providerGeneration: generation + 1 },
+    { ...caps, providerGeneration: generation + 1 },
+  );
   flushSync();
 
   expect(pendingDialog()).toBeNull();
