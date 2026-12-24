@@ -1829,6 +1829,15 @@ class YaesuCatRadio:
             self._mode_name(result["mode"])
         elif cmd_name in {"get_agc", "get_agc_sub"}:
             int(result["mode"])
+        elif cmd_name == "get_break_in_delay":
+            # MOR-6306: a code the profile's table does not hold is a bad
+            # frame; the error names the command and the frame.
+            try:
+                self._break_in_delay_ms_from_code(int(result["delay"]))
+            except ValueError as exc:
+                raise CatReadParseError(
+                    read_cmd, CatParseError(parser.template, raw + ";", str(exc))
+                ) from exc
         elif cmd_name == "get_id":
             value = result.get("model")
             if isinstance(value, str):
