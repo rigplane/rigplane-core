@@ -234,7 +234,7 @@ async def _yaesu_rig() -> _Rig:
     return rig
 
 
-async def _icom_lan_rig() -> _Rig:
+async def _lan_icom_rig() -> _Rig:
     sim = MockIcomRadio(
         single_owner=True,
         stateful_ptt=True,
@@ -335,7 +335,7 @@ async def _end(rig: _Rig) -> None:
 
 @pytest.fixture(params=list(_RIGS))
 async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_Rig]:
-    build = _icom_lan_rig if request.param == "ic7610-lan" else _RIGS[request.param]
+    build = _lan_icom_rig if request.param == "ic7610-lan" else _RIGS[request.param]
     built = await build()
     try:
         await _start(built, tmp_path / "tx.json", previous_exit_clean=True)
