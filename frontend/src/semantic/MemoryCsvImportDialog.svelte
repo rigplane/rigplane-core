@@ -48,6 +48,7 @@
   let fileInput: HTMLInputElement | undefined = $state();
   let fileName = $state('');
   let text = '';
+  let reading = 0;
   let problem = $state<string | null>(null);
   let sample = $state.raw<string[][]>([]);
   let match = $state<ColumnMatch | null>(null);
@@ -101,6 +102,7 @@
     const file = input.files?.[0];
     input.value = ''; // the same file, corrected, can be chosen again
     if (!file) return;
+    const turn = ++reading; // a second choice overtakes a slow first one
     reset();
     fileName = file.name;
     if (file.size > MAX_MEMORY_CSV_BYTES) {
@@ -111,9 +113,11 @@
     try {
       bytes = await file.arrayBuffer();
     } catch {
+      if (turn !== reading) return;
       problem = fileProblem('unreadable', null);
       return;
     }
+    if (turn !== reading) return;
     try {
       text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch {
