@@ -525,32 +525,56 @@ describe('WsChannel', () => {
     },
   );
 
-  it.each([
-    ['memory_write', 'command_timeout'],
-    ['memory_clear', 'command_timeout'],
-    ['memory_write', 'memory_store_refused_restored'],
-    ['memory_write', 'memory_store_refused'],
-    ['memory_write', 'memory_store_refused_left_on_target'],
-  ])('delivers an addressed %s error (%s) to the window without a failure toast', async (name, error) => {
-    const { WsChannel } = await import('../ws-client');
-    const ch = new WsChannel();
-    const receive = vi.fn();
-    const deliver = vi.fn();
-    ch.onMessage(receive);
-    ch.onCommandDelivery(deliver);
+  describe('a failure claimed by the surface that shows it (MOR-6318)', () => {
+    const failure = (shape: Record<string, unknown>) => ({
+      id: 'memory-1', error: 'radio_nak', message: 'Radio rejected memory write', ...shape,
+    });
+    const shapes = [
+      ['response', { type: 'response', ok: false }],
+      ['error', { type: 'error' }],
+      ['status', { status: 'error' }],
+    ] as const;
 
-    ch.connect('ws://test');
-    instances[0].simulateOpen();
-    ch.send({ type: 'cmd', name, id: 'memory-1', params: { channel: 5 } });
-    const response = {
-      type: 'response', id: 'memory-1', ok: false, error, message: 'Radio did not acknowledge the command',
-    };
-    instances[0].simulateMessage(JSON.stringify(response));
+    async function answer(shape: Record<string, unknown>, claimed: boolean) {
+      const { WsChannel } = await import('../ws-client');
+      const { claimCommandFailure } = await import('../../stores/command-failure-claim');
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const warnLog = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const claim = vi.fn(() => claimed);
+      const release = claimCommandFailure(claim);
+      const ch = new WsChannel();
+      const received: WsIncoming[] = [];
+      const deliver = vi.fn();
+      ch.onMessage((m) => received.push(m));
+      ch.onCommandDelivery(deliver);
+      ch.connect('ws://test');
+      instances[0].simulateOpen();
+      ch.send({ type: 'cmd', name: 'memory_write', id: 'memory-1', params: { channel: 5 } });
+      instances[0].simulateMessage(JSON.stringify(failure(shape)));
+      release();
+      const logged = { errors: errorLog.mock.calls.length, warnings: warnLog.mock.calls.flat().join(' ') };
+      errorLog.mockRestore();
+      warnLog.mockRestore();
+      return { received, deliver, claim, logged };
+    }
 
-    expect(deliver).toHaveBeenLastCalledWith(expect.objectContaining({
-      commandId: 'memory-1', kind: 'response-error', error: response.message, errorCode: response.error,
-    }));
-    expect(receive).toHaveBeenCalledExactlyOnceWith(response);
+    it.each(shapes)('raises no general notice for a claimed %s failure and logs its text', async (_name, shape) => {
+      const { received, deliver, claim, logged } = await answer(shape, true);
+      expect(claim).toHaveBeenCalledWith({ name: 'memory_write', params: { channel: 5 }, code: 'radio_nak' });
+      expect(deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+        commandId: 'memory-1', error: 'Radio rejected memory write', errorCode: 'radio_nak',
+      }));
+      expect(received.filter((m) => m.type === 'notification')).toEqual([]);
+      expect(logged.errors).toBe(0);
+      expect(logged.warnings).toContain('Radio rejected memory write');
+    });
+
+    it.each([shapes[0], shapes[2]])('raises the general notice for an unclaimed %s failure', async (_name, shape) => {
+      const { received } = await answer(shape, false);
+      expect(received.filter((m) => m.type === 'notification')).toEqual([expect.objectContaining({
+        level: 'error', message: 'Radio rejected memory write',
+      })]);
+    });
   });
 
   it('drops binary frames from a replaced socket while delivering the current socket', async () => {

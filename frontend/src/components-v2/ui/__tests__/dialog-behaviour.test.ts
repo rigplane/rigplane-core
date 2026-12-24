@@ -243,3 +243,40 @@ describe('dialog-behaviour — topOverlayClaimsEscape (MOR-6205)', () => {
     }
   });
 });
+
+describe('dialog-behaviour — what counts as focusable (MOR-6318)', () => {
+  afterEach(() => { document.body.innerHTML = ''; });
+
+  function panel(html: string): HTMLElement {
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    document.body.appendChild(root);
+    return root;
+  }
+
+  it('a folded details block offers its summary, not its content', () => {
+    const root = panel(
+      '<button id="a"></button><details><summary id="s">More</summary><button id="in"></button></details><a id="l" href="#x">x</a>',
+    );
+    const ids = () => queryFocusable(root).map((element) => element.id);
+    expect(ids()).toEqual(['a', 's', 'l']);
+    root.querySelector('details')!.open = true;
+    expect(ids()).toEqual(['a', 's', 'in', 'l']);
+  });
+
+  it('Tab reaches the summary while the force-off UNKEY is shown', () => {
+    const root = panel('<button id="a"></button><details><summary id="s" tabindex="0">More</summary></details>');
+    const unkey = document.createElement('button');
+    document.body.appendChild(unkey);
+    root.querySelector<HTMLElement>('#a')!.focus();
+    trapTab(root, new KeyboardEvent('keydown', { key: 'Tab', cancelable: true }), undefined, [unkey]);
+    expect(document.activeElement?.id).toBe('s');
+  });
+
+  it('without checkVisibility a control hidden by a stylesheet is skipped', () => {
+    const root = panel('<style>.rail { display: none } .ghost { visibility: hidden }</style>'
+      + '<button id="a"></button><nav class="rail"><button id="r"></button></nav><button id="g" class="ghost"></button>');
+    expect(typeof root.checkVisibility).toBe('undefined');
+    expect(queryFocusable(root).map((element) => element.id)).toEqual(['a']);
+  });
+});
