@@ -20,7 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from rigplane.radio import IcomRadio
-from rigplane.runtime import _control_phase, radio_reconnect
+from rigplane.runtime import _control_phase, radio_reconnect, session_lifecycle
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.types import AudioCodec
 from rigplane.testing.timing import VirtualClock, await_until
@@ -177,6 +177,7 @@ async def test_reboot_mid_session_client_reconnects_with_new_token(
             for module, sleep in (
                 (radio_reconnect, reconnect_sleep),
                 (_control_phase, control_sleep),
+                (session_lifecycle, control_sleep),
             ):
                 clock.scope_to(monkeypatch, module)
                 monkeypatch.setattr(module, "time", time)

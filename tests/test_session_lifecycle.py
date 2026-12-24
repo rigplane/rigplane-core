@@ -1502,7 +1502,7 @@ async def test_reconnect_task_busy_refusals_paced_and_uncapped(
     # Every refused login was released before the wait.
     assert mech.release_calls == 6
     times = [at for at, _hold in seen]
-    gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=True)]
+    gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
     assert gaps == [30.0] * 6
     assert [hold for _at, hold in seen] == [False] + [True] * 6
     assert lc.startup_busy_hold_event.is_set() is False

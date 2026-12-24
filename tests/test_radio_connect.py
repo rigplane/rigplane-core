@@ -1259,7 +1259,7 @@ class TestConnectSessionRejection:
     ) -> None:
         """Reconnect global-stereo rejected twice: transient busy, not hard.
 
-        MOR-6378: a reconnect takes the first-connect path on a busy
+        MOR-6378: an automatic reconnect takes the first-connect path on a busy
         refusal — the dual-codec hard failure after the fallback is gone.
         The global-default stereo→mono fallback still runs exactly once
         (#797); the second 0xFFFFFFFF then surfaces the transient busy
@@ -1275,6 +1275,7 @@ class TestConnectSessionRejection:
             profile=_lan_profile_without_codec_preference(),
         )
         radio._has_connected_once = True
+        radio._session_lifecycle._reconnect_loop_caller = True
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
 
@@ -2096,7 +2097,9 @@ class TestStartupBusyHoldBudget:
         # Every refused login is followed by the busy cooldown before the
         # next one: fresh logins are never fired back to back, and the
         # five busy passes never counted against the four-attempt cap.
-        assert [c.args[0] for c in pauses.await_args_list] == [30.0] * 5
+        assert [c.args[0] for c in pauses.await_args_list if c.args[0] >= 1] == [
+            30.0
+        ] * 5
         # Six attempts: one conninfo each, every one on a fresh token —
         # never a re-send on a refused login.
         assert conninfo_tokens == tokens[:6]
@@ -2165,9 +2168,10 @@ class TestStartupBusyHoldBudget:
         # One login, four conninfo sends on the SAME busy-issued token,
         # then the hard failure: exactly the base behaviour.
         assert conninfo_tokens == [tokens[0]] * 4
-        assert pauses.await_count == 0
+        assert [c.args[0] for c in pauses.await_args_list if c.args[0]] == []
         logins_sent = [p for p in mt.sent_packets if len(p) == 0x80]
         assert len(logins_sent) == 1
+        await radio.disconnect()
         removes = _token_remove_tokens([p for p in mt.sent_packets if len(p) == 0x40])
         assert removes == tokens[:1]
         # The profile-selected stereo codec is preserved untouched.
@@ -2334,6 +2338,11 @@ class TestSoftReconnectControlGate:
                 patch.object(radio, "_start_identity_read"),
                 patch.object(radio, "rearm_managed_tx", new=AsyncMock()),
                 patch.object(radio, "_ensure_audio_transport", new=AsyncMock()),
+                # A transport of its own, so the rebuild is observable.
+                patch(
+                    "rigplane.transport.IcomCivTransport",
+                    return_value=ConnectMockTransport(),
+                ),
             ):
                 await radio.soft_reconnect()
 

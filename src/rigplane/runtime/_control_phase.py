@@ -199,12 +199,11 @@ class ControlPhaseRuntime:
                     pass
                 setattr(h, attr, None)
 
-    async def _connect_once(self, *, automatic_reconnect: bool = False) -> None:
-        """Open connection to the radio and authenticate.
+    # Set around the data-path recovery's full connect (MOR-6378).
+    _automatic_full_connect = False
 
-        ``automatic_reconnect`` (MOR-6378) marks the automatic paths: the
-        reconnect task and the data-path recovery's full-connect route.
-        """
+    async def _connect_once(self) -> None:
+        """Open connection to the radio and authenticate."""
         h = self._host
         h._conn_state = RadioConnectionState.CONNECTING
         h._civ_resume_seq = None
@@ -225,7 +224,7 @@ class ControlPhaseRuntime:
         _reconnect = getattr(h, "_has_connected_once", False)
         # MOR-6378: automatic recovery takes the release-and-fresh-login
         # busy path; a user Connect keeps the immediate failure it had.
-        automatic_reconnect = automatic_reconnect or bool(
+        automatic_reconnect = self._automatic_full_connect or bool(
             getattr(
                 getattr(h, "_session_lifecycle", None), "_reconnect_loop_caller", False
             )
@@ -1043,8 +1042,9 @@ class ControlPhaseRuntime:
                 # endpoint on this transport without closing this one.
                 with _suppress(Exception):
                     await h._ctrl_transport.disconnect()
+            self._automatic_full_connect = True
             try:
-                await self._connect_once(automatic_reconnect=True)
+                await self._connect_once()
             except _StatusBusyReject as exc:
                 # MOR-6378: release the refused login, sockets and token
                 # and fail this attempt with the busy-reject error, so the
@@ -1063,6 +1063,8 @@ class ControlPhaseRuntime:
                     f"(error=0x{error_val:08X}). "
                     f"{_session_reject_hint(error_val)}"
                 ) from exc
+            finally:
+                self._automatic_full_connect = False
             await self._after_reconnect_parts(audio_runtime, audio_snapshot)
             return
 
