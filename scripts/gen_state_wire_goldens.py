@@ -14,8 +14,8 @@ For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
   (FTX-1): capabilities and full envelopes from one CW-to-USB CAT session
   that refuses ``MG;`` in CW and answers in USB. ``refusedMicGainFieldStatus``
   is the refusal envelope's public field-status row.
-- ``attAboveLimit`` / ``attRecovered`` (FTX-1): MAIN at 432 MHz, then
-  14.074 MHz with an ATT readback, served by ``WebServer._serve_state``
+- ``attAboveLimit`` / ``attRecovered`` (FTX-1): MAIN at 76 MHz, then
+  70 MHz with an ATT readback (either side of the 75 MHz edge), served by ``WebServer._serve_state``
   and carried in the matching full WS envelopes.
 - ``polledSquelch*`` (MOR-3630): for every Icom CI-V profile that polls the
   receiver ``squelch`` level, the capabilities body and the ``full`` envelope
@@ -671,7 +671,7 @@ async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
         store.apply_current(
             Observation(
                 path=freq,
-                value=432_000_000,
+                value=76_000_000,
                 source=source,
                 timestamp_monotonic=clock.now,
                 max_age=2.0,
@@ -682,7 +682,7 @@ async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
         store.apply_current(
             Observation(
                 path=freq,
-                value=14_074_000,
+                value=70_000_000,
                 source=source,
                 timestamp_monotonic=clock.now,
                 max_age=2.0,
