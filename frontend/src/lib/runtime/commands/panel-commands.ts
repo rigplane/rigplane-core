@@ -269,6 +269,25 @@ export function getMemoryActionState(): MemoryActionState {
   return { blockedReason: null, reading };
 }
 
+export type LocalTuneBlockedReason =
+  | 'core.memory.window.receiverUnknown' | 'core.memory.window.storeReadingUnknown';
+
+/**
+ * MOR-6388: why a RigPlane-list channel cannot tune `receiver` (the view
+ * model's active receiver), or null when it can. Tuning sends a frequency and
+ * a mode; `makeVfoHandlers` drops either one whose receiver field is unread,
+ * so the row must be off, with this reason, in exactly those cases.
+ */
+export function getLocalTuneBlockedReason(receiver: 'MAIN' | 'SUB' | null): LocalTuneBlockedReason | null {
+  const context = currentA03cContext();
+  if (!context || receiver === null || knownA03cReceiver(context, receiver) === null) {
+    return 'core.memory.window.receiverUnknown';
+  }
+  return knownA03cReceiver(context, receiver, 'freqHz') === null
+    || knownA03cReceiver(context, receiver, 'mode') === null
+    ? 'core.memory.window.storeReadingUnknown' : null;
+}
+
 function validMemoryChannel(channel: number): boolean {
   return Number.isSafeInteger(channel) && channel >= 1 && channel <= 99;
 }
