@@ -68,12 +68,30 @@ class FakeRigctldState:
     # daemon order (MOR-6232). The legacy two-step shape; per-model realism
     # comes from ``dump_state_raw`` fixtures, never from this default.
     preamp_db_values: tuple[int, ...] = (10, 20)
+    # MOR-6177: the has_get_level / has_set_level mask lines of the
+    # generated block. The defaults are the dummy rig's recorded masks
+    # (``tests/fixtures/rigctld_dump_state_1_4_7_2.txt``), which list
+    # STRENGTH, SWR, RFPOWER_METER and RFPOWER for both directions.
+    dump_state_get_level: str = "0xfffffffff7ffffff"
+    dump_state_set_level: str = "0xfffeff7083ffffff"
+    # The has_get_func / has_set_func mask lines of the generated block.
+    # The defaults are the dummy rig's recorded masks (all funcs, NB and
+    # NR among them); a test that needs a daemon listing no funcs states
+    # "0x0" here (MOR-6177).
+    dump_state_get_func: str = "0xffffffffffffffff"
+    dump_state_set_func: str = "0xffffffffffffffff"
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
     att_db: int = 0
     nb: int = 0
     nr: int = 0
+    # MOR-6177 meter levels: STRENGTH is dB relative to S9, RFPOWER_METER
+    # and RFPOWER are 0.0..1.0, SWR is a ratio -- Hamlib's own units.
+    strength_db: int = -40
+    power_meter: float = 0.5
+    swr: float = 1.2
+    rfpower: float = 0.5
 
 
 @dataclass(slots=True)
@@ -336,6 +354,10 @@ class FakeRigctldServer:
                     model_id if model_id is not None else 1,
                     self.state.preamp_db_values,
                     version=self.state.dump_state_version,
+                    get_level=self.state.dump_state_get_level,
+                    set_level=self.state.dump_state_set_level,
+                    get_func=self.state.dump_state_get_func,
+                    set_func=self.state.dump_state_set_func,
                 )
             if key in _DUMP_STATE_EXTENDED:
                 # Extended response mode: the daemon echoes
@@ -359,6 +381,14 @@ class FakeRigctldServer:
             return f"{self.state.preamp_db}\n".encode("ascii")
         if name == "ATT":
             return f"{self.state.att_db}\n".encode("ascii")
+        if name == "STRENGTH":
+            return f"{self.state.strength_db}\n".encode("ascii")
+        if name == "RFPOWER_METER":
+            return f"{self.state.power_meter:.3f}\n".encode("ascii")
+        if name == "SWR":
+            return f"{self.state.swr:.2f}\n".encode("ascii")
+        if name == "RFPOWER":
+            return f"{self.state.rfpower:.3f}\n".encode("ascii")
         return _error(HamlibError.ENIMPL)
 
     def _set_level(self, tokens: list[str]) -> bytes:
@@ -377,6 +407,9 @@ class FakeRigctldServer:
                 return _ok()
             if name == "ATT":
                 self.state.att_db = int(tokens[2])
+                return _ok()
+            if name == "RFPOWER":
+                self.state.rfpower = float(tokens[2])
                 return _ok()
         except ValueError:
             return _error(HamlibError.EINVAL)
@@ -414,6 +447,10 @@ def _dump_state_block(
     model_id: int,
     preamp_db_values: tuple[int, ...] = (10, 20),
     version: str = "1",
+    get_level: str = "0xfffffffff7ffffff",
+    set_level: str = "0xfffeff7083ffffff",
+    get_func: str = "0xffffffffffffffff",
+    set_func: str = "0xffffffffffffffff",
 ) -> bytes:
     """Structural ``\\dump_state`` reply shape (Hamlib 4.6/4.7 ``rigctld``).
 
@@ -442,10 +479,10 @@ def _dump_state_block(
         "0",
         f"{preamp_line} " if preamp_line else "0",
         "6 12 18 ",
-        "0xffffffffffffffff",
-        "0xffffffffffffffff",
-        "0xfffffffff7ffffff",
-        "0xfffeff7083ffffff",
+        get_func,
+        set_func,
+        get_level,
+        set_level,
         "0xffffffffffffffff",
         "0xffffffffffffffbf",
     ]

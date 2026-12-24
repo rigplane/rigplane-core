@@ -64,6 +64,7 @@ from .tx_safety import TxOwner, TxReleaseReason, TxTransition
 from .types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 
 if TYPE_CHECKING:
+    from ..profiles import MeterCalibrationPoint
     from ._state_cache import StateCache
     from .acquisition_scheduler import AcquisitionPriority, EnsureFreshResult
     from .state_acquisition_policy import RadioAcquisitionProfile
@@ -140,6 +141,7 @@ __all__ = [
     "ProviderAcquisitionProfileCapable",
     "ModeCatalogCapable",
     "PreampCatalogCapable",
+    "MeterCalibrationCapable",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1602,6 +1604,69 @@ def provider_preamp_values(radio: object) -> tuple[int, ...] | None:
         isinstance(value, int) and not isinstance(value, bool) for value in stated
     ):
         return None
+    return stated
+
+
+@runtime_checkable
+class MeterCalibrationCapable(Protocol):
+    """A provider-owned backend publishes its meters' scale geometry.
+
+    MOR-6177. The meter twin of :class:`PreampCatalogCapable`: a backend
+    that serves with no profile states its own calibration tables here --
+    the external rigctld client states Hamlib's value-domain geometry
+    (dB re S9 for STRENGTH, a true ratio for SWR), keyed the way the
+    ``meterCalibrations`` document keys them. A level the daemon never
+    listed has no table. The tuple of points per key follows
+    :class:`rigplane.profiles.MeterCalibrationPoint`.
+    """
+
+    @property
+    def provider_meter_calibrations(self) -> dict[str, list[MeterCalibrationPoint]]:
+        """The meter calibration tables the backend publishes."""
+        ...
+
+
+def _is_meter_calibration_list(value: object) -> bool:
+    """Whether ``value`` is a list of calibration points."""
+    if not isinstance(value, list):
+        return False
+    return all(
+        isinstance(point, dict)
+        and isinstance(point.get("raw"), int)
+        and not isinstance(point.get("raw"), bool)
+        and isinstance(point.get("actual"), (int, float))
+        and not isinstance(point.get("actual"), bool)
+        and isinstance(point.get("label"), str)
+        for point in value
+    )
+
+
+def provider_meter_calibrations(
+    radio: object,
+) -> dict[str, list[MeterCalibrationPoint]] | None:
+    """The meter calibrations a provider-owned backend states, or ``None``.
+
+    MOR-6177. The meter twin of :func:`provider_preamp_values`: one
+    typed lookup that answers for every radio class. ``None`` -- a radio
+    that states no tables, which is every profile-backed backend and
+    every test double -- leaves the web layer serving the profile's
+    tables. The tables are stated through
+    :attr:`MeterCalibrationCapable.provider_meter_calibrations` and held
+    to their contract by ``isinstance``, never by truthiness: an empty
+    dict is a provider that publishes no tables and is served as such.
+    """
+    if getattr_static(radio, "provider_meter_calibrations", None) is None:
+        return None
+    stated: object = cast(MeterCalibrationCapable, radio).provider_meter_calibrations
+    if not isinstance(stated, dict) or not all(
+        isinstance(key, str) and _is_meter_calibration_list(value)
+        for key, value in stated.items()
+    ):
+        return None
+    # No ``cast`` on the way out: ``MeterCalibrationPoint`` is imported
+    # under ``TYPE_CHECKING``, and ``cast`` evaluates a subscripted
+    # generic at run time. The isinstance checks above are the contract;
+    # ``provider_preamp_values`` returns its validated value the same way.
     return stated
 
 

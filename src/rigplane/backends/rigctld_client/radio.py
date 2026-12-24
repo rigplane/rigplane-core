@@ -45,10 +45,13 @@ from .transport import (
     _MODE_NAME,
     RigctldCommandError,
     RigctldControlSupport,
+    RigctldLevelSupport,
     RigctldTransport,
     parse_dump_state_control_support,
+    parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
+from ...profiles import MeterCalibrationPoint
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -81,6 +84,21 @@ _SUPPORTED_COMMANDS = {
     "set_nb",
     "get_nr",
     "set_nr",
+    "get_s_meter",
+    "get_power_meter",
+    "get_swr",
+    "get_rf_power",
+    "set_rf_power",
+}
+
+#: MOR-6177: the level statement each meter/power command needs; a command
+#: whose level the daemon does not list is not supported.
+_LEVEL_COMMAND_REQUIREMENTS = {
+    "get_s_meter": "strength",
+    "get_power_meter": "power_meter",
+    "get_swr": "swr",
+    "get_rf_power": "rfpower_get",
+    "set_rf_power": "rfpower_set",
 }
 
 #: MOR-6175/MOR-6176. The largest value ``set_mode``'s ``filter_width``
@@ -90,6 +108,30 @@ _SUPPORTED_COMMANDS = {
 #: server's own conversion -- all send 1-3. This daemon's ``M`` takes a
 #: width in Hz, and no passband is 1..3 Hz wide.
 _FILTER_NUMBER_MAX = 3
+
+#: MOR-6177: Hamlib's ``STRENGTH`` unit is dB relative to S9, 6 dB per
+#: S-unit -- the same table serves every Hamlib radio. ``raw`` is display
+#: geometry only; the state value is already the ``actual`` dB.
+_HAMLIB_S_METER_CALIBRATION: list[MeterCalibrationPoint] = [
+    *(
+        {"raw": 6 * unit, "actual": float(6 * unit - 54), "label": f"S{unit}"}
+        for unit in range(10)
+    ),
+    *(
+        {"raw": 54 + over, "actual": float(over), "label": f"S9+{over}"}
+        for over in range(10, 61, 10)
+    ),
+]
+
+#: MOR-6177: SWR scale geometry for a meter that already answers a true
+#: ratio. The knots only set the bar's span and its top label.
+_HAMLIB_SWR_CALIBRATION: list[MeterCalibrationPoint] = [
+    {"raw": 0, "actual": 1.0, "label": "1.0"},
+    {"raw": 64, "actual": 1.5, "label": "1.5"},
+    {"raw": 96, "actual": 2.0, "label": "2.0"},
+    {"raw": 160, "actual": 3.0, "label": "3.0"},
+    {"raw": 255, "actual": 5.0, "label": "5.0+"},
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +403,13 @@ class RigctldClientObservationPoller:
             )
         if ptt is not None:
             observations.append(ptt)
+        # MOR-6177: meters ride the medium tier BEHIND the critical reads
+        # and the transmit-state read, so they never delay PTT or
+        # frequency. The just-read PTT picks the side: STRENGTH in
+        # receive, the power and SWR meters only while transmitting.
+        observations.extend(
+            await adapter.read_meters(transmitting=bool(ptt and ptt.value))
+        )
         active_vfo = await adapter.read_active_vfo()
         if active_vfo is not None:
             observations.append(active_vfo)
@@ -390,7 +439,10 @@ class RigctldClientObservationPoller:
         capture = self._capture_provider_generation
         provider_generation = None if capture is None else capture()
         adapter = RigctldClientObservationAdapter(self._radio, clock=self._clock)
-        observations = await adapter.read_slow_controls()
+        observations = list(await adapter.read_slow_controls())
+        # MOR-6177: the output power setting is a setting-class read; it
+        # rides the slow lane with the other operator controls.
+        observations.extend(await adapter.read_power_level_observations())
         if not self._provider_generation_is_current(provider_generation):
             self._finish_readbacks(self._pending_readback_entries, "provider_lost")
             return
@@ -572,6 +624,7 @@ class RigctldClientObservationPoller:
             SetMode,
             SetNB,
             SetNR,
+            SetPower,
             SetPreamp,
         )
 
@@ -594,6 +647,14 @@ class RigctldClientObservationPoller:
                 await self._radio.set_ptt(False)
             case SelectVfo(vfo=vfo):
                 await self._radio.set_vfo_slot(vfo)
+            case SetPower(level=level, unit=unit):
+                # MOR-6177: the wire takes the 0.0..1.0 fraction; a
+                # watts-tagged write is a unit error, never reinterpreted.
+                if unit != "raw_255":
+                    raise CommandError(
+                        f"external rigctld takes raw_255 power levels, got {unit!r}"
+                    )
+                await self._radio.set_rf_power(level)
             case SetPreamp(level=level, receiver=rx):
                 await self._radio.set_preamp(level, receiver=rx)
             case SetAttenuator(db=db, receiver=rx):
@@ -627,10 +688,19 @@ async def _read_drained_slow_control_readbacks(
     adapter: "RigctldClientObservationAdapter",
     entries: Sequence["CommandQueueEntry"],
 ) -> tuple[Observation, ...]:
-    from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPreamp
+    from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPower, SetPreamp
 
     commands = tuple(entry.command for entry in entries)
     reads = []
+    if any(isinstance(command, SetPower) for command in commands):
+        # MOR-6177: the power set readback answers on the slow-lane path.
+        reads.append(
+            (
+                FieldPath.global_("operator_controls", "power_level"),
+                "l RFPOWER",
+                adapter.read_power_level,
+            )
+        )
     if any(isinstance(command, SetPreamp) for command in commands):
         reads.append(
             (
@@ -858,6 +928,9 @@ class RigctldClientRadio:
 
     managed_tx_transport_lifecycle_owned = True
 
+    #: MOR-6177: ``L RFPOWER`` takes the 0.0..1.0 fraction of the 0-255 scale.
+    native_power_unit = "raw_255"
+
     # Provider-owned state contract (MOR-2901): this backend reports its
     # capabilities and every observed value itself, so the web layer may
     # serve it with no RigPlane profile. Backends without this marker keep
@@ -922,6 +995,9 @@ class RigctldClientRadio:
         # ``None`` until a block parsed: missing information must not
         # remove controls, so nothing is withdrawn on it.
         self._control_support: RigctldControlSupport | None = None
+        # MOR-6177: the same block's meter/power level statement. A meter
+        # exists ONLY when listed: ``None`` declares none.
+        self._level_support: RigctldLevelSupport | None = None
         self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
@@ -985,17 +1061,20 @@ class RigctldClientRadio:
         the control masks are forgotten with them -- a daemon that
         refuses ``+\\dump_state`` after a reconnect leaves support
         unknown (``None``), so all six tags stay declared, instead of
-        keeping the previous radio's answer. The mode list is
-        deliberately not forgotten (MOR-6175): the client's own
-        reconnect is the same address and the same daemon, so it keeps
-        the list and never asks ``M ?`` again -- only an explicit
-        ``connect()`` resets ``_modes_asked`` itself. A release that is
-        owed still goes first: the once-reads below keep their own
-        ``release_required`` guard.
+        keeping the previous radio's answer. MOR-6177: the meter and
+        power level masks join the same forget -- a reconnect starts
+        with no meters and no power control, never the previous radio's
+        listing. The mode list is deliberately not forgotten (MOR-6175):
+        the client's own reconnect is the same address and the same
+        daemon, so it keeps the list and never asks ``M ?`` again -- only
+        an explicit ``connect()`` resets ``_modes_asked`` itself. A
+        release that is owed still goes first: the once-reads below keep
+        their own ``release_required`` guard.
         """
         self._preamp_db_values = ()
         self._preamp_lists_asked = False
         self._control_support = None
+        self._level_support = None
 
     async def _forget_and_read_daemon_statement(self) -> None:
         """Forget the daemon's preamp statement and read the lists on this connection.
@@ -1120,6 +1199,7 @@ class RigctldClientRadio:
         return build_external_rigctld_acquisition_profile(
             vfo_supported=self._vfo_supported,
             control_support=self._control_support,
+            level_support=self._level_support,
         )
 
     @property
@@ -1142,6 +1222,34 @@ class RigctldClientRadio:
         answered; kept while disconnected.
         """
         return self._preamp_db_values
+
+    @property
+    def provider_meter_calibrations(self) -> dict[str, list[MeterCalibrationPoint]]:
+        """Scale geometry of the Hamlib value domain (MOR-6177).
+
+        ``STRENGTH`` is dB re S9 and ``SWR`` a true ratio for every Hamlib
+        radio, so the provider publishes the standard tables through the
+        existing ``meterCalibrations`` document. Unlisted level, no table.
+        """
+        support = self._level_support
+        if support is None:
+            return {}
+        tables: dict[str, list[MeterCalibrationPoint]] = {}
+        if support.strength:
+            tables["s_meter"] = [
+                MeterCalibrationPoint(
+                    raw=point["raw"], actual=point["actual"], label=point["label"]
+                )
+                for point in _HAMLIB_S_METER_CALIBRATION
+            ]
+        if support.swr:
+            tables["swr"] = [
+                MeterCalibrationPoint(
+                    raw=point["raw"], actual=point["actual"], label=point["label"]
+                )
+                for point in _HAMLIB_SWR_CALIBRATION
+            ]
+        return tables
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1195,6 +1303,9 @@ class RigctldClientRadio:
         # daemon's mask lines list the control for both directions
         # (``_control_support``); with no block parsed the set stays as
         # today, since missing information must not remove controls.
+        # MOR-6177: the ``meters`` tag is the inverse rule -- it exists
+        # ONLY once the daemon lists a meter level, so an unread or
+        # level-less block declares none.
         caps = {"tx", "rf_gain", "af_level", "preamp", "attenuator", "nb", "nr"}
         support = self._control_support
         if support is not None:
@@ -1210,6 +1321,13 @@ class RigctldClientRadio:
                 caps.discard("nb")
             if not support.nr:
                 caps.discard("nr")
+        level_support = self._level_support
+        if level_support is not None:
+            if level_support.strength or level_support.power_meter or level_support.swr:
+                caps.add("meters")
+        # MOR-6177: no ``power_control`` -- that tag is the power ON/OFF
+        # button, which an external daemon cannot do. The RF power *level*
+        # still works through ``PowerControlCapable``.
         if self._vfo_supported:
             caps.add("vfo")
         caps |= _declared_read_side_tags(self.provider_acquisition_profile())
@@ -1232,6 +1350,11 @@ class RigctldClientRadio:
         supported = set(_SUPPORTED_COMMANDS)
         if self._vfo_supported:
             supported.update({"get_vfo_slot", "set_vfo_slot"})
+        level_requirement = _LEVEL_COMMAND_REQUIREMENTS.get(command)
+        if level_requirement is not None:
+            level_support = self._level_support
+            if level_support is None or not getattr(level_support, level_requirement):
+                return False
         return supports_explicit_callable(
             command,
             supported,
@@ -1680,6 +1803,67 @@ class RigctldClientRadio:
         self._require_main_receiver(receiver, "set_nr")
         await self._transport.command(f"U NR {1 if on else 0}")
 
+    def _require_level(self, field: str, command: str) -> None:
+        """Refuse a level the daemon never listed, before anything is written."""
+        support = self._level_support
+        if support is None or not getattr(support, field):
+            raise CommandError(
+                f"External rigctld does not list the level for {command!r}."
+            )
+
+    async def get_s_meter(self, receiver: int = 0) -> int:
+        """S-meter in dB relative to S9 (Hamlib's STRENGTH unit)."""
+        self._require_main_receiver(receiver, "get_s_meter")
+        self._require_level("strength", "l STRENGTH")
+        return await self._transport.query_decoded(
+            "l STRENGTH",
+            response_lines=1,
+            decode=lambda lines: _parse_int_level(lines[0], "S-meter"),
+        )
+
+    async def get_power_meter(self) -> int:
+        """TX power meter, raw 0-255 (RFPOWER_METER is a 0..1 deflection)."""
+        self._require_level("power_meter", "l RFPOWER_METER")
+        return await self._transport.query_decoded(
+            "l RFPOWER_METER",
+            response_lines=1,
+            decode=lambda lines: _parse_level_255(lines[0], "power meter"),
+        )
+
+    async def get_swr(self) -> float:
+        """SWR as a calibrated ratio (>= 1.0), Hamlib's own unit (MOR-6177)."""
+        self._require_level("swr", "l SWR")
+        return await self._transport.query_decoded(
+            "l SWR",
+            response_lines=1,
+            decode=lambda lines: _parse_swr(lines[0]),
+        )
+
+    async def get_rf_power(self) -> int:
+        """TX power setting, 0-255 (``l RFPOWER`` 0.0..1.0, MOR-6177)."""
+        self._require_level("rfpower_get", "l RFPOWER")
+        return await self._transport.query_decoded(
+            "l RFPOWER",
+            response_lines=1,
+            decode=lambda lines: _parse_level_255(lines[0], "RF power"),
+        )
+
+    async def set_rf_power(self, level: int) -> None:
+        self._require_level("rfpower_set", "L RFPOWER")
+        await self._transport.command(f"L RFPOWER {_level_255_to_float(level)}")
+
+    async def get_powerstat(self) -> bool:
+        # MOR-433 stands: this daemon exposes no power-STATE surface.
+        raise CommandError(
+            "External rigctld backend does not support power state reads."
+        )
+
+    async def set_powerstat(self, on: bool) -> None:
+        del on
+        raise CommandError(
+            "External rigctld backend does not support power state control."
+        )
+
     async def _probe_vfo_support(self) -> None:
         try:
             await self.get_vfo_slot()
@@ -1743,6 +1927,7 @@ class RigctldClientRadio:
             block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
             support = parse_dump_state_control_support(block)
+            level_support = parse_dump_state_level_support(block)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client preamp list unavailable: %s", exc)
             return
@@ -1750,6 +1935,8 @@ class RigctldClientRadio:
             self._preamp_db_values = values
         if support is not None:
             self._control_support = support
+        if level_support is not None:
+            self._level_support = level_support
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
@@ -1865,6 +2052,18 @@ def _parse_func(line: str, name: str) -> bool:
     if stripped not in {"0", "1"}:
         raise CommandError(f"External rigctld returned malformed {name}: {line!r}.")
     return stripped == "1"
+
+
+def _parse_swr(line: str) -> float:
+    try:
+        value = float(line)
+    except ValueError as exc:
+        raise CommandError(
+            f"External rigctld returned malformed SWR: {line!r}."
+        ) from exc
+    if value < 0:
+        raise CommandError(f"External rigctld returned invalid SWR: {value}.")
+    return value
 
 
 def _preamp_level_to_db(level: int, values: Sequence[int]) -> str:
