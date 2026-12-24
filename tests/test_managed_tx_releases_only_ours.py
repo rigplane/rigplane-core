@@ -157,12 +157,12 @@ _AUTOMATIC = pytest.mark.parametrize(
 _Act = Callable[[_Rig], Awaitable[None]]
 
 
-def _expect_left_alone(rig: _Rig, offs_before: int) -> None:
+def _assert_left_alone(rig: _Rig, offs_before: int) -> None:
     assert rig.offs() == offs_before, "PTT-off written under the operator's TX"
     assert rig.transmitting()
 
 
-def _expect_released(rig: _Rig, offs_before: int) -> None:
+def _assert_released(rig: _Rig, offs_before: int) -> None:
     assert rig.offs() > offs_before
     assert not rig.transmitting()
 
@@ -172,7 +172,7 @@ async def test_foreign_transmission_is_left_alone(rig: _Rig, act: _Act) -> None:
     rig.key_at_radio()
     before = rig.offs()
     await act(rig)
-    _expect_left_alone(rig, before)
+    _assert_left_alone(rig, before)
 
 
 @_AUTOMATIC
@@ -182,7 +182,7 @@ async def test_our_own_key_is_released(rig: _Rig, act: _Act) -> None:
     assert rig.transmitting()
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 @_AUTOMATIC
@@ -192,7 +192,7 @@ async def test_our_latched_transmit_is_released(rig: _Rig, act: _Act) -> None:
     assert rig.transmitting()
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 @_AUTOMATIC
@@ -213,7 +213,7 @@ async def test_radio_still_playing_our_cw_or_tune_is_released(
     assert rig.transmitting()
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 @_AUTOMATIC
@@ -225,7 +225,7 @@ async def test_tuner_on_does_not_make_the_next_transmission_ours(
     rig.key_at_radio()
     before = rig.offs()
     await act(rig)
-    _expect_left_alone(rig, before)
+    _assert_left_alone(rig, before)
 
 
 @_AUTOMATIC
@@ -234,7 +234,7 @@ async def test_tune_started_by_us_is_released(rig: _Rig, act: _Act) -> None:
     rig.key_at_radio()  # the radio transmits by itself while it tunes
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 async def test_a_lost_link_records_no_debt_for_a_clean_record(rig: _Rig) -> None:
@@ -268,7 +268,7 @@ async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig, act: _Act) -> No
     rig.key_at_radio()
     before = rig.offs()
     await act(rig)
-    _expect_left_alone(rig, before)
+    _assert_left_alone(rig, before)
 
 
 @_AUTOMATIC
@@ -297,7 +297,7 @@ async def test_cw_or_tune_started_while_a_release_finishes_is_released(
     assert rig.transmitting()
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 @_AUTOMATIC
@@ -323,14 +323,14 @@ async def test_a_release_still_owed_for_our_cw_or_tune_is_sent(
         assert rig.composition.release_required
         assert rig.offs() == before
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 async def test_an_asked_release_ends_a_foreign_transmission(rig: _Rig) -> None:
     rig.key_at_radio()
     before = rig.offs()
     assert await rig.composition.authority.force_off() is ManagedTxOutcome.ACCEPTED
-    _expect_released(rig, before)
+    _assert_released(rig, before)
 
 
 async def test_an_automatic_release_still_cancels_a_queued_key(rig: _Rig) -> None:
@@ -366,13 +366,13 @@ async def test_key_whose_release_was_given_up_is_released(rig: _Rig, act: _Act) 
     fake.ignore_off = False
     before = rig.offs()
     await act(rig)
-    _expect_released(rig, before)
+    _assert_released(rig, before)
     if act is _reconnect:
         # The release is finished now, though its notice is still shown.
         rig.key_at_radio()
         before = rig.offs()
         await act(rig)
-        _expect_left_alone(rig, before)
+        _assert_left_alone(rig, before)
 
 
 async def _remote_station(rig: _Rig) -> tuple[WebServer, str, object]:
@@ -432,7 +432,7 @@ async def test_remote_end_leaves_a_foreign_transmission_alone(
     before = rig.offs()
     try:
         await act(server, key)
-        _expect_left_alone(rig, before)
+        _assert_left_alone(rig, before)
     finally:
         await _close(server)
 
@@ -449,6 +449,6 @@ async def test_remote_end_releases_the_sessions_own_key(
         assert rig.transmitting()
         before = rig.offs()
         await act(server, key)
-        _expect_released(rig, before)
+        _assert_released(rig, before)
     finally:
         await _close(server)

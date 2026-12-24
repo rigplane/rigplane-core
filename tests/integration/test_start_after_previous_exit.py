@@ -181,3 +181,4 @@ async def test_the_first_start_ever_releases_a_keyed_radio(station: _Station) ->
     station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
     await station.start()
     await await_until(lambda: not station.sim.ptt_on, timeout=15)
+    assert station.offs()
