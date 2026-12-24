@@ -10,6 +10,13 @@ is opened.
 "On air" means audio that arrived while the simulated radio itself was
 transmitting. A command reply never counts as evidence.
 
+NOT covered: how Core plays LAN RX audio when the computer is busy. The LAN RX
+leg runs on a virtual clock from the start of the stream, and the marker waits
+until Core's playout has stopped discarding frames. So this test stays green
+when playout falls behind real time and discards frames that arrive after their
+deadline, which was seen here on a loaded host: MOR-6520 (playout delay and
+late-arrival discards).
+
 FAKE RADIOS ONLY: nothing here can key a real radio.
 """
 
@@ -52,7 +59,11 @@ from rigplane.backends.config import (  # noqa: E402
 from rigplane.backends.factory import create_radio  # noqa: E402
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
-from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
+from rigplane.testing.timing import (  # noqa: E402
+    VirtualClock,
+    await_until,
+    await_until_released,
+)
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -92,9 +103,8 @@ _LOGIN = {"username": "testuser", "password": "testpass"}
 _FRAME_MS = 20
 # How long one leg may wait for its real event before it counts as failed.
 _PATIENCE_S = 8.0
-# Quiet frames after the RX marker, to push it out of Core's playout buffer,
-# which holds up to ``lan_stream._RX_MAX_DELAY``.
-_PLAYOUT_TAIL_FRAMES = int(_RX_MAX_DELAY * 1000) // _FRAME_MS + 2
+# As many frames as Core's playout buffer can hold (``lan_stream._RX_MAX_DELAY``).
+_PLAYOUT_FRAMES = int(_RX_MAX_DELAY * 1000) // _FRAME_MS + 2
 # A socket reader ends with the rig, not on a quiet channel.
 _READER_TIMEOUT_S = 120.0
 
@@ -115,6 +125,11 @@ def _frames(pcm: bytes, rate: int) -> list[bytes]:
 
 
 class _RadioAudio(Protocol):
+    clock: VirtualClock | None  # what the event loop runs on, if not real time
+
+    def rx_leg(self) -> contextlib.AbstractAsyncContextManager[None]:
+        """Around the RX leg, from before the client asks for RX audio."""
+
     def tick(self) -> None:
         """Let the radio's audio hardware run for one poll of a wait."""
 
@@ -131,6 +146,7 @@ class _LanAudio:
     def __init__(self, sim: MockIcomRadio, tmp_path: Path, *, deaf: bool) -> None:
         self._sim = sim
         self._deaf = deaf  # the radio streams on, without what it should hear
+        self.clock: VirtualClock | None = None
         # Set by ``_rig``: whether the client holds all RX audio sent so far,
         # and Core's playout buffer of the running stream.
         self.caught_up: Callable[[], bool] = lambda: True
@@ -149,28 +165,50 @@ class _LanAudio:
     def tick(self) -> None:
         """Nothing to do: the simulator streams on the event loop."""
 
-    async def play_rx(self, pcm: bytes, rate: int) -> None:
-        self._set_source(bytes(len(pcm)) if self._deaf else pcm, rate)
-        # The simulator skips RX bursts and Core's playout skips frames when a
-        # busy host stalls the loop. On a virtual clock a stall costs no time.
-        # The playout took the loop's real clock when the stream started, so it
-        # is given this one too: its timers and its deadlines must agree.
-        loop = asyncio.get_running_loop()
-        clock = VirtualClock(start=loop.time())
-        clock.install(loop)
+    @contextlib.asynccontextmanager
+    async def rx_leg(self) -> AsyncIterator[None]:
+        """One virtual clock for the simulator and Core's playout: neither skips
+        audio because a busy host stalled the loop they share."""
+        async with VirtualClock.on_running_loop() as self.clock:
+            try:
+                yield
+            finally:
+                self.clock = None
+        if (playout := self.playout()) is not None:
+            playout.clock = asyncio.get_running_loop().time
+
+    async def _stream(self, frames: int) -> None:
+        assert self.clock is not None
+        for _ in range(frames):
+            await self.clock.elapse(_FRAME_MS / 1000)
+            await await_until(
+                self.caught_up,
+                timeout=_GATE_TIMEOUT_S,
+                description="the client to receive the RX audio sent so far",
+            )
+
+    async def _playout_in_step(self) -> None:
+        """Quiet RX audio until Core's playout has discarded nothing for as long
+        as it can hold a frame (what this leaves uncovered: module docstring)."""
         playout = self.playout()
-        real_clock, playout.clock = playout.clock, clock
-        try:
-            for _ in range(len(_frames(pcm, rate)) + _PLAYOUT_TAIL_FRAMES):
-                await clock.elapse(_FRAME_MS / 1000)
-                await await_until(
-                    self.caught_up,
-                    timeout=_GATE_TIMEOUT_S,
-                    description="the client to receive the RX audio sent so far",
-                )
-        finally:
-            playout.clock = real_clock
-            clock.uninstall(loop)
+        assert playout is not None, "Core has no RX stream"
+        assert playout.clock is self.clock, "the RX stream started on another clock"
+
+        def discards() -> tuple[int, ...]:
+            return playout.stale_count, playout.gap_count, playout.overrun_count
+
+        for _ in range(10):
+            before = discards()
+            await self._stream(_PLAYOUT_FRAMES)
+            if discards() == before:
+                return
+        raise AssertionError(f"Core's playout keeps discarding RX: {discards()}")
+
+    async def play_rx(self, pcm: bytes, rate: int) -> None:
+        await self._playout_in_step()
+        self._set_source(bytes(len(pcm)) if self._deaf else pcm, rate)
+        # Then quiet frames, to push the marker out of the playout buffer.
+        await self._stream(len(_frames(pcm, rate)) + _PLAYOUT_FRAMES)
 
     def on_air(self) -> bytes:
         return b"".join(f.payload for f in self._sim.audio_tx_frames if f.ptt)
@@ -211,6 +249,10 @@ class _UsbAudio:
         self._rx_queue: deque[bytes] = deque()
         self._quiet = bytes(48_000 * 2 * _FRAME_MS // 1000)
         self._on_air = bytearray()
+        self.clock: VirtualClock | None = None
+
+    def rx_leg(self) -> contextlib.AbstractAsyncContextManager[None]:
+        return contextlib.nullcontext()
 
     def tick(self) -> None:
         capture = self._computer.captures.get(_CODEC_IN.id)
@@ -266,8 +308,9 @@ class _Client:
     rx_rate: int = 0
     tx_rate: int = 0
     rx_pcm: bytearray = field(default_factory=bytearray)  # mono: first channel
-    rx_seq: int = -1  # of the newest RX frame
+    rx_seq: int = 0xFFFF  # of the newest RX frame; before the first, 0 is next
     replies: dict[str, dict[str, Any]] = field(default_factory=dict)
+    readers: list[asyncio.Task[None]] = field(default_factory=list)
 
     async def open(self) -> None:
         await self.control.connect()
@@ -277,13 +320,17 @@ class _Client:
             lambda message: message.get("type") == "audio_tx_format"
         )
         self.tx_rate = tx["sample_rate"]
-        await self.audio.send(
-            {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
-        )
-        rx = await self.audio._until(  # noqa: SLF001
-            lambda message: message.get("type") == "audio_format"
-        )
-        self.rx_rate = rx["sample_rate"]
+        self.readers.append(asyncio.create_task(self.read_control()))
+
+    def start_rx(self) -> None:
+        self.readers.append(asyncio.create_task(self.listen()))
+
+    async def close(self) -> None:
+        for reader in self.readers:
+            reader.cancel()
+        await asyncio.gather(*self.readers, return_exceptions=True)
+        await self.audio.close()
+        await self.control.close()
 
     async def read_control(self) -> None:
         """Read the control channel until cancelled: the server drops a client
@@ -309,12 +356,20 @@ class _Client:
         )
 
     async def listen(self) -> None:
-        """Collect RX audio until cancelled."""
+        """Ask for RX audio and collect it until cancelled."""
+        await self.audio.send(
+            {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+        )
         while True:
             opcode, payload = await _ws_recv_frame(
                 self.audio._reader,  # noqa: SLF001
                 timeout=_READER_TIMEOUT_S,
             )
+            if opcode == 0x1:
+                message = json.loads(payload)
+                if message.get("type") == "audio_format":
+                    self.rx_rate = message["sample_rate"]
+                continue
             if opcode != 0x2 or payload[0] != MSG_TYPE_AUDIO_RX:
                 continue
             _, codec, seq, _, channels, _ = struct.unpack_from("<BBHHBB", payload)
@@ -351,7 +406,13 @@ class _Rig:
             self.audio.tick()
             return condition()
 
+        clock = self.audio.clock
         try:
+            if clock is not None:
+                # Slower than real time: no timeout runs out before its real reply.
+                return await await_until_released(
+                    poll, clock, timeout=_GATE_TIMEOUT_S, step=0.005
+                )
             return await await_until(poll, timeout=_PATIENCE_S)
         except AssertionError:
             return False
@@ -435,19 +496,9 @@ async def _rig(
             if isinstance(audio, _LanAudio):
                 audio.caught_up = _lan_caught_up(backend.radio, stack, client)
                 audio.playout = lambda: stack.radio._audio_stream._jitter_buffer  # noqa: SLF001
-            readers = [
-                asyncio.create_task(client.listen()),
-                asyncio.create_task(client.read_control()),
-            ]
-            try:
-                yield _Rig(backend, audio, stack, client)
-            finally:
-                for reader in readers:
-                    reader.cancel()
-                await asyncio.gather(*readers, return_exceptions=True)
+            yield _Rig(backend, audio, stack, client)
         finally:
-            await client.audio.close()
-            await client.control.close()
+            await client.close()
             await _tear_down_stack(stack)
     finally:
         await backend.stop()
@@ -489,18 +540,23 @@ async def _run_scenario(
     problems: dict[str, list[str]] = {}
     async with _rig(radio_id, fault, tmp_path, monkeypatch) as rig:
         client, audio = rig.client, rig.audio
-        rx_spec = MarkerSpec(**{**vars(_RX_MARKER), "sample_rate": client.rx_rate})
         tx_spec = MarkerSpec(**{**vars(_TX_MARKER), "sample_rate": client.tx_rate})
 
         # RX: once the stream runs, the radio hears the marker; the client must.
-        await rig.reached(lambda: bool(client.rx_pcm))
-        marker = render_marker_pcm16(rx_spec)
-        loud = np.count_nonzero(np.frombuffer(marker, dtype="<i2"))
-        await audio.play_rx(marker, client.rx_rate)
-        await rig.reached(
-            lambda: np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
-        )
-        heard = bytes(client.rx_pcm)
+        async with audio.rx_leg():
+            client.start_rx()
+            await rig.reached(lambda: bool(client.rx_rate and client.rx_pcm))
+            assert client.rx_rate, "Core never named the RX audio format"
+            rx_spec = MarkerSpec(**{**vars(_RX_MARKER), "sample_rate": client.rx_rate})
+            marker = render_marker_pcm16(rx_spec)
+            loud = np.count_nonzero(np.frombuffer(marker, dtype="<i2"))
+            await audio.play_rx(marker, client.rx_rate)
+            await rig.reached(
+                lambda: (
+                    np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
+                )
+            )
+            heard = bytes(client.rx_pcm)
 
         # PTT: the radio itself must transmit, and Core must see it do so.
         assert not rig.transmitting()
