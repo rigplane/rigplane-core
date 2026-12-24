@@ -9269,10 +9269,10 @@ class WebServer:
                 exc,
             )
         finally:
+            ended.set_result(None)
             if ticket is not None:
                 self._controller.detach(ticket)
                 self._controller_handler_tasks.pop(ticket, None)
-            ended.set_result(None)
             if keepalive is not None:
                 keepalive.cancel()
                 try:
