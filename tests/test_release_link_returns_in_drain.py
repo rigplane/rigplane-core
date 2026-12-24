@@ -405,6 +405,7 @@ async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> N
 
 
 @pytest.mark.parametrize("link", ["up", "lost"])
+@pytest.mark.parametrize("rig", [*_RIGS, "ic7610-lan"], indirect=True)
 async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) -> None:
     await _key(rig)
     if link == "lost":
