@@ -121,7 +121,9 @@ def build_external_rigctld_acquisition_profile(
     the six gated controls (``None`` when no block parsed -- missing
     information must not remove controls, so every control stays
     declared as today). A control the statement does not list is
-    declared UNSUPPORTED, so it is neither polled nor advertised.
+    declared UNSUPPORTED, so it is neither polled nor advertised -- nor
+    required at startup, since a control the daemon cannot read can
+    never be observed.
     """
 
     def _control_capability(
@@ -134,6 +136,9 @@ def build_external_rigctld_acquisition_profile(
             return FieldCapability(
                 path=path,
                 availability=FieldAvailability.UNSUPPORTED,
+                # MOR-181: a control the daemon does not list can never be
+                # observed, so startup must not wait for it.
+                startup_required=False,
                 diagnostic=(
                     f"External rigctld does not expose {path.name.replace('_', ' ')}"
                 ),
@@ -214,6 +219,9 @@ def build_external_rigctld_acquisition_profile(
             ),
             polling=vfo_supported,
             command_response_observable=vfo_supported,
+            # MOR-181: without VFO slot commands the slot can never be
+            # observed, so startup must not wait for it.
+            startup_required=vfo_supported,
             supported_controls=("set_vfo_slot",) if vfo_supported else (),
             diagnostic=(
                 ""
@@ -224,6 +232,9 @@ def build_external_rigctld_acquisition_profile(
         FieldCapability(
             path=_POWER,
             availability=FieldAvailability.UNSUPPORTED,
+            # MOR-181: no power-state read exists, so startup must not
+            # wait for it.
+            startup_required=False,
             diagnostic="External rigctld does not expose power state",
         ),
     ]
