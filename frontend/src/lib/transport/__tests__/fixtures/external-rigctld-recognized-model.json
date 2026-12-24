@@ -2634,6 +2634,7 @@
         "keySpeed": null,
         "lastCommandedSource": null,
         "lastRecalledChannel": null,
+        "lastRecalledGroup": null,
         "main": {
           "activeSlot": "A",
           "afLevel": 0.2980392156862745,
@@ -6153,6 +6154,7 @@
         "keySpeed": null,
         "lastCommandedSource": null,
         "lastRecalledChannel": null,
+        "lastRecalledGroup": null,
         "main": {
           "activeSlot": "A",
           "afLevel": 0.2980392156862745,
