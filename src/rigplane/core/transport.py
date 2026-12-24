@@ -705,8 +705,9 @@ class IcomTransport:
             self._ping_task = asyncio.create_task(self._ping_loop())
 
     def start_idle_loop(self) -> None:
-        """Start periodic idle keepalive task
-    (learned from wfview's reverse engineering of the protocol).
+        """Start periodic idle keepalive task.
+
+        Learned from wfview's reverse engineering of the protocol.
 
         Sends a tracked control packet every IDLE_PERIOD when no other
         tracked packet has been sent recently.  This keeps the radio's
