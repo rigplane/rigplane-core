@@ -8,7 +8,7 @@
  * shared `MockWebSocket` fake) and the microphone (`tx-adapter`).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createManagedTxGesture } from '../../../components-v2/wiring/managed-tx-gesture';
+import { createManagedTxGesture } from '../../../../components-v2/wiring/managed-tx-gesture';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 
 const h = vi.hoisted(() => ({
