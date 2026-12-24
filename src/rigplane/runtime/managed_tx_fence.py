@@ -34,6 +34,10 @@ class TxAbortFence:
         self._epoch = 0
         self._next_number = 0
         self._cancellations: dict[TxAbortToken, tuple[Cancellation, str | None]] = {}
+        #: MOR-6200: when a transmission of ours began that the managed-TX
+        #: record does not show (CW text and tune end inside the radio, a
+        #: given-up release may not have ended); ``time.monotonic`` clock.
+        self.unrecorded_tx_at: float | None = None
 
     @property
     def epoch(self) -> int:

@@ -2,9 +2,7 @@
 
 Every place that ends a transmission without being asked is driven twice, on
 two rig profiles: with our key on (PTT-off is written) and with the operator
-keying the radio at its front panel (nothing is written). The foreign rows are
-strict xfails: they reproduce what Core does today, and the fix has to remove
-the mark. The other rows guard our own release and must never turn red.
+keying the radio at its front panel (nothing is written).
 
 ``tests/integration/test_leaves_foreign_tx.py`` covers a dropped LAN link and
 the audio socket over the full web stack. A radio keyed when the process
@@ -37,13 +35,6 @@ from rigplane.runtime.managed_tx_state import ManagedTxOutcome, ReleaseGivenUp
 from rigplane.runtime.radio import IcomRadio
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
-
-
-class _ForeignTxCut(AssertionError):
-    """PTT-off was written under the operator's transmission.
-
-    The only failure an xfail row expects: a setup step that fails stays red.
-    """
 
 
 class _Ftx1(_YaesuStartupFake):
@@ -144,14 +135,11 @@ _AUTOMATIC = pytest.mark.parametrize(
     ],
 )
 _Act = Callable[[_Rig], Awaitable[None]]
-_TODAY = pytest.mark.xfail(
-    strict=True, raises=_ForeignTxCut, reason="MOR-6200: Core releases it today"
-)
 
 
 def _expect_left_alone(rig: _Rig, offs_before: int) -> None:
-    if rig.offs() != offs_before or not rig.transmitting():
-        raise _ForeignTxCut("PTT-off written under the operator's transmission")
+    assert rig.offs() == offs_before, "PTT-off written under the operator's TX"
+    assert rig.transmitting()
 
 
 def _expect_released(rig: _Rig, offs_before: int) -> None:
@@ -159,7 +147,6 @@ def _expect_released(rig: _Rig, offs_before: int) -> None:
     assert not rig.transmitting()
 
 
-@_TODAY
 @_AUTOMATIC
 async def test_foreign_transmission_is_left_alone(rig: _Rig, act: _Act) -> None:
     rig.key_at_radio()
@@ -209,6 +196,61 @@ async def test_radio_still_playing_our_cw_or_tune_is_released(
     _expect_released(rig, before)
 
 
+async def test_a_lost_link_records_no_debt_for_a_clean_record(rig: _Rig) -> None:
+    """A debt here would cut the operator's TX at the reconnect instead."""
+    authority = rig.composition.authority
+    rig.key_at_radio()
+    await authority.provider_unavailable()
+    assert not authority.snapshot_nowait().state.release_required
+
+
+async def test_a_lost_link_owes_the_release_of_our_cw_or_tune(rig: _Rig) -> None:
+    async def send(_is_current: Callable[[], bool]) -> None:
+        rig.key_at_radio()
+
+    authority = rig.composition.authority
+    await rig.composition.local_tx_work_runner.run(send)
+    await authority.provider_unavailable()
+    assert authority.snapshot_nowait().state.release_required
+
+
+async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig) -> None:
+    """A finished release after our CW: the next transmission is not ours."""
+
+    async def send(_is_current: Callable[[], bool]) -> None:
+        rig.key_at_radio()
+
+    await rig.composition.local_tx_work_runner.run(send)
+    assert await rig.composition.authority.force_off() is ManagedTxOutcome.ACCEPTED
+    assert not rig.transmitting()
+    rig.key_at_radio()
+    before = rig.offs()
+    await _disconnect(rig)
+    _expect_left_alone(rig, before)
+
+
+async def test_an_asked_release_ends_a_foreign_transmission(rig: _Rig) -> None:
+    rig.key_at_radio()
+    before = rig.offs()
+    assert await rig.composition.authority.force_off() is ManagedTxOutcome.ACCEPTED
+    _expect_released(rig, before)
+
+
+async def test_an_automatic_release_still_cancels_a_queued_key(rig: _Rig) -> None:
+    """Nothing of ours is on the air, but a key on its way must not follow."""
+    authority = rig.composition.authority
+    never_ready = asyncio.get_running_loop().create_future()
+    queued = authority.start_ptt_submission(True, "client", ready=never_ready)
+    before = rig.offs()
+    assert await authority.release_ours() is ManagedTxOutcome.ACCEPTED
+    await asyncio.gather(queued, return_exceptions=True)
+    assert queued.cancelled() or queued.exception() or (
+        queued.result().outcome is ManagedTxOutcome.REJECTED
+    )
+    assert not rig.transmitting()
+    assert rig.offs() == before
+
+
 @pytest.mark.parametrize("rig", ["FTX-1"], indirect=True)
 @_AUTOMATIC
 async def test_key_whose_release_was_given_up_is_released(rig: _Rig, act: _Act) -> None:
@@ -228,6 +270,12 @@ async def test_key_whose_release_was_given_up_is_released(rig: _Rig, act: _Act) 
     before = rig.offs()
     await act(rig)
     _expect_released(rig, before)
+    if act is _reconnect:
+        # The release is finished now, though its notice is still shown.
+        rig.key_at_radio()
+        before = rig.offs()
+        await act(rig)
+        _expect_left_alone(rig, before)
 
 
 async def _remote_station(rig: _Rig) -> tuple[WebServer, str, object]:
@@ -278,7 +326,6 @@ async def _close(server: WebServer) -> None:
     await server._controller.settle()  # noqa: SLF001
 
 
-@_TODAY
 @_REMOTE
 async def test_remote_end_leaves_a_foreign_transmission_alone(
     rig: _Rig, act: _RemoteAct
