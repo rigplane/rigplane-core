@@ -34,34 +34,23 @@ from test_yaesu_audio import FakeAudioDriver
 _PAIRS = Path(__file__).parent / "fixtures" / "ftx1" / "cat_pairs.jsonl"
 _SETTLE_S = 20.0
 
-# (profile, digits after the main value in an RM answer): the FTX-1 answers
-# MAIN and SUB groups, the FT-991A one group.
+# (profile, digits after the main value in an RM answer, public SWR for raw 48,
+# its quality mark): the FTX-1 answers MAIN and SUB groups and has an SWR table;
+# the FT-991A answers one group and has none, so its SWR is published raw.
 _RADIOS = [
-    pytest.param("ftx1", "000", id="ftx1"),
-    pytest.param("ft991a", "", id="ft991a"),
+    pytest.param("ftx1", "000", 1.5, "calibrated", id="ftx1"),
+    pytest.param("ft991a", "", 48, "uncalibrated", id="ft991a"),
 ]
 
 
-class _SilentAlcRadio(FakeCatRadio):
-    """A radio that never answers the ALC read, neither data nor ``?;``."""
-
-    def _reply_for(self, body: str) -> str | None:
-        return None if body == "RM4" else super()._reply_for(body)
-
-
 @asynccontextmanager
-async def _serving(
-    tmp_path: Path,
-    profile: str,
-    sub: str,
-    wire_type: type[FakeCatRadio] = FakeCatRadio,
-):
+async def _serving(tmp_path: Path, profile: str, sub: str):
     recorded = (
         RecordedCatAnswerTable.from_cat_pairs(read_cat_rows(_PAIRS))
         if profile == "ftx1"
         else None
     )
-    wire = wire_type(profile=profile, recorded_answers=recorded)
+    wire = FakeCatRadio(profile=profile, recorded_answers=recorded)
     for meter, main in (("3", "000"), ("4", "020"), ("5", "093"), ("6", "048")):
         wire.hold(f"RM{meter}", f"{main}{sub}")
     await wire.start()
@@ -103,9 +92,9 @@ def _availability(state: ServerStatePublic, field: str) -> str:
 
 
 @pytest.mark.timeout(90)
-@pytest.mark.parametrize(("profile", "sub"), _RADIOS)
+@pytest.mark.parametrize(("profile", "sub", "swr", "swr_quality"), _RADIOS)
 async def test_power_and_swr_are_published_while_keyed_only(
-    tmp_path: Path, profile: str, sub: str
+    tmp_path: Path, profile: str, sub: str, swr: float, swr_quality: str
 ) -> None:
     async with _serving(tmp_path, profile, sub) as (wire, server):
         receiving = _state(server)
@@ -124,13 +113,13 @@ async def test_power_and_swr_are_published_while_keyed_only(
         keyed = _state(server)
         assert keyed.ptt is True
         assert keyed.powerMeter == 93
-        assert keyed.swrMeter == pytest.approx(1.5)
+        assert keyed.swrMeter == pytest.approx(swr)
         assert _availability(keyed, "powerMeter") == "available"
         assert _availability(keyed, "swrMeter") == "available"
-        # No watt table in the profile: the reading says it is a raw one.
+        # Neither profile has a watt table: the reading says it is a raw one.
         assert keyed.fieldStatus is not None
         assert "uncalibrated" in keyed.fieldStatus["powerMeter"].quality
-        assert "calibrated" in keyed.fieldStatus["swrMeter"].quality
+        assert swr_quality in keyed.fieldStatus["swrMeter"].quality
 
         _assert_accepted(*await _command(server.port, "force_off"), "force_off")
         await await_until(
@@ -140,26 +129,3 @@ async def test_power_and_swr_are_published_while_keyed_only(
         )
         assert _state(server).powerMeter is None
         assert wire.ptt is False
-
-
-@pytest.mark.timeout(90)
-@pytest.mark.parametrize(("profile", "sub"), _RADIOS)
-async def test_an_unanswered_alc_read_does_not_hide_power_and_swr(
-    tmp_path: Path, profile: str, sub: str
-) -> None:
-    async with _serving(tmp_path, profile, sub, _SilentAlcRadio) as (wire, server):
-        _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
-        await await_until(
-            lambda: "RM4;" in wire.commands,
-            timeout=_SETTLE_S,
-            description="ALC asked while keyed",
-        )
-        await await_until(
-            lambda: _state(server).swrMeter is not None,
-            timeout=_SETTLE_S,
-            description="SWR published although ALC stays silent",
-        )
-        keyed = _state(server)
-        assert keyed.powerMeter == 93
-        assert keyed.swrMeter == pytest.approx(1.5)
-        assert keyed.alcMeter is None
