@@ -50,6 +50,8 @@ class _Case:
             broadcaster=self.broadcaster,
             tx_gate=tx_gate,
         )
+        # As the server gives every audio channel its own source object.
+        self.handler._controller_audio_source = object()
 
     async def send(self, pcm: bytes, count: int) -> None:
         for _ in range(count):

@@ -115,7 +115,10 @@ async function installProbe(page: Page, press: boolean): Promise<void> {
         if (text && !toasts.includes(text)) toasts.push(text);
       }
       const key = keyOf();
-      if (pressFromScript && !pressed && key && !key.disabled) key.click();
+      if (pressFromScript && !pressed && key && !key.disabled) {
+        // An untrusted event: it runs the handler and is no user gesture.
+        key.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      }
     }, 100);
     setInterval(() => {
       console.log(prefix + JSON.stringify({
