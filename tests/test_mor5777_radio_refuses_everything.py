@@ -1,23 +1,28 @@
-"""MOR-5777: a radio switched off by its button refuses every request.
+"""MOR-5777: a radio that refuses every request looks switched off.
 
-The USB port stays open and each CI-V request is answered ``FA``. These rows
-drive the production serial backend, poller and public state over a fake cable
-and compare three radios: one that refuses everything, one that is silent on
-an open port, and one that refuses only some reads.
+An IC-7300 switched off by its button keeps its USB port and answers each
+CI-V request ``FA``. These rows drive the production serial backends, pollers
+and public state over a fake cable and compare a radio that refuses
+everything, one that is silent on an open port, one that refuses only some
+reads, and an idle one. The Yaesu rows feed ``?;``; they pin the shared rule,
+not what a switched-off Yaesu does.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.ic705.serial import Ic705SerialRadio
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+from rigplane.backends.yaesu_cat import transport as cat_transport
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -26,7 +31,15 @@ from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web.server import WebConfig, WebServer
 
 from test_icom7610_serial_radio import _FakeUsbAudioDriver
-from test_serial_link_health import _Cable, _finish, _patch_serial_monotonic, _Writer
+from test_managed_tx_production_fake_wire import _HttpWriter
+from test_serial_link_health import (
+    _api_json,
+    _Cable,
+    _finish,
+    _patch_serial_monotonic,
+    _Writer,
+)
+from test_yaesu_audio import FakeAudioDriver
 
 _FREQUENCY = b"\x00\x40\x07\x14\x00"
 _PTT_ON = b"\x1c\x00\x01"
@@ -34,23 +47,25 @@ _PTT_ON = b"\x1c\x00\x01"
 #: silent radio; a refusing radio gets no longer one.
 _LIMIT_S = 6.21
 
-_RADIOS: list[Any] = [
-    pytest.param(Ic7300SerialRadio, id="ic7300"),
-    pytest.param(Ic705SerialRadio, id="ic705"),
-]
+_ICOM: dict[str, Any] = {"ic7300": Ic7300SerialRadio, "ic705": Ic705SerialRadio}
+_RADIOS = [*_ICOM, "ftx1"]
 
 
 class _RefusingWriter(_Writer):
-    """Answers ``FA`` to each request the cable's radio refuses."""
+    """Answers ``FA`` or ``?;`` to each request the cable's radio refuses."""
 
     cable: _RefusingCable
 
     async def drain(self) -> None:
         payloads, self.pending = self.pending, []
         for payload in payloads:
-            body = payload[4:-1]
+            yaesu = self.cable.personality == "yaesu"
+            body = payload if yaesu else payload[4:-1]
             if self.cable.respond and self.cable.refuses(body):
-                self._answer(payload, b"\xfa")
+                if yaesu:
+                    self.reader.feed_data(b"?;")
+                else:
+                    self._answer(payload, b"\xfa")
             elif self.cable.respond and body in (b"\x25\x00", b"\x25\x01"):
                 self._answer(payload, body + _FREQUENCY)
             else:
@@ -64,8 +79,8 @@ class _RefusingWriter(_Writer):
 
 
 class _RefusingCable(_Cable):
-    def __init__(self) -> None:
-        super().__init__("icom")
+    def __init__(self, personality: str) -> None:
+        super().__init__(personality)
         self.refuses: Callable[[bytes], bool] = lambda _body: False
 
     async def open(self, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
@@ -85,11 +100,15 @@ class _RefusingCable(_Cable):
         self.respond = True
 
 
-def _rig(
-    radio_type: type[_IcomSerialRadioBase],
-) -> tuple[_RefusingCable, _IcomSerialRadioBase]:
-    cable = _RefusingCable()
-    radio = radio_type(
+def _rig(model: str, monkeypatch: pytest.MonkeyPatch) -> tuple[_RefusingCable, Any]:
+    if model not in _ICOM:
+        cable = _RefusingCable("yaesu")
+        monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
+        return cable, YaesuCatRadio(
+            device="COM3", profile=model, audio_driver=FakeAudioDriver()
+        )
+    cable = _RefusingCable("icom")
+    radio = _ICOM[model](
         device="COM3",
         civ_link=SerialCivLink(
             device="COM3",
@@ -102,9 +121,10 @@ def _rig(
     return cable, radio
 
 
-def _server(radio: _IcomSerialRadioBase) -> WebServer:
+def _server(radio: Any, *, read_only: bool = True) -> WebServer:
     return WebServer(
-        radio, WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True)
+        radio,
+        WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=read_only),
     )
 
 
@@ -129,7 +149,7 @@ async def _elapse_until(
 
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
-@pytest.mark.parametrize("radio_type", _RADIOS)
+@pytest.mark.parametrize("model", _RADIOS)
 @pytest.mark.parametrize(
     ("behaviour", "cause"),
     [("refuses", "radio_powered_off_likely"), ("silent", "radio_not_responding")],
@@ -138,11 +158,11 @@ async def test_switched_off_radio_leaves_ready_and_returns(
     clock: VirtualClock,
     behaviour: str,
     cause: str,
-    radio_type: type[_IcomSerialRadioBase],
+    model: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_serial_monotonic(clock, monkeypatch)
-    cable, radio = _rig(radio_type)
+    cable, radio = _rig(model, monkeypatch)
     server = _server(radio)
     try:
         await _finish(clock, radio.connect())
@@ -176,19 +196,24 @@ async def test_switched_off_radio_leaves_ready_and_returns(
 
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
-@pytest.mark.parametrize("radio_type", _RADIOS)
+@pytest.mark.parametrize("model", _RADIOS)
 async def test_radio_that_refuses_only_some_reads_stays_ready(
     clock: VirtualClock,
-    radio_type: type[_IcomSerialRadioBase],
+    model: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_serial_monotonic(clock, monkeypatch)
-    cable, radio = _rig(radio_type)
+    cable, radio = _rig(model, monkeypatch)
     server = _server(radio)
     refused: list[bytes] = []
 
     def refuses(body: bytes) -> bool:
-        if body[:1] in (b"\x03", b"\x19", b"\x25", b"\x27") or body == b"\x1c\x00":
+        if body in (b"ID;", b"IF;", b"FA;", b"TX;", b"\x1c\x00") or body[:1] in (
+            b"\x03",
+            b"\x19",
+            b"\x25",
+            b"\x27",
+        ):
             return False
         refused.append(body)
         return True
@@ -209,6 +234,80 @@ async def test_radio_that_refuses_only_some_reads_stays_ready(
 
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
+@pytest.mark.parametrize("model", _RADIOS)
+async def test_idle_radio_that_refuses_nothing_stays_ready(
+    clock: VirtualClock, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_serial_monotonic(clock, monkeypatch)
+    cable, radio = _rig(model, monkeypatch)
+    server = _server(radio)
+    try:
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
+        await clock.elapse(10.0)
+        for _ in range(600):
+            await clock.elapse(0.1)
+            assert _public(server) == ("ready", "unknown", True)
+    finally:
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
+
+
+def _pushed_causes(queue: BoundedQueue[dict[str, Any]]) -> list[str]:
+    return [
+        json.dumps(event)
+        for event in iter(lambda: None if queue.empty() else queue.get_nowait(), None)
+        if "radio_powered_off_likely" in json.dumps(event)
+    ]
+
+
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
+@pytest.mark.parametrize("model", _RADIOS)
+async def test_refusing_radio_reaches_the_page_and_the_station_seats(
+    clock: VirtualClock, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verdict is pushed without a request, and no seat blames the cable."""
+    _patch_serial_monotonic(clock, monkeypatch)
+    cable, radio = _rig(model, monkeypatch)
+    server = _server(radio, read_only=False)
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=10_000)
+    try:
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
+        await clock.elapse(10.0)
+        server.register_control_event_queue(queue)
+        assert _pushed_causes(queue) == []
+
+        cable.switch_off("refuses")
+        pushed: list[str] = []
+        started = clock()
+        while not pushed and clock() - started < _LIMIT_S:
+            await clock.elapse(0.1)
+            pushed = _pushed_causes(queue)
+        assert pushed, "no state message named the cause"
+
+        station = (await _api_json(server, "/api/v1/station"))["station"]
+        assert station["readiness"] == "radio_powered_off_or_unreachable"
+        assert "USB" not in station["message"]
+
+        writer = _HttpWriter()
+        connect = server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/radio/connect",
+            headers={},
+        )
+        await _finish(clock, connect)
+        assert b"backend_recovering" not in bytes(writer.buffer)
+        assert writer.status == 200
+    finally:
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
+
+
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize(("behaviour", "ons_while_off"), [("refuses", 1), ("silent", 0)])
 async def test_key_requested_while_off_does_not_start_on_return(
     clock: VirtualClock,
@@ -218,7 +317,7 @@ async def test_key_requested_while_off_does_not_start_on_return(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_serial_monotonic(clock, monkeypatch)
-    cable, radio = _rig(Ic7300SerialRadio)
+    cable, radio = _rig("ic7300", monkeypatch)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
     server = _server(radio)

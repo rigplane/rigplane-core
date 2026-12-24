@@ -10,8 +10,8 @@ export function powerRequestAllowed(on: boolean, origin?: 'powered-off-overlay')
   if (origin === 'powered-off-overlay') {
     return on && runtime.caps?.powerOnCommand === true
       && runtime.radioHealth?.likelyCause !== 'radio_not_connected'
-      && (power === false || (power !== true
-        && runtime.radioHealth?.likelyCause === 'radio_powered_off_likely'));
+      && (power === false
+        || runtime.radioHealth?.likelyCause === 'radio_powered_off_likely');
   }
   return hasCapability('power_control') && power !== null && power !== on;
 }

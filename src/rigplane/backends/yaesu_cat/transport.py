@@ -138,12 +138,13 @@ class TransportStats:
     bytes_flushed: int = 0
     last_error: str = ""
     _consecutive_errors: int = field(default=0, repr=False)
+    _consecutive_rejections: int = field(default=0, repr=False)
     _reconnect_episode_counted: bool = field(default=False, repr=False)
 
     def record_success(self) -> None:
         """A radio exchange completed: reset the error streak and close the
         loss episode, so the next reconnect opens a new episode."""
-        self._consecutive_errors = 0
+        self.record_port_open()
         self._reconnect_episode_counted = False
 
     def record_port_open(self) -> None:
@@ -151,6 +152,7 @@ class TransportStats:
         streak (the reconnect threshold depends on it) but leave the loss
         episode open — only a successful exchange closes it."""
         self._consecutive_errors = 0
+        self._consecutive_rejections = 0
 
     def record_reconnect_attempt(self) -> None:
         """Count one reconnect attempt; the first attempt of a loss episode
@@ -166,9 +168,19 @@ class TransportStats:
         self._consecutive_errors += 1
         self.last_error = msg
 
+    def record_rejection(self, msg: str) -> None:
+        """An error of the exchange, not of the link: the radio said ``?;``."""
+        self.record_error(msg)
+        self._consecutive_rejections += 1
+
     @property
     def consecutive_errors(self) -> int:
         return self._consecutive_errors
+
+    @property
+    def consecutive_link_errors(self) -> int:
+        """The error streak without refusals: a reopen cannot cure those."""
+        return self._consecutive_errors - self._consecutive_rejections
 
 
 # ── Transport ─────────────────────────────────────────────────────────
@@ -252,7 +264,7 @@ class YaesuCatTransport:
 
     @property
     def connected(self) -> bool:
-        return self.io_available and self.responding
+        return self.io_available and self._link_health.link_alive
 
     @property
     def responding(self) -> bool:
@@ -261,6 +273,10 @@ class YaesuCatTransport:
     @property
     def no_reply(self) -> bool:
         return self._link_health.no_reply
+
+    @property
+    def refusing(self) -> bool:
+        return self._link_health.refusing
 
     @property
     def io_available(self) -> bool:
@@ -579,7 +595,7 @@ class YaesuCatTransport:
                 continue
             drained += 1
             if line == "?":
-                self._stats.record_error(f"rejected: {command}")
+                self._stats.record_rejection(f"rejected: {command}")
                 raise CatCommandRejected(
                     f"Radio rejected command {command!r} (returned '?;')",
                     command=command,
@@ -597,10 +613,15 @@ class YaesuCatTransport:
         return (
             health.io_failed
             or (health.no_reply and self._silent_reopen_generation != health.generation)
-            or self._stats.consecutive_errors >= _RECONNECT_AFTER_ERRORS
+            or self._stats.consecutive_link_errors >= _RECONNECT_AFTER_ERRORS
         )
 
     # ── Public API (all acquire exchange gate) ────────────────────────
+
+    def _record_refusal(self, answer_window: float) -> None:
+        now = time.monotonic()
+        self._link_health.record_reply(now)
+        self._link_health.record_refusal(now, answer_window)
 
     def _capture_response_currency(self) -> Callable[[], bool]:
         writer = self._writer
@@ -657,7 +678,7 @@ class YaesuCatTransport:
                 drained = await self._drain_responses(command)
             except CatCommandRejected:
                 if response_is_current():
-                    self._link_health.record_reply(time.monotonic())
+                    self._record_refusal(self._timeout)
                 raise
             self._stats.record_success()
             if drained and self._debug_logging:
@@ -752,9 +773,9 @@ class YaesuCatTransport:
                 # ── ?; = command rejected ──
                 if response == "?":
                     if response_is_current():
-                        self._link_health.record_reply(time.monotonic())
+                        self._record_refusal(timeout)
                     if not expect_rejection:
-                        self._stats.record_error(f"rejected: {command}")
+                        self._stats.record_rejection(f"rejected: {command}")
                     raise CatCommandRejected(
                         f"Radio rejected command {command!r} (returned '?;')",
                         command=command,

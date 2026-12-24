@@ -135,7 +135,7 @@
   "core.settings.vfo.equalize": "A=B",
   "core.settings.power.disabledReason": "Waiting for the radio to report its power state.",
   "core.overlay.poweredOff.label": "Radio is powered off",
-  "core.overlay.poweredOff.notAnsweringLabel": "Radio does not answer — it may be switched off",
+  "core.overlay.poweredOff.notAnsweringLabel": "The radio looks switched off.",
   "core.overlay.poweredOff.notConnectedLabel": "Radio not connected — the serial port did not open",
   "core.overlay.serial.permission_denied": "The operating system denied access to the serial device. Check the device's access permissions for the account and the running app. If packaged in a sandbox, also check device access in that package. Ask your system administrator to configure access.",
   "core.overlay.serial.busy": "The serial device is busy. Close another application using the port, then retry.",

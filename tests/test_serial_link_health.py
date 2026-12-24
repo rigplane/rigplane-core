@@ -184,7 +184,10 @@ async def _route_serial_response(radio: Any, response: bytes | None) -> None:
     except ValueError:
         return
     await radio._civ_runtime._route_civ_frame(
-        frame, generation=radio._civ_epoch, record_response=record_response
+        frame,
+        generation=radio._civ_epoch,
+        record_response=record_response,
+        record_refusal=response.record_refusal,
     )
 
 
@@ -1744,6 +1747,74 @@ async def test_shared_silence_latch_survives_open_and_requires_reply(
     health.end_session()
     assert health.responding
     assert health.response_count == 1
+
+
+def test_refusals_prove_the_link_and_not_the_radio() -> None:
+    health = SerialLinkHealth()
+    limit = SerialLinkHealth.silence_limit_s(2.0, 0.0)
+    health.record_refusal(10.0, 2.0)
+    health.record_refusal(10.0 + limit - 0.1, 2.0)
+    assert health.responding
+    health.record_refusal(10.0 + limit, 2.0)
+    assert health.refusing and not health.responding
+    assert health.link_alive
+    assert health.response_count == 0
+
+    health.record_response()
+    assert health.responding and not health.refusing
+
+
+def test_two_refusals_are_not_every_request() -> None:
+    health = SerialLinkHealth()
+    health.record_refusal(10.0, 2.0)
+    health.record_refusal(100.0, 2.0)
+    assert health.responding
+
+
+@pytest.mark.parametrize("ending", ["record_response", "end_refusals", "end_session"])
+def test_anything_but_a_refusal_ends_the_refused_run(ending: str) -> None:
+    health = SerialLinkHealth()
+    for step in range(100):
+        health.record_refusal(float(step), 2.0)
+        if step % 3 == 2:
+            getattr(health, ending)()
+        assert health.responding
+
+
+@pytest.mark.parametrize("loss", ["silence", "write_failure"])
+def test_a_refusal_after_a_loss_does_not_read_as_an_answer(loss: str) -> None:
+    health = SerialLinkHealth()
+    if loss == "write_failure":
+        health.record_failure()
+    else:
+        health.observe_poll(
+            now=1.0,
+            pending=False,
+            timeout_delta=SerialLinkHealth.TIMEOUT_THRESHOLD,
+            answer_window=2.0,
+            watchdog_interval=0.2,
+        )
+    assert not health.link_alive
+    health.record_refusal(2.0, 2.0)
+    assert health.link_alive
+    assert not health.responding
+    health.record_response()
+    assert health.responding
+
+
+def test_silence_after_refusals_is_silence() -> None:
+    health = SerialLinkHealth()
+    for now in (0.0, 2.0, 4.0):
+        health.record_refusal(now, 2.0)
+    assert health.refusing
+    health.observe_poll(
+        now=11.0,
+        pending=False,
+        timeout_delta=SerialLinkHealth.TIMEOUT_THRESHOLD,
+        answer_window=2.0,
+        watchdog_interval=0.2,
+    )
+    assert health.no_reply and not health.refusing
 
 
 @pytest.mark.asyncio

@@ -1450,9 +1450,10 @@ export function sendCommand(
   // request-driven values across a disconnect — this `_ctrl.isConnected()`
   // guard is what keeps the two policies from double-judging the same
   // command.)
-  if (_ctrl.isConnected() && !isLiveRadioAvailable() && pttIntent(name, params) !== 'off') {
+  const intent = pttIntent(name, params);
+  if (_ctrl.isConnected() && !isLiveRadioAvailable(intent === 'on') && intent !== 'off') {
     console.warn('[cmd] blocked while radio health is degraded', name);
-    if (pttIntent(name, params) === null) {
+    if (intent === null) {
       _ctrl.rejectNonPtt(commandId, 'radio health is degraded');
     }
     const now = Date.now();

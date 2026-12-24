@@ -1040,6 +1040,10 @@ def classify_radio_health(
     is ``radio_not_connected`` while the latest port open failed
     (``last_error`` set), otherwise ``radio_powered_off_likely``.
 
+    ``radio.radio_refusing`` (MOR-5777) is the backend's own evidence for the
+    same verdict on an open link: the radio refuses every request
+    (``core/serial_health.py: SerialLinkHealth.record_refusal``).
+
     ``operator_disconnected`` (MOR-3452) is the web server's record of an
     intentional operator disconnect: the verdict is ``idle`` /
     ``operator_disconnected`` with the link held at ``disconnected``,
@@ -1152,6 +1156,16 @@ def classify_radio_health(
             "sinceMs": 0,
             "lastError": last_error_value,
             **os_error_field,
+        }
+
+    if control_connected and _bool_attr(radio, "radio_refusing"):
+        return {
+            "serverReachable": True,
+            "radioLink": radio_link,
+            "readiness": "stalled",
+            "likelyCause": "radio_powered_off_likely",
+            "sinceMs": 0,
+            "lastError": last_error_value,
         }
 
     if ready:

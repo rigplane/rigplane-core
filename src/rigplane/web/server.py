@@ -5134,6 +5134,12 @@ class WebServer:
         elif radio is None:
             readiness = "requires_configuration_or_auth"
             message = "Start the station server with a configured radio target."
+        elif (
+            backend in {"icom_serial", "yaesu_cat"}
+            and health.get("likelyCause") == "radio_powered_off_likely"
+        ):
+            readiness = "radio_powered_off_or_unreachable"
+            message = "The radio looks switched off. Switch it on."
         elif backend in {"icom_serial", "yaesu_cat"}:
             readiness = "no_usb_radio_connected"
             message = "Connect the radio by USB and confirm serial permissions."

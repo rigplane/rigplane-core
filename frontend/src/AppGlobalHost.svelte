@@ -105,12 +105,11 @@
   // whatever the live link state does in between (the watchdog reopens the
   // silent port to 'connected' within seconds, which round 2's
   // radioLink 'reconnecting' condition never saw). The overlay follows
-  // that cause while power is not known ON, so Power ON stays reachable;
-  // no reading is fabricated for the overlay. powerOn known-true or
-  // known-false keeps its existing meanings.
+  // that cause, so Power ON stays reachable; no reading is fabricated for
+  // the overlay. The cause wins over a powerOn read earlier (MOR-5777): a
+  // radio switched off by its own button never reports that it is off.
   let radioNotAnswering = $derived(
-    runtime.radioPowerOn !== true
-      && runtime.radioHealth?.likelyCause === 'radio_powered_off_likely',
+    runtime.radioHealth?.likelyCause === 'radio_powered_off_likely',
   );
   // MOR-2876: the server started while the radio's serial port could not be
   // opened ('radio_not_connected'). The same overlay says so, without Power

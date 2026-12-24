@@ -194,6 +194,7 @@ from ..radio_poller import (  # noqa: TID251
 )
 from ..runtime_helpers import (  # noqa: TID251
     VFO_CAPABILITY_TAGS,
+    classify_radio_health,
     primary_receiver_snapshot_ids,
     projected_tuning_source_tag,
     projected_vfo_capability_tags,
@@ -1341,7 +1342,14 @@ class ControlHandler:
             return True
         connected = getattr(self._radio, "connected", False)
         connected_bool = connected if isinstance(connected, bool) else False
-        return bool(connected_bool and not self._radio_ready())
+        if not connected_bool or self._radio_ready():
+            return False
+        # MOR-5777: a switched-off radio on an open link is not a recovery.
+        return not (
+            getattr(self._radio, "_civ_recovering", False) is not True
+            and classify_radio_health(self._radio)["likelyCause"]
+            == "radio_powered_off_likely"
+        )
 
     async def _handle_text(self, text: str) -> None:
         try:

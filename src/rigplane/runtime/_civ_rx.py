@@ -2252,6 +2252,7 @@ class CivRuntime:
                             response_kwargs: dict[str, Any] = {}
                             if isinstance(pkt, SerialResponse):
                                 response_kwargs["record_response"] = pkt.record_response
+                                response_kwargs["record_refusal"] = pkt.record_refusal
                             await self._route_civ_frame(
                                 frame,
                                 generation=source_generation,
@@ -2276,6 +2277,7 @@ class CivRuntime:
         generation: int,
         store_provider_generation: int | None = None,
         record_response: Callable[[], None] | None = None,
+        record_refusal: Callable[[float, float], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         if generation != self._host._civ_epoch:
@@ -2306,6 +2308,7 @@ class CivRuntime:
             scope_frame = self._host._scope_assembler.feed(frame.data[1:], receiver)
             if scope_frame is not None:
                 self._stamp_liveness()
+                self.reply_health.end_refusals()
                 self._publish_scope_mode_observation(
                     scope_frame, receiver=receiver, frame=frame
                 )
@@ -2328,6 +2331,10 @@ class CivRuntime:
         )
         if counts_as_reply:
             self.reply_health.record_reply(time.monotonic())
+        if record_response is None:
+            # A LAN packet carries no serial session credit of its own.
+            record_response = self.reply_health.record_response
+            record_refusal = self.reply_health.record_refusal
 
         self._host._civ_request_tracker.expire_ack_sinks(
             answer_window=self._host._civ_get_timeout
@@ -2368,13 +2375,14 @@ class CivRuntime:
                 store_provider_generation=store_provider_generation,
                 record_response=record_response,
             )
-        if (
-            event.type in (CivEventType.ACK, CivEventType.NAK)
-            and frame.sub is None
-            and not frame.data
-            and record_response is not None
-        ):
+        if event.type is CivEventType.ACK and frame.sub is None and not frame.data:
             record_response()
+        elif (
+            event.type is CivEventType.NAK
+            and counts_as_reply
+            and record_refusal is not None
+        ):
+            record_refusal(time.monotonic(), self._host._civ_get_timeout)
         claimed: _CivDataTransaction | None = None
         transport = self._host._civ_transport
         if self._host._civ_request_tracker.resolve(

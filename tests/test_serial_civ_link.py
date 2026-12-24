@@ -824,6 +824,7 @@ async def test_receive_recoverable_io_error_returns_next_valid_frame(
                 parse_civ_frame(received),
                 generation=radio._civ_epoch,
                 record_response=record_response,
+                record_refusal=received.record_refusal,
             )
         assert link.connected is True
         assert link.healthy is True

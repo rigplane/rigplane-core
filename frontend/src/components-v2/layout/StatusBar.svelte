@@ -266,6 +266,9 @@
   let radioHealthLabel = $derived(
     deriveRadioHealthLabel({ health: radioHealth, rigConnected, radioReady, radioState }),
   );
+  // Written out next to the icon (MOR-5777), as the phone's radio-link line
+  // does. A short delay stays in the title only.
+  let radioReasonText = $derived(radioHealth?.readiness === 'delayed' ? '' : radioHealthLabel);
   let radioTooltip = $derived.by(() => {
     const summary = radioHealthLabel
       ? t('core.statusbar.indicator.radioWithReason', {
@@ -423,6 +426,9 @@
     <span class="indicator" role="status" title={radioTooltip} aria-label={radioTooltip} style="--indicator-color: {stateColor(radioIndicatorState)}">
       <span class="indicator-dot"></span>
       <Radio size={12} color="currentColor" strokeWidth={2.5} />
+      {#if radioReasonText}
+        <span class="radio-reason-label" data-testid="radio-reason">{radioReasonText}</span>
+      {/if}
     </span>
     <span class="indicator" role="status" title={t('core.statusbar.indicator.control', { state: controlState })} style="--indicator-color: {stateColor(controlState)}">
       <span class="indicator-dot"></span>
