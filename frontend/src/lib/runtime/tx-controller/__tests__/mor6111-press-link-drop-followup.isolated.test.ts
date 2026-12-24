@@ -61,6 +61,15 @@ const rxDocument = () => ({
   },
   txObservation: { observedPtt: 'off' as const },
 });
+const pttDocument = () => ({
+  ...rxDocument(),
+  managedTransmit: {
+    ...rxDocument().managedTransmit,
+    intent: { kind: 'ptt' as const, owner: 'test' },
+    releaseRequired: true,
+  },
+  txObservation: { observedPtt: 'on' as const },
+});
 const latchedDocument = () => ({
   ...rxDocument(),
   managedTransmit: {
@@ -73,6 +82,20 @@ const latchedDocument = () => ({
 
 const posts: unknown[] = [];
 const answered = new Set<string>();
+
+class StationWebSocket extends MockWebSocket {
+  override send(data: string) {
+    super.send(data);
+    try {
+      const frame = JSON.parse(data) as { type?: unknown; name?: unknown };
+      if (frame.type === 'cmd' && frame.name === 'ptt_off') {
+        h.document = rxDocument();
+      }
+    } catch {
+      // ignore non-JSON frames
+    }
+  }
+}
 
 async function setup() {
   const wsClient = (await import('$lib/transport/ws-client')) as WsClientModule;
@@ -112,6 +135,8 @@ const replyOk = (socket: MockWebSocket, name: string) => {
   const frame = frames(socket).find((item) => item.name === name && typeof item.id === 'string' && !answered.has(item.id));
   if (!frame) throw new Error(`no unanswered ${name} frame to answer`);
   answered.add(frame.id as string);
+  if (name === 'ptt_on') h.document = pttDocument();
+  if (name === 'ptt_off') h.document = rxDocument();
   socket.simulateMessage(JSON.stringify({ type: 'response', id: frame.id, ok: true }));
 };
 
@@ -136,7 +161,7 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     posts.length = 0;
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error install the mock as the global WebSocket constructor
-    globalThis.WebSocket = MockWebSocket;
+    globalThis.WebSocket = StationWebSocket;
     vi.resetModules();
     h.contexts.clear();
     h.document = rxDocument();
@@ -147,7 +172,10 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
       const url = String(input);
       if (url === '/api/v1/managed-transmit/command'
         && (init?.method ?? 'GET').toUpperCase() === 'POST') {
-        posts.push(JSON.parse(String(init?.body)));
+        const body = JSON.parse(String(init?.body)) as { operation?: string };
+        posts.push(body);
+        if (body.operation === 'transmit_on') h.document = latchedDocument();
+        if (body.operation === 'force_off') h.document = rxDocument();
         return new Response(JSON.stringify({}), { status: 202 });
       }
       if (url === '/api/v1/managed-transmit') {
@@ -313,7 +341,9 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     expect(posts).toEqual([]);
     expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
     expect(h.stop).toHaveBeenCalledTimes(1);
-    expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
+    await vi.waitFor(() => expect(facade.snapshot()).toMatchObject({ phase: 'idle' }));
+    expect(posts).toEqual([]);
+    expect(countFrames(socket, 'ptt_off')).toBe(1);
 
     connection.setRadioReady(true);
     facade.pttOn();

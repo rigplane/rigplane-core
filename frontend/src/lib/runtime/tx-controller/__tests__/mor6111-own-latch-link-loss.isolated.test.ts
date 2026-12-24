@@ -54,6 +54,15 @@ const rxDocument = () => ({
   },
   txObservation: { observedPtt: 'off' as const },
 });
+const pttDocument = () => ({
+  ...rxDocument(),
+  managedTransmit: {
+    ...rxDocument().managedTransmit,
+    intent: { kind: 'ptt' as const, owner: 'test' },
+    releaseRequired: true,
+  },
+  txObservation: { observedPtt: 'on' as const },
+});
 const latchedDocument = () => ({
   ...rxDocument(),
   managedTransmit: {
@@ -72,8 +81,9 @@ class RecordingWebSocket extends MockWebSocket {
     super.send(data);
     try {
       const frame = JSON.parse(data) as { type?: unknown; name?: unknown };
-      if (frame.type === 'command' && (frame.name === 'ptt_on' || frame.name === 'ptt_off')) {
+      if (frame.type === 'cmd' && (frame.name === 'ptt_on' || frame.name === 'ptt_off')) {
         sentOps.push(frame.name);
+        if (frame.name === 'ptt_off') h.document = rxDocument();
       }
     } catch {
       // ignore non-JSON frames
@@ -117,6 +127,8 @@ const replyOk = (socket: MockWebSocket, name: string) => {
   const frame = frames(socket).find((item) => item.name === name && typeof item.id === 'string' && !answered.has(item.id));
   if (!frame) throw new Error(`no unanswered ${name} frame to answer`);
   answered.add(frame.id as string);
+  if (name === 'ptt_on') h.document = pttDocument();
+  if (name === 'ptt_off') h.document = rxDocument();
   socket.simulateMessage(JSON.stringify({ type: 'response', id: frame.id, ok: true }));
 };
 
@@ -148,14 +160,23 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     h.releaseTransmitOn = null;
     h.start.mockReset().mockResolvedValue(null);
     h.stop.mockClear();
+    let latchCancelled = false;
     vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
       const url = String(input);
       if (url === '/api/v1/managed-transmit/command'
         && (init?.method ?? 'GET').toUpperCase() === 'POST') {
         const body = JSON.parse(String(init?.body)) as { operation: 'transmit_on' | 'force_off' };
         sentOps.push(body.operation);
-        if (body.operation === 'transmit_on' && h.deferTransmitOn) {
-          await new Promise<void>((resolve) => { h.releaseTransmitOn = resolve; });
+        if (body.operation === 'force_off') {
+          latchCancelled = true;
+          h.document = rxDocument();
+        }
+        if (body.operation === 'transmit_on') {
+          latchCancelled = false;
+          if (h.deferTransmitOn) {
+            await new Promise<void>((resolve) => { h.releaseTransmitOn = resolve; });
+          }
+          if (!latchCancelled) h.document = latchedDocument();
         }
         return new Response(JSON.stringify({}), { status: 202 });
       }
@@ -270,7 +291,8 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
 
     expect(sentOps).toEqual(['ptt_on', 'ptt_off']);
     expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
-    expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
+    await vi.waitFor(() => expect(facade.snapshot()).toMatchObject({ phase: 'idle' }));
+    expect(sentOps).toEqual(['ptt_on', 'ptt_off']);
 
     host.dispose();
     offNotes();
