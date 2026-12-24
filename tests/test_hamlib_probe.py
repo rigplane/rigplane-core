@@ -15,7 +15,11 @@ from rigplane.discovery import (
     probe_hamlib_rigctld_targets,
     rank_hamlib_probe,
 )
-from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until_released,
+    virtual_clock,
+)
 
 _ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m", r"\dump_state"}
 _FORBIDDEN_PROBE_COMMANDS = {
@@ -739,7 +743,10 @@ async def test_target_timeout_keeps_finished_reads(clock: VirtualClock) -> None:
     # The last reply never comes, so only the target timeout can end the probe.
     behavior = FakeRigctldBehavior(silent_commands={r"\dump_state"})
     state = FakeRigctldState(info="Model 3073 Icom IC-7610", dump_state_model_id=3073)
-    options = ProbeOptions(enabled=True, command_timeout=60.0, target_timeout=3.0)
+    # The transport drains stale bytes with a 1 ms wait before each command, so
+    # virtual time has to move while the three reads run. The limits are far above
+    # anything the steps below can release (at most 30 s), so time cannot decide.
+    options = ProbeOptions(enabled=True, command_timeout=2000.0, target_timeout=1000.0)
 
     async with FakeRigctldServer(state=state, behavior=behavior) as server:
         probe = asyncio.ensure_future(
@@ -749,10 +756,13 @@ async def test_target_timeout_keeps_finished_reads(clock: VirtualClock) -> None:
                 catalog=catalog,
             )
         )
-        # The probe asks for the model only after the other reads were answered,
-        # so no time has to pass for them. The bound only stops a hang.
-        await await_until(
+        # The probe asks for the model only after the other reads were answered.
+        # The bound only stops a hang.
+        await await_until_released(
             lambda: any("dump_state" in line for line in server.commands_seen),
+            clock,
+            step=0.01,
+            interval=0.01,
             timeout=30.0,
             description="the probe to ask for the model",
         )
