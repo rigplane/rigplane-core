@@ -525,6 +525,7 @@
   "core.band.tx.here.status.denied": "вне перечисленных диапазонов",
   "core.band.entry.reason.receiverUnconfirmed": "активный приёмник не подтверждён — неизвестно, какому VFO задать частоту",
   "core.band.entry.reason.boundsUnknown": "границы настройки неизвестны — ввод нельзя проверить",
+  "core.band.entry.reason.rejected": "Введите частоту в диапазоне {range}",
   "core.cwKeyer.breakIn.label": "Брейк-ин",
   "core.cwKeyer.breakInDelay.valueText.unavailable": "Задержка break-in недоступна",
   "core.cwKeyer.breakInDelay.valueText.draft": "Черновик {draft}; последнее подтверждённое {confirmed}",

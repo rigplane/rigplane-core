@@ -916,7 +916,10 @@ describe('frequency entry validates against tuneMinHz/tuneMaxHz (carry-forward 5
   // this range and the smart-unit heuristic falls through to the Hz path
   // unambiguously. That keeps this block a pin on the Hz BOUNDARY check
   // itself, not on unit selection (MOR-1462 owns that, in its own block).
-  const BOUNDS = { tuneMinHz: 14000000, tuneMaxHz: 14350000 } as const;
+  const BOUNDS = {
+    tuneMinHz: 14000000, tuneMaxHz: 14350000,
+    tuneRanges: [{ startHz: 14000000, endHz: 14350000 }],
+  };
 
   it.each([
     ['one hertz below the minimum', 13999999, false],
@@ -1283,6 +1286,64 @@ describe('keyboard entry commits on Enter and cancels on Escape (MOR-1444)', () 
     expect(document.activeElement).toBe(input);
     keydown(input, 'Escape');
     expect(document.activeElement).not.toBe(input);
+    r.dispose();
+  });
+});
+
+/* ── entry draft lifecycle: commit clears, rejection explains (MOR-6382) ── */
+
+describe('frequency-entry draft lifecycle (MOR-6382)', () => {
+  const BOUNDS = { tuneMinHz: 30000, tuneMaxHz: 60000000 } as const;
+
+  // Kills: the successful-Set-keeps-the-stale-number defect — the next
+  // open showed the old number unselected, so typing appended to it.
+  it('clears the draft on a successful Set, like Cancel', () => {
+    const onEnterFrequency = vi.fn();
+    const r = render(withB(BOUNDS), { onEnterFrequency });
+    typeFrequency(r.input()!, '7100');
+    r.btn('entry-set')!.click();
+    flushSync();
+    expect(onEnterFrequency).toHaveBeenCalledExactlyOnceWith(7100000);
+    expect(r.input()!.value).toBe('');
+    expect(r.el('entry-rejected')).toBeNull();
+    r.dispose();
+  });
+
+  it('clears the draft on Enter commit too', () => {
+    const onEnterFrequency = vi.fn();
+    const r = render(withB(BOUNDS), { onEnterFrequency });
+    typeFrequency(r.input()!, '7.1');
+    r.input()!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    flushSync();
+    expect(onEnterFrequency).toHaveBeenCalledExactlyOnceWith(7100000);
+    expect(r.input()!.value).toBe('');
+    r.dispose();
+  });
+
+  // Kills: a rejected number with no words — Set stayed grey and the
+  // operator could not tell a typo from an out-of-range entry.
+  it('keeps a rejected draft and says why, naming the tunable range', () => {
+    const r = render(withB(BOUNDS));
+    typeFrequency(r.input()!, '99999999');
+    expect(r.btn('entry-set')!.disabled).toBe(true);
+    expect(r.input()!.value).toBe('99999999');
+    expect(r.text('entry-rejected')).toBe(
+      t('core.band.entry.reason.rejected', { range: `${mhz(30000)} … ${mhz(60000000)}` }),
+    );
+    expect(r.el('entry-hint')).toBeNull();
+    r.dispose();
+  });
+
+  it('drops the rejected reason once the draft parses again', () => {
+    const r = render(withB(BOUNDS));
+    typeFrequency(r.input()!, 'abc');
+    expect(r.el('entry-rejected')).not.toBeNull();
+    typeFrequency(r.input()!, '7100');
+    expect(r.el('entry-rejected')).toBeNull();
+    expect(r.text('entry-hint')).toBe(`→ ${mhz(7100000)}`);
+    expect(r.btn('entry-set')!.disabled).toBe(false);
     r.dispose();
   });
 });
