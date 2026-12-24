@@ -63,7 +63,7 @@ jobs:
       - name: Check out trusted workflow controls
         uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ee917a45a588af3608e8014ec2233384965355ef
           path: control
 
       - name: Check out exact target
