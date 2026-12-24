@@ -357,7 +357,7 @@ async def _key(rig: _Rig) -> None:
 
 @pytest.mark.parametrize("rig", [*_RIGS, "ic7610-lan"], indirect=True)
 async def test_link_returning_inside_the_drain_carries_the_owed_release(
-    rig: _Rig, capsys: pytest.CaptureFixture[str]
+    rig: _Rig,
 ) -> None:
     loop = asyncio.get_running_loop()
     await _key(rig)
@@ -379,8 +379,6 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
     back = loop.time() - stopped
     await rig.restore()
     clean = await draining
-    with capsys.disabled():
-        print(f"\nlink back at {back:.2f} s, drain over at {loop.time() - stopped:.2f} s")
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
     assert not rig.keyed(), (
