@@ -1605,8 +1605,8 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
     presets = radio._profile.scope_span_presets_hz
     # SCROLL-C start: the follow subscribe writes ONLY the covering span
     # preset (#4565 — no 0x14 mode flip, the radio stays in SCROLL-C and
-    # the grant is the radio-reported window), so an explicit CENTER
-    # switch captures mode AND span for restoration, and the restore
+    # the grant is the radio-reported window), so a display CENTER
+    # write captures mode AND span for restoration, and the restore
     # loop's mode write (held below) leaves a window for the external
     # span change to land mid-restore.
     sim.views[0] = (2, 3, 1)
@@ -1621,8 +1621,7 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
         await _frame_with(ws, (14_050_000, 14_150_000))
         assert sim.views[0] == (2, presets.index(50_000), 1)
         assert [w.sub for w in _viewport_writes(sim)] == [0x15]
-        await radio.set_scope_mode(0)
-        await radio.set_scope_span(presets.index(50_000))
+        await radio.scope_session().set_center(14_100_000, 50_000, 0)
         await _frame_with(ws, (14_050_000, 14_150_000))
         assert sim.views[0] == (0, presets.index(50_000), 1)
         # Hold the restore's first write (mode) in flight so the external

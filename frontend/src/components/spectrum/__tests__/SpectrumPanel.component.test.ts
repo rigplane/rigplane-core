@@ -4383,6 +4383,9 @@ describe('managed scope projection (MOR-2367)', () => {
     { mode: 'DATA-L', innerHz: -200, outerHz: 300, lowHz: -2500, highHz: -600, handlePct: 47.5, dragPx: 0.5, expectedWidthHz: 1900 },
     { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -3000, highHz: -600, handlePct: 47, dragPx: -0.5, expectedWidthHz: 2900 },
     { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -3000, highHz: -600, handlePct: 47, dragPx: 0.5, expectedWidthHz: 1900 },
+    { mode: 'AM', innerHz: 300, outerHz: -200, lowHz: -900, highHz: 1000, handlePct: 51, dragPx: 0.5, expectedWidthHz: 2900 },
+    { mode: 'CW', innerHz: -200, outerHz: 300, lowHz: -900, highHz: 1000, handlePct: 51, dragPx: -0.5, expectedWidthHz: 1900 },
+    { mode: 'RTTY', innerHz: 300, outerHz: -200, lowHz: -900, highHz: 1000, handlePct: 51, dragPx: 0.5, expectedWidthHz: 2900 },
   ])('tracks the dragged $mode twin-PBT edge (inner $innerHz Hz, outer $outerHz Hz, delta $dragPx px)', async ({
     mode, innerHz, outerHz, lowHz, highHz, handlePct, dragPx, expectedWidthHz,
   }) => {
