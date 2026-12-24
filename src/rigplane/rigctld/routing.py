@@ -26,6 +26,10 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from ..radio_protocol import Radio
 
+from ..core.hamlib_identity import (
+    NO_HAMLIB_MODEL_PLACEHOLDER,
+    RIGPLANE_INFO_SUFFIX,
+)
 from ..core.radio_protocol import ControlDomainCapable
 from ..core.state_pipeline_contracts import FieldPath
 from .contract import HamlibError, RigctldResponse  # noqa: TID251
@@ -671,13 +675,15 @@ class YaesuRouting:
         # hamlib_model_id (MOR-6242: None, never an invented number) reports
         # 1 = RIG_MODEL_DUMMY rather than another rig's id.
         model_id = self._hamlib_model_id
-        state[1] = "1" if model_id is None else str(int(model_id))
+        state[1] = str(
+            NO_HAMLIB_MODEL_PLACEHOLDER if model_id is None else int(model_id)
+        )
         return state
 
     def get_info(self) -> str:
         raw_model = getattr(self._radio, "model", "Yaesu")
         model = raw_model if isinstance(raw_model, str) and raw_model else "Yaesu"
-        return f"Yaesu {model} (rigplane)"
+        return f"Yaesu {model} {RIGPLANE_INFO_SUFFIX}"
 
 
 # ---------------------------------------------------------------------------

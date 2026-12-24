@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
+from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+from rigplane.backends.rigctld_client import RigctldTransport
+from rigplane.core.hamlib_identity import (
+    NO_HAMLIB_MODEL_PLACEHOLDER,
+    is_no_hamlib_model_placeholder,
+)
 from rigplane.discovery import (
     HamlibProbeTarget,
     ProbeOptions,
     probe_hamlib_rigctld_targets,
     rank_hamlib_probe,
 )
+from rigplane.rigctld.routing import YaesuRouting
 from rigplane.testing.timing import (
     VirtualClock,
     await_until_released,
@@ -788,3 +797,100 @@ async def test_target_timeout_keeps_finished_reads(clock: VirtualClock) -> None:
     assert validation["modeReadable"] is True
     assert validation["answered"] is True
     assert validation["status"] == "partial"
+
+
+class _SlowRadioTransport(RigctldTransport):
+    """An endpoint whose answers take the given time; no socket is opened."""
+
+    replies = {
+        r"\get_info": ["None"],
+        "f": ["14074000"],
+        "m": ["USB", "2400"],
+        r"\dump_state": ["1", "1005"],
+    }
+
+    def __init__(self, *, delays: dict[str, float], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._delays = delays
+
+    async def connect(self) -> None:
+        await asyncio.sleep(self._delays.get("connect", 0.0))
+
+    async def query(
+        self, command: str, *, response_lines: int, **_kwargs: Any
+    ) -> list[str]:
+        await asyncio.wait_for(
+            asyncio.sleep(self._delays.get(command, 0.0)), timeout=self.timeout
+        )
+        return self.replies[command][:response_lines]
+
+
+@pytest.mark.parametrize(
+    "delays",
+    [
+        # 344 status bytes, 11 bits each, at 4800 baud (FT-747 class).
+        pytest.param({"f": 0.79, "m": 0.79}, id="long-status-at-4800-baud"),
+        # One lost answer: Hamlib's longest serial read limit, then the retry.
+        pytest.param({"f": 3.1}, id="one-retry-after-3s-read-limit"),
+        # Every step slow, each inside its own limit.
+        pytest.param(
+            {
+                "connect": 4.9,
+                r"\get_info": 4.9,
+                "f": 4.9,
+                "m": 4.9,
+                r"\dump_state": 4.9,
+            },
+            id="whole-sequence-fits-the-target-limit",
+        ),
+    ],
+)
+@virtual_clock
+async def test_default_limits_confirm_a_slow_radio(
+    clock: VirtualClock, delays: dict[str, float]
+) -> None:
+    probe = asyncio.ensure_future(
+        probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host="radio.example")],
+            options=ProbeOptions(enabled=True),
+            catalog=_catalog(HamlibModelMetadata(model_id=1005, name="Yaesu FT-747GX")),
+            _transport_factory=partial(_SlowRadioTransport, delays=delays),
+        )
+    )
+    await clock.elapse(60.0)
+    (result,) = await probe
+
+    assert {record.status for record in result.audit} == {"ok"}
+    assert result.candidates[0].confidence == "high"
+
+
+def test_probe_waits_as_long_as_the_backend_it_recommends() -> None:
+    assert ProbeOptions().command_timeout == RigctldBackendConfig(host="x").timeout
+
+
+@pytest.mark.parametrize("info", ["Yaesu FT-DX1 (rigplane)", "Icom G7250 (rigplane)"])
+async def test_rigplane_placeholder_number_does_not_confirm_dummy(info: str) -> None:
+    """RigPlane sends ``1`` for a radio without a Hamlib number, not for Dummy."""
+    state = FakeRigctldState(info=info, dump_state_model_id=NO_HAMLIB_MODEL_PLACEHOLDER)
+
+    async with FakeRigctldServer(state=state) as server:
+        (result,) = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True),
+            catalog=_catalog(HamlibModelMetadata(model_id=1, name="Hamlib Dummy")),
+        )
+
+    assert result.reported_model_id is None
+    assert [c.suggested_model for c in result.candidates] == [None]
+    assert result.candidates[0].confidence == "medium"
+    assert result.candidates[0].safe_next_action == "confirm_model"
+
+
+def test_rigplane_server_replies_are_recognised_as_placeholder() -> None:
+    """The probe's rule holds for what the server really sends."""
+    routing = YaesuRouting(object(), max_power_w=100.0, hamlib_model_id=None)
+
+    assert is_no_hamlib_model_placeholder(
+        routing.get_info(), int(routing.dump_state()[1])
+    )
+    assert not is_no_hamlib_model_placeholder("Nothing much (dummy)", 1)
