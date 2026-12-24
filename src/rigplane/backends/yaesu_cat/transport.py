@@ -426,9 +426,8 @@ class YaesuCatTransport:
             self._stats.consecutive_errors,
         )
 
-        if self._connected:
-            await self.close()
-            await asyncio.sleep(0.5)  # Let OS release the port
+        await self.close()
+        await asyncio.sleep(0.5)  # Let OS release the port
         await self.connect()
         if self._link_health.no_reply:
             # Keep polling this open stream until a reply or a new I/O fault.
