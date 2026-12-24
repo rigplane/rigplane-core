@@ -75,7 +75,7 @@
   "core.statusbar.skin.selectorLabel": "Select UI skin",
   "core.statusbar.skin.srLabel": "Skin",
   "core.statusbar.nowPlaying.dialogLabel": "Station details",
-  "core.statusbar.nowPlaying.live": "LIVE",
+  "core.statusbar.nowPlaying.bySchedule": "By schedule",
   "core.statusbar.nowPlaying.frequency": "Frequency:",
   "core.statusbar.nowPlaying.location": "Location:",
   "core.statusbar.nowPlaying.language": "Language:",

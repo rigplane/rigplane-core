@@ -75,7 +75,7 @@
   "core.statusbar.skin.selectorLabel": "Выбрать оформление интерфейса",
   "core.statusbar.skin.srLabel": "Оформление",
   "core.statusbar.nowPlaying.dialogLabel": "Сведения о станции",
-  "core.statusbar.nowPlaying.live": "LIVE",
+  "core.statusbar.nowPlaying.bySchedule": "По расписанию",
   "core.statusbar.nowPlaying.frequency": "Частота:",
   "core.statusbar.nowPlaying.location": "Местоположение:",
   "core.statusbar.nowPlaying.language": "Язык:",
