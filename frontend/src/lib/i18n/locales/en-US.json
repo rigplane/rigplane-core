@@ -408,6 +408,7 @@
   "core.toast.unknown": "Something went wrong. Try again later.",
   "core.memory.open": "Memory",
   "core.memory.returnToVfo": "Return to VFO",
+  "core.memory.selectedByRigPlane": "Selected by RigPlane. This radio does not report its memory mode.",
   "core.memory.window.allChannels": "All channels",
   "core.memory.window.channelEmpty": "Empty",
   "core.memory.window.clear": "Clear",
