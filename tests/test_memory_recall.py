@@ -143,7 +143,9 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "addr", "recalled_group", "target_group"),
-    [("IC-705", 0xA4, 12, 3), ("IC-7300", 0x94, 0, None)],
+    # Both Store with select + 09: neither record can be built from fresh reads
+    # (MOR-6402). IC-7300 writes the record itself, test_memory_record_store.py.
+    [("IC-705", 0xA4, 12, 3), ("IC-7610", 0x98, 0, None)],
 )
 @pytest.mark.parametrize(
     "scenario",
@@ -736,13 +738,13 @@ async def recall_web(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
-@pytest.mark.parametrize("recall_model", ["IC-7300"])
+@pytest.mark.parametrize("recall_model", ["IC-7610"])
 async def test_addressed_store_nak_reaches_web_client(
     recall_web, protocol: str
 ) -> None:
     web, transport, _entries, consumer = recall_web
-    _ack_each(transport, 1, 0x94)
-    transport.queue_response_on_send(2, _answer(_NAK, 0x94))
+    _ack_each(transport, 1, 0x98)
+    transport.queue_response_on_send(2, _answer(_NAK, 0x98))
 
     request_task = asyncio.create_task(
         _request(web, protocol, "memory_write", {"channel": 9})
