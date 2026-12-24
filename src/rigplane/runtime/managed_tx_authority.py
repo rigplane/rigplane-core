@@ -1836,7 +1836,8 @@ class ManagedTxAuthority:
 
         The one question every automatic release asks. A radio's PTT reading
         is no part of it: it never says who keyed. An unrecorded transmission
-        counts until a release finishes after it began.
+        counts until a release finishes after it began. Equal times count
+        too: a coarse clock cannot tell which came first.
         """
         unrecorded = self._abort_fence.unrecorded_tx_at
         return not self._state_is_clean_locked() or (

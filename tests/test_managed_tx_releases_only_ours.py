@@ -24,6 +24,7 @@ from test_managed_tx_web_projection import _GatePort
 from test_mor4186_startup_unkey import _YaesuStartupFake
 from test_web_controller import remote
 
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
@@ -42,7 +43,12 @@ pytestmark = pytest.mark.timeout(60)
 class _Ftx1(_YaesuStartupFake):
     """The FTX-1 fake, able to ignore PTT-off as a stuck transmitter does."""
 
+    set_tuner_status = YaesuCatRadio.set_tuner_status
+
     ignore_off = False
+
+    async def _read_atu_route(self) -> tuple[str, str, int, Callable[[], bool]]:
+        return "0", "0", 0, lambda: True
 
     async def _write(self, command: str, **params: object) -> None:
         before = self.ptt_token
@@ -59,6 +65,7 @@ class _Rig:
     key_at_radio: Callable[[], None]
     transmitting: Callable[[], bool]
     offs: Callable[[], int]
+    set_tuner_status: Callable[[int], Awaitable[None]]
 
 
 @pytest.fixture(params=["FTX-1", "IC-7610"])
@@ -69,6 +76,7 @@ async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_
     if request.param == "FTX-1":
         fake = _Ftx1()
         composition = ManagedTxComposition(fake, config_path=config_path)
+        fake._local_tx_work = composition.local_tx_work_runner  # noqa: SLF001
         await composition.transport_ready(fake)
         await composition.bind_state_store(store)
         yield _Rig(
@@ -77,6 +85,7 @@ async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_
             lambda: setattr(fake, "ptt_token", "1"),
             lambda: fake.ptt_token == "1",
             lambda: fake.set_ptt_writes.count("0"),
+            fake.set_tuner_status,
         )
         await composition.shutdown(asyncio.Event())
         return
@@ -101,6 +110,7 @@ async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_
             lambda: sim._set_simulated_ptt(True, wire_set=False),  # noqa: SLF001
             lambda: sim.ptt_on,
             lambda: sum(1 for _, on in sim.ptt_set_writes if not on),
+            radio.set_tuner_status,
         )
     finally:
         await composition.shutdown(asyncio.Event())
@@ -193,6 +203,27 @@ async def test_radio_still_playing_our_cw_or_tune_is_released(
 
     await rig.composition.local_tx_work_runner.run(send)
     assert rig.transmitting()
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+@_AUTOMATIC
+async def test_tuner_on_does_not_make_the_next_transmission_ours(
+    rig: _Rig, act: _Act
+) -> None:
+    """ON passes the same runner as tune, but puts nothing on the air."""
+    await rig.set_tuner_status(1)
+    rig.key_at_radio()
+    before = rig.offs()
+    await act(rig)
+    _expect_left_alone(rig, before)
+
+
+@_AUTOMATIC
+async def test_tune_started_by_us_is_released(rig: _Rig, act: _Act) -> None:
+    await rig.set_tuner_status(2)
+    rig.key_at_radio()  # the radio transmits by itself while it tunes
     before = rig.offs()
     await act(rig)
     _expect_released(rig, before)
