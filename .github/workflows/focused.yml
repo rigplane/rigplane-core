@@ -162,7 +162,6 @@ jobs:
           # ports (4173 pixel, 4174 ui-i18n), the fixture defaults quick and
           # visual.yml serve (5399/5499/5599/5601), and full.yml's 12000
           # journey window.
-          JOURNEY_PORT_OFFSET: '6800'
           RP_I18N_PREVIEW_PORT: '4175'
           RP_VISUAL_PORT: '5419'
           RP_GALLERY_PORT: '5519'

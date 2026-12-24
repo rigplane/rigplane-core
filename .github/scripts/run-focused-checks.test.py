@@ -506,7 +506,6 @@ class FocusedChecksContractTest(unittest.TestCase):
             "- name:", 1
         )[0]
         for name in (
-            "JOURNEY_PORT_OFFSET: '6800'",
             "RP_I18N_PREVIEW_PORT: '4175'",
             "RP_VISUAL_PORT: '5419'",
             "RP_GALLERY_PORT: '5519'",
@@ -514,6 +513,13 @@ class FocusedChecksContractTest(unittest.TestCase):
             "RP_PLACEHOLDER_GUARD_PORT: '5621'",
         ):
             self.assertIn(name, step)
+        # The offset is the journey command's alone: the remote web server's
+        # port is fixed, so a step-wide offset would point its specs elsewhere.
+        self.assertNotIn("JOURNEY_PORT_OFFSET:", text)
+        self.assertIn(
+            '{"JOURNEY_PORT_OFFSET": "6800"} if short == "journey"', SCRIPT.read_text()
+        )
+        self.assertIn("pw_root = repo.resolve() / FOCUSED_PLAYWRIGHT_ROOT", SCRIPT.read_text())
 
 
 if __name__ == "__main__":

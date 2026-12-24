@@ -337,15 +337,17 @@ def execute_plan(
         # script / quick.yml leg that already runs those specs; the specs
         # are passed as positional filters, the way test:e2e:chrome-top-inset
         # passes chrome-top-inset.spec.ts. Ports come from the configs
-        # themselves, shifted by the focused job's JOURNEY_PORT_OFFSET /
-        # RP_*_PORT step env when this job shares a host with the quick legs
+        # themselves, shifted by the journey offset below and the focused
+        # job's RP_*_PORT step env when this job shares a host with the quick legs
         # (MOR-2830); CI=1 selects the CI reporters and refuses reused
         # servers, the same as the ambient CI=true on the runner.
         grouped: dict[str, list[str]] = {}
         for value in playwright_targets:
             config = _playwright_route(str(value))[0]
             grouped.setdefault(config, []).append(str(value))
-        pw_root = repo / FOCUSED_PLAYWRIGHT_ROOT
+        # Absolute: Playwright runs from frontend/, the upload step reads the
+        # root under the checkout.
+        pw_root = repo.resolve() / FOCUSED_PLAYWRIGHT_ROOT
         for config, specs in grouped.items():
             project = _playwright_route(specs[0])[2]
             short = Path(config).name.removeprefix("playwright.").removesuffix(
@@ -376,6 +378,9 @@ def execute_plan(
                         "CI": "1",
                         "PLAYWRIGHT_HTML_OUTPUT_DIR": str(report_dir),
                         "PLAYWRIGHT_HTML_REPORT": str(report_dir),
+                        # Journey only: the remote specs read the same variable
+                        # while their web server has a fixed port.
+                        **({"JOURNEY_PORT_OFFSET": "6800"} if short == "journey" else {}),
                     },
                 )
             )
