@@ -1,0 +1,119 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import MemoryCsvDialogs from '../MemoryCsvDialogs.svelte';
+import { loadMemoryChannels } from '../memory-channels';
+import { localRow } from '../memory-window-model';
+
+const cleanups: Array<() => void> = [];
+const onImported = vi.fn();
+
+function render(open: 'import' | 'export', props: Record<string, unknown> = {}): void {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const component = mount(MemoryCsvDialogs, {
+    target,
+    props: { open, shown: [], entries: null, radioName: null, partial: false, onImported, ...props },
+  });
+  flushSync();
+  cleanups.push(() => { void unmount(component); target.remove(); });
+}
+
+const at = (testid: string): HTMLElement | null => document.querySelector(`[data-testid="${testid}"]`);
+const click = (testid: string): void => { at(testid)?.click(); flushSync(); };
+const disabled = (testid: string): boolean => at(testid)?.getAttribute('aria-disabled') === 'true';
+
+/** Choose a file; the read is a few promise turns away, never a clock. */
+async function choose(content: BlobPart, until: string): Promise<void> {
+  const input = at('mc-file') as HTMLInputElement;
+  const file = new File([content], 'mine.csv', { type: 'text/csv' });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => { flushSync(); expect(at(until)).not.toBeNull(); }, { timeout: 20_000 });
+}
+
+beforeEach(() => { localStorage.clear(); onImported.mockReset(); });
+afterEach(() => { while (cleanups.length) cleanups.pop()?.(); });
+
+describe('CSV import dialog', () => {
+  it('previews first, writes only on Import, and reports the lost columns', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode,Power\n1,Alpha,145.5,FM,50W\n2,Beta,7.1,LSB,', 'mc-rows');
+    expect(at('mc-row-2')?.textContent).toContain('Alpha');
+    expect(at('mc-lost')?.textContent).toContain('Power');
+    expect(loadMemoryChannels().size).toBe(0);
+    (at('mc-row-3')?.querySelector('input') as HTMLInputElement).click();
+    flushSync();
+    click('mc-import-go');
+    expect(at('mc-imported')?.textContent).toContain('1');
+    expect([...loadMemoryChannels()]).toEqual([[1, { freq: 145_500_000, mode: 'FM', name: 'Alpha' }]]);
+    expect(onImported).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists every failing line and blocks the import', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,FM\nx,Beta,7.1,LSB\n3,Gamma,abc,FM', 'mc-errors');
+    expect(at('mc-row-3')?.textContent).toContain('Location');
+    expect(at('mc-row-4')?.textContent).toContain('Frequency');
+    expect(disabled('mc-import-go')).toBe(true);
+    click('mc-import-go');
+    expect(loadMemoryChannels().size).toBe(0);
+  });
+
+  it('renders markup in a name as text', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\n1,<img src=x>,145.5,FM', 'mc-rows');
+    expect(at('mc-rows')?.querySelector('img')).toBeNull();
+    expect(at('mc-row-2')?.textContent).toContain('<img src=x>');
+  });
+
+  it('says a file that is not UTF-8 cannot be used', async () => {
+    render('import');
+    await choose(new Uint8Array([0x4c, 0xe9, 0xff]), 'mc-problem');
+    expect(at('mc-problem')?.textContent).toContain('UTF-8');
+    expect(at('mc-import-go')).toBeNull();
+  });
+
+  it('asks what the columns of an unknown layout hold, then for the missing mode', async () => {
+    render('import');
+    await choose('Station;QRG\nAlpha;145.5', 'mc-match-0');
+    expect(disabled('mc-match-next')).toBe(true);
+    for (const [testid, value] of [['mc-match-0', 'name'], ['mc-match-1', 'frequencyHz']]) {
+      const select = at(testid) as HTMLSelectElement;
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      flushSync();
+    }
+    click('mc-match-next');
+    expect(at('mc-row-2')?.textContent).toContain('Alpha');
+    expect(disabled('mc-import-go')).toBe(true);
+    const mode = at('mc-mode') as HTMLSelectElement;
+    mode.value = 'FM';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    click('mc-import-go');
+    expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Alpha' });
+  });
+});
+
+describe('CSV export dialog', () => {
+  it('names the losses before saving and copies the same text', async () => {
+    const writeText = vi.fn(async (_: string) => undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    try {
+      render('export', { shown: [localRow(1, { freq: 7_100_000, mode: 'CW-U', name: '=Alpha' })] });
+      expect(at('mc-export-count')?.textContent).toContain('1');
+      expect(at('mc-export-losses')?.querySelectorAll('li')).toHaveLength(2);
+      click('mc-export-copy');
+      await vi.waitFor(() => { flushSync(); expect(at('mc-export-notice')).not.toBeNull(); }, { timeout: 20_000 });
+      expect(writeText.mock.calls[0][0]).toContain("1,'=Alpha,7.100000");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('offers nothing to save when no channel is shown', () => {
+    render('export');
+    expect(disabled('mc-export-save')).toBe(true);
+    expect(disabled('mc-export-copy')).toBe(true);
+  });
+});

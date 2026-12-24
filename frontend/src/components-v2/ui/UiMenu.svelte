@@ -1,6 +1,13 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { snapshotOpener } from './dialog-behaviour';
+  import {
+    handleForceOffKey,
+    pushModalDialog,
+    queryForceOffControl,
+    snapshotOpener,
+    trapTab,
+    type ModalSeat,
+  } from './dialog-behaviour';
   import './ui-menu.css';
 
   export interface UiMenuItem {
@@ -35,10 +42,22 @@
 
   let menu: HTMLElement | undefined = $state();
 
+  const ENABLED_ROW = '[role="menuitem"]:not([aria-disabled])';
+
   const rowList = (): HTMLButtonElement[] =>
-    [...(menu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])].filter(
-      (row) => !row.hasAttribute('aria-disabled'),
-    );
+    [...(menu?.querySelectorAll<HTMLButtonElement>(ENABLED_ROW) ?? [])];
+
+  // MOR-6318: an open menu is the topmost modal layer. It takes a seat in
+  // the dialog stack, so the dialog underneath leaves Tab and Escape to it.
+  let seat: ModalSeat | null = null;
+  $effect(() => {
+    if (!open) return;
+    seat = pushModalDialog();
+    return () => {
+      seat?.release();
+      seat = null;
+    };
+  });
 
   $effect(() => {
     if (!open) return;
@@ -57,21 +76,28 @@
     next.focus();
   }
 
+  // On the window, in the capture phase: a key pressed after focus was lost
+  // (a click on dead space) must still reach the menu. The immediate stop
+  // keeps a handled key from the dialog below once the menu has closed.
   function handleKeydown(event: KeyboardEvent): void {
+    if (!open || !menu || seat === null || !seat.isTopmost()) return;
+    if (handleForceOffKey(event, rowList())) return;
     const target = event.target as HTMLElement;
+    const inside = menu.contains(target);
     if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
       onClose();
     } else if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      event.stopPropagation();
       move(target, 1);
     } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      event.stopPropagation();
       move(target, -1);
+    } else if (event.key === 'Tab') {
+      if (!inside) rowList()[0]?.focus();
+      else if (!trapTab(menu, event, ENABLED_ROW, queryForceOffControl())) return;
+    } else if (inside) {
+      return; // Enter and Space activate the focused row
     }
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
 
   function choose(item: UiMenuItem): void {
@@ -84,6 +110,8 @@
   }
 </script>
 
+<svelte:window onkeydowncapture={handleKeydown} />
+
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div
@@ -91,6 +119,7 @@
     data-testid="ui-menu-layer"
     role="presentation"
     onclick={handleLayerClick}
+    onkeydown={(event) => event.stopPropagation()}
   >
     <div
       class="ui-menu"
@@ -98,7 +127,6 @@
       aria-label={label}
       {style}
       bind:this={menu}
-      onkeydowncapture={handleKeydown}
     >
       {#each items as item (item.id)}
         <button
