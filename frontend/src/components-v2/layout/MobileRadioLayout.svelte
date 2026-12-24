@@ -2379,16 +2379,22 @@
   }
 
   /* ── Tuning strip ── */
+  /* MOR-6379: the single source for the bottom-bar height. The strip uses it,
+     and collapsed extension pills read it (only while the strip is in the DOM)
+     to sit above the bar instead of over the PTT button. */
+  :global(:root) {
+    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
+       flex sibling of the tuning keys — the FAB's own reserved place in
+       the bottom chrome, outside the one scroller, so nothing can ever
+       scroll under it. */
+    --rp-bottom-bar-height: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
   .m-tuning-strip {
     position: relative;
     flex-shrink: 0;
     display: flex;
     align-items: stretch;
-    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
-       flex sibling of the tuning keys — the FAB's own reserved place in
-       the bottom chrome, outside the one scroller, so nothing can ever
-       scroll under it. */
-    height: calc(76px + env(safe-area-inset-bottom, 0px));
+    height: var(--rp-bottom-bar-height);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--v2-bg-card, #111);
     border-top: 1px solid var(--v2-border-panel, #333);
