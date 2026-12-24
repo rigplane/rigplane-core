@@ -8,8 +8,11 @@ radios only.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
+from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.transport import CatCommandRejected
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import VfoNotRestoredError
@@ -303,3 +306,23 @@ async def test_ftx1_return_names_what_the_radio_did_not_take_back() -> None:
         await sim.radio.select_tuning_source(TuningSource.VFO)
     assert error.value.reason_code == "vfo_not_restored"
     assert (sim.vfo["FA"], sim.vfo["MD0"], sim.vfo["CT0"]) == ("444450000", "4", "1")
+
+
+@pytest.mark.asyncio
+async def test_ftx1_reports_the_vfo_before_it_reports_an_incomplete_return() -> None:
+    """The notice "back on the VFO" must not stand beside a memory tag."""
+    sim = _Ftx1(refuse="CN00")
+    source = FieldPath.global_("vfo", "tuning_source")
+    channel = FieldPath.global_("vfo", "memory_channel")
+    shown: dict[FieldPath, object] = {}
+
+    def publish(observations: Sequence[Observation]) -> None:
+        shown.update({item.path: item.value for item in observations})
+
+    poller = YaesuCatPoller(sim.radio, observation_callback=publish)
+    await poller._execute_command(SetMemoryMode(1, group=0))
+    shown.update({source: "memory", channel: 1})
+
+    with pytest.raises(VfoNotRestoredError):
+        await poller._execute_command(SetMemoryMode(TuningSource.VFO))
+    assert (shown[source], shown[channel]) == ("vfo", None)
