@@ -43,7 +43,10 @@ The list keeps the number, name, frequency and mode. The preview names every
 other column that holds values.
 
 - One line with an error stops the import. The preview lists every such line.
-- An entry already in the list is never replaced. A channel whose number is
-  taken gets the lowest free one.
+- An entry already in the list is never replaced. A channel whose number is in
+  use is skipped, and the preview and the result count it. Tick it in the
+  preview to add it under a free number.
+- After the import the window says: "Added to the RigPlane list. The radio's own
+  memory is not changed."
 - The list holds 99 channels. If the file has more, choose which to import.
 - A file may have up to 1,000 channels and 2 MB. Control characters are refused.

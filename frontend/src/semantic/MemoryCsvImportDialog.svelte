@@ -1,7 +1,8 @@
 <!--
   MOR-3649: CSV import into the "In RigPlane" list, with a preview. The file is
-  untrusted: its text is only ever rendered as text, one bad row stops the
-  whole import, and nothing in the list is replaced. The radio is not touched.
+  untrusted: its text is only ever rendered as text, and one bad row stops the
+  whole import. A row whose number is in use is left out unless the user ticks
+  it. The radio is not touched.
 -->
 <script lang="ts">
   import { t } from '$lib/i18n';
@@ -25,6 +26,7 @@
     assignNumbers,
     defaultChoice,
     mappingOf,
+    occupiedNumbers,
     MATCH_TARGETS,
     planCsvImport,
     recallMatch,
@@ -43,6 +45,11 @@
 
   let { onImported, onClose }: Props = $props();
 
+  const STATUS = {
+    new: 'core.memory.csv.status.new',
+    'number-in-use': 'core.memory.csv.status.inUse',
+    'already-there': 'core.memory.csv.status.already',
+  } as const;
   const MODES = ['FM', 'AM', 'USB', 'LSB', 'CW'];
 
   let fileInput: HTMLInputElement | undefined = $state();
@@ -53,13 +60,14 @@
   let sample = $state.raw<string[][]>([]);
   let match = $state<ColumnMatch | null>(null);
   let plan = $state.raw<CsvImportPlan | null>(null);
-  let existing = $state.raw<Map<number, MemoryEntry>>(loadMemoryChannels());
+  let result: MemoryCsvImportResult | null = null;
+  let occupied = $state.raw<ReadonlySet<number>>(new Set<number>());
   let chosen = $state.raw<ReadonlySet<number>>(new Set<number>());
   let fallbackMode = $state('');
-  let imported = $state<number | null>(null);
+  let imported = $state<{ count: number; skipped: number } | null>(null);
 
-  let numbers = $derived(plan === null ? new Map<number, number>() : assignNumbers(plan, chosen, existing));
-  let free = $derived(MAX_MEMORY_CHANNELS - existing.size);
+  let numbers = $derived(plan === null ? new Map<number, number>() : assignNumbers(plan, chosen, occupied));
+  let free = $derived(MAX_MEMORY_CHANNELS - occupied.size);
   let modeNeeded = $derived(plan?.rows.some((row) => row.mode === null && chosen.has(row.line)) ?? false);
   let canImport = $derived(
     plan !== null && plan.errorCount === 0 && chosen.size > 0
@@ -124,9 +132,9 @@
       problem = fileProblem('bad-encoding', null);
       return;
     }
-    const result = importMemoryCsv(text);
-    if (result.fileError?.code === 'unknown-layout') openMatch();
-    else showResult(result);
+    const read = importMemoryCsv(text);
+    if (read.fileError?.code === 'unknown-layout') openMatch();
+    else showResult(read);
   }
 
   /** An unknown layout: the user says what each column holds, once. */
@@ -146,26 +154,32 @@
   function confirmMatch(): void {
     if (match === null || matchProblem !== null) return;
     const used = $state.snapshot(match);
-    const result = importMemoryCsv(text, { mapping: mappingOf(used), hasHeader: used.hasHeader });
-    if (result.fileError === null) {
+    const read = importMemoryCsv(text, { mapping: mappingOf(used), hasHeader: used.hasHeader });
+    if (read.fileError === null) {
       rememberMatch((sample[0] ?? []).map((cell) => cell.trim()), used);
     }
     match = null;
-    showResult(result);
+    showResult(read);
   }
 
-  function showResult(result: MemoryCsvImportResult): void {
-    if (result.fileError !== null) {
-      problem = fileProblem(result.fileError.code, result.fileError.value);
+  function showResult(read: MemoryCsvImportResult): void {
+    if (read.fileError !== null) {
+      problem = fileProblem(read.fileError.code, read.fileError.value);
       return;
     }
-    if (result.rows.length === 0) {
+    if (read.rows.length === 0) {
       problem = fileProblem('no-rows', null);
       return;
     }
-    existing = loadMemoryChannels();
-    plan = planCsvImport(result, existing);
-    chosen = defaultChoice(plan, existing);
+    result = read;
+    preview(read);
+  }
+
+  /** Compare the file with the list as it is now. */
+  function preview(read: MemoryCsvImportResult): void {
+    occupied = occupiedNumbers();
+    plan = planCsvImport(read, loadMemoryChannels(), occupied);
+    chosen = defaultChoice(plan, occupied);
   }
 
   function toggle(line: number, on: boolean): void {
@@ -177,16 +191,20 @@
 
   function confirmImport(): void {
     if (plan === null || !canImport) return;
-    const outcome = applyCsvImport(plan, chosen, fallbackMode || null);
+    const outcome = applyCsvImport(plan, numbers, fallbackMode || null);
     if (outcome.status === 'saved') {
       plan = null;
       problem = null;
-      imported = outcome.count;
+      imported = { count: outcome.count, skipped: outcome.skipped };
       onImported(outcome.channels);
       return;
     }
-    problem = t(outcome.status === 'no-room' ? 'core.memory.csv.importNoRoom' : 'core.memory.csv.importNotSaved');
-    existing = loadMemoryChannels();
+    if (outcome.status === 'list-changed') {
+      problem = t('core.memory.csv.importListChanged');
+      if (result !== null) preview(result);
+    } else {
+      problem = t('core.memory.csv.importNotSaved');
+    }
   }
 </script>
 
@@ -204,7 +222,13 @@
       />
       {#if problem !== null}<p class="mc-error" role="alert" data-testid="mc-problem">{problem}</p>{/if}
       {#if imported !== null}
-        <p role="status" data-testid="mc-imported">{t('core.memory.csv.imported', { count: imported })}</p>
+        <div class="mc-result" role="status" data-testid="mc-imported">
+          <p>{t('core.memory.csv.importedWhere')}</p>
+          <p>{t('core.memory.csv.imported', { count: imported.count })}</p>
+          {#if imported.skipped > 0}
+            <p data-testid="mc-skipped">{t('core.memory.csv.importedSkipped', { count: imported.skipped })}</p>
+          {/if}
+        </div>
       {:else if match !== null}
         <p>{t('core.memory.csv.matchAsk')}</p>
         <UiCheckbox bind:checked={match.hasHeader} label={t('core.memory.csv.hasHeader')} />
@@ -231,6 +255,9 @@
         {:else}
           <p data-testid="mc-chosen">{t('core.memory.csv.chosen', { count: chosen.size, free })}</p>
         {/if}
+        {#if plan.inUseCount > 0}
+          <p data-testid="mc-in-use">{t('core.memory.csv.numberInUse', { count: plan.inUseCount })}</p>
+        {/if}
         {#if plan.lostColumns.length > 0}
           <p data-testid="mc-lost">{t('core.memory.csv.importLost', { columns: plan.lostColumns.join(', ') })}</p>
         {/if}
@@ -250,7 +277,7 @@
               {:else}
                 <span class="mc-number">{numbers.get(row.line) ?? ''}</span>
                 <span class="mc-name">
-                  {#if row.kind === 'new'}
+                  {#if row.kind !== 'already-there'}
                     <UiCheckbox
                       checked={chosen.has(row.line)}
                       label={row.name}
@@ -259,7 +286,7 @@
                   {:else}{row.name}{/if}
                 </span>
                 <span>{row.frequencyHz === null ? '' : formatFrequencyText(row.frequencyHz)} {row.mode ?? fallbackMode}</span>
-                <small>{row.kind === 'new' ? t('core.memory.csv.status.new') : t('core.memory.csv.status.already')}</small>
+                <small>{t(STATUS[row.kind])}</small>
               {/if}
             </li>
           {/each}
@@ -303,6 +330,11 @@
 
   .mc-body p {
     margin: 0;
+  }
+
+  .mc-result {
+    display: grid;
+    gap: 6px;
   }
 
   .mc-error,
@@ -354,7 +386,7 @@
 
   .mc-rows li {
     display: grid;
-    grid-template-columns: 28px minmax(0, 1fr) auto 96px;
+    grid-template-columns: 28px minmax(0, 1fr) auto 116px;
     align-items: center;
     gap: var(--ui-gap);
     padding: 7px 10px;
