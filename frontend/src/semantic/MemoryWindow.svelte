@@ -1071,7 +1071,10 @@
       case 'unread': showFailure(t('core.memory.window.readBackFailed', { slot })); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused':
-        showFailure(refusalText(result, slot, action));
+        // A reason that describes the radio right now (nothing was sent) is
+        // no longer true after a reconnect; it goes with the connection.
+        if (LOCAL_REFUSALS.some((key) => t(key) === result.message)) writeNotice = result.message;
+        else showFailure(refusalText(result, slot, action));
         break;
       case 'timed-out':
         showFailure(t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot }));
