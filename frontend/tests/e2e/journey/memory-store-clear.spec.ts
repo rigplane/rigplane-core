@@ -268,7 +268,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect(clearOpen).toBeVisible();
     await expect(clearOpen).toHaveAttribute('aria-disabled', 'true');
     await expect(clearOpen).toHaveAttribute('title', 'Not available on this radio yet');
-    await clearOpen.click({ timeout: 5_000 });
+    await clearOpen.click({ force: true, timeout: 5_000 });
     // No dialog opens and nothing is sent.
     await expect(page.getByTestId('mw-clear-channel')).toHaveCount(0);
     await expect(page.getByTestId('mw-clear-ask')).toHaveCount(0);
