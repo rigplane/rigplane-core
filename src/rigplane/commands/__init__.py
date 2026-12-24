@@ -10,6 +10,8 @@ For dual-receiver radios (IC-7610), commands marked Command29=true use::
     FE FE <to> <from> 29 <receiver> <cmd> [<sub>] [<data>...] FD
 
 where ``receiver`` = ``0x00`` (MAIN) or ``0x01`` (SUB).
+
+Reference: wfview icomcommander.cpp, IC-7610.rig
 """
 
 # Re-export everything from sub-modules -- no logic in this file.

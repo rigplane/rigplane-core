@@ -59,7 +59,7 @@ _TWO_CHANNEL_CODECS = {
     AudioCodec.ULAW_2CH,
     AudioCodec.OPUS_2CH,
 }
-# MOR-2595: Icom serial gap, 25 ms send-to-send pacing for these radios
+# MOR-2595: Icom serial gap, wfview's 25 ms send-to-send for these radios
 # (IC-7300, IC-7610, IC-705, IC-9700; HasFDComms). Unmeasured until the
 # IC-7300 is on the bench. A subclass that is not an Icom keeps 50 ms.
 _ICOM_SERIAL_CIV_MIN_INTERVAL_MS = 25.0

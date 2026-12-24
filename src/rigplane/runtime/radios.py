@@ -1,4 +1,6 @@
-"""Radio model presets: default CI-V addresses and per-model capabilities.
+"""Radio model presets with CI-V addresses and capabilities.
+
+Reference: wfview rigs/*.rig files and rigidentities.h.
 """
 
 import logging
@@ -115,8 +117,7 @@ RADIOS: dict[str, RadioModel] = {
 
 #: Mapping from CI-V address to (model name, model ID bytes).
 #: Model ID is the 2-byte BCD identifier from the 0x19 0x00 response.
-#: Source: the radios' documented default CI-V addresses and the 2-byte model
-#: IDs from CI-V 0x19 0x00 replies, except rows carrying their own comment.
+#: Source: wfview rigidentities.h, except rows carrying their own comment.
 SERIAL_RADIO_MAP: dict[int, tuple[str, bytes]] = {
     0x98: ("IC-7610", b"\x01\x06"),
     0xA4: ("IC-705", b"\x01\x05"),

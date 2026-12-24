@@ -950,7 +950,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             transport.start_retransmit_loop()
             transport.start_idle_loop()
 
-            # The audio stream also uses OpenClose on its own UDP channel.
+            # Per wfview, audio stream also uses OpenClose on its own UDP channel.
             # The send chain (``_send_audio_open_close`` → ``send_tracked``)
             # contains no await that can suspend, so nothing can run between
             # the publish above and the stream construction below.
