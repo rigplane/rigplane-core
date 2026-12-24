@@ -1877,9 +1877,7 @@ class TestWriteTagMatrix:
         finally:
             radio._connected = False
 
-    @pytest.mark.parametrize(
-        "model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-9700"]
-    )
+    @pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-9700"])
     def test_store_and_clear_radios_publish_both_tags(self, model: str) -> None:
         assert self._tags(model) == frozenset({"memory_write", "memory_clear"})
 
