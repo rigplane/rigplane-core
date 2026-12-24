@@ -145,9 +145,7 @@ async def ic7610_wire_server() -> RigctldServer:  # type: ignore[misc]
     radio = _make_mock_radio()
     radio.model = "IC-7610"
     cfg = RigctldConfig(host="127.0.0.1", port=0, client_timeout=2.0)
-    async with RigctldServer(
-        radio, cfg, _handler=RigctldHandler(radio, cfg)
-    ) as srv:
+    async with RigctldServer(radio, cfg, _handler=RigctldHandler(radio, cfg)) as srv:
         yield srv  # type: ignore[misc]
 
 

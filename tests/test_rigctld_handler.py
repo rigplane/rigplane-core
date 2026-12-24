@@ -2043,7 +2043,9 @@ async def test_set_split_vfo(handler: RigctldHandler, mock_radio: AsyncMock) -> 
 
 
 @pytest.mark.asyncio
-async def test_dump_state(ic7610_handler: RigctldHandler, mock_radio: AsyncMock) -> None:
+async def test_dump_state(
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
+) -> None:
     resp = await ic7610_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     lines = resp.values
