@@ -7680,9 +7680,7 @@ class TestSubReceiverAfRfSql:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
-    async def test_set_level_vfob_sends_sub_frame(
-        self, level: str, sub: int
-    ) -> None:
+    async def test_set_level_vfob_sends_sub_frame(self, level: str, sub: int) -> None:
         radio, transport = _dual_rx_level_radio()
         try:
             handler = RigctldHandler(radio, RigctldConfig())
@@ -7691,18 +7689,14 @@ class TestSubReceiverAfRfSql:
             )
             assert resp.ok
             # round(0.5 * 255) == 128 -> BCD 01 28, cmd29 receiver byte 01.
-            expected = bytes.fromhex(
-                f"fefe98e0290114{sub:02x}0128fd"
-            )
+            expected = bytes.fromhex(f"fefe98e0290114{sub:02x}0128fd")
             assert bytes(transport.sent_packets[-1]).endswith(expected)
         finally:
             radio._connected = False  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
-    async def test_set_level_vfoa_sends_main_frame(
-        self, level: str, sub: int
-    ) -> None:
+    async def test_set_level_vfoa_sends_main_frame(self, level: str, sub: int) -> None:
         radio, transport = _dual_rx_level_radio()
         try:
             handler = RigctldHandler(radio, RigctldConfig())
@@ -7710,18 +7704,14 @@ class TestSubReceiverAfRfSql:
                 _vfo_set_cmd("set_level", "VFOA", level, "0.5")
             )
             assert resp.ok
-            expected = bytes.fromhex(
-                f"fefe98e0290014{sub:02x}0128fd"
-            )
+            expected = bytes.fromhex(f"fefe98e0290014{sub:02x}0128fd")
             assert bytes(transport.sent_packets[-1]).endswith(expected)
         finally:
             radio._connected = False  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
-    async def test_get_level_vfob_reads_sub(
-        self, level: str, sub: int
-    ) -> None:
+    async def test_get_level_vfob_reads_sub(self, level: str, sub: int) -> None:
         radio, transport = _dual_rx_level_radio()
         try:
             transport.queue_response(_level_reply(radio, sub, 100, receiver=1))
@@ -7736,9 +7726,7 @@ class TestSubReceiverAfRfSql:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("level,sub", sorted(_LEVEL_SUB_BY_NAME.items()))
-    async def test_get_level_vfoa_reads_main(
-        self, level: str, sub: int
-    ) -> None:
+    async def test_get_level_vfoa_reads_main(self, level: str, sub: int) -> None:
         radio, transport = _dual_rx_level_radio()
         try:
             transport.queue_response(_level_reply(radio, sub, 200, receiver=0))
@@ -7765,9 +7753,7 @@ class TestSubReceiverAfRfSql:
         fake_connected(radio)
         try:
             handler = RigctldHandler(radio, RigctldConfig())
-            resp = await handler.execute(
-                _vfo_set_cmd("set_level", "VFOB", "AF", "0.5")
-            )
+            resp = await handler.execute(_vfo_set_cmd("set_level", "VFOB", "AF", "0.5"))
             assert resp.error == HamlibError.EVFO
             assert transport.sent_packets == []
         finally:
