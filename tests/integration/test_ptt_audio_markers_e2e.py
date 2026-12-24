@@ -15,7 +15,7 @@ leg runs on a virtual clock from the start of the stream, and the marker waits
 until Core's playout has stopped discarding frames. So this test stays green
 when playout falls behind real time and discards frames that arrive after their
 deadline, which was seen here on a loaded host: MOR-6520 (playout delay and
-late-arrival discards).
+late-arrival discards). Core's RX silence watchdog is on that clock too.
 
 FAKE RADIOS ONLY: nothing here can key a real radio.
 """
@@ -27,7 +27,6 @@ import contextlib
 import json
 import struct
 import sys
-import time
 import wave
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -148,8 +147,9 @@ class _LanAudio:
         self._sim = sim
         self._deaf = deaf  # the radio streams on, without what it should hear
         self.clock: VirtualClock | None = None
-        # Set by ``_rig``: whether the client holds all RX audio sent so far,
-        # and Core's playout buffer of the running stream.
+        # Set by ``_rig``: Core's audio session, whether the client holds all RX
+        # audio sent so far, and Core's playout buffer of the running stream.
+        self.session: Any = None
         self.caught_up: Callable[[], bool] = lambda: True
         self.playout: Callable[[], Any] = lambda: None
         self._wav = tmp_path / "rx.wav"
@@ -168,15 +168,26 @@ class _LanAudio:
 
     @contextlib.asynccontextmanager
     async def rx_leg(self) -> AsyncIterator[None]:
-        """One virtual clock for the simulator and Core's playout: neither skips
-        audio because a busy host stalled the loop they share."""
+        """One virtual clock for the simulator, Core's playout and Core's audio
+        session: none skips audio because a busy host stalled the loop, and the
+        session does not take the frames' virtual time stamps for old ones."""
+        session, loop = self.session, asyncio.get_running_loop()
+        real_clock = session._monotonic  # noqa: SLF001
         async with VirtualClock.on_running_loop() as self.clock:
+            session._monotonic = self.clock  # noqa: SLF001
             try:
                 yield
             finally:
                 self.clock = None
         if (playout := self.playout()) is not None:
-            playout.clock = asyncio.get_running_loop().time
+            playout.clock = loop.time
+        resumed_at = loop.time()
+        await await_until(
+            lambda: (session.bus.last_rx_frame_monotonic or 0.0) >= resumed_at,
+            timeout=_GATE_TIMEOUT_S,
+            description="RX audio to go on in real time",
+        )
+        session._monotonic = real_clock  # noqa: SLF001
 
     async def _stream(self, frames: int) -> None:
         assert self.clock is not None
@@ -185,28 +196,23 @@ class _LanAudio:
             await await_until(
                 self.caught_up,
                 timeout=_GATE_TIMEOUT_S,
+                interval=0.001,
                 description="the client to receive the RX audio sent so far",
             )
 
     async def _playout_in_step(self) -> None:
         """Quiet RX audio until Core's playout has discarded nothing for as long
-        as it can hold a frame (what this leaves uncovered: module docstring).
-
-        The clock must have caught up with real time too: Core's watchdogs read
-        real time, and to them a clock that lags looks like a silent radio."""
-        for _ in range(20):
+        as it can hold a frame (what this leaves uncovered: module docstring)."""
+        for _ in range(10):
             playout = self.playout()
             assert playout is not None, "Core has no RX stream"
             assert playout.clock is self.clock, "RX started on another clock"
             before = playout.stale_count, playout.gap_count, playout.overrun_count
             await self._stream(_PLAYOUT_FRAMES)
             after = playout.stale_count, playout.gap_count, playout.overrun_count
-            lag = time.monotonic() - self.clock()  # real-time: Core's watchdogs use it
-            if after == before and self.playout() is playout and lag <= 0:
+            if after == before and self.playout() is playout:
                 return
-        raise AssertionError(
-            f"Core's playout is not in step: discarded {after}, clock lag {lag:.3f} s"
-        )
+        raise AssertionError(f"Core's playout keeps discarding RX: {after}")
 
     async def play_rx(self, pcm: bytes, rate: int) -> None:
         await self._playout_in_step()
@@ -497,6 +503,7 @@ async def _rig(
             await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
             await client.open()
             if isinstance(audio, _LanAudio):
+                audio.session = stack.radio.audio_session
                 audio.caught_up = _lan_caught_up(backend.radio, stack, client)
                 audio.playout = lambda: stack.radio._audio_stream._jitter_buffer  # noqa: SLF001
             yield _Rig(backend, audio, stack, client)
