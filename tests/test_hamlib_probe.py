@@ -15,6 +15,7 @@ from rigplane.discovery import (
     probe_hamlib_rigctld_targets,
     rank_hamlib_probe,
 )
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 _ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m", r"\dump_state"}
 _FORBIDDEN_PROBE_COMMANDS = {
@@ -728,22 +729,35 @@ def test_rank_hint_without_reported_number_is_not_high() -> None:
     assert candidates[0].safe_next_action == "confirm_model"
 
 
-async def test_target_timeout_keeps_finished_reads() -> None:
+@pytest.mark.timeout(60)  # only stops a hang
+@virtual_clock
+async def test_target_timeout_keeps_finished_reads(clock: VirtualClock) -> None:
     """An overall target timeout keeps the reads that already finished."""
     from rigplane.backends.discovery import build_hamlib_discovery_payload
 
     catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7610"))
-    # The last reply never comes in time; the three reads before it are loopback
-    # round trips, so the target timeout leaves them seconds even on a loaded host.
-    behavior = FakeRigctldBehavior(command_delays={r"\dump_state": 60.0})
+    # The last reply never comes, so only the target timeout can end the probe.
+    behavior = FakeRigctldBehavior(silent_commands={r"\dump_state"})
     state = FakeRigctldState(info="Model 3073 Icom IC-7610", dump_state_model_id=3073)
+    options = ProbeOptions(enabled=True, command_timeout=60.0, target_timeout=3.0)
 
     async with FakeRigctldServer(state=state, behavior=behavior) as server:
-        results = await probe_hamlib_rigctld_targets(
-            [HamlibProbeTarget(host=server.host, port=server.port)],
-            options=ProbeOptions(enabled=True, command_timeout=60.0, target_timeout=3.0),
-            catalog=catalog,
+        probe = asyncio.ensure_future(
+            probe_hamlib_rigctld_targets(
+                [HamlibProbeTarget(host=server.host, port=server.port)],
+                options=options,
+                catalog=catalog,
+            )
         )
+        # The probe asks for the model only after the other reads were answered,
+        # so no time has to pass for them. The bound only stops a hang.
+        await await_until(
+            lambda: any("dump_state" in line for line in server.commands_seen),
+            timeout=30.0,
+            description="the probe to ask for the model",
+        )
+        await clock.elapse(options.target_timeout)
+        results = await probe
 
     assert len(results) == 1
     by_operation = {(record.operation, record.status) for record in results[0].audit}
