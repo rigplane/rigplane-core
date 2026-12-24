@@ -50,11 +50,11 @@ import asyncio
 import logging
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from rigplane.core.exceptions import (
     AuthenticationError,
@@ -793,6 +793,8 @@ class CoreRadioSessionLifecycle:
         # running. An automatic reconnect's busy wait sets it too
         # (MOR-6378); a user Connect's busy retries never set it.
         self.startup_busy_hold_event = asyncio.Event()
+        # Set by :meth:`wake_recovery`, consumed by :meth:`recovery_pause`.
+        self._recovery_wake = asyncio.Event()
 
     # ------------------------------------------------------------------
     # Observable surface
@@ -886,6 +888,8 @@ class CoreRadioSessionLifecycle:
             # out, or teardown released. Clearing here (rather than at each
             # emit site) keeps the signal exact by construction.
             self.startup_busy_hold_event.clear()
+        if to_state is LifecycleState.CONNECTED:
+            self._recovery_wake.clear()
         event = LifecycleEvent(
             from_state=from_state,
             to_state=to_state,
@@ -915,6 +919,7 @@ class CoreRadioSessionLifecycle:
             return
         if self.recovery_in_flight():
             # MOR-6378: the data-path recovery owns the link's login loop.
+            # ``CoreRadio.connect`` answers a user before this.
             raise RigplaneConnectionError("backend is already managing radio recovery")
         self._connect_task = asyncio.ensure_future(self._run_connect())
         try:
@@ -1348,6 +1353,29 @@ class CoreRadioSessionLifecycle:
         recovery = self._recover_task
         return recovery is not None and not recovery.done()
 
+    def wake_recovery(self) -> None:
+        """A user pressed Connect: the running recovery tries again now.
+
+        Ends the pause between two attempts, or skips the next one when an
+        attempt is under way.  Never the wait after a busy answer: an earlier
+        login could end another program's session on the radio.
+        """
+        self._recovery_wake.set()
+
+    async def recovery_pause(self, sleep: Coroutine[Any, Any, None]) -> None:
+        """Run ``sleep`` between two recovery attempts, or until a wake."""
+        waiters = {
+            asyncio.ensure_future(sleep),
+            asyncio.ensure_future(self._recovery_wake.wait()),
+        }
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        self._recovery_wake.clear()
+
     def supersede_recovery(self) -> None:
         """Cancel the in-flight recovery run because a replacement takes over.
 
@@ -1459,7 +1487,9 @@ class CoreRadioSessionLifecycle:
                 # An attempt can fail at once (local interface down): keep
                 # the pace of the discovery's own questions.
                 waited = True
-                await asyncio.sleep(max(0.0, started + DISCOVERY_TIMEOUT - now))
+                await self.recovery_pause(
+                    asyncio.sleep(max(0.0, started + DISCOVERY_TIMEOUT - now))
+                )
                 continue
             else:
                 self._recovery_attempt = None

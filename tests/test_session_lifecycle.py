@@ -1667,6 +1667,35 @@ async def test_recovery_resumes_the_held_session_when_the_link_returns(
     )
 
 
+async def test_a_wake_ends_only_the_pause_between_attempts() -> None:
+    lc, _mech, _events = make_lifecycle()
+    pause = asyncio.ensure_future(lc.recovery_pause(asyncio.sleep(3600.0)))
+    await asyncio.sleep(0)
+    assert not pause.done()
+    lc.wake_recovery()
+    await asyncio.wait_for(pause, timeout=10.0)
+
+    # Consumed: the next pause is a real one again.
+    pause = asyncio.ensure_future(lc.recovery_pause(asyncio.sleep(3600.0)))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not pause.done()
+    pause.cancel()
+    await asyncio.gather(pause, return_exceptions=True)
+
+
+async def test_a_wake_never_shortens_the_wait_after_a_busy_answer() -> None:
+    lc, _mech, _events = make_lifecycle()
+    wait = asyncio.ensure_future(lc._busy_cooldown_wait(3600.0))
+    await asyncio.sleep(0)
+    lc.wake_recovery()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not wait.done()
+    wait.cancel()
+    await asyncio.gather(wait, return_exceptions=True)
+
+
 async def test_recovery_attempts_the_radio_answers_stay_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1724,9 +1753,9 @@ async def test_connect_during_recovery_busy_wait_sends_no_second_login(
     recovery = asyncio.ensure_future(lc.soft_reconnect())
     await asyncio.wait_for(parked.wait(), timeout=10.0)
 
-    with pytest.raises(ConnectionError, match="already managing radio recovery"):
-        await asyncio.wait_for(radio.connect(), timeout=10.0)
+    await asyncio.wait_for(radio.connect(), timeout=10.0)
     assert mech.connect_calls == 0
+    assert not radio.connected and not recovery.done()
 
     recovery.cancel()
     await asyncio.wait({recovery})
@@ -1751,9 +1780,9 @@ async def test_second_connect_during_reconnect_task_wait_sends_no_login(
 
     first = asyncio.ensure_future(_automatic())
     await asyncio.wait_for(parked.wait(), timeout=10.0)
-    with pytest.raises(ConnectionError, match="already managing radio recovery"):
-        await asyncio.wait_for(radio.connect(), timeout=10.0)
+    await asyncio.wait_for(radio.connect(), timeout=10.0)
     assert mech.connect_calls == 1
+    assert not radio.connected and not first.done()
     assert lc._reconnect_loop_caller is True
 
     first.cancel()

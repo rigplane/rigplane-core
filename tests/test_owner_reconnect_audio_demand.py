@@ -94,6 +94,7 @@ def _owner_connect_radio(recovery_cb: MagicMock) -> IcomRadio:
             await radio._control_phase.release()
 
     lifecycle = AsyncMock()
+    lifecycle.recovery_in_flight = lambda: False
     lifecycle.connect = AsyncMock(side_effect=_lc_connect)
     lifecycle.disconnect = AsyncMock(side_effect=_lc_disconnect)
     radio._session_lifecycle = lifecycle

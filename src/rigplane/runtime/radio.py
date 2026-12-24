@@ -392,8 +392,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # Watchdog timing (used by _watchdog_loop)
     WATCHDOG_CHECK_INTERVAL = 0.5
-    # True while ``connect`` runs on the radio's reconnect task (MOR-6378).
-    _reconnect_connect_running = False
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
     # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
@@ -1599,8 +1597,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ):
             # MOR-6378: the reconnect task's busy wait owns the link's only
             # login loop; the attempt's release left conn_state
-            # DISCONNECTED. Read RECONNECTING through the wait so the web
-            # guard refuses a user Connect.
+            # DISCONNECTED. Read RECONNECTING through the wait, so a user
+            # Connect joins it.
             self._conn_state = RadioConnectionState.RECONNECTING
 
     def set_state_change_callback(
@@ -1656,6 +1654,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if password is not None:
             self._password = password
 
+    def wake_recovery(self) -> bool:
+        """Make a running automatic recovery try again now (MOR-6378).
+
+        Returns whether one is running: the data-path recovery or the
+        reconnect task. ``False`` means a :meth:`connect` would log in.
+        """
+        if self.connected:
+            return False
+        reconnect = self._reconnect_task
+        if not self._session_lifecycle.recovery_in_flight() and (
+            reconnect is None or reconnect.done()
+        ):
+            return False
+        self._session_lifecycle.wake_recovery()
+        return True
+
     async def connect(self) -> None:
         """Open connection to the radio and authenticate.
 
@@ -1673,11 +1687,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         this connect just built, and it must not delay the state fetch every
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
+
+        While an automatic recovery runs this only wakes it (see
+        :meth:`wake_recovery`) and returns; ``connected`` follows when the
+        recovery succeeds.
         """
-        if self._reconnect_connect_running:
-            # MOR-6378: the reconnect task holds the lock below for as long
-            # as the radio stays busy; answer now instead of waiting on it.
-            raise ConnectionError("backend is already managing radio recovery")
+        on_reconnect_task = asyncio.current_task() is self._reconnect_task
+        if not on_reconnect_task and self.wake_recovery():
+            # MOR-6378: a recovery is running; no second login beside it. It
+            # holds the lock below for as long as the radio stays busy.
+            return
         async with self._connect_lock:
             if self.connected:
                 return
@@ -1695,18 +1714,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # A connect running on the reconnect task is automatic recovery
             # after our own link died (MOR-6378): the lifecycle paces its
             # busy refusals and never gives up. Cleared below whatever happens.
-            reconnect_task = getattr(self, "_reconnect_task", None)
-            self._reconnect_connect_running = (
-                reconnect_task is not None and asyncio.current_task() is reconnect_task
-            )
-            self._session_lifecycle._reconnect_loop_caller = (
-                self._reconnect_connect_running
-            )
+            self._session_lifecycle._reconnect_loop_caller = on_reconnect_task
             try:
                 await self._session_lifecycle.connect()
             finally:
                 self._session_lifecycle._reconnect_loop_caller = False
-                self._reconnect_connect_running = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop

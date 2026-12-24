@@ -28,10 +28,12 @@ from rigplane.runtime import (
 from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.runtime_helpers import classify_radio_health
+from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import RadioHealthPublic
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio, simulator
 from testkit.ic705_fakes import ic705_lan_fake
 from testkit.ic7610_fakes import ic7610_lan_fake
+from test_web_server_coverage import _FakeWriter, _response_json
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -431,12 +433,7 @@ async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     run.sim.keepalive_hold_s = 85.0
     await run.observe(2.0)
     logins, busy_rejects = run.sim.login_count, run.sim.busy_rejects
-    run.sim.fault_plan = FaultPlan(
-        control_to_client=FaultRule(drop_probability=1.0),
-        control_from_client=FaultRule(drop_probability=1.0),
-        civ_to_client=FaultRule(drop_probability=1.0),
-        civ_from_client=FaultRule(drop_probability=1.0),
-    )
+    run.sim.fault_plan = _cut_link()
     await run.observe(cut_s)
 
     restored_hz = run.frequency + 1_000
@@ -450,6 +447,89 @@ async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
         )
     assert run.sim.login_count == logins + new_logins, run.diagnostic()
     assert run.sim.busy_rejects == busy_rejects, run.diagnostic()
+
+
+def _cut_link() -> FaultPlan:
+    return FaultPlan(
+        control_to_client=FaultRule(drop_probability=1.0),
+        control_from_client=FaultRule(drop_probability=1.0),
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+
+
+async def _press(run: _RunningRadio, server: WebServer, action: str) -> tuple[int, Any]:
+    """POST /api/v1/radio/<action>; the answer must come at once."""
+    writer = _FakeWriter()
+    request = asyncio.create_task(
+        server._handle_radio_control(f"/api/v1/radio/{action}", writer)  # type: ignore[arg-type]
+    )
+    await run.clock.elapse(2.0)
+    assert request.done(), f"{action} did not answer within 2 s"
+    request.result()
+    return _response_json(writer)
+
+
+@pytest.mark.timeout(60)
+async def test_connect_during_the_hold_joins_the_running_recovery(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6378: Connect on a dead link is answered, and logs in nowhere."""
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    server = WebServer(run.radio, WebConfig(port=0))
+    logins = run.sim.login_count
+    run.sim.fault_plan = _cut_link()
+    await run.observe(10.0)
+
+    assert await _press(run, server, "connect") == (200, {"status": "reconnecting"})
+    await run.observe(28.0)
+
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    run.sim.fault_plan = None
+    with run.failure_diagnostics():
+        await run.clock.elapse_until(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            limit=2.5,
+            description="usable radio after the link returned at second 40",
+        )
+    await run.observe(30.0)
+    assert run.sim.login_count == logins, run.diagnostic()
+    assert run.sim.busy_rejects == 0, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("control_alive", [False, True])
+async def test_disconnect_ends_the_hold_at_once(
+    running_radio: _RunningRadio, control_alive: bool
+) -> None:
+    """MOR-6378: Disconnect during the hold stops it for good.
+
+    With the control channel still up (only CI-V dead) the session is also
+    given back to the radio.
+    """
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    server = WebServer(run.radio, WebConfig(port=0))
+    logins = run.sim.login_count
+    plan = _cut_link()
+    if control_alive:
+        plan.control_to_client = plan.control_from_client = FaultRule()
+    run.sim.fault_plan = plan
+    await run.observe(10.0)
+    assert run.radio._session_lifecycle.recovery_in_flight(), run.diagnostic()
+
+    assert await _press(run, server, "disconnect") == (200, {"status": "disconnected"})
+    assert run.radio.conn_state.value == "disconnected"
+    assert not run.radio._session_lifecycle.recovery_in_flight()
+    if control_alive:
+        assert not run.sim.session_held
+
+    run.sim.fault_plan = None
+    await run.clock.elapse(120.0)
+    assert run.radio.conn_state.value == "disconnected"
+    assert run.sim.login_count == logins, run.diagnostic()
 
 
 @pytest.mark.parametrize("radio_model", ["IC-705"])

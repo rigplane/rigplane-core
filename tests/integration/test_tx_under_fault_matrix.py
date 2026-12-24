@@ -83,7 +83,7 @@ from rigplane.web.web_startup import (  # noqa: E402
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
-from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio  # noqa: E402
 from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
@@ -716,6 +716,65 @@ async def test_tx_under_fault_matrix(
     except BaseException:
         print(f"[{cell.id}] TX release diagnostics: {diagnostics.dump()}")
         raise
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# MOR-6378: a cut link resumes the held session — the owed OFF comes first
+# ---------------------------------------------------------------------------
+
+
+async def test_a_cut_link_sends_the_owed_off_first_and_nothing_keys(
+    tmp_path: Path,
+) -> None:
+    """Keyed when the link is cut, and the radio stays keyed meanwhile.
+
+    A key pressed during the hold is refused and is not replayed later. When
+    the link returns, recovery resumes the same session without a login and
+    the first PTT write on it is the owed OFF.
+    """
+    stack = await _stand_up_stack(
+        tmp_path,
+        loss="hold",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+    )
+    sim, radio = stack.sim, stack.radio
+    # Production idle watchdog: the data watchdog finds the cut first.
+    radio._watchdog_timeout = 30.0
+    client = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+    try:
+        await client.connect()
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        assert await client.key(), "the lane refused the key"
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        logins, writes = sim.login_count, len(sim.ptt_set_writes)
+
+        sim.fault_plan = FaultPlan(
+            control_to_client=FaultRule(drop_probability=1.0),
+            control_from_client=FaultRule(drop_probability=1.0),
+            civ_to_client=FaultRule(drop_probability=1.0),
+            civ_from_client=FaultRule(drop_probability=1.0),
+        )
+        await await_until(
+            radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        assert not await client.key(), "a key was accepted on a dead link"
+        assert sim.ptt_on and len(sim.ptt_set_writes) == writes
+
+        sim.fault_plan = None
+        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), f"PTT writes after the return: {after}"
+        assert not sim.ptt_on
+        assert sim.login_count == logins
     finally:
         with contextlib.suppress(Exception):
             await client.close()

@@ -5700,9 +5700,9 @@ async def test_http_connect_and_power_on_leave_the_port_retry_running(
 
     ``connect()`` on a missing port fails and rests the radio
     ``DISCONNECTED``, which the watchdog never retries. So
-    ``/api/v1/radio/connect`` and the power-on reconnect refuse with the
-    ``backend_recovering`` error (409), and
-    the port still connects when it appears.
+    ``/api/v1/radio/connect`` answers "reconnecting" without a ``connect()``,
+    the power-on reconnect refuses with the ``backend_recovering`` error
+    (409), and the port still connects when it appears.
 
     MOR-3078: this is the test the Linux quick runner failed (the port
     appeared, the identity read stayed silent, CONNECTED never latched
@@ -5739,10 +5739,37 @@ async def test_http_connect_and_power_on_leave_the_port_retry_running(
             link.trace_text()
         )
 
-    for writer in (connect_writer, power_writer):
-        status, body = _response_json(writer)
-        assert status == 409
-        assert body["error"] == "backend_recovering"
+    assert _response_json(connect_writer) == (200, {"status": "reconnecting"})
+    status, body = _response_json(power_writer)
+    assert status == 409
+    assert body["error"] == "backend_recovering"
+
+
+@pytest.mark.asyncio
+async def test_a_usb_radio_has_no_session_hold(tmp_path: Path) -> None:
+    """MOR-6378: the hold comes from a kept LAN session; USB has none.
+
+    Disconnect during the port retry stops it, and nothing reopens the port.
+    """
+    from test_web_server_coverage import _FakeWriter, _response_json
+
+    device = str(tmp_path / "cu.usbserial-1420")
+    link = _TracedCivLink(fail_connect=_port_missing_error(device))
+    radio = _fast_retry_serial_radio(device, link)
+    link.bind_radio(radio)
+    assert radio._session_mechanism.last_control_packet_at() is None
+
+    async with _served_through_cli(radio) as server:
+        writer = _FakeWriter()
+        await server._handle_radio_control("/api/v1/radio/disconnect", writer)
+        assert _response_json(writer) == (200, {"status": "disconnected"})
+        assert radio._session_mechanism.last_control_packet_at() is None
+        calls = link.connect_calls
+        link._fail_connect = None
+        for _ in range(200):
+            await asyncio.sleep(0)
+        assert link.connect_calls == calls
+        assert not radio.connected
 
 
 @pytest.mark.asyncio

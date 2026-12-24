@@ -7989,10 +7989,9 @@ class WebServer:
         radio = self._radio
 
         async def refuse_while_recovering() -> None:
-            # MOR-2876: refuse a manual connect while the backend owns
-            # recovery (the only connect entry point since MOR-3777). On a
-            # serial port the recovery loop is retrying, a failed ``connect()``
-            # rests the radio DISCONNECTED, which the watchdog never retries.
+            # MOR-2876: refuse a power-on while the port has never opened. The
+            # recovery loop is retrying it; a failed ``connect()`` would rest
+            # the radio DISCONNECTED, which the watchdog never retries.
             await self._send_json(
                 writer,
                 409,
@@ -8029,28 +8028,32 @@ class WebServer:
                 self.note_operator_disconnect()
                 resp = {"status": "disconnected"}
             elif path == "/api/v1/radio/connect":
-                if self._control_handler_for()._backend_recovering():  # noqa: SLF001
-                    await refuse_while_recovering()
-                    return
                 # MOR-3452: the operator asked back in — clear the
                 # disconnect mark when the connect starts, not after it
                 # returns, so an in-flight or failed connect never reads
                 # as an operator disconnect. A later operator disconnect
                 # sets the mark again, so the last action still wins.
                 self.note_operator_connect()
-                poller = self._radio_poller
-                generation = (
-                    poller._vfo_connection_generation()
-                    if isinstance(poller, RadioPoller)
-                    else None
-                )
-                await radio.connect()
-                if (
-                    isinstance(poller, RadioPoller)
-                    and generation != poller._vfo_connection_generation()
-                ):
-                    self._on_radio_reconnect()
-                resp = {"status": "connecting"}
+                wake_recovery = getattr(radio, "wake_recovery", None)
+                woken = callable(wake_recovery) and wake_recovery() is True
+                if woken or self._control_handler_for()._backend_recovering():  # noqa: SLF001
+                    # MOR-6378: the backend is already reconnecting. Never a
+                    # refusal and never a second ``connect()`` beside it.
+                    resp = {"status": "reconnecting"}
+                else:
+                    poller = self._radio_poller
+                    generation = (
+                        poller._vfo_connection_generation()
+                        if isinstance(poller, RadioPoller)
+                        else None
+                    )
+                    await radio.connect()
+                    if (
+                        isinstance(poller, RadioPoller)
+                        and generation != poller._vfo_connection_generation()
+                    ):
+                        self._on_radio_reconnect()
+                    resp = {"status": "connecting"}
             elif path == "/api/v1/radio/power":
                 # Read JSON body for power state
                 body_bytes = b""

@@ -215,7 +215,7 @@ async def reconnect_loop(radio: IcomRadio) -> None:
                     return
                 radio._conn_state = RadioConnectionState.RECONNECTING
                 logger.warning("Reconnect attempt %d failed: %s", attempt, exc)
-                await asyncio.sleep(delay)
+                await radio._session_lifecycle.recovery_pause(asyncio.sleep(delay))
                 delay = min(delay * 2, radio._reconnect_max_delay)
     except asyncio.CancelledError:
         logger.info("Reconnect cancelled")

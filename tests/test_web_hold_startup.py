@@ -1572,8 +1572,8 @@ class _RecoveringRadio(_OperableRadio):
 
 
 @pytest.mark.asyncio
-async def test_http_radio_connect_refused_while_backend_connecting() -> None:
-    """MOR-3777: the REST connect (the only connect path) refuses recovery."""
+async def test_http_radio_connect_joins_a_backend_connecting() -> None:
+    """MOR-6378: a Connect during recovery is answered, never refused."""
     radio = _RecoveringRadio()
     rig, server, _rig_port = await _start_operable_stack(radio)
     try:
@@ -1583,8 +1583,8 @@ async def test_http_radio_connect_refused_while_backend_connecting() -> None:
 
         status, body = await _post_empty(server, "/api/v1/radio/connect")
 
-        assert status == 409
-        assert body["error"] == "backend_recovering"
+        assert (status, body) == (200, {"status": "reconnecting"})
+        assert server._operator_disconnected is False
         assert radio.connect_calls == 0
         assert radio.conn_state is RadioConnectionState.CONNECTING
     finally:
@@ -1593,8 +1593,8 @@ async def test_http_radio_connect_refused_while_backend_connecting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_radio_connect_refused_while_backend_reconnecting() -> None:
-    """MOR-3777: the REST connect (the only connect path) refuses recovery."""
+async def test_http_radio_connect_joins_a_backend_reconnecting() -> None:
+    """MOR-6378: a Connect during recovery is answered, never refused."""
     radio = _RecoveringRadio()
     rig, server, _rig_port = await _start_operable_stack(radio)
     try:
@@ -1604,8 +1604,8 @@ async def test_http_radio_connect_refused_while_backend_reconnecting() -> None:
 
         status, body = await _post_empty(server, "/api/v1/radio/connect")
 
-        assert status == 409
-        assert body["error"] == "backend_recovering"
+        assert (status, body) == (200, {"status": "reconnecting"})
+        assert server._operator_disconnected is False
         assert radio.connect_calls == 0
         assert radio.conn_state is RadioConnectionState.RECONNECTING
     finally:

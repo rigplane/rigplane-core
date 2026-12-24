@@ -198,11 +198,12 @@ Connect and disconnect go through REST only: `POST /api/v1/radio/connect` and
 WebSocket does not handle `radio_connect` / `radio_disconnect` messages; it
 ignores them like any other unknown message type.
 
-If backend recovery is already in progress, `POST /api/v1/radio/connect`
-returns HTTP 409:
+If the backend is already reconnecting, `POST /api/v1/radio/connect` returns
+HTTP 200 and starts no second connection. The backend manages recovery: the
+request only makes it try again now instead of at its next pause.
 
 ```json
-{"error":"backend_recovering","message":"backend is already managing radio recovery"}
+{"status":"reconnecting"}
 ```
 
 ### Common commands

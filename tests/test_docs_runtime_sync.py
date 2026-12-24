@@ -56,7 +56,7 @@ def test_runtime_invariant_radio_ready_tracks_civ_health(
 
 
 @pytest.mark.asyncio
-async def test_runtime_invariant_control_rejects_manual_connect_during_backend_recovery() -> (
+async def test_runtime_invariant_control_joins_backend_recovery_on_manual_connect() -> (
     None
 ):
     # MOR-3777: manual connect is REST-only (``POST /api/v1/radio/connect``).
@@ -76,8 +76,7 @@ async def test_runtime_invariant_control_rejects_manual_connect_during_backend_r
     await server._handle_radio_control("/api/v1/radio/connect", writer)  # type: ignore[arg-type]
 
     status, body = _response_json(writer)
-    assert status == 409
-    assert body["error"] == "backend_recovering"
+    assert (status, body) == (200, {"status": "reconnecting"})
     radio.connect.assert_not_awaited()
     radio.soft_reconnect.assert_not_awaited()
 
@@ -109,7 +108,7 @@ def test_docs_sync_web_ui_invariants() -> None:
     _assert_doc_patterns(
         "docs/guide/web-ui.md",
         [
-            r"backend_recovering",
+            r'"status":"reconnecting"',
             r"backend (manages|owns) (reconnect|recovery)",
             r"scope.*(defer|deferred).*radio_ready",
         ],
