@@ -85,7 +85,7 @@
   import BandSurface from '../../semantic/BandSurface.svelte';
   import BandInstrumentHost from '../../semantic/BandInstrumentHost.svelte';
   import FrequencyEntryDialog from '../../semantic/FrequencyEntryDialog.svelte';
-  import type { BandControlLayout } from '../../semantic/band-instruments';
+  import { isFrequencyTunable, type BandControlLayout } from '../../semantic/band-instruments';
   import DspSurface, {
     type DspLevelField, type DspSurfacePart, type DspToggleField,
   } from '../../semantic/DspSurface.svelte';
@@ -1892,10 +1892,16 @@
     const model = toRadioViewModel(state, caps);
     const authority = bandFiniteAuthority(state, caps, session, model);
     const currentBand = model?.band;
+    // MOR-6382: the gap gate — the SAME `isFrequencyTunable` check the entry
+    // itself validates against, here as the second, independent mechanism
+    // (MOR-1307 §(d)): a value inside the envelope but in no declared range
+    // would otherwise reach `onDirectFrequencyChange`, which refuses it
+    // silently (returns null, sends nothing).
     if (currentBand === undefined
       || currentBand.tuneMinHz === null || currentBand.tuneMaxHz === null
       || !Number.isFinite(frequencyHz)
-      || frequencyHz < currentBand.tuneMinHz || frequencyHz > currentBand.tuneMaxHz) return;
+      || frequencyHz < currentBand.tuneMinHz || frequencyHz > currentBand.tuneMaxHz
+      || !isFrequencyTunable(frequencyHz, currentBand.tuneRanges)) return;
     const capture = frequencyEntryCapture;
     if (capture !== null) {
       if (!frequencyAuthorityMatches(capture)) return;

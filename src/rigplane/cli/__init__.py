@@ -5459,9 +5459,11 @@ async def _cmd_discover(_radio: Radio | None, args: argparse.Namespace) -> int:
         dedupe_radios,
         discover_lan_radios,
         discover_serial_radios,
+        HamlibDiscoveryPayload,
         HamlibProbeTarget,
         LAN_DISCOVERY_PORT,
         ProbeOptions,
+        ProbeResult,
         probe_hamlib_rigctld_targets,
     )
 
@@ -5522,7 +5524,7 @@ async def _cmd_discover(_radio: Radio | None, args: argparse.Namespace) -> int:
         scan_failed = True
 
     grouped = dedupe_radios(lan_radios, serial_radios)
-    hamlib_payload: dict[str, object] | None = None
+    hamlib_payload: HamlibDiscoveryPayload | None = None
     if hamlib_candidates or hamlib_validate:
         from rigplane.backends.hamlib_models import load_hamlib_model_catalog
         from rigplane.cli._discover_hamlib import (
@@ -5531,7 +5533,7 @@ async def _cmd_discover(_radio: Radio | None, args: argparse.Namespace) -> int:
         )
 
         catalog = load_hamlib_model_catalog()
-        validation_results: list[Any] = []
+        validation_results: list[ProbeResult] = []
         if hamlib_validate:
             target = HamlibProbeTarget(
                 host=str(getattr(args, "rigctld_host", "127.0.0.1")),
