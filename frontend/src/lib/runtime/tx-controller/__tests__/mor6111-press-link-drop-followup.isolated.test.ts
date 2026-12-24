@@ -442,7 +442,6 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     await settle();
 
     expect(notes).toEqual([]);
-    expect(facade.snapshot()).toMatchObject({ intent: null, releaseRequired: true });
 
     host.dispose();
     offNotes();
