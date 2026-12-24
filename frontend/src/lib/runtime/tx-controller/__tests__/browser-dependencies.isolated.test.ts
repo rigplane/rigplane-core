@@ -268,7 +268,7 @@ describe('managed browser TX dependencies', () => {
       browser.dependencies.onStopFailed?.();
       expect(h.notify).toHaveBeenCalledExactlyOnceWith(
         'error',
-        'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.',
+        'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
         'txStopFailed',
       );
       expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Stop request failed: tx_request_rejected');

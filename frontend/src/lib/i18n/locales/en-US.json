@@ -379,7 +379,7 @@
   "core.toast.txStartRefused": "The station could not start transmission.",
   "core.toast.txHeldByOther": "Another client is transmitting.",
   "core.toast.txReleaseInProgress": "The previous transmission is still being released. Try again shortly.",
-  "core.toast.txStopFailed": "The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.",
+  "core.toast.txStopFailed": "The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.",
   "core.toast.txAuthorityUnavailable": "Transmit control is unavailable. Reconnect and try again.",
   "core.toast.txControllerRefused": "The controller refused this transmission request.",
   "core.toast.txRadioRefused": "The radio refused to transmit.",
