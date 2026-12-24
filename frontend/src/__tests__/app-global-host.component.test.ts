@@ -1033,9 +1033,9 @@ describe('previous session waiting message (MOR-4884)', () => {
 // ---------------------------------------------------------------------------
 describe('MOR-6352 — the host publishes the top-centre stack lower edge for narrow toasts', () => {
   const PROP = '--rp-global-tx-bottom';
-  const LAMP_EDGE = 'calc(var(--rp-chrome-top, 0px) + 24px)';
-  const UNKEY_EDGE = 'calc(var(--rp-chrome-top, 0px) + 64px)';
-  const FAULT_EDGE = 'calc(var(--rp-chrome-top, 0px) + 50px)';
+  const LAMP_EDGE = 'calc(var(--global-tx-top) + 24px)';
+  const UNKEY_EDGE = 'calc(var(--global-tx-top) + 64px)';
+  const FAULT_EDGE = 'calc(var(--global-tx-top) + 50px)';
   const edge = () => (hostEl() as HTMLElement | null)?.style.getPropertyValue(PROP) ?? '';
 
   it('publishes the lamp edge for lamp only', () => {
