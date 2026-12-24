@@ -78,6 +78,7 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    RadioSessionBusyError,
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
@@ -8247,6 +8248,14 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "invalid_request", "message": str(exc)},
+            )
+            return
+        except RadioSessionBusyError as exc:
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {"error": "radio_session_busy", "message": str(exc)},
             )
             return
         except RuntimeError as exc:

@@ -60,6 +60,7 @@ from rigplane.core.exceptions import (
     AuthenticationError,
     ConnectionError as RigplaneConnectionError,
     DiscoveryTimeout,
+    RadioSessionBusyError,
     RadioSessionHeldError,
 )
 from rigplane.core.transport import DISCOVERY_TIMEOUT
@@ -622,16 +623,6 @@ class AttemptOutcome(Enum):
     AUTH_CREDENTIALS = "auth_credentials"
 
 
-class _RecoveryBusyReject(RigplaneConnectionError):
-    """Busy refusal on the soft-reconnect full-connect route (MOR-6378).
-
-    The refused login was already released; the recovery loop paces the
-    fresh login with the busy cooldown instead of the recovery backoff.
-    A :class:`ConnectionError` subclass, so every existing handler still
-    treats it as a failed recovery attempt.
-    """
-
-
 @dataclass(frozen=True)
 class AttemptResult:
     """Result of one :meth:`SessionMechanism.connect_attempt`.
@@ -1084,14 +1075,26 @@ class CoreRadioSessionLifecycle:
                 )
                 continue
 
+            if outcome is AttemptOutcome.SESSION_BUSY_REJECT and self._connected_once:
+                # A user's later Connect: say it at once (MOR-6440).  Every
+                # further login could end another program's session.
+                self._connecting_started = None
+                self._emit(
+                    LifecycleState.DISCONNECTED,
+                    reason=LifecycleErrorReason.SESSION_BUSY_REJECT,
+                )
+                raise RadioSessionBusyError(
+                    "The radio reports that it is in use. This can be another "
+                    "program or an earlier connection that has not ended yet."
+                )
+
             # Transient: SESSION_NOT_READY (civ_port==0) or SESSION_BUSY_REJECT
             # (0xFFFFFFFF).  The session was already released inside
             # ``_attempt_with_release`` (release BEFORE the wait — Hole 4 / Cause
             # A inversion).  Now enter COOLDOWN and wait in-process.
             # Busy passes that retried under the first-connect policy, or
-            # on the reconnect task, above must not consume these retries;
-            # busy passes on a user's later Connect (``busy_attempts``
-            # stays 0 there) still count.  Silent first-discovery retries
+            # on the reconnect task, above must not consume these retries.
+            # Silent first-discovery retries
             # are the same kind of policy-loop pass.
             if (
                 attempt - busy_attempts - silent_discovery_attempts
@@ -1193,7 +1196,7 @@ class CoreRadioSessionLifecycle:
         if now >= busy_deadline:
             self._connecting_started = None
             self._emit(LifecycleState.DISCONNECTED)
-            raise RigplaneConnectionError(
+            raise RadioSessionBusyError(
                 "Radio session never became ready: still busy after "
                 f"{busy_attempts} start-up re-logins against the "
                 f"{budget_s:.0f}s start-up "
@@ -1453,7 +1456,7 @@ class CoreRadioSessionLifecycle:
             started = time.monotonic()
             try:
                 await self._mech.soft_reconnect_once()
-            except _RecoveryBusyReject as exc:
+            except RadioSessionBusyError as exc:
                 # MOR-6378: the refused login was already released inside
                 # the soft route; wait the busy cooldown (it replaces the
                 # recovery backoff), then log in again.

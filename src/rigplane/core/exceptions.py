@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RigplaneError",
     "ConnectionError",
+    "RadioSessionBusyError",
     "RadioSessionHeldError",
     "StaleBeforeWireError",
     "AuthenticationError",
@@ -40,7 +41,16 @@ class ConnectionError(RigplaneError):
     serial_open_os_error: SerialOpenOsError | None = None
 
 
-class RadioSessionHeldError(ConnectionError):
+class RadioSessionBusyError(ConnectionError):
+    """The radio refused the login or session because one is already open.
+
+    Another program may hold it, or an earlier connection of ours that the
+    radio has not dropped yet. ``POST /api/v1/radio/connect`` answers it with
+    409 ``radio_session_busy``.
+    """
+
+
+class RadioSessionHeldError(RadioSessionBusyError):
     """Raised only by the start-up live-holder stop in
     ``CoreRadioSessionLifecycle._first_connect_busy_pass``.
 

@@ -206,6 +206,13 @@ request only makes it try again now instead of at its next pause.
 {"status":"reconnecting"}
 ```
 
+If the radio answers that it is in use, by another program or by an earlier
+connection it has not dropped yet, the request returns HTTP 409 at once:
+
+```json
+{"error":"radio_session_busy","message":"The radio reports that it is in use. ..."}
+```
+
 ### Common commands
 
 - Tuning/control: `set_freq`, `set_mode`, `set_filter`, `set_band`, `ptt`

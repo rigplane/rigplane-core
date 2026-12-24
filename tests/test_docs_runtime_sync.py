@@ -81,6 +81,30 @@ async def test_runtime_invariant_control_joins_backend_recovery_on_manual_connec
     radio.soft_reconnect.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_runtime_invariant_connect_names_a_busy_radio() -> None:
+    """MOR-6440: a radio in use has its own code, not ``command_failed``."""
+    from rigplane.core.exceptions import RadioSessionBusyError
+    from test_web_server_coverage import _FakeWriter, _response_json
+
+    radio = SimpleNamespace(
+        capabilities=set(),
+        connected=False,
+        radio_ready=False,
+        conn_state=SimpleNamespace(value="disconnected"),
+        connect=AsyncMock(side_effect=RadioSessionBusyError("in use")),
+    )
+    server = WebServer(radio, WebConfig(port=0))  # type: ignore[arg-type]
+    writer = _FakeWriter()
+
+    await server._handle_radio_control("/api/v1/radio/connect", writer)  # type: ignore[arg-type]
+
+    assert _response_json(writer) == (
+        409,
+        {"error": "radio_session_busy", "message": "in use"},
+    )
+
+
 def test_docs_sync_radio_contract_invariants() -> None:
     _assert_doc_patterns(
         "docs/api/radio.md",
@@ -109,6 +133,7 @@ def test_docs_sync_web_ui_invariants() -> None:
         "docs/guide/web-ui.md",
         [
             r'"status":"reconnecting"',
+            r"radio_session_busy",
             r"backend (manages|owns) (reconnect|recovery)",
             r"scope.*(defer|deferred).*radio_ready",
         ],

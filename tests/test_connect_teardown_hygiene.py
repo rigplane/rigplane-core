@@ -202,7 +202,7 @@ class TestFailedConnectRetryHygiene:
                     side_effect=fake_sockets,
                 ),
                 patch.object(
-                    radio._control_phase, "_status_retry_pause", return_value=0.0
+                    radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0
                 ),
                 patch.object(
                     radio._control_phase,
@@ -250,7 +250,7 @@ class TestFailedConnectRetryHygiene:
                 # NOTE: deliberately NOT patching asyncio.sleep — this test
                 # runs the REAL ctrl keepalive loops, and patching the module
                 # attribute would turn them into never-yielding hot spins.
-                # Cooldown pauses are already 0.0 via _status_retry_pause.
+                # Cooldown pauses are already 0.0 via _STATUS_RETRY_PAUSE.
             ):
                 # Attempt 1: CI-V data-port discovery times out on every
                 # cooldown retry → connect() fails.
