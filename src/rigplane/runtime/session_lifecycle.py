@@ -62,6 +62,7 @@ from rigplane.core.exceptions import (
     DiscoveryTimeout,
     RadioSessionHeldError,
 )
+from rigplane.core.transport import DISCOVERY_TIMEOUT
 
 __all__ = [
     "LifecycleErrorReason",
@@ -248,7 +249,8 @@ class LifecycleEvent:
             current attempt number (1-based).  ``None`` for other transitions.
         recovery_max:
             The maximum number of recovery attempts for the current session
-            (``_MAX_RECONNECTS``).  ``None`` when ``recovery_attempt`` is
+            (``_MAX_RECONNECTS``, or the attempt number once attempts on a
+            silent link pass it: those do not count).  ``None`` when ``recovery_attempt`` is
             ``None``.
 
     Version history:
@@ -288,8 +290,8 @@ class LifecycleStatus:
             Current soft-reconnect attempt number (1-based) when in RECOVERING.
             ``None`` otherwise.
         recovery_max:
-            Maximum soft-reconnect attempts (``_MAX_RECONNECTS``) when in
-            RECOVERING.  ``None`` otherwise.
+            Maximum soft-reconnect attempts when in RECOVERING, as in
+            :attr:`LifecycleEvent.recovery_max`.  ``None`` otherwise.
         connecting_elapsed_s:
             Seconds elapsed since the current CONNECTING attempt began.  ``None``
             when not in CONNECTING.
@@ -670,6 +672,13 @@ class SessionMechanism(Protocol):
         """
         ...
 
+    def last_control_packet_at(self) -> float | None:
+        """Monotonic time of the kept control session's last packet.
+
+        ``None`` when no control session is kept.
+        """
+        ...
+
     async def soft_reconnect_once(self) -> None:
         """Re-open the data path reusing the existing control + token.
 
@@ -826,7 +835,7 @@ class CoreRadioSessionLifecycle:
             self._recovery_attempt if self._state is LifecycleState.RECOVERING else None
         )
         recovery_max = (
-            self._max_recovery_attempts
+            max(self._recovery_attempt or 0, self._max_recovery_attempts)
             if self._state is LifecycleState.RECOVERING
             else None
         )
@@ -1383,22 +1392,37 @@ class CoreRadioSessionLifecycle:
                 self._recover_task = None
 
     async def _run_recover(self) -> None:
+        """Resume the session the radio may still hold, then give it up.
+
+        An attempt on a silent link is not counted: the radio keeps our
+        session for a while after the last packet, so it is retried until
+        ``STARTUP_BUSY_LIVE_HOLDER_AFTER_S`` after that packet and a link
+        that returns earlier needs no login (MOR-6378).  Every other failure
+        (the radio answers but CI-V does not, or no control session is
+        kept) counts against ``max_recovery_attempts``.
+        """
+        from rigplane.runtime._control_phase import ControlPhaseRuntime
+
         last_exc: BaseException | None = None
-        busy_retry = False
-        for attempt in range(1, self._max_recovery_attempts + 1):
+        waited = False
+        attempt = 0
+        counted = 0
+        while counted < self._max_recovery_attempts:
+            attempt += 1
             self._recovery_attempt = attempt
             self._emit(
                 LifecycleState.RECOVERING,
                 reason=LifecycleErrorReason.DATA_WATCHDOG_STALL,
                 recovery_attempt=attempt,
-                recovery_max=self._max_recovery_attempts,
+                recovery_max=max(attempt, self._max_recovery_attempts),
             )
-            if attempt > 1 and not busy_retry:
+            if attempt > 1 and not waited:
                 backoff = self._recovery_backoff_s[
                     min(attempt - 2, len(self._recovery_backoff_s) - 1)
                 ]
                 await asyncio.sleep(backoff)
-            busy_retry = False
+            waited = False
+            started = time.monotonic()
             try:
                 await self._mech.soft_reconnect_once()
             except _RecoveryBusyReject as exc:
@@ -1406,13 +1430,12 @@ class CoreRadioSessionLifecycle:
                 # the soft route; wait the busy cooldown (it replaces the
                 # recovery backoff), then log in again.
                 last_exc = exc
-                busy_retry = True
+                waited = True
+                counted += 1
                 _logger.warning(
                     "lifecycle.soft_reconnect.busy_retrying",
                     extra={"attempt": attempt, "max": self._max_recovery_attempts},
                 )
-                from rigplane.runtime._control_phase import ControlPhaseRuntime
-
                 await self._busy_cooldown_wait(
                     ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
                 )
@@ -1423,6 +1446,20 @@ class CoreRadioSessionLifecycle:
                     "lifecycle.soft_reconnect.attempt_failed",
                     extra={"attempt": attempt, "max": self._max_recovery_attempts},
                 )
+                now = time.monotonic()
+                last_packet = self._mech.last_control_packet_at()
+                if last_packet is None or last_packet >= started:
+                    counted += 1
+                    continue
+                if (
+                    now - last_packet
+                    >= ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S
+                ):
+                    break
+                # An attempt can fail at once (local interface down): keep
+                # the pace of the discovery's own questions.
+                waited = True
+                await asyncio.sleep(max(0.0, started + DISCOVERY_TIMEOUT - now))
                 continue
             else:
                 self._recovery_attempt = None
@@ -1440,7 +1477,7 @@ class CoreRadioSessionLifecycle:
         self._claimed = False
         self._emit(LifecycleState.DISCONNECTED)
         raise RigplaneConnectionError(
-            f"Soft reconnect exhausted after {self._max_recovery_attempts} attempts"
+            f"Soft reconnect exhausted after {attempt} attempts"
         ) from last_exc
 
     # ------------------------------------------------------------------

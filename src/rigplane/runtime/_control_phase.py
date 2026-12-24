@@ -140,7 +140,9 @@ class ControlPhaseRuntime:
     # attempt that STARTS at or after first-busy + this threshold proves a
     # LIVE session holds the radio — retrying would fight it. Sizing bench
     # (2026-10-12): (70.7, 85.9] s with separate client ports; about 71 s
-    # in proxy-recorded windows.
+    # in proxy-recorded windows. The data-path recovery uses the same bound:
+    # until this long after our own last packet the radio may still hold our
+    # session, so recovery resumes it instead of logging in (MOR-6378).
     STARTUP_BUSY_LIVE_HOLDER_AFTER_S: float = 90.0
     # Unanswered-first-discovery retries: the bench saw 1-in-3 restarts
     # answer no first discovery. Nine discoveries of 10 s each, back to back
@@ -944,6 +946,32 @@ class ControlPhaseRuntime:
         if pump_cancelled:
             raise asyncio.CancelledError
 
+    def _control_session_kept(self) -> bool:
+        """Whether an established control session is still there to reuse.
+
+        ``IcomTransport.connect``/``reconnect`` leave the transport
+        CONNECTING until ``_connect_once`` marks it, so an open UDP socket
+        alone is no session.  Transport doubles without a ``state``
+        attribute count as established.
+        """
+        ctrl = self._host._ctrl_transport
+        return (
+            ctrl is not None
+            and getattr(ctrl, "_udp_transport", None) is not None
+            and getattr(ctrl, "state", ConnectionState.CONNECTED)
+            is ConnectionState.CONNECTED
+        )
+
+    def last_control_packet_at(self) -> float | None:
+        """Monotonic time of the kept control session's last packet.
+
+        ``None`` when no control session is kept.
+        """
+        if not self._control_session_kept():
+            return None
+        last = getattr(self._host._ctrl_transport, "last_rx_monotonic", None)
+        return last if isinstance(last, float) else None
+
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using existing control session."""
         h = self._host
@@ -962,14 +990,8 @@ class ControlPhaseRuntime:
             # marked CONNECTED by ``_connect_once``) a no-op would report
             # the radio connected and ready with no control session and
             # nothing repairing it. Same gate as the full-connect branch
-            # below; transport doubles without a ``state`` attribute keep
-            # the pre-gate behaviour.
-            control_live = (
-                h._ctrl_transport is not None
-                and getattr(h._ctrl_transport, "_udp_transport", None) is not None
-                and getattr(h._ctrl_transport, "state", ConnectionState.CONNECTED)
-                is ConnectionState.CONNECTED
-            )
+            # below.
+            control_live = self._control_session_kept()
             if transport_open and data_flowing and control_live:
                 h._conn_state = RadioConnectionState.CONNECTED
                 h._civ_stream_ready = True
@@ -1011,17 +1033,7 @@ class ControlPhaseRuntime:
                 # Defensive: _force_cleanup_civ normally nulls the transport.
                 # If a subclass/mock left it set, do not loop forever — bail.
                 return
-        # A control transport that ``_connect_once`` never marked CONNECTED is
-        # no session to reuse: ``IcomTransport.connect``/``reconnect`` leave it
-        # CONNECTING, so an open UDP socket alone must not select the
-        # CI-V-rebuild branch.  Transport doubles without a ``state`` attribute
-        # keep the pre-gate behaviour.
-        if (
-            not h._ctrl_transport
-            or not getattr(h._ctrl_transport, "_udp_transport", None)
-            or getattr(h._ctrl_transport, "state", ConnectionState.CONNECTED)
-            is not ConnectionState.CONNECTED
-        ):
+        if not self._control_session_kept():
             logger.info(
                 "soft_reconnect: control session not established, doing full connect"
             )
@@ -1759,6 +1771,9 @@ class ControlPhaseSessionMechanism:
         if shutdown is None:
             return
         await shutdown()
+
+    def last_control_packet_at(self) -> float | None:
+        return self._cp.last_control_packet_at()
 
     async def soft_reconnect_once(self) -> None:
         await self._cp.soft_reconnect()

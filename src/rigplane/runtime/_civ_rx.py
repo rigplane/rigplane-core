@@ -1666,7 +1666,8 @@ class CivRuntime:
         The retry/backoff/exhaustion LADDER no longer lives here: it moved to
         the unified lifecycle RECOVERING loop
         (``CoreRadioSessionLifecycle._run_recover``), which owns the attempt
-        count (``_MAX_RECONNECTS``), the backoff (``_RECONNECT_BACKOFF``), and
+        count (``_MAX_RECONNECTS``, attempts on a silent link excepted while
+        the radio may still hold the session), the backoff (``_RECONNECT_BACKOFF``), and
         exhaustion → CLOSING + full release. The detached handoff drives
         ``host.soft_reconnect()`` (now routed to that lifecycle loop) ONCE per
         detected stall episode and then unconditionally re-arms this watchdog in
@@ -1973,7 +1974,8 @@ class CivRuntime:
 
         ``host.soft_reconnect()`` is the unified lifecycle RECOVERING loop and
         is the SINGLE owner of the retry/backoff/exhaustion policy now: it
-        performs ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF`` and,
+        resumes the session while the radio may still hold it (otherwise
+        ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF``) and,
         on exhaustion, routes through CLOSING + full release (after which the
         control session is gone and re-arming below correctly no-ops).
 
