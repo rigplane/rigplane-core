@@ -404,6 +404,23 @@ async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> N
     assert rig.keyed()
 
 
+@pytest.mark.parametrize("link", ["up", "lost"])
+async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) -> None:
+    await _key(rig)
+    if link == "lost":
+        await rig.lose_link()
+    await rig.radio.disconnect()
+    if link == "lost":
+        # The radio answers again: a try to open the link would now succeed.
+        await rig.restore()
+        assert rig.composition.release_required, "SETUP: no release is owed"
+    rig.opens.clear()
+    clean = await _quit(rig)
+    assert clean is (link == "up")
+    assert rig.opens == [], "the link was opened after the operator's disconnect"
+    assert rig.keyed() is (link == "lost")
+
+
 async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     rig: _Rig,
     request: pytest.FixtureRequest,
