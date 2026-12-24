@@ -140,6 +140,27 @@ describe('local extension panels keep their place and content (MOR-6341)', () =>
     expect(disposeSpies.beta).not.toHaveBeenCalled();
   });
 
+  it('floats a docked panel back to its stored place; Float again resets it', async () => {
+    localStorage.setItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY, JSON.stringify({
+      version: 2,
+      extensions: { alpha: { mode: 'floating', position: { x: 100, y: 120 } } },
+    }));
+    await start();
+    await vi.waitFor(() => expect(renderSpies.alpha).toHaveBeenCalledTimes(1));
+
+    headerButton('alpha', 'Dock ALPHA right').click();
+    flushSync();
+    headerButton('alpha', 'Float ALPHA').click();
+    flushSync();
+    expect(panel('alpha').dataset.localExtensionDockMode).toBe('floating');
+    expect(stored().extensions.alpha.position).toEqual({ x: 100, y: 120 });
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('100px');
+
+    headerButton('alpha', 'Float ALPHA').click();
+    flushSync();
+    expect(stored().extensions.alpha.position).toBeUndefined();
+  });
+
   it('renders a stored-collapsed panel only on first open', async () => {
     localStorage.setItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY, JSON.stringify({
       version: 2,

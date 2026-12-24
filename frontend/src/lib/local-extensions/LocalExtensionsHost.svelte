@@ -658,9 +658,12 @@
     };
   }
 
-  /** The Float button returns a moved panel to its default place in the stack. */
+  /** Float brings a docked panel back to its stored floating place; pressed on
+      a floating panel it returns it to the default place in the stack. */
   function floatPanel(id: string): void {
-    dockLayout = setLocalExtensionPosition(dockLayout, id, null);
+    if (modeFor(id) === 'floating') {
+      dockLayout = setLocalExtensionPosition(dockLayout, id, null);
+    }
     setDockMode(id, 'floating');
   }
 
