@@ -2041,7 +2041,7 @@ class WebServer:
 
     def _set_operator_stop(self, stop: OperatorStop | None) -> None:
         self._operator_stop = stop
-        self._broadcast_state_update()
+        asyncio.get_running_loop().call_soon(self._broadcast_state_update)
 
     def _operator_stop_state(self) -> OperatorStop | None:
         """The served ``operatorStop``; a radio that reads connected ends it."""

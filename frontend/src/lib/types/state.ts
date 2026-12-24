@@ -330,7 +330,7 @@ export interface ConnectionIdentityPublic {
 export interface ConnectionSessionPublic {
   busy: boolean;
   retryInSeconds: number | null;
-  operatorStop?: ("stopped" | "connecting" | "still_busy") | null;
+  operatorStop: ("stopped" | "connecting" | "still_busy") | null;
 }
 /**
  * Radio connection detail. Carries ONLY ``status`` in the state payload.

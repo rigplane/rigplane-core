@@ -1041,10 +1041,7 @@ class CoreRadioSessionLifecycle:
                     "Authentication failed (error=0xFEFFFFFF); credentials rejected"
                 )
 
-            if (
-                outcome is AttemptOutcome.SESSION_BUSY_REJECT
-                and self._after_owner_stop
-            ):
+            if outcome is AttemptOutcome.SESSION_BUSY_REJECT and self._after_owner_stop:
                 # The refused login was already released inside
                 # ``_attempt_with_release``.
                 self._connecting_started = None
