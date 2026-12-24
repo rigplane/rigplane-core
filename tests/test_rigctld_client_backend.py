@@ -2703,3 +2703,41 @@ async def test_rigctld_unreadable_masks_keep_declaring_the_controls() -> None:
             } <= radio.capabilities
         finally:
             await radio.disconnect()
+
+
+async def test_rigctld_reconnect_forgets_control_support() -> None:
+    """MOR-181: the control masks are forgotten on every new connection.
+
+    A FLEX-6500-shaped daemon declares preamp only; after an explicit
+    reconnect the same address refuses the capability block, so support
+    is unknown again and all six tags stay declared instead of keeping
+    the previous radio's statement.
+    """
+    raw = _dump_state_with_replacement_masks(
+        "rigctld_dump_state_1_4_7_2.txt", _FLEX_6500_MASKS
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(dump_state_raw=raw)) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        assert radio.capabilities == {
+            "tx",
+            "vfo",
+            "preamp",
+            "filter_width_readback",
+        }
+
+        await radio.disconnect()
+        server.behavior.unsupported_commands.add(r"+\dump_state")
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == ()
+            assert {
+                "rf_gain",
+                "af_level",
+                "preamp",
+                "attenuator",
+                "nb",
+                "nr",
+            } <= radio.capabilities
+        finally:
+            await radio.disconnect()

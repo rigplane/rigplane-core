@@ -972,12 +972,17 @@ class RigctldClientRadio:
         starts from no statement, so a daemon that now serves another
         radio is never described by the previous radio's lists. A
         release that is owed still goes first: the once-reads below
-        keep their own ``release_required`` guard.
+        keep their own ``release_required`` guard. MOR-181: the control
+        masks are forgotten with the rest -- a daemon that refuses
+        ``+\\dump_state`` after a reconnect leaves support unknown
+        (``None``), so all six tags stay declared, instead of keeping
+        the previous radio's answer.
         """
         self._modes = ()
         self._modes_asked = False
         self._preamp_db_values = ()
         self._preamp_lists_asked = False
+        self._control_support = None
 
     async def _forget_and_read_daemon_statement(self) -> None:
         """Forget the daemon's statement and read it again on this connection.
