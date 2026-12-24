@@ -18,6 +18,10 @@ export interface ManagedTxDependencies {
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
+  /** MOR-6111: page-known radio-link liveness — the same `isLiveRadioAvailable`
+   * check `sendCommand` applies to a hold, wired in browser-dependencies to
+   * stay inert while the control session is down. Absent in unit fakes. */
+  isLiveRadioAvailable?: () => boolean;
   /** A stop the page asked for did not go through; the page shows one notice. */
   onStopFailed?(error?: unknown): void;
   /** Persists TOT and owns canonical projection invalidation on failure. */
@@ -51,6 +55,7 @@ export class ManagedTxController {
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
+  #submitInFlight = false;
   #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
@@ -101,18 +106,23 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  pttOn(): void {
+  pttOn(): boolean {
     if (this.#hasOwnLatch()) {
       this.#stopPress = true;
       void this.forceOff();
-      return;
+      return true;
     }
     this.#stopPress = false;
+    if (this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable()) {
+      this.#refuseLocalStart();
+      return false;
+    }
     const generation = ++this.#generation;
     this.#flow = 'ptt';
     this.#pttAttempted = false;
     this.#onCycle = { pending: true };
     void this.#sendPttOn(generation);
+    return true;
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
@@ -142,9 +152,9 @@ export class ManagedTxController {
       if (this.#hasOwnLatch()) void this.forceOff({ repeat: true });
       return;
     }
-    if (!this.dependencies.snapshot().fresh) {
-      this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
-      void this.refresh();
+    if ((this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable())
+      || !this.dependencies.snapshot().fresh) {
+      this.#refuseLocalStart();
       return;
     }
     const generation = ++this.#generation;
@@ -230,6 +240,38 @@ export class ManagedTxController {
     this.invalidate();
   }
 
+  /**
+   * MOR-6111: a local start refused before anything new was sent (link not
+   * live, or snapshot not fresh). A held first tap owns the keyed radio,
+   * so it is released through the existing automatic hold release — which
+   * sends `ptt_off` when `ptt_on` was sent, closes the microphone and goes
+   * idle — before the one established latch-refusal notice. A latched
+   * transmission that is on (flow 'transmit') is not touched.
+   */
+  #refuseLocalStart(): void {
+    if (this.#flow === 'ptt') void this.pttOff({ automatic: true });
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+    void this.refresh();
+  }
+
+  /**
+   * MOR-6111: the provider generation changed while a start was still
+   * waiting for the microphone and nothing was sent yet. Drop it the way
+   * an unsent abandon does — the microphone closes, the flow goes idle, a
+   * later release sends nothing and a new press works — and say so once
+   * through the established latch-refusal notice. A start that was
+   * already sent, and a transmission that is on, are not touched.
+   */
+  dropUnsentStart(): void {
+    if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
+    if (this.#audioPreparation === null) return;
+    if (this.#flow === 'transmit') {
+      if (this.#submitInFlight) return;
+    } else if (this.#pttAttempted || this.#submitInFlight) return;
+    this.abandonSession();
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+  }
+
   dispose(): void {
     this.#disposed = true;
     ++this.#generation;
@@ -283,9 +325,11 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
+    this.#submitInFlight = true;
     this.#latchGeneration = generation;
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
+    finally { this.#submitInFlight = false; }
     // A transmit_on that reaches the station after the stop can still latch (MOR-5766).
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {

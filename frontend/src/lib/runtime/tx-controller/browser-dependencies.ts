@@ -4,6 +4,7 @@ import {
   managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
+import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
@@ -142,6 +143,9 @@ export function createManagedBrowserDependencies() {
       );
     },
     clearClaim: () => { retainedClaim = false; claimSuppressed = true; },
+    // MOR-6111: the same liveness `sendCommand` gates a hold on, inert while
+    // the control session is down (then the transport's own policy owns it).
+    isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(),
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
