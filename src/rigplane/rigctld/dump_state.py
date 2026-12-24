@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 
+from ..core.hamlib_identity import NO_HAMLIB_MODEL_PLACEHOLDER
 from ..core.radio_protocol import attenuator_steps, provider_preamp_values
 from ..profiles import RadioProfile
 
@@ -20,10 +21,6 @@ __all__ = [
     "dump_state_with_radio_facts",
     "preamp_wire_steps",
 ]
-
-#: ``RIG_MODEL_DUMMY``: reported when no Hamlib number is declared, because
-#: the reply needs some integer and must not name another rig (MOR-6242).
-_RIG_MODEL_DUMMY = 1
 
 #: Hamlib keeps a level list in 8 slots (``HAMLIB_MAXDBLSTSIZ``) and the
 #: last one is the end marker.
@@ -84,7 +81,7 @@ def dump_state_with_radio_facts(
     """Return *template* with this radio's model number and level lists."""
     lines = list(template)
     lines[_MODEL_LINE] = str(
-        _RIG_MODEL_DUMMY if hamlib_model_id is None else hamlib_model_id
+        NO_HAMLIB_MODEL_PLACEHOLDER if hamlib_model_id is None else hamlib_model_id
     )
     lines[_PREAMP_LINE] = _level_list(
         (preamp_wire_steps(radio, profile) or {}).values()

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from ..radio_protocol import Radio
 
+from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import ControlDomainCapable
 from ..core.state_pipeline_contracts import FieldPath
 from .contract import HamlibError, RigctldResponse  # noqa: TID251
@@ -222,7 +223,7 @@ _YAESU_DUMP_STATE: list[str] = [
     "0",  # protocol version
     # The model number and the preamp/attenuator lists are placeholders:
     # ``dump_state_with_radio_facts`` fills them in for the served radio.
-    "1",  # rig model
+    "0",  # rig model
     "1",  # ITU region
     "30000.000000 56000000.000000 0x1ff -1 -1 0x3 0xf",
     "0 0 0 0 0 0 0",
@@ -675,7 +676,7 @@ class YaesuRouting:
     def get_info(self) -> str:
         raw_model = getattr(self._radio, "model", "Yaesu")
         model = raw_model if isinstance(raw_model, str) and raw_model else "Yaesu"
-        return f"Yaesu {model} (rigplane)"
+        return f"Yaesu {model} {RIGPLANE_INFO_SUFFIX}"
 
 
 # ---------------------------------------------------------------------------

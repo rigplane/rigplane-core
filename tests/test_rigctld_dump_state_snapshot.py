@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.hamlib_identity import is_no_hamlib_model_placeholder
 from rigplane.profiles import resolve_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
@@ -33,13 +34,17 @@ def _radio(model: str) -> IcomRadio | YaesuCatRadio:
     return YaesuCatRadio("/dev/null", profile=model)
 
 
-async def _dump_state(model: str) -> list[str]:
+async def _query(model: str, command: str) -> list[str]:
     handler = RigctldHandler(_radio(model), RigctldConfig())
     response = await handler.execute(
-        RigctldCommand(short_cmd="", long_cmd="dump_state", args=(), is_set=False)
+        RigctldCommand(short_cmd="", long_cmd=command, args=(), is_set=False)
     )
     assert response.ok
     return response.values
+
+
+async def _dump_state(model: str) -> list[str]:
+    return await _query(model, "dump_state")
 
 
 @pytest.mark.parametrize(
@@ -77,6 +82,16 @@ async def test_radio_facts_come_from_the_profile(
     assert lines[1] == number
     assert lines[_PREAMP_LINE] == preamp
     assert lines[_ATTENUATOR_LINE] == attenuator
+
+
+@pytest.mark.parametrize(("model", "unknown"), [("G7250", True), ("IC-7300", False)])
+async def test_civ_replies_mark_a_radio_hamlib_does_not_know(
+    model: str, unknown: bool
+) -> None:
+    """Discovery must not take the placeholder for Hamlib's real Dummy rig."""
+    (info,) = await _query(model, "get_info")
+    number = int((await _dump_state(model))[1])
+    assert is_no_hamlib_model_placeholder(info, number) is unknown
 
 
 @pytest.mark.parametrize("count", [7, 8])

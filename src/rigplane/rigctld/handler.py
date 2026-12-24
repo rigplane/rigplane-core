@@ -38,6 +38,7 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..runtime.controller_authority import ControllerAuthority, ControllerError
+from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
@@ -167,7 +168,7 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 #   = 0x00011B3E
 _CIV_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    "1",  # rig model (placeholder)
+    "0",  # rig model (placeholder)
     "1",  # ITU region
     "100000.000000 60000000.000000 0x1ff -1 -1 0x3 0xf",  # RX range
     "0 0 0 0 0 0 0",  # end of RX ranges
@@ -233,22 +234,6 @@ _SET_LEVEL_FLOAT: dict[str, str] = {
     "MICGAIN": "set_mic_gain",
     "MONITOR_GAIN": "set_monitor_gain",
 }
-
-
-def _is_external_rigctld_radio(radio: object) -> bool:
-    """Whether ``radio`` is the external-rigctld backend (MOR-6177).
-
-    Its state already speaks Hamlib's units (dB S-meter, 0..1 power
-    fraction), so the raw-domain mirrors must not re-scale it. Detected
-    through the acquisition contract, never a model name.
-    """
-    profile_getter = getattr(radio, "provider_acquisition_profile", None)
-    if not callable(profile_getter):
-        return False
-    try:
-        return getattr(profile_getter(), "provider", None) == "external_rigctld"
-    except Exception:  # pragma: no cover - defensive: never refuse a read
-        return False
 
 
 def _is_external_rigctld_radio(radio: object) -> bool:
@@ -3830,7 +3815,7 @@ class RigctldHandler:
         # covers a radio object with no ``model``, or an empty one.
         raw_model = getattr(self._radio, "model", None)
         model = raw_model if isinstance(raw_model, str) and raw_model else "unspecified"
-        return RigctldResponse(values=[f"Icom {model} (rigplane)"])
+        return RigctldResponse(values=[f"Icom {model} {RIGPLANE_INFO_SUFFIX}"])
 
     async def _cmd_chk_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
         """Hamlib chk_vfo handshake.
