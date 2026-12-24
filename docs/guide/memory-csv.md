@@ -35,6 +35,7 @@ search apply. The window names everything the file cannot carry before you save.
 
 1. Open **In RigPlane** and press **Import…**.
 2. Choose a UTF-8 CSV file. The separator may be a comma, a semicolon or a tab.
+   With a semicolon or a tab, `145,500` is read as 145.500 MHz.
    CHIRP's layout is recognised by `Location` as the first column and a
    `Frequency` column. For any other file, choose what each column holds.
    RigPlane remembers the choice for files with the same column names. If

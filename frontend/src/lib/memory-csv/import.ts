@@ -200,6 +200,7 @@ function parseRow(
   cells: string[],
   headers: string[],
   access: RowAccess,
+  decimalComma: boolean,
 ): MemoryCsvRowResult {
   const notes: MemoryCsvNote[] = [];
   const fail = (error: MemoryCsvRowError): MemoryCsvRowResult => ({
@@ -238,7 +239,7 @@ function parseRow(
   if (rawFrequency === '') {
     return fail({ code: 'empty-value', column: access.display('frequencyHz'), value: null });
   }
-  const frequency = parseMhzToHz(rawFrequency, MAX_MEMORY_CSV_FREQUENCY_HZ);
+  const frequency = parseMhzToHz(rawFrequency, MAX_MEMORY_CSV_FREQUENCY_HZ, decimalComma);
   if (!frequency.ok || frequency.value === 0) {
     return fail({
       code: !frequency.ok && frequency.reason === 'bad-format' ? 'bad-format' : 'out-of-range',
@@ -285,7 +286,7 @@ function parseRow(
     if (rawOffset === '') {
       return fail({ code: 'empty-value', column: access.display('offsetHz'), value: null });
     }
-    const tx = parseMhzToHz(rawOffset, MAX_MEMORY_CSV_FREQUENCY_HZ);
+    const tx = parseMhzToHz(rawOffset, MAX_MEMORY_CSV_FREQUENCY_HZ, decimalComma);
     if (!tx.ok || tx.value === 0) {
       return fail({
         code: !tx.ok && tx.reason === 'bad-format' ? 'bad-format' : 'out-of-range',
@@ -298,7 +299,7 @@ function parseRow(
       return fail({ code: 'out-of-range', column: access.display('offsetHz'), value: rawOffset });
     }
   } else if (rawOffset !== '') {
-    const offset = parseMhzToHz(rawOffset, MAX_MEMORY_CSV_OFFSET_HZ);
+    const offset = parseMhzToHz(rawOffset, MAX_MEMORY_CSV_OFFSET_HZ, decimalComma);
     if (!offset.ok) {
       return fail({
         code: offset.reason === 'bad-format' ? 'bad-format' : 'out-of-range',
@@ -369,7 +370,9 @@ function parseRow(
   ): { value: number | null } | { error: MemoryCsvRowError } => {
     const rawText = access.cell(cells, field).trim();
     if (rawText === '') return { value: null };
-    const parsed = parseToneToCentiHz(rawText, MIN_MEMORY_CSV_TONE_CENTIHZ, MAX_MEMORY_CSV_TONE_CENTIHZ);
+    const parsed = parseToneToCentiHz(
+      rawText, MIN_MEMORY_CSV_TONE_CENTIHZ, MAX_MEMORY_CSV_TONE_CENTIHZ, decimalComma,
+    );
     if (!parsed.ok) {
       return {
         error: {
@@ -543,8 +546,11 @@ export function importMemoryCsv(
     }
   }
 
+  // Spreadsheets in German, French or Russian write `145,500` and then separate
+  // the cells with something else.
+  const decimalComma = delimiter !== ',';
   const rows: MemoryCsvRowResult[] = body.map((row, index) =>
-    parseRow(row.line, index + 1, row.cells, headers, access),
+    parseRow(row.line, index + 1, row.cells, headers, access, decimalComma),
   );
   return {
     channels: rows.flatMap((row) => (row.channel ? [row.channel] : [])),
