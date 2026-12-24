@@ -10,7 +10,7 @@
  *
  * The lookup goes through the REAL `SystemController` and its HTTP request;
  * only the network is faked. Its replies are the producer's own documents:
- * Core's `EiBiStation.to_dict()` wrapped the way the `/api/v1/eibi/identify`
+ * Core's `EiBiProvider.identify()` wrapped the way the `/api/v1/eibi/identify`
  * route wraps them (`web_routing.py`), committed as a fixture (regenerate
  * with `uv run python scripts/gen_frontend_producer_fixtures.py`; currency
  * pinned by `tests/web/test_frontend_producer_fixtures.py`). The suite must
@@ -179,5 +179,61 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       `/api/v1/eibi/identify?freq=${STATION_B_HZ}`,
     ]);
     expect(target!.querySelector('.np-station')?.textContent).toBe('Station B');
+  });
+
+  it('names the entry as scheduled, not as heard (MOR-6492)', async () => {
+    mountBar();
+    await vi.advanceTimersByTimeAsync(800);
+    flushSync();
+    expect(target!.querySelector('.now-playing')?.textContent).toContain('By schedule');
+    expect(target!.querySelector('.now-playing')?.textContent).not.toContain('LIVE');
+    target!.querySelector<HTMLButtonElement>('button.now-playing')!.click();
+    flushSync();
+    const details = target!.querySelector('.np-detail')?.textContent;
+    expect(details).toContain('0000-2400 UTC');
+    expect(details).toContain('English');
+    expect(details).toContain('NAm');
+  });
+
+  describe('when the shown timetable entry ends (MOR-6492)', () => {
+    const shown = identifyReplies[STATION_A_HZ].stations[0];
+    const endsInMs = Number(shown.on_air_for_s) * 1000;
+    const ask = `/api/v1/eibi/identify?freq=${STATION_A_HZ}`;
+
+    beforeEach(async () => {
+      mountBar();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(target!.querySelector('.np-station')?.textContent).toBe('Station A');
+      // The next answer: nothing is scheduled any more.
+      fetchMock.mockImplementationOnce(async () => new Response(
+        JSON.stringify({ stations: [], freq_hz: STATION_A_HZ }), { status: 200 },
+      ));
+    });
+
+    it('asks again at the end, not before, and drops the ended entry', async () => {
+      await vi.advanceTimersByTimeAsync(endsInMs - 1);
+      expect(identifyRequests()).toEqual([ask]);
+      await vi.advanceTimersByTimeAsync(1);
+      flushSync();
+      expect(identifyRequests()).toEqual([ask, ask]);
+      expect(target!.querySelector('.now-playing')).toBeNull();
+      // Nothing shown, nothing left to end.
+      await vi.advanceTimersByTimeAsync(2 * endsInMs);
+      expect(identifyRequests()).toHaveLength(2);
+    });
+
+    it('waits while the details are open and asks when they close', async () => {
+      target!.querySelector<HTMLButtonElement>('button.now-playing')!.click();
+      flushSync();
+      await vi.advanceTimersByTimeAsync(endsInMs + 60_000);
+      expect(identifyRequests()).toEqual([ask]);
+      target!.querySelector<HTMLButtonElement>('button.np-close')!.click();
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+      expect(identifyRequests()).toEqual([ask, ask]);
+      expect(target!.querySelector('.now-playing')).toBeNull();
+    });
   });
 });

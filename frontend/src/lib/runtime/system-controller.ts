@@ -16,12 +16,27 @@ import { setRxError, setTxError } from '$lib/stores/audio.svelte';
 import { getAuthHeaders } from '$lib/auth';
 import { apiFetch } from '$lib/api/api-fetch';
 
+/**
+ * One `/api/v1/eibi/identify` entry: `eibi.py: EiBiProvider.identify`, or the
+ * FCC fallback (`_parse_fcc_pipe`), which alone sends city, state and source
+ * and sends no `on_air_for_s`.
+ */
 export interface EibiStation {
-  name?: string;
-  freq?: number;
-  language?: string;
-  target?: string;
-  [key: string]: unknown;
+  station: string;
+  freq_khz: number;
+  language_name: string;
+  country: string;
+  target: string;
+  remarks: string;
+  band: string;
+  days: string;
+  time_str: string;
+  on_air: boolean;
+  /** Seconds until the entry leaves the schedule. */
+  on_air_for_s?: number;
+  city?: string;
+  state?: string;
+  source?: string;
 }
 
 export interface EibiResult {
