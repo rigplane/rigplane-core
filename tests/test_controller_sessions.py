@@ -105,6 +105,48 @@ async def close(controller: ControllerAuthority, managed: ManagedTxAuthority) ->
     await managed.close()
 
 
+async def test_provider_change_ends_attached_sessions_and_releases_their_tx() -> None:
+    """MOR-6296: only a session no control channel attached to yet survives a
+    provider change. An attached one ends as before, old tickets stay fenced,
+    and no session keeps the transmitter, the surviving one included."""
+    _, controller, managed, _ = stack()
+    try:
+        attached_key, attached = open_session(controller, "attached")
+        waiting_key = controller.acquire("browser")["controller_key"]
+        waiting = controller.credential(waiting_key)
+        assert waiting.tx_owner is not None
+        assert await managed.ptt_down(waiting.tx_owner) is ACCEPTED
+        closed: list[str] = []
+        controller.add_channel(attached, lambda: closed.append("attached"))
+
+        controller.provider_changed()
+        await controller.settle()
+
+        assert closed == ["attached"]
+        assert managed.tx_holder_nowait() != waiting.tx_owner
+        with pytest.raises(ControllerError, match="controller_invalid"):
+            controller.credential(attached_key)
+        for stale in (attached, waiting):
+            with pytest.raises(ControllerError, match="controller_invalid"):
+                controller.validate(stale)
+        controller.attach(waiting_key, "primary", "late")
+    finally:
+        await close(controller, managed)
+
+
+async def test_an_unattached_session_still_expires_after_a_provider_change() -> None:
+    clock, controller, managed, _ = stack()
+    try:
+        key = controller.acquire("browser")["controller_key"]
+        clock.now += 4
+        controller.provider_changed()
+        clock.now += 2
+        with pytest.raises(ControllerError, match="controller_invalid"):
+            controller.credential(key)
+    finally:
+        await close(controller, managed)
+
+
 async def test_local_acquire_opens_independent_sessions() -> None:
     _, controller, managed, _ = stack()
     try:

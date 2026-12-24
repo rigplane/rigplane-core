@@ -823,6 +823,41 @@ async def test_provider_and_primary_loss_fence_before_cleanup_and_no_old_replay(
         server._controller.validate(current)
 
 
+async def test_key_issued_during_a_link_loss_still_opens_the_control_channel(
+    station, monkeypatch
+):
+    """MOR-6296: one radio link loss starts several provider generations. A page
+    that re-claimed after the first one presents its new key after the next one,
+    and the upgrade must be accepted, not refused with 403."""
+    server, _ = station
+    served = AsyncMock()
+    monkeypatch.setattr(server, "serve_client_channel", served)
+    server.command_state_store.begin_provider_generation()
+    grant = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert grant.status == 201
+    server.command_state_store.begin_provider_generation()
+    protocol = "rigplane-controller-v1." + grant.payload["controller_key"]
+    writer = Writer()
+    await server._handle_websocket(
+        asyncio.StreamReader(),
+        writer,
+        "/api/v1/ws",
+        {
+            "host": "127.0.0.1:8080",
+            "upgrade": "websocket",
+            "connection": "Upgrade",
+            "sec-websocket-version": "13",
+            "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "sec-websocket-protocol": protocol,
+        },
+    )
+    assert writer.status == 101
+    ticket = served.await_args.args[2]
+    # The page drops a grant whose heartbeat names another generation.
+    ack = server._controller.heartbeat(ticket)
+    assert ack["generation"] == grant.payload["generation"]
+
+
 async def test_revocation_during_session_convergence_drops_the_inflight_frame(
     station, monkeypatch
 ):

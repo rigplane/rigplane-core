@@ -92,6 +92,28 @@ async def test_serial_declare_then_retries_count_one_episode() -> None:
 
 
 @pytest.mark.asyncio
+async def test_serial_recovery_keeps_a_key_issued_after_the_link_loss() -> None:
+    """MOR-6296: the reopen that follows a declared link loss starts a new
+    provider generation; a client that re-claimed in between keeps its key."""
+    radio, link = _serial_radio()
+    await _connect_without_watchdog(radio)
+    server = WebServer(radio, WebConfig(radio_model="IC-7300"))
+    try:
+        await radio._declare_serial_link_down()  # noqa: SLF001
+        _break_link(link)
+        controller = server._controller  # noqa: SLF001
+        key = controller.acquire("browser")["controller_key"]
+        before = server.command_state_store.provider_generation
+        await radio.soft_reconnect()
+        assert server.command_state_store.provider_generation > before
+        assert controller.attach(key, "primary", "phone").primary
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001
+        await radio.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_serial_two_separate_losses_count_two() -> None:
     """The link worked again between losses, so each loss is an episode."""
     radio, link = _serial_radio()
