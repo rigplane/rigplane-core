@@ -190,8 +190,6 @@ vi.mock('$lib/runtime/props/panel-props', async (importOriginal) => ({
 }));
 
 vi.mock('../passband-geometry', () => ({
-  canResizeFromRightEdge: vi.fn((mode: string) => mode.toUpperCase() !== 'LSB'),
-  getFilterWidthFromRightEdgePx: vi.fn(() => 2_700),
   getPassbandGeometry: vi.fn(() => null),
 }));
 
