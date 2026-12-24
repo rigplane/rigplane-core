@@ -72,7 +72,9 @@ describe('CSV export plan', () => {
       entry(0, 5, { toneMode: 'off', dtcsCode: 23, dtcsPolarity: 5 }),
     ];
     const { channels, unreadable } = csvChannels(rowsOf(entries), entries);
-    expect(planCsvExport(channels, unreadable).losses).toEqual([
+    const result = planCsvExport(channels, unreadable);
+    expect(result.modePairs).toEqual([{ real: 'DATA-U', written: 'USB' }]);
+    expect(result.losses).toEqual([
       { kind: 'shiftUnknown', count: 1 },
       { kind: 'toneUnknown', count: 3 },
       { kind: 'mode', count: 1 },
