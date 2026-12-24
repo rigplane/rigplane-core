@@ -552,7 +552,7 @@
   "core.memory.edit.badOffset": "オフセットをkHzで入力してください（例: 600）。",
   "core.memory.edit.badTone": "トーンをHzで入力してください（例: 88.5）。",
   "core.memory.edit.badCode": "DCSコードを0〜7の数字で入力してください（例: 023）。",
-  "core.memory.edit.splitNote": "これはスプリットのチャンネルです。受信側だけが変わります。",
+  "core.memory.edit.splitNote": "これはsplitのチャンネルです。受信側だけが変わります。",
   "core.memory.edit.done": "{slot}を変更しました。",
   "core.memory.edit.undone": "{slot}を元に戻しました。",
   "core.mobile.nav.label": "トランシーバーのナビゲーション",

@@ -98,7 +98,7 @@ describe('changing an "In RigPlane" channel', () => {
 
   it('says so when the browser refuses to save', async () => {
     const before = localStorage.getItem(MEMORY_STORAGE_KEY);
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
     const onStored = vi.fn();
     expect(await localChangeSender(onStored)(editName('New'))).toMatchObject({
       outcome: 'refused', reason: 'not_saved',
