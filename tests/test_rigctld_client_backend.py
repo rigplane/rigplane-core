@@ -2160,13 +2160,16 @@ async def test_rigctld_silent_dump_state_survives_poll_reconnects() -> None:
 
 
 async def test_rigctld_poll_reconnect_reads_the_new_daemon() -> None:
-    """MOR-6232 review: after a reconnect the new daemon is read again.
+    """MOR-6232 review: after a reconnect the preamp statement is read again.
 
     The same address serves another radio (empty preamp list, new mode
     list) while the link is down; the poller's own reconnect forgets the
-    previous radio's statement and offers only off. The drop below is a
-    server-side close on the next ``f``; the test only touches the radio
-    through ``connect()`` and the poller's public ``start()``/``stop()``.
+    previous radio's preamp values and offers only off. The mode list
+    keeps the MOR-6175 rule instead -- the same address is the same
+    daemon, so the client's own reconnect neither forgets it nor asks
+    ``M ?`` again. The drop below is a server-side close on the next
+    ``f``; the test only touches the radio through ``connect()`` and the
+    poller's public ``start()``/``stop()``.
     """
     state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
     async with FakeRigctldServer(state=state) as server:
@@ -2174,6 +2177,8 @@ async def test_rigctld_poll_reconnect_reads_the_new_daemon() -> None:
         await radio.connect()
         try:
             assert radio.provider_preamp_values == (1, 2)
+            modes_before = radio.provider_modes
+            assert modes_before != ()
 
             server.state.preamp_db_values = ()
             server.state.modes = ("AM", "FM")
@@ -2187,13 +2192,17 @@ async def test_rigctld_poll_reconnect_reads_the_new_daemon() -> None:
             try:
                 server.behavior.disconnect_commands.add("f")
                 await await_until(
-                    lambda: radio.provider_modes == ("AM", "FM"),
+                    lambda: radio.provider_preamp_values == (),
                     timeout=5.0,
                     description="reconnect reading the new daemon statement",
                 )
                 server.behavior.disconnect_commands.discard("f")
                 assert radio.connected
-                assert radio.provider_preamp_values == ()
+                # MOR-6175: the same address is the same daemon -- the
+                # mode list survives the client's own reconnect and
+                # ``M ?`` is not asked again.
+                assert radio.provider_modes == modes_before
+                assert server.commands_seen.count("M ?") == 1
                 with pytest.raises(ValueError, match=r"preamp level must be one of"):
                     await radio.set_preamp(1)
             finally:

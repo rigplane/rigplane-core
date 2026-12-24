@@ -263,11 +263,14 @@ class RigctldClientObservationPoller:
         # ``authority_unavailable`` until the operator reconnects, while
         # a release (``force_off``) never needs the provider and keeps
         # working throughout.
-        # MOR-6232 review: a new connection also means a new statement --
-        # forget the previous daemon's lists and read them again through
-        # the same shared step ``connect()`` uses (a release that is owed
-        # still goes first, and a read that retires the link reopens once
-        # without asking again instead of re-asking on every poll cycle).
+        # MOR-6232 review: a new connection also means a new preamp
+        # statement -- forget the previous daemon's values and read them
+        # again through the same shared step ``connect()`` uses (a
+        # release that is owed still goes first, and a read that retires
+        # the link reopens once without asking again instead of re-asking
+        # on every poll cycle). The mode list keeps the MOR-6175 rule:
+        # the same address is the same daemon, so this reconnect neither
+        # forgets it nor asks ``M ?`` again.
         try:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
@@ -895,17 +898,18 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
-        # MOR-6175: the modes the daemon named with ``M ?``, and whether
-        # it was asked on the current connection. Forgotten on every new
-        # connection (explicit or automatic) and read again: the same
-        # address may serve another radio now.
+        # MOR-6175: the modes the daemon named with ``M ?``, and whether it
+        # was asked since the last explicit ``connect()``. The client's own
+        # reconnect neither asks again nor forgets the list: the same
+        # address is the same daemon.
         self._modes: tuple[str, ...] = ()
         self._modes_asked = False
         # MOR-6232: the daemon's preamp values in daemon order, read with
         # ``+\dump_state`` next to the mode list. RigPlane level ``i``
         # selects ``values[i - 1]``; level 0 is off. Empty until the
-        # daemon answered, and forgotten on every new connection with
-        # the rest of the daemon's statement; kept while disconnected.
+        # daemon answered, and forgotten on every new connection
+        # (explicit or automatic): the same address may serve another
+        # radio now. Kept while disconnected.
         self._preamp_db_values: tuple[int, ...] = ()
         self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
@@ -951,6 +955,9 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
+        # MOR-6175: the operator asked back in, so the daemon is asked for
+        # its mode list again.
+        self._modes_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
         # A page fetches the capabilities once per connection epoch, so the
@@ -958,37 +965,43 @@ class RigctldClientRadio:
         await self._forget_and_read_daemon_statement()
 
     def _forget_daemon_statements(self) -> None:
-        """Forget what the daemon said, before reading it again.
+        """Forget what the daemon said about its preamp, before reading it again.
 
         MOR-6232 review. Every new connection -- the explicit
         ``connect()`` and the poller's own ``_reconnect_transport`` --
-        starts from no statement, so a daemon that now serves another
-        radio is never described by the previous radio's lists. A
-        release that is owed still goes first: the once-reads below
-        keep their own ``release_required`` guard.
+        starts from no preamp statement, so a daemon that now serves
+        another radio never offers the previous radio's levels. The mode
+        list is deliberately not forgotten (MOR-6175): the client's own
+        reconnect is the same address and the same daemon, so it keeps
+        the list and never asks ``M ?`` again -- only an explicit
+        ``connect()`` resets ``_modes_asked`` itself. A release that is
+        owed still goes first: the once-reads below keep their own
+        ``release_required`` guard.
         """
-        self._modes = ()
-        self._modes_asked = False
         self._preamp_db_values = ()
         self._preamp_lists_asked = False
 
     async def _forget_and_read_daemon_statement(self) -> None:
-        """Forget the daemon's statement and read it again on this connection.
+        """Forget the daemon's preamp statement and read the lists on this connection.
 
         MOR-6232 review. The one path the explicit ``connect()`` and the
-        poller's own ``_reconnect_transport`` share: every new connection
-        starts from no statement, so a daemon that now serves another
-        radio is never described by the previous radio's lists. The
-        once-reads ask, and a capability read that retired the link (a
-        silent ``+\\dump_state``) is followed by exactly one reopen that
-        asks nothing again on the new connection (the asked flags are
-        already set) -- web startup waits for readiness before it creates
-        the poller that could reconnect, so a daemon that served ``f``,
-        ``m`` and ``t`` must still connect. No retry loop: if the reopen
-        fails the link stays down and the next poll cycle tries again
-        through this same path. After a reopen the managed-TX command
-        path is published for the live connection; the callers publish it
-        before the reads.
+        poller's own ``_reconnect_transport`` share: the preamp values
+        are forgotten and read again on every new connection, so a
+        daemon that now serves another radio never offers the previous
+        radio's levels. The mode list keeps the MOR-6175 rule instead:
+        only an explicit ``connect()`` re-arms ``_modes_asked``, so the
+        poller's own reconnect keeps the list and the once-read below
+        short-circuits without asking ``M ?`` again. A capability read
+        that retired the link (a silent ``+\\dump_state``) is followed
+        by exactly one reopen that asks nothing again on the new
+        connection (the asked flags are already set) -- web startup
+        waits for readiness before it creates the poller that could
+        reconnect, so a daemon that served ``f``, ``m`` and ``t`` must
+        still connect. No retry loop: if the reopen fails the link
+        stays down and the next poll cycle tries again through this same
+        path. After a reopen the managed-TX command path is published
+        for the live connection; the callers publish it before the
+        reads.
         """
         self._forget_daemon_statements()
         await self._read_modes_once()
@@ -1623,13 +1636,12 @@ class RigctldClientRadio:
             self._vfo_supported = True
 
     async def _read_modes_once(self) -> None:
-        """Ask the daemon for its mode list, once per connection.
+        """Ask the daemon for its mode list, once per explicit connect.
 
         MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
         mode table and touches nothing on the radio. It waits while a
-        transmit release is owed. No answer or a refusal leaves the
-        forgotten list empty; a lost connection is healed by the
-        ordinary reconnect.
+        transmit release is owed. No answer or a refusal leaves the list as
+        it was; a lost connection is healed by the ordinary reconnect.
         """
         composition = getattr(self, "_managed_tx_composition", None)
         if (
