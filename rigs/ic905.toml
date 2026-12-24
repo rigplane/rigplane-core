@@ -305,6 +305,7 @@ command_response_observable = [
     # radio never reports its VFO/memory state. What can be retained is our
     # own ACKed select/recall: command-response only, never polled.
     "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_group",
     "global.vfo.last_recalled_channel",
 ]
 supported_controls = [

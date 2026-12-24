@@ -113,4 +113,10 @@
   .ui-caption {
     min-width: 0;
   }
+
+  @media (hover: none), (pointer: coarse) {
+    .ui-checkbox label {
+      min-height: 44px;
+    }
+  }
 </style>

@@ -51,6 +51,7 @@ class _StoreRadio(_MemoryStoreTransport):
         self.selected = b"\x00\x01"
         self.refuse_record = False
         self.silent: bytes | None = None
+        self.refused_read: bytes | None = None
         self.state: dict[bytes, bytes] = {
             b"\x03": bcd_encode(_FREQ_HZ),
             b"\x04": b"\x01\x02",  # USB, FIL2
@@ -79,6 +80,10 @@ class _StoreRadio(_MemoryStoreTransport):
         body = data[CIV_HEADER_SIZE:][4:-1]
         if self.silent is not None and body.startswith(self.silent):
             self.sent_packets.append(data)
+            return
+        if body == self.refused_read:
+            self.sent_packets.append(data)
+            self._reply(0xFA)
             return
         if body[:2] == b"\x1a\x00":
             if self.refuse_record and len(body) > 5:
@@ -238,6 +243,38 @@ async def test_what_the_record_cannot_carry_is_left_to_the_radio(
 
     assert peer.sent[-2:] == [b"\x08\x00\x07", b"\x09"]
     assert not [f for f in peer.sent if f[:2] == b"\x1a\x00" and len(f) > 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", _RECORD_STORE)
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(b"\x1a\x00\x00\x07", id="slot"),
+        pytest.param(b"\x0f", id="split"),
+        pytest.param(b"\x03", id="frequency"),
+        pytest.param(b"\x04", id="mode"),
+        pytest.param(b"\x1a\x06", id="data mode"),
+        pytest.param(b"\x16\x42", id="tone on"),
+        pytest.param(b"\x16\x43", id="tsql on"),
+        pytest.param(b"\x1b\x00", id="tone"),
+        pytest.param(b"\x1b\x01", id="tsql"),
+    ],
+)
+async def test_a_refused_read_leaves_the_store_to_the_radio(
+    store, virtual_clock: VirtualClock, model: str, read: bytes
+) -> None:
+    radio, peer = store(model)
+    old = _seed(model, peer, 7, mark=0)
+    peer.refused_read = read
+
+    await _run(radio, virtual_clock, radio.memory_write(7))
+
+    assert read in peer.sent
+    assert peer.sent[-2:] == [b"\x08\x00\x07", b"\x09"]
+    assert not [f for f in peer.sent if f[:2] == b"\x1a\x00" and len(f) > 4]
+    assert peer._slots[b"\x00\x07"] == old  # no record written, not even a partial one
 
 
 @pytest.mark.asyncio

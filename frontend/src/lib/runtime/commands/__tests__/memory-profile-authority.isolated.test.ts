@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { h } from '../../adapters/__tests__/conformance/harness';
-import { makeMemoryHandlers, requestRadioClear, requestRadioStore } from '../panel-commands';
+import {
+  getLocalTuneBlockedReason, getMemoryActionState, makeMemoryHandlers, makeVfoHandlers,
+  requestRadioClear, requestRadioStore,
+} from '../panel-commands';
+import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 import { acknowledgeCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 function table(profile: string, name: string): string {
@@ -75,4 +79,73 @@ it.each(profilesWithoutSlotReadback)('dispatches Recall, Store and Clear with no
   await vi.advanceTimersByTimeAsync(25);
   await expect(write).resolves.toMatchObject({ outcome: 'unread' });
   await expect(clear).resolves.toMatchObject({ outcome: 'unread' });
+});
+
+const dualReceiverProfiles = readdirSync('../rigs').filter((file) => file.endsWith('.toml')
+  && /^scheme\s*=\s*"main_sub"/m.test(table(readFileSync(`../rigs/${file}`, 'utf8'), 'vfo')));
+
+/** A dual receiver as it reports itself: both receiver readouts, no A/B slot. */
+function dualReceiver(active: 'MAIN' | 'SUB', unread: readonly string[] = []): void {
+  const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
+  h.caps = {
+    stateContractVersion: 1, providerGeneration: 7, vfoScheme: 'main_sub', receivers: 2,
+    capabilities: ['dual_rx'], modes: ['USB', 'CW'],
+  } as unknown as Capabilities;
+  h.state = {
+    stateContractVersion: 1, providerGeneration: 7, active,
+    // `activeSlot` is the server's default, not a reading.
+    main: { freqHz: 14_074_000, mode: 'USB', activeSlot: 'A', vfoA: { freqHz: 0, mode: '' } },
+    sub: { freqHz: 7_030_000, mode: 'CW', activeSlot: 'A', vfoA: { freqHz: 0, mode: '' } },
+    fieldStatus: Object.fromEntries(
+      ['active', 'main.freqHz', 'main.mode', 'sub.freqHz', 'sub.mode']
+        .map((path) => [path, unread.includes(path)
+          ? { ...fresh, observed: false, freshness: 'unknown', availability: 'missing' } : fresh]),
+    ),
+  } as unknown as ServerState;
+}
+
+const sentFrames = () => h.sendCommand.mock.calls.map(([name, params]) => ({ name, params }));
+
+describe('MOR-6388 dual receivers that report no A/B slot', () => {
+  beforeEach(() => resetSharedTuningAccumulatorForTests());
+
+  it('finds dual-receiver profiles', () => {
+    expect(dualReceiverProfiles.length).toBeGreaterThan(1);
+  });
+
+  it.each([
+    ['MAIN', { frequencyHz: 14_074_000, mode: 'USB' }],
+    ['SUB', { frequencyHz: 7_030_000, mode: 'CW' }],
+  ] as const)('stores the readout of the active %s receiver; Recall and Clear send too', async (active, reading) => {
+    vi.useFakeTimers();
+    dualReceiver(active);
+    expect(getMemoryActionState()).toEqual({ blockedReason: null, reading });
+    expect(makeMemoryHandlers().onRecall(5)).toBe(true);
+    const write = requestRadioStore({ group: 2, channel: 5, ...reading }, async () => null);
+    const clear = requestRadioClear({ group: 2, channel: 5 }, async () => null);
+    expect(sentFrames().slice(-2)).toEqual([
+      { name: 'memory_write', params: { channel: 5, group: 2 } },
+      { name: 'memory_clear', params: { channel: 5, group: 2 } },
+    ]);
+    for (const command of getCommandLifecycles()) acknowledgeCommand(command.id, command.originalEpoch, 7);
+    await vi.advanceTimersByTimeAsync(25);
+    await Promise.all([write, clear]);
+  });
+
+  it.each([
+    ['MAIN', [], null],
+    ['SUB', [], null],
+    [null, ['active'], 'core.memory.window.receiverUnknown'],
+    ['SUB', ['sub.freqHz'], 'core.memory.window.storeReadingUnknown'],
+    ['SUB', ['sub.mode'], 'core.memory.window.storeReadingUnknown'],
+  ] as const)('a RigPlane-list tune of %s with %j unread: blocked reason %s matches what is sent', (receiver, unread, reason) => {
+    dualReceiver(receiver ?? 'MAIN', unread);
+    expect(getLocalTuneBlockedReason(receiver)).toBe(reason);
+    if (receiver === null) return;
+    const index = receiver === 'SUB' ? 1 : 0;
+    const vfo = makeVfoHandlers();
+    vfo.onFreqChange(10_120_000, index, 'jump');
+    vfo.onModeChange('CW', index);
+    expect(sentFrames().length === 2).toBe(reason === null);
+  });
 });

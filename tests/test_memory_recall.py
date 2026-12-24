@@ -249,6 +249,19 @@ async def test_icom_switch_uses_bare_selects(model: str, addr: int) -> None:
     ]
 
 
+# What an FTX-1 recall from the VFO reads first (MOR-6430): the VFO/memory
+# flag, then the settings a return puts back.
+_VFO_ANSWERS = {
+    b"IF;": b"IF00025146940000+000000402000;",
+    b"FA;": b"FA146940000;",
+    b"MD0;": b"MD04;",
+    b"CT0;": b"CT00;",
+    b"CN00;": b"CN00012;",
+    b"OS0;": b"OS00;",
+}
+_VFO_READS = list(_VFO_ANSWERS)
+
+
 def _ftx1_mode_readback(
     reply: bytes, monkeypatch: pytest.MonkeyPatch, channel: bytes = b"MC000025;"
 ) -> tuple[YaesuCatRadio, FakeStreamWriter]:
@@ -263,6 +276,10 @@ def _ftx1_mode_readback(
             )
         elif data == b"VM0;":
             monkeypatch.setattr(radio._transport, "_reader", FakeStreamReader([reply]))
+        elif data in _VFO_ANSWERS:
+            monkeypatch.setattr(
+                radio._transport, "_reader", FakeStreamReader([_VFO_ANSWERS[data]])
+            )
 
     monkeypatch.setattr(wire, "write", write_with_reply)
     return radio, wire
@@ -345,7 +362,7 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
             "memory",
             b"VM011;",
             TuningSource.MEMORY,
-            [b"MC0;", b"MC000025;", b"VM0;"],
+            [*_VFO_READS, b"MC0;", b"MC000025;", b"VM0;"],
         ),
     ],
 )
@@ -400,7 +417,7 @@ async def test_ftx1_web_recall_selects_channel_then_switches_to_memory(
     assert result["ok"] is True
     assert result["result"] == {"group": 0, "channel": 25}
     assert [entry.command for entry in entries] == [SetMemoryMode(25, 0)]
-    assert wire.written == [b"MC000025;", b"VM0;"]
+    assert wire.written == [*_VFO_READS, b"MC000025;", b"VM0;"]
 
 
 @pytest.mark.asyncio
@@ -431,7 +448,7 @@ async def test_ftx1_web_channel_and_group_recalls_the_channel_the_arrows_send(
     assert result["ok"] is True
     assert result["result"] == {"group": 0, "channel": 25}
     assert [entry.command for entry in entries] == [SetMemoryMode(25, 0)]
-    assert wire.written == [b"MC000025;", b"VM0;"]
+    assert wire.written == [*_VFO_READS, b"MC000025;", b"VM0;"]
 
 
 @pytest.mark.asyncio
@@ -441,17 +458,17 @@ async def test_ftx1_web_channel_and_group_recalls_the_channel_the_arrows_send(
     ("params", "written"),
     [
         # The channel write is refused: the mode switch never runs.
-        ({"channel": 25, "recall": True}, [b"MC000025;"]),
+        ({"channel": 25, "recall": True}, [b"IF;", b"MC000025;"]),
         # The VFO write itself is refused.
         ({"source": "vfo"}, [b"VM000;"]),
         # The current-channel read is refused: no MC write follows.
-        ({"source": "memory"}, [b"MC0;"]),
+        ({"source": "memory"}, [b"IF;", b"MC0;"]),
     ],
 )
 async def test_ftx1_web_rejected_switch_reports_radio_nak(
     params: dict[str, object], written: list[bytes], protocol: str
 ) -> None:
-    radio, wire = _serial_radio([b"?;"])
+    radio, wire = _serial_radio([b"?;"] * len(written))
     async with _ftx1_web_peer(radio) as (web, entries, consumer):
         request_task = asyncio.create_task(
             _request(web, protocol, "set_memory_mode", params)
@@ -478,10 +495,10 @@ async def test_ftx1_switch_reports_a_nak() -> None:
 @pytest.mark.asyncio
 async def test_ftx1_memory_switch_reports_a_rejected_channel_read() -> None:
     """A ``?;`` to the MC0; read is a refusal, not a silent success."""
-    radio, wire = _serial_radio([b"?;"])
+    radio, wire = _serial_radio([b"?;"] * 2)
     with pytest.raises(CommandRejectedError):
         await radio.select_tuning_source(TuningSource.MEMORY)
-    assert wire.written == [b"MC0;"]
+    assert wire.written == [b"IF;", b"MC0;"]
 
 
 @pytest.mark.asyncio
@@ -491,7 +508,7 @@ async def test_ftx1_switch_refuses_a_different_readback(
     radio, wire = _ftx1_mode_readback(b"VM010;", monkeypatch)
     with pytest.raises(CommandError, match="did not confirm"):
         await radio.select_tuning_source(TuningSource.MEMORY)
-    assert wire.written == [b"MC0;", b"MC000025;", b"VM0;"]
+    assert wire.written == [*_VFO_READS, b"MC0;", b"MC000025;", b"VM0;"]
 
 
 @pytest.mark.asyncio
@@ -1450,7 +1467,10 @@ async def test_recall_click_frame_puts_a_yaesu_radio_on_the_channel(
     assert [entry.command for entry in entries] == [
         SetMemoryMode(click["channel"], click["group"])
     ]
-    assert cat.written == [frame.encode("ascii") for frame in click["wire"]]
+    assert cat.written == [
+        *_VFO_READS,
+        *(frame.encode("ascii") for frame in click["wire"]),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1646,6 +1666,7 @@ def _select_tuning_source_models() -> list[str]:
 _SELECT_TUNING_SOURCE_MODELS = _select_tuning_source_models()
 
 _LAST_COMMANDED_SOURCE_PATH = FieldPath.global_("vfo", "last_commanded_source")
+_LAST_RECALLED_GROUP_PATH = FieldPath.global_("vfo", "last_recalled_group")
 _LAST_RECALLED_CHANNEL_PATH = FieldPath.global_("vfo", "last_recalled_channel")
 
 
@@ -1806,7 +1827,12 @@ async def test_icom_vfo_select_clears_the_memory_claim() -> None:
 
 
 _COMMAND_TUNING_PATHS = frozenset(
-    str(path) for path in (_LAST_COMMANDED_SOURCE_PATH, _LAST_RECALLED_CHANNEL_PATH)
+    str(path)
+    for path in (
+        _LAST_COMMANDED_SOURCE_PATH,
+        _LAST_RECALLED_GROUP_PATH,
+        _LAST_RECALLED_CHANNEL_PATH,
+    )
 )
 
 
@@ -1900,6 +1926,7 @@ _TUNING_LEAVES = (
     "memoryChannel",
     "memoryChannelName",
     "lastCommandedSource",
+    "lastRecalledGroup",
     "lastRecalledChannel",
 )
 _REPORTED_LEAVES = _TUNING_LEAVES[:3]
@@ -2668,7 +2695,8 @@ async def test_ftx1_vfo_switch_follows_paced_channel_steps(
             await asyncio.gather(switch, *flushes, *responses, return_exceptions=True)
 
         assert len(entries) == 3
-        assert wire.written == [
+        switches = [w for w in wire.written if w[:2] in (b"MC", b"VM")]
+        assert switches == [
             b"MC000026;",
             b"VM0;",
             b"MC000027;",
@@ -2749,7 +2777,11 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         "memoryChannelName": "TEST RPT",
     }
     vfo = {"tuningSource": "vfo", "memoryChannel": None, "memoryChannelName": None}
-    no_claim = {"lastCommandedSource": None, "lastRecalledChannel": None}
+    no_claim = {
+        "lastCommandedSource": None,
+        "lastRecalledGroup": None,
+        "lastRecalledChannel": None,
+    }
 
     # MOR-5853: what this server serves a browser — its capabilities and,
     # below, the state frames its client is served — is the frontend's replay

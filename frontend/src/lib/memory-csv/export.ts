@@ -1,0 +1,321 @@
+import {
+  MAX_MEMORY_CSV_FREQUENCY_HZ,
+  MAX_MEMORY_CSV_LOCATION,
+  MAX_MEMORY_CSV_OFFSET_HZ,
+  MAX_MEMORY_CSV_TONE_CENTIHZ,
+  MIN_MEMORY_CSV_TONE_CENTIHZ,
+  type MemoryCsvChannel,
+  type MemoryCsvExportResult,
+  type MemoryCsvExportRowResult,
+  type MemoryCsvNote,
+  type MemoryCsvRowError,
+} from './types';
+import {
+  formatMhz,
+  formatToneCentiHz,
+  guardFormulaCell,
+  quoteField,
+  stripControlChars,
+} from './table';
+import { formatCsvMode, formatDtcsPolarity, MEMORY_CSV_COLUMNS } from './mapping';
+
+export interface MemoryCsvExportOptions {
+  /**
+   * Optional per-row Comment text. The channel has no comment field, so the
+   * comment travels as a parameter, not as invented shape.
+   */
+  commentFor?: (channel: MemoryCsvChannel, index: number) => string | null | undefined;
+}
+
+function drop(row: number, field: string, from: string): MemoryCsvNote {
+  return { row, column: null, field, code: 'value-dropped', from, to: null };
+}
+
+/** Sanitise a free-text cell (Name, Comment): strip controls, guard formulas. */
+function textCell(
+  row: number,
+  column: string,
+  field: string,
+  rawText: string,
+): { cell: string; note: MemoryCsvNote | null } {
+  const stripped = stripControlChars(rawText);
+  const guarded = guardFormulaCell(stripped.text);
+  const finalText = guarded.text;
+  if (finalText.trim() === '' && rawText.trim() !== '') {
+    return {
+      cell: '',
+      note: { row, column, field, code: 'value-changed', from: rawText, to: null },
+    };
+  }
+  const note =
+    stripped.changed || guarded.changed
+      ? { row, column, field, code: 'value-changed' as const, from: rawText, to: finalText }
+      : null;
+  return { cell: finalText, note };
+}
+
+function checkTone(
+  row: number,
+  column: string,
+  value: number | null | undefined,
+): { cell: string; error: MemoryCsvRowError | null } {
+  if (value === null || value === undefined) return { cell: '', error: null };
+  if (
+    !Number.isInteger(value) ||
+    value < MIN_MEMORY_CSV_TONE_CENTIHZ ||
+    value > MAX_MEMORY_CSV_TONE_CENTIHZ
+  ) {
+    return {
+      cell: '',
+      error: {
+        code: Number.isInteger(value) ? 'out-of-range' : 'bad-format',
+        column,
+        value: String(value),
+      },
+    };
+  }
+  return { cell: formatToneCentiHz(value), error: null };
+}
+
+function exportRow(
+  channel: MemoryCsvChannel,
+  index: number,
+  commentFor: MemoryCsvExportOptions['commentFor'],
+): { line: string | null; result: MemoryCsvExportRowResult } {
+  const notes: MemoryCsvNote[] = [];
+  const fail = (error: MemoryCsvRowError): { line: string | null; result: MemoryCsvExportRowResult } => ({
+    line: null,
+    result: { row: index, ok: false, error, notes },
+  });
+
+  if (channel.empty) {
+    notes.push({ row: index, column: null, field: 'empty', code: 'skipped-empty', from: 'true', to: null });
+    return { line: null, result: { row: index, ok: true, error: null, notes } };
+  }
+
+  if (!Number.isInteger(channel.channel) || channel.channel < 0) {
+    return fail({
+      code: channel.channel > MAX_MEMORY_CSV_LOCATION ? 'out-of-range' : 'bad-format',
+      column: 'Location',
+      value: String(channel.channel),
+    });
+  }
+  if (channel.channel > MAX_MEMORY_CSV_LOCATION) {
+    return fail({ code: 'out-of-range', column: 'Location', value: String(channel.channel) });
+  }
+
+  const frequencyHz = channel.frequencyHz;
+  if (frequencyHz === null || frequencyHz === undefined) {
+    return fail({ code: 'empty-value', column: 'Frequency', value: null });
+  }
+  if (!Number.isInteger(frequencyHz) || frequencyHz <= 0 || frequencyHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
+    return fail({
+      code: !Number.isInteger(frequencyHz) ? 'bad-format' : 'out-of-range',
+      column: 'Frequency',
+      value: String(frequencyHz),
+    });
+  }
+
+  if (channel.group !== undefined && channel.group !== 0) {
+    notes.push(drop(index, 'group', String(channel.group)));
+  }
+  if (channel.dataMode === true) notes.push(drop(index, 'dataMode', 'true'));
+  if (channel.filter !== undefined && channel.filter !== null) {
+    notes.push(drop(index, 'filter', String(channel.filter)));
+  }
+  // The second block matters only on a split channel. Its frequency goes into
+  // Offset below; its own mode and tones have no column.
+  if (channel.split && channel.txBlock) notes.push(drop(index, 'txBlock', 'present'));
+
+  let duplexCell = '';
+  if (channel.split) {
+    duplexCell = 'split';
+    if (channel.duplex === 'plus' || channel.duplex === 'minus') {
+      notes.push({
+        row: index,
+        column: 'Duplex',
+        field: 'duplex',
+        code: 'value-changed',
+        from: channel.duplex,
+        to: 'split',
+      });
+    }
+  } else if (channel.duplex === 'plus') {
+    duplexCell = '+';
+  } else if (channel.duplex === 'minus') {
+    duplexCell = '-';
+  } else if (channel.duplex !== null && channel.duplex !== undefined && channel.duplex !== 'simplex') {
+    return fail({ code: 'unsupported-value', column: 'Duplex', value: channel.duplex });
+  }
+
+  const offsetHz = channel.offsetHz ?? null;
+  if (offsetHz !== null && (!Number.isInteger(offsetHz) || Math.abs(offsetHz) > MAX_MEMORY_CSV_OFFSET_HZ)) {
+    return fail({
+      code: Number.isInteger(offsetHz) ? 'out-of-range' : 'bad-format',
+      column: 'Offset',
+      value: String(offsetHz),
+    });
+  }
+  const unknown = (column: string, field: string): void => {
+    notes.push({ row: index, column, field, code: 'value-unknown', from: null, to: null });
+  };
+  let offsetCell = '';
+  if (channel.split) {
+    // The radio's record keeps the transmit frequency in its second block; an
+    // imported split channel has none and carries the difference in offsetHz.
+    const txHz = channel.txBlock?.frequencyHz ?? (offsetHz ? frequencyHz + offsetHz : null);
+    if (txHz === null) {
+      unknown('Offset', 'offsetHz');
+    } else if (!Number.isInteger(txHz) || txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
+      return fail({ code: 'out-of-range', column: 'Offset', value: String(txHz) });
+    } else {
+      offsetCell = formatMhz(txHz);
+    }
+  } else if (duplexCell !== '' && offsetHz === null) {
+    // FTX-1: the shift size is a band menu value. Writing 0 would turn the
+    // repeater into a simplex channel without a word.
+    unknown('Offset', 'offsetHz');
+  } else {
+    offsetCell = formatMhz(offsetHz ?? 0);
+  }
+
+  let toneCell = '';
+  const toneMode = channel.toneMode ?? null;
+  if (toneMode === 'tone') toneCell = 'Tone';
+  else if (toneMode === 'tsql') toneCell = 'TSQL';
+  else if (toneMode === 'dtcs') toneCell = 'DTCS';
+  else if (toneMode !== null && toneMode !== 'off') {
+    if (toneMode === 'pr_freq' || toneMode === 'rev_tone') {
+      notes.push({
+        row: index,
+        column: 'Tone',
+        field: 'toneMode',
+        code: 'value-dropped',
+        from: toneMode,
+        to: null,
+      });
+    } else {
+      return fail({ code: 'unsupported-value', column: 'Tone', value: toneMode });
+    }
+  }
+
+  const rTone = checkTone(index, 'rToneFreq', channel.toneCentiHz);
+  if (rTone.error) return fail(rTone.error);
+  const cTone = checkTone(index, 'cToneFreq', channel.tsqlCentiHz);
+  if (cTone.error) return fail(cTone.error);
+
+  if (toneMode === 'tone' && rTone.cell === '') unknown('rToneFreq', 'toneCentiHz');
+  if (toneMode === 'tsql' && cTone.cell === '') unknown('cToneFreq', 'tsqlCentiHz');
+  if (toneMode === 'dtcs' && channel.dtcsCode == null) unknown('DtcsCode', 'dtcsCode');
+
+  let dtcsCell = '';
+  if (channel.dtcsCode !== undefined && channel.dtcsCode !== null) {
+    const code = channel.dtcsCode;
+    if (!Number.isInteger(code) || code < 0 || code > 777 || /[89]/.test(String(code))) {
+      return fail({
+        code: Number.isInteger(code) ? 'out-of-range' : 'bad-format',
+        column: 'DtcsCode',
+        value: String(code),
+      });
+    }
+    dtcsCell = String(code).padStart(3, '0');
+  }
+
+  let polarityCell = '';
+  if (channel.dtcsPolarity !== undefined && channel.dtcsPolarity !== null) {
+    if (!Number.isInteger(channel.dtcsPolarity)) {
+      return fail({ code: 'bad-format', column: 'DtcsPolarity', value: String(channel.dtcsPolarity) });
+    }
+    const spelling = formatDtcsPolarity(channel.dtcsPolarity);
+    if (spelling === null) {
+      // A byte that is not one of the four polarities is never written as a
+      // default: the cell stays blank and the loss is reported.
+      notes.push({
+        row: index,
+        column: 'DtcsPolarity',
+        field: 'dtcsPolarity',
+        code: 'value-dropped',
+        from: String(channel.dtcsPolarity),
+        to: null,
+      });
+    } else {
+      polarityCell = spelling;
+    }
+  }
+
+  const named = textCell(index, 'Name', 'name', channel.name ?? '');
+  if (named.note) notes.push(named.note);
+
+  const commentRaw = commentFor?.(channel, index) ?? '';
+  const commented = textCell(index, 'Comment', 'comment', commentRaw);
+  if (commented.note) notes.push(commented.note);
+
+  let modeCell = '';
+  if (channel.mode !== undefined && channel.mode !== null && channel.mode !== '') {
+    const stripped = stripControlChars(channel.mode);
+    if (stripped.changed) {
+      notes.push({
+        row: index,
+        column: 'Mode',
+        field: 'mode',
+        code: 'value-changed',
+        from: channel.mode,
+        to: stripped.text,
+      });
+    }
+    const spelled = formatCsvMode(stripped.text);
+    modeCell = spelled.text;
+    if (!spelled.known) {
+      notes.push({
+        row: index,
+        column: 'Mode',
+        field: 'mode',
+        code: 'value-changed',
+        from: channel.mode,
+        to: spelled.text,
+      });
+    }
+  }
+
+  const cells = [
+    String(channel.channel),
+    named.cell,
+    formatMhz(frequencyHz),
+    duplexCell,
+    offsetCell,
+    toneCell,
+    rTone.cell,
+    cTone.cell,
+    dtcsCell,
+    polarityCell,
+    '',
+    '',
+    modeCell,
+    '',
+    '',
+    '',
+    commented.cell,
+    '',
+    '',
+    '',
+    '',
+  ];
+  return {
+    line: cells.map((cell) => quoteField(cell, ',')).join(','),
+    result: { row: index, ok: true, error: null, notes },
+  };
+}
+
+export function exportMemoryCsv(
+  channels: MemoryCsvChannel[],
+  options: MemoryCsvExportOptions = {},
+): MemoryCsvExportResult {
+  const lines: string[] = [MEMORY_CSV_COLUMNS.join(',')];
+  const rows: MemoryCsvExportRowResult[] = [];
+  channels.forEach((channel, index) => {
+    const { line, result } = exportRow(channel, index, options.commentFor);
+    rows.push(result);
+    if (line !== null) lines.push(line);
+  });
+  return { csv: lines.join('\n'), rows, fileNotes: [] };
+}

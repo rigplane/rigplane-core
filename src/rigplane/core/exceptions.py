@@ -19,6 +19,7 @@ __all__ = [
     "CommandRejectedError",
     "MemoryStoreOutcome",
     "MemoryStoreRejectedError",
+    "VfoNotRestoredError",
     "CommandNotSupportedError",
     "ModeReadbackError",
     "ReceiverNotSelectedError",
@@ -136,6 +137,12 @@ class MemoryStoreRejectedError(CommandRejectedError):
         super().__init__(message)
         self.outcome = outcome
         self.reason_code = self._REASON_CODES[outcome]
+
+
+class VfoNotRestoredError(CommandError):
+    """The radio left memory mode but not every earlier VFO setting came back."""
+
+    reason_code = "vfo_not_restored"
 
 
 class CommandNotSupportedError(CommandError):

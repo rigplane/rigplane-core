@@ -19,7 +19,9 @@
     RadioMemoryResult,
     RadioStoreRequest,
   } from '../lib/runtime/commands/panel-commands';
+  import type { MemoryChangeDto, SendMemoryChange } from '../lib/types/memory-change';
   import type { MemoryEntryDto } from '../lib/types/memory-list';
+  import type { MemoryChannelTag } from '$lib/types/state';
 
   export interface MemoryWindowRadio {
     /** Radio model for the place tab ("In radio · IC-705"). */
@@ -70,6 +72,10 @@
   export interface MemoryWindowLocal {
     /** Tune the VFO to a local channel (the existing frequency/mode intents). */
     onTune: (frequencyHz: number, mode: string) => boolean;
+    /** The radio's modes, offered when a local channel is edited (MOR-6204). */
+    modes?: readonly string[];
+    /** MOR-6388: message key of why no channel can be tuned now; null = it can. */
+    tuneBlockedReason?: string | null;
   }
 
   export interface MemoryWindowProps {
@@ -89,6 +95,14 @@
      * the new one.
      */
     radioKey?: string | null;
+    /**
+     * MOR-6318: the tuning source Core itself commanded last
+     * (`state.lastCommandedSource`). `vfo` means a refused Store is not
+     * proven to come from memory mode, so the notice does not claim it.
+     */
+    lastCommandedSource?: string | null;
+    /** MOR-5861: the memory channel the radio is on; the header shows it with the way back to the VFO. */
+    memoryTag?: MemoryChannelTag | null;
     onClose: () => void;
   }
 </script>
@@ -100,14 +114,23 @@
   import UiDialog from '../components-v2/ui/UiDialog.svelte';
   import UiSelect, { type UiSelectOption } from '../components-v2/ui/UiSelect.svelte';
   import UiTextField from '../components-v2/ui/UiTextField.svelte';
+  import { claimCommandFailure } from '$lib/stores/command-failure-claim';
   import { fieldClaimsEscape } from '../components-v2/ui/dialog-behaviour';
   import {
+    damagedMemoryChannels,
     loadMemoryChannels,
+    MEMORY_STORAGE_KEY,
     persistMemoryChannels,
     type MemoryEntry,
   } from './memory-channels';
   import MemoryChannelTable from './MemoryChannelTable.svelte';
+  import MemoryCsvButtons from './MemoryCsvButtons.svelte';
+  import MemoryCsvDialogs from './MemoryCsvDialogs.svelte';
+  import MemoryEditDialog from './MemoryEditDialog.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
+  import MemoryReturn from './MemoryReturn.svelte';
+  import { changeMessage } from './memory-change-text';
+  import { LOCAL_EDITABLE, localChangeSender, localEntryDto, localRevision } from './memory-local-change';
   import {
     columnsFor,
     formatFrequencyText,
@@ -125,7 +148,7 @@
   } from './memory-window-model';
   import { slotStatus } from './memory-list-format';
 
-  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, onClose }: MemoryWindowProps = $props();
+  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, lastCommandedSource = null, memoryTag = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
   let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
@@ -156,8 +179,10 @@
     query = '';
     // A pending write belongs to the old identity.
     storeDialog = null;
+    retrySlot = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   });
 
   // MOR-6205: the wiring's identity is finer than the layout above (it
@@ -171,23 +196,27 @@
     if (key === lastRadioKey) return;
     lastRadioKey = key;
     storeDialog = null;
+    retrySlot = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   });
 
   // The local catalogue lives in the browser under the shared storage key;
   // the window reads and writes it through the one owner module, no second
-  // storage. Reactive state: save/rename/delete re-render the rows. NOTHING
+  // storage. Reactive state: save/edit/delete re-render the rows. NOTHING
   // here is ever sent to the radio — no command, no store, no clear.
   let localChannels = $state(loadMemoryChannels());
+  // MOR-3647 / MOR-3649: CSV export of the shown rows, import into this list.
+  let csvDialog = $state<'import' | 'export' | null>(null);
 
   // MOR-6204: the local place's actions. "Save frequency" stores the radio's
   // CURRENT frequency and mode (also while the radio is in memory mode — the
   // wiring's `vfo` prop follows the active receiver, not the tuning source).
-  // The name dialog serves both save (a new channel) and rename (an existing
-  // one); the deleted channel waits in the footer for one click to take back.
-  type NameDialog = { kind: 'save' } | { kind: 'rename'; channel: number };
-  let nameDialog = $state<NameDialog | null>(null);
+  // The deleted channel waits in the footer for one click to take back.
+  let nameDialogOpen = $state(false);
+  /** Why the name dialog's Save did not go through; the dialog stays open. */
+  let nameError = $state<string | null>(null);
   let nameDraft = $state('');
   let lastDeleted = $state<{ channel: number; entry: MemoryEntry } | null>(null);
 
@@ -196,7 +225,7 @@
   let saveFrequencyKnown = $derived(
     vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '' && vfo.mode !== 'UNKNOWN',
   );
-  let freeChannel = $derived(lowestFreeChannel(localChannels));
+  let freeChannel = $derived(lowestFreeChannel(localChannels, damagedMemoryChannels()));
   let canSave = $derived(saveFrequencyKnown && freeChannel !== null);
   /** Why "Save frequency" is unavailable — a floating tooltip, never a block. */
   let saveDisabledReason = $derived(
@@ -208,61 +237,126 @@
   function openSaveDialog(): void {
     if (!canSave || vfo === null) return;
     nameDraft = '';
-    nameDialog = { kind: 'save' };
+    nameError = null;
+    nameDialogOpen = true;
   }
 
-  function openRenameDialog(row: MemoryRow): void {
-    nameDraft = row.name;
-    nameDialog = { kind: 'rename', channel: row.channel };
+  // MOR-6204: Edit on a row changes its name, frequency and mode in the same
+  // "Edit channel" dialog the radio's own channels use. The last change waits
+  // in the footer for one click to take it back.
+  const changeLocal = localChangeSender((channels) => {
+    localChannels = channels;
+    writeNotice = null;
+  });
+  const sendLocal: SendMemoryChange = async (request) => {
+    const answer = await changeLocal(request);
+    // The list moved on in another tab: show it as it is now.
+    if (answer.outcome === 'changed') localChannels = loadMemoryChannels();
+    return answer;
+  };
+  let localEdit = $state.raw<{ channel: number; entry: MemoryEntry } | null>(null);
+  let localUndo = $state.raw<{ channel: number; answer: MemoryChangeDto } | null>(null);
+
+  function openLocalEdit(row: MemoryRow): void {
+    const entry = localChannels.get(row.channel);
+    if (entry !== undefined) localEdit = { channel: row.channel, entry: { ...entry } };
+  }
+
+  function finishLocalEdit(channel: number, answer: MemoryChangeDto): void {
+    localEdit = null;
+    localUndo = { channel, answer };
+    lastDeleted = null; // only the newest change is offered back
+  }
+
+  async function undoLocalEdit(): Promise<void> {
+    const undo = localUndo;
+    if (undo === null || undo.answer.revision === null || undo.answer.keptRevision === null) return;
+    localUndo = null;
+    const answer = await sendLocal({
+      group: 0, channel: undo.channel, expected: undo.answer.revision,
+      action: 'restore', revision: undo.answer.keptRevision,
+    });
+    writeNotice = changeMessage(answer)
+      ?? t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+  }
+
+  function localSlot(channel: number): string {
+    return String(channel).padStart(2, '0');
+  }
+
+  // MOR-6318: another tab changed the shared list — show it as it is now, so
+  // the rows, the free number and the Save button never act on an old copy.
+  function handleStorage(event: StorageEvent): void {
+    if (event.key === MEMORY_STORAGE_KEY || event.key === null) localChannels = loadMemoryChannels();
+  }
+
+  /** Saves the list; false (and the shown list unchanged) when the browser refused. */
+  function saveLocal(next: Map<number, MemoryEntry>): boolean {
+    if (!persistMemoryChannels(next)) return false;
+    localChannels = next;
+    writeNotice = null;
+    return true;
+  }
+
+  /** The freshly loaded channel is still the one the operator was shown. */
+  function sameEntry(shown: MemoryEntry | undefined, fresh: MemoryEntry | undefined): boolean {
+    return shown !== undefined && fresh !== undefined && shown.freq === fresh.freq
+      && shown.mode === fresh.mode && shown.name === fresh.name;
+  }
+
+  function reportLocalChanged(fresh: Map<number, MemoryEntry>): void {
+    localChannels = fresh;
+    writeNotice = t('core.memory.window.localChanged');
   }
 
   function closeNameDialog(): void {
-    nameDialog = null;
+    nameDialogOpen = false;
   }
 
   function confirmNameDialog(): void {
-    const dialog = nameDialog;
-    if (dialog === null) return;
+    if (!nameDialogOpen) return;
     const name = nameDraft.trim();
     // MOR-6204: every write applies to the list as it is NOW, freshly
     // loaded through the owner module — a second browser tab may have
     // written the shared key since this window mounted, and writing the
     // mount-time list back whole would erase its entries.
-    if (dialog.kind === 'save') {
-      if (!canSave || vfo === null) return;
-      const next = loadMemoryChannels();
-      const channel = lowestFreeChannel(next);
-      if (channel === null) return;
-      // An unnamed channel is named by its frequency — never stored blank.
-      next.set(channel, {
-        freq: vfo.frequencyHz,
-        mode: vfo.mode,
-        name: name || formatFrequencyText(vfo.frequencyHz),
-      });
-      persistMemoryChannels(next);
-      localChannels = next;
-    } else {
-      const next = loadMemoryChannels();
-      const entry = next.get(dialog.channel);
-      if (entry === undefined || name === '') return;
-      next.set(dialog.channel, { ...entry, name });
-      persistMemoryChannels(next);
-      localChannels = next;
+    if (!saveFrequencyKnown || vfo === null) return;
+    const next = loadMemoryChannels();
+    const channel = lowestFreeChannel(next, damagedMemoryChannels());
+    if (channel === null) {
+      nameError = t('core.memory.window.saveDisabledFull');
+      return;
     }
-    nameDialog = null;
+    // An unnamed channel is named by its frequency — never stored blank.
+    next.set(channel, {
+      freq: vfo.frequencyHz,
+      mode: vfo.mode,
+      name: name || formatFrequencyText(vfo.frequencyHz),
+    });
+    if (!saveLocal(next)) {
+      nameError = t('core.memory.window.localSaveFailed');
+      return;
+    }
+    nameDialogOpen = false;
   }
 
   function deleteLocal(row: MemoryRow): void {
     // Fresh load, same reason as confirmNameDialog (MOR-6204).
     const next = loadMemoryChannels();
     const entry = next.get(row.channel);
-    if (entry === undefined) return;
+    if (entry === undefined || !sameEntry(localChannels.get(row.channel), entry)) {
+      reportLocalChanged(next);
+      return;
+    }
     next.delete(row.channel);
-    persistMemoryChannels(next);
-    localChannels = next;
+    if (!saveLocal(next)) {
+      writeNotice = t('core.memory.window.localSaveFailed');
+      return;
+    }
     // No confirmation window — one click in the footer takes it back. A new
     // delete replaces the previous undo (only the last one is offered).
     lastDeleted = { channel: row.channel, entry };
+    localUndo = null;
   }
 
   function undoDelete(): void {
@@ -271,11 +365,18 @@
     // Fresh load, same reason as confirmNameDialog (MOR-6204).
     const next = loadMemoryChannels();
     // The old number wins; a channel saved since took it → the first gap.
-    const channel = next.has(deleted.channel) ? lowestFreeChannel(next) : deleted.channel;
-    if (channel === null) return;
+    const damaged = damagedMemoryChannels();
+    const channel = next.has(deleted.channel) || damaged.has(deleted.channel)
+      ? lowestFreeChannel(next, damaged) : deleted.channel;
+    if (channel === null) {
+      writeNotice = t('core.memory.window.saveDisabledFull');
+      return;
+    }
     next.set(channel, deleted.entry);
-    persistMemoryChannels(next);
-    localChannels = next;
+    if (!saveLocal(next)) {
+      writeNotice = t('core.memory.window.localSaveFailed');
+      return;
+    }
     lastDeleted = null;
   }
 
@@ -305,7 +406,10 @@
     }
     mountRefreshPending = false;
   });
-  onDestroy(() => radio?.book.pause());
+  onDestroy(() => {
+    radio?.book.pause();
+    releaseFailureClaim?.();
+  });
 
   let radioRows = $derived(
     radio?.readable
@@ -375,6 +479,12 @@
       : radioActions?.blockedReason ? t(radioActions.blockedReason) : undefined,
   );
 
+  /** MOR-6388: why the shown place cannot tune; every tune path reads this. */
+  let tuneBlockedReason = $derived(
+    place === 'radio' ? radioDisabledReason
+      : local.tuneBlockedReason ? t(local.tuneBlockedReason) : undefined,
+  );
+
   // MOR-6204: a view-only list (a lost connection, or a profile that cannot
   // recall) never pairs "click to tune" with "read only" in the footer —
   // the tune hints only show when a click can actually tune.
@@ -382,12 +492,21 @@
     place === 'radio' && radio !== null && book?.status === 'ready' && (!book.recall || !radio.live),
   );
   let tuneHints = $derived(
-    place !== 'radio'
-      || (radio !== null && radioDisabledReason === undefined && (book === undefined || book.status !== 'ready' || book.recall)),
+    tuneBlockedReason === undefined && (place !== 'radio'
+      || radio !== null && (book === undefined || book.status !== 'ready' || book.recall)),
   );
 
+  // MOR-6318: on a band-addressed radio (IC-9700) the groups ARE its bands.
+  let groupsAreBands = $derived(place === 'radio' && radio?.book.addressing === 'band_channel');
+  let groupHeading = $derived(
+    groupsAreBands ? t('core.memory.window.column.band') : t('core.memory.window.column.group'),
+  );
+  let groupsHeading = $derived(groupsAreBands ? t('core.memory.window.bands') : t('core.memory.window.groups'));
+
   function groupLabel(group: number): string {
-    return t('core.memory.window.groupLabel', { number: group });
+    return groupsAreBands
+      ? t('core.memory.window.bandLabel', { number: group })
+      : t('core.memory.window.groupLabel', { number: group });
   }
 
   function switchPlace(next: Place): void {
@@ -398,6 +517,7 @@
     storeDialog = null;
     clearDialog = null;
     writeNotice = null;
+    tuneNotice = null;
   }
 
   function handleSort(column: MemoryColumnId): void {
@@ -415,18 +535,32 @@
     if (groupFilter !== 'all') radio?.book.prioritize(groupFilter);
   }
 
+  /** MOR-6388: why the last tune request sent nothing; null once one is sent. */
+  let tuneNotice = $state<string | null>(null);
+  $effect(() => {
+    void tuneBlockedReason; // the reason came, went or changed: the old notice is out of date
+    tuneNotice = null;
+  });
+
+  /** Every tune request of the window ends here: sent, or said why not. */
+  function requestTune(slot: string, send: () => boolean): boolean {
+    const sent = tuneBlockedReason === undefined && send();
+    tuneNotice = sent ? null : tuneBlockedReason ?? t('core.memory.window.tuneNotSent', { slot });
+    return sent;
+  }
+
   function tune(row: MemoryRow): void {
     if (!row.tunable) return;
     if (place === 'radio') {
-      // A view-only book (its connection lost) never recalls.
-      if (radio?.live && radioDisabledReason === undefined) radio.onTune(row.group, row.channel);
-    } else if (row.frequencyHz !== null) {
-      local.onTune(row.frequencyHz, row.mode);
+      requestTune(slotLabel(row.group, row.channel), () => radio?.onTune(row.group, row.channel) ?? false);
+    } else {
+      requestTune(slotLabel(null, row.channel),
+        () => row.frequencyHz !== null && local.onTune(row.frequencyHz, row.mode));
     }
   }
 
   function tuneNumber(channel: number): boolean {
-    return radio?.live === true && radioDisabledReason === undefined && radio.onTuneNumber(channel);
+    return requestTune(slotLabel(null, channel), () => radio?.onTuneNumber(channel) ?? false);
   }
 
   // ── MOR-6205: Store into the radio / Clear a channel ──
@@ -504,6 +638,11 @@
   /** The last write's plain-words outcome (working, then the verdict). */
   let writeNotice = $state<string | null>(null);
   let writeSequence = 0;
+  /**
+   * MOR-6205: the slot of a Store that did not land. The next Store dialog
+   * opens on it, so the operator does not pick the group and channel again.
+   */
+  let retrySlot = $state<{ group: number | null; channel: number } | null>(null);
 
   /** `Group 0 · 05` on a grouped radio, `05` elsewhere. */
   function slotLabel(group: number | null, channel: number): string {
@@ -560,10 +699,13 @@
 
   function openStoreDialog(): void {
     if (!showStore || storeDisabledReason || storeReading === null || storeSpan === null) return;
-    const group = storeDefaultGroup;
+    // A group chosen in the rail since then wins over the kept slot.
+    const kept = retrySlot !== null && (groupFilter === 'all' || retrySlot.group === null
+      || retrySlot.group === groupFilter) ? retrySlot : null;
+    const group = kept !== null ? kept.group : storeDefaultGroup;
     storeDialog = {
       group,
-      channel: suggestedChannel(group, storeSpan),
+      channel: kept !== null ? kept.channel : suggestedChannel(group, storeSpan),
       snapshot: { ...storeReading },
       confirm: null,
     };
@@ -657,6 +799,14 @@
     }
     storeProbing = false;
     if (storeDialog !== dialog) return; // closed or re-picked while the read ran
+    if (storeAuthorityReason !== undefined) {
+      // MOR-6318: the radio dropped while the read ran — say why nothing was
+      // sent instead of asking a question the transport would refuse later.
+      storeDialog = null;
+      retrySlot = { group: dialog.group, channel: dialog.channel };
+      writeNotice = storeAuthorityReason;
+      return;
+    }
     if (!failed && probed !== null) {
       const status = slotStatus(probed);
       if (status === 'empty') {
@@ -704,7 +854,7 @@
       channel: dialog.channel,
       frequencyHz: dialog.snapshot.frequencyHz,
       mode: dialog.snapshot.mode,
-    }), slot, 'store');
+    }), slot, 'store', dialog);
   }
 
   function openClearRow(row: MemoryRow): void {
@@ -752,22 +902,97 @@
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
-    await showWriteResult(send({ group: dialog.group, channel: dialog.channel }), slot, 'clear');
+    await showWriteResult(send({ group: dialog.group, channel: dialog.channel }), slot, 'clear', dialog);
   }
+
+  /**
+   * MOR-6318: while this window waits for its own write it shows the
+   * failure itself, so the general error notice stays away. A closed window
+   * (or a newer write) gives the claim back and the general notice appears.
+   */
+  let releaseFailureClaim: (() => void) | null = null;
 
   async function showWriteResult(
     pending: Promise<RadioMemoryResult>, slot: string, action: 'store' | 'clear',
+    target: { group: number | null; channel: number },
   ): Promise<void> {
+    const { group, channel } = target;
+    const command = action === 'store' ? 'memory_write' : 'memory_clear';
+    // Once this window has said "no answer in time", only the server's own
+    // timeout says nothing new; a definite refusal must still be seen.
+    let timedOut = false;
+    releaseFailureClaim?.();
+    const release = claimCommandFailure((failure) =>
+      failure.name === command && failure.params.channel === channel
+        && (failure.params.group ?? null) === group
+        && (!timedOut || failure.code === 'command_timeout'));
+    releaseFailureClaim = release;
     const sequence = ++writeSequence;
     const key = radioKey;
     const identity = radioIdentity;
     const current = () => sequence === writeSequence && key === radioKey && identity === radioIdentity;
-    const result = await pending;
-    if (!current()) return;
-    applyWriteResult(result, slot, action);
-    if (result.confirmation) {
-      const confirmed = await result.confirmation;
-      if (confirmed && current()) applyWriteResult(confirmed, slot, action);
+    try {
+      const result = await pending;
+      timedOut = result.outcome === 'timed-out';
+      if (!current()) return;
+      applyWriteResult(result, slot, action);
+      if (action === 'store') {
+        retrySlot = result.outcome === 'stored' || result.outcome === 'sent' ? null : { group, channel };
+      }
+      if (result.confirmation) {
+        const confirmed = await result.confirmation;
+        if (confirmed && current()) {
+          applyWriteResult(confirmed, slot, action);
+          if (action === 'store') retrySlot = null;
+        }
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** The refusals the command layer already words from the catalogue. */
+  const LOCAL_REFUSALS = [
+    'core.memory.window.connectionLost',
+    'core.memory.window.receiverUnknown',
+    'core.memory.window.storeReadingUnknown',
+    'core.memory.window.writeStale',
+  ] as const;
+
+  /**
+   * MOR-6318: a refusal in the user's language. The server's and the
+   * transport's own text is English and technical: it goes to the log, the
+   * window words the stable error code.
+   */
+  function refusalText(result: RadioMemoryResult, slot: string, action: 'store' | 'clear'): string {
+    const { errorCode, message } = result;
+    if (errorCode === undefined && LOCAL_REFUSALS.some((key) => t(key) === message)) return message!;
+    console.warn(`[memory] ${action} ${slot} refused (${errorCode ?? 'no code'}): ${message ?? ''}`);
+    switch (errorCode) {
+      case 'memory_store_refused_restored':
+      case 'memory_store_refused':
+      case 'memory_store_refused_left_on_target': {
+        // Memory mode is the measured cause, but not after Core itself
+        // switched the radio to the VFO.
+        const refused = lastCommandedSource === 'vfo'
+          ? t('core.memory.window.storeRefused') : t('core.memory.window.storeRefusedMemoryMode');
+        return errorCode === 'memory_store_refused_left_on_target'
+          ? `${refused} ${t('core.memory.window.storeLeftOnTarget', { slot })}` : refused;
+      }
+      case 'radio_nak':
+        return action === 'store'
+          ? t('core.memory.window.storeRefused') : t('core.memory.window.clearRefused', { slot });
+      case 'unsupported_command':
+      case 'memory_write_unverified':
+        return t('core.memory.window.writeUnsupported');
+      case undefined:
+        return t('core.memory.window.writeNotReady', { slot });
+      default: {
+        if (action === 'clear') return t('core.memory.window.clearFailed', { slot });
+        const failed = t('core.memory.window.storeFailed', { slot });
+        // A band-addressed radio stores only into the band it is on.
+        return groupsAreBands ? `${failed} ${t('core.memory.window.storeOtherBand')}` : failed;
+      }
     }
   }
 
@@ -801,17 +1026,7 @@
       case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused':
-        if (
-          action === 'store' &&
-          (result.errorCode === 'memory_store_refused_restored' ||
-            result.errorCode === 'memory_store_refused')
-        ) {
-          writeNotice = t('core.memory.window.storeRefusedMemoryMode');
-        } else if (action === 'store' && result.errorCode === 'memory_store_refused_left_on_target') {
-          writeNotice = `${t('core.memory.window.storeRefusedMemoryMode')} ${t('core.memory.window.storeLeftOnTarget', { slot })}`;
-        } else {
-          writeNotice = result.message ?? t('core.memory.window.writeFailed');
-        }
+        writeNotice = refusalText(result, slot, action);
         break;
       case 'timed-out':
         writeNotice = t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot });
@@ -952,7 +1167,7 @@
   const SORT_ARROWS: Record<string, string> = { up: '↑', down: '↓' };
   let sortOptions = $derived<UiSelectOption[]>(
     columns.flatMap((column) => {
-      const label = t(`core.memory.window.column.${column}`);
+      const label = column === 'group' ? groupHeading : t(`core.memory.window.column.${column}`);
       return [
         { value: `+${column}`, label: `${label} ${SORT_ARROWS.up}` },
         { value: `-${column}`, label: `${label} ${SORT_ARROWS.down}` },
@@ -967,6 +1182,8 @@
   }
 </script>
 
+<svelte:window onstorage={handleStorage} />
+
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
 <section
   class="memory-window"
@@ -979,6 +1196,7 @@
 >
   <header class="mw-header">
     <h1>{t('core.memory.open')}</h1>
+    <MemoryReturn tag={memoryTag} />
     <UiButton icon label={t('common.action.close')} testid="mw-close" onclick={handleClose}>
       {#snippet children()}<span aria-hidden="true" class="mw-cross">×</span>{/snippet}
     </UiButton>
@@ -1011,7 +1229,7 @@
           disabled={!canSave}
           title={saveDisabledReason}
           haspopupDialog
-          expanded={nameDialog?.kind === 'save'}
+          expanded={nameDialogOpen}
           onclick={openSaveDialog}
         >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
       </div>
@@ -1026,6 +1244,9 @@
           placeholder={t('core.memory.window.searchPlaceholder')}
         />
       </div>
+    {/if}
+    {#if !numberGrid}
+      <MemoryCsvButtons canImport={place === 'local'} canExport={shownStored > 0} bind:open={csvDialog} />
     {/if}
     {#if place === 'radio' && showStore}
       <!-- MOR-6205: the current frequency and mode into the radio's chosen
@@ -1062,7 +1283,7 @@
   {#if !numberGrid && hasGroups}
     <div class="mw-filters">
       <UiSelect
-        ariaLabel={t('core.memory.window.column.group')}
+        ariaLabel={groupHeading}
         options={groupOptions}
         value={groupFilter === 'all' ? 'all' : String(groupFilter)}
         onchange={handleGroupSelect}
@@ -1082,8 +1303,13 @@
 
   {#if writeNotice !== null}
     <!-- MOR-6205: the last Store/Clear's plain-words outcome — working,
-         then the read-back verdict. Never silence, success or failure. -->
+         then the read-back verdict. Never silence, success or failure. The
+         local list's failed changes are said here too (MOR-6318). -->
     <p class="mw-write-notice" role="status" data-testid="mw-write-notice">{writeNotice}</p>
+  {/if}
+
+  {#if tuneNotice !== null}
+    <p class="mw-write-notice" role="status" data-testid="mw-tune-notice">{tuneNotice}</p>
   {/if}
 
   {#if numberGrid && radio?.numberSelect}
@@ -1097,27 +1323,27 @@
   {:else}
     <div class="mw-layout">
       {#if hasGroups || place === 'radio'}
-        <nav class="mw-rail" aria-label={t('core.memory.window.groups')}>
+        <nav class="mw-rail" aria-label={groupsHeading}>
           <button
             type="button"
             class="ui-focus-ring"
             class:is-chosen={groupFilter === 'all'}
             data-testid="mw-group-all"
-            title={t('core.memory.window.showAllTooltip')}
+            title={groupsAreBands ? t('core.memory.window.showAllBandsTooltip') : t('core.memory.window.showAllTooltip')}
             onclick={() => handleGroupSelect('all')}
           >
             {t('core.memory.window.allChannels')}
             <small>{storedTotal}</small>
           </button>
           {#if groupList.length > 0}
-            <h2>{t('core.memory.window.groups')}</h2>
+            <h2>{groupsHeading}</h2>
             {#each groupList as group (group)}
               <button
                 type="button"
                 class="ui-focus-ring"
                 class:is-chosen={groupFilter === group}
                 data-testid="mw-group-{group}"
-                title={t('core.memory.window.showGroupTooltip', { number: group })}
+                title={groupsAreBands ? t('core.memory.window.showBandTooltip', { number: group }) : t('core.memory.window.showGroupTooltip', { number: group })}
                 onclick={() => handleGroupSelect(String(group))}
               >
                 {groupLabel(group)}
@@ -1172,7 +1398,7 @@
                     disabled={!canSave}
                     title={saveDisabledReason}
                     haspopupDialog
-                    expanded={nameDialog?.kind === 'save'}
+                    expanded={nameDialogOpen}
                     onclick={openSaveDialog}
                   >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
                 {/if}
@@ -1188,10 +1414,11 @@
               {dir}
               {rxKey}
               {groupLabel}
+              {groupHeading}
               onSort={handleSort}
               onTune={tune}
-              tuneDisabledReason={place === 'radio' ? radioDisabledReason : undefined}
-              onRename={place === 'local' ? openRenameDialog : undefined}
+              tuneDisabledReason={tuneBlockedReason}
+              onEdit={place === 'local' ? openLocalEdit : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
               onClear={showClearRow ? openClearRow : undefined}
               clearDisabledReason={showClearRow ? radioDisabledReason : undefined}
@@ -1227,6 +1454,14 @@
         </UiButton>
       </span>
     {/if}
+    {#if localUndo}
+      <span class="mw-undo" role="status" data-testid="mw-edited">
+        {t('core.memory.edit.done', { slot: localSlot(localUndo.channel) })}
+        <UiButton testid="mw-undo-edit" onclick={() => void undoLocalEdit()}>
+          {#snippet children()}{t('core.memory.window.undo')}{/snippet}
+        </UiButton>
+      </span>
+    {/if}
     {#if tuneHints}
       <span class="mw-hint mw-hint-click">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
@@ -1256,9 +1491,8 @@
   </footer>
 </section>
 
-<!-- MOR-6204: the name dialog of the local place — "Save frequency" and
-     rename share it (name field, Cancel, Save; Esc and the cross close). It
-     lives OUTSIDE the window section: the window's own keyboard map (Enter
+<!-- MOR-6204: the name dialog of the local place — "Save frequency"
+     (name field, Cancel, Save; Esc and the cross close). It lives OUTSIDE the window section: the window's own keyboard map (Enter
      tunes, typing searches) must never see the field's keys, and the global
      radio shortcuts already ignore a focused input. The frequency/mode it
      stores sits beside the title — the entry itself carries no number or
@@ -1267,18 +1501,13 @@
      from wherever the window is mounted otherwise). -->
 <div class="mw-dialog-host">
 <UiDialog
-  open={nameDialog !== null}
-  title={nameDialog?.kind === 'rename'
-    ? t('core.memory.window.renameTitle')
-    : t('core.memory.window.saveFrequency')}
+  open={nameDialogOpen}
+  title={t('core.memory.window.saveFrequency')}
   onClose={closeNameDialog}
 >
   {#snippet meta()}
-    {#if nameDialog?.kind === 'save' && vfo !== null && Number.isFinite(vfo.frequencyHz)}
+    {#if vfo !== null && Number.isFinite(vfo.frequencyHz)}
       {formatFrequencyText(vfo.frequencyHz)} {vfo.mode}
-    {:else if nameDialog?.kind === 'rename'}
-      {@const entry = localChannels.get(nameDialog.channel)}
-      {#if entry}{formatFrequencyText(entry.freq)} {entry.mode}{/if}
     {/if}
   {/snippet}
   {#snippet children()}
@@ -1289,6 +1518,9 @@
         clearable
         label={t('core.memory.window.column.name')}
       />
+      {#if nameError !== null}
+        <p class="mw-ask" role="alert" data-testid="mw-name-error">{nameError}</p>
+      {/if}
     </div>
   {/snippet}
   {#snippet footer()}
@@ -1298,11 +1530,36 @@
     <UiButton
       variant="primary"
       testid="mw-name-save"
-      disabled={nameDialog?.kind === 'rename' && nameDraft.trim() === ''}
       onclick={confirmNameDialog}
     >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
+</div>
+
+{#if localEdit !== null}
+  {@const edit = localEdit}
+  <MemoryEditDialog
+    entry={localEntryDto(edit.channel, edit.entry)}
+    revision={localRevision(edit.entry)}
+    editable={LOCAL_EDITABLE}
+    modes={local.modes ?? []}
+    slotText={localSlot(edit.channel)}
+    saveLabel={t('common.action.save')}
+    send={sendLocal}
+    onDone={(answer) => finishLocalEdit(edit.channel, answer)}
+    onClose={() => { localEdit = null; }}
+  />
+{/if}
+
+<div class="mw-dialog-host">
+  <MemoryCsvDialogs
+    bind:open={csvDialog}
+    shown={visible}
+    entries={place === 'radio' ? (radio?.book.entries ?? []) : null}
+    radioName={place === 'radio' ? (radio?.name ?? null) : null}
+    partial={place === 'radio' && (book?.status !== 'ready' || book.partial)}
+    onImported={(channels) => { localChannels = channels; }}
+  />
 </div>
 
 <!-- MOR-6205: Store into the radio — the group and channel the write goes
@@ -1330,7 +1587,7 @@
         <div class="mw-pick">
           {#if storeDialog.group !== null && storeGroupOptions.length > 1}
             <UiSelect
-              label={t('core.memory.window.column.group')}
+              label={groupHeading}
               options={storeGroupOptions}
               value={String(storeDialog.group)}
               testid="mw-store-group"

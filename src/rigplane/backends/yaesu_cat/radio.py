@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
 
@@ -40,6 +41,7 @@ from ...exceptions import (
     CommandNotSupportedError,
     CommandRejectedError,
     ModeReadbackError,
+    VfoNotRestoredError,
 )
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...profiles.control_domain import (
@@ -233,6 +235,21 @@ class TuningStateReading:
     memory_channel_name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _VfoBeforeMemory:
+    """MAIN's VFO settings read just before a command entered memory mode.
+
+    ``None`` marks a setting the radio did not report then. Without a
+    frequency or mode the return says it could not put them back.
+    """
+
+    freq: int | None = None
+    mode: str | None = None
+    sql_type: int | None = None
+    tone_index: int | None = None
+    shift: int | None = None
+
+
 class CatReadParseError(CatParseError):
     """A parse error with the actual CAT command that got the bad reply."""
 
@@ -358,6 +375,8 @@ class YaesuCatRadio:
         # poll).
         self._tuning_tag_channel: str | None = None
         self._tuning_tag_name: str | None = None
+        # MOR-6430: what the VFO held when a command took it to a memory.
+        self._vfo_before_memory: _VfoBeforeMemory | None = None
         self._mode_write_evidence = ModeWriteEvidence(self.profile.radio_owned_modes)
         self._audio_bus: AudioBus | None = None
         self._audio_session: AudioSession | None = None
@@ -626,6 +645,7 @@ class YaesuCatRadio:
 
     def _advance_identity_generation(self) -> None:
         self._identity_generation += 1
+        self._vfo_before_memory = None
         self._invalidate_usb_tree()
 
     def _invalidate_usb_tree(self) -> None:
@@ -1975,6 +1995,8 @@ class YaesuCatRadio:
         status = await self._query("get_if_status")
         code = str(status["vfo"])
         if code == "0":
+            # Back in VFO mode, by whatever way: nothing is owed to it.
+            self._vfo_before_memory = None
             self._tuning_tag_channel = None
             self._tuning_tag_name = None
             return TuningStateReading(tuning_source=TuningSourceState.VFO.value)
@@ -5272,7 +5294,122 @@ class YaesuCatRadio:
         async with memory_slot_operation(self):
             await self._select_tuning_source(source)
 
+    def _restores_vfo_itself(self) -> bool:
+        memory = self.profile.memory
+        return memory is None or memory.return_restores_vfo
+
+    async def _read_vfo_before_memory(self) -> _VfoBeforeMemory | None:
+        """Read what a later return must put back (MOR-6430).
+
+        A radio already in memory mode keeps what was read when it entered:
+        its VFO is not what it reports now.
+        """
+        if self._restores_vfo_itself():
+            return None
+
+        async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
+            try:
+                return await read()
+            except (CommandError, CatTransportError, CatParseError):
+                return None
+
+        # A failed read here must not cost the operator the recall itself.
+        try:
+            if str((await self._query("get_if_status"))["vfo"]) != "0":
+                return self._vfo_before_memory
+            freq = await self.read_freq()
+            mode, _ = await self.read_mode(require_assigned=True)
+        except (CatTransportError, CatParseError) as exc:
+            logger.warning(
+                "%s: the VFO could not be read before a memory recall: %s",
+                self.model,
+                exc,
+            )
+            return self._vfo_before_memory or _VfoBeforeMemory()
+        return _VfoBeforeMemory(
+            freq=freq,
+            mode=mode,
+            sql_type=await optional(self.read_sql_type),
+            tone_index=await optional(self.read_ctcss_tone_index),
+            shift=await optional(self.read_repeater_shift),
+        )
+
+    async def _restore_vfo_before_memory(self, saved: _VfoBeforeMemory) -> None:
+        """Put the VFO back after a return that kept the memory's settings.
+
+        Every setting is attempted. Shift, tone and tone squelch are written
+        only where they differ, so a radio that refuses them in the current
+        mode is not asked without need.
+        """
+
+        async def write_if_changed(
+            read: Callable[[], Awaitable[int]],
+            write: Callable[[int], Awaitable[None]],
+            wanted: int,
+        ) -> None:
+            if await read() != wanted:
+                await write(wanted)
+
+        async def write_tone(index: int) -> None:
+            await self._write("set_ctcss_tone", receiver=0, code=index)
+
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        failed: list[str] = []
+        if saved.freq is None:
+            failed.append("frequency")
+        else:
+            steps.append(("frequency", partial(self.set_freq, saved.freq)))
+        if saved.mode is None:
+            failed.append("mode")
+        else:
+            steps.append(("mode", partial(self.set_mode, saved.mode)))
+        for label, read, write, wanted in (
+            (
+                "repeater shift",
+                self.read_repeater_shift,
+                self.set_repeater_shift,
+                saved.shift,
+            ),
+            ("tone", self.read_ctcss_tone_index, write_tone, saved.tone_index),
+            ("tone squelch", self.read_sql_type, self.set_sql_type, saved.sql_type),
+        ):
+            if wanted is not None:
+                steps.append((label, partial(write_if_changed, read, write, wanted)))
+        for label, step in steps:
+            try:
+                await step()
+            except (CommandError, CatTransportError, CatParseError) as exc:
+                logger.warning(
+                    "%s: %s not restored on return to VFO: %s", self.model, label, exc
+                )
+                failed.append(label)
+        if failed:
+            raise VfoNotRestoredError(
+                "The radio is back on the VFO, but these settings were not "
+                f"restored: {', '.join(failed)}"
+            )
+
     async def _select_tuning_source(
+        self, source: TuningSource, *, chan: str | None = None
+    ) -> None:
+        if source is TuningSource.MEMORY:
+            saved = await self._read_vfo_before_memory()
+            await self._switch_tuning_source(source, chan=chan)
+            self._vfo_before_memory = saved
+            return
+        restore = self._vfo_before_memory
+        if (
+            restore is not None
+            and str((await self._query("get_if_status"))["vfo"]) != "1"
+        ):
+            # The memory was left at the radio: its VFO is the operator's.
+            restore = None
+        await self._switch_tuning_source(source)
+        self._vfo_before_memory = None
+        if restore is not None:
+            await self._restore_vfo_before_memory(restore)
+
+    async def _switch_tuning_source(
         self, source: TuningSource, *, chan: str | None = None
     ) -> None:
         command = (
