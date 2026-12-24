@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
-from typing import Literal
+from typing import Literal, TypedDict
 
 from rigplane.core.env_config import get_audio_sample_rate
 
@@ -41,6 +41,7 @@ __all__ = [
     "MEMORY_WRITE_ENCODINGS",
     "MEMORY_WRITE_CLEAR_FORMS",
     "BandStackRegister",
+    "MeterCalibrationPoint",
 ]
 
 # Fixed header size: 4 (len) + 2 (type) + 2 (seq) + 4 (sentid) + 4 (rcvdid) = 16 bytes
@@ -958,3 +959,11 @@ class BandStackRegister:
     frequency_hz: int
     mode: int
     filter: int
+
+
+class MeterCalibrationPoint(TypedDict):
+    """One calibration point for a meter (from TOML ``[[meters.*.calibration]]``)."""
+
+    raw: int
+    actual: float
+    label: str
