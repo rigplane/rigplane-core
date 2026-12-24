@@ -603,7 +603,11 @@ class _HttpCommandCollector:
 def _command_error_code(exc: BaseException) -> str:
     if isinstance(
         exc,
-        (MemoryStoreRejectedError, MemoryWriteUnverifiedError, ReceiverNotSelectedError),
+        (
+            MemoryStoreRejectedError,
+            MemoryWriteUnverifiedError,
+            ReceiverNotSelectedError,
+        ),
     ):
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):

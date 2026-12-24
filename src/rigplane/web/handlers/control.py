@@ -1871,7 +1871,11 @@ class ControlHandler:
             error = "command_cancelled"
         elif isinstance(
             exc,
-            (MemoryStoreRejectedError, MemoryWriteUnverifiedError, ReceiverNotSelectedError),
+            (
+                MemoryStoreRejectedError,
+                MemoryWriteUnverifiedError,
+                ReceiverNotSelectedError,
+            ),
         ):
             error = exc.reason_code
         elif isinstance(exc, CommandUnsupportedError):

@@ -700,7 +700,9 @@ async def recall_web(
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("recall_model", ["IC-7300"])
-async def test_addressed_store_nak_reaches_web_client(recall_web, protocol: str) -> None:
+async def test_addressed_store_nak_reaches_web_client(
+    recall_web, protocol: str
+) -> None:
     web, transport, _entries, consumer = recall_web
     _ack_each(transport, 1, 0x94)
     transport.queue_response_on_send(2, _answer(_NAK, 0x94))

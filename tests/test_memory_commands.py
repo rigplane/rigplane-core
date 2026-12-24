@@ -415,6 +415,9 @@ class TestIcomRadioMemoryMethods:
         # the instance — bind it like the exercised ``set_memory_mode``,
         # or the mock's own child mock stands in and cannot be awaited.
         radio._expect_memory_ack = IcomRadio._expect_memory_ack.__get__(radio)
+        radio._memory_slot_select_frames = IcomRadio._memory_slot_select_frames.__get__(
+            radio
+        )
         radio._send_fire_and_forget = AsyncMock()
         radio._send_civ_expect = AsyncMock(
             return_value=CivFrame(0xE0, RADIO_ADDR, 0xFB, None, b"", 0x00)

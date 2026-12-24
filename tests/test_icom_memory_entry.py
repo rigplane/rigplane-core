@@ -413,7 +413,9 @@ def test_one_copy_channel_layout_rejects_split() -> None:
     )
     reply = _IC7300_STORED[:2] + b"\x10" + _IC7300_STORED[3:17] + _IC7300_STORED[31:]
     with pytest.raises(ValueError, match="unknown select/split byte 10"):
-        parse_memory_layout_entry(reply, memory, data_mode_count=_IC7300.data_mode_count)
+        parse_memory_layout_entry(
+            reply, memory, data_mode_count=_IC7300.data_mode_count
+        )
 
 
 def test_band_write_layout_rejects_split_even_with_two_copies() -> None:

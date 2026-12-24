@@ -6321,8 +6321,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             for frame in self._memory_slot_select_frames(memory, group, channel):
                 if generation != self._state_store.provider_generation:
                     return False
-                await self._expect_memory_ack(frame, f"memory restore {group}/{channel}")
-        except (CommandError, ConnectionError, TimeoutError, asyncio.TimeoutError, OSError):
+                await self._expect_memory_ack(
+                    frame, f"memory restore {group}/{channel}"
+                )
+        except (
+            CommandError,
+            ConnectionError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+        ):
             return False
         return generation == self._state_store.provider_generation
 
@@ -6410,7 +6418,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     f"{self._profile.model} cannot address a memory group over CI-V"
                 )
             if memory.addressing == "channel" and group != memory.first_group:
-                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+                raise ValueError(
+                    f"memory group must be {memory.first_group}, got {group}"
+                )
         frames = self._memory_slot_select_frames(memory, group, channel)
         write = self._commands.build_memory_write(to_addr=self._radio_addr)
         address = f"{group}/{channel}" if group is not None else str(channel)
