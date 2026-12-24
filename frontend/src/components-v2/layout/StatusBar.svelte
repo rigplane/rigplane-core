@@ -895,7 +895,7 @@
   .np-live {
     font-size: 8px;
     font-weight: 700;
-    color: #4ade80;
+    color: var(--v2-accent-green);
     background: rgba(74, 222, 128, 0.15);
     padding: 1px 4px;
     border-radius: 2px;
