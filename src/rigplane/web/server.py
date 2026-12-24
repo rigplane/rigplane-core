@@ -262,6 +262,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    provider_meter_calibrations,
     provider_mode_catalog,
     provider_preamp_values,
     provider_state_vfo_scheme,
@@ -5670,13 +5671,10 @@ class WebServer:
             if result:
                 return result
         # MOR-6177: a provider-owned backend may publish its protocol's
-        # scale geometry (the isinstance guard keeps test doubles out).
-        provider_mc = (
-            getattr(self._radio, "provider_meter_calibrations", None)
-            if self._radio
-            else None
-        )
-        if isinstance(provider_mc, dict) and provider_mc:
+        # scale geometry through the typed contract (MOR-6232's preamp
+        # twin); anything else falls through to the profile below.
+        provider_mc = provider_meter_calibrations(self._radio) if self._radio else None
+        if provider_mc:
             result["meterCalibrations"] = provider_mc
             return result
         # Fallback to profile. A provider-owned backend (external rigctld,

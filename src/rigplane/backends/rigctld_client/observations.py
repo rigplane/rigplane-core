@@ -286,11 +286,13 @@ def build_external_rigctld_acquisition_profile(
                 _level_capability(_SWR_METER, listed=level_support.swr, level="SWR"),
                 _level_capability(
                     _POWER_LEVEL,
-                    listed=level_support.rfpower_get,
+                    # MOR-181: a control exists only when the daemon
+                    # lists both reading and setting it -- a get-only
+                    # RFPOWER publishes no powerLevel, so the web UI
+                    # offers no slider whose write would fail.
+                    listed=level_support.rfpower_get and level_support.rfpower_set,
                     level="RFPOWER",
-                    supported_controls=(
-                        ("set_rf_power",) if level_support.rfpower_set else ()
-                    ),
+                    supported_controls=("set_rf_power",),
                 ),
             )
         )

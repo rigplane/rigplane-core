@@ -1534,6 +1534,29 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
+    """``set_rf_power`` is refused at admission when the set level is unlisted.
+
+    MOR-6177: the ``PowerControlCapable`` structural check passes for an
+    external rigctld radio whose daemon never listed the set level (its
+    methods all exist), so the daemon's own statement --
+    ``supports_command("set_rf_power")`` -- decides. The write never
+    reaches the queue.
+    """
+    queue = _QueueRecorder()
+    radio = _capable_radio()
+    radio.supports_command = MagicMock(
+        side_effect=lambda command, **kwargs: command != "set_rf_power"
+    )
+    handler = _control_handler(radio=radio, server=SimpleNamespace(command_queue=queue))
+
+    with pytest.raises(ValueError, match="not supported"):
+        await handler._enqueue_command("set_rf_power", {"level": 0.5})
+
+    assert queue.items == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("native_power_unit", "max_watts", "expected_power"),
     [

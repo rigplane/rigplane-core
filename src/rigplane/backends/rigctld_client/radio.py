@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
     from ...core.command_service import CommandService
     from ...core.state_acquisition_policy import RadioAcquisitionProfile
+    from ...profiles import MeterCalibrationPoint
     from .observations import RigctldClientObservationAdapter
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,7 @@ _FILTER_NUMBER_MAX = 3
 #: MOR-6177: Hamlib's ``STRENGTH`` unit is dB relative to S9, 6 dB per
 #: S-unit -- the same table serves every Hamlib radio. ``raw`` is display
 #: geometry only; the state value is already the ``actual`` dB.
-_HAMLIB_S_METER_CALIBRATION = [
+_HAMLIB_S_METER_CALIBRATION: list[MeterCalibrationPoint] = [
     *(
         {"raw": 6 * unit, "actual": float(6 * unit - 54), "label": f"S{unit}"}
         for unit in range(10)
@@ -124,7 +125,7 @@ _HAMLIB_S_METER_CALIBRATION = [
 
 #: MOR-6177: SWR scale geometry for a meter that already answers a true
 #: ratio. The knots only set the bar's span and its top label.
-_HAMLIB_SWR_CALIBRATION = [
+_HAMLIB_SWR_CALIBRATION: list[MeterCalibrationPoint] = [
     {"raw": 0, "actual": 1.0, "label": "1.0"},
     {"raw": 64, "actual": 1.5, "label": "1.5"},
     {"raw": 96, "actual": 2.0, "label": "2.0"},
@@ -1206,7 +1207,7 @@ class RigctldClientRadio:
         return self._preamp_db_values
 
     @property
-    def provider_meter_calibrations(self) -> dict[str, list[dict[str, Any]]]:
+    def provider_meter_calibrations(self) -> dict[str, list[MeterCalibrationPoint]]:
         """Scale geometry of the Hamlib value domain (MOR-6177).
 
         ``STRENGTH`` is dB re S9 and ``SWR`` a true ratio for every Hamlib
@@ -1216,11 +1217,21 @@ class RigctldClientRadio:
         support = self._level_support
         if support is None:
             return {}
-        tables: dict[str, list[dict[str, Any]]] = {}
+        tables: dict[str, list[MeterCalibrationPoint]] = {}
         if support.strength:
-            tables["s_meter"] = [dict(point) for point in _HAMLIB_S_METER_CALIBRATION]
+            tables["s_meter"] = [
+                MeterCalibrationPoint(
+                    raw=point["raw"], actual=point["actual"], label=point["label"]
+                )
+                for point in _HAMLIB_S_METER_CALIBRATION
+            ]
         if support.swr:
-            tables["swr"] = [dict(point) for point in _HAMLIB_SWR_CALIBRATION]
+            tables["swr"] = [
+                MeterCalibrationPoint(
+                    raw=point["raw"], actual=point["actual"], label=point["label"]
+                )
+                for point in _HAMLIB_SWR_CALIBRATION
+            ]
         return tables
 
     @property

@@ -3126,6 +3126,16 @@ class ControlHandler:
                         "command set_rf_power is not supported by this radio "
                         "(radio does not implement PowerControlCapable)"
                     )
+                if not radio.supports_command("set_rf_power"):
+                    # MOR-6177: the structural protocol above passes for a
+                    # backend whose daemon never listed the set level (its
+                    # methods all exist) -- the daemon's own statement
+                    # decides, so the write is refused at admission
+                    # instead of failing at execution.
+                    raise ValueError(
+                        "command set_rf_power is not supported by this radio "
+                        "(radio does not list the RFPOWER set level)"
+                    )
                 level = _level_for_power(params["level"], radio)
                 # Tag the unit per radio's wire-level scale. Icom CI-V
                 # backends expose ``native_power_unit = "raw_255"``,

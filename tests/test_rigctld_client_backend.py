@@ -16,7 +16,10 @@ import pytest
 import fake_rigctld
 import rigplane.core.radio_protocol as canonical_radio_protocol
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
-from rigplane.core.radio_protocol import provider_preamp_values
+from rigplane.core.radio_protocol import (
+    provider_meter_calibrations,
+    provider_preamp_values,
+)
 from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.backends.rigctld_client import RigctldClientRadio, RigctldTransport
@@ -2991,6 +2994,56 @@ async def test_powerstat_remains_refused_without_wire_traffic() -> None:
             assert not any("powerstat" in command for command in server.commands_seen)
         finally:
             await radio.disconnect()
+
+
+def test_provider_meter_calibrations_is_the_one_typed_lookup() -> None:
+    """Every radio class answers the lookup; only well-shaped tables do.
+
+    The meter twin of ``provider_preamp_values``: a profile-less Hamlib
+    radio states its scale geometry, while a test double's ``Mock`` or a
+    malformed table resolves to ``None`` instead of reaching
+    ``json.dumps``.
+    """
+    assert "MeterCalibrationCapable" in canonical_radio_protocol.__all__
+    assert (
+        provider_meter_calibrations(RigctldClientRadio(host="127.0.0.1", port=0)) == {}
+    )
+    assert provider_meter_calibrations(MagicMock()) is None
+    assert provider_meter_calibrations(SimpleNamespace(model="Mystery Rig")) is None
+    assert (
+        provider_meter_calibrations(
+            SimpleNamespace(provider_meter_calibrations=MagicMock())
+        )
+        is None
+    )
+    assert (
+        provider_meter_calibrations(
+            SimpleNamespace(provider_meter_calibrations=[("s_meter", [])])
+        )
+        is None
+    )
+    good = {"s_meter": [{"raw": 0, "actual": -54.0, "label": "S0"}]}
+    assert provider_meter_calibrations(
+        SimpleNamespace(provider_meter_calibrations=good)
+    ) == {"s_meter": [{"raw": 0, "actual": -54.0, "label": "S0"}]}
+    assert (
+        provider_meter_calibrations(
+            SimpleNamespace(
+                provider_meter_calibrations={
+                    "s_meter": [{"raw": True, "actual": -54.0, "label": "S0"}]
+                }
+            )
+        )
+        is None
+    )
+    assert (
+        provider_meter_calibrations(
+            SimpleNamespace(
+                provider_meter_calibrations={"s_meter": [{"raw": 0, "actual": -54.0}]}
+            )
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio

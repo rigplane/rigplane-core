@@ -1930,9 +1930,45 @@ def test_meter_paths_declared_only_with_listed_levels() -> None:
     assert not profile.capability_for(_POWER_METER_PATH).can_poll
     assert profile.capability_for(_SWR_METER_PATH).can_poll
     power_level = profile.capability_for(_POWER_LEVEL_PATH)
-    assert power_level.can_poll
-    # Read-only on this daemon: no set control is offered for it.
+    # MOR-181: a control exists only when the daemon lists both reading
+    # and setting it -- a get-only RFPOWER publishes no powerLevel, so
+    # the web UI offers no slider whose write would fail.
+    assert not power_level.can_poll
     assert power_level.supported_controls == ()
+
+
+@pytest.mark.asyncio
+async def test_read_only_rf_power_publishes_no_power_level() -> None:
+    """A daemon listing RFPOWER in get but not in set publishes nothing.
+
+    MOR-181: the powerLevel control exists only when both directions
+    are listed, so the slow lane neither polls nor publishes the
+    setting. The direct ``l RFPOWER`` read keeps answering the daemon's
+    value -- the daemon lists that direction.
+    """
+    state = FakeRigctldState(
+        dump_state_get_level=hex((1 << 12) | (1 << 30)),
+        dump_state_set_level="0x0",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.supports_command("get_rf_power")
+            assert not radio.supports_command("set_rf_power")
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            assert await adapter.read_power_level_observations() == ()
+            published: list[Observation] = []
+            poller = radio.create_observation_poller(callback=published.extend)
+            server.commands_seen.clear()
+            await poller._poll_slow()  # noqa: SLF001
+            assert "power_level" not in {
+                observation.path.name for observation in published
+            }
+            assert server.commands_seen == []
+            assert await radio.get_rf_power() == 128
+        finally:
+            await radio.disconnect()
 
 
 @pytest.mark.asyncio
