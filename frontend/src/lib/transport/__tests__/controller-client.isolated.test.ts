@@ -516,10 +516,9 @@ describe('controller protocol v1 client', () => {
     expect(client.active).toBe(true); // the page goes on, sessionless, as today
     const reauth = vi.fn();
     client.onReauth(reauth);
-    // The retried claim runs inside the tick; vi.waitFor advances the fake
-    // timers until it settles (the same pattern the refusal tests above use).
-    await vi.waitFor(() => expect(posts).toBe(2));
-    await vi.waitFor(() => expect(client.session).toBe(true));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(posts).toBe(2);
+    expect(client.session).toBe(true);
     expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
     expect(client.protocols()).toEqual([`rigplane-controller-v1.${key}`]);
     // The channels that opened sessionless re-attach with the fresh key.
@@ -548,10 +547,12 @@ describe('controller protocol v1 client', () => {
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
     await client.prepare();
-    await vi.waitFor(() => expect(posts).toBe(3));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(posts).toBe(3);
     expect(client.session).toBe(false);
     expect(client.active).toBe(true); // still no refusal, no delay for the user
-    await vi.waitFor(() => expect(client.session).toBe(true));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(client.session).toBe(true);
     expect(posts).toBe(4);
     expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
     await client.release();
@@ -586,8 +587,8 @@ describe('controller protocol v1 client', () => {
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
     await client.prepare();
-    await vi.waitFor(() =>
-      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3);
     await client.release();
     await vi.advanceTimersByTimeAsync(20000);
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3);
@@ -616,7 +617,8 @@ describe('controller protocol v1 client', () => {
     // A lock taken while sessionless goes out without a token, as today.
     await expect(managed.command('transmit_on')).resolves.toBe('accepted');
     expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('X-RigPlane-Controller')).toBeNull();
-    await vi.waitFor(() => expect(controllerClient.session).toBe(true));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(controllerClient.session).toBe(true);
     // A lock taken after the late session carries its token from then on.
     await expect(managed.command('transmit_on')).resolves.toBe('accepted');
     expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('X-RigPlane-Controller')).toBe(key);
