@@ -203,7 +203,7 @@ describe('TxAuxFiniteHost external leases', () => {
     const vox = target.querySelector<HTMLButtonElement>('[data-testid="external-VOX"]')!;
     expect(atu.ariaPressed).toBe('true');
     expect(atu.getAttribute('aria-label')).toBe('ATU');
-    expect(atu.title.split('\n')[1]).toBe('ATU: tuning');
+    expect(atu.title).toBe('ATU: tuning');
     expect(vox.disabled).toBe(true);
     expect(vox.hasAttribute('aria-pressed')).toBe(false);
     expect(vox.getAttribute('aria-label')).toBe('VOX');

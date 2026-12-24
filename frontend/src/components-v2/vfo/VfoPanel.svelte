@@ -9,6 +9,7 @@
   import FrequencyDisplayInteractive from '../../primitives/frequency/FrequencyDisplayInteractive.svelte';
   import { splitFrequencyToDigits, groupDigitsForDisplay } from '../../primitives/frequency/frequency-tuning';
   import { finiteValue, valueText } from '../../primitives/reading-text';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import type { VfoLayoutProfile } from '../layout/vfo-layout-tokens';
   import type {
@@ -221,7 +222,7 @@
     <button
       type="button" class="panel-header" disabled={onSelectHeader === undefined}
       aria-label={onSelectHeader ? `Select ${receiverLabel}` : undefined}
-      title={headerReason}
+      title={onSelectHeader ? controlTooltip('vfoSelect', headerReason) : headerReason}
       onclick={onSelectHeader}
     >
       <span class="vfo-label">{receiverLabel}</span>
@@ -277,7 +278,7 @@
         data-vfo-slot={choice.slot} data-vfo-active={choice.active}
         data-vfo-active-slot={choice.activeSlot} data-vfo-tx-target={choice.txTarget}
         data-vfo-selected-slot={choice.selectedSlot === true}
-        disabled={choice.disabled} title={choice.reason}
+        disabled={choice.disabled} title={controlTooltip('vfoSelect', choice.reason)}
         aria-describedby={choice.reason ? `${staleId}-choice-${choice.key}` : undefined}
         onclick={() => onSelectSlot?.(choice.key)}
       >
@@ -298,6 +299,7 @@
           data-display-state={frequencyState} class:display-unknown={displayHz === null}
           role={frequencyEntryButton ? 'button' : undefined}
           aria-label={frequencyEntryButton ? `Set frequency — ${receiverLabel}` : undefined}
+          title={frequencyEntryButton ? controlTooltip('frequencyReadout') : undefined}
           tabindex={frequencyEntryButton ? 0 : undefined}
           onclickcapture={handleFrequencyClick}
           onkeydowncapture={handleFrequencyKeydown}

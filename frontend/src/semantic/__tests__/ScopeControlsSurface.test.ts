@@ -802,7 +802,7 @@ describe('handler guards are pinned independently of `disabled` (MOR-1304 F3)', 
     expect(r.el('scope-span')!.title.split('\n')[1]).toBe('SPAN works in CTR');
     const rowKey = r.el('scope-span-ctr')!;
     expect(rowKey.textContent).toBe('CTR');
-    expect(rowKey.title.split('\n')[1]).toBe('SPAN works in CTR');
+    expect(rowKey.title).toBe('Follows your frequency so the span can be changed.');
     expect(rowKey.getAttribute('aria-label')).toBe('Switch to CTR');
     rowKey.click();
     flushSync();

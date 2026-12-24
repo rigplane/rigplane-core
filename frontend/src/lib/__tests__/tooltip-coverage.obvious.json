@@ -3,14 +3,6 @@
     "HardwareButton {preset.name}": {
       "count": 1,
       "reason": "Band preset key: the visible label names the band"
-    },
-    "button HAM": {
-      "count": 1,
-      "reason": "Band tab key: the visible word names the band set"
-    },
-    "button {t('core.band.tab.broadcast')}": {
-      "count": 1,
-      "reason": "Band tab key: the visible word names the band set"
     }
   },
   "../../components-v2/controls/ManagedTotStatusControl.svelte": {
@@ -49,12 +41,6 @@
       "reason": "Plain x close button"
     }
   },
-  "../../components-v2/panels/CwPanel.svelte": {
-    "HardwareButton {choice.label}": {
-      "count": 1,
-      "reason": "Break-in mode key: the visible label names the mode"
-    }
-  },
   "../../components-v2/panels/EssentialsPanel.svelte": {
     "HardwareButton {m}": {
       "count": 1,
@@ -71,16 +57,6 @@
     "button Cancel": {
       "count": 1,
       "reason": "Plain Cancel button with a visible word"
-    }
-  },
-  "../../components-v2/panels/ModePanel.svelte": {
-    "HardwareButton DATA": {
-      "count": 1,
-      "reason": "Data mode toggle: the visible word names the mode"
-    },
-    "HardwareButton {option.label}": {
-      "count": 1,
-      "reason": "Data mode key: the visible label names the mode"
     }
   },
   "../../components-v2/panels/TxPanel.svelte": {

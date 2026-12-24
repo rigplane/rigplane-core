@@ -722,7 +722,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     expect(preamp.requested).toEqual({ kind: 'requested-target', target: 2 });
     const reason = t(DISABLED_REASON_LABEL['mutually-exclusive-control']!);
     const option = target.querySelector<HTMLElement>('[data-testid="external-Preamp-0"]')!;
-    expect(option.title.split('\n')[1]).toBe(reason);
+    expect(option.title).toBe(reason);
     const describedBy = option.getAttribute('aria-describedby')!;
     expect(target.querySelector(`#${describedBy}`)?.textContent).toBe(reason);
   });

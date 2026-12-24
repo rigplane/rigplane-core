@@ -611,10 +611,10 @@ describe('hosted Standard VFO operation instruments', () => {
     const main = q<HTMLButtonElement>('[data-testid="external-Receiver-MAIN"]')!;
     const sub = q<HTMLButtonElement>('[data-testid="external-Receiver-SUB"]')!;
     expect(main.disabled).toBe(false);
-    expect(main.title).not.toContain('\n');
+    expect(main.title).toBe('');
     expect(sub.disabled).toBe(true);
     expect(sub.title.length).toBeGreaterThan(0);
-    expect(document.getElementById(sub.getAttribute('aria-describedby')!)?.textContent).toBe(sub.title.split('\n')[1]);
+    expect(document.getElementById(sub.getAttribute('aria-describedby')!)?.textContent).toBe(sub.title);
     main.click();
     expect(h.mainReceiver).toHaveBeenCalledOnce();
   });
