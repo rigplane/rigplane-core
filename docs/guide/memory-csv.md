@@ -12,7 +12,7 @@ search apply. The window names everything the file cannot carry before you save.
 | Column | From the channel |
 |--------|------------------|
 | `Location` | Channel number |
-| `Name` | Name; one that starts with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula |
+| `Name` | Name; a name or mode that starts with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula |
 | `Frequency` | Receive frequency, MHz |
 | `Duplex` | Blank, `+`, `-` or `split` |
 | `Offset` | Shift in MHz; with `split`, the transmit frequency itself |
