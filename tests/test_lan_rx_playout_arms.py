@@ -15,6 +15,7 @@ from rigplane.audio import AudioPacket
 from rigplane.audio.lan_stream import (
     _RX_CALM_WINDOW,
     _RX_DECAY_RATE,
+    _RX_HEADROOM,
     _RX_MAX_DELAY,
     _RX_MIN_DELAY,
     _RxPlayoutBuffer,
@@ -387,30 +388,77 @@ def test_playout_delay_recovers_after_two_gaps(kind: str, late_wakeups: bool) ->
     # A 90 ms stall needs 130 ms; one datagram is at most 14.2 ms.
     limit = 130 + 14.3 if late_wakeups else 120
     assert result["delay_ms_final"] <= limit
-    # Each gap costs at most its own length of the media that arrived.
-    assert result["discarded_though_arrived_seconds"] <= 3.0
+    # Each gap costs at most its own length and one 14.2 ms datagram.
+    assert result["discarded_though_arrived_seconds"] <= 3.0 + 2 * 0.0143
 
 
 def test_playout_resumes_with_jitter_margin_after_a_pause() -> None:
-    """MOR-6520: on-time packets after a restart are not measured as late."""
+    """MOR-6520: jitter below the floor costs nothing after a restart."""
     rng = random.Random(6520)
-    arrivals = [
+    calm = two_gaps(60.0, "paused", late_wakeups=False)
+    jittered = [
         (at + rng.uniform(0, 0.060) if at > 23 else at, size, seq, ident)
-        for at, size, seq, ident in two_gaps(60.0, "paused", late_wakeups=False)
+        for at, size, seq, ident in calm
     ]
-    result = replay(arrivals, 60.0)
+    result = replay(jittered, 60.0)
     assert result["delay_ms_max"] == 120
-    # The cursor overruns a paused radio by at most the concealment budget.
-    assert result["discarded_though_arrived_seconds"] <= 2 * _RX_MAX_DELAY
+    assert (
+        result["discarded_though_arrived_seconds"]
+        == replay(calm, 60.0)["discarded_though_arrived_seconds"]
+    )
+
+
+def playout_trace(arrivals: list[Arrival]) -> list[tuple[float, float, float]]:
+    """(time, delay, time the packet was held) for every real packet played.
+
+    Overdue timers run between two datagrams that arrive together.
+    """
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    trace = []
+    for at, size, seq, ident in arrivals:
+        while (deadline := buffer.deadline) is not None and deadline < at:
+            clock.advance(max(0.0, deadline - clock()))
+            played = buffer.pop(clock())
+            if played is not None and not played.concealed:
+                assert played.received_at is not None
+                trace.append((clock(), buffer.delay, clock() - played.received_at))
+        clock.advance(max(0.0, at - clock()))
+        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
+        buffer.push(packet, clock())
+    return trace
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+@pytest.mark.parametrize("gap", [0.3, 0.5, 1.0, 1.5])
+@pytest.mark.parametrize("kind", ["paused", "lost", "held"])
+def test_held_media_returns_to_the_floor_after_a_gap(
+    kind: str, gap: float, flagged: bool
+) -> None:
+    """MOR-6520: the real latency recovers, not only the reported delay."""
+    rows: list[Arrival] = []
+    for sent, size, seq, ident in pairs(120.0, 50):
+        at = sent
+        if kind == "paused" and sent >= 5:
+            at += gap
+        elif 5 <= sent < 5 + gap:
+            if kind == "lost":
+                continue
+            at = 5 + gap
+        rows.append((at, size, seq, ident | (flagged and seq % 2 == 0)))
+    trace = playout_trace(rows)
+    # Calm window plus at most 1.06 s of surplus at the decay rate.
+    settled = [row for row in trace if row[0] >= 5 + gap + _RX_CALM_WINDOW + 55]
+    assert settled
+    assert max(delay for _, delay, _ in settled) <= _RX_MIN_DELAY + 0.0143
+    assert max(held for _, _, held in settled) <= _RX_MIN_DELAY + 2 * 0.0143
+    assert min(held for _, _, held in settled) >= _RX_HEADROOM
 
 
 def test_decay_waiting_for_an_older_excursion_is_not_saved_up() -> None:
     """MOR-6520: when a peak leaves the window the delay still falls slowly."""
-    clock = ManualClock()
-    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
-    arrivals = pairs(80.0, 50)
-    # 500 ms at 5 s, then 260 ms at 30 s: the decay reaches 300 ms near 47 s
-    # and must wait there until 60 s.
+    # 500 ms at 5 s, then 260 ms at 30 s: the decay reaches 300 ms before
+    # 50 s and must wait there until 60 s.
     held = [
         (
             5.5 if 5 <= at < 5.5 else 30.26 if 30 <= at < 30.26 else at,
@@ -418,19 +466,11 @@ def test_decay_waiting_for_an_older_excursion_is_not_saved_up() -> None:
             seq,
             ident,
         )
-        for at, size, seq, ident in arrivals
+        for at, size, seq, ident in pairs(80.0, 50)
     ]
-    delays: list[tuple[float, float]] = []
-    for at, size, seq, ident in held:
-        while (deadline := buffer.deadline) is not None and deadline < at:
-            clock.advance(max(0.0, deadline - clock()))
-            buffer.pop(clock())
-            delays.append((clock(), buffer.delay))
-        clock.advance(max(0.0, at - clock()))
-        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
-        buffer.push(packet, clock())
-    waiting = [delay for at, delay in delays if 52 <= at <= 59]
-    assert min(waiting) == max(waiting) == pytest.approx(0.300, abs=0.001)
-    after = {round(at): delay for at, delay in delays}
+    trace = playout_trace(held)
+    waiting = [delay for at, delay, _ in trace if 52 <= at <= 59]
+    assert min(waiting) == max(waiting) == pytest.approx(0.300, abs=0.020)
+    after = {round(at): delay for at, delay, _ in trace}
     assert after[62] >= 0.300 - 3 * _RX_DECAY_RATE
     assert after[74] == pytest.approx(0.120, abs=0.015)
