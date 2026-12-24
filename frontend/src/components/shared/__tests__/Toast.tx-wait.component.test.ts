@@ -153,11 +153,18 @@ beforeEach(() => {
 
   commands = [];
   const zero = Date.now();
-  const record = async (op: string) => { commands.push({ at: Date.now() - zero, op }); return 'accepted' as const; };
+  // The station holds what the page's commands made of it.
+  let intent: 'momentary' | 'latched' | null = null;
+  const record = async (op: string) => {
+    commands.push({ at: Date.now() - zero, op });
+    intent = op === 'ptt_on' ? 'momentary' : op === 'transmit_on' ? 'latched' : null;
+    return 'accepted' as const;
+  };
   const audio = getTxAudioControl();
   controller = new ManagedTxController({
     snapshot: () => ({
-      phase: 'idle', intent: null, radioTx: 'off', txRisk: 'none', fault: null, faultDetail: null, fresh: true,
+      phase: intent ? 'active' : 'idle', intent, radioTx: intent ? 'on' : 'off',
+      txRisk: intent ? 'confirmed-on' : 'none', fault: null, faultDetail: null, fresh: true,
       releaseRequired: false, configuredSeconds: 180, remainingMs: null, lastOperation: null,
     }),
     refresh: async () => {},
@@ -313,14 +320,13 @@ describe('a transmit start that waits says for what (MOR-6408)', () => {
     expect(commands.map(({ op }) => op)).toEqual(['ptt_on']);
   });
 
-  it('takes no press: it is no button and stands last in the stack', async () => {
+  it('is no button and stands last in the stack', async () => {
     controller.pttOn();
     await pass(1_010);
     expect(waitText()).toBe(SOUND);
     const line = host.querySelector<HTMLElement>('[data-testid="tx-audio-wait"]')!;
     expect(line.tagName).toBe('DIV');
     expect(line.parentElement!.lastElementChild).toBe(line);
-    expect(getComputedStyle(line).pointerEvents).toBe('none');
   });
 
   it.each([

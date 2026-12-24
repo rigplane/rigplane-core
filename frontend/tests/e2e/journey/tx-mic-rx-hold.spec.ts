@@ -468,6 +468,7 @@ for (const layout of WAIT_LAYOUTS) for (const { wait, permission, text } of WAIT
       await layout.key(page);
       await expect(notice).toBeVisible();
       await expect(notice).toContainText(text[locale]);
+      await expect(notice, 'the text would take presses').toHaveCSS('pointer-events', 'none');
       const box = (await notice.boundingBox())!;
       for (const selector of [...layout.keys, ...(layout.frequency === null ? [] : [layout.frequency])]) {
         const other = page.locator(selector).first();
