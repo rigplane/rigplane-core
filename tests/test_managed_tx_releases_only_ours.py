@@ -26,7 +26,11 @@ from test_web_controller import remote
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
 from rigplane.core.state_store import StateStore
-from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
+from rigplane.core.tx_observation import (
+    OBSERVED_PTT_PATH,
+    ObservedPtt,
+    TxStateReading,
+)
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -172,6 +176,27 @@ async def test_foreign_transmission_is_left_alone(rig: _Rig, act: _Act) -> None:
     rig.key_at_radio()
     before = rig.offs()
     await act(rig)
+    _assert_left_alone(rig, before)
+
+
+async def test_a_key_found_at_a_reconnect_is_read_but_not_released(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read stays: a link that does not answer it must fail right there."""
+    radio = rig.composition._actuator  # noqa: SLF001
+    read = radio.read_transmit_state
+    found: list[bool | None] = []
+
+    async def reading() -> TxStateReading:
+        answer = await read()
+        found.append(answer.value)
+        return answer
+
+    monkeypatch.setattr(radio, "read_transmit_state", reading)
+    rig.key_at_radio()
+    before = rig.offs()
+    await _reconnect(rig)
+    assert found == [True]
     _assert_left_alone(rig, before)
 
 
