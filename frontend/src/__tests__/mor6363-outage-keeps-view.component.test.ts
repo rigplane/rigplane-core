@@ -102,6 +102,7 @@ const control = () => instances.filter((socket) =>
   new URL(socket.url, 'http://x').pathname === '/api/v1/ws').at(-1)!;
 const openScopes = () => instances.filter((socket) =>
   isScope(socket) && socket.readyState === MockWebSocket.OPEN);
+const waterfall = () => document.querySelector('[data-testid="centre-audio-waterfall-clip"]');
 /** The operating controls: a page without a radio view keeps only its frame. */
 const controls = () => document.querySelectorAll('.radio-layout button').length;
 let fullView = 0;
@@ -219,12 +220,15 @@ describe.each(RADIOS)('MOR-6363 %s away', (radio) => {
 
   it('five attempts empty nothing and leave the scope channel open', async () => {
     await openPage(outage, 'away');
+    const history = waterfall();
+    expect(history).not.toBeNull();
     for (let generation = 2; generation <= 6; generation += 1) {
       await publish(outage, 'away', generation);
       expect(getRadioState()?.providerGeneration).toBe(generation);
     }
     expect({ emptied, scopeCloses }).toEqual({ emptied: 0, scopeCloses: 0 });
     expect(openScopes()).toHaveLength(1);
+    expect(waterfall()).toBe(history);
   }, 30_000);
 
   it('the radio returns: view and scope channel are renewed once', async () => {
