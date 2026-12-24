@@ -564,4 +564,72 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual([]);
   });
+
+  it('z3. own latch, two overlapping forceOff() calls, first accepted, fresh RX, new hold accepted, forceOff() while second old stop unanswered: third force_off sent at once', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    const secondStop = deferred<Outcome>();
+    rig.holdForceOffWith(secondStop.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    firstStop.resolve('accepted');
+    await flush();
+
+    rig.setState({ fresh: true, intent: null });
+    await rig.controller.refresh();
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+
+    void rig.controller.forceOff();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off']);
+
+    secondStop.resolve('accepted');
+    await flush();
+  });
+
+  it('z4. own latch, two overlapping forceOff() calls, first accepted, fresh RX, new hold accepted, forceOff({ automatic: true }) while second old stop unanswered: third force_off sent at once', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    const secondStop = deferred<Outcome>();
+    rig.holdForceOffWith(secondStop.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    firstStop.resolve('accepted');
+    await flush();
+
+    rig.setState({ fresh: true, intent: null });
+    await rig.controller.refresh();
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+
+    void rig.controller.forceOff({ automatic: true });
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off']);
+
+    secondStop.resolve('accepted');
+    await flush();
+  });
 });

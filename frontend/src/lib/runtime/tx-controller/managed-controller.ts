@@ -149,7 +149,7 @@ export class ManagedTxController {
   }
 
   async forceOff(options: { automatic?: boolean } = {}): Promise<void> {
-    if (this.#forceOffInFlight !== null && !this.#hasOwnLatch()) {
+    if (this.#forceOffInFlight !== null && this.#flow === 'idle' && !this.#hasOwnLatch()) {
       await this.#forceOffInFlight;
       if (!options.automatic) setTxError(false);
       return;
