@@ -95,9 +95,6 @@ class AudioRoute:
     rx_audio_source: RxAudioSource
     data_mode_policy: DataModePolicy
     bridge_required: bool
-    #: The profile's MOD-input value that puts network sound on the air;
-    #: ``None`` off LAN and when the profile declares none.
-    lan_mod_input_source: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,7 +339,6 @@ def resolve_audio_route(radio: "Radio") -> AudioRoute:
             rx_audio_source=RxAudioSource.LAN,
             data_mode_policy=data_policy,
             bridge_required=False,
-            lan_mod_input_source=mod_input_source_named(profile, "LAN"),
         )
 
     if (

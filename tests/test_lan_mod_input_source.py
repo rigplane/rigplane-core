@@ -49,7 +49,6 @@ def test_usb_links_require_no_network_input() -> None:
         XieguSerialRadio(device="/dev/null", model="G7250"),
         Ic7300SerialRadio(device="/dev/null", model="IC-7300MK2"),
     ):
-        assert resolve_audio_route(radio).lan_mod_input_source is None
         assert browser_tx_audio_facts(radio).required_mod_input_source is None
 
 
