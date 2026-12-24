@@ -552,6 +552,16 @@ describe('transmit capability source ownership', () => {
     expect(violations).toEqual([]);
   });
 
+  it('marks every UNKEY button of a layout, so floating windows keep off it (MOR-6412)', () => {
+    const unkeyButtons = product.flatMap(([path, source]) =>
+      [...source.matchAll(/<button\b(?:(?!<\/button>)[\s\S])*?aria-label="Unkey transmitter"/gu)]
+        .map(([tag]) => ({ path, marked: tag.includes('[UNKEY_ATTRIBUTE]') })));
+    expect(unkeyButtons.filter(({ marked }) => marked)).toHaveLength(4);
+    // The app-wide fallback button is drawn above the floating windows.
+    expect(unkeyButtons.filter(({ marked }) => !marked).map(({ path }) => path))
+      .toEqual([expect.stringContaining('AppGlobalHost.svelte')]);
+  });
+
   it('keeps every reviewed operation and receive-only host in the audit', () => {
     for (const path of knownHosts) expect(sources[path], path).toBeDefined();
     for (const [path, entry] of Object.entries(NON_OPERATION_HOSTS)) {

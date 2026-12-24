@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { TRANSMIT_CAPABILITIES, type TransmitCapability } from '$lib/transmit-capabilities';
-  import { onMount, tick } from 'svelte';
+  import { TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR, type TransmitCapability } from '$lib/transmit-capabilities';
+  import { flushSync, onMount, tick, untrack } from 'svelte';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
   import { getConnectionStatus, getRadioPowerOn } from '$lib/stores/connection.svelte';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
@@ -90,6 +90,8 @@
     getLocalExtensionPosition,
     getLocalExtensionSize,
     loadLocalExtensionDockLayout,
+    localExtensionRectsOverlap,
+    placeLocalExtensionClear,
     saveLocalExtensionDockLayout,
     setLocalExtensionDockMode,
     setLocalExtensionPosition,
@@ -98,6 +100,7 @@
     type LocalExtensionFloatingSize,
     type LocalExtensionDockMode,
     type LocalExtensionDockLayoutState,
+    type LocalExtensionRect,
   } from './dock-layout';
 
   let extensions = $state<LocalExtensionDescriptor[]>([]);
@@ -108,6 +111,11 @@
   let dragPosition = $state<(LocalExtensionFloatingPosition & { id: string }) | null>(null);
   let dragSize = $state<(LocalExtensionFloatingSize & { id: string }) | null>(null);
   let frontOrder = $state<string[]>([]);
+  /** Where the host itself put a panel with no saved place, to keep PTT and UNKEY visible. Never stored. */
+  let firstOpen = $state<Record<string, LocalExtensionFloatingPosition | 'collapsed'>>({});
+  /** Panels the user has used since they opened: the host no longer moves them. */
+  let touched = $state<string[]>([]);
+  let firstOpenCheck: number | undefined;
   let dragSession: {
     id: string;
     pointerId: number;
@@ -203,7 +211,7 @@
   }
 
   function modeFor(id: string): LocalExtensionDockMode {
-    return getLocalExtensionDockMode(dockLayout, id);
+    return firstOpen[id] === 'collapsed' ? 'collapsed' : getLocalExtensionDockMode(dockLayout, id);
   }
 
   function extensionsForMode(mode: LocalExtensionDockMode): LocalExtensionDescriptor[] {
@@ -211,11 +219,120 @@
   }
 
   function measureViewport(): void {
-    viewport = {
-      width: window.innerWidth,
-      height: hostElement?.clientHeight || window.innerHeight,
-    };
+    const width = window.innerWidth;
+    const height = hostElement?.clientHeight || window.innerHeight;
+    if (width === viewport.width && height === viewport.height) {
+      return;
+    }
+    viewport = { width, height };
+    // Untouched panels are placed anew for the new size.
+    for (const id of Object.keys(firstOpen)) {
+      if (firstOpen[id] !== 'collapsed' && !touched.includes(id)) {
+        delete firstOpen[id];
+      }
+    }
   }
+
+  function awaitsFirstOpenPlace(id: string): boolean {
+    return modeFor(id) === 'floating' && !touched.includes(id) && !getLocalExtensionPosition(dockLayout, id);
+  }
+
+  function touch(id: string): void {
+    if (!touched.includes(id)) {
+      touched = [...touched, id];
+    }
+  }
+
+  function forgetFirstOpen(id: string): void {
+    delete firstOpen[id];
+    touched = touched.filter((candidate) => candidate !== id);
+  }
+
+  /** Bounds inside the host area, cut to `clip`; null when nothing of the element is there. */
+  function visibleRect(element: Element, clip: DOMRect): LocalExtensionRect | null {
+    const host = hostElement!.getBoundingClientRect();
+    const rect = element.getBoundingClientRect();
+    const x = Math.max(rect.left, clip.left);
+    const y = Math.max(rect.top, clip.top);
+    const width = Math.min(rect.right, clip.right) - x;
+    const height = Math.min(rect.bottom, clip.bottom) - y;
+    return width > 0 && height > 0 ? { x: x - host.left, y: y - host.top, width, height } : null;
+  }
+
+  function panelSection(id: string): HTMLElement | null {
+    return hostElement?.querySelector(`[data-local-extension-container="${escapeCssIdentifier(id)}"]`)
+      ?.closest('section') ?? null;
+  }
+
+  /** What a panel hides on screen; the default stack scrolls, so it clips its panels. */
+  function panelRect(id: string): LocalExtensionRect | null {
+    const section = panelSection(id);
+    const clip = freePositionFor(id) ? hostElement : section?.parentElement;
+    return section && clip ? visibleRect(section, clip.getBoundingClientRect()) : null;
+  }
+
+  /**
+   * Keep every panel without a saved place off the PTT and UNKEY buttons
+   * (MOR-6412): move it to a clear place or, where there is none, collapse it
+   * unless the user has a stored choice for it.
+   */
+  function keepTransmitButtonsVisible(): void {
+    firstOpenCheck = undefined;
+    // Moving one panel shifts the rest of the default stack, so look again.
+    for (let pass = 0; pass < renderedExtensions.length; pass += 1) {
+      for (const { id } of renderedExtensions) {
+        const host = hostElement;
+        const section = awaitsFirstOpenPlace(id) ? panelSection(id) : null;
+        const covers = section && panelRect(id);
+        if (!host || !section || !covers) {
+          continue;
+        }
+        const buttons = [...document.querySelectorAll(TRANSMIT_KEY_CONTROLS_SELECTOR)]
+          .filter((button) => !host.contains(button))
+          .map((button) => visibleRect(button, host.getBoundingClientRect()))
+          .filter((rect) => rect !== null);
+        if (!buttons.some((button) => localExtensionRectsOverlap(covers, button))) {
+          continue;
+        }
+        const others = renderedExtensions
+          .filter((other) => other.id !== id && modeFor(other.id) !== 'collapsed')
+          .map((other) => panelRect(other.id))
+          .filter((rect) => rect !== null);
+        const { width, height } = section.getBoundingClientRect();
+        const place = viewport.width < FREE_PLACEMENT_MIN_WIDTH
+          ? null : placeLocalExtensionClear({ width, height }, viewport, buttons, others);
+        if (place) {
+          firstOpen[id] = place;
+        } else if (!dockLayout.extensions[id]) {
+          firstOpen[id] = 'collapsed';
+          disposeExtension(id);
+          api.setKeyboardScope(null);
+        } else {
+          touch(id);
+        }
+        flushSync();
+      }
+    }
+  }
+
+  // The buttons can appear or shift after a panel opened (capabilities load
+  // later), so check again on DOM changes until no panel awaits its place.
+  const awaitingFirstOpen = $derived(renderedExtensions.some(({ id }) => awaitsFirstOpenPlace(id)));
+  $effect(() => {
+    if (!hostElement || !awaitingFirstOpen) {
+      return;
+    }
+    const schedule = () => { firstOpenCheck ??= requestAnimationFrame(keepTransmitButtonsVisible); };
+    void [viewport, renderedExtensions, dockLayout];
+    schedule();
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      if (firstOpenCheck !== undefined) cancelAnimationFrame(firstOpenCheck);
+      firstOpenCheck = undefined;
+    };
+  });
 
   // The host element appears only once a panel is registered, so the first
   // measurement in onMount sees the whole window. Measure again when the host
@@ -224,7 +341,7 @@
     if (!hostElement) {
       return;
     }
-    measureViewport();
+    untrack(measureViewport);
     if (typeof ResizeObserver === 'undefined') {
       return;
     }
@@ -248,7 +365,7 @@
     return defaultLocalExtensionSize(viewport, registrations.get(id)?.preferredSize);
   }
 
-  /** Where a floating panel sits when the user has moved it; undefined = default stack. */
+  /** Where a floating panel sits when the user or the first-open check moved it; undefined = default stack. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
     if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
       return undefined;
@@ -257,7 +374,9 @@
     if (dragPosition?.id === id) {
       return clampLocalExtensionPosition(dragPosition, viewport, panelWidth);
     }
-    const stored = getLocalExtensionPosition(dockLayout, id);
+    const automatic = firstOpen[id];
+    const stored = getLocalExtensionPosition(dockLayout, id)
+      ?? (automatic === 'collapsed' ? undefined : automatic);
     return stored ? clampLocalExtensionPosition(stored, viewport, panelWidth) : undefined;
   }
 
@@ -437,6 +556,7 @@
   }
 
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
+    forgetFirstOpen(id);
     dockLayout = setLocalExtensionDockMode(dockLayout, id, mode);
     saveLocalExtensionDockLayout(dockLayout);
     if (mode === 'collapsed') {
@@ -532,7 +652,8 @@
               data-local-extension-mount={extension.mount}
               data-local-extension-dock-mode={currentMode}
               style={panelStyle(extension.id)}
-              onpointerdowncapture={() => bringToFront(extension.id)}
+              onpointerdowncapture={() => { bringToFront(extension.id); touch(extension.id); }}
+              onkeydowncapture={() => touch(extension.id)}
               onfocusin={() => bringToFront(extension.id)}
             >
               {#if currentMode === 'collapsed'}

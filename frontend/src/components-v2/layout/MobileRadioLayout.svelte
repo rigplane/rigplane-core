@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
   import { getHostUi } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
@@ -819,6 +819,7 @@
              cleared the live capability view. -->
         <button
           type="button"
+          {...{ [UNKEY_ATTRIBUTE]: '' }}
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
           title="Unkey transmitter"
@@ -1328,6 +1329,7 @@
            forceOff path; it never keys. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-strip-unkey"
         aria-label="Unkey transmitter"
         title={t('core.mobile.tx.unkey')}
@@ -1344,6 +1346,7 @@
            transmit. Ungated, as above. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-portrait-unkey"
         aria-label="Unkey transmitter"
         title="Unkey transmitter"
