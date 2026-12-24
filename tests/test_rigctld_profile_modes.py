@@ -24,6 +24,7 @@ from rigplane.rigctld.contract import (
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.radio import IcomRadio
+from rigplane_testkit.icom.simulator import MockIcomRadio
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.endpoints import TcpEndpoint
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
@@ -163,6 +164,22 @@ def _profile_cases():
         )
 
 
+async def _start_lan(
+    stack: AsyncExitStack, rig: RigConfig
+) -> tuple[MockIcomRadio, IcomRadio]:
+    profile = rig.to_profile()
+    sim = build_lan_personality(profile, enable_audio=True, capture_civ_frames=True)
+    stack.push_async_callback(sim.stop)
+    await sim.start()
+    return sim, IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        profile=profile,
+    )
+
+
 @asynccontextmanager
 async def _simulated_radio(rig: RigConfig) -> AsyncIterator[Radio]:
     async with AsyncExitStack() as stack:
@@ -181,17 +198,7 @@ async def _simulated_radio(rig: RigConfig) -> AsyncIterator[Radio]:
                 SerialBackendConfig(device=endpoint.device_url, model=rig.model)
             )
         elif rig.has_lan and rig.protocol_type == "civ":
-            profile = rig.to_profile()
-            sim = build_lan_personality(profile, enable_audio=True)
-            stack.push_async_callback(sim.stop)
-            await sim.start()
-            radio = IcomRadio(
-                "127.0.0.1",
-                port=sim.control_port,
-                username="testuser",
-                password="testpass",
-                profile=profile,
-            )
+            _, radio = await _start_lan(stack, rig)
         else:
             model = rig.model.lower().replace("-", "")
             rig_path = ROOT / "rigs" / f"{model}.toml"
@@ -244,7 +251,9 @@ async def test_advertised_modes_round_trip(rig: RigConfig) -> None:
                 assert mask >> len(MODE_BITS) == 0
                 assert set(modes) == expected
                 # The mask order ends with PKTUSB on packet-capable profiles.
-                for mode in modes + (["RTTY"] if "PKTUSB" in expected else []):
+                for mode in modes + (
+                    ["RTTY"] if {"PKTUSB", "RTTY"} <= expected else []
+                ):
                     reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
                     assert reply == b"RPRT 0\n", (model, mode, reply)
                     reply = await _exchange(writer, reader, b"m\n", lines=2)
@@ -280,3 +289,34 @@ async def test_advertised_modes_round_trip(rig: RigConfig) -> None:
                         assert await _exchange(writer, reader, request) == b"RPRT -1\n"
         finally:
             await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="Uses loopback sockets for rigctld and the LAN simulator")
+async def test_g7250_over_lan_refuses_packet_modes_and_never_writes_data() -> None:
+    """Over LAN its DATA command selects a mode that transmits no sound."""
+    rig = discover_rigs(ROOT / "rigs")["G7250"]
+    async with AsyncExitStack() as stack:
+        sim, radio = await _start_lan(stack, rig)
+        stack.push_async_callback(radio.disconnect)
+        await radio.connect()
+        config = RigctldConfig(host="127.0.0.1", port=0, cache_ttl=0, command_timeout=2)
+        server = RigctldServer(radio, config, allow_not_ready=True)
+        stack.push_async_callback(server.stop)
+        await server.start()
+        async with _client(server) as (reader, writer):
+            dump = await _exchange(writer, reader, b"\\dump_state\n", lines=27)
+            mask = int(dump.splitlines()[3].split()[2], 16)
+            offered = {n for bit, n in enumerate(MODE_BITS) if mask & (1 << bit)}
+            assert offered == {"USB", "LSB", "CW", "AM", "FM"}
+            for mode in ("PKTUSB", "PKTLSB"):
+                reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
+                assert reply == b"RPRT -1\n"
+            for mode in ("LSB", "USB"):
+                reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
+                assert reply == b"RPRT 0\n"
+        bodies = [frame[4:-1] for frame in sim.civ_frames_received]
+        # The DATA byte of 26 00 is as good a DATA command as 1A 06.
+        mode_writes = [b for b in bodies if b[:2] == b"\x26\x00" and len(b) > 2]
+        assert [(b[2], b[3]) for b in mode_writes] == [(0x00, 0), (0x01, 0)]
+        assert not [b for b in bodies if b[:2] == b"\x1a\x06" and len(b) > 2]

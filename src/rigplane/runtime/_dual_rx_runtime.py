@@ -249,9 +249,17 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         require_receiver_for_profile(self._profile, receiver, operation=operation)
 
     def _require_capability(self, capability: str, *, operation: str) -> None:
-        """Ensure a profile capability exists before executing operation."""
+        """Ensure the profile offers a capability on the link in use."""
+        transport = control_transport_of(self)
         if self._profile.supports_capability(capability):
-            return
+            if capability not in self._profile.transport_capability_gaps.for_transport(
+                transport
+            ):
+                return
+            raise CommandError(
+                f"{operation} is not available on {self._profile.model} over "
+                f"{transport.value} (capability: {capability})"
+            )
         raise CommandError(
             f"{operation} is not supported by profile {self._profile.model} "
             f"(missing capability: {capability})"
