@@ -6,10 +6,15 @@ import {
   clampLocalExtensionPosition,
   clampLocalExtensionSize,
   defaultLocalExtensionSize,
+  dockedPanelFreeRange,
+  getLocalExtensionDockGeometry,
   getLocalExtensionPosition,
   getLocalExtensionRestoreMode,
   getLocalExtensionSize,
   layoutLocalExtensionPanels,
+  resizeDockedGeometry,
+  resizeLocalExtensionRect,
+  setLocalExtensionDockGeometry,
   setLocalExtensionPosition,
   setLocalExtensionSize,
   getLocalExtensionDockMode,
@@ -420,5 +425,243 @@ describe('local extension panel size (MOR-5354)', () => {
       .toEqual({ width: 1416, height: 876 });
     expect(defaultLocalExtensionSize(viewport, { width: -10, height: 0 }))
       .toEqual({ width: 560, height: 600 });
+  });
+});
+
+
+describe('resizeLocalExtensionRect (MOR-6343)', () => {
+  const viewport = { width: 1200, height: 800 };
+  const rect = { x: 100, y: 100, width: 560, height: 600 };
+
+  it('drags each edge while the opposite edge stays fixed', () => {
+    expect(resizeLocalExtensionRect(rect, 'e', 40, 999, viewport))
+      .toEqual({ x: 100, y: 100, width: 600, height: 600 });
+    expect(resizeLocalExtensionRect(rect, 'w', 40, 999, viewport))
+      .toEqual({ x: 140, y: 100, width: 520, height: 600 });
+    expect(resizeLocalExtensionRect(rect, 's', 999, -40, viewport))
+      .toEqual({ x: 100, y: 100, width: 560, height: 560 });
+    expect(resizeLocalExtensionRect(rect, 'n', 999, 40, viewport))
+      .toEqual({ x: 100, y: 140, width: 560, height: 560 });
+  });
+
+  it('moves both edges of every corner together', () => {
+    expect(resizeLocalExtensionRect(rect, 'se', 40, -60, viewport))
+      .toEqual({ x: 100, y: 100, width: 600, height: 540 });
+    expect(resizeLocalExtensionRect(rect, 'nw', 40, 60, viewport))
+      .toEqual({ x: 140, y: 160, width: 520, height: 540 });
+    expect(resizeLocalExtensionRect(rect, 'ne', 40, 60, viewport))
+      .toEqual({ x: 100, y: 160, width: 600, height: 540 });
+    expect(resizeLocalExtensionRect(rect, 'sw', 40, -60, viewport))
+      .toEqual({ x: 140, y: 100, width: 520, height: 540 });
+  });
+
+  it('keeps the usable minimum size at the dragged edge', () => {
+    expect(resizeLocalExtensionRect(rect, 'e', -5000, 0, viewport))
+      .toEqual({ x: 100, y: 100, width: 320, height: 600 });
+    expect(resizeLocalExtensionRect(rect, 'n', 0, 5000, viewport))
+      .toEqual({ x: 100, y: 440, width: 560, height: 260 });
+  });
+
+  it('clamps the dragged edge at the viewport edges', () => {
+    expect(resizeLocalExtensionRect(rect, 'e', 5000, 0, viewport))
+      .toEqual({ x: 100, y: 100, width: 1100, height: 600 });
+    expect(resizeLocalExtensionRect(rect, 'w', -5000, 0, viewport))
+      .toEqual({ x: 0, y: 100, width: 660, height: 600 });
+    expect(resizeLocalExtensionRect(rect, 's', 0, 5000, viewport))
+      .toEqual({ x: 100, y: 100, width: 560, height: 700 });
+    expect(resizeLocalExtensionRect(rect, 'n', 0, -5000, viewport))
+      .toEqual({ x: 100, y: 0, width: 560, height: 700 });
+  });
+});
+
+describe('docked panel geometry storage (MOR-6343)', () => {
+  it('stores thickness, span and offset per dock side across collapse and restore', () => {
+    let state = setLocalExtensionDockGeometry(
+      loadLocalExtensionDockLayout(null), 'meter', 'dock-right', { cross: 300.4, main: 400.6, offset: 12.2 });
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right'))
+      .toEqual({ cross: 300, main: 401, offset: 12 });
+
+    state = setLocalExtensionDockMode(state, 'meter', 'dock-right');
+    state = setLocalExtensionDockMode(state, 'meter', 'collapsed');
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right'))
+      .toEqual({ cross: 300, main: 401, offset: 12 });
+    state = setLocalExtensionDockMode(state, 'meter', getLocalExtensionRestoreMode(state, 'meter'));
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right'))
+      .toEqual({ cross: 300, main: 401, offset: 12 });
+
+    // Each dock side remembers its own geometry.
+    state = setLocalExtensionDockGeometry(state, 'meter', 'dock-bottom', { cross: 200, main: 900, offset: 0 });
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right'))
+      .toEqual({ cross: 300, main: 401, offset: 12 });
+
+    // Floating position and size live beside the dock geometry.
+    state = setLocalExtensionSize(state, 'meter', { width: 500, height: 400 });
+    state = setLocalExtensionPosition(state, 'meter', { x: 5, y: 6 });
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right'))
+      .toEqual({ cross: 300, main: 401, offset: 12 });
+
+    const storage = memoryStorage();
+    saveLocalExtensionDockLayout(state, storage);
+    expect(loadLocalExtensionDockLayout(storage)).toEqual(state);
+
+    state = setLocalExtensionDockGeometry(state, 'meter', 'dock-right', null);
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right')).toBeUndefined();
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-bottom'))
+      .toEqual({ cross: 200, main: 900, offset: 0 });
+  });
+
+  it('drops invalid stored geometry but keeps the record', () => {
+    const state = normalizeLocalExtensionDockLayout({
+      version: 2,
+      extensions: {
+        a: { mode: 'dock-right', dock: { 'dock-right': { cross: -3, main: 100, offset: 0 } } },
+        b: { mode: 'dock-right', dock: { 'dock-right': { cross: 100, main: 100, offset: -1 } } },
+        c: { mode: 'dock-right', dock: { 'dock-left': 'wide' } },
+        d: { mode: 'dock-right', dock: {} },
+      },
+    });
+    expect(state.extensions).toEqual({
+      a: { mode: 'dock-right' },
+      b: { mode: 'dock-right' },
+      c: { mode: 'dock-right' },
+      d: { mode: 'dock-right' },
+    });
+  });
+
+  it('loads records written before MOR-6343 (no dock field) unchanged', () => {
+    const state = normalizeLocalExtensionDockLayout({
+      version: 2,
+      extensions: {
+        meter: {
+          mode: 'dock-right',
+          position: { x: 1, y: 2 },
+          size: { width: 300, height: 200 },
+          lastOpenMode: 'dock-left',
+        },
+      },
+    });
+    expect(state.extensions.meter).toEqual({
+      mode: 'dock-right',
+      position: { x: 1, y: 2 },
+      size: { width: 300, height: 200 },
+      lastOpenMode: 'dock-left',
+    });
+    expect(getLocalExtensionDockGeometry(state, 'meter', 'dock-right')).toBeUndefined();
+  });
+});
+
+describe('docked panel layout with stored geometry (MOR-6343)', () => {
+  const wide = { width: 1440, height: 900 };
+
+  it('uses a stored thickness and span on a side dock', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', dockGeometry: { cross: 300, main: 400, offset: 100 } },
+    ], wide);
+
+    expect(rects.a).toEqual({ x: 1128, y: 112, width: 300, height: 400 });
+  });
+
+  it('uses a stored thickness and span on the bottom dock', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-bottom', dockGeometry: { cross: 200, main: 500, offset: 60 } },
+    ], wide);
+
+    expect(rects.a).toEqual({ x: 72, y: 688, width: 500, height: 200 });
+  });
+
+  it('clamps stored geometry when the window shrinks, keeping the panel fully visible', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-left', dockGeometry: { cross: 400, main: 700, offset: 500 } },
+    ], { width: 900, height: 700 });
+
+    expect(rects.a.y).toBeGreaterThanOrEqual(12);
+    expect(rects.a.y + rects.a.height).toBeLessThanOrEqual(700 - 12);
+    expect(rects.a.x + rects.a.width).toBeLessThanOrEqual(900 - 12);
+    expect(rects.a.width).toBe(400);
+  });
+
+  it('never lets two stored panels cover each other', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', dockGeometry: { cross: 300, main: 500, offset: 0 } },
+      { id: 'b', mode: 'dock-right', dockGeometry: { cross: 300, main: 500, offset: 300 } },
+    ], wide);
+
+    expect(rects.a.y + rects.a.height + 8).toBeLessThanOrEqual(rects.b.y);
+    expect(rects.b.y + rects.b.height).toBeLessThanOrEqual(wide.height - 12);
+  });
+
+  it('gives a newcomer without geometry the space a resized neighbour leaves', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', dockGeometry: { cross: 300, main: 300, offset: 0 } },
+      { id: 'b', mode: 'dock-right' },
+    ], wide);
+
+    expect(rects.b).toEqual({ x: 988, y: 320, width: 440, height: 568 });
+  });
+
+  it('ends side columns above the tallest bottom panel', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'side', mode: 'dock-left' },
+      { id: 'bottom', mode: 'dock-bottom', dockGeometry: { cross: 200, main: 800, offset: 0 } },
+    ], wide);
+
+    expect(rects.bottom).toEqual({ x: 12, y: 688, width: 800, height: 200 });
+    expect(rects.side.y + rects.side.height).toBeLessThanOrEqual(rects.bottom.y - 8);
+  });
+});
+
+describe('dockedPanelFreeRange and resizeDockedGeometry (MOR-6343)', () => {
+  const wide = { width: 1440, height: 900 };
+
+  it('bounds a panel by its neighbours on the same side', () => {
+    const panels = [
+      { id: 'a', mode: 'dock-right' as const, dockGeometry: { cross: 300, main: 300, offset: 0 } },
+      { id: 'b', mode: 'dock-right' as const, dockGeometry: { cross: 300, main: 300, offset: 400 } },
+    ];
+
+    expect(dockedPanelFreeRange(panels, wide, 'a')).toEqual({ start: 0, end: 392 });
+    expect(dockedPanelFreeRange(panels, wide, 'b')).toEqual({ start: 308, end: 876 });
+  });
+
+  it('returns the whole side for a lone panel and null for a floating one', () => {
+    expect(dockedPanelFreeRange([{ id: 'a', mode: 'dock-left' }], wide, 'a'))
+      .toEqual({ start: 0, end: 876 });
+    expect(dockedPanelFreeRange([{ id: 'a', mode: 'floating' }], wide, 'a')).toBeNull();
+  });
+
+  it('drags the free edge of each dock side', () => {
+    const range = { start: 0, end: 392 };
+    expect(resizeDockedGeometry('dock-left', { cross: 300, main: 400, offset: 10 }, 'e', 50, 999, range, wide))
+      .toEqual({ cross: 350, main: 400, offset: 10 });
+    expect(resizeDockedGeometry('dock-right', { cross: 300, main: 400, offset: 10 }, 'w', -50, 999, range, wide))
+      .toEqual({ cross: 350, main: 400, offset: 10 });
+    expect(resizeDockedGeometry('dock-bottom', { cross: 300, main: 400, offset: 10 }, 'n', 999, -40, range, wide))
+      .toEqual({ cross: 340, main: 400, offset: 10 });
+  });
+
+  it('drags a corner along the side and stops at the neighbour', () => {
+    const range = { start: 0, end: 392 };
+    // Trailing corner of a side dock: the span grows downwards up to the neighbour.
+    expect(resizeDockedGeometry('dock-right', { cross: 300, main: 300, offset: 100 }, 'sw', 0, 400, range, wide))
+      .toEqual({ cross: 300, main: 292, offset: 100 });
+    // Leading corner: offset and span move together.
+    expect(resizeDockedGeometry('dock-right', { cross: 300, main: 300, offset: 100 }, 'nw', 0, 50, range, wide))
+      .toEqual({ cross: 300, main: 250, offset: 150 });
+    expect(resizeDockedGeometry('dock-right', { cross: 300, main: 300, offset: 100 }, 'nw', 0, -200, range, wide))
+      .toEqual({ cross: 300, main: 400, offset: 0 });
+    // Bottom dock corners move along the bottom side.
+    const bottomRange = { start: 0, end: 1416 };
+    expect(resizeDockedGeometry('dock-bottom', { cross: 200, main: 300, offset: 100 }, 'ne', 400, 0, bottomRange, wide))
+      .toEqual({ cross: 200, main: 700, offset: 100 });
+    expect(resizeDockedGeometry('dock-bottom', { cross: 200, main: 300, offset: 100 }, 'nw', 50, 0, bottomRange, wide))
+      .toEqual({ cross: 200, main: 250, offset: 150 });
+  });
+
+  it('keeps the thickness inside the viewport', () => {
+    const range = { start: 0, end: 876 };
+    expect(resizeDockedGeometry('dock-left', { cross: 300, main: 400, offset: 0 }, 'e', 99999, 0, range, wide))
+      .toEqual({ cross: 1416, main: 400, offset: 0 });
+    expect(resizeDockedGeometry('dock-left', { cross: 300, main: 400, offset: 0 }, 'e', -99999, 0, range, wide))
+      .toEqual({ cross: 180, main: 400, offset: 0 });
   });
 });

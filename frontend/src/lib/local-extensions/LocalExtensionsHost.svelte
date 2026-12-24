@@ -85,20 +85,31 @@
     clampLocalExtensionPosition,
     clampLocalExtensionSize,
     defaultLocalExtensionSize,
+    dockedPanelFreeRange,
+    getLocalExtensionDockGeometry,
     getLocalExtensionDockMode,
     getLocalExtensionPosition,
     getLocalExtensionRestoreMode,
     getLocalExtensionSize,
+    isLocalExtensionDockSide,
     layoutLocalExtensionPanels,
     loadLocalExtensionDockLayout,
+    LOCAL_EXTENSION_LAYOUT_MARGIN,
+    resizeDockedGeometry,
+    resizeLocalExtensionRect,
     saveLocalExtensionDockLayout,
+    setLocalExtensionDockGeometry,
     setLocalExtensionDockMode,
     setLocalExtensionPosition,
     setLocalExtensionSize,
+    type LocalExtensionDockGeometry,
+    type LocalExtensionDockSide,
     type LocalExtensionFloatingPosition,
     type LocalExtensionFloatingSize,
     type LocalExtensionDockMode,
     type LocalExtensionDockLayoutState,
+    type LocalExtensionPanelRect,
+    type LocalExtensionResizeEdge,
   } from './dock-layout';
 
   let extensions = $state<LocalExtensionDescriptor[]>([]);
@@ -107,7 +118,12 @@
   let hostElement = $state<HTMLElement | undefined>();
   let viewport = $state({ width: 0, height: 0 });
   let dragPosition = $state<(LocalExtensionFloatingPosition & { id: string }) | null>(null);
-  let dragSize = $state<(LocalExtensionFloatingSize & { id: string }) | null>(null);
+  let dragRect = $state<(LocalExtensionPanelRect & { id: string }) | null>(null);
+  let dragDockGeometry = $state<{
+    id: string;
+    mode: LocalExtensionDockSide;
+    geometry: LocalExtensionDockGeometry;
+  } | null>(null);
   let frontOrder = $state<string[]>([]);
   let dragSession: {
     id: string;
@@ -116,17 +132,43 @@
     startY: number;
     origin: LocalExtensionFloatingPosition;
   } | null = null;
+  let dockDragSession: {
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    mode: LocalExtensionDockSide;
+    origin: LocalExtensionDockGeometry;
+    range: { start: number; end: number };
+  } | null = null;
   let resizeSession: {
     id: string;
     pointerId: number;
     startX: number;
     startY: number;
-    origin: LocalExtensionFloatingSize;
-    edge: 'e' | 's' | 'se';
+    origin: LocalExtensionPanelRect;
+    edge: LocalExtensionResizeEdge;
+  } | null = null;
+  let dockResizeSession: {
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    mode: LocalExtensionDockSide;
+    origin: LocalExtensionDockGeometry;
+    edge: LocalExtensionResizeEdge;
+    range: { start: number; end: number };
   } | null = null;
   /** Below this width the host lays panels out as a full-width sheet; free placement is off. */
   const FREE_PLACEMENT_MIN_WIDTH = 761;
-  const RESIZE_EDGES = ['e', 's', 'se'] as const;
+  const FLOATING_RESIZE_EDGES: readonly LocalExtensionResizeEdge[] =
+    ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
+  /** A docked panel resizes by the free side's edge and both corners of that side. */
+  const DOCK_RESIZE_EDGES: Record<LocalExtensionDockSide, readonly LocalExtensionResizeEdge[]> = {
+    'dock-left': ['e', 'ne', 'se'],
+    'dock-right': ['w', 'nw', 'sw'],
+    'dock-bottom': ['n', 'nw', 'ne'],
+  };
   const disposers = new Map<string, () => void>();
   const registrations = new Map<string, LocalExtensionRegistration>();
   /**
@@ -226,12 +268,23 @@
     return renderedExtensions.map((extension) => {
       const mode = modeFor(extension.id);
       const collapsed = mode === 'collapsed';
+      const openMode = collapsed ? getLocalExtensionRestoreMode(dockLayout, extension.id) : mode;
+      const rect = dragRect?.id === extension.id ? dragRect : null;
       return {
         id: extension.id,
-        mode: collapsed ? getLocalExtensionRestoreMode(dockLayout, extension.id) : mode,
+        mode: openMode,
         collapsed,
-        position: dragPosition?.id === extension.id ? dragPosition : getLocalExtensionPosition(dockLayout, extension.id),
-        size: dragSize?.id === extension.id ? dragSize : getLocalExtensionSize(dockLayout, extension.id),
+        position: rect
+          ? { x: rect.x, y: rect.y }
+          : dragPosition?.id === extension.id ? dragPosition : getLocalExtensionPosition(dockLayout, extension.id),
+        size: rect
+          ? { width: rect.width, height: rect.height }
+          : getLocalExtensionSize(dockLayout, extension.id),
+        dockGeometry: dragDockGeometry?.id === extension.id
+          ? dragDockGeometry.geometry
+          : isLocalExtensionDockSide(openMode)
+            ? getLocalExtensionDockGeometry(dockLayout, extension.id, openMode)
+            : undefined,
         preferredSize: registrations.get(extension.id)?.preferredSize,
       };
     });
@@ -262,13 +315,10 @@
     return () => observer.disconnect();
   });
 
-  /** Current floating size: live resize, stored size, else the window-based default. */
+  /** Current floating size: stored size, else the window-based default. */
   function sizeFor(id: string): LocalExtensionFloatingSize | undefined {
     if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
       return undefined;
-    }
-    if (dragSize?.id === id) {
-      return clampLocalExtensionSize(dragSize, viewport);
     }
     const stored = getLocalExtensionSize(dockLayout, id);
     if (stored) {
@@ -290,6 +340,60 @@
     return stored ? clampLocalExtensionPosition(stored, viewport, panelWidth) : undefined;
   }
 
+  /** Geometry of a docked panel as laid out right now, in stored-geometry terms. */
+  function dockGeometryFromRect(
+    mode: LocalExtensionDockSide,
+    rect: LocalExtensionPanelRect,
+  ): LocalExtensionDockGeometry {
+    return mode === 'dock-bottom'
+      ? { cross: rect.height, main: rect.width, offset: rect.x - LOCAL_EXTENSION_LAYOUT_MARGIN }
+      : { cross: rect.width, main: rect.height, offset: rect.y - LOCAL_EXTENSION_LAYOUT_MARGIN };
+  }
+
+  /** The stored dock geometry, or the panel's current rect when nothing is stored. */
+  function dockGeometryFor(id: string, mode: LocalExtensionDockSide): LocalExtensionDockGeometry {
+    return getLocalExtensionDockGeometry(dockLayout, id, mode)
+      ?? dockGeometryFromRect(mode, panelRects[id]);
+  }
+
+  /** A docked panel moves along its side only while neighbours leave it room. */
+  function dockedMoveRange(id: string): { start: number; end: number } | null {
+    const mode = modeFor(id);
+    if (!isLocalExtensionDockSide(mode) || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return null;
+    }
+    const range = dockedPanelFreeRange(layoutPanels(), viewport, id);
+    const rect = panelRects[id];
+    if (!range || !rect) {
+      return null;
+    }
+    const span = mode === 'dock-bottom' ? rect.width : rect.height;
+    return range.end - range.start > span ? range : null;
+  }
+
+  /** Store a dock gesture's geometry and freeze the neighbours where they are. */
+  function commitDockGeometry(
+    id: string,
+    mode: LocalExtensionDockSide,
+    geometry: LocalExtensionDockGeometry,
+  ): void {
+    let next = setLocalExtensionDockGeometry(dockLayout, id, mode, geometry);
+    for (const extension of renderedExtensions) {
+      if (extension.id === id || modeFor(extension.id) !== mode) continue;
+      next = setLocalExtensionDockGeometry(
+        next, extension.id, mode, dockGeometryFromRect(mode, panelRects[extension.id]));
+    }
+    dockLayout = next;
+    saveLocalExtensionDockLayout(dockLayout);
+  }
+
+  function resizeEdgesFor(mode: LocalExtensionDockMode): readonly LocalExtensionResizeEdge[] {
+    if (mode === 'floating') {
+      return FLOATING_RESIZE_EDGES;
+    }
+    return isLocalExtensionDockSide(mode) ? DOCK_RESIZE_EDGES[mode] : [];
+  }
+
   function panelStyle(id: string): string {
     const rect = panelRects[id];
     let style = `--lx-x:${rect.x}px;--lx-y:${rect.y}px;--lx-w:${rect.width}px;--lx-h:${rect.height}px;`;
@@ -308,65 +412,110 @@
 
   function onHeaderPointerDown(event: PointerEvent, id: string): void {
     // One pointer owns a drag; a second pointer cannot take it over.
-    if (dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+    if (dragSession || dockDragSession || event.button !== 0) {
       return;
     }
     if ((event.target as Element | null)?.closest('button')) {
       return;
     }
+    const mode = modeFor(id);
     measureViewport();
     if (viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
       return;
     }
     const header = event.currentTarget as HTMLElement;
-    let origin = freePositionFor(id);
-    if (!origin) {
-      const rect = header.closest('section')?.getBoundingClientRect();
-      const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
-      origin = { x: rect?.left ?? 0, y: (rect?.top ?? 0) - hostTop };
+    if (mode === 'floating') {
+      let origin = freePositionFor(id);
+      if (!origin) {
+        const rect = header.closest('section')?.getBoundingClientRect();
+        const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
+        origin = { x: rect?.left ?? 0, y: (rect?.top ?? 0) - hostTop };
+      }
+      dragSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin };
+    } else if (isLocalExtensionDockSide(mode)) {
+      const range = dockedMoveRange(id);
+      if (!range) {
+        // The panel fills the room its neighbours leave: nothing to move along.
+        return;
+      }
+      dockDragSession = {
+        id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        mode, origin: dockGeometryFor(id, mode), range,
+      };
+    } else {
+      return;
     }
-    dragSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin };
     header.setPointerCapture?.(event.pointerId);
     event.preventDefault();
   }
 
   function onHeaderPointerMove(event: PointerEvent): void {
-    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+    if (dragSession && event.pointerId === dragSession.pointerId) {
+      const next = clampLocalExtensionPosition(
+        {
+          x: dragSession.origin.x + event.clientX - dragSession.startX,
+          y: dragSession.origin.y + event.clientY - dragSession.startY,
+        },
+        viewport,
+        sizeFor(dragSession.id)?.width,
+      );
+      dragPosition = { id: dragSession.id, ...next };
       return;
     }
-    const next = clampLocalExtensionPosition(
-      {
-        x: dragSession.origin.x + event.clientX - dragSession.startX,
-        y: dragSession.origin.y + event.clientY - dragSession.startY,
-      },
-      viewport,
-      sizeFor(dragSession.id)?.width,
-    );
-    dragPosition = { id: dragSession.id, ...next };
+    if (!dockDragSession || event.pointerId !== dockDragSession.pointerId) {
+      return;
+    }
+    const session = dockDragSession;
+    const delta = session.mode === 'dock-bottom'
+      ? event.clientX - session.startX
+      : event.clientY - session.startY;
+    const offset = Math.round(Math.min(
+      Math.max(session.origin.offset + delta, session.range.start),
+      Math.max(session.range.start, session.range.end - session.origin.main),
+    ));
+    dragDockGeometry = {
+      id: session.id,
+      mode: session.mode,
+      geometry: { ...session.origin, offset },
+    };
   }
 
   /** Drop an unfinished drag without saving (lost capture, cancel, header removed). */
   function cancelHeaderDrag(event?: PointerEvent): void {
-    if (!dragSession || (event && event.pointerId !== dragSession.pointerId)) {
-      return;
+    if (dragSession && (!event || event.pointerId === dragSession.pointerId)) {
+      dragSession = null;
+      dragPosition = null;
     }
-    dragSession = null;
-    dragPosition = null;
+    if (dockDragSession && (!event || event.pointerId === dockDragSession.pointerId)) {
+      dockDragSession = null;
+      dragDockGeometry = null;
+    }
   }
 
   /** Save only on the owning pointer's own release. */
   function endHeaderDrag(event: PointerEvent): void {
-    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+    if (dragSession && event.pointerId === dragSession.pointerId) {
+      const id = dragSession.id;
+      const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport, sizeFor(id)?.width);
+      dragSession = null;
+      dragPosition = null;
+      (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+      if (position) {
+        dockLayout = setLocalExtensionPosition(dockLayout, id, position);
+        saveLocalExtensionDockLayout(dockLayout);
+      }
       return;
     }
-    const id = dragSession.id;
-    const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport, sizeFor(id)?.width);
-    dragSession = null;
-    dragPosition = null;
+    if (!dockDragSession || event.pointerId !== dockDragSession.pointerId) {
+      return;
+    }
+    const { id, mode } = dockDragSession;
+    const geometry = dragDockGeometry?.id === id ? dragDockGeometry.geometry : null;
+    dockDragSession = null;
+    dragDockGeometry = null;
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
-    if (position) {
-      dockLayout = setLocalExtensionPosition(dockLayout, id, position);
-      saveLocalExtensionDockLayout(dockLayout);
+    if (geometry) {
+      commitDockGeometry(id, mode, geometry);
     }
   }
 
@@ -378,13 +527,17 @@
           dragSession = null;
           dragPosition = null;
         }
+        if (dockDragSession?.id === id) {
+          dockDragSession = null;
+          dragDockGeometry = null;
+        }
       },
     };
   }
 
-  function onResizePointerDown(event: PointerEvent, id: string, edge: 'e' | 's' | 'se'): void {
+  function onResizePointerDown(event: PointerEvent, id: string, edge: LocalExtensionResizeEdge): void {
     // One pointer owns a resize; a second pointer cannot take it over.
-    if (resizeSession || dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+    if (resizeSession || dockResizeSession || dragSession || dockDragSession || event.button !== 0) {
       return;
     }
     measureViewport();
@@ -392,25 +545,58 @@
       return;
     }
     event.stopPropagation();
-    const origin = sizeFor(id) ?? defaultLocalExtensionSize(viewport, registrations.get(id)?.preferredSize);
-    resizeSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin, edge };
+    const mode = modeFor(id);
+    if (mode === 'floating') {
+      // The current rect pins the panel, so the dragged edge follows the mouse
+      // even from the default stack place.
+      resizeSession = {
+        id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        origin: { ...panelRects[id] }, edge,
+      };
+    } else if (isLocalExtensionDockSide(mode)) {
+      const range = dockedPanelFreeRange(layoutPanels(), viewport, id);
+      if (!range) {
+        return;
+      }
+      dockResizeSession = {
+        id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        mode, origin: dockGeometryFor(id, mode), edge, range,
+      };
+    } else {
+      return;
+    }
     (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
     event.preventDefault();
   }
 
   function onResizePointerMove(event: PointerEvent): void {
-    if (!resizeSession || event.pointerId !== resizeSession.pointerId) {
+    if (resizeSession && event.pointerId === resizeSession.pointerId) {
+      dragRect = {
+        id: resizeSession.id,
+        ...resizeLocalExtensionRect(
+          resizeSession.origin,
+          resizeSession.edge,
+          event.clientX - resizeSession.startX,
+          event.clientY - resizeSession.startY,
+          viewport,
+        ),
+      };
       return;
     }
-    const dx = event.clientX - resizeSession.startX;
-    const dy = event.clientY - resizeSession.startY;
-    dragSize = {
-      id: resizeSession.id,
-      ...clampLocalExtensionSize(
-        {
-          width: resizeSession.origin.width + (resizeSession.edge === 's' ? 0 : dx),
-          height: resizeSession.origin.height + (resizeSession.edge === 'e' ? 0 : dy),
-        },
+    if (!dockResizeSession || event.pointerId !== dockResizeSession.pointerId) {
+      return;
+    }
+    const session = dockResizeSession;
+    dragDockGeometry = {
+      id: session.id,
+      mode: session.mode,
+      geometry: resizeDockedGeometry(
+        session.mode,
+        session.origin,
+        session.edge,
+        event.clientX - session.startX,
+        event.clientY - session.startY,
+        session.range,
         viewport,
       ),
     };
@@ -418,26 +604,41 @@
 
   /** Drop an unfinished resize without saving (lost capture, cancel, handle removed). */
   function cancelResizeDrag(event?: PointerEvent): void {
-    if (!resizeSession || (event && event.pointerId !== resizeSession.pointerId)) {
-      return;
+    if (resizeSession && (!event || event.pointerId === resizeSession.pointerId)) {
+      resizeSession = null;
+      dragRect = null;
     }
-    resizeSession = null;
-    dragSize = null;
+    if (dockResizeSession && (!event || event.pointerId === dockResizeSession.pointerId)) {
+      dockResizeSession = null;
+      dragDockGeometry = null;
+    }
   }
 
   /** Save only on the owning pointer's own release. */
   function endResizeDrag(event: PointerEvent): void {
-    if (!resizeSession || event.pointerId !== resizeSession.pointerId) {
+    if (resizeSession && event.pointerId === resizeSession.pointerId) {
+      const id = resizeSession.id;
+      const rect = dragRect?.id === id ? dragRect : null;
+      resizeSession = null;
+      dragRect = null;
+      (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+      if (rect) {
+        dockLayout = setLocalExtensionSize(dockLayout, id, { width: rect.width, height: rect.height });
+        dockLayout = setLocalExtensionPosition(dockLayout, id, { x: rect.x, y: rect.y });
+        saveLocalExtensionDockLayout(dockLayout);
+      }
       return;
     }
-    const size = dragSize && clampLocalExtensionSize(dragSize, viewport);
-    const id = resizeSession.id;
-    resizeSession = null;
-    dragSize = null;
+    if (!dockResizeSession || event.pointerId !== dockResizeSession.pointerId) {
+      return;
+    }
+    const { id, mode } = dockResizeSession;
+    const geometry = dragDockGeometry?.id === id ? dragDockGeometry.geometry : null;
+    dockResizeSession = null;
+    dragDockGeometry = null;
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
-    if (size) {
-      dockLayout = setLocalExtensionSize(dockLayout, id, size);
-      saveLocalExtensionDockLayout(dockLayout);
+    if (geometry) {
+      commitDockGeometry(id, mode, geometry);
     }
   }
 
@@ -447,7 +648,11 @@
       destroy() {
         if (resizeSession?.id === id) {
           resizeSession = null;
-          dragSize = null;
+          dragRect = null;
+        }
+        if (dockResizeSession?.id === id) {
+          dockResizeSession = null;
+          dragDockGeometry = null;
         }
       },
     };
@@ -475,9 +680,17 @@
       dragSession = null;
       dragPosition = null;
     }
+    if (dockDragSession?.id === id) {
+      dockDragSession = null;
+      dragDockGeometry = null;
+    }
     if (resizeSession?.id === id) {
       resizeSession = null;
-      dragSize = null;
+      dragRect = null;
+    }
+    if (dockResizeSession?.id === id) {
+      dockResizeSession = null;
+      dragDockGeometry = null;
     }
     if (mode === 'collapsed') {
       releaseFocus(id);
@@ -597,7 +810,8 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <header
           class="local-extension-header"
-          class:local-extension-header--draggable={currentMode === 'floating'}
+          class:local-extension-header--draggable={currentMode === 'floating'
+            || dockedMoveRange(extension.id) !== null}
           data-local-extension-drag-handle
           onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
           onpointermove={onHeaderPointerMove}
@@ -658,9 +872,9 @@
           class="local-extension-content"
           data-local-extension-container={extension.id}
         ></div>
-        {#if currentMode === 'floating'}
+        {#if resizeEdgesFor(currentMode).length > 0}
           <!-- Mouse resize; keyboard and touch users keep the dock buttons, narrow sheets hide these. -->
-          {#each RESIZE_EDGES as edge (edge)}
+          {#each resizeEdgesFor(currentMode) as edge (edge)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class={`local-extension-resize local-extension-resize--${edge}`}
@@ -762,28 +976,62 @@
     touch-action: none;
   }
 
-  .local-extension-resize--e {
-    top: 0;
-    right: -4px;
-    width: 8px;
-    height: 100%;
+  /* Handles sit inside the panel's overflow, so the full width stays grabbable. */
+  .local-extension-resize--e,
+  .local-extension-resize--w {
+    top: 16px;
+    width: 10px;
+    height: calc(100% - 32px);
     cursor: ew-resize;
   }
 
-  .local-extension-resize--s {
-    bottom: -4px;
-    left: 0;
-    width: 100%;
-    height: 8px;
+  .local-extension-resize--e { right: 0; }
+  .local-extension-resize--w { left: 0; }
+
+  .local-extension-resize--s,
+  .local-extension-resize--n {
+    left: 16px;
+    width: calc(100% - 32px);
+    height: 10px;
     cursor: ns-resize;
   }
 
-  .local-extension-resize--se {
-    right: -5px;
-    bottom: -5px;
-    width: 14px;
-    height: 14px;
+  .local-extension-resize--s { bottom: 0; }
+  .local-extension-resize--n { top: 0; }
+
+  .local-extension-resize--se,
+  .local-extension-resize--nw,
+  .local-extension-resize--ne,
+  .local-extension-resize--sw {
+    width: 16px;
+    height: 16px;
+  }
+
+  .local-extension-resize--se,
+  .local-extension-resize--nw {
     cursor: nwse-resize;
+  }
+
+  .local-extension-resize--ne,
+  .local-extension-resize--sw {
+    cursor: nesw-resize;
+  }
+
+  .local-extension-resize--se { right: 0; bottom: 0; }
+  .local-extension-resize--nw { top: 0; left: 0; }
+  .local-extension-resize--ne { top: 0; right: 0; }
+  .local-extension-resize--sw { bottom: 0; left: 0; }
+
+  /* The grip marks the draggable corner nearest the bottom right of the free side. */
+  .local-extension-resize--se,
+  .local-extension-panel[data-local-extension-dock-mode='dock-right'] .local-extension-resize--sw,
+  .local-extension-panel[data-local-extension-dock-mode='dock-bottom'] .local-extension-resize--ne {
+    background: linear-gradient(135deg,
+      transparent 0 52%,
+      var(--v2-border-control, var(--panel-border)) 52% 62%,
+      transparent 62% 72%,
+      var(--v2-border-control, var(--panel-border)) 72% 82%,
+      transparent 82%);
   }
 
   .local-extension-header {

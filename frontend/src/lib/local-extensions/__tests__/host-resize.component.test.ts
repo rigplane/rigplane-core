@@ -95,15 +95,21 @@ describe('floating local extension panels can be resized (MOR-5354)', () => {
     await resize('alpha', 'se', [100, 100], [300, 200]);
 
     expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('760px');
-    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('700px');
-    expect(stored().extensions.alpha).toEqual({ mode: 'floating', size: { width: 760, height: 700 } });
+    // The dragged edge follows the mouse to the viewport edge (188+600+100 > 800),
+    // and the resize pins the panel where the gesture left it.
+    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('612px');
+    expect(stored().extensions.alpha).toEqual({
+      mode: 'floating',
+      position: { x: 60, y: 188 },
+      size: { width: 760, height: 612 },
+    });
     expect(panel('beta').style.getPropertyValue('--lx-w')).toBe('560px');
 
     await unmount(app!); app = undefined;
     document.body.replaceChildren();
     await start();
     expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('760px');
-    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('700px');
+    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('612px');
   });
 
   it('resizes one dimension per edge handle', async () => {
@@ -114,7 +120,8 @@ describe('floating local extension panels can be resized (MOR-5354)', () => {
 
     await resize('alpha', 's', [100, 100], [200, 150]);
     expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('660px');
-    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('650px');
+    // The bottom edge stops at the viewport edge (188 + 650 > 800).
+    expect(panel('alpha').style.getPropertyValue('--lx-h')).toBe('612px');
   });
 
   it('enforces the usable minimum size', async () => {
@@ -126,7 +133,8 @@ describe('floating local extension panels can be resized (MOR-5354)', () => {
   it('clamps a stored size when the window shrinks, without losing it', async () => {
     await start();
     await resize('alpha', 'se', [100, 100], [540, 200]);
-    expect(stored().extensions.alpha.size).toEqual({ width: 1000, height: 700 });
+    // The bottom edge follows the mouse only as far as the viewport edge.
+    expect(stored().extensions.alpha.size).toEqual({ width: 1000, height: 612 });
 
     setViewport(800, 600);
     window.dispatchEvent(new Event('resize'));
@@ -138,7 +146,7 @@ describe('floating local extension panels can be resized (MOR-5354)', () => {
     window.dispatchEvent(new Event('resize'));
     flushSync();
     expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('1000px');
-    expect(stored().extensions.alpha.size).toEqual({ width: 1000, height: 700 });
+    expect(stored().extensions.alpha.size).toEqual({ width: 1000, height: 612 });
   });
 
   it('ignores resizes on a narrow (sheet) layout', async () => {
