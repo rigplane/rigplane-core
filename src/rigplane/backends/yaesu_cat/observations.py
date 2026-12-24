@@ -1750,6 +1750,13 @@ class YaesuObservationAdapter:
                         quality=quality,
                     )
                 )
+        observations.extend(await self.poll_tuning_state())
+        return tuple(observations)
+
+    async def poll_tuning_state(self) -> tuple[Observation, ...]:
+        """Read the VFO/memory source and channel: slow lane, and after a return."""
+        adapter = self._adapter()
+        observations: list[Observation] = []
         # Tuning source + selected memory channel (MOR-5759 A2). One radio
         # read carries the whole fact triple: IF; P7 for the source, MC0;
         # for the channel (memory mode only), MT for the tag — and the radio
