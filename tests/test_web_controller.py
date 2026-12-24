@@ -525,6 +525,19 @@ async def test_eibi_refresh_writes_catalogue_cache_for_current_controller(
     assert server.command_queue.drain() == []
 
 
+async def test_eibi_identify_route_matches_the_channel_only(station, eibi_catalogue):
+    server, _ = station
+    await request(server, "POST", "/api/v1/eibi/fetch", {"force": False})
+    path = "/api/v1/eibi/identify?freq="
+    beside = await request(server, "GET", f"{path}6074000")
+    assert beside.payload["stations"] == []
+    on_channel = await request(server, "GET", f"{path}6070000")
+    assert [s["station"] for s in on_channel.payload["stations"]] == ["Test Station"]
+    # A caller that names its own tolerance keeps it.
+    wide = await request(server, "GET", f"{path}6074000&tolerance=5000")
+    assert [s["station"] for s in wide.payload["stations"]] == ["Test Station"]
+
+
 async def test_eibi_refresh_exception_is_typed_and_logged(
     station, eibi_catalogue, monkeypatch, caplog
 ):
