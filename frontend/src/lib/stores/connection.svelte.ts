@@ -244,15 +244,20 @@ export function getRadioLinkState(): 'connected' | 'connecting' | 'reconnecting'
   return radioLinkState;
 }
 
-export function isLiveRadioAvailable(): boolean {
-  if (!radioHealth) {
-    return radioReady;
+/** Whether these published facts describe a radio that answers. */
+export function isLiveRadio(ready: boolean, health: RadioHealth | null): boolean {
+  if (!health) {
+    return ready;
   }
   return (
-    radioReady
-    && radioHealth.serverReachable
-    && radioHealth.radioLink === 'connected'
-    && radioHealth.readiness === 'ready'
-    && radioHealth.likelyCause === 'unknown'
+    ready
+    && health.serverReachable
+    && health.radioLink === 'connected'
+    && health.readiness === 'ready'
+    && health.likelyCause === 'unknown'
   );
+}
+
+export function isLiveRadioAvailable(): boolean {
+  return isLiveRadio(radioReady, radioHealth);
 }

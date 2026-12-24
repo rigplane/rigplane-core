@@ -42,6 +42,7 @@
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
+  import { viewGeneration } from '$lib/stores/view-generation.svelte';
   import { MemoryListController } from '$lib/runtime/memory-list.svelte';
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
@@ -1542,14 +1543,16 @@
     const noReadback = runtime.caps?.vfoReadback === 'none';
     const generation = runtime.state?.providerGeneration;
     const matchingGeneration = generation === runtime.caps?.providerGeneration;
+    // MOR-6363: the scope subscription lives as long as the view does.
+    const builtFor = viewGeneration(generation);
     const secondaryAudio = audioScopeStream !== null && source !== 'audio-fft';
     const observedMode = canonicalView?.scopeControls?.mode.reading;
     untrack(() => {
       runtime.scope.setFrameAuthority((authority || noReadback)
-        && typeof generation === 'number' && matchingGeneration
+        && typeof builtFor === 'number' && matchingGeneration
         ? { source: source === 'audio-fft' ? 'audio_fft' : 'hardware',
           receiver: source === 'audio-fft' ? null : authority?.receiver === 'MAIN' ? 0 : authority?.receiver === 'SUB' ? 1 : null,
-          providerGeneration: generation } : null, secondaryAudio ? ['audio_fft'] : []);
+          providerGeneration: builtFor } : null, secondaryAudio ? ['audio_fft'] : []);
       if (observedMode?.status === 'known') runtime.scope.stream(source === 'audio-fft' ? 'audio_fft' : 'hardware').setMode(observedMode.value);
     });
   });

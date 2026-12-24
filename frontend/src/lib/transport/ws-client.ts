@@ -1,15 +1,18 @@
 import { tick } from 'svelte';
+import type { Capabilities } from '../types/capabilities';
 import type { WsCommand, WsIncoming } from '../types/protocol';
+import type { ServerState } from '../types/state';
 import { makeCommandId } from '../types/protocol';
 import { managedTxRefusalToastCode } from '../types/managed-transmit';
 import { messageFromReasonCode } from '../i18n';
 import { refusalBlockedReason, type KeyBlockedReason } from '../../semantic/rx-tx-surface';
-import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
+import { isLiveRadio, isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
 import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
-import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
+import { getRadioState, isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
-import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, clearCapabilities, getCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
+import { endKeptView, isViewKept, keepView, proveKeptView } from '../stores/view-generation.svelte';
 import { setCommandNotSentSink } from '../stores/command-not-sent';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
@@ -1082,8 +1085,7 @@ _ctrl.onStateChange((s) => {
     cancelCapabilitiesRefresh();
     // MOR-5983: first, before the state teardown unmounts the scope surfaces.
     holdScope();
-    resetRadioState();
-    clearCapabilities();
+    clearRadioView();
     // MOR-6056: a link-bound "restoring" must not survive the link.
     setAudioSessionState(null);
     // MOR-1526 (F1 verifier finding): a WS drop that never gets a terminal
@@ -1152,6 +1154,26 @@ function highestSeenGeneration(): number | null {
   return _acceptedProviderGeneration;
 }
 
+/** Empty the radio view; the surfaces on it unmount and let the scope go. */
+function clearRadioView(): void {
+  endKeptView();
+  resetRadioState();
+  clearCapabilities();
+}
+
+/** Build the view of `generation` from scratch: empty first, then described again. */
+function renewRadioView(generation: number): void {
+  clearRadioView();
+  if (_capabilityRefresh?.completed) cancelCapabilitiesRefresh();
+  refreshCapabilities(generation);
+}
+
+/** Two capability documents that differ in nothing but the generation. */
+function describesSameRadio(left: Capabilities, right: Capabilities): boolean {
+  const facts = (caps: Capabilities) => JSON.stringify({ ...caps, providerGeneration: null });
+  return facts(left) === facts(right);
+}
+
 function resetForProviderGeneration(generation: number): void {
   cancelCapabilitiesRefresh();
   _ctrl.cancelNonPtt('provider session replaced');
@@ -1159,8 +1181,12 @@ function resetForProviderGeneration(generation: number): void {
   _hasReceivedFullState = false;
   _acceptedProviderGeneration = null;
   _expectedProviderGeneration = generation;
-  resetRadioState();
-  clearCapabilities();
+  // MOR-6363: a reconnect attempt for a radio that is away anyway keeps the
+  // view until the new generation is described. No command leaves meanwhile:
+  // `sendCommand` and the transmit gate refuse by the same liveness.
+  const shown = getRadioState()?.providerGeneration;
+  if (shown === undefined || isLiveRadioAvailable()) clearRadioView();
+  else keepView(shown);
   // MOR-6056: the new provider's audio session starts unreported, so a
   // "restoring" left over from the replaced radio must not stay.
   setAudioSessionState(null);
@@ -1171,8 +1197,18 @@ function commitCurrentState(): boolean {
     !_hasReceivedFullState
     || _fullState === null
     || _acceptedProviderGeneration === null
-    || !capabilitiesMatchGeneration(_acceptedProviderGeneration)
   ) return false;
+  // MOR-6363: the radio is really back. The view and the scope subscription
+  // are renewed before the page learns that it is live.
+  if (isViewKept()) {
+    const { connection, radioHealth } = _fullState as unknown as ServerState;
+    if (isLiveRadio(connection.radioReady, radioHealth ?? null)) {
+      renewRadioView(_acceptedProviderGeneration);
+      return false;
+    }
+  }
+  if (!capabilitiesMatchGeneration(_acceptedProviderGeneration)) return false;
+  proveKeptView(_acceptedProviderGeneration);
   const committed = setRadioState(_fullState as any);
   // The surfaces that mount on this state have run by the next tick; only then
   // can the scope facts held since the socket drop be let go.
@@ -1196,6 +1232,13 @@ function refreshCapabilities(generation: number): void {
     if (!isCurrent()) return;
     const record = caps as unknown as Record<string, unknown>;
     if (record.stateContractVersion !== 1 || record.providerGeneration !== generation) return;
+    const shown = isViewKept() ? getCapabilities() : null;
+    if (shown !== null && !describesSameRadio(shown, caps)) {
+      // Another radio, or the same one with other abilities.
+      cancelCapabilitiesRefresh();
+      renewRadioView(generation);
+      return;
+    }
     if (setCapabilities(caps)) {
       refresh.completed = true;
       if (commitCurrentState()) markStateUpdated();

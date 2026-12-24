@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { heldScopeFacts } from '$lib/stores/scope-hold.svelte';
+  import { viewGeneration } from '$lib/stores/view-generation.svelte';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
   import SpectrumCanvas from './SpectrumCanvas.svelte';
@@ -2364,7 +2365,7 @@
   <div class="waterfall-area">
     <div class="waterfall-scale"></div>
     <div class="waterfall-content" class:panning={dragging} class:draggable={canPan} bind:this={waterfallContent} bind:clientWidth={audioWaterfallWidth} bind:clientHeight={audioWaterfallHeight} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
-      {#key runtime.state?.providerGeneration}
+      {#key viewGeneration(runtime.state?.providerGeneration)}
       <div class="waterfall-history" data-testid="centre-audio-waterfall-clip" style:clip-path={centreAudioClip(centreWaterfallPolygon, audioWaterfallWidth)} style:visibility={waterfallHidden ? 'hidden' : 'visible'} aria-hidden={waterfallHidden}>
         <WaterfallCanvas
           options={waterfallOptions}

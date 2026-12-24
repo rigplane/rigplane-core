@@ -12,6 +12,7 @@
   import { provideMemoryTagLeave } from './primitives/memory-tag/memory-tag';
   import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
+  import { isKeptViewUnproven } from './lib/stores/view-generation.svelte';
   import { loadReceiveBandPlanSegments } from './lib/stores/band-plan-region.svelte';
   import { getLayoutMode } from './lib/stores/layout.svelte';
   import { readQaCockpitLayoutOverride } from './lib/stores/qa-cockpit-override';
@@ -282,7 +283,10 @@
   // replacement, so the gate — not effect re-execution — decides refreshes.
   let txAuthorityGate = new ManagedTxAuthorityRefreshGate();
   $effect(() => {
-    const state = runtime.state, caps = runtime.caps;
+    // MOR-6363: a view kept through a reconnect attempt still shows the retired
+    // generation; for transmit that generation is over at once.
+    const over = isKeptViewUnproven();
+    const state = over ? null : runtime.state, caps = over ? null : runtime.caps;
     const key = managedTxAuthorityKey(state, caps);
     if (txAuthorityReady && txAuthorityGate.shouldRefresh(key)) {
       txHost.refreshAuthority(state?.providerGeneration ?? null);
