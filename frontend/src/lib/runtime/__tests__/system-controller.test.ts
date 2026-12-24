@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const link = vi.hoisted(() => ({ fetch: vi.fn(), notify: vi.fn() }));
+vi.mock('$lib/transport/ws-client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/transport/ws-client')>(),
+  emitLocalNotification: link.notify,
+}));
+
 import { SystemController } from '../system-controller';
 import { getAudioState, setRxError, setTxError } from '../../stores/audio.svelte';
 
@@ -371,6 +377,45 @@ describe('SystemController credential-free HTTP', () => {
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/api/v1/eibi/identify?freq=14074000',
       { headers: {} },
+    );
+  });
+});
+
+describe('SystemController radio link actions (MOR-6437)', () => {
+  const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status });
+  beforeEach(() => {
+    link.fetch.mockReset();
+    link.notify.mockReset();
+    vi.stubGlobal('fetch', link.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ['disconnectRadio', '/api/v1/radio/disconnect'],
+    ['connectRadio', '/api/v1/radio/connect'],
+  ] as const)('%s posts to the server and leaves the page connected', async (action, path) => {
+    link.fetch.mockResolvedValue(reply(200, { status: 'ok' }));
+    const { calls, controller } = fixture();
+    await controller[action]();
+    expect(link.fetch).toHaveBeenCalledExactlyOnceWith(path, expect.objectContaining({ method: 'POST' }));
+    expect(link.notify).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it('leaves a busy refusal to the banner', async () => {
+    link.fetch.mockResolvedValue(reply(409, { error: 'radio_session_busy', message: 'busy' }));
+    await fixture().controller.connectRadio();
+    expect(link.notify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a refused request', () => Promise.resolve(reply(500, { error: 'command_failed', message: 'no route' }))],
+    ['a lost server', () => Promise.reject(new Error('no route'))],
+  ])('tells the user about %s', async (_name, answer) => {
+    link.fetch.mockImplementation(answer);
+    await fixture().controller.disconnectRadio();
+    expect(link.notify).toHaveBeenCalledExactlyOnceWith(
+      'error', 'Command failed: no route', 'commandExecutionFailed', { reason: 'no route' },
     );
   });
 });

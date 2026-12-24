@@ -41,8 +41,11 @@ class ConnectionError(RigplaneError):
 
 
 class RadioSessionHeldError(ConnectionError):
-    """Raised only by the start-up live-holder stop in
-    ``CoreRadioSessionLifecycle._first_connect_busy_pass``.
+    """The radio refused the login as busy and nothing logs in again.
+
+    Raised by the start-up live-holder stop in
+    ``CoreRadioSessionLifecycle._first_connect_busy_pass`` and by a connect
+    after an owner stop (MOR-6437).
 
     A subclass of :class:`ConnectionError`, so every existing ``except``
     still catches it; the CLI maps it to exit code 3 (a deliberate stop,

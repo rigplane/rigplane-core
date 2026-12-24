@@ -205,6 +205,10 @@ returns HTTP 409:
 {"error":"backend_recovering","message":"backend is already managing radio recovery"}
 ```
 
+After a disconnect the server does not connect by itself. A connect that the
+radio then refuses as busy returns HTTP 409 with `"error": "radio_session_busy"`
+and is not retried.
+
 ### Common commands
 
 - Tuning/control: `set_freq`, `set_mode`, `set_filter`, `set_band`, `ptt`
