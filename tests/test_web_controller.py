@@ -320,6 +320,11 @@ async def test_reauth_controller_and_media_documents(station, monkeypatch, mode,
         key=key,
     )
     assert (stale.status, stale.payload) == (403, wire["controllerInvalidRefusal"])
+    if mode == "remote":
+        # MOR-5768: a remote station checks no key on this read, so the page
+        # cannot probe its grant with it.
+        served = await request(server, "GET", "/api/v1/managed-transmit", key=key)
+        assert served.status == 200
     monkeypatch.setattr(
         "rigplane.runtime.controller_authority.secrets.token_hex",
         lambda size: "b" * (size * 2),
