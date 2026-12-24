@@ -499,6 +499,8 @@
   "core.memory.window.storeTitle": "無線機に保存",
   "core.memory.window.tune": "選局",
   "core.memory.window.tuneByNumber": "番号で選局",
+  "core.memory.window.tuneNotSent": "{slot}を選局できませんでした。無線機には何も送信されていません。もう一度お試しください。",
+  "core.memory.window.tuneOffline": "無線機が接続されていないため、今はこのチャンネルを選局できません。",
   "core.memory.window.undo": "取り消し",
   "core.memory.window.unreadable": "読み取り不可",
   "core.memory.window.writeFailed": "書き込めませんでした。",

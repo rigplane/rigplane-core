@@ -472,6 +472,8 @@
   "core.memory.window.storeTitle": "Сохранить в радио",
   "core.memory.window.tune": "Настроиться",
   "core.memory.window.tuneByNumber": "Настроиться по номеру",
+  "core.memory.window.tuneNotSent": "Настройка на {slot} не выполнена — радио ничего не получило. Попробуйте ещё раз.",
+  "core.memory.window.tuneOffline": "Радио не подключено — сейчас на этот канал не настроиться.",
   "core.memory.window.undo": "Вернуть",
   "core.memory.window.unreadable": "Не читается",
   "core.memory.window.writeFailed": "Не удалось записать.",
