@@ -198,7 +198,7 @@ describe('exportMemoryCsv', () => {
   });
 
   it('keeps a split channel that transmits on its receive frequency through export and back', () => {
-    const imported = importMemoryCsv('Location,Frequency,Duplex,Offset\n1,145.5,split,145.5').channels;
+    const imported = importMemoryCsv('Location,Frequency,Duplex,Offset,Mode\n1,145.5,split,145.5,FM').channels;
     const csv = exportMemoryCsv(imported).csv;
     expect(csv.split('\n')[1]?.split(',').slice(3, 5)).toEqual(['split', '145.500000']);
     expect(importMemoryCsv(csv).channels).toEqual(imported);
