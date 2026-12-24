@@ -16,6 +16,7 @@ from rigplane.core.usb_identity import UsbAudioIdentity
 from rigplane.profiles import get_radio_profile, preferred_serial_bauds
 from rigplane.usb_audio_resolve import AudioDeviceMapping, resolve_audio_for_serial_port
 
+from .hamlib_models import HamlibModelCatalog
 from .hamlib_probe import (
     AuditOperation,
     AuditStatus,
@@ -38,7 +39,16 @@ __all__ = [
     "CivProbeDiagnostic",
     "DiscoveryCandidate",
     "DiscoveryEvidence",
+    "HamlibAuditPayload",
+    "HamlibCandidatePayload",
+    "HamlibCatalogPayload",
+    "HamlibDiscoveryPayload",
+    "HamlibEvidencePayload",
+    "HamlibMessagePayload",
     "HamlibProbeTarget",
+    "HamlibReportedModel",
+    "HamlibSummaryPayload",
+    "HamlibValidationPayload",
     "ProbeAuditRecord",
     "ProbeOptions",
     "ProbeResult",
@@ -1804,7 +1814,7 @@ def _camelize_discovery_value(value: object) -> object:
     return value
 
 
-def _hamlib_catalog_payload(catalog: Any) -> dict[str, object]:
+def _hamlib_catalog_payload(catalog: HamlibModelCatalog) -> HamlibCatalogPayload:
     return {
         "available": catalog.degraded_reason is None and bool(catalog.models),
         "sourceTool": catalog.source_tool,
@@ -1813,41 +1823,43 @@ def _hamlib_catalog_payload(catalog: Any) -> dict[str, object]:
     }
 
 
-def _hamlib_evidence_payload(evidence: object) -> dict[str, object]:
-    payload = {
-        "source": getattr(evidence, "source"),
-        "kind": getattr(evidence, "kind"),
-        "status": getattr(evidence, "status"),
-        "detail": getattr(evidence, "detail"),
+def _hamlib_evidence_payload(evidence: DiscoveryEvidence) -> HamlibEvidencePayload:
+    payload: HamlibEvidencePayload = {
+        "source": evidence.source,
+        "kind": evidence.kind,
+        "status": evidence.status,
     }
-    return {key: value for key, value in payload.items() if value is not None}
+    if evidence.detail is not None:
+        payload["detail"] = evidence.detail
+    return payload
 
 
 def _hamlib_candidate_payload(
-    candidate: object,
+    candidate: DiscoveryCandidate,
     *,
     candidate_id: str,
     auto_selectable: bool,
-) -> dict[str, object]:
+) -> HamlibCandidatePayload:
     return {
         "id": candidate_id,
-        "transport": getattr(candidate, "transport"),
-        "address": getattr(candidate, "address"),
-        "observedIdentity": _camelize_discovery_value(
-            getattr(candidate, "observed_identity")
+        "transport": candidate.transport,
+        "address": candidate.address,
+        "observedIdentity": cast(
+            "dict[str, object]",
+            _camelize_discovery_value(candidate.observed_identity),
         ),
-        "suggestedBackend": getattr(candidate, "suggested_backend"),
-        "suggestedModel": getattr(candidate, "suggested_model"),
-        "confidence": getattr(candidate, "confidence"),
-        "evidence": [
-            _hamlib_evidence_payload(item) for item in getattr(candidate, "evidence")
-        ],
-        "safeNextAction": getattr(candidate, "safe_next_action"),
+        "suggestedBackend": candidate.suggested_backend,
+        "suggestedModel": candidate.suggested_model,
+        "confidence": candidate.confidence,
+        "evidence": [_hamlib_evidence_payload(item) for item in candidate.evidence],
+        "safeNextAction": candidate.safe_next_action,
         "autoSelectable": auto_selectable,
     }
 
 
-def _match_hamlib_catalog_model(serial: dict[str, object], catalog: Any) -> Any | None:
+def _match_hamlib_catalog_model(
+    serial: dict[str, object], catalog: HamlibModelCatalog
+) -> Any | None:
     if catalog.degraded_reason is not None:
         return None
     serial_model = str(serial.get("model") or "").lower()
@@ -1873,9 +1885,9 @@ def _match_hamlib_catalog_model(serial: dict[str, object], catalog: Any) -> Any 
 def _build_hamlib_serial_candidate(
     serial: dict[str, object],
     *,
-    catalog: Any,
+    catalog: HamlibModelCatalog,
     candidate_id: str,
-) -> dict[str, object]:
+) -> HamlibCandidatePayload:
     catalog_match = _match_hamlib_catalog_model(serial, catalog)
     evidence = [
         DiscoveryEvidence(
@@ -1964,8 +1976,32 @@ class HamlibAuditPayload(TypedDict):
     detail: NotRequired[str]
 
 
+class HamlibReportedModel(TypedDict):
+    """The model number the endpoint gave, reported as is.
+
+    ``name`` is the local catalog's name for ``modelId``, or ``None`` when the
+    number is not in the catalog or no catalog was loaded; the number is
+    reported either way, because it travels from the probe and not from the
+    ranking.
+    """
+
+    modelId: int
+    name: str | None
+
+
 class HamlibValidationPayload(TypedDict):
-    """Serialized ``validation`` block of the Hamlib discovery payload."""
+    """Serialized ``validation`` block of the Hamlib discovery payload.
+
+    What the read-only probe observed, and nothing decided on top of it. Core
+    does not reconcile ``reportedModel`` with the model the operator selected
+    and does not say whether such a model may be saved: that is the
+    consumer's call.
+
+    ``reportedModel`` is ``None`` when the endpoint gave no usable number
+    (with several probed endpoints: the first that reported one). ``answered``
+    is ``True`` when at least one read (info, frequency, mode, model) came
+    back ``ok``, and ``False`` when nothing is listening or nothing answered.
+    """
 
     status: str
     readOnly: bool
@@ -1975,6 +2011,73 @@ class HamlibValidationPayload(TypedDict):
     modeReadable: bool
     identityEvidence: str
     audit: list[HamlibAuditPayload]
+    reportedModel: HamlibReportedModel | None
+    answered: bool
+
+
+class HamlibCatalogPayload(TypedDict):
+    """Serialized ``catalog`` block of the Hamlib discovery payload."""
+
+    available: bool
+    sourceTool: str | None
+    modelCount: int
+    degradedReason: str | None
+
+
+class HamlibMessagePayload(TypedDict):
+    """One entry of the Hamlib discovery payload ``messages`` list."""
+
+    severity: str
+    code: str
+    message: str
+
+
+class HamlibEvidencePayload(TypedDict):
+    """One entry of a Hamlib candidate ``evidence`` list."""
+
+    source: str
+    kind: str
+    status: str
+    detail: NotRequired[str]
+
+
+class HamlibCandidatePayload(TypedDict):
+    """One entry of the Hamlib discovery payload ``candidates`` list."""
+
+    id: str
+    transport: str
+    address: str
+    observedIdentity: dict[str, object]
+    suggestedBackend: str
+    suggestedModel: str | None
+    confidence: str
+    evidence: list[HamlibEvidencePayload]
+    safeNextAction: str
+    autoSelectable: bool
+
+
+class HamlibSummaryPayload(TypedDict):
+    """Serialized ``summary`` block of the Hamlib discovery payload."""
+
+    candidateCount: int
+    highConfidenceCount: int
+    autoSelectableCount: int
+
+
+class HamlibDiscoveryPayload(TypedDict):
+    """Top level of the ``rigplane.discovery.hamlib.v1`` payload.
+
+    Built by :func:`build_hamlib_discovery_payload` and carried through the
+    CLI to :func:`rigplane.cli._discover_hamlib.print_hamlib_human`.
+    ``validation`` is present only when endpoints were probed.
+    """
+
+    schema: str
+    catalog: HamlibCatalogPayload
+    candidates: list[HamlibCandidatePayload]
+    messages: list[HamlibMessagePayload]
+    summary: HamlibSummaryPayload
+    validation: NotRequired[HamlibValidationPayload]
 
 
 def _hamlib_audit_payload(audit: ProbeAuditRecord) -> HamlibAuditPayload:
@@ -1991,6 +2094,7 @@ def _hamlib_audit_payload(audit: ProbeAuditRecord) -> HamlibAuditPayload:
 
 def _hamlib_validation_payload(
     results: list[ProbeResult],
+    catalog: HamlibModelCatalog,
 ) -> HamlibValidationPayload:
     audit_records = [record for result in results for record in result.audit]
 
@@ -2017,6 +2121,21 @@ def _hamlib_validation_payload(
     else:
         status = "unconfirmed"
 
+    # The number is the endpoint's own statement: it is reported even when
+    # the catalog cannot name it, and never reconciled with a selection.
+    reported_model_id: int | None = None
+    for result in results:
+        if result.reported_model_id is not None:
+            reported_model_id = result.reported_model_id
+            break
+    reported_model: HamlibReportedModel | None = None
+    if reported_model_id is not None:
+        catalog_model = catalog.models.get(reported_model_id)
+        reported_model = {
+            "modelId": reported_model_id,
+            "name": catalog_model.name if catalog_model is not None else None,
+        }
+
     payload: HamlibValidationPayload = {
         "status": status,
         "readOnly": True,
@@ -2026,18 +2145,23 @@ def _hamlib_validation_payload(
         "modeReadable": mode_readable,
         "identityEvidence": "available" if identity_readable else "unconfirmed",
         "audit": [_hamlib_audit_payload(record) for record in audit_records],
+        "reportedModel": reported_model,
+        # Identity evidence already covers the info and model reads, so this
+        # is every read the probe attempted: nothing answered at all reads
+        # ``False``.
+        "answered": frequency_readable or mode_readable or identity_readable,
     }
     return payload
 
 
 def build_hamlib_discovery_payload(
     *,
-    catalog: Any,
+    catalog: HamlibModelCatalog,
     serial_radios: list[dict[str, object]],
     serial_scan_enabled: bool,
     candidates_requested: bool,
     validation_results: list[ProbeResult],
-) -> dict[str, object]:
+) -> HamlibDiscoveryPayload:
     """Build the stable Hamlib-assisted discovery JSON payload.
 
     Promoted to the public ``rigplane.backends.discovery`` surface (MOR-911)
@@ -2053,10 +2177,11 @@ def build_hamlib_discovery_payload(
         validation_results: Typed probe result objects.
 
     Returns:
-        A dict conforming to the ``rigplane.discovery.hamlib.v1`` schema.
+        A dict conforming to the ``rigplane.discovery.hamlib.v1`` schema; its
+        ``validation`` entry, when present, is a :class:`HamlibValidationPayload`.
     """
-    messages: list[dict[str, object]] = []
-    candidates: list[dict[str, object]] = []
+    messages: list[HamlibMessagePayload] = []
+    candidates: list[HamlibCandidatePayload] = []
 
     if catalog.degraded_reason is not None:
         messages.append(
@@ -2104,15 +2229,13 @@ def build_hamlib_discovery_payload(
             )
 
     high_candidate_ids = [
-        str(candidate["id"])
-        for candidate in candidates
-        if candidate.get("confidence") == "high"
+        str(entry["id"]) for entry in candidates if entry.get("confidence") == "high"
     ]
     if len(high_candidate_ids) == 1:
-        for candidate in candidates:
-            candidate["autoSelectable"] = candidate["id"] == high_candidate_ids[0]
+        for entry in candidates:
+            entry["autoSelectable"] = entry["id"] == high_candidate_ids[0]
 
-    payload: dict[str, object] = {
+    payload: HamlibDiscoveryPayload = {
         "schema": "rigplane.discovery.hamlib.v1",
         "catalog": _hamlib_catalog_payload(catalog),
         "candidates": candidates,
@@ -2124,7 +2247,7 @@ def build_hamlib_discovery_payload(
         },
     }
     if validation_results:
-        payload["validation"] = _hamlib_validation_payload(validation_results)
+        payload["validation"] = _hamlib_validation_payload(validation_results, catalog)
     return payload
 
 
