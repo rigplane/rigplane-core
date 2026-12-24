@@ -541,7 +541,7 @@ async def _run_scenario(
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("radio_id", _RADIOS)
+@pytest.mark.parametrize("radio_id", _RADIOS + ("ic7610",) * 59)
 async def test_ptt_with_marked_audio_both_ways(
     radio_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
