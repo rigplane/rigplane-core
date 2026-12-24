@@ -125,6 +125,10 @@ def _render_outage_ws_trace() -> Any:
             "away": first["envelope"],
             "back": outage["back"]["envelope"],
         }
+        # Age of the newest frame on the real clock; not read by the suite.
+        documents[family]["back"]["data"]["connection"]["liveness"][
+            "lastFrameAgeMs"
+        ] = 0
     return _mask_volatile(documents)
 
 
