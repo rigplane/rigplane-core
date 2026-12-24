@@ -698,6 +698,10 @@
         bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
       }
       root.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
+      // MOR-6398: the local-extension host lives outside .m-landscape, so
+      // the same edge is published on the document root too — its landscape
+      // rules keep expanded panels below the bar that holds PTT.
+      document.documentElement.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
     };
     // The line's appearance changes no size, so the ResizeObserver stays
     // silent then; its `animationend` bubbles to the column and the edge
@@ -720,6 +724,7 @@
         resize?.disconnect();
         mutations.disconnect();
         column.removeEventListener('animationend', sync);
+        document.documentElement.style.removeProperty('--m-ls-overlay-bottom');
       },
     };
   }
@@ -2114,6 +2119,20 @@
 
   .m-content::-webkit-scrollbar {
     display: none;
+  }
+
+  /* MOR-6398: the collapsed extension pills hover in a 40px band above the
+     bottom bar (8px off it, 32px tall — LocalExtensionsHost). While they
+     show, the scroller gets that band (plus an 8px gap) as bottom padding
+     so its last row scrolls clear of the pills, and the step picker opens
+     above them instead of under them. The rules are gated on a collapsed
+     panel existing: no pills, no extra space, nothing shifts. */
+  :global(:root:has(.m-tuning-strip):has(.local-extension-panel--collapsed)) .m-content {
+    padding-bottom: 48px;
+  }
+
+  :global(:root:has(.m-tuning-strip):has(.local-extension-panel--collapsed)) .m-step-picker {
+    margin-bottom: 48px;
   }
 
   /* ── Spectrum ──
