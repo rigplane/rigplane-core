@@ -130,6 +130,7 @@ export class ControllerClient {
    * local session is still owed (MOR-4646): each tick asks for it again.
    */
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** The request for the owed session now on its way; never a second one beside it. */
   private claim: { abort: AbortController; askedAt: number } | null = null;
   private transmissionInPlay: (() => boolean) | null = null;
   private losses = new Set<() => void>();
