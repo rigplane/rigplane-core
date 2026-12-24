@@ -10,7 +10,7 @@ from test_webrtc_attach_path import (  # noqa: F401
     _TX_START, _acquire_session, _attach_audio_pair, _attach_and_serve_audio_rx,
     _attach_text, _ChannelSetPeer, _consumer, _frame, _http_post, _keep_peer_alive,
     _open_audio_pair, _registered, _rx_start_text, _stand_up_stack,
-    _tear_down_stack, _webrtc,
+    _tear_down_stack, _webrtc, await_until,
 )
 
 
@@ -112,8 +112,8 @@ async def test_case3_idle_attachments(ctx):
     assert (await last.reply())["type"] == "audio_tx_format"
     # the normal product exit: the companion closes the pair
     last.close()
-    for _ in range(100):
-        if _registered(stack, "audio") == 3:
-            break
-        await asyncio.sleep(0.05)
-    assert _registered(stack, "audio") == 3
+    await await_until(
+        lambda: _registered(stack, "audio") == 3,
+        timeout=10.0,
+        description="closed attachment gone",
+    )
