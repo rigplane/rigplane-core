@@ -287,6 +287,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../semantic/FrequencyEntryDialog.svelte": notTx("Ordinary receive frequency entry.", 1),
   "../../semantic/MemoryChannelTable.svelte": notTx("Memory browser and ordinary frequency/mode recall; the rename/delete row actions edit the browser-local catalogue only, and the row Clear — on stored and unreadable rows alike — asks once before clearing the listed radio channel — none of this keys the transmitter.", 6),
   "../../semantic/MemoryNumberGrid.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 2),
+  "../../semantic/MemoryReturn.svelte": notTx("Returns the radio from memory to VFO mode; does not key TX.", 1),
   "../../semantic/MemoryWindow.svelte": notTx("Memory browser and ordinary frequency/mode recall; save/rename/delete and the undo edit the browser-local catalogue only, while Store writes the current frequency and mode into the chosen radio channel and Clear clears it — each asking once, none keying the transmitter.", 20),
   "../../semantic/RfFrontEndInstrumentHost.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 7),
   "../../semantic/ScopeControlsSurface.svelte": notTx("Receive spectrum display, source and view settings.", 19),

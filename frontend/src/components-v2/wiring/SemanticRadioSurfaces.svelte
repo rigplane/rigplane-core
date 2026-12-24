@@ -2224,6 +2224,8 @@
         local={{ onTune: tuneLocalChannel }}
         rx={memoryRx}
         vfo={memoryVfo}
+        lastCommandedSource={runtime.state?.lastCommandedSource}
+        memoryTag={view?.memoryTag}
         onClose={closeMemoryWindow}
       />
     {/snippet}
