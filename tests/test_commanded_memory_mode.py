@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from rigplane.backends.yaesu_cat.transport import CatCommandRejected
-from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import VfoNotRestoredError
 from rigplane.core.radio_protocol import TuningSource
 from rigplane.core.state_pipeline_contracts import (
@@ -22,7 +22,6 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.types import CivFrame, bcd_encode
 from rigplane.profiles import get_radio_profile
 from rigplane.runtime.radio import IcomRadio
-from rigplane.types import parse_civ_frame
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SetMemoryMode
 from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_memory_recall import _ack_each, _radio
