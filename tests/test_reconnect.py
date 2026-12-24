@@ -237,6 +237,8 @@ class TestReconnect:
         # shared virtual clock so repeated retries cost no wall time, and
         # fail connect() deterministically so no real socket is touched.
         clock = VirtualClock(start=1000.0)
+        # scope_to replaces the module's ``time`` too; this one reads none.
+        monkeypatch.setattr(reconnect_pause, "time", None, raising=False)
         clock.scope_to(monkeypatch, reconnect_pause)
         statuses: list[dict[str, Any]] = []
         radio.set_reconnect_status_callback(statuses.append)
@@ -592,6 +594,8 @@ class TestReconnectPermanentErrors:
         # Backoff sleeps live in the reconnect pause: point them at the
         # shared virtual clock so the 0.1 s first retry costs no wall time.
         clock = VirtualClock(start=1000.0)
+        # scope_to replaces the module's ``time`` too; this one reads none.
+        monkeypatch.setattr(reconnect_pause, "time", None, raising=False)
         clock.scope_to(monkeypatch, reconnect_pause)
         radio._connected = False
         radio._intentional_disconnect = False
