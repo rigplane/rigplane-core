@@ -947,6 +947,8 @@ class YaesuCatPoller:
                 validate_currency(entry)
             except Exception as exc:
                 self._mark_queued_command_failed(entry, exc)
+                if entry.future is not None and not entry.future.done():
+                    entry.future.set_exception(exc)
                 logger.warning(
                     "YaesuCatPoller: command %s failed currency validation",
                     type(cmd).__name__,
