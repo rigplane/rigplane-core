@@ -1924,6 +1924,7 @@ _TUNING_LEAVES = (
     "memoryChannel",
     "memoryChannelName",
     "lastCommandedSource",
+    "lastRecalledGroup",
     "lastRecalledChannel",
 )
 _REPORTED_LEAVES = _TUNING_LEAVES[:3]
@@ -2774,7 +2775,11 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         "memoryChannelName": "TEST RPT",
     }
     vfo = {"tuningSource": "vfo", "memoryChannel": None, "memoryChannelName": None}
-    no_claim = {"lastCommandedSource": None, "lastRecalledChannel": None}
+    no_claim = {
+        "lastCommandedSource": None,
+        "lastRecalledGroup": None,
+        "lastRecalledChannel": None,
+    }
 
     # MOR-5853: what this server serves a browser — its capabilities and,
     # below, the state frames its client is served — is the frontend's replay
