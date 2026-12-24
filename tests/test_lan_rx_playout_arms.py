@@ -5,8 +5,11 @@ identifiers only; no audio samples or network addresses are recorded.
 """
 
 import json
+import math
 import random
 import statistics
+import struct
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -507,3 +510,202 @@ def test_latency_recovers_within_a_minute_of_a_recorded_stall() -> None:
     # A 100 ms gap needs 140 ms; one 20 ms block may wait on top of that.
     assert max(delay for _, delay, _ in recovered) <= 0.140 + 0.0143
     assert max(held for _, _, held in recovered) <= 0.140 + 0.020 + 0.0143
+
+
+_SHRINK_SINE_RATE = 48_000
+_SHRINK_SINE_FREQ = 1012.5  # 20.25 cycles per 20 ms packet: a hard-cut join jumps
+_SHRINK_SINE_STRIDE = _SHRINK_SINE_RATE // 50  # samples per 20 ms packet
+_SHRINK_FADE_S = 0.003
+_SHRINK_SCENARIO_S = 44.0
+_SHRINK_LATE_SEQ = 50
+_SHRINK_LATE_S = 0.250
+
+
+def _sine_sample(index: int, *, peak: float) -> int:
+    """One sample of the continuous test tone at a global sample index."""
+    return round(
+        peak * math.sin(2 * math.pi * _SHRINK_SINE_FREQ * index / _SHRINK_SINE_RATE)
+    )
+
+
+def _drive_shrink_scenario(
+    codec: AudioCodec,
+    encode: Callable[[int], bytes],
+    *,
+    sample_rate: int = _SHRINK_SINE_RATE,
+) -> tuple[dict[int, bytes], list[tuple[int, bytes]], _RxPlayoutBuffer]:
+    """Feed a continuous stream with one late packet, then calm traffic.
+
+    Packet ``_SHRINK_LATE_SEQ`` arrives ``_SHRINK_LATE_S`` late to grow the
+    delay; the calm traffic that follows shrinks it back to the floor.
+    Returns pushed payloads by seq, delivered real payloads in playout
+    order, and the buffer.
+    """
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(codec, sample_rate, clock)
+    packet = 0.020
+    arrivals = sorted(
+        (seq * packet + (_SHRINK_LATE_S if seq == _SHRINK_LATE_SEQ else 0.0), seq)
+        for seq in range(int(_SHRINK_SCENARIO_S / packet))
+    )
+    generated: dict[int, bytes] = {}
+    delivered: list[tuple[int, bytes]] = []
+    for at, seq in arrivals:
+        while (deadline := buffer.deadline) is not None and deadline < at:
+            clock.advance(max(0.0, deadline - clock()))
+            played = buffer.pop(clock())
+            if played is not None and not played.concealed:
+                delivered.append((played.send_seq, played.data))
+        clock.advance(max(0.0, at - clock()))
+        payload = encode(seq)
+        generated[seq] = payload
+        buffer.push(AudioPacket(0x80, seq, payload, received_at=at), at)
+    return generated, delivered, buffer
+
+
+def _shrink_drops(delivered: list[tuple[int, bytes]]) -> list[tuple[int, int]]:
+    """(previous seq, successor seq) for each one-packet drop but the stall gap."""
+    return [
+        (previous, seq)
+        for (previous, _), (seq, _) in zip(delivered, delivered[1:])
+        if seq - previous == 2 and previous + 1 != _SHRINK_LATE_SEQ
+    ]
+
+
+def _assert_channel_joins(
+    flat: list[int], joins: list[int], heads: list[int], *, fade: int
+) -> None:
+    """Join steps stay within the channel's own largest step (MOR-6538).
+
+    The faded head must also start exactly where the dropped head starts.
+    """
+    ordinary = max(
+        abs(second - first)
+        for index, (first, second) in enumerate(zip(flat, flat[1:]))
+        if all(abs(index + 1 - join) > fade + 40 for join in joins)
+    )
+    limit = ordinary * 1.25 + 2  # fade interpolation plus sample quantization
+    for join, head in zip(joins, heads):
+        region = flat[join - 1 : join + fade]
+        assert max(abs(b - a) for a, b in zip(region, region[1:])) <= limit
+        assert flat[join] == head
+
+
+@pytest.mark.parametrize(
+    ("codec", "width", "channels", "peak", "silence"),
+    [
+        (AudioCodec.PCM_1CH_16BIT, 2, 1, 20000, 0),
+        (AudioCodec.PCM_2CH_16BIT, 2, 2, 20000, 0),
+        (AudioCodec.PCM_1CH_8BIT, 1, 1, 100, 128),
+        (AudioCodec.PCM_2CH_8BIT, 1, 2, 100, 128),
+    ],
+)
+def test_shrink_crossfades_a_dropped_pcm_packet(
+    codec: AudioCodec, width: int, channels: int, peak: int, silence: int
+) -> None:
+    """MOR-6538: no step at a shrink join exceeds the tone's own largest step."""
+    stride = _SHRINK_SINE_STRIDE
+
+    def encode(seq: int) -> bytes:
+        out = bytearray()
+        for i in range(stride):
+            frame = [silence + _sine_sample(seq * stride + i, peak=peak)]
+            frame += [silence] * (channels - 1)
+            out += struct.pack(f"<{channels}h", *frame) if width == 2 else bytes(frame)
+        return bytes(out)
+
+    def decode(payload: bytes) -> list[int]:
+        if width == 2:
+            return list(struct.unpack(f"<{len(payload) // 2}h", payload))
+        return list(payload)
+
+    generated, delivered, buffer = _drive_shrink_scenario(codec, encode)
+    assert buffer.delay == pytest.approx(_RX_MIN_DELAY)
+    decoded = {seq: decode(payload) for seq, payload in delivered}
+    flats = [
+        [value for seq, _ in delivered for value in decoded[seq][channel::channels]]
+        for channel in range(channels)
+    ]
+    joins: list[int] = []
+    heads: list[list[int]] = []
+    offset = 0
+    for (previous, _), (seq, _) in zip(delivered, delivered[1:]):
+        offset += len(decoded[previous]) // channels
+        if seq - previous == 2 and previous + 1 != _SHRINK_LATE_SEQ:
+            joins.append(offset)
+            heads.append(decode(generated[previous + 1])[:channels])
+    assert len(joins) >= 5
+    fade = round(_SHRINK_SINE_RATE * _SHRINK_FADE_S)
+    for channel in range(channels):
+        if channel > 0:
+            assert all(value == silence for value in flats[channel])
+            continue
+        _assert_channel_joins(
+            flats[channel], joins, [head[channel] for head in heads], fade=fade
+        )
+
+
+def test_shrink_crossfade_keeps_stereo_channels_separate() -> None:
+    """MOR-6538: the fade mixes time, never the 16-bit stereo channels."""
+    stride = _SHRINK_SINE_STRIDE
+
+    def encode(seq: int) -> bytes:
+        out = bytearray()
+        for i in range(stride):
+            index = seq * stride + i
+            left = _sine_sample(index, peak=20000)
+            right = round(
+                20000
+                * math.cos(2 * math.pi * _SHRINK_SINE_FREQ * index / _SHRINK_SINE_RATE)
+            )
+            out += struct.pack("<2h", left, right)
+        return bytes(out)
+
+    generated, delivered, buffer = _drive_shrink_scenario(
+        AudioCodec.PCM_2CH_16BIT, encode
+    )
+    assert buffer.delay == pytest.approx(_RX_MIN_DELAY)
+    decoded = {
+        seq: list(struct.iter_unpack("<2h", payload)) for seq, payload in delivered
+    }
+    left = [sample for seq, _ in delivered for sample, _ in decoded[seq]]
+    right = [sample for seq, _ in delivered for _, sample in decoded[seq]]
+    joins: list[int] = []
+    heads: list[tuple[int, int]] = []
+    offset = 0
+    for (previous, _), (seq, _) in zip(delivered, delivered[1:]):
+        offset += len(decoded[previous])
+        if seq - previous == 2 and previous + 1 != _SHRINK_LATE_SEQ:
+            joins.append(offset)
+            heads.append(struct.unpack_from("<2h", generated[previous + 1]))
+    assert len(joins) >= 5
+    fade = round(_SHRINK_SINE_RATE * _SHRINK_FADE_S)
+    _assert_channel_joins(left, joins, [sample for sample, _ in heads], fade=fade)
+    _assert_channel_joins(right, joins, [sample for _, sample in heads], fade=fade)
+
+
+@pytest.mark.parametrize(
+    ("codec", "rate", "encode"),
+    [
+        (
+            AudioCodec.ULAW_1CH,
+            8_000,
+            lambda seq: bytes((seq + i) & 0xFF for i in range(160)),
+        ),
+        (
+            AudioCodec.OPUS_1CH,
+            48_000,
+            lambda seq: b"\xf8" + bytes((seq + i) & 0xFF for i in range(9)),
+        ),
+    ],
+)
+def test_shrink_keeps_ulaw_and_opus_bytes_untouched(
+    codec: AudioCodec, rate: int, encode: Callable[[int], bytes]
+) -> None:
+    """MOR-6538: u-law and Opus keep the hard cut — drops happen, bytes do not change."""
+    generated, delivered, buffer = _drive_shrink_scenario(
+        codec, encode, sample_rate=rate
+    )
+    assert buffer.delay == pytest.approx(_RX_MIN_DELAY)
+    assert len(_shrink_drops(delivered)) >= 5
+    assert all(payload == generated[seq] for seq, payload in delivered)
