@@ -229,14 +229,22 @@ async def test_tuning_one_receiver_leaves_the_other() -> None:
         await _holds(sim, _MAIN, retuned)
 
 
-async def test_control_tuning_confirmed_but_ignored() -> None:
+async def test_control_tuning_confirmed_but_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An ACK without a change fails the read-back of either receiver."""
     row = ROWS[0]
-    ignored = [(0x25, 0x01), (0x05, None)]
-    async with (
-        _simulator(row, ignored_civ_commands=ignored) as sim,
-        _core(row, sim) as radio,
-    ):
+    async with _simulator(row) as sim, _core(row, sim) as radio:
+        native = sim._dispatch_civ_native  # noqa: SLF001
+
+        # ``ignored_civ_commands`` cannot tell a 25 write from its read-back:
+        # both carry the same selector byte.
+        def ignore_writes(cmd: int, payload: bytes, source: int) -> bytes | None:
+            if cmd == 0x05 or (cmd == 0x25 and len(payload) > 1):
+                return sim._civ_ack(source, sim._radio_addr)  # noqa: SLF001
+            return native(cmd, payload, source)
+
+        monkeypatch.setattr(sim, "_dispatch_civ_native", ignore_writes)
         before = (sim.vfo("MAIN"), sim.vfo("SUB"))
         with pytest.raises(CommandError, match="contradicts"):
             await _tune(radio, _SUB)
