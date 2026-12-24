@@ -2,7 +2,8 @@ import type { MemoryCsvColumnTarget, MemoryCsvField } from './types';
 
 /**
  * The generic CSV header a running CHIRP program writes (MOR-3647): the
- * column names and value spellings the export side emits. The order below is
+ * column names and value spellings; `exportedColumns` says which of them the
+ * export side emits. The order below is
  * the file's own order. `Location` is first: the CHIRP documentation requires
  * it to stay the first column even when the rest are reordered.
  */
@@ -31,6 +32,26 @@ export const MEMORY_CSV_COLUMNS = [
 ] as const;
 
 export type MemoryCsvCanonicalColumn = (typeof MEMORY_CSV_COLUMNS)[number];
+
+/**
+ * Columns the export never writes: a channel has no value for them, and CHIRP
+ * (next-20250110) refuses every row where one of them is present but blank.
+ * Without the column it takes its own default. Import still reads them.
+ */
+const NEVER_EXPORTED: ReadonlySet<MemoryCsvCanonicalColumn> = new Set(['RxDtcsCode', 'CrossMode', 'TStep', 'Power']);
+
+/** Columns with a number or code, left out for the same reason when no channel has one. */
+const EXPORTED_WHEN_FILLED: ReadonlySet<MemoryCsvCanonicalColumn> = new Set([
+  'rToneFreq', 'cToneFreq', 'DtcsCode', 'DtcsPolarity',
+]);
+
+/** The columns of an export whose rows are `cells`, in the layout's order. */
+export function exportedColumns(
+  cells: readonly Partial<Record<MemoryCsvCanonicalColumn, string>>[],
+): MemoryCsvCanonicalColumn[] {
+  return MEMORY_CSV_COLUMNS.filter((column) => !NEVER_EXPORTED.has(column)
+    && (!EXPORTED_WHEN_FILLED.has(column) || cells.some((row) => row[column])));
+}
 
 /** Columns that carry a channel field in rule-based (header-driven) import. */
 export const MEMORY_CSV_FIELD_COLUMNS: Readonly<Record<MemoryCsvCanonicalColumn, MemoryCsvField | null>> = {

@@ -22,14 +22,17 @@ search apply. The window names everything the file cannot carry before you save.
 | `Mode` | Mode; `CW-R`, `RTTY-R`, `FM-N`, `AM-N` and `C4FM-DN` are written `CWR`, `RTTYR`, `NFM`, `NAM` and `DN` |
 | `Comment` | The radio's own group and channel, when it has groups |
 
-`RxDtcsCode`, `CrossMode`, `TStep`, `Skip`, `Power`, `URCALL`, `RPT1CALL`,
-`RPT2CALL` and `DVCODE` are always blank.
+`Skip`, `URCALL`, `RPT1CALL`, `RPT2CALL` and `DVCODE` are always blank.
+`RxDtcsCode`, `CrossMode`, `TStep` and `Power` are not written, because a channel
+has no value for them and CHIRP refuses them blank. The tone and DTCS columns are
+left out when no channel in the file has a value, as in the **In RigPlane** list.
+Import reads files with or without these columns.
 
 - The filter, the data mode mark, and the transmit mode and tone of a split
   channel have no column.
 - When two groups hold the same channel number, the channels are numbered from 1.
 - The FTX-1 does not report the shift size or the tone frequency of a channel.
-  Those cells stay blank.
+  The shift cells stay blank, and the tone columns are left out.
 
 ## Import
 

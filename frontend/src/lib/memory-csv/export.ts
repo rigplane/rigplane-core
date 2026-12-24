@@ -17,7 +17,15 @@ import {
   quoteField,
   stripControlChars,
 } from './table';
-import { formatCsvMode, formatDtcsPolarity, MEMORY_CSV_COLUMNS } from './mapping';
+import {
+  exportedColumns,
+  formatCsvMode,
+  formatDtcsPolarity,
+  type MemoryCsvCanonicalColumn,
+} from './mapping';
+
+/** One row by column name; a column that is absent is blank. */
+type CsvCells = Partial<Record<MemoryCsvCanonicalColumn, string>>;
 
 export interface MemoryCsvExportOptions {
   /**
@@ -81,16 +89,16 @@ function exportRow(
   channel: MemoryCsvChannel,
   index: number,
   commentFor: MemoryCsvExportOptions['commentFor'],
-): { line: string | null; result: MemoryCsvExportRowResult } {
+): { cells: CsvCells | null; result: MemoryCsvExportRowResult } {
   const notes: MemoryCsvNote[] = [];
-  const fail = (error: MemoryCsvRowError): { line: string | null; result: MemoryCsvExportRowResult } => ({
-    line: null,
+  const fail = (error: MemoryCsvRowError): { cells: CsvCells | null; result: MemoryCsvExportRowResult } => ({
+    cells: null,
     result: { row: index, ok: false, error, notes },
   });
 
   if (channel.empty) {
     notes.push({ row: index, column: null, field: 'empty', code: 'skipped-empty', from: 'true', to: null });
-    return { line: null, result: { row: index, ok: true, error: null, notes } };
+    return { cells: null, result: { row: index, ok: true, error: null, notes } };
   }
 
   if (!Number.isInteger(channel.channel) || channel.channel < 0) {
@@ -269,31 +277,21 @@ function exportRow(
     });
   }
 
-  const cells = [
-    String(channel.channel),
-    named.cell,
-    formatMhz(frequencyHz),
-    duplexCell,
-    offsetCell,
-    toneCell,
-    rTone.cell,
-    cTone.cell,
-    dtcsCell,
-    polarityCell,
-    '',
-    '',
-    modeCell,
-    '',
-    '',
-    '',
-    commented.cell,
-    '',
-    '',
-    '',
-    '',
-  ];
   return {
-    line: cells.map((cell) => quoteField(cell, ',')).join(','),
+    cells: {
+      Location: String(channel.channel),
+      Name: named.cell,
+      Frequency: formatMhz(frequencyHz),
+      Duplex: duplexCell,
+      Offset: offsetCell,
+      Tone: toneCell,
+      rToneFreq: rTone.cell,
+      cToneFreq: cTone.cell,
+      DtcsCode: dtcsCell,
+      DtcsPolarity: polarityCell,
+      Mode: modeCell,
+      Comment: commented.cell,
+    },
     result: { row: index, ok: true, error: null, notes },
   };
 }
@@ -302,12 +300,17 @@ export function exportMemoryCsv(
   channels: MemoryCsvChannel[],
   options: MemoryCsvExportOptions = {},
 ): MemoryCsvExportResult {
-  const lines: string[] = [MEMORY_CSV_COLUMNS.join(',')];
   const rows: MemoryCsvExportRowResult[] = [];
+  const written: CsvCells[] = [];
   channels.forEach((channel, index) => {
-    const { line, result } = exportRow(channel, index, options.commentFor);
+    const { cells, result } = exportRow(channel, index, options.commentFor);
     rows.push(result);
-    if (line !== null) lines.push(line);
+    if (cells !== null) written.push(cells);
   });
+  const columns = exportedColumns(written);
+  const lines = [
+    columns.join(','),
+    ...written.map((cells) => columns.map((column) => quoteField(cells[column] ?? '', ',')).join(',')),
+  ];
   return { csv: lines.join('\n'), rows, fileNotes: [] };
 }
