@@ -631,6 +631,15 @@
     letter-spacing: 0.05em;
   }
 
+  .radio-reason-label {
+    font-size: 9px;
+    font-weight: 700;
+    margin-left: 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+  }
+
   /* MOR-1791: TX codec fallback — a working state, so it borrows the
      yellow "degraded" tone rather than the red fault tone. */
   .codec-fallback-label {

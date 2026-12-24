@@ -1726,7 +1726,7 @@ the classified health facts change.
 | `radio_network_lost` | Server is reachable, but the radio link is disconnected or reconnecting. |
 | `radio_remote_control_unreachable` | Server is reachable and the radio host answers, but its remote-control server is not listening; the link is disconnected or reconnecting. |
 | `radio_not_responding` | Radio link still exists, but CI-V/control data is delayed or stalled. |
-| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all. |
+| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all, or the link is open and the radio refuses every request (CI-V `FA`, CAT `?;`) without answering one (`src/rigplane/core/serial_health.py: SerialLinkHealth.record_refusal`). |
 | `radio_not_connected` | Server is reachable. It started while the radio's serial port could not be opened, the latest attempt to open the port failed, and the radio has not answered since. |
 | `radio_session_busy` | The radio's LAN session is held by another client during a start-up busy hold; the first connect keeps retrying. |
 | `operator_disconnected` | The operator disconnected the radio on purpose; health readiness is `idle`, which appears only with this cause (`src/rigplane/web/runtime_helpers.py: classify_radio_health`). |

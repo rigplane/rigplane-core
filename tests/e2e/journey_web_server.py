@@ -32,6 +32,14 @@ from serial_stub import SerialMockRadio  # noqa: E402
 class JourneyRadio(SerialMockRadio):
     """SerialMockRadio plus the active-receiver observation the frequency entry needs."""
 
+    #: The two facts a serial backend publishes for a radio that refuses every
+    #: request (``core/serial_health.py: SerialLinkHealth``), set by the seam.
+    radio_refusing = False
+
+    @property
+    def radio_ready(self) -> bool:
+        return self.connected and not self.radio_refusing
+
     # Production counterpart: CivRuntime._observations_from_frame in src/rigplane/runtime/_civ_rx.py (CI-V 0x07 0xD2 reply -> slow_state.active).
     def baseline_observations(self) -> tuple[Observation, ...]:
         active_receiver = Observation(
@@ -177,7 +185,9 @@ def parse_args() -> argparse.Namespace:
             "flips false (the poller backs off and state broadcasts stop) and the "
             "server's own connection_state callback fires, broadcasting the "
             "rigConnected=false state update and the 'Radio disconnected' notification. "
-            "When the file disappears again the link is restored the same way."
+            "When the file disappears again the link is restored the same way. A file "
+            "holding the word 'refuse' keeps the link up instead and makes the radio "
+            "refuse every request, as one switched off by its button does (MOR-5777)."
         ),
     )
     return parser.parse_args()
@@ -190,7 +200,11 @@ async def _rig_link_seam(
     dropped = False
     while True:
         present = drop_file.exists()
-        if present and not dropped:
+        refusing = present and drop_file.read_text().strip() == "refuse"
+        if refusing is not radio.radio_refusing:
+            radio.radio_refusing = refusing
+            server._on_radio_state_change("liveness", {})
+        elif present and not refusing and not dropped:
             await radio.disconnect()
             server._on_radio_state_change("connection_state", {"connected": False})
             dropped = True

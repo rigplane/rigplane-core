@@ -1772,6 +1772,20 @@ describe('control channel singleton', () => {
     unsubscribe();
   });
 
+  it('asks the health gate for a key press as a key press (MOR-5777)', async () => {
+    // The real gate answers a key differently from any other command:
+    // connection.test.ts pins that half.
+    vi.mocked(isLiveRadioAvailable).mockImplementation((forKey = false) => forKey);
+    const { connect, sendCommand } = await import('../ws-client');
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+    expect(sendCommand('set_freq', { freq: 14_074_000 }, 'off-freq')).toBe(false);
+    expect(sendCommand('ptt_on', {}, 'off-key')).toBe(true);
+    expect(instances[0].sent.map((frame) => JSON.parse(frame))).toMatchObject([
+      { type: 'cmd', name: 'ptt_on', id: 'off-key' },
+    ]);
+  });
+
   it('queues idempotent offline dispatch under the transport policy even while health facts are reset (MOR-1526 R2)', async () => {
     // Transport-offline is NOT the health gate's jurisdiction: after a real
     // disconnect the 'disconnected' transition resets rigConnected/radioReady/

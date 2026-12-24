@@ -355,13 +355,18 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     unmount(instance);
   });
 
-  // Normal RX must stay overlay-free even while the not-answering cause
-  // lingers: powerOn was observed true, so the radio had answered — the
-  // cause alone, whatever the link state, must not bring the overlay back.
-  it('does not show the not-answering overlay when power is observed on, whatever the link state', () => {
+  // MOR-5777: a radio switched off by its own button never reports powerOn
+  // false, so the server's cause wins over the powerOn read before that.
+  it('covers the old values although power was last read as on', () => {
     h.radioPowerOn = true;
-    h.radioHealth = { radioLink: 'reconnecting', likelyCause: 'radio_powered_off_likely' };
+    h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
     const instance = mountAt(AppGlobalHost);
+    expect(powerEl()?.getAttribute('data-state')).toBe('not-answering');
+    expect(powerEl()?.querySelector('.power-on-btn')).not.toBeNull();
+
+    h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_not_responding' };
+    h.notifyRuntime();
+    flushSync();
     expect(powerEl()).toBeNull();
     unmount(instance);
   });
