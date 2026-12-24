@@ -6468,7 +6468,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Where fresh reads supply the profile's whole record (MOR-6402),
         the record is written by number instead (``1A 00``): nothing is
         selected, so the Store also works while the radio is in memory
-        mode and the dial and mode stay as they are.
+        mode and the dial and mode stay as they are. The select + ``09``
+        Store is refused before its first frame while a memory RigPlane
+        commanded is standing: it cannot store the dial from there.
         """
         if channel is None and group is None:
             async with memory_slot_operation(self):
@@ -6517,23 +6519,21 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             if record_frame is not None:
                 await self._expect_memory_ack(record_frame, operation)
                 return
+            if self._commanded_memory.active:
+                # The select below would move a radio in memory mode to the
+                # target channel, whose own content 09 then writes back: an
+                # empty target is refused, an occupied one is acknowledged
+                # unchanged. Nothing is sent, so the radio stays where it is.
+                raise MemoryStoreRejectedError(
+                    f"{operation} needs the radio in VFO mode", outcome="restored"
+                )
             for frame in frames:
                 await self._expect_memory_ack(frame, operation)
             try:
-                ack = await self._expect_memory_ack(write, operation)
+                await self._expect_memory_ack(write, operation)
             except CommandRejectedError as exc:
                 outcome = await self._restore_memory_recall(memory, group, generation)
-                if outcome != "restored" and self._commanded_memory.active:
-                    self._forget_commanded_tuning_state()
                 raise MemoryStoreRejectedError(str(exc), outcome=outcome) from exc
-            if (
-                self._commanded_memory.active
-                and generation == self._state_store.provider_generation
-            ):
-                # The select above moved a radio in memory mode to this slot.
-                self._publish_commanded_tuning_state(
-                    TuningSourceState.MEMORY.value, ack, group=group, channel=channel
-                )
 
     async def _operating_state_record(
         self, memory: MemoryProfile | None, group: int | None, channel: int
