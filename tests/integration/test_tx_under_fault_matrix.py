@@ -240,7 +240,9 @@ class _WsKeyClient:
     async def _keep_reading(self, frames: asyncio.Queue[Any]) -> None:
         try:
             while True:
-                frames.put_nowait(await _ws_recv_frame(self._reader, timeout=3600.0))
+                # No timer: a test that swaps the loop's clock would fire one
+                # armed inside its window as soon as it swaps the clock back.
+                frames.put_nowait(await _ws_recv_frame(self._reader, timeout=None))
         except Exception as exc:  # handed to the next read of the test
             frames.put_nowait(exc)
 
