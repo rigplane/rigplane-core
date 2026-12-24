@@ -190,7 +190,6 @@ from rigplane.commands import (
 from rigplane.commands._memory_layout import (
     layout_decode_available,
     memory_address_len,
-    record_built_from_reads,
 )
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
@@ -6464,11 +6463,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         A refused Store re-selects the last ACKed recall on this connection
         when available, within the same lock. A refused select stops before
         Store and does not trigger restoration.
-
-        Where fresh reads supply the profile's whole record (MOR-6402),
-        the record is written by number instead (``1A 00``): nothing is
-        selected, so the Store also works while the radio is in memory
-        mode and the dial and mode stay as they are.
         """
         if channel is None and group is None:
             async with memory_slot_operation(self):
@@ -6511,12 +6505,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         operation = f"memory write {address}"
         async with memory_slot_operation(self):
             generation = self._state_store.provider_generation
-            record_frame = await self._operating_state_record(memory, group, channel)
-            if record_frame is not None:
-                if generation != self._state_store.provider_generation:
-                    raise ConnectionError(f"Connection changed during {operation}")
-                await self._expect_memory_ack(record_frame, operation)
-                return
             for frame in frames:
                 await self._expect_memory_ack(frame, operation)
             try:
@@ -6534,91 +6522,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._publish_commanded_tuning_state(
                     TuningSourceState.MEMORY.value, ack, group=group, channel=channel
                 )
-
-    async def _operating_state_record(
-        self, memory: MemoryProfile | None, group: int | None, channel: int
-    ) -> bytes | None:
-        """The ``1A 00`` SET frame storing what the radio is set to now.
-
-        Every value is read from the radio here, never from a cache, and
-        the slot's own name and select-memory mark are kept (MOR-6402).
-        ``None`` sends the caller to the select + ``09`` Store, which lets
-        the radio copy its own state: the layout has a field no read
-        supplies, the slot's record cannot be decoded, a value does not
-        fit the record, or split is on -- the transmit half would need the
-        other VFO, and Icom radios answer that read wrongly while in
-        memory mode (MOR-5861). A read that gets no answer raises; nothing
-        has been written then. The caller holds the memory-slot lock.
-        """
-        command_map = self._profile.command_map
-        if (
-            memory is None
-            or group is None
-            or command_map is None
-            or not record_built_from_reads(memory, command_map.has)
-        ):
-            return None
-        to_addr = self._radio_addr
-        try:
-            stored, stored_record = await self._read_memory_slot(memory, group, channel)
-            if stored.unreadable:
-                return None
-            split = await self._send_civ_expect(
-                self._commands.get_split(to_addr=to_addr), label="get_split"
-            )
-            if split.data != b"\x00":
-                return None
-            frequency_hz = parse_frequency_response(
-                await self._send_civ_expect(
-                    self._commands.get_freq(to_addr=to_addr), label="get_freq"
-                )
-            )
-            mode, filter_num = parse_mode_response(
-                await self._send_civ_expect(
-                    self._commands.get_mode(to_addr=to_addr), label="get_mode"
-                )
-            )
-            if filter_num is None:
-                return None
-            data = await self._send_civ_expect(
-                self._commands.get_data_mode(to_addr=to_addr), label="get_data_mode"
-            )
-            parse_data_mode_response(data)  # refuses any other answer
-            tone_on = await self.get_repeater_tone()
-            tsql_on = await self.get_repeater_tsql()
-            tone_centihz = await self.get_tone_freq()
-            tsql_centihz = await self.get_tsql_freq()
-            if tone_on and tsql_on:
-                return None  # the record has one tone mode; do not pick for the user
-            return self._commands.build_memory_contents_set(
-                MemoryChannel(
-                    channel=channel,
-                    frequency_hz=frequency_hz,
-                    mode=int(mode),
-                    filter=filter_num,
-                    scan=0,
-                    datamode=data.data[0],
-                    tonemode=1 if tone_on else 2 if tsql_on else 0,
-                    tone_centihz=tone_centihz,
-                    tsql_centihz=tsql_centihz,
-                    group=group,
-                ),
-                memory,
-                to_addr=to_addr,
-                ctcss_tones_centihz=self._profile.ctcss_tones_centihz,
-                modes=self._profile.modes,
-                data_mode_count=self._profile.data_mode_count,
-                stored_record=stored_record,
-            )
-        except ValueError as exc:
-            logger.info(
-                "memory store %s/%s: the record cannot be built from fresh reads "
-                "(%s); using select + write",
-                group,
-                channel,
-                exc,
-            )
-            return None
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""
