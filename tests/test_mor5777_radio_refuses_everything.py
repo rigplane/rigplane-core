@@ -118,8 +118,10 @@ def _use_virtual_time(clock: VirtualClock, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(civ_serial, "asyncio", asyncio)
     view = civ_serial.time
     for name, module in tuple(sys.modules.items()):
-        if name.split(".")[0] in ("rigplane", "rigplane_testkit") and (
-            getattr(module, "time", None) is time
+        if (
+            name.split(".")[0] in ("rigplane", "rigplane_testkit")
+            and not name.startswith("rigplane.testing")
+            and getattr(module, "time", None) is time
         ):
             monkeypatch.setattr(module, "time", view)
     monkeypatch.setitem(RadioPoller.__init__.__kwdefaults__, "clock", clock)
@@ -164,7 +166,7 @@ def _rig(
     wire = _Radio()
     if model != "ftx1":
         return wire, _icom_rig(model, wire)
-    rows = read_cat_rows(Path(__file__).parent / "fixtures" / "ftx1" / "cat_pairs.jsonl")
+    rows = read_cat_rows(Path(__file__).parent / "fixtures/ftx1/cat_pairs.jsonl")
     fake = FakeCatRadio(
         profile="ftx1", recorded_answers=RecordedCatAnswerTable.from_cat_pairs(rows)
     )
@@ -361,7 +363,9 @@ async def test_refusing_radio_reaches_the_page_and_the_station_seats(
 
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
-@pytest.mark.parametrize(("behaviour", "ons_while_off"), [("refuses", 1), ("silent", 0)])
+@pytest.mark.parametrize(
+    ("behaviour", "ons_while_off"), [("refuses", 1), ("silent", 0)]
+)
 async def test_key_requested_while_off_does_not_start_on_return(
     clock: VirtualClock,
     behaviour: str,
@@ -404,7 +408,7 @@ async def test_key_requested_while_off_does_not_start_on_return(
 
         wire.switch_on()
         await clock.elapse(20.0)
-        assert sent(_PTT_ON) == ons_while_off, "the old request keyed the returned radio"
+        assert sent(_PTT_ON) == ons_while_off, "the old request keyed the radio"
 
         await press(False)
         await press(True)
