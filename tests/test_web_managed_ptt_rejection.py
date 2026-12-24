@@ -785,6 +785,9 @@ async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
         assert await send("a", "6", "ptt_off") == (False, "other")
         assert await send("b", "7", "ptt_off") == (True, None)
         assert stack.lane.effects == written
+
+        await stack.authority.provider_available(9)
+        assert await snapshot() == (ManagedTxIntent.rx(), False)
     finally:
         await _release(stack.authority)
 

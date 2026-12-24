@@ -425,25 +425,24 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     replyOk(socket, 'ptt_on');
     await settle();
 
-    // The radio fell silent: the station ended the transmission and owes its release.
+    // The radio fell silent: the station ended the transmission and owes its
+    // release. The user lets go before the page has read that.
     const owed = {
       ...rxDocument(), managedTransmit: { ...rxDocument().managedTransmit, releaseRequired: true },
       txObservation: { observedPtt: 'unknown' as const },
     };
     h.document = owed;
     connection.setRadioReady(false);
-    host.refreshAuthority(3);
-    await settle();
 
-    const released = facade.pttOff();
+    facade.pttOff();
     await vi.waitFor(() => expect(countFrames(socket, 'ptt_off')).toBe(1));
     const frame = frames(socket).find((item) => item.name === 'ptt_off')!;
     h.document = owed;
     socket.simulateMessage(JSON.stringify({ type: 'response', id: frame.id, ...LATE_RELEASE_ANSWER }));
-    await released;
     await settle();
 
     expect(notes).toEqual([]);
+    expect(facade.snapshot()).toMatchObject({ intent: null, releaseRequired: true });
 
     host.dispose();
     offNotes();
