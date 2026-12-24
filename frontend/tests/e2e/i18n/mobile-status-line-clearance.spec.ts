@@ -66,6 +66,7 @@ import {
   mockLocalControllerStatus,
   mockState,
 } from './fixtures';
+import type { Capabilities } from '../../../src/lib/types/capabilities';
 import type { ServerState } from '../../../src/lib/types/state';
 import enUS from '../../../src/lib/i18n/locales/en-US.json' with { type: 'json' };
 import jaJP from '../../../src/lib/i18n/locales/ja-JP.json' with { type: 'json' };
@@ -207,7 +208,10 @@ interface Prepared {
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page, options: { locale?: string; holdRetry?: boolean } = {}): Promise<Prepared> {
+async function prepare(
+  page: Page,
+  options: { locale?: string; holdRetry?: boolean; capabilities?: Capabilities } = {},
+): Promise<Prepared> {
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
   const commands: string[] = [];
@@ -269,7 +273,7 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
       return;
     }
     const body = pathname === '/api/v1/state' ? servedState
-      : pathname === '/api/v1/capabilities' ? mockCapabilities
+      : pathname === '/api/v1/capabilities' ? options.capabilities ?? mockCapabilities
       : pathname === '/api/v1/managed-transmit' ? managedDoc
       : pathname === '/api/v1/info' ? mockInfo
       : pathname === '/api/v1/controller' ? mockLocalControllerStatus
@@ -2380,4 +2384,118 @@ for (const viewport of NOTICE_VIEWPORTS) {
         `${label}/owed: the press did not reach UNKEY as one trusted press`).toBe(downsBefore + 1);
     });
   }
+}
+
+/* ── MOR-6322: the link-loss veil on the phone ──────────────────────────
+   In portrait the whole body stands inside `.semantic-surfaces.hosted`
+   (`display: contents`): the veil's filter landed on that wrapper and
+   painted nothing, so a stale S-meter, panorama and keys kept full colour.
+   "Effective" below means a filter on an element that generates a box. */
+
+const VEIL = 'saturate(0.08) contrast(0.5) brightness(0.62)';
+
+const noPanoramaCapabilities: Capabilities = {
+  ...mockCapabilities,
+  scope: false,
+  scopeSource: null,
+  capabilities: mockCapabilities.capabilities.filter((name) => name !== 'scope'),
+};
+
+/** The effective filters from the element up to the page, nearest first. */
+async function effectiveFilters(locator: Locator): Promise<string[]> {
+  return locator.evaluate((element) => {
+    const found: string[] = [];
+    for (let el: Element | null = element; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.display !== 'contents' && style.filter !== 'none') found.push(style.filter);
+    }
+    return found;
+  });
+}
+
+/** Opens the page with the radio link lost and waits for the veil. */
+async function openVeiled(page: Page, prepared: Prepared, root: string): Promise<void> {
+  prepared.setState(mockDisconnectedState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator(root))
+    .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
+}
+
+for (const { orientation, viewport, root } of [
+  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout' },
+  { orientation: 'landscape', viewport: { width: 844, height: 390 }, root: '.m-landscape' },
+] as const) {
+  for (const panorama of [true, false]) {
+    const name = `${orientation} ${panorama ? 'with' : 'without'} a panorama`;
+    test(`MOR-6322: ${name}: a lost link veils the stale parts once and never the line`, async ({ page }, testInfo) => {
+      const prepared = await prepare(page, panorama ? {} : { capabilities: noPanoramaCapabilities });
+      await page.setViewportSize(viewport);
+      await openVeiled(page, prepared, root);
+
+      const line = page.getByTestId('radio-link-line');
+      await expect(line).toBeVisible();
+      expect(await effectiveFilters(line), `${name}: the connection-loss line is veiled`).toEqual([]);
+
+      const stale = orientation === 'landscape'
+        ? ['.m-ls-bar', '.m-ls-mode-btn', '.m-ls-ptt', ...(panorama ? ['.m-ls-spectrum'] : [])]
+        : ['.m-vfo-bar', '.m-vfo-meta', '.m-smeter-bar', '.m-chip', '.m-section',
+          '.m-tuning-strip', ...(panorama ? ['.m-spectrum'] : [])];
+      await expect(page.locator('.m-spectrum, .m-ls-spectrum')).toHaveCount(panorama ? 1 : 0);
+      for (const selector of stale) {
+        expect(await effectiveFilters(page.locator(selector).first()),
+          `${name}: ${selector} is not veiled exactly once`).toEqual([VEIL]);
+      }
+      await page.screenshot({
+        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}.png`),
+      });
+    });
+  }
+}
+
+// A filter makes its element the containing block of `position: fixed`
+// descendants. The dialogs below are mounted inside the portrait body.
+for (const { name, open, parts } of [
+  {
+    name: 'the memory dialog',
+    open: async (page: Page) => {
+      await page.locator('.m-chip[aria-controls="m-chip-panel-memory"]').click();
+      await page.getByTestId('memory-open').click();
+    },
+    parts: ['[data-testid="frequency-entry-dialog-backdrop"]', '[data-testid="frequency-entry-dialog-panel"]'],
+  },
+  {
+    name: 'the TX settings sheet',
+    open: async (page: Page) => {
+      await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
+      await page.locator('.m-tx-settings-btn').click();
+    },
+    parts: ['.m-sheet-backdrop', '.m-sheet'],
+  },
+  {
+    name: 'the setup sheet',
+    open: async (page: Page) => { await page.locator('.m-settings-btn').click(); },
+    parts: ['.m-sheet-backdrop', '.m-sheet'],
+  },
+]) {
+  test(`MOR-6322: portrait: ${name} keeps its place while the link is lost`, async ({ page }) => {
+    const prepared = await prepare(page);
+    const viewport = { width: 390, height: 844 };
+    await page.setViewportSize(viewport);
+    await openVeiled(page, prepared, '.m-layout');
+    await open(page);
+
+    const [backdrop, panel] = parts.map((selector) => page.locator(selector));
+    await expect(panel).toBeVisible();
+    expect(await backdrop.boundingBox(), `${name}: the backdrop left the viewport`)
+      .toEqual({ x: 0, y: 0, ...viewport });
+    // Polled: a sheet slides in.
+    await expect.poll(async () => {
+      const box = (await panel.boundingBox())!;
+      return box.x >= 0 && box.y >= 0
+        && box.x + box.width <= viewport.width + 0.5 && box.y + box.height <= viewport.height + 0.5;
+    }, { message: `${name}: the panel is not fully on the screen` }).toBe(true);
+    // The rest of the stale face stays veiled behind it.
+    expect(await effectiveFilters(page.locator('.m-smeter-bar'))).toEqual([VEIL]);
+  });
 }

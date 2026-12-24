@@ -407,7 +407,9 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
     // the shared stylesheet — a guard against the CSS being dropped, not a
     // check of how strong the veil looks. The AD judges the rendering.
     const selectors = await veilSelectors();
-    expect(selectors.length).toBe(2);
+    // Desktop children, the skipped wrappers' children, and the phone's
+    // portrait body (MOR-6322) — one rule, three ways to reach a box.
+    expect(selectors.length).toBe(3);
     for (const selector of selectors) {
       expect(selector).toContain('[data-link-fault]');
     }
@@ -438,6 +440,36 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
       expect(matchesVeil(root.querySelector('.desktop-controls-left')!)).toBe(true);
     } finally {
       root.remove();
+    }
+
+    // MOR-6322 — the portrait phone body stands inside `display: contents`,
+    // where a filter paints nothing. The rule must reach the boxes inside it
+    // without filtering any ancestor of the connection-loss line. The real
+    // boxes are measured by
+    // tests/e2e/i18n/mobile-status-line-clearance.spec.ts.
+    const line = '<p class="m-radio-link-line"></p>';
+    for (const panorama of [true, false]) {
+      const phone = document.createElement('div');
+      phone.className = 'm-layout';
+      phone.setAttribute('data-link-fault', 'ws-down');
+      phone.innerHTML = '<header class="m-vfo-bar"></header>'
+        + '<div class="semantic-surfaces hosted">'
+        + '<div class="m-vfo-meta"></div><div class="m-smeter-bar"></div>'
+        + (panorama ? '' : `<div class="m-line-host">${line}</div>`)
+        + '<main class="m-content">'
+        + (panorama
+          ? `<section class="m-spectrum"></section><div class="m-line-host m-line-overlay">${line}</div>`
+          : '')
+        + '<div class="m-chip-bar"></div><section class="m-section"><button></button></section>'
+        + '</main></div><nav class="m-tuning-strip"></nav>';
+      const veiled = [...phone.querySelectorAll('*')]
+        .filter((el) => selectors.some((s) => el.matches(s)))
+        .map((el) => el.className);
+      expect(veiled, panorama ? 'with a panorama' : 'without a panorama').toEqual([
+        'm-vfo-bar', 'm-vfo-meta', 'm-smeter-bar',
+        ...(panorama ? ['m-spectrum'] : []),
+        'm-chip-bar', 'm-section', 'm-tuning-strip',
+      ]);
     }
   });
 

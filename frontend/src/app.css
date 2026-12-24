@@ -92,11 +92,28 @@ body {
  * line keeps its colour.
  *
  * The deck and the column are skipped by the first selector; the second
- * takes their children with one `:is()`, so the rule stays a two-selector
- * list. On the two desktop faces the deck is `display: contents`
- * (RadioLayout.svelte's `.desktop-control-face > .receiver-deck`), where a
- * filter would generate no box at all and veil nothing. */
-[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line, .m-ls-overlay),
-[data-link-fault] > :is(.receiver-deck, .m-ls-overlay) > *:not(.m-radio-link-line) {
+ * takes their children with one `:is()`. On the two desktop faces the deck
+ * is `display: contents` (RadioLayout.svelte's
+ * `.desktop-control-face > .receiver-deck`), where a filter would generate
+ * no box at all and veil nothing.
+ *
+ * The phone's portrait body (MOR-6322) is the same trap: it stands inside
+ * `.semantic-surfaces.hosted`, also `display: contents`. The line is deeper
+ * there — in `.m-line-host`, which sits in `.m-content` over a panorama and
+ * beside it without one — and a child cannot undo an ancestor's filter. So
+ * the third selector descends through those three wrappers and filters what
+ * stands in them, never a wrapper and never the line. */
+[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line, .m-ls-overlay, .semantic-surfaces.hosted),
+[data-link-fault] > :is(.receiver-deck, .m-ls-overlay) > *:not(.m-radio-link-line),
+.m-layout[data-link-fault] :is(.semantic-surfaces.hosted, .m-content, .m-line-host) > *:not(.m-content, .m-line-host, .m-radio-link-line) {
   filter: saturate(0.08) contrast(0.5) brightness(0.62);
+}
+
+/* MOR-6322: the panorama and the chip panels mount their `position: fixed`
+ * dialogs and popovers inside themselves, placed in viewport coordinates.
+ * While one is open its host goes unfiltered, or the filter would re-anchor
+ * it to that host. Kept out of the list above: a browser without `:has()`
+ * must lose this exemption only, not the veil. */
+.m-layout[data-link-fault] > .semantic-surfaces.hosted > .m-content > :has([role='dialog'], .popover) {
+  filter: none;
 }
