@@ -337,6 +337,10 @@ class RigctldClientObservationPoller:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
             logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
+        if self._stop_requested:
+            # Python 3.11's ``wait_for`` drops a cancellation that meets a
+            # finished connect, so ``stop()`` would wait for these reads.
+            return
         await self._radio._forget_and_read_daemon_statement()  # noqa: SLF001
 
     async def _poll_medium(self) -> None:
