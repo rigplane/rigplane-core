@@ -292,7 +292,7 @@
   .vfo-theme-btn.active {
     background: var(--v2-accent-cyan);
     border-color: var(--v2-accent-cyan);
-    color: var(--v2-text-white);
+    color: var(--btn-on-accent-text, var(--v2-text-white));
   }
 
   /* Scrollbar styling */

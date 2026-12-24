@@ -679,7 +679,7 @@
   .btn-primary {
     background: var(--v2-accent-cyan, #06b6d4);
     border-color: var(--v2-accent-cyan, #06b6d4);
-    color: #0a0a0f;
+    color: var(--btn-on-accent-text, #0a0a0f);
   }
 
   .btn-primary:hover:not(:disabled) {

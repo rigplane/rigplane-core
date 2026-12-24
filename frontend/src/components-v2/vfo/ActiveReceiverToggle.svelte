@@ -261,7 +261,7 @@
 
   .segment.is-active {
     background: var(--v2-accent-cyan, #00d4ff);
-    color: var(--v2-text-bright, #000);
+    color: var(--btn-on-accent-text, var(--v2-text-bright, #000));
   }
 
   .segment:disabled {

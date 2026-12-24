@@ -198,6 +198,8 @@
   --v2-control-button-gradient-top: rgba(242, 229, 188, 0.98);
   --v2-control-button-gradient-bottom: rgba(235, 219, 178, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.40);
+  /* Words on a button filled with the accent colour (MOR-6436). */
+  --btn-on-accent-text: #ffffff;
   /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
    * Dark themes leave both unset and keep the defaults of control-button.css. */
   --btn-disabled-text: var(--v2-text-primary);
