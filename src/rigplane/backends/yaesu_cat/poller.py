@@ -52,7 +52,6 @@ from rigplane.runtime.tx_interlock import (
 )
 
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
-from ...core.exceptions import VfoNotRestoredError
 from ...exceptions import CommandError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...radio_state import YaesuStateExtension
@@ -498,25 +497,6 @@ class YaesuCatPoller:
             )
         )
         return True
-
-    async def _publish_tuning_state(self) -> None:
-        """Publish the VFO/memory source now; a failed read waits for the poll."""
-        if self._observation_callback is None:
-            return
-        from .observations import YaesuObservationAdapter
-
-        provider_generation = self._captured_provider_generation()
-        try:
-            observations = await YaesuObservationAdapter.from_radio(
-                self._radio
-            ).poll_tuning_state()
-        except Exception:
-            logger.debug("YaesuCatPoller: tuning state re-read failed", exc_info=True)
-            return
-        if self._provider_generation_is_current(provider_generation):
-            self._observation_callback(
-                self._stamp_provider_generation(observations, provider_generation)
-            )
 
     async def _post_write_freq_mode_readback(self) -> None:
         """Re-read both receivers' frequency and mode after a VFO exchange.
@@ -1444,13 +1424,7 @@ class YaesuCatPoller:
                 await radio.set_audio_peak_filter(mode, receiver=rx)
 
             case SetMemoryMode(channel=channel, group=group):
-                try:
-                    await radio.set_memory_mode(channel, group)
-                except VfoNotRestoredError:
-                    # The radio did leave the memory: show that before the
-                    # failure says so, not one slow cycle later.
-                    await self._publish_tuning_state()
-                    raise
+                await radio.set_memory_mode(channel, group)
 
             # ── IC-7610-specific (not applicable) ──
             case SetIpPlus() | SetTwinPeak() | SetDigiSel():
