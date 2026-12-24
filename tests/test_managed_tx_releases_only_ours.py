@@ -36,6 +36,8 @@ from rigplane.runtime.radio import IcomRadio
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
 
+pytestmark = pytest.mark.timeout(60)
+
 
 class _Ftx1(_YaesuStartupFake):
     """The FTX-1 fake, able to ignore PTT-off as a stuck transmitter does."""
@@ -198,20 +200,20 @@ async def test_radio_still_playing_our_cw_or_tune_is_released(
 
 async def test_a_lost_link_records_no_debt_for_a_clean_record(rig: _Rig) -> None:
     """A debt here would cut the operator's TX at the reconnect instead."""
-    authority = rig.composition.authority
     rig.key_at_radio()
-    await authority.provider_unavailable()
-    assert not authority.snapshot_nowait().state.release_required
+    rig.store.begin_provider_generation()  # the link is gone, no session yet
+    assert not rig.composition.release_required
 
 
 async def test_a_lost_link_owes_the_release_of_our_cw_or_tune(rig: _Rig) -> None:
     async def send(_is_current: Callable[[], bool]) -> None:
         rig.key_at_radio()
 
-    authority = rig.composition.authority
     await rig.composition.local_tx_work_runner.run(send)
-    await authority.provider_unavailable()
-    assert authority.snapshot_nowait().state.release_required
+    rig.store.begin_provider_generation()
+    assert rig.composition.release_required
+    await rig.composition.transport_ready(object())
+    assert not rig.composition.release_required
 
 
 async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig) -> None:
