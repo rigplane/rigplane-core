@@ -31,7 +31,7 @@ from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason
 
-from .transport import RigctldCommandError
+from .transport import RigctldCommandError, RigctldControlSupport
 
 Clock = Callable[[], float]
 _T = TypeVar("_T")
@@ -107,7 +107,43 @@ class RigctldObservationRadio(Protocol):
 def build_external_rigctld_acquisition_profile(
     *,
     vfo_supported: bool,
+    control_support: RigctldControlSupport | None = None,
 ) -> RadioAcquisitionProfile:
+    """Describe the reads the external rigctld provider can perform.
+
+    MOR-181: *control_support* carries the daemon's mask statement for
+    the six gated controls (``None`` when no block parsed -- missing
+    information must not remove controls, so every control stays
+    declared as today). A control the statement does not list is
+    declared UNSUPPORTED, so it is neither polled nor advertised -- nor
+    required at startup, since a control the daemon cannot read can
+    never be observed.
+    """
+
+    def _control_capability(
+        path: FieldPath,
+        *,
+        supported: bool,
+        supported_controls: tuple[str, ...],
+    ) -> FieldCapability:
+        if control_support is not None and not supported:
+            return FieldCapability(
+                path=path,
+                availability=FieldAvailability.UNSUPPORTED,
+                # MOR-181: a control the daemon does not list can never be
+                # observed, so startup must not wait for it.
+                startup_required=False,
+                diagnostic=(
+                    f"External rigctld does not expose {path.name.replace('_', ' ')}"
+                ),
+            )
+        return FieldCapability(
+            path=path,
+            polling=True,
+            command_response_observable=True,
+            supported_controls=supported_controls,
+        )
+
     capabilities = [
         FieldCapability(
             path=_FREQ,
@@ -138,40 +174,34 @@ def build_external_rigctld_acquisition_profile(
             supported_controls=("set_ptt",),
         ),
         FieldCapability(path=OBSERVED_PTT_PATH, polling=True),
-        FieldCapability(
-            path=_RF_GAIN,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _RF_GAIN,
+            supported=control_support is None or control_support.rf_gain,
             supported_controls=("set_rf_gain",),
         ),
-        FieldCapability(
-            path=_AF_LEVEL,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _AF_LEVEL,
+            supported=control_support is None or control_support.af_level,
             supported_controls=("set_af_level",),
         ),
-        FieldCapability(
-            path=_PREAMP,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _PREAMP,
+            supported=control_support is None or control_support.preamp,
             supported_controls=("set_preamp",),
         ),
-        FieldCapability(
-            path=_ATT,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _ATT,
+            supported=control_support is None or control_support.attenuator,
             supported_controls=("set_attenuator", "set_attenuator_level"),
         ),
-        FieldCapability(
-            path=_NB,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _NB,
+            supported=control_support is None or control_support.nb,
             supported_controls=("set_nb",),
         ),
-        FieldCapability(
-            path=_NR,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _NR,
+            supported=control_support is None or control_support.nr,
             supported_controls=("set_nr",),
         ),
         FieldCapability(
@@ -183,6 +213,9 @@ def build_external_rigctld_acquisition_profile(
             ),
             polling=vfo_supported,
             command_response_observable=vfo_supported,
+            # MOR-181: without VFO slot commands the slot can never be
+            # observed, so startup must not wait for it.
+            startup_required=vfo_supported,
             supported_controls=("set_vfo_slot",) if vfo_supported else (),
             diagnostic=(
                 ""
@@ -193,6 +226,9 @@ def build_external_rigctld_acquisition_profile(
         FieldCapability(
             path=_POWER,
             availability=FieldAvailability.UNSUPPORTED,
+            # MOR-181: no power-state read exists, so startup must not
+            # wait for it.
+            startup_required=False,
             diagnostic="External rigctld does not expose power state",
         ),
     ]
@@ -258,9 +294,18 @@ class RigctldClientObservationAdapter:
         clock: Clock = time.monotonic,
     ) -> None:
         self.radio = radio
-        self.profile = profile or build_external_rigctld_acquisition_profile(
-            vfo_supported=bool(getattr(radio, "_vfo_supported", True))
-        )
+        if profile is None:
+            provider_profile = getattr(radio, "provider_acquisition_profile", None)
+            if callable(provider_profile):
+                # MOR-181: the radio's own contract -- it carries the
+                # daemon's mask statement once connect() read the block,
+                # so an undeclared control is not polled either.
+                profile = provider_profile()
+            else:
+                profile = build_external_rigctld_acquisition_profile(
+                    vfo_supported=bool(getattr(radio, "_vfo_supported", True))
+                )
+        self.profile = profile
         self.clock = clock
 
     async def read_freq_mode_controls(self) -> tuple[Observation, ...]:
@@ -400,6 +445,10 @@ class RigctldClientObservationAdapter:
         observations = []
         for path, command, read in reads:
             now = self.clock()
+            if not self.profile.capability_for(path).can_poll:
+                # MOR-181: a control the daemon does not list is not
+                # polled either -- the existing capability path decides.
+                continue
             if scheduler.declared_read_deferred((path,), now=now):
                 continue
             try:

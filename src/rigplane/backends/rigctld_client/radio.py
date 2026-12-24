@@ -44,7 +44,9 @@ from ...runtime.managed_tx_state import (
 from .transport import (
     _MODE_NAME,
     RigctldCommandError,
+    RigctldControlSupport,
     RigctldTransport,
+    parse_dump_state_control_support,
     parse_dump_state_preamp_values,
 )
 from ...runtime.startup_steps import startup_step
@@ -911,6 +913,11 @@ class RigctldClientRadio:
         # (explicit or automatic): the same address may serve another
         # radio now. Kept while disconnected.
         self._preamp_db_values: tuple[int, ...] = ()
+        # MOR-181: which of the six gated controls the daemon's mask
+        # lines list for both directions, read from the same block.
+        # ``None`` until a block parsed: missing information must not
+        # remove controls, so nothing is withdrawn on it.
+        self._control_support: RigctldControlSupport | None = None
         self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
@@ -965,13 +972,17 @@ class RigctldClientRadio:
         await self._forget_and_read_daemon_statement()
 
     def _forget_daemon_statements(self) -> None:
-        """Forget what the daemon said about its preamp, before reading it again.
+        """Forget the daemon's capability statement, before reading it again.
 
         MOR-6232 review. Every new connection -- the explicit
         ``connect()`` and the poller's own ``_reconnect_transport`` --
-        starts from no preamp statement, so a daemon that now serves
-        another radio never offers the previous radio's levels. The mode
-        list is deliberately not forgotten (MOR-6175): the client's own
+        starts from no preamp values, so a daemon that now serves
+        another radio never offers the previous radio's levels. MOR-181:
+        the control masks are forgotten with them -- a daemon that
+        refuses ``+\\dump_state`` after a reconnect leaves support
+        unknown (``None``), so all six tags stay declared, instead of
+        keeping the previous radio's answer. The mode list is
+        deliberately not forgotten (MOR-6175): the client's own
         reconnect is the same address and the same daemon, so it keeps
         the list and never asks ``M ?`` again -- only an explicit
         ``connect()`` resets ``_modes_asked`` itself. A release that is
@@ -980,6 +991,7 @@ class RigctldClientRadio:
         """
         self._preamp_db_values = ()
         self._preamp_lists_asked = False
+        self._control_support = None
 
     async def _forget_and_read_daemon_statement(self) -> None:
         """Forget the daemon's preamp statement and read the lists on this connection.
@@ -1084,7 +1096,8 @@ class RigctldClientRadio:
         from .observations import build_external_rigctld_acquisition_profile
 
         return build_external_rigctld_acquisition_profile(
-            vfo_supported=self._vfo_supported
+            vfo_supported=self._vfo_supported,
+            control_support=self._control_support,
         )
 
     @property
@@ -1156,7 +1169,25 @@ class RigctldClientRadio:
         # acquisition contract (``_declared_read_side_tags``), the rule the
         # profile loader applies to a profile-backed radio, so a reading and
         # the tag that announces it cannot drift apart.
+        # MOR-181: the six control tags are declared only when the
+        # daemon's mask lines list the control for both directions
+        # (``_control_support``); with no block parsed the set stays as
+        # today, since missing information must not remove controls.
         caps = {"tx", "rf_gain", "af_level", "preamp", "attenuator", "nb", "nr"}
+        support = self._control_support
+        if support is not None:
+            if not support.preamp:
+                caps.discard("preamp")
+            if not support.attenuator:
+                caps.discard("attenuator")
+            if not support.rf_gain:
+                caps.discard("rf_gain")
+            if not support.af_level:
+                caps.discard("af_level")
+            if not support.nb:
+                caps.discard("nb")
+            if not support.nr:
+                caps.discard("nr")
         if self._vfo_supported:
             caps.add("vfo")
         caps |= _declared_read_side_tags(self.provider_acquisition_profile())
@@ -1669,6 +1700,10 @@ class RigctldClientRadio:
         a truncated reply retires the connection like any other failed
         read and the reconnect heals it. Transports without the
         capability read (test doubles) are simply skipped.
+
+        MOR-181 reads the six control mask lines from the same block:
+        an unparsable tail leaves the support unknown (``None``), so the
+        six tags stay declared as today.
         """
         composition = getattr(self, "_managed_tx_composition", None)
         if (
@@ -1685,11 +1720,14 @@ class RigctldClientRadio:
         try:
             block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
+            support = parse_dump_state_control_support(block)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client preamp list unavailable: %s", exc)
             return
         if values is not None:
             self._preamp_db_values = values
+        if support is not None:
+            self._control_support = support
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
