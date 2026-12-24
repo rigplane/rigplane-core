@@ -239,14 +239,15 @@ class TuningStateReading:
 class _VfoBeforeMemory:
     """MAIN's VFO settings read just before a command entered memory mode.
 
-    ``None`` marks a setting the radio did not report in that mode.
+    ``None`` marks a setting the radio did not report then. Without a
+    frequency or mode the return says it could not put them back.
     """
 
-    freq: int
-    mode: str
-    sql_type: int | None
-    tone_index: int | None
-    shift: int | None
+    freq: int | None = None
+    mode: str | None = None
+    sql_type: int | None = None
+    tone_index: int | None = None
+    shift: int | None = None
 
 
 class CatReadParseError(CatParseError):
@@ -5309,21 +5310,22 @@ class YaesuCatRadio:
         async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
             try:
                 return await read()
-            except (CatCommandRejected, CatParseError):
+            except (CatTransportError, CatParseError):
                 return None
 
+        # A failed read here must not cost the operator the recall itself.
         try:
             if str((await self._query("get_if_status"))["vfo"]) != "0":
                 return self._vfo_before_memory
             freq = await self.read_freq()
             mode, _ = await self.read_mode(require_assigned=True)
-        except (CatCommandRejected, CatParseError):
+        except (CatTransportError, CatParseError) as exc:
             logger.warning(
-                "%s: the VFO could not be read before a memory recall; "
-                "a return will leave the memory's settings",
+                "%s: the VFO could not be read before a memory recall: %s",
                 self.model,
+                exc,
             )
-            return None
+            return self._vfo_before_memory or _VfoBeforeMemory()
         return _VfoBeforeMemory(
             freq=freq,
             mode=mode,
@@ -5351,10 +5353,16 @@ class YaesuCatRadio:
         async def write_tone(index: int) -> None:
             await self._write("set_ctcss_tone", receiver=0, code=index)
 
-        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = [
-            ("frequency", lambda: self.set_freq(saved.freq)),
-            ("mode", lambda: self.set_mode(saved.mode)),
-        ]
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        failed: list[str] = []
+        if saved.freq is None:
+            failed.append("frequency")
+        else:
+            steps.append(("frequency", partial(self.set_freq, saved.freq)))
+        if saved.mode is None:
+            failed.append("mode")
+        else:
+            steps.append(("mode", partial(self.set_mode, saved.mode)))
         for label, read, write, wanted in (
             (
                 "repeater shift",
@@ -5367,7 +5375,6 @@ class YaesuCatRadio:
         ):
             if wanted is not None:
                 steps.append((label, partial(write_if_changed, read, write, wanted)))
-        failed: list[str] = []
         for label, step in steps:
             try:
                 await step()

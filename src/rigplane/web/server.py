@@ -80,6 +80,7 @@ from ..core.exceptions import (
     CommandRejectedError,
     MemoryStoreRejectedError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
 from ..profiles import MemoryWriteUnverifiedError, RadioProfile
@@ -608,6 +609,7 @@ def _command_error_code(exc: BaseException) -> str:
             MemoryStoreRejectedError,
             MemoryWriteUnverifiedError,
             ReceiverNotSelectedError,
+            VfoNotRestoredError,
         ),
     ):
         return str(exc.reason_code)
