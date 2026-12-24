@@ -5380,6 +5380,70 @@ async def test_yaesu_routing_writes_the_named_receiver(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("vfo", "rx"), [("VFOA", "0"), ("VFOB", "1")])
+@pytest.mark.parametrize(
+    ("kind", "name", "replies", "value"),
+    [
+        ("level", "RAWSTR", {"SM#;": "SM#128"}, "128"),
+        ("level", "AF", {"AG#;": "AG#255"}, "1.000000"),
+        ("level", "RF", {"RG#;": "RG#255"}, "1.000000"),
+        ("level", "SQL", {"SQ#;": "SQ#255"}, "1.000000"),
+        ("level", "NB", {"NL#;": "NL#005"}, "0.500000"),
+        ("level", "NR", {"RL#;": "RL#05"}, "0.500000"),
+        ("level", "NOTCHF", {"BP#0;": "BP#0001", "BP#1;": "BP#1150"}, "1500"),
+        ("level", "IFSHIFT", {"IS#;": "IS#0+0200"}, "200"),
+        ("func", "NB", {"NL#;": "NL#005"}, "1"),
+        ("func", "NR", {"RL#;": "RL#05"}, "1"),
+        ("func", "AGC", {"GT#;": "GT#1"}, "1"),
+    ],
+)
+async def test_ftx1_reads_the_named_receiver_on_the_wire(
+    kind: str, name: str, replies: dict[str, str], value: str, vfo: str, rx: str
+) -> None:
+    """The real FTX-1 radio: each read sends the named receiver's own CAT
+    command. The scripted wire knows no other command."""
+    wire = {ask.replace("#", rx): say.replace("#", rx) for ask, say in replies.items()}
+    radio = _real_ftx1_preamp_radio(wire)
+    handler = RigctldHandler(radio, RigctldConfig())
+    resp = await handler.execute(_vfo_func_cmd(f"get_{kind}", vfo, name))
+    assert resp.ok
+    assert resp.values == [value]
+    sent = [item.args[0] for item in radio._transport.query.await_args_list]  # noqa: SLF001
+    assert sent == list(wire)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("vfo", "rx"), [("VFOA", "0"), ("VFOB", "1")])
+@pytest.mark.parametrize(
+    ("kind", "name", "value", "frame"),
+    [
+        ("level", "AF", "0.5", "AG#128;"),
+        ("level", "RF", "0.5", "RG#128;"),
+        ("level", "SQL", "0.5", "SQ#128;"),
+        ("level", "NB", "0.5", "NL#005;"),
+        ("level", "NR", "0.5", "RL#05;"),
+        ("level", "NOTCHF", "1500", "BP#1150;"),
+        ("level", "IFSHIFT", "-200", "IS#0-0200;"),
+        ("func", "NB", "0", "NL#000;"),
+        ("func", "NR", "0", "RL#00;"),
+        ("func", "AGC", "1", "GT#1;"),
+    ],
+)
+async def test_ftx1_writes_the_named_receiver_on_the_wire(
+    kind: str, name: str, value: str, frame: str, vfo: str, rx: str
+) -> None:
+    """The write side of the same table. NB and NR off read the live level of
+    that receiver first, to remember it."""
+    radio = _real_ftx1_preamp_radio({f"NL{rx};": f"NL{rx}005", f"RL{rx};": f"RL{rx}05"})
+    handler = RigctldHandler(radio, RigctldConfig())
+    resp = await handler.execute(_vfo_func_cmd(f"set_{kind}", vfo, name, value))
+    assert resp.ok
+    radio._transport.write.assert_awaited_once_with(  # noqa: SLF001
+        frame.replace("#", rx)
+    )
+
+
+@pytest.mark.asyncio
 async def test_yaesu_attenuator_is_shared_by_both_receivers(
     yaesu_radio: AsyncMock,
 ) -> None:

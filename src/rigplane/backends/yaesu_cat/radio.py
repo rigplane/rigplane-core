@@ -3181,9 +3181,8 @@ class YaesuCatRadio:
         Returns:
             Tuple of (enabled: bool, freq_index: int).
         """
-        state_result = await self._query("get_manual_notch")
-        freq_result = await self._query("get_manual_notch_freq")
-        return bool(state_result["state"]), freq_result["freq"]
+        enabled = await self.read_manual_notch(receiver)
+        return enabled, await self.read_manual_notch_freq(receiver)
 
     async def set_manual_notch(self, state: bool, receiver: int = 0) -> None:
         """Set manual notch ON/OFF."""
