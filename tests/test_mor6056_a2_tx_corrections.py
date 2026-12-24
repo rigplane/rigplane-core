@@ -13,6 +13,7 @@ from test_audio import _make_audio_bytes
 from test_mor6056_tx_during_repair import (
     _ClosableUsbRadio,
     _WarningLines,
+    _close,
     _close_lan_radio,
     _dead_capture,
     _gated,
@@ -54,26 +55,38 @@ def _count_output_opens(rig, monkeypatch) -> list[str]:
 async def _browser_lease_beside_a_holder(clock, monkeypatch, personality):
     """A real rig restoring, a held browser lease, a holder on the lock,
     the leg closed beside it and the output refusing to open."""
-    rig = await _listening(clock, monkeypatch, personality)
-    rig.refused = _refuse_opens(rig, monkeypatch)
-    session, pump = rig.session, rig.pump
-    _long_backoff(monkeypatch, session._rx_repair, 600.0)
-    await _dead_capture(rig, "one")
-    await _no_lock(rig)
-    lease = await pump.finish(session.acquire_tx("web"), "the press")
-    lease.never_waits = True
-    assert rig.driver.tx_running
-    opens = _count_output_opens(rig, monkeypatch)
-    holder, entered, gate = _lock_holder(session, rig=rig)
-    await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
-    await pump.finish(session._radio.stop_tx(), "the round closing the leg")
-    assert not rig.driver.tx_running
-    rig.refused.update(("open_tx", "open_duplex"))
-    started = clock()
-    await pump.finish(lease.push(_FRAME), "the first frame of the episode")
-    assert clock() - started < 1.0, "the first frame waited for the lock"
-    assert not rig.driver.tx_running and opens == [], opens
-    return rig, lease, holder, gate, opens
+    rig = None
+    holder = None
+    gate = None
+    try:
+        rig = await _listening(clock, monkeypatch, personality)
+        rig.refused = _refuse_opens(rig, monkeypatch)
+        session, pump = rig.session, rig.pump
+        _long_backoff(monkeypatch, session._rx_repair, 600.0)
+        await _dead_capture(rig, "one")
+        await _no_lock(rig)
+        lease = await pump.finish(session.acquire_tx("web"), "the press")
+        lease.never_waits = True
+        assert rig.driver.tx_running
+        opens = _count_output_opens(rig, monkeypatch)
+        holder, entered, gate = _lock_holder(session, rig=rig)
+        await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
+        await pump.finish(session._radio.stop_tx(), "the round closing the leg")
+        assert not rig.driver.tx_running
+        rig.refused.update(("open_tx", "open_duplex"))
+        started = clock()
+        await pump.finish(lease.push(_FRAME), "the first frame of the episode")
+        assert clock() - started < 1.0, "the first frame waited for the lock"
+        assert not rig.driver.tx_running and opens == [], opens
+        return rig, lease, holder, gate, opens
+    except BaseException:
+        if gate is not None:
+            gate.set()
+        if holder is not None:
+            await asyncio.gather(holder, return_exceptions=True)
+        if rig is not None:
+            await _close(rig)
+        raise
 
 
 class _RepairUsbRadio(_ClosableUsbRadio):

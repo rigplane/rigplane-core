@@ -924,6 +924,7 @@ async def test_browser_stop_and_next_press_beside_a_queued_round(
         await _unpress(rig)
         assert waited < 1.0, f"stop and next press waited {waited:.1f}s"
     finally:
+        _open_gates(rig)
         with contextlib.suppress(Exception):
             await _no_lock(rig)
         await _close(rig)
@@ -1620,6 +1621,8 @@ async def test_lan_press_held_through_a_real_reconnect_tail(monkeypatch):
     radio. Transmit is up after the tail, receive is back, and no leg is
     opened twice."""
     radio, session, sub, starts = await _lan_tail_setup(monkeypatch)
+    tail = None
+    gate = None
     try:
         entered, gate = _gated(monkeypatch, session, "_rearm_rx")
         tail = asyncio.create_task(radio._ensure_audio_transport())
@@ -1642,6 +1645,11 @@ async def test_lan_press_held_through_a_real_reconnect_tail(monkeypatch):
         assert radio._audio_stream is stream, "a leg was opened twice"
         await sub.release()
     finally:
+        if gate is not None:
+            gate.set()
+        if tail is not None:
+            tail.cancel()
+            await asyncio.gather(tail, return_exceptions=True)
         await _close_lan_radio(radio, session)
 
 
@@ -1649,6 +1657,8 @@ async def test_lan_lease_released_beside_a_real_reconnect_tail(monkeypatch):
     """Pt 4b: a lease held before the REAL reconnect tail and released
     beside it. Transmit is down after the tail and receive is back."""
     radio, session, sub, starts = await _lan_tail_setup(monkeypatch, teardown=False)
+    tail = None
+    gate = None
     try:
         lease = await session.acquire_tx("web")
         held_stream = radio._audio_stream
@@ -1672,6 +1682,11 @@ async def test_lan_lease_released_beside_a_real_reconnect_tail(monkeypatch):
         assert packet is not None and packet.data == b"after-tail"
         await sub.release()
     finally:
+        if gate is not None:
+            gate.set()
+        if tail is not None:
+            tail.cancel()
+            await asyncio.gather(tail, return_exceptions=True)
         await _close_lan_radio(radio, session)
 
 

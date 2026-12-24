@@ -802,6 +802,7 @@ async def test_socket_bytes_in_flight_hold_the_virtual_clock(
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writers = []
+    timers: list[threading.Timer] = []
     stop, keepalive = None, None
     try:
         stop, keepalive = await _start_rig(rig, monkeypatch)
@@ -827,6 +828,7 @@ async def test_socket_bytes_in_flight_hold_the_virtual_clock(
                 args=(functools.partial(real_feed_data, self, snapshot),),
             )
             timer.daemon = True
+            timers.append(timer)
             timer.start()
 
         monkeypatch.setattr(asyncio.StreamReader, "feed_data", delayed_feed_data)
@@ -840,7 +842,17 @@ async def test_socket_bytes_in_flight_hold_the_virtual_clock(
             "bytes were on the wire"
         )
     finally:
-        await _teardown(rig, server, writers, stop, keepalive)
+        try:
+            await _teardown(rig, server, writers, stop, keepalive)
+        finally:
+            # The teardown ran with every hold-back delivered, so no
+            # byte it still needs is lost: cancel what never fired and
+            # join what did, before the loop closes (``_real_poll_delay``
+            # in timing.py keeps the same order for one timer).
+            for timer in timers:
+                timer.cancel()
+            for timer in timers:
+                timer.join()
 
 
 async def _start_rig(rig, monkeypatch):
