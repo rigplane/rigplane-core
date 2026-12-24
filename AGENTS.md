@@ -173,8 +173,9 @@ base-sensitive dependency, or a concrete code interaction.
 
 Use `.github/workflows/focused.yml` for development RED/GREEN evidence. It is a
 manual, non-required workflow that checks an exact 40-character commit SHA and
-accepts only validated JSON arrays of pytest nodeids/files, Ruff paths, and
-Vitest files. Dispatch it from the trusted `main` workflow definition, for
+accepts only validated JSON arrays of pytest nodeids/files, Ruff paths,
+Vitest files, and Playwright specs. Dispatch it from the trusted `main`
+workflow definition, for
 example:
 
 ```bash
@@ -183,7 +184,8 @@ gh workflow run focused.yml --ref main \
   -f revision="$candidate_sha" \
   -f pytest_targets='["tests/test_radio.py::test_frequency"]' \
   -f ruff_targets='["src/rigplane/radio.py","tests/test_radio.py"]' \
-  -f vitest_targets='[]'
+  -f vitest_targets='[]' \
+  -f playwright_targets='[]'
 ```
 
 The focused workflow does not replace required PR CI. A final Ready product or

@@ -33,6 +33,9 @@ _FETCH_TIMEOUT = 30  # seconds
 _MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 _CACHE_TTL = 7 * 86400  # 7 days
 
+# How far from the tuned frequency a scheduled channel may be (MOR-6492).
+IDENTIFY_TOLERANCE_HZ = 2000
+
 # Season naming: A=Summer (Mar-Oct), B=Winter (Oct-Mar), followed by 2-digit year
 # Current file is always lowercase: sked-b25.csv
 
@@ -214,6 +217,15 @@ class EiBiStation:
         else:
             # Wraps midnight: e.g. 2200-0400
             return now_hhmm >= self.time_start or now_hhmm < self.time_end
+
+    def on_air_for_s(self, utc_now: datetime) -> int:
+        """Seconds until ``is_on_air`` can turn false for an entry on air now."""
+        now_s = utc_now.hour * 3600 + utc_now.minute * 60 + utc_now.second
+        end_s = self.time_end // 100 * 3600 + self.time_end % 100 * 60
+        if end_s > now_s:
+            return end_s - now_s
+        # Past midnight: is_on_air() matches the days against the new day.
+        return 86400 - now_s + (0 if self.days else end_s)
 
     def _matches_day(self, utc_now: datetime) -> bool:
         """Check if current day matches the days field."""
@@ -766,10 +778,13 @@ class EiBiProvider:
             result.append(s.to_segment())
         return result
 
-    def identify(self, freq_hz: int, tolerance_hz: int = 5000) -> list[dict[str, Any]]:
-        """Identify what's broadcasting on/near a frequency right now.
+    def identify(
+        self, freq_hz: int, tolerance_hz: int = IDENTIFY_TOLERANCE_HZ
+    ) -> list[dict[str, Any]]:
+        """Name the stations scheduled now on the channel at a frequency.
 
-        Returns on-air stations within tolerance, sorted by distance from freq.
+        Returns entries within tolerance, sorted by distance from freq; each
+        carries ``on_air_for_s``, the seconds until it leaves the schedule.
         """
         if not self._loaded:
             return []
@@ -790,7 +805,10 @@ class EiBiProvider:
                 candidates.append((dist, s))
 
         candidates.sort(key=lambda x: x[0])
-        return [s.to_dict() for _, s in candidates[:5]]
+        return [
+            {**s.to_dict(), "on_air_for_s": s.on_air_for_s(utc_now)}
+            for _, s in candidates[:5]
+        ]
 
     def get_bands(self) -> list[dict[str, Any]]:
         """Return list of bands with station counts."""
