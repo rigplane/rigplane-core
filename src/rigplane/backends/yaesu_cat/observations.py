@@ -179,7 +179,8 @@ _ACTIVE_INDEX_TO_STR = {0: "MAIN", 1: "SUB"}
 # backend publishes from CI-V 0x07 0xC2 (``runtime/_civ_rx.py``).
 _DUAL_WATCH = FieldPath.global_("tx_state", "dual_watch")
 # Clarifier (RIT/XIT) controls (MOR-454). GLOBAL slow-changing operator/TX
-# controls (CAT ``CF000``/``CF001``): ``rit_on``/``rit_tx`` are global tx_state
+# controls (CAT ``CF``; the selected side's on a radio with a clarifier per
+# side, MOR-6307): ``rit_on``/``rit_tx`` are global tx_state
 # bools (RX/TX clarifier flags), ``rit_freq`` is the global operator-control
 # signed Hz offset. Emitted in the global TX-control lane alongside split/VOX,
 # gated independently on the ``rit`` and ``xit`` runtime capabilities. The
@@ -370,9 +371,9 @@ class YaesuObservationRadio(Protocol):
 
     async def read_vfo_select(self) -> int: ...
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]: ...
+    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]: ...
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int: ...
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int: ...
 
     async def get_tuner_status(self) -> int: ...
 
@@ -1917,7 +1918,8 @@ class YaesuObservationAdapter:
                     adapter.observation(_SPLIT, value, native_id="read_split")
                 )
         # Clarifier RIT/XIT (MOR-454) — GLOBAL slow-changing operator/TX
-        # controls (CAT ``CF000``/``CF001``). The status read is shared when
+        # controls (CAT ``CF``), the selected side's where the radio has a
+        # clarifier per side (MOR-6307). The status read is shared when
         # either capability is declared; each flag is emitted only for its
         # declared capability. The frequency is shared too.
         has_rit = self._has_runtime_capability("rit")
@@ -1925,7 +1927,7 @@ class YaesuObservationAdapter:
         if has_rit or has_xit:
             ok, clar = await self._safe_read(
                 "clarifier",
-                lambda: self.radio.read_clarifier(0),
+                lambda: self.radio.read_clarifier(),
                 paths=(_RIT_ON, _RIT_TX),
             )
             if ok and clar is not None:
@@ -1938,7 +1940,11 @@ class YaesuObservationAdapter:
                             native_id="read_clarifier",
                         )
                     )
-                if has_xit and self._can_poll(_RIT_TX):
+                if (
+                    has_xit
+                    and self._can_poll(_RIT_TX)
+                    and self._available(_RIT_TX)
+                ):
                     observations.append(
                         adapter.observation(
                             _RIT_TX,
@@ -1949,7 +1955,7 @@ class YaesuObservationAdapter:
             if self._can_poll(_RIT_FREQ):
                 ok, freq = await self._safe_read(
                     "clarifier_freq",
-                    lambda: self.radio.read_clarifier_freq(0),
+                    lambda: self.radio.read_clarifier_freq(),
                     paths=(_RIT_FREQ,),
                 )
                 if ok:

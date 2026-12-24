@@ -536,9 +536,10 @@ def availability_source_queries(
     return _civ_queries(
         profile,
         dict.fromkeys(
-            clause.field
+            source
             for policy in acquisition.field_policies.values()
             for clause in policy.available_when
+            for source in clause.sources
         ),
         transport=transport,
     )

@@ -568,7 +568,7 @@ class _SideEffectingYaesuRadio:
         self.radio_state.active = "SUB" if value else "MAIN"
         return value
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
+    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
         return True, False
 
     async def get_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
@@ -577,7 +577,7 @@ class _SideEffectingYaesuRadio:
         self.radio_state.rit_tx = tx_clar
         return rx_clar, tx_clar
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int:
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int:
         return -250
 
     async def get_clarifier_freq(self, receiver: int = 0) -> int:
@@ -1895,7 +1895,7 @@ async def test_read_clarifier_and_freq_are_pure_reads() -> None:
     state_before = radio.radio_state
 
     radio._query = AsyncMock(  # type: ignore[method-assign]
-        return_value={"rx": "1", "tx": "0"}
+        return_value={"receiver": 0, "rx": "1", "tx": "0"}
     )
     assert await radio.read_clarifier(0) == (True, False)
     assert radio.radio_state is state_before
@@ -1903,7 +1903,7 @@ async def test_read_clarifier_and_freq_are_pure_reads() -> None:
     assert radio.radio_state.rit_tx is False
 
     radio._query = AsyncMock(  # type: ignore[method-assign]
-        return_value={"sign": "-", "offset": 250}
+        return_value={"receiver": 0, "sign": "-", "offset": 250}
     )
     assert await radio.read_clarifier_freq(0) == -250
     assert radio.radio_state.rit_freq == 99
