@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { getLocale, t } from '$lib/i18n';
   import { runtime } from '$lib/runtime/frontend-runtime';
@@ -115,13 +116,13 @@
     <div class="rnn-settings" class:popover={position !== undefined}
       id={settingsId} role="group" aria-label={t('core.dsp.voiceNr.settings')} style={position?.(keys)}>
       <ValueControl
-        label={t('core.dsp.voiceNr.strength')} value={$rxNoiseSuppression.settings.strength}
+        label={t('core.dsp.voiceNr.strength')} title={controlTooltip('rnnStrength')} value={$rxNoiseSuppression.settings.strength}
         min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
         accentColor="var(--v2-accent-cyan-alt)" displayFn={percent}
         onChange={(strength) => rxNoiseSuppression.setSettings({ strength })}
       />
       <ValueControl
-        label={t('core.dsp.voiceNr.pauseSuppression')} value={$rxNoiseSuppression.settings.pauseSuppression}
+        label={t('core.dsp.voiceNr.pauseSuppression')} title={controlTooltip('rnnPauses')} value={$rxNoiseSuppression.settings.pauseSuppression}
         min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
         accentColor="var(--v2-accent-cyan-alt)"
         displayFn={(value) => value === 0 ? t('core.dsp.voiceNr.off') : percent(value)}

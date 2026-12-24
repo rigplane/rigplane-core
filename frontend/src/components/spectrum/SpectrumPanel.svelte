@@ -2228,7 +2228,7 @@
         <span>{t('core.overlay.scopeOutOfRange', {
           start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
         })}</span>
-        <button type="button" onpointerdown={(event) => event.stopPropagation()}
+        <button type="button" title={controlTooltip('scopeSwitchToCtr')} onpointerdown={(event) => event.stopPropagation()}
           onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>
       </div>
     {/if}
@@ -2245,7 +2245,7 @@
   {#if audioFft}
     <div class="audio-source-label">
       <span>Audio FFT · AF</span>
-      <button type="button" aria-label="Scope viewer" aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
+      <button type="button" aria-label="Scope viewer" title={t('core.scope.more.live.hint')} aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
         Viewer {scopeDemandOn ? 'ON' : 'OFF'}
       </button>
     </div>
@@ -2279,7 +2279,7 @@
            stay in the area in every mount. -->
       {#if scopeStatusOverlay === 'waiting'}
         <span class="scope-waiting-dot" role="status" aria-label={t('core.statusbar.indicator.scope', { state: 'waiting' })}
-          title={t('core.statusbar.indicator.scope', { state: 'waiting' })}></span>
+          title={controlTooltip('scopeWaiting')}></span>
       {:else if scopeStatusOverlay === 'transmitting'}
         <div class="scope-tx-overlay" data-testid="scope-tx-overlay">{t('core.overlay.scopeTransmitting')}</div>
       {/if}
@@ -2330,7 +2330,7 @@
           style="left:{pbResizePct}%"
           onpointerdown={handlePassbandResizeStart}
           aria-label="Resize filter width"
-          title="Drag to resize filter width"
+          title={controlTooltip('filterEdgeDrag')}
         ></button>
       {/if}
     </div>
@@ -2417,7 +2417,7 @@
               style="left:{pbResizePct}%"
               onpointerdown={handlePassbandResizeStart}
               aria-label="Resize filter width"
-              title="Drag to resize filter width"
+              title={controlTooltip('filterEdgeDrag')}
             ></button>
           {/if}
         {/if}
@@ -2446,6 +2446,7 @@
           <button
             type="button"
             data-testid="zoom-fixed-ctr"
+            title={controlTooltip('scopeSwitchToCtr')}
             onclick={() => { zoomFixedHint = false; scopeHandlers.onModeChange(0); }}
           >{t('core.overlay.scopeSwitchToCtr')}</button>
         </div>

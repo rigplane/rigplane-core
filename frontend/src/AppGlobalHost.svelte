@@ -11,6 +11,7 @@
   ("render safety/status overlays outside the selected layout").
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import Toast from './components/shared/Toast.svelte';
@@ -154,7 +155,7 @@
       <!-- Unkey is never gated: the retained claim's release action. -->
       <button
         type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
-        aria-label="Unkey transmitter" title="Unkey transmitter"
+        aria-label="Unkey transmitter" title={controlTooltip('unkey')}
         onclick={() => tx.forceOff()}
       >UNKEY</button>
     {/if}

@@ -1066,6 +1066,7 @@
                   indicator="edge-left"
                   color={vfoOps.splitActive ? 'yellow' : 'gray'}
                   ariaLabel={t('core.vfo.split.label')}
+                  title={controlTooltip('split')}
                   onclick={vfoHandlers.onSplitToggle}
                   data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
                 >
@@ -1075,6 +1076,7 @@
                   indicator="edge-left"
                   color="cyan"
                   ariaLabel={t('core.vfo.ops.swap')}
+                  title={controlTooltip('vfoSwap')}
                   onclick={vfoHandlers.onSwap}
                   data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 >
@@ -1084,6 +1086,7 @@
                   indicator="edge-left"
                   color="cyan"
                   ariaLabel={t('core.vfo.ops.equalize')}
+                  title={controlTooltip('vfoEqualize')}
                   onclick={vfoHandlers.onEqual}
                   data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 >

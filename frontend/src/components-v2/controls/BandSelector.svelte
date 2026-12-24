@@ -80,7 +80,7 @@
           active={isActive}
           indicator="edge-left"
           color="cyan"
-          title={bandShortcut(band.bsrCode)}
+          title={controlTooltip('band', null, bandShortcut(band.bsrCode))}
           shortcutHint={bandShortcut(band.bsrCode)}
           onclick={() => handleClick(band.name, band.defaultFreq, band.bsrCode)}
         >

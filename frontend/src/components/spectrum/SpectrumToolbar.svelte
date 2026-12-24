@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { getTuningStep, adjustTuningStep, isAutoStep, setAutoStep, formatStep } from '../../lib/stores/tuning.svelte';
   import { t } from '$lib/i18n';
@@ -400,17 +401,17 @@
        receiver). BANDS keeps its lit state; its layers stay in More. -->
   <span class="scope-stepper scope-capsule" data-overflow="step" data-testid="toolbar-row-step">
     <button type="button" class="scope-step-key" onclick={cycleStepDown}
-      title="Decrease tuning step" aria-label="Decrease tuning step">&#8249;</button>
+      title={moreText('step.hint')} aria-label="Decrease tuning step">&#8249;</button>
     <button type="button" class="scope-step-key step-cycler" onclick={cycleStep}
-      oncontextmenu={cycleStepDown} title="Click to step up, right-click to step down">
+      oncontextmenu={cycleStepDown} title={`${moreText('step.hint')} ${moreText('step.cycle')}`}>
       <span class="scope-name">STEP</span>
       <span class="scope-step-value step-wide-value">{stepLabel}</span>
     </button>
     <button type="button" class="scope-step-key" onclick={cycleStep}
-      title="Increase tuning step" aria-label="Increase tuning step">&#8250;</button>
+      title={moreText('step.hint')} aria-label="Increase tuning step">&#8250;</button>
   </span>
   <button type="button" class="scope-flat-key" data-lit={showBandPlan} aria-pressed={showBandPlan}
-    onclick={() => (showBandPlan = !showBandPlan)} title="Show/hide band plan overlay">BANDS</button>
+    onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>BANDS</button>
   <div class="toolbar-spacer"></div>
   <div class="toolbar-group" data-overflow="quick" data-testid="toolbar-quick-keys">
     {@render avgPeakKeys()}
@@ -736,7 +737,7 @@
     </div>
     <div class="toolbar-sub-separator"></div>
     <div class="toolbar-group bands-group">
-    <button class="toolbar-btn" class:active={showBandPlan} onclick={() => (showBandPlan = !showBandPlan)} title="Show/hide band plan overlay">
+    <button class="toolbar-btn" class:active={showBandPlan} onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>
       BANDS
     </button>
     {#if showBandPlan && availableLayers.length > 1}

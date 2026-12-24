@@ -101,6 +101,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { RadioViewModel } from './radio-view-model';
 
   interface Props { view: RadioViewModel }
@@ -118,7 +119,7 @@
   <section
     class="scope-display-surface" data-testid="scope-display-surface" role="status"
     aria-label={text || 'Scope status'}
-    title={text || undefined}
+    title={controlTooltip('scopeStatus', text)}
   >
     <span
       class="scope-display-indicator" data-testid="scope-display-indicator"
