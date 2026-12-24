@@ -513,6 +513,7 @@
   "core.memory.change.slotChanged": "読み出し後に無線機側でチャンネルが変わりました。変更はありません。内容を確認してもう一度お試しください。",
   "core.memory.change.unreadable": "このチャンネルは完全に読み出せないため、変更できません。",
   "core.memory.change.notStorable": "この値は無線機のメモリーに保存できません。変更はありません。",
+  "core.memory.change.notSaved": "ブラウザーがリストを保存できませんでした。変更はありません。",
   "core.memory.change.radioRefused": "無線機が変更を拒否しました。チャンネルは元のままです。",
   "core.memory.change.uncertain": "無線機が保存したかどうか不明です。もう一度試す前にチャンネルを確認してください。",
   "core.memory.edit.title": "チャンネルを編集",
