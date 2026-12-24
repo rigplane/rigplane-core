@@ -427,6 +427,12 @@ describe('shared UNKEY press', () => {
   // A real tap or mouse click carries detail > 0; Enter, Space and `click()` carry 0.
   const tapClick = (el: EventTarget) =>
     el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+  // Chrome reports the finger-lift click on a swapped-in button as detail 0 with a pointer type.
+  const fingerLiftClick = (el: EventTarget, pointerType = 'touch') => {
+    const event = new MouseEvent('click', { bubbles: true, button: 0, detail: 0 });
+    Object.defineProperty(event, 'pointerType', { value: pointerType });
+    el.dispatchEvent(event);
+  };
 
   it('stops on the way down, and the tap click stops nothing more', () => {
     const { target, mountButton } = setup();
@@ -469,6 +475,31 @@ describe('shared UNKEY press', () => {
   it('a pointer-caused click with no press at all still stops', () => {
     const { target, mountButton } = setup();
     tapClick(mountButton().node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('ignores the finger-lift click with detail 0 on a swapped-in button', () => {
+    const { target, mountButton, mountPlain } = setup();
+    down(mountPlain());
+    const { node } = mountButton();
+    fingerLiftClick(node);
+    expect(target.stop).not.toHaveBeenCalled();
+  });
+
+  it('stops once when its own finger-lift click carries detail 0', () => {
+    const { target, mountButton } = setup();
+    const { node } = mountButton();
+    down(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+    fingerLiftClick(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a keyboard click with detail 0 and no pointer type still stops after a foreign press', () => {
+    const { target, mountButton, mountPlain } = setup();
+    down(mountPlain());
+    const { node } = mountButton();
+    fingerLiftClick(node, '');
     expect(target.stop).toHaveBeenCalledOnce();
   });
 

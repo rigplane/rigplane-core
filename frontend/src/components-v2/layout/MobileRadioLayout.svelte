@@ -575,7 +575,7 @@
     abort: () => pttGesture.abort(),
   });
   const pttButton = pttHold.attach;
-  // MOR-5766 fifth pass: every stop control sends on the pointer's way
+  // MOR-5766: every stop control sends on the pointer's way
   // down, through the one shared `createUnkeyPress` rule next to
   // `createPttHold` — the element may be gone by release. The buttons keep
   // their labels, titles, focus and tab order.

@@ -115,7 +115,7 @@
     press: beginHold, release: () => endHold(), abort: () => endHold({ automatic: true }),
   });
   const pttButton = pttHold.attach;
-  // MOR-5766 fifth pass: the stop leaves on the pointer's way down, not on
+  // MOR-5766: the stop leaves on the pointer's way down, not on
   // the click — the element may be gone by release. The press rule lives in
   // the one shared `createUnkeyPress`, next to `createPttHold`.
   const unkeyPress = createUnkeyPress({ stop: () => onRequestUnkey() });

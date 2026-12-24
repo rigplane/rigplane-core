@@ -1089,12 +1089,12 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
   });
 });
 
-// ── MOR-5766 fifth pass: the stop leaves on the pointer's way down ─────────
+// ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────
 //
 // The same one shared press rule (`createUnkeyPress`) as the layout and the
 // semantic surface, pinned against the real global button with real pointer
 // events. Only `force_off` operations are counted below.
-describe('global UNKEY press rule (MOR-5766 fifth pass)', () => {
+describe('global UNKEY press rule (MOR-5766)', () => {
   const OWED_ON_AIR = {
     intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed',
   } as const;

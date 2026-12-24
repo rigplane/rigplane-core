@@ -2770,14 +2770,14 @@ describe('mobile header memory tag (MOR-5759)', () => {
   });
 });
 
-// ── MOR-5766 fifth pass: every stop control sends on the pointer's way down ──
+// ── MOR-5766: every stop control sends on the pointer's way down ──
 //
 // One shared press rule (`createUnkeyPress`), pinned against each real
 // button with real pointer events: one stop per press whatever happens to
 // the element afterwards, one stop per keyboard/click() press, none for a
 // foreign press or a secondary button. Only `force_off` operations are
 // counted below.
-describe('mobile UNKEY press rule (MOR-5766 fifth pass)', () => {
+describe('mobile UNKEY press rule (MOR-5766)', () => {
   const OWED_UNKNOWN: ManagedAppTxServerSnapshot = {
     intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed',
   };

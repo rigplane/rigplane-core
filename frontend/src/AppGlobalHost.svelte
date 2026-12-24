@@ -32,7 +32,7 @@
   let txState = $state.raw(tx.snapshot());
   const stopWatchingTx = tx.subscribe((next) => { txState = next; });
   onDestroy(() => stopWatchingTx());
-  // MOR-5766 fifth pass: the stop leaves on the pointer's way down, not on
+  // MOR-5766: the stop leaves on the pointer's way down, not on
   // the click — the element may be gone by release. One shared
   // `createUnkeyPress` rule; the button keeps its label, title and focus.
   const unkeyPress = createUnkeyPress({ stop: () => { void tx.forceOff(); } });

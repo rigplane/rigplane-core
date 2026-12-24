@@ -129,7 +129,8 @@ export function createUnkeyPress(target: UnkeyPressTarget): UnkeyPress {
     };
     const onClick = (event: MouseEvent) => {
       if (event.button !== 0 || destroyed) return;
-      if (event.detail === 0 || !pressPending) target.stop();
+      // Detail 0 alone also matches a lifted finger's click on a swapped-in button.
+      if ((event.detail === 0 && !(event as PointerEvent).pointerType) || !pressPending) target.stop();
     };
     node.addEventListener('pointerdown', onPointerDown);
     node.addEventListener('click', onClick);

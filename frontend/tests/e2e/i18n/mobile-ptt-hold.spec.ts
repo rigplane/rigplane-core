@@ -660,7 +660,7 @@ test('MOR-6429: one tap on UNKEY ends the locked landscape transmission with exa
 // checked in the same box and locked styles by swapping the key's text,
 // which is all the shared rule changes between the three.
 
-// ── MOR-5766 fifth pass: the stop leaves on the finger's way down ──
+// ── MOR-5766: the stop leaves on the finger's way down ──
 // While a release is owed and the station reports transmit, UNKEY stands in
 // PTT's place; when receive is reported, PTT comes back. If that happens
 // between press and release, the page finds no click on UNKEY: the operator
@@ -702,12 +702,13 @@ test('MOR-5766: a stop owed on transmit survives the UNKEY/PTT swap under the fi
   expect(commands).toEqual(['force_off']);
 });
 
-test('MOR-5766: lifting a PTT press after the page swaps UNKEY under the finger sends no stop', async ({ page }) => {
-  const controls: PrepareControls = {};
+test('MOR-5766: a press on the locked TX LOCK key stops once — the lift over the swapped-in UNKEY sends no second stop', async ({ page }) => {
+  const controls: PrepareControls = { initialIntent: 'transmit' };
   const commands = await prepare(page, controls);
   await open(page, PORTRAIT);
-  await expect(page.locator('.ptt-fab')).toBeVisible();
-  await expect(page.locator('[data-testid="ptt-fab-unkey"]')).toHaveCount(0);
+
+  // The station reports the locked transmission: the FAB reads TX LOCK.
+  await expect(page.locator('.ptt-fab')).toHaveText(/TX LOCK/, { timeout: 5_000 });
 
   const box = await boxOf(page, '.ptt-fab');
   const x = box.x + box.width / 2;
@@ -715,8 +716,10 @@ test('MOR-5766: lifting a PTT press after the page swaps UNKEY under the finger 
   const cdp = await page.context().newCDPSession(page);
   try {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
-    await expect.poll(() => commands).toEqual(['ptt_on']);
-    // The station now owes a release: UNKEY swaps in under the same finger.
+    // The stop leaves on the finger's way down, while it is still down.
+    await expect.poll(() => commands.filter((command) => command === 'force_off')).toHaveLength(1);
+    // The station still owes the release with the readback on TX: UNKEY
+    // takes the FAB's place under the same finger.
     controls.initialReleaseOwed = { observedPtt: 'on' };
     await expect(page.locator('[data-testid="ptt-fab-unkey"]')).toBeVisible({ timeout: 5_000 });
     await expect(page.locator('.ptt-fab')).toHaveCount(0);
@@ -724,11 +727,11 @@ test('MOR-5766: lifting a PTT press after the page swaps UNKEY under the finger 
   } finally {
     await cdp.detach();
   }
-  // The lift lands on UNKEY as that press's click — it owns no stop, and
-  // the PTT hold's own release is the only thing that follows the key.
-  await expect.poll(() => commands).toEqual(['ptt_on', 'ptt_off']);
   await settle(page);
-  expect(commands).not.toContain('force_off');
+  // Exactly the one stop: the lift's click lands on the swapped-in UNKEY,
+  // which owns no press of its own, so it sends no second stop — and the
+  // spent hold's own release sends nothing either.
+  expect(commands).toEqual(['force_off']);
 });
 
 test('MOR-6429: the locked landscape key never clips TX LOCK, TX… LOCK or KEYING…', async ({ page }) => {

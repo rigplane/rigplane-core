@@ -1276,13 +1276,13 @@ describe('MOR-2705 — a view-model disabled reason reads as a sentence, not a f
   });
 });
 
-// ── MOR-5766 fifth pass: the stop leaves on the pointer's way down ─────────
+// ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────
 //
 // The UNKEY press rule, pinned against the real button with real pointer
 // events: one stop per press whatever happens to the element afterwards, one
 // stop per keyboard/click() press, none for a foreign press or a secondary
 // button. The stop count below IS the `onRequestUnkey` call count.
-describe('unkey press rule (MOR-5766 fifth pass)', () => {
+describe('unkey press rule (MOR-5766)', () => {
   const down = (el: Element, init: PointerEventInit = {}) => {
     el.dispatchEvent(new PointerEvent('pointerdown', {
       bubbles: true, button: 0, pointerId: 1, ...init,
@@ -1317,7 +1317,9 @@ describe('unkey press rule (MOR-5766 fifth pass)', () => {
       down(s.unkey());
       expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
       upOn(s.unkey());
-      activate(s.unkey());
+      // The release is a real pointer click (detail > 0), not a keyboard
+      // activation: the stop already left on the way down, so it adds none.
+      pointerClick(s.unkey());
       expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
     }, handlers);
   });
