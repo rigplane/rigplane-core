@@ -31,6 +31,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
@@ -361,61 +362,196 @@ async def test_refusing_radio_reaches_the_page_and_the_station_seats(
         await _finish(clock, radio.disconnect())
 
 
+class _PageSocket:
+    """The page's end of the control socket: keeps what the server sends."""
+
+    outbound_progress = 0
+
+    def __init__(self) -> None:
+        self.received: list[dict[str, Any]] = []
+
+    async def send_text(self, text: str) -> None:
+        self.received.append(json.loads(text))
+
+
+class _Operator:
+    """PTT over the control socket, TX LOCK over HTTP, as the page sends them.
+
+    ``press`` and ``release`` return what the page reads from the answer:
+    ``(ok, code)``.
+    """
+
+    def __init__(
+        self, clock: VirtualClock, server: WebServer, radio: Any, control: str
+    ) -> None:
+        self._clock = clock
+        self._server = server
+        self._control = control
+        self._socket = _PageSocket()
+        self._handler = ControlHandler(
+            self._socket,  # type: ignore[arg-type]
+            radio,
+            "test",
+            radio.model,
+            server=server,
+            managed_tx_authority=server._managed_tx_authority(),  # noqa: SLF001
+            session_id="page",
+            clock=clock,
+        )
+        self._handler._publish_session_liveness(live=True)  # noqa: SLF001
+
+    async def press(self) -> tuple[bool, str | None]:
+        if self._control == "PTT":
+            return await self._ptt("ptt_on")
+        return await self._lock("transmit_on")
+
+    async def release(self) -> tuple[bool, str | None]:
+        if self._control == "PTT":
+            return await self._ptt("ptt_off")
+        return await self._lock("force_off")
+
+    async def _wait(self, operation: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(operation)
+        try:
+            await _elapse_until(self._clock, task.done, 15.0)
+            assert task.done(), "the server did not answer the page in 15 s"
+            task.result()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _ptt(self, name: str) -> tuple[bool, str | None]:
+        command = {"type": "cmd", "id": name, "name": name, "params": {}}
+        await self._wait(self._handler._handle_text(json.dumps(command)))  # noqa: SLF001
+        answer = self._socket.received[-1]
+        assert (answer["type"], answer["id"]) == ("response", name)
+        return answer["ok"], answer.get("code")
+
+    async def _http(self, method: str, path: str, body: bytes) -> dict[str, Any]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(body)
+        reader.feed_eof()
+        writer = _HttpWriter()
+        await self._wait(
+            self._server._handle_http(  # noqa: SLF001
+                writer,  # type: ignore[arg-type]
+                method,
+                path,
+                headers={"content-length": str(len(body))},
+                reader=reader,
+            )
+        )
+        payload: dict[str, Any] = json.loads(
+            bytes(writer.buffer).split(b"\r\n\r\n", 1)[1]
+        )
+        return payload
+
+    async def _lock(self, operation: str) -> tuple[bool, str | None]:
+        answer = await self._http(
+            "POST",
+            "/api/v1/managed-transmit/command",
+            json.dumps({"operation": operation}).encode(),
+        )
+        return answer["ok"], answer.get("code")
+
+    async def transmit(self) -> tuple[str, bool]:
+        """The page's transmit document: what is held, and is a release owed."""
+        document = await self._http("GET", "/api/v1/managed-transmit", b"")
+        managed = document["managedTransmit"]
+        return managed["intent"]["kind"], managed["releaseRequired"]
+
+
+_REFUSED = (False, "radio_refused")
+_TAKEN = (True, None)
+
+
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
+@pytest.mark.parametrize("model", ["ic7300", "ftx1"])
 @pytest.mark.parametrize(
-    ("behaviour", "ons_while_off"), [("refuses", 1), ("silent", 0)]
+    ("behaviour", "control", "cause", "press", "ons", "release"),
+    [
+        ("refuses", "PTT", "radio_powered_off_likely", _REFUSED, 1, (False, "other")),
+        ("refuses", "TX LOCK", "radio_powered_off_likely", _REFUSED, 1, _TAKEN),
+        ("silent", "PTT", "radio_not_responding", (False, "other"), 0, _TAKEN),
+        ("silent", "TX LOCK", "radio_not_responding", (False, "other"), 0, _TAKEN),
+    ],
 )
-async def test_key_requested_while_off_does_not_start_on_return(
+async def test_transmit_pressed_while_the_radio_is_switched_off(
     clock: VirtualClock,
     behaviour: str,
-    ons_while_off: int,
+    control: str,
+    cause: str,
+    press: tuple[bool, str | None],
+    ons: int,
+    release: tuple[bool, str | None],
+    model: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wire, radio = _rig("ic7300", clock, monkeypatch)
+    """The key goes out, the page hears the answer, nothing starts on return."""
+    wire, radio = _rig(model, clock, monkeypatch)
+    key, unkey = (b"TX1", b"TX0") if model == "ftx1" else (_PTT_ON, _PTT_OFF)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
-    server = _server(radio)
+    server = _server(radio, read_only=False)
     prepare_managed_tx_observation_generation(server)
     await composition.bind_state_store(server.command_state_store)
     attach_managed_tx_composition(server, composition)
-
-    def sent(body: bytes) -> int:
-        return wire.requests.count(body)
-
-    async def press(on: bool) -> None:
-        async def submit() -> None:
-            submission = await composition.authority.submit_ptt(on, "test-owner")
-            await submission.wait_settlement()
-
-        operation: Awaitable[None] = submit()
-        await _finish(clock, operation)
-
+    sent = wire.requests.count
     try:
         await _finish(clock, radio.connect())
         await _finish(clock, server.start())
         await clock.elapse(10.0)
+        operator = _Operator(clock, server, radio, control)
+        assert sent(key) == 0
 
         wire.switch_off(behaviour)
         await clock.elapse(12.0)
-        try:
-            await press(True)
-        except Exception:  # noqa: BLE001 - what the requester is told is not this row
-            pass
-        await clock.elapse(6.0)
-        assert sent(_PTT_ON) == ons_while_off
+        while_off: dict[str, Any] = {"cause": _public(server)[1]}
+        while_off["press"] = await operator.press()
+        while_off["ons"] = sent(key)
+        offs = sent(unkey)
+        while_off["release"] = await operator.release()
+        await clock.elapse(5.0)
+        while_off["release written"] = sent(unkey) > offs
+        while_off["held"] = (await operator.transmit())[0]
+        while_off["ons later"] = sent(key)
 
         wire.switch_on()
+        await _elapse_until(clock, lambda: _public(server)[0] == "ready", 15.0)
+        on_again: dict[str, Any] = {"readiness": _public(server)[0]}
+        on_again["ons"] = sent(key)
+        on_again["press"] = await operator.press()
+        on_again["ons after press"] = sent(key)
+        offs = sent(unkey)
+        on_again["release"] = await operator.release()
         await clock.elapse(20.0)
-        assert sent(_PTT_ON) == ons_while_off, "the old request keyed the radio"
+        on_again["release written"] = sent(unkey) > offs
+        on_again["transmit"] = await operator.transmit()
+        on_again["ons later"] = sent(key)
 
-        await press(False)
-        await press(True)
-        assert sent(_PTT_ON) == ons_while_off + 1
-        offs = sent(_PTT_OFF)
-        await press(False)
-        assert sent(_PTT_OFF) > offs
+        assert (while_off, on_again) == (
+            {
+                "cause": cause,
+                "press": press,
+                "ons": ons,
+                "release": release,
+                "release written": behaviour == "refuses",
+                "held": "rx",
+                "ons later": ons,
+            },
+            {
+                "readiness": "ready",
+                "ons": ons,
+                "press": _TAKEN,
+                "ons after press": ons + 1,
+                "release": _TAKEN,
+                "release written": True,
+                "transmit": ("rx", False),
+                "ons later": ons + 1,
+            },
+        ), f"while off {while_off}; on again {on_again}"
     finally:
         await _finish(clock, server.stop())
         await _finish(clock, radio.disconnect())
