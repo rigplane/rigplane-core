@@ -9,21 +9,21 @@
 interface KeptView {
   /** The generation the view on screen was built for. */
   readonly builtFor: number;
-  /** The newest generation proven to describe the same radio; null until its
-   *  capabilities have arrived. */
-  readonly proven: number | null;
+  /** Whether the newest generation is known to describe the same radio: false
+   *  until its capabilities have arrived. */
+  readonly proven: boolean;
 }
 
 let kept = $state.raw<KeptView | null>(null);
 
 /** Keep the view of `shown` while the generation that replaces it is described. */
 export function keepView(shown: number): void {
-  kept = { builtFor: kept?.builtFor ?? shown, proven: null };
+  kept = { builtFor: kept?.builtFor ?? shown, proven: false };
 }
 
-/** The kept view now shows the state of `generation`. */
-export function proveKeptView(generation: number): void {
-  if (kept !== null && kept.proven === null) kept = { ...kept, proven: generation };
+/** The kept view now shows the state of the newest generation. */
+export function proveKeptView(): void {
+  if (kept !== null && !kept.proven) kept = { ...kept, proven: true };
 }
 
 /** The view is gone; the next one is built for its own generation. */
@@ -37,7 +37,7 @@ export function isViewKept(): boolean {
 
 /** The view still shows a retired generation, so nothing may act on its behalf. */
 export function isKeptViewUnproven(): boolean {
-  return kept !== null && kept.proven === null;
+  return kept !== null && !kept.proven;
 }
 
 /** The generation the view showing `generation` was built for. */

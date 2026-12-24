@@ -1208,7 +1208,7 @@ function commitCurrentState(): boolean {
     }
   }
   if (!capabilitiesMatchGeneration(_acceptedProviderGeneration)) return false;
-  proveKeptView(_acceptedProviderGeneration);
+  proveKeptView();
   const committed = setRadioState(_fullState as any);
   // The surfaces that mount on this state have run by the next tick; only then
   // can the scope facts held since the socket drop be let go.
