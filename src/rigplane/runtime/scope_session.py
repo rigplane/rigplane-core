@@ -144,6 +144,9 @@ class ScopeSession:
         self._unverified_writes = 0
         self._desired: dict[tuple[int, ScopeSetting], ScopeValue] = {}
         self._previous: dict[tuple[int, ScopeSetting], ScopeValue | None] = {}
+        # MOR-6156: settings the user asked for as settings, until applied.
+        # An applied choice leaves the restore set (_settle_choices).
+        self._chosen: dict[tuple[int, ScopeSetting], ScopeValue] = {}
         self._views: dict[int, ScopeState] = {}
         self._fixed: dict[tuple[int, int], ScopeFixedEdge] = {}
         self._applied: dict[tuple[int, ScopeSetting], ScopeValue] = {}
@@ -999,7 +1002,20 @@ class ScopeSession:
                 await self._put("output_on", True)
             return state
 
-    def _set_desired(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
+    def _settle_choices(self) -> None:
+        """Take applied user choices out of the restore set (MOR-6156)."""
+        for key, value in tuple(self._chosen.items()):
+            if self._applied.get(key) == value and key not in self._uncertain:
+                self._previous.pop(key, None)
+                if isinstance(value, ScopeFixedEdge):
+                    self._fixed.pop((value.range_index, value.edge), None)
+            elif self._desired.get(key) == value:
+                continue
+            del self._chosen[key]
+
+    def _set_desired(
+        self, *, receiver: int = 0, user_choice: bool = False, **settings: ScopeValue
+    ) -> None:
         if settings.get("mode") == 1 and "fixed_edge" in settings:
             self._desired.pop((receiver, "span"), None)
         elif settings.get("mode") == 0 and "span" in settings:
@@ -1020,21 +1036,33 @@ class ScopeSession:
             # 0 — however the caller addressed it (set_dual/set_center/
             # set_fixed pass the SUB receiver for a SUB subscription).
             # observe() keys a radio-reported dual the same way.
-            self._desired[
-                0 if name == "dual" else receiver, cast(ScopeSetting, name)
-            ] = value
+            target = (0 if name == "dual" else receiver, cast(ScopeSetting, name))
+            self._desired[target] = value
+            if user_choice:
+                self._chosen[target] = value
+            elif self._chosen.get(target) != value:
+                self._chosen.pop(target, None)
 
     def _target_flags(self) -> tuple[bool, bool]:
         state = self.observed or self._original
         panel = state.scope_on if self._paused and state is not None else True
         return bool(self._desired.get((0, "scope_on"), panel)), not self._paused
 
-    async def configure(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
+    async def configure(
+        self, *, receiver: int = 0, user_choice: bool = False, **settings: ScopeValue
+    ) -> None:
+        """Apply scope settings.
+
+        The last release writes back what the display changed; with
+        ``user_choice`` the applied values stay on the radio (MOR-6156).
+        """
         async with self._lock:
-            await self._configure_locked(receiver=receiver, **settings)
+            await self._configure_locked(
+                receiver=receiver, user_choice=user_choice, **settings
+            )
 
     async def _configure_locked(
-        self, *, receiver: int = 0, **settings: ScopeValue
+        self, *, receiver: int = 0, user_choice: bool = False, **settings: ScopeValue
     ) -> None:
         """configure()'s body for a caller already holding ``self._lock``.
 
@@ -1058,7 +1086,7 @@ class ScopeSession:
             # An explicit span request drops a remembered span resume.
             self._restored_spans.pop(receiver, None)
         previous_desired = dict(self._desired)
-        self._set_desired(receiver=receiver, **settings)
+        self._set_desired(receiver=receiver, user_choice=user_choice, **settings)
         try:
             await self._reconcile(automatic=False)
         except ValueError:
@@ -1167,6 +1195,7 @@ class ScopeSession:
             or (self.tx_probe is not None and self.tx_probe())
         ):
             return
+        self._settle_choices()
         if not any(d.active for d in self._demands.values()):
             self._recovery_at = self._recovery_deadline = None
         if self._restore_pending:
@@ -1231,6 +1260,7 @@ class ScopeSession:
             self._reread_pending = False
             self._unverified_writes = 0
             self._previous.clear()
+            self._chosen.clear()
             self._fixed.clear()
             self._views.clear()
             self._desired.clear()
@@ -1363,6 +1393,7 @@ class ScopeSession:
             ):
                 await self._put(name, value, receiver)
 
+        self._settle_choices()
         if not any(d.subscribers for d in self._demands.values()):
             self._desired = {
                 key: value

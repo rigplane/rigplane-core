@@ -800,7 +800,8 @@ describe('ws-client → real radio store gate (integration)', () => {
       await vi.advanceTimersByTimeAsync(0);
       let revision = 1;
       let expectedRequests = 1;
-      for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+      // The ladder is the channel's own backoff, capped at 4 s (MOR-6378).
+      for (const delay of [1000, 2000, 4000, 4000, 4000, 4000, 4000]) {
         for (let index = 0; index < 20; index++) {
           sendStateUpdate(instances[0], fullEnvelope(makeState({ providerGeneration: 1, revision: ++revision })));
         }

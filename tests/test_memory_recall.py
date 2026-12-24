@@ -35,7 +35,7 @@ from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import TuningSource
-from rigplane.core.state_store import StateSnapshot, StateStore
+from rigplane.core.state_store import FreshnessClock, StateSnapshot, StateStore
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -2652,6 +2652,16 @@ async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualC
     cat = _Ftx1OnTheWire(radio)
     monkeypatch.setattr(wire, "write", cat.answer)
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    # Nothing here is about fields going stale, and they would on a slow host:
+    # they age on the real clock (2 s) while the journey runs on the virtual
+    # one. A field that expired between two polls came back fresh on the next,
+    # with the same values and higher counters than the committed frames. A
+    # manual clock nobody advances keeps every field fresh.
+    monkeypatch.setattr(
+        web.command_state_store,
+        "_freshness_clock",
+        FreshnessClock(start=virtual_clock.now),
+    )
     monkeypatch.setattr(YaesuCatPoller, "start", _parked_poller_loop)
     virtual_clock.scope_to(monkeypatch, server_module)
     monkeypatch.setattr(server_module, "asyncio", asyncio)

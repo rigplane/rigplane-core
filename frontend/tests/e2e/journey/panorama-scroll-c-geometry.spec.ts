@@ -172,9 +172,10 @@ test('IC-705: SCROLL-C SPAN+ after a ZOOM+ crop steps from the radio window and 
     // The client knows SCROLL-C (the mode readback lit the key) before the
     // ZOOM+; earlier the press would be a CENTER zoom, a span request.
     await expect(page.getByTestId('scope-mode-2').first()).toHaveAttribute('aria-checked', 'true');
+    // MORE was opened for the mode key; close it, its backdrop covers the zoom keys.
+    await page.keyboard.press('Escape');
     // ZOOM+: a client crop of the radio's 100 kHz window (50 kHz wide).
     await page.getByTestId('scope-zoom-in').first().click();
-    await page.keyboard.press('Escape');
     // The crop narrows the axis; the radio's own window (27 15 span) is untouched.
     const ticks = page.locator('.freq-axis .tick');
     await expect.poll(async () => [await ticks.first().textContent(), await ticks.last().textContent()])

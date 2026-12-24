@@ -124,6 +124,76 @@ def test_underrun_does_not_feed_playout_delay_back_into_target() -> None:
     assert buffer.pop(clock()) == late
 
 
+@pytest.mark.parametrize("late", [0.008, 0.030, 0.510])
+@virtual_clock
+async def test_held_packets_dropped_by_a_late_wakeup_are_counted(
+    clock: VirtualClock, late: float
+) -> None:
+    """MOR-6504: a packet that arrived in time is delivered or counted."""
+    fake = LanAudioFake(clock)
+    radio = IcomRadio("192.0.2.1", model="IC-7610")
+    radio._audio_stream = fake.stream
+    bus = radio.audio_bus
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in range(18):  # 120 ms of media, all before its deadline
+            fake.send(index, 1112 if index % 3 == 2 else 1364)
+        # The loop is busy past the first deadline: no timer fires meanwhile.
+        clock.advance(_RX_MIN_DELAY + late)
+        await clock.elapse(1.0)
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        assert delivered == sorted(set(delivered))
+        stats = fake.stream.get_audio_stats()
+        dropped = stats["late_playout_packets_dropped"]
+        assert dropped == 18 - len(delivered)
+        if late > 0.5:  # past the 600 ms latency cap for the oldest packets
+            assert dropped >= 5
+        assert stats["stale_packets_dropped"] == 0
+        assert bus.stats["late_playout_packets_dropped"] == dropped
+    finally:
+        await fake.stream.stop_rx()
+    assert fake.stream.get_audio_stats()["late_playout_packets_dropped"] == dropped
+
+
+# One datagram of the stream lasts 5.8-7.1 ms.
+@pytest.mark.parametrize("late", [0.008, 0.030, 0.200])
+@virtual_clock
+async def test_late_wakeup_plays_the_held_packets_in_order(
+    clock: VirtualClock, late: float
+) -> None:
+    """MOR-6504: a busy loop costs no held media and adds no lasting delay."""
+    fake = LanAudioFake(clock)
+    await fake.stream.start_rx(fake.record)
+    woke = _RX_MIN_DELAY + late
+    sizes = [1112 if index % 3 == 2 else 1364 for index in range(60)]
+    try:
+        for index, size in enumerate(sizes):  # 400 ms of media
+            fake.send(index, size)
+        clock.advance(woke)  # the loop runs no timer meanwhile
+        await clock.elapse(1.0)
+        delivered = [
+            (now, media_index(packet))
+            for now, packet in fake.output
+            if not packet.concealed
+        ]
+        assert [index for _, index in delivered] == list(range(60))
+        deadlines = [
+            _RX_MIN_DELAY + sum(sizes[:index]) / 192_000 for index in range(60)
+        ]
+        # Overdue packets play at the wakeup, the others at their own deadlines.
+        assert [now for now, _ in delivered] == pytest.approx(
+            [max(woke, deadline) for deadline in deadlines]
+        )
+        stats = fake.stream.get_audio_stats()
+        assert stats["playout_delay_ms"] == 120
+        assert stats["late_playout_packets_dropped"] == 0
+        assert not any(packet.concealed for _, packet in fake.output[:60])
+    finally:
+        await fake.stream.stop_rx()
+
+
 @pytest.mark.parametrize(("payload_size", "limit"), [(1364, 192), (2048, 128)])
 @virtual_clock
 async def test_lan_playout_memory_budget(
@@ -387,7 +457,8 @@ async def _playout_cap_preroll(fake: LanAudioFake, *, stereo: bool = False) -> N
 
 # MOR-5687: a slow source is recognised as paced and leaves the cap. The MOR-5193 scenarios below need the
 # delay to sit at the cap while blocks arrive late, which can still happen for a slow source the detector does
-# not recognise (very noisy arrivals), so they run with recognition switched off. Assertions are unchanged.
+# not recognise (very noisy arrivals), so they run with recognition switched off. MOR-6520 moves the lateness
+# that all recent packets share from the delay to the media clock, so the delay itself reads below the cap.
 _slow_source_unrecognised = mock.patch.multiple(
     lan_stream, _RX_CADENCE_MIN_RISE=float("inf"), _RX_CADENCE_MIN_SLOPE=float("inf")
 )
@@ -432,7 +503,7 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
         # including the last two seconds that run at the delay cap.
         assert delivered == [index for index in range(2 * blocks) if index != 200]
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert 400 < stats["playout_delay_ms"] <= 595
         assert stats["underrun_count"] > 1
         assert stats["stale_packets_dropped"] == 1  # the late resend of #200
     finally:
@@ -561,7 +632,7 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
         newest_arrival = (blocks - 1) * 0.022
         assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert 400 < stats["playout_delay_ms"] <= 595
         # Ingress really stops: only concealment follows the last real frame
         # and stays within the budget, the heartbeat does not move, and the
         # RX liveness timeout passes.
@@ -672,7 +743,7 @@ async def test_playout_recovers_after_concealment_budget_is_exhausted(
             if block == first_survivor:
                 assert fake.stream._playout_timer is None
                 stats = fake.stream.get_audio_stats()
-                assert stats["playout_delay_ms"] == pytest.approx(595)
+                assert 400 < stats["playout_delay_ms"] <= 595
                 assert bus.last_rx_frame_monotonic == pytest.approx(
                     (loss_start - 1) * 0.022
                 )

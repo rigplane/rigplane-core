@@ -9,8 +9,17 @@ import random
 import statistics
 from pathlib import Path
 
+import pytest
+
 from rigplane.audio import AudioPacket
-from rigplane.audio.lan_stream import _RxPlayoutBuffer
+from rigplane.audio.lan_stream import (
+    _RX_CALM_WINDOW,
+    _RX_DECAY_RATE,
+    _RX_HEADROOM,
+    _RX_MAX_DELAY,
+    _RX_MIN_DELAY,
+    _RxPlayoutBuffer,
+)
 from rigplane.core.types import AudioCodec
 from rigplane.testing.timing import ManualClock
 
@@ -226,6 +235,22 @@ def test_playout_arms() -> None:
     assert retransmit["delivered_real_seconds"] >= 0.99 * retransmit["arrived_seconds"]
 
 
+def test_a_loop_that_always_wakes_late_loses_no_held_media() -> None:
+    """MOR-6504: late by more than one and by several datagrams (5.8/14.2 ms)."""
+    duration = 60.0
+    for latency in (0.020, 0.050):
+        full = replay(pairs(duration, 50), duration, pop_latency=latency)
+        assert full["delivered_real_seconds"] == duration, latency
+        assert full["concealed_seconds"] == 0, latency
+        assert full["delay_ms_max"] == 120, latency
+        slow = replay(
+            pairs(duration, 41), duration, pop_latency=latency, include_paced=True
+        )
+        assert slow["paced"] == 1, latency
+        assert slow["delivered_real_seconds"] >= 0.99 * slow["arrived_seconds"], latency
+        assert slow["delay_ms_final"] <= 150, latency
+
+
 def test_full_rate_grace_hold_lag_is_repaid() -> None:
     clock = ManualClock()
     buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
@@ -325,3 +350,160 @@ def test_two_short_gaps_on_a_full_rate_source_are_not_paced() -> None:
         if not (10.0 <= row[0] < 10.15 or 12.0 <= row[0] < 12.15)
     ]
     assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0
+
+
+def two_gaps(duration: float, kind: str, *, late_wakeups: bool) -> list[Arrival]:
+    """Two 1.5 s gaps at 10 s and 20 s, then 90 ms ingress stalls every 10 s.
+
+    ``paused``: the radio stops and resumes with the next sequence number.
+    ``lost``: the numbers keep advancing but nothing arrives.
+    ``held``: everything arrives in one burst when the gap ends.
+    """
+    rows: list[Arrival] = []
+    for sent, size, seq, ident in pairs(duration, 50):
+        at = sent
+        for start in (10.0, 20.0):
+            if kind == "paused" and at >= start:
+                at += 1.5
+            elif kind != "paused" and start <= sent < start + 1.5:
+                at = start + 1.5 if kind == "held" else float("inf")
+        if late_wakeups and at >= 30 and at % 10 < 0.090:
+            at += 0.090 - at % 10
+        rows.append((at, size, seq, ident))
+    return rows
+
+
+@pytest.mark.parametrize("late_wakeups", [False, True])
+@pytest.mark.parametrize("kind", ["paused", "lost", "held"])
+def test_playout_delay_recovers_after_two_gaps(kind: str, late_wakeups: bool) -> None:
+    """MOR-6520: the delay leaves its cap although small excursions continue."""
+    # Calm window plus the whole decay range, counted from the last gap end.
+    recovery = _RX_CALM_WINDOW + (_RX_MAX_DELAY - _RX_MIN_DELAY) / _RX_DECAY_RATE
+    result = replay(
+        two_gaps(120.0, kind, late_wakeups=late_wakeups),
+        21.5 + recovery + 1.0,
+        pop_latency=0.020 if late_wakeups else 0.0,
+    )
+    print(kind, late_wakeups, result)
+    # A 90 ms stall needs 130 ms; one datagram is at most 14.2 ms.
+    limit = 130 + 14.3 if late_wakeups else 120
+    assert result["delay_ms_final"] <= limit
+    # Each gap costs at most its own length and one 14.2 ms datagram.
+    assert result["discarded_though_arrived_seconds"] <= 3.0 + 2 * 0.0143
+
+
+def test_playout_resumes_with_jitter_margin_after_a_pause() -> None:
+    """MOR-6520: jitter below the floor costs nothing after a restart."""
+    rng = random.Random(6520)
+    calm = two_gaps(60.0, "paused", late_wakeups=False)
+    jittered = [
+        (at + rng.uniform(0, 0.060) if at > 23 else at, size, seq, ident)
+        for at, size, seq, ident in calm
+    ]
+    result = replay(jittered, 60.0)
+    assert result["delay_ms_max"] == 120
+    assert (
+        result["discarded_though_arrived_seconds"]
+        == replay(calm, 60.0)["discarded_though_arrived_seconds"]
+    )
+
+
+def playout_trace(arrivals: list[Arrival]) -> list[tuple[float, float, float]]:
+    """(time, delay, time the packet was held) for every real packet played.
+
+    Overdue timers run between two datagrams that arrive together.
+    """
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    trace = []
+    for at, size, seq, ident in arrivals:
+        while (deadline := buffer.deadline) is not None and deadline < at:
+            clock.advance(max(0.0, deadline - clock()))
+            played = buffer.pop(clock())
+            if played is not None and not played.concealed:
+                assert played.received_at is not None
+                trace.append((clock(), buffer.delay, clock() - played.received_at))
+        clock.advance(max(0.0, at - clock()))
+        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
+        buffer.push(packet, clock())
+    return trace
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+@pytest.mark.parametrize("gap", [0.3, 0.5, 1.0, 1.5])
+@pytest.mark.parametrize("kind", ["paused", "lost", "held"])
+def test_held_media_returns_to_the_floor_after_a_gap(
+    kind: str, gap: float, flagged: bool
+) -> None:
+    """MOR-6520: the real latency recovers, not only the reported delay."""
+    rows: list[Arrival] = []
+    for sent, size, seq, ident in pairs(120.0, 50):
+        at = sent
+        if kind == "paused" and sent >= 5:
+            at += gap
+        elif 5 <= sent < 5 + gap:
+            if kind == "lost":
+                continue
+            at = 5 + gap
+        rows.append((at, size, seq, ident | (flagged and seq % 2 == 0)))
+    trace = playout_trace(rows)
+    # Calm window plus at most 1.06 s of surplus at the decay rate.
+    settled = [row for row in trace if row[0] >= 5 + gap + _RX_CALM_WINDOW + 55]
+    assert settled
+    assert max(delay for _, delay, _ in settled) <= _RX_MIN_DELAY + 0.0143
+    assert max(held for _, _, held in settled) <= _RX_MIN_DELAY + 2 * 0.0143
+    assert min(held for _, _, held in settled) >= _RX_HEADROOM
+
+
+def test_decay_waiting_for_an_older_excursion_is_not_saved_up() -> None:
+    """MOR-6520: when a peak leaves the window the delay still falls slowly."""
+    # 500 ms at 5 s, then 260 ms at 30 s: the decay reaches 300 ms before
+    # 50 s and must wait there until 60 s.
+    held = [
+        (
+            5.5 if 5 <= at < 5.5 else 30.26 if 30 <= at < 30.26 else at,
+            size,
+            seq,
+            ident,
+        )
+        for at, size, seq, ident in pairs(80.0, 50)
+    ]
+    trace = playout_trace(held)
+    waiting = [delay for at, delay, _ in trace if 52 <= at <= 59]
+    assert min(waiting) == max(waiting) == pytest.approx(0.300, abs=0.020)
+    after = {round(at): delay for at, delay, _ in trace}
+    assert after[62] >= 0.300 - 3 * _RX_DECAY_RATE
+    assert after[74] == pytest.approx(0.120, abs=0.015)
+
+
+def test_latency_recovers_within_a_minute_of_a_recorded_stall() -> None:
+    """MOR-6520: eight gaps of 135-601 ms in 2.4 s with no number missing.
+
+    The fixture holds (arrival time, sequence number) of an IC-705 LAN stream
+    around the stall, no audio and no address. A nominal stream follows it,
+    with the 100 ms ingress gaps the same link shows between stalls.
+    """
+    fixture = Path(__file__).parent / "data" / "ic705_rx_stall_10s.json"
+    recorded = json.loads(fixture.read_text())
+    assert [seq for _, seq in recorded] == list(range(len(recorded)))
+    rows = recorded + [
+        (recorded[-1][0] + (seq // 2 - recorded[-1][1] // 2) / 50, seq)
+        for seq in range(len(recorded), len(recorded) + 9000)
+    ]
+    arrivals: list[Arrival] = []
+    for at, seq in rows:
+        if at > 10 and at % 20 < 0.100:
+            at += 0.100 - at % 20
+        size, ident = (556, 0x80) if seq % 2 else (1364, 0x81)
+        arrivals.append((at, size, seq, ident))
+    gaps = [
+        (after, after - before)
+        for (before, *_), (after, *_) in zip(arrivals, arrivals[1:])
+    ]
+    stall_end = max(at for at, gap in gaps if gap > 0.120)
+    trace = playout_trace(arrivals)
+    assert max(held for _, _, held in trace) > 0.300
+    recovered = [row for row in trace if row[0] >= stall_end + 60]
+    # A 100 ms gap needs 140 ms; one 20 ms block may wait on top of that.
+    assert max(delay for _, delay, _ in recovered) <= 0.140 + 0.0143
+    assert max(held for _, _, held in recovered) <= 0.140 + 0.020 + 0.0143

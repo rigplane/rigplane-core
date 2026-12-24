@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
   import { getHostUi } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
@@ -694,17 +694,27 @@
     };
   }
 
-  // MOR-6056 web part: publishes the LOWER edge of the landscape overlay
-  // column (the bar plus whichever status line shows) as
-  // `--m-ls-overlay-bottom` on the landscape root, in viewport pixels, at
-  // its live height — the column stands at the safe-area inset, so the
-  // edge includes it. The scope's own messages read it (SpectrumPanel's
-  // landscape rule) and keep 6 px below it; no fixed number for a line's
-  // height anywhere.
+  // MOR-6056 web part, extended by MOR-6352: publishes the live LOWER edge
+  // of the phone's header as `--m-header-bottom`, in viewport pixels — in
+  // landscape the overlay column (the bar plus whichever status line
+  // shows), in portrait the header block (the frequency plus the
+  // mode/filter row below it). One property for both: only one orientation
+  // is mounted at a time. The bar stands at the safe-area inset, so the
+  // edge includes it. The toast stack reads it (below the frequency in
+  // either orientation — a notice never covers the digits) and so do the
+  // scope's own messages (SpectrumPanel's landscape rule keeps 6 px below
+  // it); no fixed number for a bar's or a line's height anywhere.
+  // MOR-6352: published on `document.documentElement`, not the layout
+  // root — the toast stack mounts outside that root and cannot inherit
+  // from it. Everything inside the page still inherits the value, so the
+  // landscape reader computes the same value as before.
+  // Rotation mounts the other orientation's publisher in the same flush
+  // the old one leaves in, in either order — the destroy below must not
+  // delete the value the new bar has just published. Only the column
+  // element that wrote last owns the property.
+  let headerBottomWriter: HTMLElement | null = null;
   function overlayColumnBottom(column: HTMLElement) {
-    // The column is rendered only inside the landscape root (the one
-    // `{#if isLandscape}` branch), so the root always exists here.
-    const root = column.closest<HTMLElement>('.m-landscape')!;
+    const host = document.documentElement;
     // Only the VISIBLE parts of the column count: the restoring line keeps
     // its layout space during its 1 s delayed appearance
     // (`visibility: hidden`), and a recovery that ends before that must
@@ -715,7 +725,8 @@
         if (getComputedStyle(part).visibility === 'hidden') continue;
         bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
       }
-      root.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
+      host.style.setProperty('--m-header-bottom', `${bottom}px`);
+      headerBottomWriter = column;
     };
     // The line's appearance changes no size, so the ResizeObserver stays
     // silent then; its `animationend` bubbles to the column and the edge
@@ -730,6 +741,13 @@
     // column's child list, the way the portrait host's action above does.
     const mutations = new MutationObserver(() => sync());
     resize?.observe(column);
+    // Portrait: the action stands on the `.m-vfo-meta` row, but the sticky
+    // `.m-vfo-bar` header above it can change height — the receiver
+    // selector comes and goes with `hasDualReceiver()`, the safe area and
+    // `--rp-chrome-top` move the block — and then the row moves without
+    // resizing, so its own observer stays silent. Watch that block too.
+    const above = column.closest('.m-layout')?.querySelector('.m-vfo-bar');
+    if (above && above !== column) resize?.observe(above);
     mutations.observe(column, { childList: true });
     column.addEventListener('animationend', sync);
     sync();
@@ -738,6 +756,13 @@
         resize?.disconnect();
         mutations.disconnect();
         column.removeEventListener('animationend', sync);
+        // MOR-6352: the document-scoped edge must not outlive the bar —
+        // without this a toast on a later page would keep the old floor —
+        // but a rotated-away bar must not take the new bar's value with it.
+        if (headerBottomWriter === column) {
+          headerBottomWriter = null;
+          host.style.removeProperty('--m-header-bottom');
+        }
       },
     };
   }
@@ -837,6 +862,7 @@
              cleared the live capability view. -->
         <button
           type="button"
+          {...{ [UNKEY_ATTRIBUTE]: '' }}
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
           title="Unkey transmitter"
@@ -955,8 +981,11 @@
       <!-- MOR-2852: the meta row lives inside this hosted snippet — only
            here do `instruments.receiverInstruments` exist. It keeps its
            old spot under the frequency: same bg, same gaps, followed by
-           the S-meter bar exactly as before the move. -->
-      <div class="m-vfo-meta">
+           the S-meter bar exactly as before the move.
+           MOR-6352: the row is also the portrait header publisher —
+           it is the header block's lowest part, so its lower edge is the
+           block's lower edge, published the way the landscape column is. -->
+      <div class="m-vfo-meta" use:overlayColumnBottom>
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
         {#if memoryTag}
@@ -1333,6 +1362,7 @@
            forceOff path; it never keys. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-strip-unkey"
         aria-label="Unkey transmitter"
         title={t('core.mobile.tx.unkey')}
@@ -1349,6 +1379,7 @@
            transmit. Ungated, as above. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-portrait-unkey"
         aria-label="Unkey transmitter"
         title="Unkey transmitter"
@@ -2445,6 +2476,15 @@
   .m-tune-fast:active {
     background: var(--v2-accent-cyan, #22d3ee);
     color: var(--v2-bg-darkest, #000);
+  }
+
+  /* MOR-6352: on the narrowest phones the four tuning keys at their 44px
+     floor, UNKEY and PTT do not fit side by side, and PTT would stand
+     half outside the screen. The fast keys give way while UNKEY shows. */
+  @media (max-width: 359px) {
+    .m-tuning-strip:has(.m-strip-unkey) .m-tune-fast {
+      display: none;
+    }
   }
 
   .m-tune-step {

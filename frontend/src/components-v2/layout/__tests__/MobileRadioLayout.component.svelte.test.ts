@@ -2399,6 +2399,40 @@ describe('MobileRadioLayout radio-link line', () => {
     expect(lineIn(root)!.closest('.m-landscape')).toBeNull();
   });
 
+  // MOR-6352: the header's lower edge is published on the document
+  // element — the toast stack mounts outside the layout root and cannot
+  // inherit from it — and is removed when the layout goes away. Landscape
+  // publishes the overlay column, portrait the header block (frequency plus
+  // mode/filter row): one property, only one orientation mounted at a time.
+  // The value itself is asserted in mobile-status-line-clearance.spec.ts;
+  // here only the publisher location and its lifetime are pinned.
+  it('publishes the overlay column edge on the document while landscape is mounted', () => {
+    mountLandscape();
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).not.toBe('');
+  });
+
+  it('publishes the header block edge on the document while portrait is mounted', () => {
+    mountMobile();
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).not.toBe('');
+  });
+
+  it('removes the published edge on unmount', () => {
+    mountLandscape();
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).not.toBe('');
+    unmount(components.pop()!);
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).toBe('');
+  });
+
+  it('keeps a published edge on rotation to portrait — the portrait header takes over', () => {
+    const root = mountLandscape();
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).not.toBe('');
+    rotate(false);
+    expect(root.querySelector('.m-landscape')).toBeNull();
+    // The old column's destroy runs in the same flush the portrait header
+    // publishes in, in either order — it must not delete the new value.
+    expect(document.documentElement.style.getPropertyValue('--m-header-bottom')).not.toBe('');
+  });
+
   it('renders no line while the link is healthy, in either orientation', () => {
     receiveState();
     expect(lineIn(mountMobile())).toBeNull();

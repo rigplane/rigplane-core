@@ -40,6 +40,24 @@ __all__ = [
 ]
 
 
+def source_is_radio_answer(source: SourceMetadata) -> bool:
+    """Whether this source is the radio itself, not a local reconcile."""
+
+    return source.source != "local_reconcile"
+
+
+def value_is_known_answer(value: Any) -> bool:
+    """Whether a stored value answers rather than marking radio silence."""
+
+    if value is None:
+        return False
+    if isinstance(value, str) and value == "unknown":
+        # ObservedPtt.UNKNOWN, the pollers' explicit "nothing heard" marker.
+        return False
+    # UnknownTxTarget and friends: a struct whose status admits no answer.
+    return getattr(value, "status", None) != "unknown"
+
+
 def _with_status_reason(observation: Observation) -> tuple[str, ...]:
     """Add the reason token to a mode observation the backend decoded as unknown."""
     # Check the path and the value's type before comparing it: a backend value of
@@ -290,6 +308,7 @@ class StateStore:
     """
 
     __slots__ = (
+        "_ended_generation_had_facts",
         "_entries",
         "_freshness_clock",
         "_freshness_revision",
@@ -322,11 +341,12 @@ class StateStore:
         self._state_revision = 0
         self._freshness_revision = 0
         self._observation_seq = 0
+        self._ended_generation_had_facts = True
         self._provider_generation = 0
         self._provider_generation_subscribers: list[Callable[[int], None]] = []
         self._observation_subscribers: list[Callable[[Observation], None]] = []
         self._provider_generation_notifications: deque[
-            tuple[int, tuple[Callable[[int], None], ...]]
+            tuple[int, bool, tuple[Callable[[int], None], ...]]
         ] = deque()
         self._provider_generation_notifying = False
         self._relative_vfo_retention: _RelativeVfoRetention | None = None
@@ -349,6 +369,10 @@ class StateStore:
     def begin_provider_generation(self) -> int:
         """Advance the provider token and atomically invalidate prior proof."""
 
+        had_radio_answer = any(
+            source_is_radio_answer(entry.source) and value_is_known_answer(entry.value)
+            for entry in self._entries.values()
+        )
         self._provider_generation += 1
         retention = self._relative_vfo_retention
         if retention is not None:
@@ -370,16 +394,21 @@ class StateStore:
                 reconciliation_requests=(),
             )
         self._provider_generation_notifications.append(
-            (self._provider_generation, tuple(self._provider_generation_subscribers))
+            (
+                self._provider_generation,
+                had_radio_answer,
+                tuple(self._provider_generation_subscribers),
+            )
         )
         if self._provider_generation_notifying:
             return self._provider_generation
         self._provider_generation_notifying = True
         try:
             while self._provider_generation_notifications:
-                generation, subscribers = (
+                generation, had_facts, subscribers = (
                     self._provider_generation_notifications.popleft()
                 )
+                self._ended_generation_had_facts = had_facts
                 for subscriber in subscribers:
                     try:
                         subscriber(generation)
@@ -389,7 +418,22 @@ class StateStore:
                         )
         finally:
             self._provider_generation_notifying = False
+            self._ended_generation_had_facts = True
         return self._provider_generation
+
+    @property
+    def ended_generation_had_radio_facts(self) -> bool:
+        """Whether the ended generation held facts the radio itself produced.
+
+        Readable only while generation subscribers are being notified,
+        when it answers for the generation each notification ends. A
+        nested advance is queued behind the running one, so two advances
+        in a row are each judged by the generation they ended. Outside
+        a notification it is ``True``: whoever advances without going
+        through the notification (or reads it late) revokes as before.
+        """
+
+        return self._ended_generation_had_facts
 
     def subscribe_provider_generation(
         self, subscriber: Callable[[int], None]
