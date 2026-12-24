@@ -28,7 +28,7 @@ export const TRANSMIT_CAPABILITIES = {
   repeater: { id: 'tx-repeater', reason: 'Change transmit tone, duplex shift or repeater offset.' },
 } as const;
 
-/** Marks the UNKEY buttons of the layouts; a release control carries no capability id (NEVER_GUARDED.unkey). */
+/** Marks every control that only releases a transmission; it carries no capability id (NEVER_GUARDED.unkey). */
 export const UNKEY_ATTRIBUTE = 'data-rp-unkey';
 
 /** The PTT and UNKEY buttons of whichever layout is on screen. */

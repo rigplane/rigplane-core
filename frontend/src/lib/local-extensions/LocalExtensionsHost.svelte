@@ -115,7 +115,8 @@
   let firstOpen = $state<Record<string, LocalExtensionFloatingPosition | 'collapsed'>>({});
   /** Panels the user has used since they opened: the host no longer moves them. */
   let touched = $state<string[]>([]);
-  let firstOpenCheck: number | undefined;
+  /** Panels the user opened in this session: they are never collapsed for them. */
+  const openedByUser = new Set<string>();
   let dragSession: {
     id: string;
     pointerId: number;
@@ -274,10 +275,9 @@
   /**
    * Keep every panel without a saved place off the PTT and UNKEY buttons
    * (MOR-6412): move it to a clear place or, where there is none, collapse it
-   * unless the user has a stored choice for it.
+   * unless the user opened it in this session.
    */
   function keepTransmitButtonsVisible(): void {
-    firstOpenCheck = undefined;
     // Moving one panel shifts the rest of the default stack, so look again.
     for (let pass = 0; pass < renderedExtensions.length; pass += 1) {
       for (const { id } of renderedExtensions) {
@@ -303,10 +303,12 @@
           ? null : placeLocalExtensionClear({ width, height }, viewport, buttons, others);
         if (place) {
           firstOpen[id] = place;
-        } else if (!dockLayout.extensions[id]) {
+        } else if (!openedByUser.has(id)) {
+          if (section.contains(document.activeElement)) {
+            api.setKeyboardScope(null);
+          }
           firstOpen[id] = 'collapsed';
           disposeExtension(id);
-          api.setKeyboardScope(null);
         } else {
           touch(id);
         }
@@ -315,25 +317,30 @@
     }
   }
 
-  // The buttons can appear, shift or be scrolled into view after a panel
-  // opened, so check again on DOM changes and scrolls until no panel awaits
-  // its place.
+  // Place panels when they open and when the window size changes. If the
+  // buttons are not on the page yet, wait for them, place once more and stop.
   const awaitingFirstOpen = $derived(renderedExtensions.some(({ id }) => awaitsFirstOpenPlace(id)));
   $effect(() => {
     if (!hostElement || !awaitingFirstOpen) {
       return;
     }
-    const schedule = () => { firstOpenCheck ??= requestAnimationFrame(keepTransmitButtonsVisible); };
     void [viewport, renderedExtensions, dockLayout];
-    schedule();
-    const observer = new MutationObserver(schedule);
-    observer.observe(document.body, { childList: true, subtree: true });
-    document.addEventListener('scroll', schedule, { capture: true, passive: true });
+    let check = requestAnimationFrame(keepTransmitButtonsVisible);
+    const observer = new MutationObserver((changes) => {
+      const appeared = changes.some(({ addedNodes }) => [...addedNodes].some((node) => node instanceof Element
+        && (node.matches(TRANSMIT_KEY_CONTROLS_SELECTOR) || node.querySelector(TRANSMIT_KEY_CONTROLS_SELECTOR))));
+      if (appeared) {
+        observer.disconnect();
+        cancelAnimationFrame(check);
+        check = requestAnimationFrame(keepTransmitButtonsVisible);
+      }
+    });
+    if (!document.querySelector(TRANSMIT_KEY_CONTROLS_SELECTOR)) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
     return () => {
       observer.disconnect();
-      document.removeEventListener('scroll', schedule, { capture: true });
-      if (firstOpenCheck !== undefined) cancelAnimationFrame(firstOpenCheck);
-      firstOpenCheck = undefined;
+      cancelAnimationFrame(check);
     };
   });
 
@@ -560,6 +567,7 @@
 
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
     forgetFirstOpen(id);
+    openedByUser.add(id);
     dockLayout = setLocalExtensionDockMode(dockLayout, id, mode);
     saveLocalExtensionDockLayout(dockLayout);
     if (mode === 'collapsed') {
