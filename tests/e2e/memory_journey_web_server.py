@@ -15,14 +15,21 @@ through ``GET /api/v1/memories`` or a ``memory_to_vfo`` recall.
 ``--model`` picks the rig profile the fake resolves:
 
 - ``IC-7610`` (default): channel-addressed memory with a verified
-  ``[memory].write_layout`` and no ``memory_read`` capability — Store and
-  Clear both pass the write-layout admission gate. The single-channel read
-  decodes from that write record (MOR-6205), so the server answers
-  ``count=1`` and the Store/Clear read-back applies. The fake admits
-  ``set_memory_mode`` / ``memory_write`` / ``memory_clear``
-  in ``supports_command`` (MOR-6205), so the server publishes the
-  ``memory_write`` / ``memory_clear`` tags and the new window offers
-  Store/Clear on the number grid.
+  ``[memory].write_layout`` and no ``memory_read`` capability. The layout
+  keeps the legacy ``0b_channel`` clear form, so the server withholds the
+  ``memory_clear`` tag (MOR-6388) and the new window offers Store on the
+  number grid with Clear disabled ("Not available on this radio yet").
+  The single-channel read decodes from that write record (MOR-6205), so
+  the server answers ``count=1`` and the Store read-back applies. The
+  fake still admits ``set_memory_mode`` / ``memory_write`` /
+  ``memory_clear`` in ``supports_command`` (MOR-6205).
+- ``IC-7300``: channel-addressed memory with a verified
+  ``[memory].write_layout`` declaring the documented ``1a00_ff`` clear
+  form and no ``memory_read`` capability — the server publishes both the
+  ``memory_write`` and ``memory_clear`` tags, so the new window offers
+  Store/Clear on the number grid with the clear dialog enabled
+  (MOR-6388: the number-grid clear-dialog coverage lives on this model,
+  since the IC-7610's legacy form leaves Clear disabled).
 - ``IC-705``: group+channel-addressed memory with a verified write layout AND
   ``memory_read`` — read-back goes through ``GET /api/v1/memories``; a Clear
   without an explicit group is refused by the server (the window always sends
@@ -83,7 +90,7 @@ sys.path.insert(0, str(ROOT / "tests" / "e2e"))
 from journey_web_server import JourneyRadio  # noqa: E402
 from serial_stub import _MockObservationPoller  # noqa: E402
 
-MODELS = ("IC-7610", "IC-705", "FTX-1", "IC-905")
+MODELS = ("IC-7610", "IC-7300", "IC-705", "FTX-1", "IC-905")
 
 
 class MemoryJourneyRadio(JourneyRadio):

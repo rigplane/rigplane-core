@@ -29,13 +29,20 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   listing read-back plainly (Stored / mismatch / could not be read back).
  * - Clear on a readable radio: the row's own Clear button asks once, sends
  *   the grouped clear, and the read-back drops the row.
- * - Store/Clear on a channel-addressed radio without a list (IC-7610,
- *   the number grid): the pickers list bare numbers — nothing is claimed
- *   about the slots — but the write still reads the one channel back and
- *   reports it (Stored / mismatch / not stored / Cleared / still stored).
+ * - Clear is unavailable on a channel-addressed radio whose profile keeps
+ *   the legacy clear form (IC-7610, the number grid): the server withholds
+ *   the `memory_clear` tag (MOR-6388), so the Clear button stays in place,
+ *   disabled with "Not available on this radio yet" — clicking it opens no
+ *   dialog and sends no `memory_clear`.
+ * - Store/Clear on a channel-addressed radio without a list whose profile
+ *   declares the documented clear form (IC-7300, the number grid): the
+ *   pickers list bare numbers — nothing is claimed about the slots — but
+ *   the write still reads the one channel back and reports it (Stored /
+ *   mismatch / not stored / Cleared / still stored).
  * - Store on a radio the server cannot read at all (IC-905, no memory
  *   section: the single read answers 404): the window says only what was
- *   sent ("Sent to N").
+ *   sent ("Sent to N"); Clear is unavailable there too, with the same
+ *   disabled button as the IC-7610.
  * - A radio without the write (FTX-1): no Store/Clear buttons anywhere,
  *   even with stored channels listed.
  */
@@ -251,20 +258,21 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 
-  test('clear from the grid dialog asks once and the read-back reports it cleared', async ({ page }) => {
+  test('clear is unavailable on the legacy clear form: the button stays disabled and sends nothing', async ({ page }) => {
     await openMemorySurface(page);
 
-    await expect(page.getByTestId('mw-clear-open')).toBeVisible();
-    await page.getByTestId('mw-clear-open').click({ timeout: 5_000 });
-    await page.getByTestId('mw-clear-channel').selectOption('3');
-    // The dialog itself is the one question.
-    await expect(page.getByTestId('mw-clear-ask')).toContainText('Clear 03?');
-    await page.getByTestId('mw-clear-go').click({ timeout: 5_000 });
-
-    await expect(page.getByTestId('mw-write-notice')).toContainText('Cleared 03.');
-    await expect
-      .poll(() => sentMemoryCommands(page))
-      .toEqual([{ name: 'memory_clear', params: { channel: 3 } }]);
+    // MOR-6388: the IC-7610 profile keeps the legacy clear form, so the
+    // server withholds the `memory_clear` tag and the window keeps the
+    // Clear button in place — disabled with the reason, never silently gone.
+    const clearOpen = page.getByTestId('mw-clear-open');
+    await expect(clearOpen).toBeVisible();
+    await expect(clearOpen).toHaveAttribute('aria-disabled', 'true');
+    await expect(clearOpen).toHaveAttribute('title', 'Not available on this radio yet');
+    await clearOpen.click({ timeout: 5_000 });
+    // No dialog opens and nothing is sent.
+    await expect(page.getByTestId('mw-clear-channel')).toHaveCount(0);
+    await expect(page.getByTestId('mw-clear-ask')).toHaveCount(0);
+    expect(await sentMemoryCommands(page)).toEqual([]);
   });
 
   test('Tab walks the Store dialog controls and wraps (MOR-6205, real browser)', async ({ page }) => {
@@ -355,6 +363,44 @@ test.describe('memory seam, IC-7610 simulator: the read-back disagrees with what
   });
 });
 
+const IC7300_PORT = journeyPort(18779);
+
+// The IC-7300 is channel-addressed with no channel list like the IC-7610,
+// but its profile declares the documented clear form — so the server keeps
+// the `memory_clear` tag and the number-grid Clear dialog stays enabled.
+// The number-grid clear-dialog coverage lives here (MOR-6388).
+test.describe('memory seam, IC-7300 simulator (channel-addressed, documented clear form)', () => {
+  test.use({ baseURL: `http://127.0.0.1:${IC7300_PORT}` });
+
+  let server: JourneyServerHandle | undefined;
+  test.beforeAll(async () => {
+    server = await startMemoryServer(IC7300_PORT, 'IC-7300');
+  });
+  test.afterAll(async () => {
+    await server?.kill();
+  });
+
+  test('clear from the grid dialog asks once and the read-back reports it cleared', async ({ page }) => {
+    await openMemorySurface(page);
+
+    const clearOpen = page.getByTestId('mw-clear-open');
+    await expect(clearOpen).toBeVisible();
+    // Enabled here — unlike the legacy-form IC-7610, this radio publishes
+    // the `memory_clear` tag.
+    await expect(clearOpen).not.toHaveAttribute('aria-disabled', 'true');
+    await clearOpen.click({ timeout: 5_000 });
+    await page.getByTestId('mw-clear-channel').selectOption('3');
+    // The dialog itself is the one question.
+    await expect(page.getByTestId('mw-clear-ask')).toContainText('Clear 03?');
+    await page.getByTestId('mw-clear-go').click({ timeout: 5_000 });
+
+    await expect(page.getByTestId('mw-write-notice')).toContainText('Cleared 03.');
+    await expect
+      .poll(() => sentMemoryCommands(page))
+      .toEqual([{ name: 'memory_clear', params: { channel: 3 } }]);
+  });
+});
+
 const IC905_PORT = journeyPort(18776);
 
 test.describe('memory seam, IC-905 simulator (no memory section: the single read answers 404)', () => {
@@ -372,9 +418,13 @@ test.describe('memory seam, IC-905 simulator (no memory section: the single read
     await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
     // No memory section, no list, no Clear tag: the number grid with Store
-    // only.
+    // and a disabled Clear (MOR-6388: the window keeps the button in place
+    // with the Clear-unavailable reason instead of hiding it).
     await expect(page.getByTestId('mw-slot-3')).toHaveText('03');
-    await expect(page.getByTestId('mw-clear-open')).toHaveCount(0);
+    const clearOpen = page.getByTestId('mw-clear-open');
+    await expect(clearOpen).toBeVisible();
+    await expect(clearOpen).toHaveAttribute('aria-disabled', 'true');
+    await expect(clearOpen).toHaveAttribute('title', 'Not available on this radio yet');
 
     await expect(page.getByTestId('mw-store')).toBeVisible();
     await page.getByTestId('mw-store').click({ timeout: 5_000 });
