@@ -201,9 +201,7 @@ class TestFailedConnectRetryHygiene:
                     "rigplane._control_phase._socket.socket",
                     side_effect=fake_sockets,
                 ),
-                patch.object(
-                    radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0
-                ),
+                patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
                 patch.object(
                     radio._control_phase,
                     "_wait_for_packet",

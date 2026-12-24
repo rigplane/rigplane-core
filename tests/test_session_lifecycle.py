@@ -1735,6 +1735,7 @@ async def test_connect_during_recovery_busy_wait_sends_no_second_login(
 ) -> None:
     """Power-on or Retry during the data-path wait must not start a second loop."""
     from rigplane.radio import IcomRadio
+
     radio = IcomRadio("127.0.0.1", model="IC-7610")
     lc, mech, _events = _mor6378_lifecycle(
         _VirtualClock(), monkeypatch, max_recovery_attempts=3

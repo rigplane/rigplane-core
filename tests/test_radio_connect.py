@@ -185,9 +185,7 @@ def _busy_hold_patch_stack(
     virtual seam. Use as ``with _busy_hold_patch_stack(...)``.
     """
     stack = ExitStack()
-    stack.enter_context(
-        patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0)
-    )
+    stack.enter_context(patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0))
     stack.enter_context(
         patch("rigplane.runtime._control_phase.time.monotonic", new=clock.monotonic)
     )
