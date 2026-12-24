@@ -7095,6 +7095,48 @@ async def test_powerstat_ack_records_last_commanded_and_answers_clear_it(
     )
 
 
+def test_one_outage_begins_two_provider_generations(radio: IcomRadio) -> None:
+    """MOR-6296: every provider generation ends all clients' controller keys, so
+    an outage begins one at the loss and one at the new session, and its
+    attempts begin none."""
+    store = radio._state_store  # noqa: SLF001
+    ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
+    heard = radio._civ_runtime._stamp_liveness  # noqa: SLF001
+
+    def begun(*reasons: str) -> int:
+        before = store.provider_generation
+        epoch = radio._civ_epoch  # noqa: SLF001
+        for reason in reasons:
+            # A PTT read the step before still owes: its debt ends here even
+            # when no provider generation begins (MOR-6189).
+            ledger.note_dispatch(_make_frame(cmd=0x1C, sub=0x00))
+            assert ledger.owed_count == 1
+            radio._civ_runtime.advance_generation(reason)  # noqa: SLF001
+            assert ledger.owed_count == 0, reason
+        # Each step still retires the requests of the one before it.
+        assert radio._civ_epoch == epoch + len(reasons)  # noqa: SLF001
+        return store.provider_generation - before
+
+    def begun_by_frames() -> int:
+        before = store.provider_generation
+        heard()
+        heard()
+        return store.provider_generation - before
+
+    # LAN: the connect is the new session; the frames after it begin nothing.
+    assert (begun("connect"), begun_by_frames()) == (1, 0)
+    assert begun("watchdog-timeout") == 1
+    assert begun(*("reconnect-attempt", "release") * 3) == 0
+    assert (begun("connect"), begun_by_frames()) == (1, 0)
+    # Serial: no connect follows, the first frame heard is the new session.
+    assert begun(*("serial-soft-reconnect",) * 4) == 1
+    assert begun_by_frames() == 1
+    # The next loss is its own outage.
+    assert begun("serial-soft-reconnect") == 1
+    # The operator's own disconnect is never taken for another attempt.
+    assert begun("disconnect") == 1
+
+
 @pytest.mark.asyncio
 async def test_fire_and_forget_power_on_writes_no_power_on_observation(
     radio: IcomRadio,

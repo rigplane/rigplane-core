@@ -134,6 +134,41 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     expect(refusal).toEqual([]);
   });
 
+  // MOR-6296: a radio outage ends the page's key at the loss and again when the
+  // radio is heard. The page claims at the loss; whether that key ends while its
+  // control channel is attached or before its upgrade, the page claims once more.
+  it.each([
+    { ended: 'while attached', opens: true },
+    { ended: 'before its upgrade', opens: false },
+  ])('MOR-6296: a key claimed during a radio outage that ends $ended is replaced without a message', async ({ opens }) => {
+    const { control, scope, refusal } = await bringUp();
+    const errors: unknown[] = [];
+    control.onMessage((m) => { if (m.type === 'notification') errors.push(m); });
+    live = null;                                              // the loss
+    (instances[0] as ControllerSocket).simulateClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts).toBe(2);
+    const during = instances.at(-1)! as ControllerSocket;
+    expect(during.protocols).toEqual([token(KEY2)]);
+    if (opens) { during.simulateOpen(); await vi.advanceTimersByTimeAsync(0); }
+    live = null;                                              // the radio is heard
+    during.simulateClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts).toBe(3);
+    const after = instances.at(-1)! as ControllerSocket;
+    expect(after.protocols).toEqual([token(KEY3)]);
+    after.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    const media = instances.at(-1)! as ControllerSocket;
+    expect(media).not.toBe(after);
+    expect(media.protocols).toEqual([token(KEY3)]);
+    media.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect([control.state, scope.state]).toEqual(['connected', 'connected']);
+    expect(posts).toBe(3);
+    expect([errors, refusal]).toEqual([[], []]);
+  });
+
   it('403 then 403: the failed retry is reported once (no reason given), re-claims no more and stops retrying', async () => {
     const { scope, refusal } = await bringUp();
     instances.at(-1)!.simulateClose();

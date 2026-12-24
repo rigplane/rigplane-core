@@ -148,6 +148,8 @@ class YaesuCatPoller:
         self._tx_target_known_generation: tuple[str | None, int] | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self._advance_provider_generation: Callable[[], int] | None = None
+        # An outage began and the port has not reopened since (MOR-6296).
+        self._outage_open = False
         self._pending_receiver_select: CommandQueueEntry | None = None
         self._pending_readbacks: dict[FieldPath, tuple[Any, ...]] = {}
         self._deferred_tx_lane = DeferredTxCommandLane()
@@ -662,16 +664,14 @@ class YaesuCatPoller:
         self._reopened_provider = None
         self._cancel_deferred_entry("serial reconnect")
         transport.last_valid_frame_monotonic = None
-        advance = self._advance_provider_generation
-        provider_generation = None if advance is None else advance()
-        reconnect_generation = self._captured_provider_generation()
+        further_attempt, self._outage_open = self._outage_open, True
         previous_writer = getattr(transport, "_writer", None)
         try:
             if not waiting_for_port:
                 logger.warning("YaesuCatPoller: triggering auto-reconnect")
-            self._invalidate_ptt_observation()
-            self._invalidate_tx_target(provider_generation=provider_generation)
-            self._publish_unknown_ptt(provider_generation)
+            if not further_attempt:
+                self._begin_provider_generation()
+            reconnect_generation = self._captured_provider_generation()
             if waiting_for_port:
                 # This is the first successful open. Run the radio's normal
                 # identity gate and state seed before handing it to the poller.
@@ -685,14 +685,20 @@ class YaesuCatPoller:
             composition = getattr(self._radio, "_managed_tx_composition", None)
             writer = getattr(transport, "_writer", None)
             if (
-                composition is not None
-                and transport is getattr(self._radio, "_transport", None)
+                transport is getattr(self._radio, "_transport", None)
                 and writer is not None
                 and writer is not previous_writer
                 and self._provider_generation_is_current(reconnect_generation)
             ):
-                self._reopened_provider = (transport, writer, reconnect_generation)
-                await self._restore_reopened_provider()
+                self._outage_open = False
+                self._begin_provider_generation()
+                if composition is not None:
+                    self._reopened_provider = (
+                        transport,
+                        writer,
+                        self._captured_provider_generation(),
+                    )
+                    await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
         except RadioConnectionError:
@@ -710,6 +716,18 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
+
+    def _begin_provider_generation(self) -> None:
+        """End what clients held and sent: at the loss and at the reopened port.
+
+        The failed attempts in between begin none (MOR-6296): each would end
+        the controller key a client has just claimed again.
+        """
+        advance = self._advance_provider_generation
+        generation = None if advance is None else advance()
+        self._invalidate_ptt_observation()
+        self._invalidate_tx_target(provider_generation=generation)
+        self._publish_unknown_ptt(generation)
 
     async def _restore_reopened_provider(self) -> None:
         pending = self._reopened_provider

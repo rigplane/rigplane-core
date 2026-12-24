@@ -48,6 +48,10 @@ import rigplane.backends.yaesu_cat.transport as yaesu_cat_transport_module
 from rigplane.profiles import get_radio_profile
 from rigplane.radio_state import RadioState
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.runtime.controller_authority import (
+    ControllerAuthority,
+    ControllerError,
+)
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -1010,6 +1014,142 @@ async def test_canonical_ptt_cancelled_read_does_not_emit_success(
     with pytest.raises(asyncio.CancelledError):
         await poller._emit_medium_observations()  # noqa: SLF001
     assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_one_outage_begins_two_provider_generations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6296: every provider generation ends all clients' controller keys, so
+    an outage begins one at the loss and one when the port reopens, however many
+    attempts it takes; the next loss begins its own."""
+    _radio, poller, store, _clock, _emitted = _canonical_ptt_path(monkeypatch)
+    transport = poller._radio._transport  # noqa: SLF001
+    transport._maybe_reconnect_needed = lambda: True  # noqa: SLF001
+    transport._writer = None  # noqa: SLF001
+    before = store.provider_generation
+
+    transport.reconnect = AsyncMock(side_effect=OSError("port gone"))
+    for _ in range(3):
+        await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 1
+
+    async def reopened() -> None:
+        transport._writer = object()  # noqa: SLF001
+
+    transport.reconnect = AsyncMock(side_effect=reopened)
+    await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 2
+
+    transport.reconnect = AsyncMock(side_effect=OSError("port gone"))
+    await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
+    virtual_clock: VirtualClock, tmp_path: Path
+) -> None:
+    """MOR-6296: the tuning and the held PTT a client sends during the outage
+    end with it; the key it claims when the port reopens works."""
+    radio, poller, store, composition, actuator = await _managed_reconnect_path(
+        tmp_path
+    )
+    transport, authority = radio._transport, composition.authority  # noqa: SLF001
+    queue = CommandQueue()
+    poller._command_queue = queue  # noqa: SLF001
+    poller._bind_connection_generation()  # noqa: SLF001
+    radio.set_freq = AsyncMock()
+    controller = ControllerAuthority(
+        ready=lambda: True,
+        cleanup=AsyncMock(),
+        release_session=authority.owner_disconnect,
+    )
+    queue.bind_controller(controller)
+    store.subscribe_provider_generation(lambda _generation: controller.revoke())
+    reopen = transport.connect.side_effect
+
+    async def attempt() -> None:
+        transport._last_reconnect = 0  # noqa: SLF001
+        for _ in range(5):
+            transport._stats.record_error("port gone")  # noqa: SLF001
+        running = asyncio.ensure_future(poller._try_reconnect())  # noqa: SLF001
+        await virtual_clock.elapse(1.0)
+        await running
+
+    try:
+        transport.connect.side_effect = CatTransportError("port gone")
+        await attempt()
+        key = controller.acquire("browser")["controller_key"]
+        await attempt()
+        ticket = controller.attach(key, "primary", "phone")
+        with controller.bind(ticket):
+            queue.put(SetFreq(7_111_000))
+            held = await authority.submit_ptt(True, ticket.tx_owner)
+        assert held.outcome is ManagedTxOutcome.REJECTED
+
+        async def last_attempt() -> None:
+            with controller.bind(ticket):
+                queue.put_ordered(SetFreq(7_122_000))
+            await reopen()
+
+        transport.connect.side_effect = last_attempt
+        await attempt()
+        assert (await authority.snapshot()).provider_generation is not None
+        await poller._drain_commands()  # noqa: SLF001
+        radio.set_freq.assert_not_awaited()
+        assert not [
+            operation
+            for _token, operation in actuator.operations
+            if operation is ActuationOperation.PTT_ON
+        ]
+
+        with pytest.raises(ControllerError):
+            controller.validate(ticket)
+        key = controller.acquire("browser")["controller_key"]
+        ticket = controller.attach(key, "primary", "phone")
+        with controller.bind(ticket):
+            queue.put(SetFreq(7_133_000))
+            await poller._drain_commands()  # noqa: SLF001
+            radio.set_freq.assert_awaited_once_with(7_133_000, receiver=0)
+            keyed = await authority.submit_ptt(True, ticket.tx_owner)
+        assert keyed.outcome is ManagedTxOutcome.ACCEPTED
+    finally:
+        actuator.finish_on.set()
+        controller.revoke()
+        await controller.settle()
+        termination = asyncio.Event()
+        termination.set()
+        await composition.shutdown(termination)
+
+
+@pytest.mark.asyncio
+async def test_setting_sent_in_a_stall_goes_out_once_on_the_same_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6296: the radio stops answering and answers again on the open port;
+    the setting admitted meanwhile is still meant for this link."""
+    radio = YaesuCatRadio("/dev/null", profile="ftx1", audio_driver=MagicMock())
+    radio._transport._connected = True  # noqa: SLF001
+    responding = False
+    monkeypatch.setattr(
+        YaesuCatTransport, "responding", property(lambda _self: responding)
+    )
+    radio.set_freq = AsyncMock()
+    queue = CommandQueue()
+    poller = radio.create_observation_poller(
+        callback=lambda _observations: None, command_queue=queue
+    )
+    controller = ControllerAuthority(ready=lambda: True, cleanup=AsyncMock())
+    queue.bind_controller(controller)
+    assert not radio._transport.connected  # noqa: SLF001
+    queue.put(SetFreq(7_111_000))
+    responding = True
+    assert radio._transport.connected  # noqa: SLF001
+    await poller._drain_commands()  # noqa: SLF001
+    await poller._drain_commands()  # noqa: SLF001
+    radio.set_freq.assert_awaited_once_with(7_111_000, receiver=0)
 
 
 @pytest.mark.asyncio
@@ -2472,7 +2612,12 @@ async def test_stale_yaesu_fast_and_slow_have_no_ema_or_callback() -> None:
 @pytest.mark.asyncio
 async def test_each_serialized_reconnect_invalidates_its_store_generation() -> None:
     radio = _tx_target_radio()
-    radio._transport._maybe_reconnect_needed = lambda: True
+    transport = radio._transport
+    transport._maybe_reconnect_needed = lambda: True
+
+    async def reopened() -> None:
+        transport._writer = object()
+
     store, emitted = StateStore(), []
     poller = YaesuCatPoller(radio, observation_callback=emitted.extend)
     poller.bind_provider_generation(
@@ -2480,6 +2625,7 @@ async def test_each_serialized_reconnect_invalidates_its_store_generation() -> N
         advance=store.begin_provider_generation,
     )
     await poller._try_reconnect()  # noqa: SLF001
+    transport.reconnect.side_effect = reopened
     await poller._try_reconnect()  # noqa: SLF001
     poller._invalidate_tx_target(provider_generation=2)  # noqa: SLF001
     assert (radio._transport.reconnect.await_count, store.provider_generation) == (2, 2)

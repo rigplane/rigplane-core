@@ -152,6 +152,11 @@ _SCOPE_BACKLOG_SHED_THRESHOLD = 256
 _SCOPE_BACKLOG_KEEP_LATEST = 64
 _RAW_RECEIVED_FRAME_BYTES_LIMIT = 256
 _POWER_ON_PATH = FieldPath.global_("tx_state", "power_on")
+# ``advance_generation`` reasons of a lost link and of the attempts to get it
+# back, as opposed to a connect, a disconnect or a retired TX port (MOR-6296).
+_OUTAGE_REASONS = frozenset(
+    {"watchdog-timeout", "reconnect-attempt", "release", "serial-soft-reconnect"}
+)
 
 #: Fallback freshness TTLs for CI-V observations, keyed ``(scope, family,
 #: name)`` — rig-blind, and read by ``_observation_max_age`` only for a path
@@ -766,6 +771,8 @@ class CivRuntime:
         # kick; teardown only forgets it, never cancels it — the task
         # awaits the lifecycle's shared recovery.
         self._fast_reconnect_task: asyncio.Task[None] | None = None
+        # An outage began and the radio has not been heard since (MOR-6296).
+        self._outage_unconfirmed = False
         # The live recovery task once it has finished ``_force_cleanup_civ``.
         # Past that point the host state is not CONNECTED, so "this task is
         # the recorded one AND the host is CONNECTED again" means the session
@@ -1238,6 +1245,8 @@ class CivRuntime:
     def advance_generation(self, reason: str) -> None:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
+        further_attempt = self._outage_unconfirmed and reason in _OUTAGE_REASONS
+        self._outage_unconfirmed = reason in _OUTAGE_REASONS
         self._host.last_valid_frame_monotonic = None
         self.reply_health.last_reply_monotonic = None
         self._host._scope_assembler.shed_incomplete()
@@ -1255,7 +1264,11 @@ class CivRuntime:
                 reason,
                 dropped,
             )
-        self._host._state_store.begin_provider_generation()
+        # MOR-6296: a provider generation ends every client's controller key.
+        # An outage begins one at the loss and one when the radio is heard
+        # again (``_stamp_liveness``), none for the attempts in between.
+        if not further_attempt:
+            self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
             session.invalidate_now(
@@ -4559,6 +4572,11 @@ class CivRuntime:
     }
 
     def _stamp_liveness(self, *, notify: bool = False) -> None:
+        if self._outage_unconfirmed:
+            # The new session is confirmed: what clients sent during the
+            # outage was not meant for it (MOR-6296).
+            self._outage_unconfirmed = False
+            self._host._state_store.begin_provider_generation()
         now = time.monotonic()
         previous = self._host.last_valid_frame_monotonic
         self._host.last_valid_frame_monotonic = now

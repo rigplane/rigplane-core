@@ -96,6 +96,8 @@ def _frame(radio: IcomRadio, operation: str, wrapped: bool) -> bytes:
         frame = build_civ_frame(address, CONTROLLER_ADDR, 0x1C, 0x00)
     elif operation == "tuner_read":
         frame = commands.get_tuner_status(to_addr=address)
+    elif operation == "setting":
+        frame = build_civ_frame(address, CONTROLLER_ADDR, 0x14, 0x01, b"\x01\x28")
     elif operation == "frequency_read":
         frame = commands.get_freq(to_addr=address)
     else:
@@ -137,6 +139,31 @@ async def test_outage_key_fails_before_recovery_and_never_reaches_restored_link(
         assert old_link.sent_packets == []
         assert isinstance(result, StaleBeforeWireError)
         assert failed_without_wait
+    finally:
+        caller.cancel()
+        await asyncio.gather(caller, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "receiver-prefix"])
+@pytest.mark.parametrize("recovery_delay", [0.5, 11.7])
+async def test_setting_sent_in_a_stall_goes_out_once_on_the_same_session(
+    outage: _Outage, virtual_clock: VirtualClock, wrapped: bool, recovery_delay: float
+) -> None:
+    """MOR-6296: a stall the session survives delays a setting, no more."""
+    frame = _frame(outage.radio, "setting", wrapped)
+    caller = asyncio.create_task(outage.radio._send_civ_raw(frame, wait_response=False))
+    try:
+        await virtual_clock.elapse(recovery_delay)
+        assert not caller.done()
+        outage.restore()
+        await virtual_clock.elapse(0.25)
+        assert caller.done()
+        assert await caller is None
+        assert [
+            packet[CIV_HEADER_SIZE:] for packet in outage.restored_link.sent_packets
+        ] == [frame]
     finally:
         caller.cancel()
         await asyncio.gather(caller, return_exceptions=True)
