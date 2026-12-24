@@ -1083,13 +1083,22 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
         await attempt()
         ticket = controller.attach(key, "primary", "phone")
         with controller.bind(ticket):
-            queue.put(SetFreq(7_111_000))
+            refused = [
+                queue.put_ordered(
+                    SetFreq(7_111_000), future=asyncio.get_running_loop().create_future()
+                )
+            ]
             held = await authority.submit_ptt(True, ticket.tx_owner)
         assert held.outcome is ManagedTxOutcome.REJECTED
 
         async def last_attempt() -> None:
             with controller.bind(ticket):
-                queue.put_ordered(SetFreq(7_122_000))
+                refused.append(
+                    queue.put_ordered(
+                        SetFreq(7_122_000),
+                        future=asyncio.get_running_loop().create_future(),
+                    )
+                )
             await reopen()
 
         transport.connect.side_effect = last_attempt
@@ -1097,6 +1106,9 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
         assert (await authority.snapshot()).provider_generation is not None
         await poller._drain_commands()  # noqa: SLF001
         radio.set_freq.assert_not_awaited()
+        for entry in refused:  # the client is told, not left waiting
+            with pytest.raises(CommandError, match="connection generation changed"):
+                await entry.future
         assert not [
             operation
             for _token, operation in actuator.operations
@@ -1116,6 +1128,34 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
         termination = asyncio.Event()
         termination.set()
         await composition.shutdown(termination)
+
+
+@pytest.mark.asyncio
+async def test_setting_sent_in_a_stall_goes_out_once_on_the_same_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6296: the radio stops answering and answers again on the open port;
+    the setting admitted meanwhile is still meant for this link."""
+    radio = YaesuCatRadio("/dev/null", profile="ftx1", audio_driver=MagicMock())
+    radio._transport._connected = True  # noqa: SLF001
+    responding = False
+    monkeypatch.setattr(
+        YaesuCatTransport, "responding", property(lambda _self: responding)
+    )
+    radio.set_freq = AsyncMock()
+    queue = CommandQueue()
+    poller = radio.create_observation_poller(
+        callback=lambda _observations: None, command_queue=queue
+    )
+    controller = ControllerAuthority(ready=lambda: True, cleanup=AsyncMock())
+    queue.bind_controller(controller)
+    assert not radio._transport.connected  # noqa: SLF001
+    queue.put(SetFreq(7_111_000))
+    responding = True
+    assert radio._transport.connected  # noqa: SLF001
+    await poller._drain_commands()  # noqa: SLF001
+    await poller._drain_commands()  # noqa: SLF001
+    radio.set_freq.assert_awaited_once_with(7_111_000, receiver=0)
 
 
 @pytest.mark.asyncio

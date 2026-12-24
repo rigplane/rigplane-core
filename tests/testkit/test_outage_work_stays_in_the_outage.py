@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from rigplane.testing.timing import await_until
+from test_serial_backend_smoke import _ws_recv_frame
 from testkit.test_sim_cw_text_entry_points import _ws_send_text
 from testkit.test_sim_cw_text_usb_recovery import (
     _managed_serial_web,
@@ -61,7 +62,7 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
             timeout=5.0,
             description="no further reopen was tried",
         )
-        _reader, writer = await _ws_connect_keyed(
+        reader, writer = await _ws_connect_keyed(
             "127.0.0.1",
             s.port,
             "/api/v1/ws?controller_role=primary",
@@ -87,8 +88,27 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
                 await _ws_send_text(writer, '{"type": "controller_heartbeat"}')
                 await asyncio.sleep(1.0)
 
+        async def receive() -> None:
+            while True:
+                try:
+                    _opcode, payload = await _ws_recv_frame(reader)
+                except TimeoutError:
+                    continue
+                received.append(json.loads(payload))
+
+        def ended_unsent(command_id: str) -> bool:
+            return any(
+                (m.get("id") == command_id and m.get("ok") is False)
+                or (
+                    m.get("commandId") == command_id
+                    and m.get("state") in ("failed", "timed_out", "superseded")
+                )
+                for m in received
+            )
+
         sent: list[str] = []
-        beating = asyncio.create_task(heartbeat())
+        received: list[dict[str, Any]] = []
+        beating = asyncio.gather(heartbeat(), receive())
         try:
             before_hz = s.fake.frequency_hz
             bookmark = len(s.fake.commands)
@@ -124,6 +144,9 @@ async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
                 f for f in late if (f.command, f.sub, f.data) == (0x1C, 0x00, b"\x01")
             ]
             assert s.fake.ptt is False
+            # The client is told: set_freq, ptt_on, set_freq in sending order.
+            for command_id in ("set_freq-0", "ptt_on-1", "set_freq-2"):
+                assert ended_unsent(command_id), (command_id, received)
 
             # The same key, in the new session.
             await send("set_freq", {"freq": _AFTER_HZ})
