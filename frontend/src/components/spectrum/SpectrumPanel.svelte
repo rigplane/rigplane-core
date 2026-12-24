@@ -131,8 +131,14 @@
     enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(true), showBandPlan = $bindable(true), scopeControls,
     scopeControlsHasAutoFloor = false,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
-    captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3 }: {
+    captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3, messageLayer = false }: {
     hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
+    /** MOR-6056 web part: the phone's landscape mount. The scope messages
+     *  (the `.scope-disconnected-overlay` family) render from a layer over the
+     *  spectrum row instead of inside `.spectrum-area`, where the row's clip
+     *  would cut them: pushed below the status-line column, a message may
+     *  reach over the divider into the waterfall. */
+    messageLayer?: boolean;
     enableAvg?: boolean; enablePeakHold?: boolean; enableSmooth?: boolean; autoFloor?: boolean; showBandPlan?: boolean;
     scopeControlsHasAutoFloor?: boolean;
     scopeControls?: Snippet<[
@@ -296,6 +302,15 @@
     if (runtime.caps !== null && runtime.caps.scope !== true && selectedScopeId === null) return 'no-source';
     return 'disconnected';
   });
+  // MOR-6056 web part: whether a scope MESSAGE shows — a state the
+  // `scopeStatusMessage` snippet draws. The waiting dot and the transmit
+  // overlay are not messages (they stay inside the area in every mount),
+  // and no state at all is the live scope. The landscape message layer
+  // (`.scope-message-layer`, mounted for the panel's whole life) paints
+  // its dark background only for a message.
+  let scopeMessageShown = $derived(
+    scopeStatusOverlay !== null && scopeStatusOverlay !== 'waiting' && scopeStatusOverlay !== 'transmitting',
+  );
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
   let autoFloorRef = $state(0);
@@ -527,6 +542,8 @@
   let waterfallContent = $state<HTMLDivElement | null>(null);
   let splitRegion = $state<HTMLDivElement | null>(null);
   let splitRegionHeight = $state(0);
+  // MOR-6056 web part (messageLayer): the layer over the spectrum row.
+  let scopeMessageLayer = $state<HTMLDivElement | null>(null);
   const SPLIT_STORAGE_KEY = 'rigplane-spectrum-split-ratio';
   const MIN_SPLIT_RATIO = 0.2;
   const MAX_SPLIT_RATIO = 0.8;
@@ -580,6 +597,21 @@
   let splitRows = $derived(
     `${renderedSplitRatio}fr ${SPLIT_AXIS_HEIGHT}px ${SPLIT_SEPARATOR_HEIGHT}px ${1 - renderedSplitRatio}fr`,
   );
+  // MOR-6056 web part: publishes where the spectrum row starts, in viewport
+  // pixels, as `--scope-area-top` on the message layer. The landscape rule
+  // (the styles at the end) keeps every scope message 6 px below the lower
+  // edge of the layout's overlay column (`--m-ls-overlay-bottom`, also a
+  // viewport pixel), so it needs both ends. Re-read whenever the split
+  // region or the spectrum row is resized — a toolbar that wraps grows or
+  // shrinks above them. No fixed number for either: the layout publishes
+  // its column's live height the same way.
+  $effect(() => {
+    const layer = scopeMessageLayer;
+    if (!layer) return;
+    void splitRegionHeight;
+    void audioSpectrumHeight;
+    layer.style.setProperty('--scope-area-top', `${layer.getBoundingClientRect().top}px`);
+  });
   type SplitCapture = Readonly<{ pointerId: number; target: HTMLElement }>;
   let splitCapture = $state<SplitCapture | null>(null);
 
@@ -2160,6 +2192,46 @@
       </span>
     {/if}
   {/snippet}
+  <!-- MOR-6056 web part: the scope MESSAGES — the
+       `.scope-disconnected-overlay` family, one definition. They render
+       inside `.spectrum-area` in every mount but the phone's landscape one
+       (`messageLayer`), where they come from the layer over the spectrum row
+       (see `.scope-message-layer` in the styles). -->
+  {#snippet scopeStatusMessage()}
+    {#if scopeStatusOverlay === 'off'}
+      <div class="scope-disconnected-overlay scope-demand-off-overlay">Scope viewer OFF</div>
+    {:else if scopeStatusOverlay === 'hidden'}
+      <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
+        <span>{scopeHiddenMessage}</span>
+        <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
+          onclick={() => runtime.scope.requestPanoramaEnable()}>{t(
+            scopeHiddenCause === 'scope_paused' ? 'core.overlay.scopeResume' : 'core.overlay.scopeTurnOn',
+          )}</button>
+      </div>
+    {:else if scopeStatusOverlay === 'no-source'}
+      <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
+    {:else if scopeStatusOverlay === 'disconnected'}
+      <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
+    {:else if scopeStatusOverlay === 'sdr-frequency-unavailable'}
+      <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages.frequencyOutOfRange)}</div>
+    {:else if scopeStatusOverlay === 'sdr-retune-status'}
+      <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages[sdrState?.retuneStatus ?? 'retuning'])}</div>
+    {:else if scopeStatusOverlay === 'sdr-reason'}
+      <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
+    {:else if scopeStatusOverlay === 'sdr-reconnecting'}
+      <div class="scope-disconnected-overlay" data-testid="scope-sdr-reconnecting-overlay">{t('core.overlay.sdrReconnecting')}</div>
+    {:else if scopeStatusOverlay === 'sdr-starting'}
+      <div class="scope-disconnected-overlay" data-testid="scope-sdr-starting-overlay">{t('core.overlay.sdrStarting')}</div>
+    {:else if scopeStatusOverlay === 'out-of-range'}
+      <div class="scope-disconnected-overlay scope-out-of-range" data-testid="scope-out-of-range">
+        <span>{t('core.overlay.scopeOutOfRange', {
+          start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
+        })}</span>
+        <button type="button" onpointerdown={(event) => event.stopPropagation()}
+          onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>
+      </div>
+    {/if}
+  {/snippet}
   {#if traceCandidate}
     <div class="scope-trace-controls" aria-label="Scope render trace">
       <button type="button" onclick={() => startTrace()} disabled={traceStatus === 'recording' || !scopeDemandOn || !scopeConnected}>Start trace</button>
@@ -2202,44 +2274,15 @@
       requestSeq: scopeSubscriptionValue.requestSeq,
       revision: audioFft ? audioScopeFactsRevision(runtime.state, runtime.caps) : spectrumAuthority?.digest,
     }} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
-      {#if scopeStatusOverlay === 'off'}
-        <div class="scope-disconnected-overlay scope-demand-off-overlay">Scope viewer OFF</div>
-      {:else if scopeStatusOverlay === 'waiting'}
+      <!-- The waiting dot and the transmit overlay are not messages: they
+           stay in the area in every mount. -->
+      {#if scopeStatusOverlay === 'waiting'}
         <span class="scope-waiting-dot" role="status" aria-label={t('core.statusbar.indicator.scope', { state: 'waiting' })}
           title={t('core.statusbar.indicator.scope', { state: 'waiting' })}></span>
       {:else if scopeStatusOverlay === 'transmitting'}
         <div class="scope-tx-overlay" data-testid="scope-tx-overlay">{t('core.overlay.scopeTransmitting')}</div>
-      {:else if scopeStatusOverlay === 'hidden'}
-        <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
-          <span>{scopeHiddenMessage}</span>
-          <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
-            onclick={() => runtime.scope.requestPanoramaEnable()}>{t(
-              scopeHiddenCause === 'scope_paused' ? 'core.overlay.scopeResume' : 'core.overlay.scopeTurnOn',
-            )}</button>
-        </div>
-      {:else if scopeStatusOverlay === 'no-source'}
-        <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
-      {:else if scopeStatusOverlay === 'disconnected'}
-        <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
-      {:else if scopeStatusOverlay === 'sdr-frequency-unavailable'}
-        <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages.frequencyOutOfRange)}</div>
-      {:else if scopeStatusOverlay === 'sdr-retune-status'}
-        <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages[sdrState?.retuneStatus ?? 'retuning'])}</div>
-      {:else if scopeStatusOverlay === 'sdr-reason'}
-        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
-      {:else if scopeStatusOverlay === 'sdr-reconnecting'}
-        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reconnecting-overlay">{t('core.overlay.sdrReconnecting')}</div>
-      {:else if scopeStatusOverlay === 'sdr-starting'}
-        <div class="scope-disconnected-overlay" data-testid="scope-sdr-starting-overlay">{t('core.overlay.sdrStarting')}</div>
-      {:else if scopeStatusOverlay === 'out-of-range'}
-        <div class="scope-disconnected-overlay scope-out-of-range" data-testid="scope-out-of-range">
-          <span>{t('core.overlay.scopeOutOfRange', {
-            start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
-          })}</span>
-          <button type="button" onpointerdown={(event) => event.stopPropagation()}
-            onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>
-        </div>
       {/if}
+      {#if !messageLayer}{@render scopeStatusMessage()}{/if}
       {#if !audioFft}<BandPlanOverlay startFreq={viewportStartFreq} endFreq={viewportEndFreq} visible={showBandPlan} {hiddenLayers} region={bandPlanRegion} />{/if}
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range' && displayGeometry?.hasPixels !== false}
       {#key sampleIdentity}
@@ -2407,6 +2450,9 @@
       {/if}
     </div>
   </div>
+  {#if messageLayer}
+    <div class="scope-message-layer" class:scope-message-painted={scopeMessageShown} bind:this={scopeMessageLayer}>{@render scopeStatusMessage()}</div>
+  {/if}
   </div>
 </div>
 
@@ -2429,6 +2475,11 @@
   .audio-source-label { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; color: var(--text-muted); font-size: 12px; }
   .audio-fft :global(canvas) { cursor: default; }
   .spectrum-panel {
+    /* MOR-6056 web part: the ONE value of the dB scale's width — read by
+       the scale itself and by the message layer's two offsets, so the
+       layer starts exactly where the spectrum part does at every width
+       (the media rule at the end is the one place it changes). */
+    --db-scale-w: 44px;
     position: relative;
     display: flex;
     flex-direction: column;
@@ -2459,13 +2510,17 @@
 
   .spectrum-with-scales {
     grid-row: 1;
+    /* MOR-6056 web part: explicit, so the message layer (also row 1,
+       column 1, messageLayer) stacks with it instead of pushing it into
+       an implicit second column by auto-placement. */
+    grid-column: 1;
     min-height: 0;
     display: flex;
     overflow: hidden;
   }
 
   .db-scale {
-    flex: 0 0 44px;
+    flex: 0 0 var(--db-scale-w);
     position: relative;
     background: var(--panel);
     border-right: 1px solid var(--panel-border);
@@ -2744,6 +2799,85 @@
     pointer-events: none;
   }
 
+  /* MOR-6056: on the phone in landscape the bar and a status line float
+     over the top of the scope while the scope's own message area is only
+     ~95-100 px tall — centred, the message sat half under the line. Anchor
+     every scope message to the LOWER part of its area, always, with or
+     without a line, so nothing is hidden and nothing jumps when a line
+     comes or goes. Button messages turn from a column into a row: measured
+     at 844x390 and 667x375 the space below a one-line status line is
+     ~36-40 px — a 50 px column would not fit, a <=24 px row does. The
+     scope canvas is untouched; portrait and desktop keep the centred
+     layout (the rule is scoped to the landscape layout). */
+  :global(.m-landscape) .scope-disconnected-overlay {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-content: flex-end;
+    /* MOR-6056: within a row the items centre on each other — with
+       align-items: flex-end the text of a button message sat ~3 px below
+       the button's text. The rows themselves stay anchored to the lower
+       part of the area by align-content: flex-end above. */
+    align-items: center;
+    justify-content: center;
+    padding-bottom: 6px;
+  }
+
+  /* MOR-6056 web part (`messageLayer`, the phone's landscape mount): the
+     messages come from a LAYER over the spectrum row — a second in-flow
+     item of the split region's row 1 (it holds nothing in flow, so it
+     never sizes the row), with the spectrum row's own area as its box.
+     Being outside `.spectrum-with-scales`, the row's clip no longer cuts
+     them: a message pushed below the status-line column may reach over the
+     frequency axis and the divider into the waterfall. While a message
+     shows, the layer carries the dark message background over exactly
+     the spectrum part (the 44 px dB scale and the divider excluded); with
+     no message it paints nothing over the live scope. The layer sits
+     above the divider (z-index 20) so a message's button wins the tap,
+     and catches nothing itself — the button does.
+     The message's place is ONE rule for every message of the family: its
+     top edge is at least 6 px below the lower edge of the layout's overlay
+     column (bar plus status line, at its live height: the layout publishes
+     that edge as `--m-ls-overlay-bottom`; the panel publishes its own row
+     top as `--scope-area-top`; both are viewport pixels). The present place
+     — bottom-anchored, 6 px above the divider — stays whenever it is
+     already lower: the padding-top is 0 then, and `min-height: 100%` with
+     `align-content: flex-end` keeps the message where it was, to the pixel.
+     When the two cannot both hold (the panorama at its minimum under a
+     line), the height grows past the row and the message runs on over the
+     divider. */
+  .scope-message-layer {
+    grid-row: 1;
+    grid-column: 1;
+    position: relative;
+    min-height: 0;
+    z-index: 30;
+    pointer-events: none;
+    padding-left: var(--db-scale-w);
+  }
+
+  /* The dark message background comes with a message and leaves with it
+     (the markup's `scope-message-painted`): the layer itself is mounted
+     for the panel's whole life, and with no message nothing may be
+     painted over the live spectrum. */
+  .scope-message-layer.scope-message-painted {
+    background: rgba(10, 10, 15, 0.72);
+    background-clip: content-box;
+  }
+
+  /* The message fills the layer (the spectrum row) from its top; its
+     height follows its content and is never less than the row. */
+  .scope-message-layer .scope-disconnected-overlay {
+    bottom: auto;
+    left: var(--db-scale-w);
+    min-height: 100%;
+    box-sizing: border-box;
+    background: none;
+  }
+
+  :global(.m-landscape) .scope-message-layer .scope-disconnected-overlay {
+    padding-top: max(0px, calc(var(--m-ls-overlay-bottom, 0px) - var(--scope-area-top, 0px) + 6px));
+  }
+
   .scope-out-of-range {
     flex-direction: column;
     gap: 8px;
@@ -2772,9 +2906,13 @@
 
   /* Mobile: hide dB scale and waterfall scale to maximize spectrum width */
   @media (max-width: 640px) {
+    /* The scale's width (`.spectrum-panel` above) goes to 0 here — one
+       value for the scale and for the message layer's two offsets. */
+    .spectrum-panel {
+      --db-scale-w: 0px;
+    }
+
     .db-scale {
-      flex: 0 0 0px;
-      width: 0;
       overflow: hidden;
       border: none;
     }
