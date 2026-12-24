@@ -31,7 +31,7 @@ from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason
 
-from .transport import RigctldCommandError, RigctldControlSupport
+from .transport import RigctldCommandError, RigctldControlSupport, RigctldLevelSupport
 
 Clock = Callable[[], float]
 _T = TypeVar("_T")
@@ -71,6 +71,12 @@ _ATT = FieldPath.receiver("main", "operator_controls", "att")
 _NB = FieldPath.receiver("main", "operator_toggles", "nb")
 _NR = FieldPath.receiver("main", "operator_toggles", "nr")
 _POWER = FieldPath.global_("tx_state", "power_on")
+# MOR-6177: the meter paths and the output power setting. The S-meter is a
+# receiver reading; the power and SWR meters are radio-global TX readings.
+_S_METER = FieldPath.receiver("main", "meters", "s_meter")
+_POWER_METER = FieldPath.global_("meters", "power")
+_SWR_METER = FieldPath.global_("meters", "swr")
+_POWER_LEVEL = FieldPath.global_("operator_controls", "power_level")
 _NORMALIZED_LEVEL_PATHS = frozenset({_RF_GAIN, _AF_LEVEL})
 _SLOW_CONTROL_POLICY = AcquisitionPolicy(
     cadence_seconds=30.0,
@@ -83,6 +89,15 @@ _SLOW_CONTROL_POLICY = AcquisitionPolicy(
 _MEDIUM_READ_POLICY = AcquisitionPolicy(
     cadence_seconds=2.0,
     freshness_ttl_seconds=8.0,
+)
+#: MOR-6177: TX meters ride the medium tier but are read only while
+#: transmitting (the poller gates on the just-read PTT); ``tx_only`` keeps
+#: them out of the startup gate's unobserved-path set, the same exclusion
+#: the profile-loaded ``tx_only`` meters get.
+_TX_METER_POLICY = AcquisitionPolicy(
+    cadence_seconds=2.0,
+    freshness_ttl_seconds=8.0,
+    tx_only=True,
 )
 
 
@@ -109,11 +124,20 @@ class RigctldObservationRadio(Protocol):
 
     async def get_vfo_slot(self, receiver: int = 0) -> str: ...
 
+    async def get_s_meter(self, receiver: int = 0) -> int: ...
+
+    async def get_power_meter(self) -> int: ...
+
+    async def get_swr(self) -> float: ...
+
+    async def get_rf_power(self) -> int: ...
+
 
 def build_external_rigctld_acquisition_profile(
     *,
     vfo_supported: bool,
     control_support: RigctldControlSupport | None = None,
+    level_support: RigctldLevelSupport | None = None,
 ) -> RadioAcquisitionProfile:
     """Describe the reads the external rigctld provider can perform.
 
@@ -122,6 +146,11 @@ def build_external_rigctld_acquisition_profile(
     information must not remove controls, so every control stays
     declared as today). A control the statement does not list is
     declared UNSUPPORTED, so it is neither polled nor advertised.
+
+    MOR-6177: *level_support* is the same block's meter and power level
+    statement, under the inverse rule -- a meter or the power setting
+    exists ONLY once the daemon lists the level, so with no statement
+    (``None``) none of the four paths is declared at all.
     """
 
     def _control_capability(
@@ -142,6 +171,26 @@ def build_external_rigctld_acquisition_profile(
             path=path,
             polling=True,
             command_response_observable=True,
+            supported_controls=supported_controls,
+        )
+
+    def _level_capability(
+        path: FieldPath,
+        *,
+        listed: bool,
+        level: str,
+        supported_controls: tuple[str, ...] = (),
+    ) -> FieldCapability:
+        if not listed:
+            return FieldCapability(
+                path=path,
+                availability=FieldAvailability.UNSUPPORTED,
+                diagnostic=f"External rigctld does not list the {level} level",
+            )
+        return FieldCapability(
+            path=path,
+            polling=True,
+            command_response_observable=False,
             supported_controls=supported_controls,
         )
 
@@ -227,6 +276,28 @@ def build_external_rigctld_acquisition_profile(
             diagnostic="External rigctld does not expose power state",
         ),
     ]
+    if level_support is not None:
+        capabilities.extend(
+            (
+                _level_capability(
+                    _S_METER, listed=level_support.strength, level="STRENGTH"
+                ),
+                _level_capability(
+                    _POWER_METER,
+                    listed=level_support.power_meter,
+                    level="RFPOWER_METER",
+                ),
+                _level_capability(_SWR_METER, listed=level_support.swr, level="SWR"),
+                _level_capability(
+                    _POWER_LEVEL,
+                    listed=level_support.rfpower_get,
+                    level="RFPOWER",
+                    supported_controls=(
+                        ("set_rf_power",) if level_support.rfpower_set else ()
+                    ),
+                ),
+            )
+        )
     return RadioAcquisitionProfile(
         provider="external_rigctld",
         capabilities=tuple(capabilities),
@@ -241,6 +312,10 @@ def build_external_rigctld_acquisition_profile(
             _PTT: _MEDIUM_READ_POLICY,
             OBSERVED_PTT_PATH: _MEDIUM_READ_POLICY,
             _ACTIVE_VFO: _MEDIUM_READ_POLICY,
+            _S_METER: _MEDIUM_READ_POLICY,
+            _POWER_METER: _TX_METER_POLICY,
+            _SWR_METER: _TX_METER_POLICY,
+            _POWER_LEVEL: _SLOW_CONTROL_POLICY,
             _RF_GAIN: _SLOW_CONTROL_POLICY,
             _AF_LEVEL: _SLOW_CONTROL_POLICY,
             _PREAMP: _SLOW_CONTROL_POLICY,
@@ -413,6 +488,70 @@ class RigctldClientObservationAdapter:
             _NR,
             await radio.get_nr(),
             native_id="u NR",
+        )
+
+    async def read_s_meter(self) -> Observation:
+        """STRENGTH in dB re S9 -- the state field's engineering unit."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _S_METER,
+            await radio.get_s_meter(),
+            native_id="l STRENGTH",
+            quality=("confirmed", "calibrated"),
+        )
+
+    async def read_power_meter(self) -> Observation:
+        """RFPOWER_METER is relative 0..1: the neutral raw domain, no watts."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _POWER_METER,
+            await radio.get_power_meter(),
+            native_id="l RFPOWER_METER",
+            quality=("confirmed", "uncalibrated"),
+        )
+
+    async def read_swr_meter(self) -> Observation:
+        """SWR is already a calibrated ratio in Hamlib's contract."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _SWR_METER,
+            await radio.get_swr(),
+            native_id="l SWR",
+            quality=("confirmed", "calibrated"),
+        )
+
+    async def read_power_level(self) -> Observation:
+        """The RFPOWER setting, normalized 0..1 like every backend's."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _POWER_LEVEL,
+            _normalize_level_255(await radio.get_rf_power()),
+            native_id="l RFPOWER",
+        )
+
+    async def read_meters(self, *, transmitting: bool) -> tuple[Observation, ...]:
+        """The medium-tier meter reads for the current RF state (MOR-6177).
+
+        The S-meter is read in receive; the power and SWR meters only
+        while transmitting. Each read rides the shared refusal ledger, so
+        a level that answers "not available" backs off instead of polling
+        forever at full rate, and a failure never touches the
+        silent-radio tally (that tally belongs to the critical reads).
+        """
+        reads: tuple[tuple[FieldPath, str, Callable[[], Awaitable[Observation]]], ...]
+        if transmitting:
+            reads = (
+                (_POWER_METER, "l RFPOWER_METER", self.read_power_meter),
+                (_SWR_METER, "l SWR", self.read_swr_meter),
+            )
+        else:
+            reads = ((_S_METER, "l STRENGTH", self.read_s_meter),)
+        return await self._optional_controls(reads)
+
+    async def read_power_level_observations(self) -> tuple[Observation, ...]:
+        """The slow-lane read of the output power setting (MOR-6177)."""
+        return await self._optional_controls(
+            ((_POWER_LEVEL, "l RFPOWER", self.read_power_level),)
         )
 
     async def read_slow_controls(self) -> tuple[Observation, ...]:

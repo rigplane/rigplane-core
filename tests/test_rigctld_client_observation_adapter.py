@@ -37,7 +37,6 @@ from rigplane.core.acquisition_scheduler import AcquisitionScheduler, Acquisitio
 from rigplane.core.capabilities import CAP_POWER_CONTROL, CAP_TX
 from rigplane.core.radio_protocol import (
     PhysicalWriteReadbackCapable,
-    PowerControlCapable,
 )
 from rigplane.core.state_acquisition_policy import FieldAvailability
 from rigplane.core.command_service import (
@@ -1304,29 +1303,36 @@ def test_capability_gaps_are_explicit_for_external_rigctld_profile() -> None:
 
 @pytest.mark.asyncio
 async def test_tx_capability_excludes_power_control_with_unsupported_power() -> None:
-    """MOR-433: the rigctld-client TX capability never claims power control.
+    """MOR-433/MOR-6177: power CONTROL follows the daemon's RFPOWER listing.
 
-    The backend advertises ``CAP_TX`` (PTT key/un-key) but deliberately
-    omits ``CAP_POWER_CONTROL`` and does not structurally satisfy
-    :class:`PowerControlCapable`, because external rigctld exposes no
-    power-state read/set surface. The acquisition profile mirrors this by
-    declaring the ``power_on`` field ``UNSUPPORTED`` rather than emitting a
-    synthesized/default observed value, so consumers see the gap explicitly
-    instead of a fabricated ``power_on=True``.
+    The backend advertises ``CAP_TX`` (PTT key/un-key). Since MOR-6177 it
+    structurally satisfies :class:`PowerControlCapable` so the web power-set
+    path can reach ``set_rf_power`` -- but ``CAP_POWER_CONTROL`` is declared
+    only when the daemon lists RFPOWER for both directions (here it lists
+    PREAMP only), and the power STATE surface stays refused: the acquisition
+    profile mirrors this by declaring the ``power_on`` field ``UNSUPPORTED``
+    rather than emitting a synthesized/default observed value, so consumers
+    see the gap explicitly instead of a fabricated ``power_on=True``.
     """
     power_path = FieldPath.global_("tx_state", "power_on")
-    async with FakeRigctldServer() as server:
+    state = FakeRigctldState(
+        dump_state_get_level="0x1",
+        dump_state_set_level="0x1",
+    )
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
-            # Capability set advertises PTT TX but never power control.
+            # Capability set advertises PTT TX but not power control the
+            # daemon never listed.
             assert CAP_TX in radio.capabilities
             assert isinstance(radio, PhysicalWriteReadbackCapable)
             assert CAP_POWER_CONTROL not in radio.capabilities
             assert "power" not in radio.capabilities
-            # The backend cannot honor power-set/get, so it must not
-            # structurally satisfy the PowerControlCapable contract.
-            assert not isinstance(radio, PowerControlCapable)
+            # The power-state pair itself stays refused: no wire command
+            # exists for it on this backend (MOR-433).
+            with pytest.raises(CommandError):
+                await radio.get_powerstat()
 
             # The acquisition profile surfaces power as UNSUPPORTED — not a
             # default or observed value — and excludes it from polling.
@@ -1794,5 +1800,220 @@ async def test_answered_rprt_codes_keep_radio_ready(model: str, code: int) -> No
             assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
             assert defect.command == "f"
             assert defect.frame == f"RPRT {code}"
+        finally:
+            await radio.disconnect()
+
+
+# ---------------------------------------------------------------------------
+# Meters and output power (MOR-6177)
+# ---------------------------------------------------------------------------
+
+_S_METER_PATH = FieldPath.receiver("main", "meters", "s_meter")
+_POWER_METER_PATH = FieldPath.global_("meters", "power")
+_SWR_METER_PATH = FieldPath.global_("meters", "swr")
+_POWER_LEVEL_PATH = FieldPath.global_("operator_controls", "power_level")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strength_db", [-54, -6, 0, 20])
+async def test_s_meter_observation_publishes_db_relative_to_s9(
+    strength_db: int,
+) -> None:
+    """STRENGTH is already the contract's engineering unit: dB re S9.
+
+    The points cover S0, S8, S9 itself and above S9; the value passes
+    straight through with the calibrated quality the web UI reads for the
+    engineering domain.
+    """
+    state = FakeRigctldState(strength_db=strength_db)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            observations = await adapter.read_meters(transmitting=False)
+            assert len(observations) == 1
+            observation = observations[0]
+            assert observation.path == _S_METER_PATH
+            assert observation.value == strength_db
+            assert "calibrated" in observation.quality
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("meter_reading", "expected"), [(0.0, 0), (0.5, 128), (1.0, 255)]
+)
+async def test_tx_meter_observations_power_raw_and_swr_ratio(
+    meter_reading: float, expected: int
+) -> None:
+    """RFPOWER_METER is relative (raw domain, no watts); SWR is a true ratio."""
+    state = FakeRigctldState(ptt=1, power_meter=meter_reading, swr=1.5)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            observations = await adapter.read_meters(transmitting=True)
+            by_name = {
+                observation.path.name: observation for observation in observations
+            }
+            assert by_name["power"].path == _POWER_METER_PATH
+            assert by_name["power"].value == expected
+            assert "uncalibrated" in by_name["power"].quality
+            assert by_name["swr"].path == _SWR_METER_PATH
+            assert by_name["swr"].value == pytest.approx(1.5)
+            assert "calibrated" in by_name["swr"].quality
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_power_level_read_is_normalized_on_the_slow_lane() -> None:
+    state = FakeRigctldState(rfpower=0.5)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            observations = await adapter.read_power_level_observations()
+            assert len(observations) == 1
+            assert observations[0].path == _POWER_LEVEL_PATH
+            assert observations[0].value == pytest.approx(128 / 255)
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_meters_absent_when_the_daemon_does_not_list_them() -> None:
+    """A meter exists only when the daemon lists the level: never polled."""
+    state = FakeRigctldState(
+        dump_state_get_level="0x1",
+        dump_state_set_level="0x1",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            assert await adapter.read_meters(transmitting=False) == ()
+            assert await adapter.read_meters(transmitting=True) == ()
+            assert await adapter.read_power_level_observations() == ()
+            assert not any(
+                command.startswith(("l STRENGTH", "l RFPOWER", "l SWR"))
+                for command in server.commands_seen
+            )
+        finally:
+            await radio.disconnect()
+
+
+def test_meter_paths_declared_only_with_listed_levels() -> None:
+    """The contract carries the level statement per direction."""
+    from rigplane.backends.rigctld_client.transport import RigctldLevelSupport
+
+    profile = build_external_rigctld_acquisition_profile(vfo_supported=True)
+    for path in (_S_METER_PATH, _POWER_METER_PATH, _SWR_METER_PATH, _POWER_LEVEL_PATH):
+        assert not profile.capability_for(path).can_poll
+
+    support = RigctldLevelSupport(
+        strength=True,
+        power_meter=False,
+        swr=True,
+        rfpower_get=True,
+        rfpower_set=False,
+    )
+    profile = build_external_rigctld_acquisition_profile(
+        vfo_supported=True, level_support=support
+    )
+    assert profile.capability_for(_S_METER_PATH).can_poll
+    assert not profile.capability_for(_POWER_METER_PATH).can_poll
+    assert profile.capability_for(_SWR_METER_PATH).can_poll
+    power_level = profile.capability_for(_POWER_LEVEL_PATH)
+    assert power_level.can_poll
+    # Read-only on this daemon: no set control is offered for it.
+    assert power_level.supported_controls == ()
+
+
+@pytest.mark.asyncio
+async def test_failed_meter_read_publishes_nothing_and_backs_off() -> None:
+    """A refused meter publishes nothing, keeps the link and the radio-ready
+    tally, and is not re-asked at full rate."""
+    behavior = FakeRigctldBehavior(malformed_responses={"l STRENGTH": b"RPRT -9\n"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            assert await adapter.read_meters(transmitting=False) == ()
+            assert radio.connected
+            assert radio._critical_read_timeouts == {}  # noqa: SLF001
+            assert radio.serial_no_reply is False
+            # Backoff: the refused level is not re-asked on the next cycle.
+            assert await adapter.read_meters(transmitting=False) == ()
+            assert server.commands_seen.count("l STRENGTH") == 1
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_transmit_meters_poll_only_while_transmitting() -> None:
+    """The medium tier reads STRENGTH in receive and the TX meters on PTT."""
+    state = FakeRigctldState(strength_db=-30)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            published: list[Observation] = []
+            poller = radio.create_observation_poller(callback=published.extend)
+            await poller._poll_medium()  # noqa: SLF001
+            assert "l STRENGTH" in server.commands_seen
+            assert "l RFPOWER_METER" not in server.commands_seen
+            assert "l SWR" not in server.commands_seen
+            assert _S_METER_PATH in {observation.path for observation in published}
+
+            server.commands_seen.clear()
+            state.ptt = 1
+            await poller._poll_medium()  # noqa: SLF001
+            assert "l STRENGTH" not in server.commands_seen
+            assert "l RFPOWER_METER" in server.commands_seen
+            assert "l SWR" in server.commands_seen
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_slow_poll_reads_the_power_setting() -> None:
+    state = FakeRigctldState(rfpower=0.5)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            published: list[Observation] = []
+            poller = radio.create_observation_poller(callback=published.extend)
+            await poller._poll_slow()  # noqa: SLF001
+            values = {
+                observation.path.name: observation.value for observation in published
+            }
+            assert values["power_level"] == pytest.approx(128 / 255)
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_set_power_reaches_the_daemon_through_the_command_queue() -> None:
+    """The web SetPower write lands as ``L RFPOWER`` on the 0-255 scale."""
+    from rigplane._poller_types import SetPower
+
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            poller = radio.create_observation_poller(callback=lambda batch: None)
+            await poller._execute_command(SetPower(128))  # noqa: SLF001
+            assert "L RFPOWER 0.502" in server.commands_seen
+            assert server.state.rfpower == pytest.approx(128 / 255, abs=0.001)
+            with pytest.raises(CommandError):
+                await poller._execute_command(SetPower(5, unit="watts"))  # noqa: SLF001
         finally:
             await radio.disconnect()

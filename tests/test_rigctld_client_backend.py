@@ -33,7 +33,9 @@ from rigplane.backends.rigctld_client.observations import (
 from rigplane.backends.rigctld_client.transport import (
     DumpStateBlock,
     RigctldControlSupport,
+    RigctldLevelSupport,
     parse_dump_state_control_support,
+    parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
 from rigplane.core.capabilities import CAP_FILTER_WIDTH_READBACK
@@ -1385,6 +1387,9 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
             assert radio.radio_ready
             assert radio.backend_id == "rigctld"
             assert radio.model == "External rigctld"
+            # MOR-6177: the dummy daemon's recorded masks list the meter
+            # levels and RFPOWER both ways, so the meter and power control
+            # tags join the set.
             assert radio.capabilities == {
                 "tx",
                 "vfo",
@@ -1394,6 +1399,8 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
                 "attenuator",
                 "nb",
                 "nr",
+                "meters",
+                "power_control",
                 "filter_width_readback",
             }
             assert radio.supports_command("set_freq")
@@ -2530,4 +2537,234 @@ async def test_ptt_off_reaches_daemon_while_radio_not_ready(model: str) -> None:
             assert result is ActuationResult.ACCEPTED
             assert "T 0" in server.commands_seen
         finally:
+            await radio.disconnect()
+
+
+# ---------------------------------------------------------------------------
+# Meters and output power (MOR-6177)
+# ---------------------------------------------------------------------------
+
+#: The daemon's mask lines list the four levels both ways (the dummy rig's
+#: recorded masks do): every meter and the power control exist.
+_ALL_LEVELS = RigctldLevelSupport(
+    strength=True,
+    power_meter=True,
+    swr=True,
+    rfpower_get=True,
+    rfpower_set=True,
+)
+
+#: A daemon that lists PREAMP only (the MOR-181 FLEX-6500 shape): no meter
+#: level and no RFPOWER in either direction.
+_NO_METER_MASKS = ("0x1", "0x1")
+
+
+def _no_meter_state() -> FakeRigctldState:
+    return FakeRigctldState(
+        dump_state_get_level=_NO_METER_MASKS[0],
+        dump_state_set_level=_NO_METER_MASKS[1],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "hamlib_version"),
+    [(1036, "4_7_2"), (2037, "4_7_2")],
+)
+async def test_dump_state_level_support_parses_recorded_masks(
+    model_id: int, hamlib_version: str
+) -> None:
+    """MOR-6177: the recorded FT-891 and TS-590SG replies list all four."""
+    async with FakeRigctldServer(
+        state=_recorded_dump_state(model_id, hamlib_version)
+    ) as server:
+        transport = RigctldTransport(host=server.host, port=server.port)
+        await transport.connect()
+        try:
+            block = await transport.query_dump_state()
+        finally:
+            await transport.close()
+
+    assert parse_dump_state_level_support(block) == _ALL_LEVELS
+
+
+def test_dump_state_level_support_tracks_get_and_set_separately() -> None:
+    """Get and set are separate statements: RFPOWER set needs its own bit."""
+    block = _mask_block("0x0", "0x0", hex((1 << 30) | (1 << 28)), hex(1 << 12))
+    assert parse_dump_state_level_support(block) == RigctldLevelSupport(
+        strength=True,
+        power_meter=False,
+        swr=True,
+        rfpower_get=False,
+        rfpower_set=True,
+    )
+
+
+def test_dump_state_level_support_unparsable_is_none() -> None:
+    """No masks to read means no statement: no meter exists on it."""
+    assert (
+        parse_dump_state_level_support(DumpStateBlock(lines=(), preamp_index=-1))
+        is None
+    )
+    short = DumpStateBlock(lines=("1", "1", "0", "10 ", "10 20 30 "), preamp_index=3)
+    assert parse_dump_state_level_support(short) is None
+    garbled = _mask_block("0x2", "0x2", "zz", "0x1")
+    assert parse_dump_state_level_support(garbled) is None
+
+
+@pytest.mark.asyncio
+async def test_rigctld_meters_and_power_roundtrip() -> None:
+    """The reads decode Hamlib's own units; the write takes a 0-255 level."""
+    state = FakeRigctldState(strength_db=-6, power_meter=0.5, swr=1.5, rfpower=0.25)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert await radio.get_s_meter() == -6
+            assert await radio.get_power_meter() == 128
+            assert await radio.get_swr() == pytest.approx(1.5)
+            assert await radio.get_rf_power() == 64
+            await radio.set_rf_power(255)
+            assert server.state.rfpower == 1.0
+            assert "L RFPOWER 1.000" in server.commands_seen
+            assert await radio.get_rf_power() == 255
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_rigctld_meter_methods_refuse_levels_the_daemon_does_not_list() -> None:
+    """An unlisted level fails loud; a refused power set never reaches the wire."""
+    async with FakeRigctldServer(state=_no_meter_state()) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            with pytest.raises(CommandError):
+                await radio.get_s_meter()
+            with pytest.raises(CommandError):
+                await radio.get_power_meter()
+            with pytest.raises(CommandError):
+                await radio.get_swr()
+            with pytest.raises(CommandError):
+                await radio.get_rf_power()
+            with pytest.raises(CommandError):
+                await radio.set_rf_power(100)
+            assert not any(
+                command.startswith(("l STRENGTH", "l RFPOWER", "l SWR", "L RFPOWER"))
+                for command in server.commands_seen
+            )
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_rigctld_capabilities_include_meters_and_power_control_when_listed() -> (
+    None
+):
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert {"meters", "power_control"} <= radio.capabilities
+        finally:
+            await radio.disconnect()
+
+    async with FakeRigctldServer(state=_no_meter_state()) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert "meters" not in radio.capabilities
+            assert "power_control" not in radio.capabilities
+        finally:
+            await radio.disconnect()
+
+
+def test_supports_command_gates_meters_and_power_on_the_daemon_listing() -> None:
+    radio = RigctldClientRadio(host="127.0.0.1", port=4532)
+    for command in (
+        "get_s_meter",
+        "get_power_meter",
+        "get_swr",
+        "get_rf_power",
+        "set_rf_power",
+    ):
+        assert not radio.supports_command(command)
+    radio._level_support = _ALL_LEVELS
+    for command in (
+        "get_s_meter",
+        "get_power_meter",
+        "get_swr",
+        "get_rf_power",
+        "set_rf_power",
+    ):
+        assert radio.supports_command(command)
+    radio._level_support = RigctldLevelSupport(
+        strength=True,
+        power_meter=False,
+        swr=False,
+        rfpower_get=True,
+        rfpower_set=False,
+    )
+    assert radio.supports_command("get_s_meter")
+    assert not radio.supports_command("get_power_meter")
+    assert radio.supports_command("get_rf_power")
+    assert not radio.supports_command("set_rf_power")
+
+
+@pytest.mark.asyncio
+async def test_powerstat_remains_refused_without_wire_traffic() -> None:
+    """MOR-433 stands: external rigctld exposes no power-STATE surface."""
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            with pytest.raises(CommandError):
+                await radio.get_powerstat()
+            with pytest.raises(CommandError):
+                await radio.set_powerstat(False)
+            assert not any("powerstat" in command for command in server.commands_seen)
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_web_capabilities_publish_hamlib_meter_calibrations() -> None:
+    """A profile-less Hamlib radio still gets truthful S-unit and SWR scales.
+
+    STRENGTH is dB relative to S9 and SWR is a true ratio in Hamlib's own
+    contract, so the provider publishes the standard scale geometry through
+    the existing ``meterCalibrations`` document.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            status, capabilities = await _request(
+                web.port, "GET", "/api/v1/capabilities"
+            )
+            assert status == 200, capabilities
+            tables = capabilities["meterCalibrations"]
+            s9 = [point for point in tables["s_meter"] if point["label"] == "S9"]
+            assert s9 and s9[0]["actual"] == 0.0
+            assert tables["s_meter"][0]["label"] == "S0"
+            assert tables["swr"][0]["actual"] == 1.0
+        finally:
+            await web.stop()
+            await radio.disconnect()
+
+    async with FakeRigctldServer(state=_no_meter_state()) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            status, capabilities = await _request(
+                web.port, "GET", "/api/v1/capabilities"
+            )
+            assert status == 200, capabilities
+            assert "meterCalibrations" not in capabilities
+        finally:
+            await web.stop()
             await radio.disconnect()

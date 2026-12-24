@@ -5661,6 +5661,18 @@ class WebServer:
                 result["meterRedlines"] = mr
             if result:
                 return result
+        # MOR-6177: a provider-owned backend may publish the scale geometry
+        # of its own protocol's value domain (external rigctld serves the
+        # standard Hamlib dB-re-S9 / SWR-ratio tables). The same
+        # isinstance guard keeps test doubles out.
+        provider_mc = (
+            getattr(self._radio, "provider_meter_calibrations", None)
+            if self._radio
+            else None
+        )
+        if isinstance(provider_mc, dict) and provider_mc:
+            result["meterCalibrations"] = provider_mc
+            return result
         # Fallback to profile. A provider-owned backend (external rigctld,
         # MOR-2901) has none: no calibration keys are fabricated.
         profile = self._get_profile_unless_provider_owned()
