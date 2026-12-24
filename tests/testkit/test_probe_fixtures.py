@@ -329,6 +329,10 @@ def _identity_model_id(probe: ProbeFile) -> bytes:
 #: skips. A future plan change fails here on purpose: extend this set
 #: consciously, never loosen the comparison.
 EXTRA_SINCE_CAPTURE = (
+    # MOR-6459: declared for LAN after this USB capture; over USB the real
+    # radio refuses 1A 05 00 66 too (LIVE 2026-12-24).
+    "get_data1_mod_input",
+    "get_data_off_mod_input",
     "get_tx_band_count",
     "get_tx_band_edge",
     # MOR-4436 scope PR: the profile declares the LAN scope after this USB
