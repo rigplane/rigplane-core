@@ -34,7 +34,7 @@ pytestmark = [
 import test_tx_under_fault_matrix as matrix  # noqa: E402
 from rigplane.backends.factory import create_radio  # noqa: E402
 from rigplane.cli import _build_backend_config, _build_parser  # noqa: E402
-from rigplane.core.civ import parse_civ_frame  # noqa: E402
+from rigplane.commands import parse_civ_frame  # noqa: E402
 from rigplane.profiles import get_radio_profile  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.runtime.managed_tx_composition import (  # noqa: E402
