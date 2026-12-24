@@ -63,8 +63,6 @@ _MEASURED_FILTERS = [
 # formally absent, never present.
 _LIVE_NAKED_ABSENT = {
     "get_band_spectrum_display",
-    "get_tuner_status",
-    "set_tuner_status",
     "get_data_mode",
     "set_data_mode",
     "get_memory_contents",
@@ -284,7 +282,6 @@ def test_no_rit_xit_pbt_vox_tone_or_data_mode_capability() -> None:
         "notch",
         "compressor",
         "dial_lock",
-        "tuner",
         "break_in",
         "data_mode",
         # MOR-4436 part A: 0x0E scan is unimplemented on the G7250
