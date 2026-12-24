@@ -6,7 +6,7 @@ import {
 } from '$lib/stores/managed-transmit.svelte';
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
-import { ControllerClientError } from '$lib/transport/controller-client';
+import { controllerClient, ControllerClientError } from '$lib/transport/controller-client';
 import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
@@ -226,6 +226,27 @@ export function createManagedBrowserDependencies() {
     stopLocalAudio: audio.stopLocalAudio,
     onAudioDied: (handler) => disposed ? noop : track(audio.onTxAudioDied(handler)),
   };
+  // MOR-4646 round 2: the session-retry tick (controller-client) asks here
+  // whether a transmission is in play before it claims, and once more when a
+  // claim lands. The reading reuses the one existing state, never a second
+  // one: the same projection inputs the managed TX controller publishes —
+  // a running transmission (observed on, this page's or another program's)
+  // reads confirmed, a starting one or an owed release reads uncertain, and
+  // the retained claim carries both over a reconnect gap — plus the MOR-5766
+  // key claim, armed before this page's own key goes out (ptt_on and
+  // transmit_on alike) and held until a fresh receive lands after its
+  // answer. The key claim must sit beside the projection because a fresh
+  // document is deliberately read by its own facts alone: an in-flight key
+  // leaves no trace in it. Read-only here — the claims keep their owners'
+  // transitions (`snapshot()`), so a suppressed claim reads as no claim.
+  controllerClient.setTransmissionProbe(() => {
+    if (disposed) return false;
+    if (keyUnconfirmed) return true;
+    const document = managedTransmitSnapshot();
+    const stale = managedTransmitIsStale();
+    if (claimSuppressed && (stale || document?.managedTransmit.status !== 'available')) return false;
+    return projectManagedTx(document, stale, null, retainedClaim, false).txRisk !== 'none';
+  });
   return {
     dependencies,
     subscribeSession: (handler: (session: ControlSessionTransition) => void) => disposed
@@ -234,6 +255,8 @@ export function createManagedBrowserDependencies() {
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      // The probe belongs to this host; a later host wires its own.
+      controllerClient.setTransmissionProbe(null);
       stopPresentationTicker();
       presentationListeners.clear();
       for (const finish of pending) finish('rejected');

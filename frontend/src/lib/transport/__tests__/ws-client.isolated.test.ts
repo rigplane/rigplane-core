@@ -2898,3 +2898,72 @@ describe('WsChannel visibility-aware reconnect + close observability', () => {
     expect(getLastCloseInfo()).toMatchObject({ wasClean: true });
   });
 });
+
+describe('the late session retry while a transmission is in play (MOR-4646 round 2)', () => {
+  const sessionKey = 'c'.repeat(64);
+
+  let controllerClient: typeof import('../controller-client')['controllerClient'];
+  let WsChannel: typeof import('../ws-client')['WsChannel'];
+  let posts = 0;
+
+  beforeEach(async () => {
+    vi.resetModules(); vi.useFakeTimers(); instances.length = 0;
+    vi.stubGlobal('WebSocket', ControllerSocket);
+    posts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') return new Response('{}', { status: 200 });
+      if (init?.method === 'POST') {
+        posts += 1;
+        // The load-time request fails in a way that can pass; later ones succeed.
+        if (posts === 1) throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify({
+          controller_key: sessionKey, generation: posts, ttl_ms: 6000, heartbeat_ms: 2000,
+        }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ protocol_version: 1, mode: 'local', state: 'idle' }), { status: 200 });
+    }));
+    ({ controllerClient } = await import('../controller-client'));
+    ({ WsChannel } = await import('../ws-client'));
+  });
+  afterEach(async () => {
+    await controllerClient.release();
+    vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetModules();
+  });
+
+  it('held PTT during the failed state: no request, no socket teardown, until the release', async () => {
+    // A PTT held sessionless belongs to the open control socket at the
+    // station. The probe stands in for the managed-TX reading the page wires
+    // (browser-dependencies); the tick and the re-auth cascade are the real
+    // ones, over a real WsChannel with a fake socket.
+    let transmitting = true;
+    controllerClient.setTransmissionProbe?.(() => transmitting);
+    await controllerClient.prepare();
+    expect(controllerClient.session).toBe(false);
+    const control = new WsChannel();
+    control.connect('wss://station.test/api/v1/ws');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(instances).toHaveLength(1);
+    const heldSocket = instances[0] as ControllerSocket;
+    expect(heldSocket.protocols).toEqual([]); // opened sessionless
+    heldSocket.simulateOpen();
+    expect(control.state).toBe('connected');
+    // The held transmission gates the retry: ticks pass, nothing is asked,
+    // and the socket that owns the key at the station is never torn down.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(1);
+    expect(instances).toHaveLength(1);
+    expect(heldSocket.readyState).toBe(ControllerSocket.OPEN);
+    expect(control.state).toBe('connected');
+    // Released: the next tick asks, and the late session re-attaches the
+    // channel with the fresh key exactly as a re-claim does.
+    transmitting = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(posts).toBe(2);
+    expect(heldSocket.readyState).toBe(ControllerSocket.CLOSED);
+    expect(instances).toHaveLength(2);
+    const attached = instances[1] as ControllerSocket;
+    expect(attached.protocols).toEqual([`rigplane-controller-v1.${sessionKey}`]);
+    attached.simulateOpen();
+    expect(control.state).toBe('connected');
+  });
+});

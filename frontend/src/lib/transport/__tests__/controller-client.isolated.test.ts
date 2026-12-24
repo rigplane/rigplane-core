@@ -622,4 +622,90 @@ describe('controller protocol v1 client', () => {
     expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('X-RigPlane-Controller')).toBe(key);
     await controllerClient.release();
   });
+
+  // MOR-4646 round 2: a transmission in play holds the retry owed — the
+  // successful claim would re-attach the channels, and the control socket's
+  // teardown de-keys a held transmission at the station.
+  it('asks no retry while a transmission is in play; the first tick after it ends asks and re-attaches', async () => {
+    let posts = 0;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts += 1;
+        if (posts === 1) throw new TypeError('Failed to fetch');
+        return response(grant, 201);
+      }
+      return response({ ...status, mode: 'local' });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    let transmitting = true;
+    client.setTransmissionProbe?.(() => transmitting);
+    await client.prepare();
+    expect(client.session).toBe(false);
+    const reauth = vi.fn();
+    client.onReauth(reauth);
+    // Ticks pass with the transmission held: the request stays owed.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(1);
+    expect(client.session).toBe(false);
+    // The transmission ended: the next tick asks and the channels re-attach.
+    transmitting = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(posts).toBe(2);
+    expect(client.session).toBe(true);
+    expect(reauth).toHaveBeenCalledOnce();
+    await client.release();
+  });
+
+  // MOR-4646 round 2: the press came while the retried request was already
+  // on its way. The claim that lands mid-press holds no TX, so it is
+  // released again at once — the channels are never re-attached over a held
+  // transmission — and the request stays owed for the first tick after the
+  // transmission ends.
+  it('press while the retried request is on its way: the claim is released, no re-attach, asked again after', async () => {
+    let posts = 0;
+    let deletes = 0;
+    let finishSecond!: (value: Response) => void;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') { deletes += 1; return response({}); }
+      if (init?.method === 'POST') {
+        posts += 1;
+        if (posts === 1) throw new TypeError('Failed to fetch');
+        if (posts === 2) return new Promise<Response>((resolve) => { finishSecond = resolve; });
+        return response(grant, 201);
+      }
+      return response({ ...status, mode: 'local' });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    let transmitting = false;
+    client.setTransmissionProbe?.(() => transmitting);
+    await client.prepare();
+    expect(client.session).toBe(false);
+    const reauth = vi.fn();
+    client.onReauth(reauth);
+    // The tick asks (no transmission), and the user presses while the
+    // request is already on its way.
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.waitFor(() => expect(posts).toBe(2));
+    transmitting = true;
+    finishSecond(response(grant, 201));
+    await vi.waitFor(() => expect(deletes).toBe(1));
+    // No re-attach over the held transmission; the session that landed
+    // mid-press went back, and the retry is owed again but still gated.
+    expect(reauth).not.toHaveBeenCalled();
+    expect(client.session).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(2);
+    // The transmission ended: the next tick asks, and this claim re-attaches.
+    transmitting = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.waitFor(() => expect(client.session).toBe(true));
+    expect(posts).toBe(3);
+    expect(reauth).toHaveBeenCalledOnce();
+    expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
+    await client.release();
+  });
 });

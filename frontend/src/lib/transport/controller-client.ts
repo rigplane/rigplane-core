@@ -128,6 +128,16 @@ export class ControllerClient {
   private timer: ReturnType<typeof setInterval> | null = null;
   /** MOR-4646: the epoch whose load-time session request failed in a way that can pass; retried on the heartbeat tick. */
   private sessionRetry: number | null = null;
+  /**
+   * MOR-4646 round 2: the page's one reading of "a transmission is running,
+   * starting, or still owed its release" — its own or another program's —
+   * handed in where the managed-transmit state lives (it cannot be imported
+   * here without a cycle). While it answers true the retry tick keeps the
+   * session request owed: the claim's re-attach would tear the control
+   * socket down and de-key a held transmission at the station, and the
+   * fresh epoch would fence the transmit audio leg.
+   */
+  private transmissionProbe: (() => boolean) | null = null;
   private losses = new Set<() => void>();
   private reauths = new Set<() => void>();
   private changes = new Set<() => void>();
@@ -182,6 +192,22 @@ export class ControllerClient {
   /** Reattach channels after a claim, without the loss notification. */
   onReauth(callback: () => void): () => void {
     this.reauths.add(callback); return () => { this.reauths.delete(callback); };
+  }
+
+  /**
+   * MOR-4646 round 2: wire the page's transmission-in-play reading (`null`
+   * to clear). One probe, set by the managed-TX browser dependencies; a
+   * probe that cannot answer is read as "in play" — deferring the retry
+   * never touches a transmission, claiming over one might cut it.
+   */
+  setTransmissionProbe(probe: (() => boolean) | null): void {
+    this.transmissionProbe = probe;
+  }
+
+  private transmissionInPlay(): boolean {
+    if (this.transmissionProbe === null) return false;
+    try { return this.transmissionProbe(); }
+    catch { return true; }
   }
 
   onChange(callback: () => void): () => void {
@@ -480,6 +506,7 @@ export class ControllerClient {
    * Without one it owes the retry of a session request whose failure can pass
    * (MOR-4646): one fresh claim per tick until it succeeds or the client is
    * disposed — `invalidate()` clears the timer and the owed retry with it.
+   * Round 2: the tick never asks while a transmission is in play.
    */
   private tick(): void {
     if (this.#grant !== null) {
@@ -488,18 +515,49 @@ export class ControllerClient {
       return;
     }
     const epoch = this.sessionRetry;
-    this.sessionRetry = null;
     if (epoch === null || epoch !== this._epoch || this.pending !== null) {
       // Nothing is owed — a timer without a grant has no other work. A claim
       // still in flight arms it again on its own outcome.
+      this.sessionRetry = null;
       if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
       return;
     }
+    if (this.transmissionInPlay()) {
+      // MOR-4646 round 2: while a transmission is running, starting, or
+      // still owed its release — this page's or another program's — the
+      // request stays owed and is asked on the first tick after the
+      // transmission has ended. Claiming now would, on success, re-attach
+      // the channels: closing the control socket de-keys a held
+      // transmission at the station (owner_disconnect) and the fresh epoch
+      // fences the transmit audio leg — a transmission cut under the
+      // operator's finger. Waiting costs nothing, and the transmission
+      // itself is never delayed, refused, or changed by this.
+      return;
+    }
+    this.sessionRetry = null;
     void this.prepare().then(() => {
       // MOR-4646: the channels that opened sessionless fenced the old epoch,
       // so the late session re-attaches them with the fresh key exactly as a
       // re-claim does — owner token, audio leg and heartbeat from then on.
       if (this.#grant === null) return;
+      if (this.transmissionInPlay()) {
+        // MOR-4646 round 2: the press came while the claim was already on
+        // its way. Letting this session stand unattached would fence the
+        // running transmission's epoch for as long as the session is held
+        // (adopt() cannot be taken back without a bigger change) and would
+        // outlive the server TTL, so the claim that landed mid-press — it
+        // holds no TX — is released again at once and the request stays
+        // owed: the first tick after the transmission asks once more, and
+        // that claim re-attaches. invalidate() runs before the DELETE
+        // awaits, so the epoch fence lasts microseconds, not seconds.
+        void this.release().catch(() => { /* a local release is best-effort; the server TTL reaps it */ }).finally(() => {
+          // A claim started meanwhile owns the retry state from its own outcome.
+          if (this.session || this.pending !== null) return;
+          this.sessionRetry = this._epoch;
+          if (this.timer === null) this.timer = setInterval(() => this.tick(), 2000);
+        });
+        return;
+      }
       for (const callback of [...this.reauths]) { try { callback(); } catch { /* isolate subscribers */ } }
     }, () => { /* a refusal ends the retry; a failure that can pass re-armed it */ });
   }
