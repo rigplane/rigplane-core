@@ -1,9 +1,10 @@
 """Deterministic shutdown races at the rigctld transport await boundary."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from typing import TypeVar
 
 import pytest
 
@@ -30,6 +31,12 @@ from rigplane.web.web_startup import (
 )
 
 pytestmark = pytest.mark.timeout(60)
+
+T = TypeVar("T")
+
+#: Every exchange first drains stray input for 1 ms of loop time, so real
+#: socket I/O needs the clock to creep. Small enough to reach no poll timer.
+_IO_STEP_S = 0.002
 
 
 @pytest.mark.parametrize("reconnecting", [False, True])
@@ -249,8 +256,17 @@ async def test_web_shutdown_during_real_tcp_reconnect(monkeypatch, caplog):
                     await asyncio.gather(writer.wait_closed(), return_exceptions=True)
 
 
+async def _with_io(clock: VirtualClock, call: Awaitable[T], what: str) -> T:
+    """Run one call that talks to the daemon, moving the clock by I/O steps."""
+    task = asyncio.ensure_future(call)
+    await await_until_released(task.done, clock, step=_IO_STEP_S, description=what)
+    return await task
+
+
 @asynccontextmanager
-async def _managed_rig(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
+async def _managed_rig(
+    clock: VirtualClock, tmp_path, monkeypatch
+) -> AsyncIterator[SimpleNamespace]:
     """The production managed-TX graph and poller on a fake daemon.
 
     ``failed_connects`` counts the transport opens the poller lost.
@@ -260,10 +276,14 @@ async def _managed_rig(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
     radio = RigctldClientRadio(host=fake.host, port=fake.port)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
-    await radio.connect()
+    await _with_io(clock, radio.connect(), "the first connect")
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
     prepare_managed_tx_observation_generation(server)
-    await composition.bind_state_store(server.command_state_store)
+    await _with_io(
+        clock,
+        composition.bind_state_store(server.command_state_store),
+        "the managed-TX provider",
+    )
     attach_managed_tx_composition(server, composition)
     store = server.command_state_store
     poller = radio.create_observation_poller(callback=lambda _: None)
@@ -293,8 +313,6 @@ async def _managed_rig(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
     try:
         yield rig
     finally:
-        clock = asyncio.get_running_loop().time
-        assert isinstance(clock, VirtualClock)
         if rig.shutting is None:
             rig.shutting = asyncio.create_task(
                 cli._shutdown_managed_tx_composition(composition)
@@ -304,14 +322,14 @@ async def _managed_rig(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
             rig.shutting.done, clock, step=0.5, description="the shutdown to end"
         )
         await rig.shutting
-        await poller.stop()
-        await radio.disconnect()
-        await rig.fake.stop()
+        await _with_io(clock, poller.stop(), "the poller to stop")
+        await _with_io(clock, radio.disconnect(), "the disconnect")
+        await _with_io(clock, rig.fake.stop(), "the daemon to stop")
 
 
 async def _lose_link(rig: SimpleNamespace, clock: VirtualClock) -> None:
     """Stop the daemon and stop the clock at the first failed reconnect."""
-    await rig.fake.stop()
+    await _with_io(clock, rig.fake.stop(), "the daemon to stop")
     await await_until_released(
         lambda: (
             rig.failed_connects
@@ -331,9 +349,10 @@ async def test_link_returning_between_polls_carries_the_owed_release(
     The poll cadence is 2 s, so the poll-driven reconnect tries 1.5 s and
     3.5 s after the signal and misses this link.
     """
-    async with _managed_rig(tmp_path, monkeypatch) as rig:
-        submission = await rig.composition.authority.submit_transmit_on()
-        await submission.wait_settlement()
+    async with _managed_rig(virtual_clock, tmp_path, monkeypatch) as rig:
+        await _with_io(
+            virtual_clock, rig.composition.authority.transmit_on(), "the key"
+        )
         assert rig.fake.state.ptt == 1
         await _lose_link(rig, virtual_clock)
         await virtual_clock.elapse(0.5)
@@ -345,19 +364,21 @@ async def test_link_returning_between_polls_carries_the_owed_release(
         assert rig.composition.release_required
 
         # The same radio, still keyed, behind a daemon that is back.
-        rig.fake = FakeRigctldServer(
-            host=rig.host, port=rig.port, state=rig.fake.state
-        )
+        rig.fake = FakeRigctldServer(host=rig.host, port=rig.port, state=rig.fake.state)
         await rig.fake.start()
         assert rig.fake.state.ptt == 1
         await virtual_clock.elapse(0.3)
-        await await_until(
+        await await_until_released(
             lambda: rig.fake.state.ptt == 0,
-            timeout=10,
+            virtual_clock,
+            step=_IO_STEP_S,
             description="the owed release to reach the radio inside the drain",
         )
-        await await_until(
-            rig.shutting.done, timeout=10, description="the drain to finish"
+        await await_until_released(
+            rig.shutting.done,
+            virtual_clock,
+            step=_IO_STEP_S,
+            description="the drain to finish",
         )
         result = await rig.composition.shutdown(asyncio.Event())
         assert result is ShutdownResult.DRAINED
@@ -367,7 +388,7 @@ async def test_link_returning_between_polls_carries_the_owed_release(
 async def test_lost_link_without_an_owed_release_keeps_the_poll_cadence(
     virtual_clock: VirtualClock, tmp_path, monkeypatch
 ):
-    async with _managed_rig(tmp_path, monkeypatch) as rig:
+    async with _managed_rig(virtual_clock, tmp_path, monkeypatch) as rig:
         await _lose_link(rig, virtual_clock)
         assert not rig.composition.release_required
         failed = rig.failed_connects
