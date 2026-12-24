@@ -10,13 +10,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Literal, NotRequired, Self, TypedDict
+from typing import Any, Final, Literal, NotRequired, Self, TypedDict
 
+from rigplane.core.memory_change import (
+    MemoryChange,
+    MemoryChangeOutcome,
+    MemoryChangeReason,
+    MemoryChangeResult,
+    MemoryClearSlot,
+    MemoryCopyFrom,
+    MemoryEdit,
+    MemoryRestore,
+)
 from rigplane.core.types import (
     MemoryBlock,
     MemoryEntry,
     MemoryProfile,
     RepeaterShiftDirection,
+    ToneSquelchType,
 )
 
 DEFAULT_PAGE = 25
@@ -376,3 +387,130 @@ def page_payload(
         "fields": fields_for_memory(memory),
         "entries": [entry_payload(entry) for entry in entries],
     }
+
+
+# --- One checked change of one slot (MOR-6206, MOR-6207) --------------------
+
+_DUPLEX_BY_VALUE = {value: shift for shift, value in _DUPLEX.items()}
+
+#: ``edit`` keys of the change request: the record field each one names and
+#: the JSON type it takes. The keys are those of :class:`MemoryEntryPayload`.
+_EDIT_KEYS: Final[dict[str, tuple[str, type]]] = {
+    "name": ("name", str),
+    "frequencyHz": ("frequency_hz", int),
+    "mode": ("mode", str),
+    "filter": ("filter", int),
+    "dataMode": ("data_mode", bool),
+    "duplex": ("duplex", str),
+    "offsetHz": ("offset_hz", int),
+    "toneMode": ("tone_mode", str),
+    "toneCentiHz": ("tone_centihz", int),
+    "tsqlCentiHz": ("tsql_centihz", int),
+    "dtcsCode": ("dtcs_code", int),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryChangeRequest:
+    """``memory_change``: one slot, the revision the client saw, one action.
+
+    ``{"group", "channel", "expected", "action", ...}`` where ``action`` is
+    ``edit`` (with ``edit``: the changed fields only), ``copy`` (with
+    ``source``: ``{"group", "channel", "revision"}``), ``restore`` (with
+    ``revision``) or ``clear``. The slot address is bounded by the caller,
+    which knows the profile.
+    """
+
+    group: int
+    channel: int
+    expected: str
+    change: MemoryChange
+
+    @classmethod
+    def parse(cls, params: Mapping[str, Any]) -> Self:
+        """The typed request; ``ValueError`` names what is wrong."""
+        action = params.get("action")
+        change: MemoryChange
+        match action:
+            case "clear":
+                extra: set[str] = set()
+                change = MemoryClearSlot()
+            case "restore":
+                extra = {"revision"}
+                change = MemoryRestore(_typed(params, "revision", str))
+            case "copy":
+                extra = {"source"}
+                source = _typed(params, "source", dict)
+                _only_keys(source, {"group", "channel", "revision"}, "source")
+                change = MemoryCopyFrom(
+                    _typed(source, "group", int),
+                    _typed(source, "channel", int),
+                    _typed(source, "revision", str),
+                )
+            case "edit":
+                extra = {"edit"}
+                change = _parse_edit(_typed(params, "edit", dict))
+            case _:
+                raise ValueError("action must be edit, copy, restore or clear")
+        _only_keys(
+            params, {"group", "channel", "expected", "action"} | extra, "memory_change"
+        )
+        return cls(
+            _typed(params, "group", int),
+            _typed(params, "channel", int),
+            _typed(params, "expected", str),
+            change,
+        )
+
+
+class MemoryChangePayload(TypedDict):
+    """The answer to ``memory_change``; every key is always present."""
+
+    outcome: MemoryChangeOutcome
+    reason: MemoryChangeReason | None
+    detail: str | None
+    entry: MemoryEntryPayload | None
+    revision: str | None
+    keptRevision: str | None
+
+
+def change_payload(result: MemoryChangeResult) -> MemoryChangePayload:
+    """One change result as JSON."""
+    return {
+        "outcome": result.outcome,
+        "reason": result.reason,
+        "detail": result.detail,
+        "entry": None if result.entry is None else entry_payload(result.entry),
+        "revision": result.revision,
+        "keptRevision": result.kept_revision,
+    }
+
+
+def _typed(params: Mapping[str, Any], key: str, kind: type) -> Any:
+    """``params[key]`` of exactly this JSON type (``true`` is not a number)."""
+    if type(value := params.get(key)) is not kind:
+        raise ValueError(f"{key} must be {kind.__name__}, got {value!r}")
+    return value
+
+
+def _only_keys(params: Mapping[str, Any], allowed: set[str], where: str) -> None:
+    if unknown := params.keys() - allowed:
+        raise ValueError(f"unknown {where} field: {', '.join(sorted(unknown))}")
+
+
+def _parse_edit(raw: Mapping[str, Any]) -> MemoryEdit:
+    _only_keys(raw, set(_EDIT_KEYS), "edit")
+    if not raw:
+        raise ValueError("edit names no field to change")
+    changes: dict[str, Any] = {}
+    for key in raw:
+        name, kind = _EDIT_KEYS[key]
+        value = _typed(raw, key, kind)
+        if key == "duplex":
+            if value not in _DUPLEX_BY_VALUE:
+                raise ValueError(f"unknown duplex {value!r}")
+            value = _DUPLEX_BY_VALUE[value]
+        elif key == "toneMode":
+            value = ToneSquelchType(value)
+        changes[name] = value
+    return MemoryEdit(**changes)

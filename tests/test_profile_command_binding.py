@@ -374,6 +374,28 @@ _EXTRA_PROBE_KWARGS: dict[str, dict[str, Any]] = {
             ),
         ),
     },
+    "build_memory_record_set": {
+        # MOR-6206: a raw record of the minimal layout's own length.
+        "record": bytes(10),
+        "memory": MemoryProfile(
+            "channel",
+            0,
+            0,
+            1,
+            101,
+            write_layout=MemoryWriteLayout(
+                clear="0b_channel",
+                record_length=10,
+                fields=(
+                    MemoryWriteField("frequency", 0, 5, "frequency"),
+                    MemoryWriteField("mode", 5, 1, "mode_bcd"),
+                    MemoryWriteField("name", 6, 4, "name_nul"),
+                ),
+            ),
+        ),
+        "group": 0,
+        "channel": 1,
+    },
     "build_memory_clear": {
         # Both clear forms resolve the same "memory_clear" entry (each
         # profile's row carries its chosen clear bytes, MOR-3644); the

@@ -34,7 +34,7 @@ census	frames_identical	0
 census	hardcode_only_builders	0
 census	profile_builder_map_gaps	0
 census	profiles	12
-census	public_builders	248
+census	public_builders	249
 census	sites_compared	0
 cat-only	FT-991A	73
 cat-only	FTX-1	135
@@ -167,6 +167,7 @@ requires-map	memory.py:build_memory_group_set
 requires-map	memory.py:build_memory_mode_get
 requires-map	memory.py:build_memory_mode_select
 requires-map	memory.py:build_memory_mode_set
+requires-map	memory.py:build_memory_record_set
 requires-map	memory.py:build_memory_to_vfo
 requires-map	memory.py:build_memory_write
 requires-map	memory.py:get_bsr
