@@ -6774,6 +6774,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(
             civ, label=f"read_memory_entry {group}/{channel}", priority=priority
         )
+        if parse_ack_nak(resp) is False:
+            raise CommandRejectedError(
+                f"Radio rejected a read of memory slot {group}/{channel}"
+            )
         record = resp.data[memory_address_len(memory) :]
         try:
             if memory.addressing == "channel":
