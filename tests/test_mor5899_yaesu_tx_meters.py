@@ -25,8 +25,9 @@ from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
+from rigplane_testkit.fixture_rows import read_cat_rows
 from rigplane_testkit.yaesu import FakeCatRadio
-from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable, read_cat_rows
+from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
 from test_rigctld_client_managed_poller import _assert_accepted, _command, _shutdown
 from test_yaesu_audio import FakeAudioDriver
 
