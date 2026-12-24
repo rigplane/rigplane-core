@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from serial_stub import SplitIcomTransport
 from _helpers import observe_selected_receiver
 
@@ -13,7 +16,8 @@ import pytest
 from rigplane.backends.config import SerialBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.core.radio_protocol import Radio
+from rigplane.core.radio_protocol import Radio, RelativeVfoState
+from rigplane.profiles import TransportCapabilityGaps
 from rigplane.profiles.rig_loader import RigConfig, discover_rigs
 from rigplane.rigctld.contract import (
     RigctldCommand,
@@ -24,6 +28,8 @@ from rigplane.rigctld.contract import (
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.radio import IcomRadio
+from rigplane.types import Mode
+from rigplane_testkit.icom.simulator import MockIcomRadio
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.endpoints import TcpEndpoint
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
@@ -163,6 +169,22 @@ def _profile_cases():
         )
 
 
+async def _start_lan(
+    stack: AsyncExitStack, rig: RigConfig
+) -> tuple[MockIcomRadio, IcomRadio]:
+    profile = rig.to_profile()
+    sim = build_lan_personality(profile, enable_audio=True, capture_civ_frames=True)
+    stack.push_async_callback(sim.stop)
+    await sim.start()
+    return sim, IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        profile=profile,
+    )
+
+
 @asynccontextmanager
 async def _simulated_radio(rig: RigConfig) -> AsyncIterator[Radio]:
     async with AsyncExitStack() as stack:
@@ -181,17 +203,7 @@ async def _simulated_radio(rig: RigConfig) -> AsyncIterator[Radio]:
                 SerialBackendConfig(device=endpoint.device_url, model=rig.model)
             )
         elif rig.has_lan and rig.protocol_type == "civ":
-            profile = rig.to_profile()
-            sim = build_lan_personality(profile, enable_audio=True)
-            stack.push_async_callback(sim.stop)
-            await sim.start()
-            radio = IcomRadio(
-                "127.0.0.1",
-                port=sim.control_port,
-                username="testuser",
-                password="testpass",
-                profile=profile,
-            )
+            _, radio = await _start_lan(stack, rig)
         else:
             model = rig.model.lower().replace("-", "")
             rig_path = ROOT / "rigs" / f"{model}.toml"
@@ -282,3 +294,154 @@ async def test_advertised_modes_round_trip(rig: RigConfig) -> None:
                         assert await _exchange(writer, reader, request) == b"RPRT -1\n"
         finally:
             await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="Uses loopback sockets for rigctld and the LAN simulator")
+async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
+    """Its profile withholds DATA over LAN; WSJT-X still reads what it set."""
+    rig = discover_rigs(ROOT / "rigs")["G7250"]
+    async with AsyncExitStack() as stack:
+        sim, radio = await _start_lan(stack, rig)
+        stack.push_async_callback(radio.disconnect)
+        await radio.connect()
+        config = RigctldConfig(
+            host="127.0.0.1",
+            port=0,
+            cache_ttl=0,
+            command_timeout=2,
+            wsjtx_compat=True,
+            wsjtx_data_mode=1,
+        )
+        server = RigctldServer(radio, config, allow_not_ready=True)
+        stack.push_async_callback(server.stop)
+        await server.start()
+
+        def mode_writes() -> list[tuple[int, int]]:
+            bodies = [frame[4:-1] for frame in sim.civ_frames_received]
+            assert not [b for b in bodies if b[:2] == b"\x1a\x06" and len(b) > 2]
+            assert not [b for b in bodies if b[:2] == b"\x1a\x05" and len(b) > 4]
+            # The DATA byte of 26 xx is as good a DATA command as 1A 06.
+            return [(b[2], b[3]) for b in bodies if b[0] == 0x26 and len(b) > 2]
+
+        async with _client(server) as (reader, writer):
+
+            async def read_mode() -> bytes:
+                reply = await _exchange(writer, reader, b"m\n", lines=2)
+                return reply.splitlines()[0]
+
+            dump = await _exchange(writer, reader, b"\\dump_state\n", lines=27)
+            mask = int(dump.splitlines()[3].split()[2], 16)
+            offered = {n for bit, n in enumerate(MODE_BITS) if mask & (1 << bit)}
+            assert offered == {"USB", "LSB", "CW", "AM", "FM", "PKTUSB", "PKTLSB"}
+            sequence = ("PKTLSB", "PKTUSB", "USB", "PKTUSB", "CW", "USB", "LSB")
+            for mode in sequence:
+                reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
+                assert reply == b"RPRT 0\n"
+                assert [await read_mode() for _ in range(3)] == [mode.encode()] * 3
+            codes = {"LSB": 0, "USB": 1, "CW": 3}
+            assert mode_writes() == [
+                (codes[m.removeprefix("PKT")], 0) for m in sequence
+            ]
+
+            # A radio left with DATA on comes out of it with the next mode.
+            radio.radio_state.main.data_mode = 1
+            assert await _exchange(writer, reader, b"M USB 0\n") == b"RPRT 0\n"
+            assert mode_writes()[-1] == (1, 0)
+
+            # A mode changed at the radio is answered as it is.
+            assert await _exchange(writer, reader, b"M PKTUSB 0\n") == b"RPRT 0\n"
+            await radio.set_mode("LSB")
+            await _await_mode(read_mode, b"LSB")
+            await _exchange(writer, reader, b"X PKTUSB 2400\n")
+            assert {data for _, data in mode_writes()} == {0}
+
+
+async def _await_mode(
+    read_mode: Callable[[], Awaitable[bytes]], expected: bytes
+) -> None:
+    async with asyncio.timeout(5):
+        while await read_mode() != expected:
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withheld", [True, False])
+async def test_split_packet_mode_follows_the_link(withheld: bool) -> None:
+    """``X PKTUSB`` on a link without DATA: plain on the wire, stable to read."""
+    profile = discover_rigs(ROOT / "rigs")["IC-7300"].to_profile()
+    if withheld:
+        profile = replace(
+            profile,
+            transport_capability_gaps=TransportCapabilityGaps(
+                serial=frozenset({"data_mode"})
+            ),
+        )
+    vfo = {"mode": 0, "data": 0}
+    written: list[tuple[int, object]] = []
+
+    async def write(mode: int, *, data: object, **_: object) -> None:
+        written.append((mode, data))
+        vfo.update(mode=mode, data=int(bool(data)))
+
+    async def read(*, selected: bool) -> RelativeVfoState:
+        assert not selected
+        return RelativeVfoState(
+            14_074_000, Mode(vfo["mode"]).name, filter_num=1, data_mode=vfo["data"]
+        )
+
+    radio = Mock(
+        spec=["profile", "backend_id", "write_relative_vfo_mode", "read_relative_vfo"],
+        profile=profile,
+        backend_id="icom_serial",
+        write_relative_vfo_mode=write,
+        read_relative_vfo=read,
+    )
+    handler = RigctldHandler(radio, RigctldConfig())
+    for name, data in (
+        ("PKTUSB", not withheld),
+        ("USB", False),
+        ("PKTLSB", not withheld),
+    ):
+        reply = await handler.execute(
+            RigctldCommand("X", "set_split_mode", args=(name, "2400"), is_set=True)
+        )
+        assert reply.error == 0
+        assert written.pop() == (Mode[name.removeprefix("PKT")].value, data)
+        for _ in range(3):
+            answer = await handler.execute(RigctldCommand("x", "get_split_mode"))
+            assert answer.values[0] == name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withheld", [True, False])
+async def test_wsjtx_prewarm_follows_the_link(withheld: bool) -> None:
+    """Neither DATA nor its sound source is touched on a link without DATA."""
+    profile = discover_rigs(ROOT / "rigs")["IC-7300"].to_profile()
+    if withheld:
+        profile = replace(
+            profile,
+            transport_capability_gaps=TransportCapabilityGaps(
+                serial=frozenset({"data_mode"})
+            ),
+        )
+    radio = Mock(
+        spec=[
+            "profile",
+            "backend_id",
+            "get_mode",
+            "get_data_mode",
+            "set_data_mode",
+            "set_data1_mod_input",
+        ],
+        profile=profile,
+        backend_id="icom_serial",
+        get_mode=AsyncMock(return_value=(Mode.USB, 1)),
+        get_data_mode=AsyncMock(return_value=False),
+        set_data_mode=AsyncMock(),
+        set_data1_mod_input=AsyncMock(),
+    )
+    config = RigctldConfig(wsjtx_data_mode=1, wsjtx_data_mod_input=3)
+    await RigctldServer(radio, config)._wsjtx_compat_prewarm()  # noqa: SLF001
+    assert radio.set_data_mode.await_count == int(not withheld)
+    assert radio.set_data1_mod_input.await_count == int(not withheld)

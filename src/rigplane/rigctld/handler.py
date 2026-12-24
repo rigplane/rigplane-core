@@ -91,6 +91,7 @@ from .contract import (  # noqa: TID251
     RigctldConfig,
     RigctldResponse,
     is_ptt_off,
+    data_mode_withheld,
     profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
@@ -1018,6 +1019,13 @@ class RigctldHandler:
             for name, mode in self._mode_table.items()
             if mode.packet
         }
+        # On a link where the profile withholds DATA, a packet mode is set as
+        # its plain sideband. A client such as WSJT-X takes any other answer
+        # than the mode it asked for as an error, so the packet name is
+        # remembered per VFO ("split" = the split TX VFO) and answered while
+        # the radio stays in that sideband. A plain set forgets it.
+        self._packet_as_plain = data_mode_withheld(mode_profile, radio)
+        self._packet_set_as_plain: dict[int | Literal["split"], str] = {}
         # MOR-4157: the link-loss reason currently latched for the one-episode
         # transition log (None = link considered up; see _link_loss_refusal).
         self._link_loss_reason_logged: str | None = None
@@ -1950,8 +1958,20 @@ class RigctldHandler:
                 return alias
         return _mode_to_hamlib_str(mode)
 
-    def _mode_response_name(self, mode: str, data_mode: int) -> str:
-        return self._packet_mode_names.get(mode, mode) if data_mode else mode
+    def _mode_response_name(
+        self, mode: str, data_mode: int, vfo: int | Literal["split"] = 0
+    ) -> str:
+        if data_mode or self._packet_set_as_plain.get(vfo) == mode:
+            return self._packet_mode_names.get(mode, mode)
+        return mode
+
+    def _remember_packet_as_plain(
+        self, vfo: int | Literal["split"], native: str, *, packet: bool
+    ) -> None:
+        if packet:
+            self._packet_set_as_plain[vfo] = self._profile_mode_name(native)
+        else:
+            self._packet_set_as_plain.pop(vfo, None)
 
     async def _cmd_get_mode(self, cmd: RigctldCommand) -> RigctldResponse:
         try:
@@ -1998,6 +2018,7 @@ class RigctldHandler:
             and (
                 projected_data_mode is not None
                 or mode_str not in self._packet_mode_names
+                or self._packet_as_plain
             )
         ):
             filter_num_value = projected_filter_num.value
@@ -2013,7 +2034,10 @@ class RigctldHandler:
                 else 0
             )
             return RigctldResponse(
-                values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+                values=[
+                    self._mode_response_name(mode_str, data_mode, receiver),
+                    str(passband),
+                ]
             )
 
         # Per-VFO routing for VFOB on dual-RX: read SUB receiver state directly.
@@ -2033,7 +2057,7 @@ class RigctldHandler:
                 # /api/v1/state on every WSJT-X poll. (MOR-895, pro#1200.)
                 return RigctldResponse(
                     values=[
-                        self._mode_response_name(mode_str, data_mode),
+                        self._mode_response_name(mode_str, data_mode, receiver),
                         str(passband),
                     ]
                 )
@@ -2075,7 +2099,10 @@ class RigctldHandler:
                 data_mode = False
 
         return RigctldResponse(
-            values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+            values=[
+                self._mode_response_name(mode_str, data_mode, receiver),
+                str(passband),
+            ]
         )
 
     async def _cmd_set_mode(self, cmd: RigctldCommand) -> RigctldResponse:
@@ -2086,7 +2113,8 @@ class RigctldHandler:
         if mode is None:
             return _err(HamlibError.EINVAL)
         base_mode_str = mode.native
-        packet = mode.packet
+        packet_as_plain = mode.packet and self._packet_as_plain
+        packet = mode.packet and not packet_as_plain
         passband_hz = 0
         if len(cmd.args) >= 2:
             try:
@@ -2122,6 +2150,7 @@ class RigctldHandler:
                 if dropped is not None:
                     return dropped
             await self._execute_write(intent)
+            self._remember_packet_as_plain(1, base_mode_str, packet=packet_as_plain)
             # ``filter_width`` (the local var) is a filter NUMBER, so the
             # readback overlay belongs on ``filter_num`` — that is the key the
             # get_mode projection now reads for the passband. (MOR-895.)
@@ -2162,6 +2191,7 @@ class RigctldHandler:
             if dropped is not None:
                 return dropped
         await self._execute_write(intent)
+        self._remember_packet_as_plain(0, base_mode_str, packet=packet_as_plain)
         # ``filter_width`` (the local var) is a filter NUMBER, so the readback
         # overlay belongs on ``filter_num`` — that is the key the get_mode
         # projection now reads for the passband. (MOR-895.)
@@ -3486,7 +3516,7 @@ class RigctldHandler:
         except CommandError:
             return _err(HamlibError.ENAVAIL)
         mode_str = self._profile_mode_name(unselected.mode)
-        if unselected.data_mode:
+        if unselected.data_mode or self._packet_set_as_plain.get("split") == mode_str:
             mode_str = HAMLIB_PACKET_MODES.get(mode_str, mode_str)
         return RigctldResponse(
             values=[mode_str, str(_filter_to_passband(unselected.filter_num))]
@@ -3510,7 +3540,8 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         filter_width = _passband_to_filter(passband_hz)
-        packet_modes = {"PKTUSB", "PKTLSB", "PKTRTTY"}
+        packet = requested_mode in {"PKTUSB", "PKTLSB", "PKTRTTY"}
+        packet_as_plain = packet and self._packet_as_plain
         try:
             self._validate_split_tx_vfo_arg(cmd.vfo_arg)
         except ValueError:
@@ -3524,9 +3555,9 @@ class RigctldHandler:
                 "filter_width": filter_width,
                 "data": (
                     True
-                    if requested_mode in packet_modes
+                    if packet and not packet_as_plain
                     else False
-                    if requested_mode in ("USB", "LSB")
+                    if packet_as_plain or requested_mode in ("USB", "LSB")
                     else None
                 ),
             },
@@ -3540,6 +3571,7 @@ class RigctldHandler:
             if dropped is not None:
                 return dropped
         await self._execute_write(intent)
+        self._remember_packet_as_plain("split", mode.name, packet=packet_as_plain)
         return _ok()
 
     async def _execute_set_split_mode(
