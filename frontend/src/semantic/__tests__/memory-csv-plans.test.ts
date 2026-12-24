@@ -127,7 +127,7 @@ describe('CSV import plan', () => {
 
   it('says so when the browser does not keep the list', () => {
     const rows = plan(`${FILE}1,A,145.5,,,,,FM,,`);
-    const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    const full = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
     try {
       expect(applyCsvImport(rows, new Set([2]), null)).toEqual({ status: 'not-saved' });
     } finally {
