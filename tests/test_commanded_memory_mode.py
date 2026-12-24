@@ -132,7 +132,11 @@ async def test_a_new_provider_generation_starts_without_a_claim(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "addr", "frames", "readable"),
-    [("IC-705", 0xA4, 3, False), ("IC-7300", 0x94, 2, False), ("IC-7300MK2", 0xB6, 2, True)],
+    [
+        ("IC-705", 0xA4, 3, False),
+        ("IC-7300", 0x94, 2, False),
+        ("IC-7300MK2", 0xB6, 2, True),
+    ],
 )
 async def test_the_other_vfo_is_not_shown_where_its_read_is_wrong(
     model: str, addr: int, frames: int, readable: bool
@@ -160,7 +164,9 @@ async def test_the_other_vfo_is_not_shown_where_its_read_is_wrong(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
-async def test_choosing_a_vfo_ends_the_claim(model: str, addr: int, frames: int) -> None:
+async def test_choosing_a_vfo_ends_the_claim(
+    model: str, addr: int, frames: int
+) -> None:
     radio = await _recalled(model, addr, frames, later_acks=1)
     try:
         await radio._set_vfo_slot_confirmed("B")
@@ -220,9 +226,19 @@ class _Ftx1:
     """An FTX-1 that keeps the memory's settings when VM000; leaves it."""
 
     def __init__(self, *, refuse: str = "") -> None:
-        self.vfo = {"FA": "444450000", "MD0": "4", "CT0": "1", "CN00": "003", "OS0": "3"}
+        self.vfo = {
+            "FA": "444450000",
+            "MD0": "4",
+            "CT0": "1",
+            "CN00": "003",
+            "OS0": "3",
+        }
         self.stored = {
-            "FA": "007000000", "MD0": "1", "CT0": "0", "CN00": "012", "OS0": "0",
+            "FA": "007000000",
+            "MD0": "1",
+            "CT0": "0",
+            "CN00": "012",
+            "OS0": "0",
         }
         self.memory = "0"
         self.refuse = refuse
@@ -268,7 +284,7 @@ async def test_ftx1_return_puts_back_what_the_vfo_held_before_the_recall() -> No
 
 
 @pytest.mark.asyncio
-async def test_ftx1_return_writes_nothing_after_the_operator_left_at_the_radio() -> None:
+async def test_ftx1_return_leaves_a_vfo_chosen_at_the_radio_alone() -> None:
     sim = _Ftx1()
     await sim.radio.set_memory_mode(1, group=0)
     sim.memory = "0"
