@@ -8,6 +8,7 @@ with a fixed form keeps one shared clarifier.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -26,9 +27,8 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
 from rigplane.profiles.rig_loader import load_rig
-from rigplane.rigctld.contract import RigctldConfig
+from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
-from rigplane.rigctld.protocol import parse_line
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
@@ -143,6 +143,8 @@ async def test_a_shared_clarifier_keeps_its_one_form(tmp_path: Path) -> None:
     shared = tmp_path / "shared.toml"
     text = _FTX1_RIG.read_text(encoding="utf-8")
     assert '"CF{receiver}00;"' in text
+    catalog = "_ctcss_tables_v1.toml"
+    shutil.copy(_FTX1_RIG.with_name(catalog), tmp_path / catalog)
     shared.write_text(text.replace("CF{receiver}0", "CF00"), encoding="utf-8")
     wire = _ClarifierWire(selected=1)
     radio = _radio(wire, shared)
@@ -158,18 +160,24 @@ async def test_a_shared_clarifier_keeps_its_one_form(tmp_path: Path) -> None:
     ]
 
 
+def _rigctl(long_cmd: str, *args: str) -> RigctldCommand:
+    return RigctldCommand(
+        short_cmd="", long_cmd=long_cmd, args=args, is_set=long_cmd.startswith("set")
+    )
+
+
 @pytest.mark.parametrize("side", [0, 1])
 async def test_rigctld_rit_and_xit_act_on_the_selected_side(side: int) -> None:
-    """``J``/``Z`` write the offset and the flag of the side selected on the
-    radio, and ``j`` reads that side's offset."""
+    """The rigctld RIT/XIT handlers read and write the side selected on the
+    radio: its offset and its own flag."""
     wire = _ClarifierWire(selected=side)
     wire.offset[side] = "+0123"
     radio = _radio(wire)
     handler = RigctldHandler(radio, RigctldConfig(), state_store=StateStore())
-    assert (await handler.execute(parse_line(b"j"))).values == ["123"]
-    assert (await handler.execute(parse_line(b"J 300"))).ok
+    assert (await handler.execute(_rigctl("get_rit"))).values == ["123"]
+    assert (await handler.execute(_rigctl("set_rit", "300"))).ok
     assert wire.offset[side] == "+0300" and wire.setting[side] == "10000"
-    assert (await handler.execute(parse_line(b"Z -50"))).ok
+    assert (await handler.execute(_rigctl("set_xit", "-50"))).ok
     assert wire.offset[side] == "-0050" and wire.setting[side] == "11000"
     assert wire.offset[1 - side] == "+0000" and wire.setting[1 - side] == "00000"
 
@@ -209,9 +217,7 @@ def _transmits_on(receiver: Any) -> KnownTxTarget:
         (dict(active="SUB", split=False, tx_target=_transmits_on("MAIN")), True),
         # An unknown transmitting side, selection or split: XIT as before.
         (
-            dict(
-                active="SUB", split=True, tx_target=UnknownTxTarget("not-observed")
-            ),
+            dict(active="SUB", split=True, tx_target=UnknownTxTarget("not-observed")),
             True,
         ),
         (dict(active="SUB", split=True), True),

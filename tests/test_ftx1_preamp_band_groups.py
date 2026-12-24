@@ -468,7 +468,8 @@ async def test_poll_reports_the_preamp_of_the_tuned_band_group(
     """The owner's radio at 444 MHz: HF IPO, VHF off, UHF on (MOR-6247:
     ``PA0;``->``PA00;``, ``PA1;``->``PA10;``, ``PA2;``->``PA21;``). The slow
     lane asks the group of the tuned frequency, so the published value is
-    the UHF one, and it follows a band change."""
+    the UHF one, and it follows a band change. SUB's own read (MOR-6307)
+    asks the group of SUB's frequency, HF in this profile."""
     radio, fake, wire = _radio_on_sim(monkeypatch)
     assert fake.model.handle("PA21;") is None
     wire.clear()
@@ -485,6 +486,7 @@ async def test_poll_reports_the_preamp_of_the_tuned_band_group(
         await radio._transport.close()
     assert [line for line in wire if line.startswith("PA")] == [
         "PA2;",
+        "PA0;",
         "PA0;",
         "PA1;",
     ]

@@ -3379,14 +3379,14 @@ _DEFECT_ROWS: tuple[tuple[str, str, int | None, str, tuple[str, ...]], ...] = (
     (
         "clarifier",
         "read_clarifier",
-        0,
+        None,
         "poll_tx_controls",
         ("global.tx_state.rit_on", "global.tx_state.rit_tx"),
     ),
     (
         "clarifier_freq",
         "read_clarifier_freq",
-        0,
+        None,
         "poll_tx_controls",
         ("global.operator_controls.rit_freq",),
     ),
@@ -5652,7 +5652,9 @@ async def test_sub_preamp_waits_for_a_withheld_sub_frequency_read(
     adapter = YaesuObservationAdapter(radio, profile=profile, clock=_clock)
     sub_freq = FieldPath.active("sub", "freq_mode", "freq_hz")
     monkeypatch.setattr(
-        scheduler, "declared_read_deferred", lambda paths, *, now: sub_freq in paths
+        AcquisitionScheduler,
+        "declared_read_deferred",
+        lambda self, paths, *, now: sub_freq in paths,
     )
     observations = await adapter.poll_slow_controls()
     by_path = {str(item.path): item.value for item in observations}

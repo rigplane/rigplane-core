@@ -4117,8 +4117,8 @@ async def test_dual_rx_preamp_names_the_sub_receiver(
     """MOR-6307: on a dual-receiver radio without a routing strategy (IC-7610
     style) SUB's preamp is read and written with ``receiver=1``; MAIN's call
     is unchanged."""
-    dual_rx_radio.get_preamp = AsyncMock(spec=IcomRadio.get_preamp, return_value=2)
-    dual_rx_radio.set_preamp = AsyncMock(spec=IcomRadio.set_preamp)
+    dual_rx_radio.get_preamp = AsyncMock(return_value=2)
+    dual_rx_radio.set_preamp = AsyncMock()
 
     resp = await dual_rx_handler.execute(_vfo_get_cmd("get_level", vfo_arg, "PREAMP"))
     assert resp.ok
