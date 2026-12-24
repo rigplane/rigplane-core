@@ -195,6 +195,7 @@ from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
     ConnectionError,
+    MemoryStoreRejectedError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
     StaleBeforeWireError,
@@ -679,6 +680,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # startup. Used headless without a server, this store never ages
         # fields to STALE.
         self._state_store: StateStore = StateStore()
+        self._last_memory_recall: tuple[int, int, int] | None = None
         # MOR-2544: last power command the radio ACKed (0xFB), retained
         # OUTSIDE the StateStore so it survives ``advance_generation``
         # (watchdog timeout, reconnect attempts, soft reconnects — all clear
@@ -6157,6 +6159,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     to_addr=self._radio_addr
                 )
             ack = await self._expect_memory_ack(frame, f"{source.name} mode selection")
+            if source is TuningSource.VFO:
+                self._last_memory_recall = None
             self._publish_commanded_tuning_state(
                 TuningSourceState.VFO.value
                 if source is TuningSource.VFO
@@ -6235,11 +6239,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         With ``group`` this recalls a channel (MOR-3627, MOR-4219) on a
         profile whose ``[memory]`` section has ``recall = true``: the memory
         group (``08 A0``, group+channel addressing only, IC-705), the channel
-        (``08`` + channel), then the Memory mode (bare ``08``). Selecting the
-        channel alone leaves the radio in the VFO mode; the bare ``08`` is
-        what puts it on the channel, and it comes last so the radio goes
-        straight to the requested channel and a refused select leaves it
-        untouched. Each frame must be answered with an ACK: a NAK raises
+        (``08`` + channel), then the Memory mode (bare ``08``). Addressed
+        selects leave the tuning mode as it was. The bare ``08`` comes last
+        so a radio in VFO mode enters Memory on the requested channel.
+        Each frame must be answered with an ACK: a NAK raises
         :class:`CommandRejectedError`, any other answer :class:`CommandError`.
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
@@ -6264,35 +6267,64 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if memory is None or not memory.recall:
             raise CommandError(f"{self._profile.model} does not support memory recall")
         self._check_connected()
-        frames: list[bytes] = []
-        if memory.addressing == "group_channel":
+        if memory.addressing != "group_channel" and group != memory.first_group:
+            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+        frames = self._memory_slot_select_frames(memory, group, channel)
+        async with memory_slot_operation(self):
+            generation = self._state_store.provider_generation
+            operation = f"memory recall {group}/{channel}"
+            for civ in frames:
+                await self._expect_memory_ack(civ, operation)
+            ack = await self._expect_memory_ack(
+                self._commands.build_memory_mode_select(to_addr=self._radio_addr),
+                operation,
+            )
+            if generation == self._state_store.provider_generation:
+                self._last_memory_recall = (generation, group, channel)
+                self._publish_commanded_tuning_state(
+                    TuningSourceState.MEMORY.value, channel, ack
+                )
+
+    def _memory_slot_select_frames(
+        self, memory: MemoryProfile | None, group: int | None, channel: int
+    ) -> list[bytes]:
+        frames = []
+        if memory is not None and memory.addressing == "group_channel":
+            assert group is not None
             frames.append(
                 self._commands.build_memory_group_set(
                     memory, group, to_addr=self._radio_addr
                 )
             )
-        elif group != memory.first_group:
-            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         frames.append(
             self._commands.build_memory_mode_set(
                 channel, to_addr=self._radio_addr, memory=memory
             )
         )
-        frames.append(self._commands.build_memory_mode_select(to_addr=self._radio_addr))
-        async with memory_slot_operation(self):
-            ack: CivFrame | None = None
-            for civ in frames:
-                ack = await self._expect_memory_ack(
-                    civ, f"memory recall {group}/{channel}"
-                )
-            if ack is not None:
-                # The bare 08 came last and put the radio on the channel, so
-                # the ACKed recall is evidence for our last commanded
-                # source=memory + recalled channel (never the radio's own
-                # reported state).
-                self._publish_commanded_tuning_state(
-                    TuningSourceState.MEMORY.value, channel, ack
-                )
+        return frames
+
+    async def _restore_memory_recall(
+        self, memory: MemoryProfile | None, target_group: int | None, generation: int
+    ) -> bool:
+        if self._last_memory_recall is None:
+            return False
+        recalled_generation, group, channel = self._last_memory_recall
+        if generation != recalled_generation:
+            return False
+        if (
+            memory is not None
+            and memory.addressing == "band_channel"
+            and group != target_group
+        ):
+            return False
+        try:
+            for frame in self._memory_slot_select_frames(memory, group, channel):
+                if generation != self._state_store.provider_generation:
+                    return False
+                await self._expect_memory_ack(frame, f"memory restore {group}/{channel}")
+        except (CommandError, ConnectionError, TimeoutError, asyncio.TimeoutError, OSError):
+            return False
+        return generation == self._state_store.provider_generation
 
     def _memory_band_for_frequency(
         self, memory: MemoryProfile, freq_hz: int
@@ -6339,13 +6371,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         before. With a channel (and a group where the addressing names
         one) the slot is selected first — the group frame (``08 A0``,
         ``group_channel`` addressing only), the channel frame (``08`` +
-        channel, never the bare ``08`` that would retune the radio), then
+        channel, without switching the tuning mode), then
         the write (``09``) — as ONE operation under the same memory-slot
         lock, so no other command can change the selected slot in between.
-        EVERY frame must be answered with an ACK: a NAK raises
-        :class:`CommandRejectedError`, silence or any other answer raises
-        and no later frame is sent; the reply is ok only after the write
-        was acknowledged.
+        A refused Store re-selects the last ACKed recall on this connection
+        when available, within the same lock. A refused select stops before
+        Store and does not trigger restoration.
         """
         if channel is None and group is None:
             async with memory_slot_operation(self):
@@ -6362,44 +6393,37 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 raise CommandError(f"{self._profile.model} declares no memory groups")
             if not 1 <= channel <= 101:
                 raise ValueError(f"Channel must be 1-101, got {channel}")
-            frames = [
-                self._commands.build_memory_mode_set(channel, to_addr=self._radio_addr),
-                self._commands.build_memory_write(to_addr=self._radio_addr),
-            ]
-            async with memory_slot_operation(self):
-                for frame in frames:
-                    await self._expect_memory_ack(frame, f"memory write {channel}")
-            return
-        if group is None:
+        elif group is None:
             if memory.addressing != "channel":
                 raise ValueError(
                     "a memory group/band is required to write a channel on this radio"
                 )
             group = memory.first_group
-        if memory.addressing == "band_channel":
-            self._refuse_band_channel_mismatch(memory, group)
-        frames = []
-        if memory.addressing == "group_channel":
-            if not self.supports_command("set_memory_group"):
+        if memory is not None:
+            assert group is not None
+            if memory.addressing == "band_channel":
+                self._refuse_band_channel_mismatch(memory, group)
+            if memory.addressing == "group_channel" and not self.supports_command(
+                "set_memory_group"
+            ):
                 raise CommandError(
                     f"{self._profile.model} cannot address a memory group over CI-V"
                 )
-            frames.append(
-                self._commands.build_memory_group_set(
-                    memory, group, to_addr=self._radio_addr
-                )
-            )
-        elif memory.addressing == "channel" and group != memory.first_group:
-            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
-        frames.append(
-            self._commands.build_memory_mode_set(
-                channel, to_addr=self._radio_addr, memory=memory
-            )
-        )
-        frames.append(self._commands.build_memory_write(to_addr=self._radio_addr))
+            if memory.addressing == "channel" and group != memory.first_group:
+                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+        frames = self._memory_slot_select_frames(memory, group, channel)
+        write = self._commands.build_memory_write(to_addr=self._radio_addr)
+        address = f"{group}/{channel}" if group is not None else str(channel)
+        operation = f"memory write {address}"
         async with memory_slot_operation(self):
+            generation = self._state_store.provider_generation
             for frame in frames:
-                await self._expect_memory_ack(frame, f"memory write {group}/{channel}")
+                await self._expect_memory_ack(frame, operation)
+            try:
+                await self._expect_memory_ack(write, operation)
+            except CommandRejectedError as exc:
+                restored = await self._restore_memory_recall(memory, group, generation)
+                raise MemoryStoreRejectedError(str(exc), restored=restored) from exc
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""

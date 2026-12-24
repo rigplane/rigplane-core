@@ -142,6 +142,74 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("model", "addr", "recalled_group", "target_group"),
+    [("IC-705", 0xA4, 12, 3), ("IC-7300", 0x94, 0, None)],
+)
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "restored",
+        "no recall",
+        "returned to VFO",
+        "reconnected",
+        "restore refused",
+        "select refused",
+    ],
+)
+async def test_addressed_store_refusal(
+    model: str, addr: int, recalled_group: int, target_group: int | None, scenario: str
+) -> None:
+    transport = MockTransport()
+    radio = _radio(model, transport)
+    recalled = (["08a00012"] if target_group is not None else []) + ["080004"]
+    target = (["08a00003"] if target_group is not None else []) + ["080009"]
+    prefix = [] if scenario == "no recall" else [*recalled, "08"]
+    if scenario == "returned to VFO":
+        prefix.append("07")
+    sent = prefix + (target[:1] if scenario == "select refused" else [*target, "09"])
+    refused = {len(sent)}
+    if scenario == "restored":
+        sent.extend(recalled)
+    elif scenario == "restore refused":
+        sent.extend(recalled[:1])
+        refused.add(len(sent))
+    elif scenario == "select refused":
+        sent.extend([*target, "09"])
+        refused.add(len(sent))
+        sent.extend(recalled)
+
+    for index in range(1, len(sent) + 1):
+        transport.queue_response_on_send(
+            index, _answer(_NAK if index in refused else _CMD_ACK, addr)
+        )
+    try:
+        if prefix:
+            await radio.set_memory_mode(4, group=recalled_group)
+        if scenario == "returned to VFO":
+            await radio.select_tuning_source(TuningSource.VFO)
+        if scenario == "reconnected":
+            radio.state_store.begin_provider_generation()
+        with pytest.raises(CommandRejectedError) as error:
+            await radio.memory_write(9, group=target_group)
+        if scenario == "select refused":
+            assert type(error.value) is CommandRejectedError
+            with pytest.raises(CommandRejectedError) as error:
+                await radio.memory_write(9, group=target_group)
+    finally:
+        radio._connected = False
+
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex(f"fefe{addr:02x}e0{payload}fd") for payload in sent
+    ]
+    expected = {
+        "restored": "memory_store_refused_restored",
+        "select refused": "memory_store_refused_restored",
+    }.get(scenario, "memory_store_refused_left_on_target")
+    assert getattr(error.value, "reason_code", None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4), ("IC-7610", 0x98)]
 )
 async def test_icom_switch_uses_bare_selects(model: str, addr: int) -> None:
@@ -626,6 +694,27 @@ async def recall_web(
         consumer,
     ):
         yield web, transport, entries, consumer
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+async def test_addressed_store_nak_reaches_web_client(recall_web, protocol: str) -> None:
+    web, transport, _entries, consumer = recall_web
+    _ack_each(transport, 1, 0x94)
+    transport.queue_response_on_send(2, _answer(_NAK, 0x94))
+
+    request_task = asyncio.create_task(
+        _request(web, protocol, "memory_write", {"channel": 9})
+    )
+    status, result = await _await_request(request_task, "the Store refusal to arrive")
+    with pytest.raises(CommandRejectedError, match="rejected memory write"):
+        await consumer
+
+    assert status == (409 if protocol == "http" else None)
+    assert result["ok"] is False
+    assert result["error"] == "memory_store_refused_left_on_target"
 
 
 @pytest.mark.asyncio

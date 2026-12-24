@@ -219,6 +219,8 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect.poll(() => receivedAcks(page)).toEqual(expect.arrayContaining(
       commands.map(({ id }) => id),
     ));
+    await tag.click({ timeout: 5_000 });
+    await expect(tag).toHaveCount(0);
   });
 
   test('store from the window reads the channel back and says it is stored', async ({ page }) => {
@@ -555,25 +557,25 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
 
 const IC705_MISMATCH_PORT = journeyPort(18778);
 
-test.describe('memory seam, IC-705 simulator: the read-back disagrees with what was sent', () => {
+test.describe('memory seam, IC-705 simulator: Store in memory mode', () => {
   test.use({ baseURL: `http://127.0.0.1:${IC705_MISMATCH_PORT}` });
 
   let server: JourneyServerHandle | undefined;
   test.beforeAll(async () => {
-    // Channel 6 is stored with 7.100.000 LSB and spoils writes 1 kHz up, so
-    // the read-back after a Store mismatches what the window sent.
     server = await startMemoryServer(IC705_MISMATCH_PORT, 'IC-705', [
+      '--seed', '0:5=7200000,LSB',
       '--seed', '0:6=7100000,LSB',
-      '--spoil', '0:6',
     ]);
   });
   test.afterAll(async () => {
     await server?.kill();
   });
 
-  test('the window says the slot holds something else, not what was sent', async ({ page }) => {
-    await openMemorySurface(page);
+  test('an occupied target keeps its contents and the window reports a mismatch', async ({ page }) => {
+    const window = await openMemorySurface(page);
     await expect(page.getByTestId('mw-row-radio/0/6')).toBeVisible();
+    await window.getByTestId('mw-row-radio/0/5').locator(':scope > button').click();
+    await expectServerMain(page, { freqHz: 7_200_000, mode: 'LSB' });
 
     await page.getByTestId('mw-store').click({ timeout: 5_000 });
     await page.getByTestId('mw-store-channel').selectOption('6');
@@ -586,10 +588,9 @@ test.describe('memory seam, IC-705 simulator: the read-back disagrees with what 
     // The read-back disagrees: the window says plainly what the slot holds
     // instead of claiming the store.
     await expect(page.getByTestId('mw-write-notice')).toContainText('not what was sent');
-    await expect(page.getByTestId('mw-write-notice')).toContainText('14.075');
-    // And the Store write never put the radio on the channel: the VFO is
-    // still where the operator left it.
-    await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
+    await expect(page.getByTestId('mw-write-notice')).toContainText('7.100');
+    await expect(page.getByTestId('mw-write-notice')).toContainText('LSB');
+    await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
   });
 });
 

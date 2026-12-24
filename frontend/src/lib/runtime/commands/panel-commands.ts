@@ -435,11 +435,15 @@ export interface RadioMemoryResult {
   mode: string | null;
   /** Refusal text for `refused`: the server's message, or the stale reading. */
   message: string | null;
+  errorCode?: string;
+  /** A timeout can be confirmed by one delayed read of the slot. */
+  confirmation?: Promise<RadioMemoryResult | null>;
 }
 
 type MemoryCommandAck = {
   outcome: 'acknowledged' | 'refused' | 'timed-out';
   message: string | null;
+  errorCode?: string;
 };
 
 /**
@@ -461,7 +465,9 @@ function awaitCommandAck(id: string, originalEpoch: number): Promise<MemoryComma
       if (current.status === 'acknowledged') resolve({ outcome: 'acknowledged', message: null });
       else if (current.status === 'timed-out' || current.errorCode === 'command_timeout') {
         resolve({ outcome: 'timed-out', message: null });
-      } else resolve({ outcome: 'refused', message: current.error ?? current.status });
+      } else {
+        resolve({ outcome: 'refused', message: current.error ?? current.status, errorCode: current.errorCode });
+      }
     }, 25);
   });
 }
@@ -477,6 +483,52 @@ function awaitCommandAck(id: string, originalEpoch: number): Promise<MemoryComma
 function isNoMemoryListing(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /fetchMemoryPage:\s*404\b/.test(message);
+}
+
+type MemoryResultFacts = Omit<RadioMemoryResult, 'outcome' | 'errorCode' | 'confirmation'>;
+
+async function verifyMemoryMutation(
+  base: MemoryResultFacts,
+  readSlot: ReadMemorySlot,
+  action: 'store' | 'clear',
+): Promise<RadioMemoryResult> {
+  let entry: MemoryEntryDto | null;
+  try {
+    entry = await readSlot(base.group, base.channel);
+  } catch (error) {
+    return { ...base, outcome: isNoMemoryListing(error) ? 'sent' : 'unread' };
+  }
+  if (!entry || entry.channel !== base.channel || (base.group !== null && entry.group !== base.group)) {
+    return { ...base, outcome: 'unread' };
+  }
+  const status = entry.status === undefined ? (entry.empty ? 'empty' : 'stored') : entry.status;
+  if (action === 'clear') {
+    if (status === 'empty') return { ...base, outcome: 'cleared', entry };
+    if (status === 'stored') return { ...base, outcome: 'still-stored', entry };
+  } else {
+    if (status === 'empty') return { ...base, outcome: 'not-stored', entry };
+    if (status === 'stored') {
+      const matches = entry.frequencyHz === base.frequencyHz && entry.mode === base.mode;
+      return { ...base, outcome: matches ? 'stored' : 'mismatch', entry };
+    }
+  }
+  return { ...base, outcome: 'unread', entry };
+}
+
+function settleMemoryMutation(
+  base: MemoryResultFacts,
+  ack: MemoryCommandAck,
+  readSlot: ReadMemorySlot,
+  action: 'store' | 'clear',
+): RadioMemoryResult | Promise<RadioMemoryResult> {
+  if (ack.outcome === 'refused') return { ...base, ...ack, outcome: 'refused' };
+  if (ack.outcome === 'acknowledged') return verifyMemoryMutation(base, readSlot, action);
+
+  // The 5 s client deadline can precede the server's 10 s wait for the queue.
+  const confirmation = new Promise<void>((resolve) => setTimeout(resolve, 6_000))
+    .then(() => verifyMemoryMutation(base, readSlot, action))
+    .then((result) => result.outcome === 'stored' || result.outcome === 'cleared' ? result : null);
+  return { ...base, outcome: 'timed-out', confirmation };
 }
 
 /**
@@ -520,31 +572,7 @@ export async function requestRadioStore(
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
   const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
-  if (written.outcome !== 'acknowledged') return { ...base, ...written };
-  let entry: MemoryEntryDto | null = null;
-  try {
-    entry = await readSlot(request.group, request.channel);
-  } catch (error) {
-    // A radio that cannot be read at all keeps today's "sent" message; a
-    // failed read anywhere else is an unread read-back.
-    if (isNoMemoryListing(error)) return { ...base, outcome: 'sent' };
-    return { ...base, outcome: 'unread' };
-  }
-  if (!entry) return { ...base, outcome: 'unread' };
-  // The view-side twin is `slotStatus` (memory-list-format.ts): unknown
-  // statuses read as unreadable here too, so an undecodable record is never
-  // reported as stored. `lib/runtime` must not import from `semantic/`.
-  const status = entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable'
-    ? entry.status
-    : entry.status !== undefined ? 'unreadable' : entry.empty ? 'empty' : 'stored';
-  if (status === 'stored') {
-    if (entry.frequencyHz === request.frequencyHz && entry.mode === request.mode) {
-      return { ...base, outcome: 'stored', entry };
-    }
-    return { ...base, outcome: 'mismatch', entry };
-  }
-  if (status === 'empty') return { ...base, outcome: 'not-stored', entry };
-  return { ...base, outcome: 'unread', entry };
+  return settleMemoryMutation(base, written, readSlot, 'store');
 }
 
 /**
@@ -581,23 +609,7 @@ export async function requestRadioClear(
   } catch (error) {
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
-  if (cleared.outcome !== 'acknowledged') return { ...base, ...cleared };
-  let entry: MemoryEntryDto | null = null;
-  try {
-    entry = await readSlot(request.group, request.channel);
-  } catch (error) {
-    // A radio that cannot be read at all keeps today's "sent" message; a
-    // failed read anywhere else is an unread read-back.
-    if (isNoMemoryListing(error)) return { ...base, outcome: 'sent' };
-    return { ...base, outcome: 'unread' };
-  }
-  if (!entry) return { ...base, outcome: 'unread' };
-  const status = entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable'
-    ? entry.status
-    : entry.status !== undefined ? 'unreadable' : entry.empty ? 'empty' : 'stored';
-  if (status === 'stored') return { ...base, outcome: 'still-stored', entry };
-  if (status === 'empty') return { ...base, outcome: 'cleared', entry };
-  return { ...base, outcome: 'unread', entry };
+  return settleMemoryMutation(base, cleared, readSlot, 'clear');
 }
 
 /* ── AGC Handlers ────────────────────────────────────────────────── */

@@ -17,6 +17,7 @@ __all__ = [
     "CatReplyValidationError",
     "BackgroundSendDropped",
     "CommandRejectedError",
+    "MemoryStoreRejectedError",
     "CommandNotSupportedError",
     "ModeReadbackError",
     "ReceiverNotSelectedError",
@@ -108,6 +109,18 @@ class BackgroundSendDropped(CommandError):
 
 class CommandRejectedError(CommandError):
     """The radio positively refused a command (e.g. a Yaesu ``?;`` response)."""
+
+
+class MemoryStoreRejectedError(CommandRejectedError):
+    """The radio refused Store after ACKing the target slot selection."""
+
+    def __init__(self, message: str, *, restored: bool) -> None:
+        super().__init__(message)
+        self.reason_code = (
+            "memory_store_refused_restored"
+            if restored
+            else "memory_store_refused_left_on_target"
+        )
 
 
 class CommandNotSupportedError(CommandError):

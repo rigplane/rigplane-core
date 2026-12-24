@@ -1758,13 +1758,19 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
   });
 
   it.each([
-    ['mw-store', 'mw-store-go', 'Group 0 · 01 may still be written.'],
-    ['mw-clear-radio/0/0', 'mw-clear-go', 'Group 0 · 00 may still be cleared.'],
-  ])('shows an unknown result after a timeout from %s', async (open, go, text) => {
-    const timedOut = async ({ group, channel }: { group: number | null; channel: number }) => ({
-      outcome: 'timed-out' as const, group, channel,
-      entry: null, frequencyHz: null, mode: null, message: null,
-    });
+    ['mw-store', 'mw-store-go', 'Group 0 · 01 was stored.', 'stored'],
+    ['mw-clear-radio/0/0', 'mw-clear-go', 'Group 0 · 00 was cleared.', 'cleared'],
+  ] as const)('shows an unknown result and then confirmation from %s', async (open, go, text, outcome) => {
+    let confirm!: () => void;
+    const timedOut = async ({ group, channel }: { group: number | null; channel: number }) => {
+      const facts = { group, channel, entry: null, frequencyHz: null, mode: null, message: null };
+      return {
+        ...facts, outcome: 'timed-out' as const,
+        confirmation: new Promise<typeof facts & { outcome: typeof outcome }>(
+          (resolve) => { confirm = () => resolve({ ...facts, outcome }); },
+        ),
+      };
+    };
     const radio = writeRadio({ onStore: timedOut, onClear: timedOut });
     const root = render({ radio, vfo: VFO });
     await ready(radio.book);
@@ -1775,9 +1781,35 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
 
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim()).toBe(
-      `The result is unknown. ${text} Check the channel before trying again.`,
+      `The radio did not answer in time. It is not known whether ${text}`,
     );
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+    confirm();
+    await settle();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim()).toBe(
+      outcome === 'stored' ? 'Stored in Group 0 · 01.' : 'Cleared Group 0 · 00.',
+    );
+  });
+
+  it.each([
+    ['memory_store_refused_restored', ''],
+    ['memory_store_refused_left_on_target', ' The radio was left on channel Group 0 · 01.'],
+  ])('shows the Store recovery message for %s', async (errorCode, suffix) => {
+    const radio = writeRadio({
+      onStore: async () => ({
+        outcome: 'refused', group: 0, channel: 1, entry: null,
+        frequencyHz: 145_250_000, mode: 'FM', message: 'Rejected memory write', errorCode,
+      }),
+    });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim()).toBe(
+      'The radio is in memory mode and did not store this. Switch it to VFO, then store again.' + suffix,
+    );
   });
 
   it('reads the channel on every Store press: a stale empty row still asks when the probe finds it occupied', async () => {

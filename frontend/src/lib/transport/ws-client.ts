@@ -457,9 +457,12 @@ export class WsChannel {
             this._emitCommandLifecycle(raw, socketEpoch);
             return;
           }
-          const tracked = typeof raw.id === 'string' && raw.error === 'command_timeout'
+          const memoryWindowError = raw.error === 'command_timeout'
+            || raw.error === 'memory_store_refused_restored'
+            || raw.error === 'memory_store_refused_left_on_target';
+          const tracked = typeof raw.id === 'string' && memoryWindowError
             ? this.trackedNonPttCommands.get(raw.id) : undefined;
-          const memoryWindowTimeout = tracked?.eventEpoch === socketEpoch
+          const handledByMemoryWindow = tracked?.eventEpoch === socketEpoch
             && (tracked.command.name === 'memory_write' || tracked.command.name === 'memory_clear')
             && typeof tracked.command.params.channel === 'number';
           this._emitCommandResult(raw, socketEpoch);
@@ -485,8 +488,7 @@ export class WsChannel {
             if (refusalMessage !== null) this.emitLocalNotification('error', refusalMessage, refusalToast!);
           } else if (msg.type === 'response') {
             if (msg.ok === false) {
-              // The memory window reports the unknown write or clear result.
-              if (memoryWindowTimeout) return;
+              if (handledByMemoryWindow) return;
               const errorMsg = refusalMessage ?? (msg.message || msg.error || 'Command failed');
               console.error(`[ws] command ${msg.id} failed (${msg.error ?? "command_failed"}): ${errorMsg}`);
               for (const h of this.messageHandlers) {

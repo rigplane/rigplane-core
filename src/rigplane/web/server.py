@@ -78,6 +78,7 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
@@ -600,8 +601,10 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-        # MOR-3644 / MOR-3591: stable refusal code carried on the exception.
+    if isinstance(
+        exc,
+        (MemoryStoreRejectedError, MemoryWriteUnverifiedError, ReceiverNotSelectedError),
+    ):
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):
         return "unsupported_command"
@@ -7275,7 +7278,7 @@ class WebServer:
             code = _command_error_code(exc)
             if code == "command_timeout":
                 status, reason = 504, "Gateway Timeout"
-            elif code in {
+            elif isinstance(exc, MemoryStoreRejectedError) or code in {
                 "unsupported_command",
                 "radio_nak",
                 "memory_write_unverified",

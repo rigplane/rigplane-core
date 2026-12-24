@@ -503,6 +503,7 @@
 
   /** The last write's plain-words outcome (working, then the verdict). */
   let writeNotice = $state<string | null>(null);
+  let writeSequence = 0;
 
   /** `Group 0 · 05` on a grouped radio, `05` elsewhere. */
   function slotLabel(group: number | null, channel: number): string {
@@ -698,13 +699,12 @@
     const slot = slotLabel(dialog.group, dialog.channel);
     storeDialog = null;
     writeNotice = t('core.memory.window.writeWorkingStore', { slot });
-    const result = await send({
+    await showWriteResult(send({
       group: dialog.group,
       channel: dialog.channel,
       frequencyHz: dialog.snapshot.frequencyHz,
       mode: dialog.snapshot.mode,
-    });
-    applyWriteResult(result, slot, 'store');
+    }), slot, 'store');
   }
 
   function openClearRow(row: MemoryRow): void {
@@ -752,7 +752,23 @@
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
-    applyWriteResult(await send({ group: dialog.group, channel: dialog.channel }), slot, 'clear');
+    await showWriteResult(send({ group: dialog.group, channel: dialog.channel }), slot, 'clear');
+  }
+
+  async function showWriteResult(
+    pending: Promise<RadioMemoryResult>, slot: string, action: 'store' | 'clear',
+  ): Promise<void> {
+    const sequence = ++writeSequence;
+    const key = radioKey;
+    const identity = radioIdentity;
+    const current = () => sequence === writeSequence && key === radioKey && identity === radioIdentity;
+    const result = await pending;
+    if (!current()) return;
+    applyWriteResult(result, slot, action);
+    if (result.confirmation) {
+      const confirmed = await result.confirmation;
+      if (confirmed && current()) applyWriteResult(confirmed, slot, action);
+    }
   }
 
   /** The read-back entry replaces its row (a cleared slot drops it); the
@@ -784,7 +800,15 @@
       case 'still-stored': writeNotice = t('core.memory.window.clearStillStored', { slot }); break;
       case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
-      case 'refused': writeNotice = result.message ?? t('core.memory.window.writeFailed'); break;
+      case 'refused':
+        if (action === 'store' && result.errorCode === 'memory_store_refused_restored') {
+          writeNotice = t('core.memory.window.storeRefusedMemoryMode');
+        } else if (action === 'store' && result.errorCode === 'memory_store_refused_left_on_target') {
+          writeNotice = `${t('core.memory.window.storeRefusedMemoryMode')} ${t('core.memory.window.storeLeftOnTarget', { slot })}`;
+        } else {
+          writeNotice = result.message ?? t('core.memory.window.writeFailed');
+        }
+        break;
       case 'timed-out':
         writeNotice = t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot });
         break;

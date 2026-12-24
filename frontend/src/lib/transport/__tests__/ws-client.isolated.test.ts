@@ -525,7 +525,12 @@ describe('WsChannel', () => {
     },
   );
 
-  it.each(['memory_write', 'memory_clear'])('delivers an addressed %s timeout to the window without a failure toast', async (name) => {
+  it.each([
+    ['memory_write', 'command_timeout'],
+    ['memory_clear', 'command_timeout'],
+    ['memory_write', 'memory_store_refused_restored'],
+    ['memory_write', 'memory_store_refused_left_on_target'],
+  ])('delivers an addressed %s error (%s) to the window without a failure toast', async (name, error) => {
     const { WsChannel } = await import('../ws-client');
     const ch = new WsChannel();
     const receive = vi.fn();
@@ -537,7 +542,7 @@ describe('WsChannel', () => {
     instances[0].simulateOpen();
     ch.send({ type: 'cmd', name, id: 'memory-1', params: { channel: 5 } });
     const response = {
-      type: 'response', id: 'memory-1', ok: false, error: 'command_timeout', message: 'Timed out waiting for the radio',
+      type: 'response', id: 'memory-1', ok: false, error, message: 'Radio did not acknowledge the command',
     };
     instances[0].simulateMessage(JSON.stringify(response));
 

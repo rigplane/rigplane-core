@@ -70,7 +70,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.types import MemoryEntry
-from rigplane.exceptions import CommandError
+from rigplane.exceptions import CommandError, CommandRejectedError
 from rigplane.web.server import WebConfig, WebServer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -172,13 +172,22 @@ class MemoryJourneyRadio(JourneyRadio):
         if (group, channel) in self._refuse_select:
             raise CommandError(f"the radio refused the select {group}/{channel}")
         self._selected_memory = (group, channel)
-        self._tuning_source = TuningSource.VFO
 
     async def memory_write(
         self, channel: int | None = None, group: int | None = None
     ) -> None:
         if channel is not None:
             self._select_slot(0 if group is None else group, channel)
+        if self._tuning_source is TuningSource.MEMORY:
+            stored = self._channels.get(self._selected_memory)
+            if stored is None:
+                raise CommandRejectedError("the selected memory is empty")
+            # Selecting the occupied channel changed the source of the write.
+            # Store writes its existing contents back.
+            freq, mode = stored
+            await self.set_freq(freq)
+            await self.set_mode(mode)
+            return
         slot = self._slots[0][self._vfo_slot[0]]
         if self._selected_memory in self._spoil:
             self._channels[self._selected_memory] = (

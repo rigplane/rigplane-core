@@ -31,6 +31,7 @@ from ...core.command_dispatch import (
 from ...core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
     ReceiverNotSelectedError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
@@ -1868,8 +1869,10 @@ class ControlHandler:
         if isinstance(exc, CwTextSendCancelledError):
             # MOR-3700: a CW stop or a transmit abort ended the send.
             error = "command_cancelled"
-        elif isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-            # MOR-3644 / MOR-3591: stable refusal code, not prose matching.
+        elif isinstance(
+            exc,
+            (MemoryStoreRejectedError, MemoryWriteUnverifiedError, ReceiverNotSelectedError),
+        ):
             error = exc.reason_code
         elif isinstance(exc, CommandUnsupportedError):
             error = "unsupported_command"

@@ -335,9 +335,26 @@ describe.each([
     vi.useRealTimers();
   });
 
-  it.each(['client deadline', 'command_timeout', 'radio_nak'] as const)(
-    'reports the outcome for %s', async (reason) => {
-      const readSlot = vi.fn(async () => stored(0, 5));
+  it.each([
+    ['client deadline', 'matching'],
+    ['command_timeout', 'matching'],
+    ['command_timeout', 'different'],
+    ['command_timeout', 'missing'],
+    ['command_timeout', 'unreadable'],
+    ['command_timeout', '404'],
+    ['command_timeout', '500'],
+  ] as const)(
+    'reports unknown for %s, then reads %s once', async (reason, readback) => {
+      const success = name === 'memory_write' ? 'stored' : 'cleared';
+      const empty: MemoryEntryDto = { group: 0, channel: 5, empty: true, status: 'empty' };
+      const matching = name === 'memory_write' ? stored(0, 5) : empty;
+      const different = name === 'memory_write' ? stored(0, 5, FREQ + 1_000) : stored(0, 5);
+      const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => {
+        if (readback === '404' || readback === '500') throw new Error(`fetchMemoryPage: ${readback}`);
+        if (readback === 'missing') return null;
+        if (readback === 'unreadable') return { ...matching, status: 'unreadable' };
+        return readback === 'matching' ? matching : different;
+      });
       const result = requestMutation({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
       if (reason === 'client deadline') {
         await vi.advanceTimersByTimeAsync(5_025);
@@ -345,15 +362,36 @@ describe.each([
         h.delivery!({
           commandId: h.calls[0].id, kind: 'response-error', originalEpoch: 7, eventEpoch: 7,
           errorCode: reason,
-          error: reason === 'radio_nak' ? 'The radio rejected the command' : 'Timed out waiting for the radio',
+          error: 'Timed out waiting for the radio',
         });
         await vi.advanceTimersByTimeAsync(25);
       }
-      await expect(result).resolves.toMatchObject(reason === 'radio_nak'
-        ? { outcome: 'refused', message: 'The radio rejected the command', entry: null }
-        : { outcome: 'timed-out', entry: null });
+      const unknown = await result;
+      expect(unknown).toMatchObject({ outcome: 'timed-out', entry: null });
+      await vi.advanceTimersByTimeAsync(5_900);
       expect(readSlot).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
+      const confirmed = await unknown.confirmation;
+      if (readback === 'matching') expect(confirmed).toMatchObject({ outcome: success, entry: matching });
+      else expect(confirmed).toBeNull();
       expect(h.calls.map((call) => call.name)).toEqual([name]);
+    },
+  );
+
+  it.each(['radio_nak', 'memory_store_refused_restored', 'memory_store_refused_left_on_target'])(
+    'preserves %s without a read-back', async (errorCode) => {
+      const readSlot = vi.fn(async () => stored(0, 5));
+      const result = requestMutation({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+      h.delivery!({
+        commandId: h.calls[0].id, kind: 'response-error', originalEpoch: 7, eventEpoch: 7,
+        errorCode, error: 'The radio rejected the command',
+      });
+      await vi.advanceTimersByTimeAsync(6_025);
+      await expect(result).resolves.toMatchObject({
+        outcome: 'refused', message: 'The radio rejected the command', errorCode, entry: null,
+      });
+      expect(readSlot).not.toHaveBeenCalled();
     },
   );
 });

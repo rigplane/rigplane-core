@@ -834,10 +834,11 @@
     // the server cannot read at all (404 "no memory listing") keeps the
     // "sent" verdict instead (panel-commands).
     const readSlot = async (group: number | null, channel: number) => {
+      if (key !== memoryRadioKey) return null;
       const page = group !== null
         ? await memoryHandlers.fetchPage({ group, start: channel, count: 1 })
         : await memoryHandlers.fetchPage({ start: channel, count: 1 });
-      return page.entries[0] ?? null;
+      return key === memoryRadioKey ? page.entries[0] ?? null : null;
     };
     // MOR-6205: the Store dialog's probe of a slot the book does not know
     // (a number-grid channel, or a group or page not read yet) — the same
