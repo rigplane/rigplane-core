@@ -45,6 +45,8 @@ async function pressPtt(page: Page, ptt: Locator, notice: Locator): Promise<void
   await page.mouse.down();
   await expect(notice).toBeVisible();
   await expect.poll(async () => (await simState()).ptt_on).toBe(true);
+  // The page itself shows the transmission, so every picture is of one scene.
+  await expect(page.getByTestId('global-tx-indication')).toBeVisible();
   await page.mouse.up();
   await expect.poll(async () => (await simState()).ptt_on).toBe(false);
 }
