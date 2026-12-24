@@ -146,7 +146,7 @@ pythonpath = ["."]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short -m 'not slow and not benchmark'"
+addopts = "-n 4 -v --tb=short -m 'not slow and not benchmark'"
 
 [tool.ruff]
 target-version = "py311"
