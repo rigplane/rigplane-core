@@ -487,7 +487,7 @@
   }
 
   .eibi-close-btn:hover {
-    color: #ff4444;
+    color: var(--v2-text-danger);
     border-color: rgba(255, 68, 68, 0.3);
   }
 

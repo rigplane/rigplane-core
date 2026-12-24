@@ -1216,7 +1216,7 @@
     background: rgba(192, 132, 252, 0.1);
     border: 1px solid rgba(192, 132, 252, 0.3);
     border-radius: 4px;
-    color: #C084FC;
+    color: var(--v2-text-violet);
     cursor: pointer;
     text-align: left;
   }

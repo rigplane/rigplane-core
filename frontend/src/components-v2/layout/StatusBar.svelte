@@ -933,7 +933,7 @@
     border-bottom: 1px solid rgba(192, 132, 252, 0.2);
     font-size: 13px;
     font-weight: 600;
-    color: #C084FC;
+    color: var(--v2-text-violet);
   }
 
   .np-close {
@@ -946,7 +946,7 @@
   }
 
   .np-close:hover {
-    color: #ff4444;
+    color: var(--v2-text-danger);
   }
 
   .np-source {

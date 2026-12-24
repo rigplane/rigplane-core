@@ -51,6 +51,9 @@
   --v2-text-subdued: #54666c;
   --v2-text-subtle: #8a9a9e;
   --v2-text-amber: var(--v2-meter-source-power-text);
+  --v2-text-violet: #4a4f9c;
+  --v2-text-danger: var(--v2-meter-tx-text);
+  --v2-text-lcd-amber: var(--v2-meter-source-power-text);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
