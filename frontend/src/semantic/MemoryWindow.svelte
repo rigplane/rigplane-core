@@ -47,8 +47,9 @@
      */
     canStore?: boolean;
     /**
-     * MOR-6205: the `memory_clear` tag. Clear a channel — without it (the
-     * IC-905) no Clear button is offered.
+     * MOR-6205: the `memory_clear` tag. Clear a channel — without it (a
+     * profile with the legacy clear form) the Clear buttons stay in place,
+     * disabled with the Clear-unavailable reason.
      */
     canClear?: boolean;
     /**
@@ -448,11 +449,24 @@
   let showStore = $derived(
     place === 'radio' && radio !== null && radio.canStore === true && radio.onStore !== undefined,
   );
+  // The Clear buttons keep their places when the radio can Store but not
+  // Clear (a profile with the legacy clear form) — disabled with the
+  // Clear-unavailable reason, never silently gone. Capabilities only, never
+  // a model name. A radio with neither Store nor Clear shows none.
   let showClearPicker = $derived(
-    place === 'radio' && radio !== null && numberGrid && radio.canClear === true && radio.onClear !== undefined,
+    place === 'radio' && radio !== null && numberGrid && radio.onClear !== undefined
+      && (radio.canClear === true || radio.canStore === true),
   );
   let showClearRow = $derived(
-    place === 'radio' && radio !== null && !numberGrid && radio.canClear === true && radio.onClear !== undefined,
+    place === 'radio' && radio !== null && !numberGrid && radio.onClear !== undefined
+      && (radio.canClear === true || radio.canStore === true),
+  );
+  let clearUnsupported = $derived(
+    place === 'radio' && radio !== null && radio.canStore === true && radio.canClear !== true,
+  );
+  /** While the radio is unavailable, the unavailable reason keeps priority. */
+  let clearDisabledReason = $derived(
+    radioDisabledReason ?? (clearUnsupported ? t('core.memory.window.clearUnavailable') : undefined),
   );
   /** The channel range the Store picker lists: the book's span on a
    *  readable radio, the profile bounds on the number grid; null while the
@@ -708,7 +722,7 @@
   }
 
   function openClearRow(row: MemoryRow): void {
-    if (!showClearRow || radioDisabledReason) return;
+    if (!showClearRow || radioDisabledReason || clearUnsupported) return;
     clearDialog = {
       group: row.group,
       channel: row.channel,
@@ -723,7 +737,7 @@
   }
 
   function openClearPicker(): void {
-    if (!showClearPicker || radioDisabledReason || storeSpan === null) return;
+    if (!showClearPicker || radioDisabledReason || clearUnsupported || storeSpan === null) return;
     clearDialog = {
       group: null,
       channel: suggestedChannel(null, storeSpan),
@@ -748,7 +762,7 @@
   async function confirmClearDialog(): Promise<void> {
     const dialog = clearDialog;
     const send = radio?.onClear;
-    if (dialog === null || send === undefined || radioDisabledReason) return;
+    if (dialog === null || send === undefined || radioDisabledReason || clearUnsupported) return;
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
@@ -1049,8 +1063,8 @@
       <div class="mw-write">
         <UiButton
           testid="mw-clear-open"
-          disabled={radioDisabledReason !== undefined}
-          title={radioDisabledReason}
+          disabled={clearDisabledReason !== undefined}
+          title={clearDisabledReason}
           haspopupDialog
           expanded={clearDialog !== null}
           onclick={openClearPicker}
@@ -1194,7 +1208,7 @@
               onRename={place === 'local' ? openRenameDialog : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
               onClear={showClearRow ? openClearRow : undefined}
-              clearDisabledReason={showClearRow ? radioDisabledReason : undefined}
+              clearDisabledReason={showClearRow ? clearDisabledReason : undefined}
             />
           {/if}
           {#if book?.status === 'error'}

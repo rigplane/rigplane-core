@@ -418,6 +418,7 @@
   "core.memory.window.clearStillStored": "{slot} is still stored — the radio did not clear it.",
   "core.memory.window.clearTimedOut": "The radio did not answer in time. It is not known whether {slot} was cleared.",
   "core.memory.window.clearTitle": "Clear channel",
+  "core.memory.window.clearUnavailable": "Not available on this radio yet",
   "core.memory.window.column.frequency": "Frequency, MHz",
   "core.memory.window.column.group": "Group",
   "core.memory.window.column.mode": "Mode",

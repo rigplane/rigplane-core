@@ -1309,6 +1309,75 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid^="mw-clear-radio/"]')).toBeNull();
   });
 
+  it('a radio that can Store but not Clear keeps the row Clear buttons disabled with the reason', async () => {
+    const onClear = vi.fn();
+    const radio = radioOf({
+      canStore: true,
+      canClear: false,
+      onStore: vi.fn(async () => storeResult(1)),
+      onClear,
+    });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    const reason = 'Not available on this radio yet';
+    // Stored and unreadable rows alike keep their trash button in place.
+    for (const key of ['mw-clear-radio/0/0', 'mw-clear-radio/0/2']) {
+      const button = root.querySelector(`[data-testid="${key}"]`) as HTMLButtonElement;
+      expect(button).not.toBeNull();
+      expect(button.getAttribute('aria-disabled')).toBe('true');
+      expect(button.title).toBe(reason);
+      button.click();
+      flushSync();
+    }
+    expect(onClear).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-clear-ask"]')).toBeNull();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+  });
+
+  it('a number-grid radio that can Store but not Clear keeps Clear disabled with the reason', () => {
+    const onClear = vi.fn();
+    const radio = radioOf({
+      readable: false,
+      numberSelect: { first: 1, last: 3 },
+      canStore: true,
+      canClear: false,
+      onStore: vi.fn(async () => ({
+        outcome: 'sent' as const, group: null, channel: 2,
+        entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
+      })),
+      onClear,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    const button = root.querySelector('[data-testid="mw-clear-open"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.title).toBe('Not available on this radio yet');
+    button.click();
+    flushSync();
+    expect(onClear).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-clear-ask"]')).toBeNull();
+  });
+
+  it('a lost connection keeps priority over the Clear-unavailable reason', async () => {
+    const radio = radioOf({
+      canStore: true,
+      canClear: false,
+      onStore: vi.fn(async () => storeResult(1)),
+      onClear: vi.fn(),
+      live: false,
+    });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    const button = root.querySelector('[data-testid="mw-clear-radio/0/0"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.title).toContain('connection was lost');
+    expect(button.title).not.toContain('Not available on this radio yet');
+  });
+
   it('the Store picker never offers a stored or unreadable slot as free, and suggests an empty one', async () => {
     const radio = writeRadio();
     const root = render({ radio, vfo: VFO });

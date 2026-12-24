@@ -445,6 +445,7 @@
   "core.memory.window.clearStillStored": "{slot}は残っています — クリアされませんでした。",
   "core.memory.window.clearTimedOut": "無線機から時間内に応答がありませんでした。{slot}が消去されたかどうかは分かりません。",
   "core.memory.window.clearTitle": "チャンネルをクリア",
+  "core.memory.window.clearUnavailable": "この無線機ではまだ使えません",
   "core.memory.window.column.frequency": "周波数, MHz",
   "core.memory.window.column.group": "グループ",
   "core.memory.window.column.mode": "モード",

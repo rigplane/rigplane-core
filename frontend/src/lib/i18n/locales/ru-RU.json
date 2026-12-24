@@ -418,6 +418,7 @@
   "core.memory.window.clearStillStored": "{slot}: канал всё ещё занят — радио не очистило его.",
   "core.memory.window.clearTimedOut": "Радио не ответило вовремя. Неизвестно, был ли очищен канал {slot}.",
   "core.memory.window.clearTitle": "Очистить канал",
+  "core.memory.window.clearUnavailable": "Пока недоступно на этом радио",
   "core.memory.window.column.frequency": "Частота, МГц",
   "core.memory.window.column.group": "Группа",
   "core.memory.window.column.mode": "Режим",
