@@ -745,6 +745,13 @@
     }
     storeProbing = false;
     if (storeDialog !== dialog) return; // closed or re-picked while the read ran
+    if (storeAuthorityReason !== undefined) {
+      // MOR-6318: the radio dropped while the read ran — say why nothing was
+      // sent instead of asking a question the transport would refuse later.
+      storeDialog = null;
+      writeNotice = storeAuthorityReason;
+      return;
+    }
     if (!failed && probed !== null) {
       const status = slotStatus(probed);
       if (status === 'empty') {

@@ -1854,6 +1854,32 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(onStore).toHaveBeenCalledTimes(1);
   });
 
+  it('sends and asks nothing when the radio dropped while the probe ran (MOR-6318)', async () => {
+    let answer!: (entry: null) => void;
+    const onStore = vi.fn(async () => storeResult(1));
+    const radio = writeRadio({
+      onStore, onProbeSlot: () => new Promise<null>((resolve) => { answer = resolve; }),
+    });
+    const props = proxy({ radio, vfo: VFO, local: { onTune: vi.fn() }, onClose: vi.fn() });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    mounted.push(() => { unmount(component); target.remove(); });
+    flushSync();
+    await ready(radio.book);
+    (target.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (target.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    props.radio = { ...radio, live: false };
+    flushSync();
+    answer(null);
+    await settle();
+    expect(onStore).not.toHaveBeenCalled();
+    expect(target.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(target.querySelector('[data-testid="mw-write-notice"]')?.textContent)
+      .toBe('The connection was lost — the list is view only.');
+  });
+
   it('an unread group on a readable radio is probed before the write', async () => {
     // Group 1's page never arrives: the book knows group 0 and the spans,
     // but group 1 stays unread — the slot the dialog names for it.
