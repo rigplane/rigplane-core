@@ -2824,11 +2824,13 @@
 
   /* MOR-6431: on the narrow landscape phones the bar wraps and reaches
      down to the middle of this area; the transmit sentence stands in the
-     lower part there, like the messages above. */
+     lower part there, like the messages above, and starts right of the TX
+     badge (AppGlobalHost: 8 px from the edge, ~57 px wide). */
   @media (max-width: 800px) {
     :global(.m-landscape) .scope-tx-overlay {
       align-items: flex-end;
       padding-bottom: 6px;
+      padding-left: 72px;
     }
   }
 
