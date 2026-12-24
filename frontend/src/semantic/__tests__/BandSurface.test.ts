@@ -916,7 +916,10 @@ describe('frequency entry validates against tuneMinHz/tuneMaxHz (carry-forward 5
   // this range and the smart-unit heuristic falls through to the Hz path
   // unambiguously. That keeps this block a pin on the Hz BOUNDARY check
   // itself, not on unit selection (MOR-1462 owns that, in its own block).
-  const BOUNDS = { tuneMinHz: 14000000, tuneMaxHz: 14350000 } as const;
+  const BOUNDS = {
+    tuneMinHz: 14000000, tuneMaxHz: 14350000,
+    tuneRanges: [{ startHz: 14000000, endHz: 14350000 }],
+  };
 
   it.each([
     ['one hertz below the minimum', 13999999, false],
