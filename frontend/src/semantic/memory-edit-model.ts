@@ -3,6 +3,7 @@
  * stored entry, and back to the changed fields only. What the server's record
  * can hold is the server's to decide; this checks what can be read as a value.
  */
+import { parseDecimal } from '../lib/decimal-input';
 import type { MemoryEditDto } from '../lib/types/memory-change';
 import type { MemoryEntryDto } from '../lib/types/memory-list';
 import { formatFrequencyText } from './memory-window-model';
@@ -29,15 +30,14 @@ export type DraftResult =
 
 /** `145.250 000`, `145,25` and `145.25` are MHz; null when it is not a number. */
 export function parseMhz(text: string): number | null {
-  const compact = text.replace(/\s/g, '').replace(',', '.');
-  if (!/^\d{1,5}(\.\d{0,6})?$/.test(compact)) return null;
-  const hz = Math.round(Number(compact) * 1_000_000);
-  return hz > 0 ? hz : null;
+  const hz = parseDecimal(text.replace(/\s/g, ''), 6, true);
+  return hz !== null && hz > 0 && hz < 100_000_000_000 ? hz : null;
 }
 
-function parseScaled(text: string, scale: number, pattern: RegExp): number | null {
-  const compact = text.trim().replace(',', '.');
-  return pattern.test(compact) ? Math.round(Number(compact) * scale) : null;
+/** A value with one decimal, in tenths and inside its limits. */
+function parseTenths(text: string, min: number, max: number): number | null {
+  const tenths = parseDecimal(text.trim(), 1, true);
+  return tenths !== null && tenths >= min && tenths <= max ? tenths : null;
 }
 
 function storedTone(entry: MemoryEntryDto): number | null {
@@ -80,15 +80,16 @@ export function editFromDraft(entry: MemoryEntryDto, draft: MemoryDraft): DraftR
   if (changed('dataMode')) edit.dataMode = draft.dataMode;
   if (changed('duplex')) edit.duplex = draft.duplex as MemoryEditDto['duplex'];
   if (changed('offsetKhz')) {
-    const hz = parseScaled(draft.offsetKhz, 1000, /^\d{1,5}(\.\d)?$/);
-    if (hz === null) return { ok: false, field: 'offsetKhz' };
-    edit.offsetHz = hz;
+    const tenths = parseTenths(draft.offsetKhz, 0, 999_999);
+    if (tenths === null) return { ok: false, field: 'offsetKhz' };
+    edit.offsetHz = tenths * 100;
   }
   if (changed('toneMode')) edit.toneMode = draft.toneMode;
   if (draft.toneMode === 'tone' || draft.toneMode === 'tsql') {
     // One box, two stored values: the box belongs to the chosen tone mode.
-    const centiHz = parseScaled(draft.toneHz, 100, /^\d{2,3}(\.\d)?$/);
-    if (centiHz === null) return { ok: false, field: 'toneHz' };
+    const tenths = parseTenths(draft.toneHz, 100, 9_999);
+    if (tenths === null) return { ok: false, field: 'toneHz' };
+    const centiHz = tenths * 10;
     const stored = draft.toneMode === 'tsql' ? entry.tsqlCentiHz : entry.toneCentiHz;
     if (centiHz !== stored) {
       if (draft.toneMode === 'tsql') edit.tsqlCentiHz = centiHz;
