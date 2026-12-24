@@ -1533,9 +1533,10 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
     assert queue2.items[-1].unit == "raw_255"
 
 
-@pytest.mark.asyncio
 @virtual_clock
-async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
+async def test_enqueue_set_rf_power_refused_without_daemon_set_listing(
+    clock: VirtualClock,
+) -> None:
     """``set_rf_power`` is refused at admission when the set level is unlisted.
 
     MOR-6177: the ``PowerControlCapable`` structural check passes for an
