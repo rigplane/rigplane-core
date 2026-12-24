@@ -815,11 +815,7 @@ def browser_tx_audio_facts(radio: "Radio | None") -> BrowserTxAudioFacts:
             (audio_route.TxAudioSource.ACC, audio_route.DataModePolicy.LEGACY),
         }:
             return unavailable
-        required = (
-            audio_route.rigctld_wsjtx_policy(route)[1]
-            if CAP_MOD_INPUT_ROUTING in caps
-            else None
-        )
+        required = route.lan_mod_input_source if CAP_MOD_INPUT_ROUTING in caps else None
         if required is not None and (
             source is not audio_route.TxAudioSource.LAN
             or not isinstance(required, int)

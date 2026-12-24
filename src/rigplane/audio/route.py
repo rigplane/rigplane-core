@@ -95,6 +95,9 @@ class AudioRoute:
     rx_audio_source: RxAudioSource
     data_mode_policy: DataModePolicy
     bridge_required: bool
+    #: The profile's MOD-input value that puts network sound on the air;
+    #: ``None`` off LAN and when the profile declares none.
+    lan_mod_input_source: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,18 @@ def profile_data_mode_count(radio: "Radio") -> int:
     profile = getattr(radio, "profile", None)
     count = getattr(profile, "data_mode_count", 1)
     return count if isinstance(count, int) and count > 0 else 1
+
+
+def mod_input_source_named(profile: object, name: str) -> int | None:
+    """The value the profile's ``[data_mode].inputs`` gives the input *name*.
+
+    The numbers differ per radio (LAN is 5 on the IC-7610, 3 on the G7250),
+    so every consumer goes by name.
+    """
+    for value, label in getattr(profile, "data_mode_inputs", None) or ():
+        if label == name:
+            return int(value)
+    return None
 
 
 async def apply_wsjtx_data_mod_input(
@@ -327,6 +342,7 @@ def resolve_audio_route(radio: "Radio") -> AudioRoute:
             rx_audio_source=RxAudioSource.LAN,
             data_mode_policy=data_policy,
             bridge_required=False,
+            lan_mod_input_source=mod_input_source_named(profile, "LAN"),
         )
 
     if (

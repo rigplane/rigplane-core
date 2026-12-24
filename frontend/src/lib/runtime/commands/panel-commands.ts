@@ -32,7 +32,7 @@ import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
-import { modInputCommand, modInputStateKey } from '$lib/radio/mod-input';
+import { modInputCommand, modInputStateKey, requiredLanSource } from '$lib/radio/mod-input';
 import {
   mapIfShiftToPbt, measuredPbtHzToRaw, measuredPbtRawToHz, pbtRangeFromCaps,
   quantizeFilterWidthToRule,
@@ -403,6 +403,28 @@ export function makeAgcHandlers() {
 /* ── Mode Handlers ───────────────────────────────────────────────── */
 
 export function makeModeHandlers() {
+  const onModInputChange = (source: number) => {
+    // MOR-616: route the new source to the active receiver's DATA group
+    // (DATA OFF/1/2/3 MOD, CI-V 0x1A 05 00 0x91-0x94). The command
+    // lifecycle stays separate until canonical readback confirms truth.
+    const receiver = knownActiveReceiver('dataMode');
+    const dataMode = receiver === null ? null : getActiveReceiver()?.dataMode;
+    const state = getRadioState();
+    const caps = getCapabilities();
+    if (
+      !state
+      || !caps
+      || !Array.isArray(caps.dataModeInputs)
+      || !caps.dataModeInputs.some(option => option.value === source)
+      || !Number.isSafeInteger(dataMode)
+      || (dataMode as number) < 0
+      || (dataMode as number) > 3
+      || !Number.isSafeInteger(caps.dataModeCount)
+      || (dataMode as number) > (caps.dataModeCount as number)
+      || !isFieldAvailable(state, modInputStateKey(dataMode as number))
+    ) return;
+    dispatchRadioIntent({ name: modInputCommand(dataMode as number), params: { source } });
+  };
   return {
     onModeChange: (mode: string) => {
       const pending = consumePendingFocus();
@@ -423,27 +445,11 @@ export function makeModeHandlers() {
       if (receiver === null) return;
       dispatchRadioIntent({ name: 'set_data_mode', params: { mode, receiver } });
     },
-    onModInputChange: (source: number) => {
-      // MOR-616: route the new source to the active receiver's DATA group
-      // (DATA OFF/1/2/3 MOD, CI-V 0x1A 05 00 0x91-0x94). The command
-      // lifecycle stays separate until canonical readback confirms truth.
-      const receiver = knownActiveReceiver('dataMode');
-      const dataMode = receiver === null ? null : getActiveReceiver()?.dataMode;
-      const state = getRadioState();
-      const caps = getCapabilities();
-      if (
-        !state
-        || !caps
-        || !Array.isArray(caps.dataModeInputs)
-        || !caps.dataModeInputs.some(option => option.value === source)
-        || !Number.isSafeInteger(dataMode)
-        || (dataMode as number) < 0
-        || (dataMode as number) > 3
-        || !Number.isSafeInteger(caps.dataModeCount)
-        || (dataMode as number) > (caps.dataModeCount as number)
-        || !isFieldAvailable(state, modInputStateKey(dataMode as number))
-      ) return;
-      dispatchRadioIntent({ name: modInputCommand(dataMode as number), params: { source } });
+    onModInputChange,
+    /** The user's own "Set LAN" press; nothing else sends it. */
+    onSetModInputLan: () => {
+      const source = requiredLanSource(getCapabilities());
+      if (source !== null) onModInputChange(source);
     },
   };
 }

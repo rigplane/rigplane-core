@@ -155,7 +155,7 @@ from ..runtime.scope_session import (
 from ..diagnostics.breadcrumbs import add_breadcrumb
 from ..audio.scope_source import AudioFftSource
 from ..radio_state import RadioState
-from ..capabilities import CAP_AUDIO
+from ..capabilities import CAP_AUDIO, CAP_MOD_INPUT_ROUTING
 from ..exceptions import TimeoutError as RigplaneTimeoutError
 from ..audio.session import AudioSession, AudioSessionEvent
 from ..audio.usb_driver import bounded_portaudio_pool
@@ -974,6 +974,25 @@ def _serialize_memory(profile: "RadioProfile") -> dict[str, object]:
         "recall": memory.recall,
     }
     return {"memory": capability}
+
+
+def _serialize_mod_inputs(
+    profile: RadioProfile, caps: Collection[str]
+) -> list[dict[str, object]]:
+    """Publish the profile's MOD inputs, ``[]`` on a link that refuses them.
+
+    A link refuses them when the profile declares ``mod_input_routing`` and
+    lists it under ``[capabilities.transport_gaps]`` for that link (the G7250
+    over USB): a choice there could never be read or set.
+    """
+    if CAP_MOD_INPUT_ROUTING in profile.capabilities and (
+        CAP_MOD_INPUT_ROUTING not in caps
+    ):
+        return []
+    return [
+        {"value": value, "label": label}
+        for value, label in (profile.data_mode_inputs or ())
+    ]
 
 
 def _serialize_choices(
@@ -4952,10 +4971,7 @@ class WebServer:
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                     "dataModeCount": profile.data_mode_count,
                     "dataModeLabels": profile.data_mode_labels,
-                    "dataModeInputs": [
-                        {"value": value, "label": label}
-                        for value, label in (profile.data_mode_inputs or ())
-                    ],
+                    "dataModeInputs": _serialize_mod_inputs(profile, caps),
                     "keyboard": _serialize_keyboard_config(profile),
                     **_serialize_scope_ref_range(profile),
                     **({"controls": profile.controls} if profile.controls else {}),
@@ -5897,10 +5913,7 @@ class WebServer:
                     "dataModeLabels": (
                         profile.data_mode_labels if profile.data_mode_labels else {}
                     ),
-                    "dataModeInputs": [
-                        {"value": value, "label": label}
-                        for value, label in (profile.data_mode_inputs or ())
-                    ],
+                    "dataModeInputs": _serialize_mod_inputs(profile, caps),
                     "keyboard": _serialize_keyboard_config(profile),
                     "antennas": profile.antenna_tx_count,
                     "hasRxAntenna": profile.antenna_has_rx_ant,
