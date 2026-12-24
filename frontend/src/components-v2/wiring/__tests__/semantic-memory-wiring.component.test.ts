@@ -827,3 +827,65 @@ it('a window opened while the radio is already unavailable shows the place with 
   flushSync();
   expect(commands()).toEqual([]);
 });
+
+it('a radio change while unavailable drops the old rows but keeps the notice', async () => {
+  // The defect: with the session connected but the radio unavailable, a
+  // change of caps to another radio was ignored — the window kept the old
+  // radio's name and rows. A changed radio must go through the normal path
+  // with `live: false`, so the old book is reset and nothing of the old
+  // radio stays, while the notice stays on.
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab', capabilities: ['memory_read'],
+  };
+  // The capabilities store keeps the newest provider generation between
+  // cases: state and capabilities must agree or every write is blocked.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
+  renderHosted();
+  const dialog = openMemory();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the stored row');
+  const recallOf = () => dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`);
+  expect(recallOf()?.disabled).toBe(false);
+
+  // The radio drops while the session stays connected: the kept rows stay
+  // visible but turn view-only.
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+
+  // Caps and state move to another radio model with a newer provider
+  // generation while the radio stays unavailable: the old row is gone at
+  // once — the book is reset, not served to the new radio — and the notice
+  // stays.
+  const nextGeneration = Number(getCapabilities()?.providerGeneration ?? 0) + 1;
+  useState(
+    { ...liveState(), providerGeneration: nextGeneration } as ServerState,
+    { ...caps, model: 'IC-7610', providerGeneration: nextGeneration },
+  );
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+  expect(dialog.querySelector(`[data-testid="${testid}"]`)).toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+
+  // The fresh read serves the new radio, still view-only while unavailable.
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the new radio row');
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+});
