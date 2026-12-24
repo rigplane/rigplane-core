@@ -82,7 +82,9 @@ export class ManagedTxController {
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
-  #submitInFlight = false;
+  // MOR-5766: generations of this page's own `transmit_on` attempts with no
+  // answer yet. One flag hid a newer attempt behind an older one's answer.
+  #transmitInFlight = new Set<number>();
   #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
@@ -239,10 +241,10 @@ export class ManagedTxController {
     if (this.#flow === 'ptt' || this.#pttAttempted) this.#holdStopUnconfirmed = true;
     const generation = ++this.#generation;
     const latch = this.#latchGeneration;
-    // A stop sent while this page's own key is still on its way overtakes
-    // that attempt — mark it explicitly, so only an overtaken attempt gets
-    // the late extra stop.
-    if (this.#submitInFlight && this.#latchGeneration !== null) this.#overtakenTransmits.add(this.#latchGeneration);
+    // A stop sent while this page's own keys are still on their way
+    // overtakes every unanswered attempt — mark each one, so only an
+    // overtaken attempt gets the late extra stop.
+    for (const inFlight of this.#transmitInFlight) this.#overtakenTransmits.add(inFlight);
     // The debt moves to this stop, even an automatic one, so an older
     // stop's answer never clears a newer press's debt (MOR-5766).
     if (ownLatch) {
@@ -345,10 +347,20 @@ export class ManagedTxController {
   dropUnsentStart(): void {
     if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
     if (this.#audioPreparation === null) return;
+    // Only THIS start matters: an older attempt still on its way must not
+    // keep a new start alive past a radio outage (MOR-6111). For a hold the
+    // question is whether its own `ptt_on` was sent.
     if (this.#flow === 'transmit') {
-      if (this.#submitInFlight) return;
-    } else if (this.#pttAttempted || this.#submitInFlight) return;
-    this.abandonSession();
+      if (this.#transmitInFlight.has(this.#generation)) return;
+    } else if (this.#pttAttempted) return;
+    // The session stays alive: a late `transmit_on` from before still gets
+    // its stop, so only the unsent start is dropped — never the overtaken
+    // marks or the unconfirmed-stop debts.
+    ++this.#generation;
+    this.#flow = 'idle';
+    this.#onCycle = null;
+    this.#stopAudio();
+    this.invalidate();
     this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
   }
 
@@ -426,13 +438,13 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
-    this.#submitInFlight = true;
+    this.#transmitInFlight.add(generation);
     this.#latchGeneration = generation;
     // The key is sent now — arm the claim for the whole flight.
     this.dependencies.noteKeySent?.();
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
-    finally { this.#submitInFlight = false; }
+    finally { this.#transmitInFlight.delete(generation); }
     // A refusal ends the claim; an unreadable failure keeps it — the radio
     // may still have keyed. A returned 'rejected' is always a refusal; a
     // throw only when the station's own code (or a local one) says so.

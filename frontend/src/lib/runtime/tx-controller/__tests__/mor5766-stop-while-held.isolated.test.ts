@@ -77,6 +77,17 @@ function createRig() {
   let audioOpen = false;
   let audioDiedHandler: (() => void) | null = null;
   const held = new Map<PttOperation | ManagedOperation, Promise<Outcome>>();
+  /** Fourth pass: several answers for one operation, taken in send order. */
+  const queuedAnswers = new Map<PttOperation | ManagedOperation, Promise<Outcome>[]>();
+  const takeQueued = (operation: PttOperation | ManagedOperation): Promise<Outcome> | undefined => {
+    const list = queuedAnswers.get(operation);
+    if (list === undefined || list.length === 0) return undefined;
+    const answer = list.shift()!;
+    if (list.length === 0) queuedAnswers.delete(operation);
+    return answer;
+  };
+  /** Fourth pass: a microphone that stays shut until the test opens it. */
+  let micGate: { promise: Promise<string | null>; resolve: (value: string | null) => void } | null = null;
   const pttCalls: PttOperation[] = [];
   const submitCalls: ManagedOperation[] = [];
   let stopNotices = 0;
@@ -148,6 +159,12 @@ function createRig() {
     isRefusal: (error: unknown) => error instanceof ManagedTransmitError,
     sendPtt: async (operation: PttOperation): Promise<Outcome> => {
       pttCalls.push(operation);
+      const queued = takeQueued(operation);
+      if (queued !== undefined) {
+        const outcome = await queued;
+        if (outcome === 'accepted') applyKey(operation);
+        return outcome;
+      }
       const heldAnswer = held.get(operation);
       if (heldAnswer !== undefined) {
         held.delete(operation);
@@ -160,6 +177,12 @@ function createRig() {
     },
     submit: async (operation: ManagedOperation): Promise<Outcome> => {
       submitCalls.push(operation);
+      const queued = takeQueued(operation);
+      if (queued !== undefined) {
+        const outcome = await queued;
+        if (outcome === 'accepted') applyKey(operation);
+        return outcome;
+      }
       const heldAnswer = held.get(operation);
       if (heldAnswer !== undefined) {
         held.delete(operation);
@@ -178,6 +201,7 @@ function createRig() {
     },
     setTot: async () => {},
     startAudio: async () => {
+      if (micGate !== null) await micGate.promise;
       audioOpen = true;
       return null;
     },
@@ -207,6 +231,23 @@ function createRig() {
     audioDied: () => audioDiedHandler?.(),
     hold: (operation: PttOperation | ManagedOperation, answer: Promise<Outcome>) => {
       held.set(operation, answer);
+    },
+    queue: (operation: PttOperation | ManagedOperation, ...answers: Promise<Outcome>[]) => {
+      const list = queuedAnswers.get(operation) ?? [];
+      list.push(...answers);
+      queuedAnswers.set(operation, list);
+    },
+    holdMic: () => {
+      if (micGate !== null) return;
+      let resolve!: (value: string | null) => void;
+      const promise = new Promise<string | null>((res) => {
+        resolve = res;
+      });
+      micGate = { promise, resolve };
+    },
+    releaseMic: () => {
+      micGate?.resolve(null);
+      micGate = null;
     },
     failReads: (value: boolean) => {
       failReads = value;
@@ -903,5 +944,195 @@ describe('MOR-5766.5 an unanswered stop still feeds the failed line, once', () =
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(rig.notices()).toBe(1);
+  });
+});
+
+describe('MOR-5766 fourth pass: two overlapping transmit_on hide each other', () => {
+  it('a. the first answer arms the debt, the second late answer sends the stop', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    const key2 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise, key2.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on']);
+
+    await rig.controller.forceOff();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on']);
+
+    key1.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on']);
+
+    await rig.controller.forceOff();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off']);
+
+    key2.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(
+      ['transmit_on', 'force_off', 'transmit_on', 'force_off', 'force_off'],
+    );
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+  });
+
+  it('b. the same answered the other way round: each answer still stops once', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    const key2 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise, key2.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on']);
+
+    key2.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on']);
+
+    await rig.controller.forceOff();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off']);
+
+    key1.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(
+      ['transmit_on', 'force_off', 'transmit_on', 'force_off', 'force_off'],
+    );
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+  });
+
+  it('c. three attempts answered in reverse order each get their stop', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    const key2 = deferred<Outcome>();
+    const key3 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise, key2.promise, key3.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+
+    rig.controller.transmitOn();
+    await flush();
+    key1.resolve('accepted');
+    await flush();
+    await rig.controller.forceOff();
+
+    rig.controller.transmitOn();
+    await flush();
+    key2.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(
+      ['transmit_on', 'force_off', 'transmit_on', 'force_off', 'transmit_on'],
+    );
+
+    await rig.controller.forceOff();
+    key3.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(
+      ['transmit_on', 'force_off', 'transmit_on', 'force_off', 'transmit_on', 'force_off', 'force_off'],
+    );
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+  });
+
+  it('d. a refused second key sends no extra stop', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    const key2 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise, key2.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+
+    rig.controller.transmitOn();
+    await flush();
+    key1.resolve('accepted');
+    await flush();
+    await rig.controller.forceOff();
+
+    key2.reject(new ManagedTransmitError('radio_refused', 403));
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off']);
+    expect(rig.isKeyClaimed()).toBe(false);
+    expect(rig.notices()).toBe(0);
+  });
+
+  it('e. a latch waiting for the microphone is dropped while the older key is in flight', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    rig.holdMic();
+    rig.controller.transmitOn();
+    await flush();
+    rig.controller.dropUnsentStart();
+    expect(rig.refusals()).toBe(1);
+
+    rig.releaseMic();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    key1.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+  });
+
+  it('f. a hold waiting for the microphone is dropped while the older key is in flight', async () => {
+    const rig = createRig();
+    const key1 = deferred<Outcome>();
+    rig.queue('transmit_on', key1.promise);
+
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    rig.holdMic();
+    rig.controller.pttOn();
+    await flush();
+    rig.controller.dropUnsentStart();
+    expect(rig.refusals()).toBe(1);
+
+    rig.releaseMic();
+    await flush();
+    expect(rig.pttCalls).toEqual([]);
+
+    key1.resolve('accepted');
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+  });
+
+  it('g. normal: one transmit_on and one force_off', async () => {
+    const rig = createRig();
+    rig.controller.transmitOn();
+    await flush();
+    await rig.controller.forceOff();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.notices()).toBe(0);
   });
 });
