@@ -1153,6 +1153,13 @@ async def test_stalled_sender_bounded_outbox() -> None:
     clock = FakeClock()
     handler = FakeHandler(replies={"echo": CommandOutcome(to_sender=["echo:1;"])})
     server = make_server(handler, clock)
+    original = handler.on_disconnect
+
+    async def late_return():
+        await original()
+        await asyncio.sleep(0.2)
+
+    handler.on_disconnect = late_return
     writer_a = FakeWriter()
     writer_a.block_drain()
     session_a, _writer, reader_a = await open_session(server, handler, writer_a)
@@ -2069,6 +2076,13 @@ async def test_overflowed_sender_observers_still_updated() -> None:
         }
     )
     server = make_server(handler, clock)
+    original = handler.on_disconnect
+
+    async def late_return():
+        await original()
+        await asyncio.sleep(0.2)
+
+    handler.on_disconnect = late_return
     writer_a = FakeWriter()
     writer_a.block_drain()
     session_a, writer_a2, reader_a = await open_session(server, handler, writer_a)
