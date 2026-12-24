@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
-import { THEMES } from '../theme-switcher';
+import { getAvailableThemes } from '../theme-switcher';
 
 // MOR-6436: words that were nearly unreadable in the light themes. Every colour
 // is read from the rule that paints it, so a component that switches to an
@@ -85,7 +85,7 @@ const base = {
 const themes = readdirSync(join(THEME_DIR, 'themes')).filter((f) => f.endsWith('.css')).map((file) => {
   const id = file.replace(/\.css$/, '');
   const own = tokensOf(readFileSync(join(THEME_DIR, 'themes', file), 'utf8'));
-  return { id, own, tokens: { ...base, ...own }, light: THEMES.find((t) => t.id === id)?.category === 'light' };
+  return { id, own, tokens: { ...base, ...own }, light: getAvailableThemes().find((t) => t.id === id)?.category === 'light' };
 });
 const all = [{ id: ':root', own: {} as Tokens, tokens: base as Tokens, light: false }, ...themes];
 const light = all.filter((t) => t.light);
