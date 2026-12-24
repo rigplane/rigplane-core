@@ -179,6 +179,8 @@
     groupFilter = 'all';
     query = '';
     // A pending write belongs to the old identity.
+    pendingWrite = null;
+    failedNotice = null;
     storeDialog = null;
     retrySlot = null;
     clearDialog = null;
@@ -188,19 +190,32 @@
 
   // MOR-6205: the wiring's identity is finer than the layout above (it
   // carries the provider generation and control-session epoch it resets the
-  // book on). A change closes the pending Store and Clear dialogs with the
-  // verdict: the book they picked from is gone, and they must never act on
-  // the new radio.
+  // book on). A change closes the pending Store and Clear dialogs: the book
+  // they picked from is gone, and they must never act on the new radio. A
+  // plain reconnect of the same radio changes the key too, so what became of
+  // a write already sent stays on screen: the verdict of a failed one, or
+  // that the result of one still in flight is not known.
   let lastRadioKey = untrack(() => radioKey);
   $effect(() => {
     const key = radioKey;
     if (key === lastRadioKey) return;
     lastRadioKey = key;
     storeDialog = null;
-    retrySlot = null;
     clearDialog = null;
-    writeNotice = null;
     tuneNotice = null;
+    untrack(() => {
+      const failureShown = failedNotice !== null && writeNotice === failedNotice;
+      if (pendingWrite !== null && !failureShown) {
+        const { action, slot, group, channel } = pendingWrite;
+        showFailure(t(action === 'store'
+          ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot }));
+        retrySlot = action === 'store' ? { group, channel } : null;
+      } else if (!failureShown) {
+        writeNotice = null;
+        retrySlot = null;
+      }
+      pendingWrite = null;
+    });
   });
 
   // The local catalogue lives in the browser under the shared storage key;
@@ -656,6 +671,15 @@
   /** The last write's plain-words outcome (working, then the verdict). */
   let writeNotice = $state<string | null>(null);
   let writeSequence = 0;
+  /** The Store or Clear sent on this connection whose result is not in yet. */
+  let pendingWrite: { action: 'store' | 'clear'; slot: string; group: number | null; channel: number } | null = null;
+  /** The notice of a write that did not land; compared with the shown one. */
+  let failedNotice: string | null = null;
+
+  function showFailure(text: string): void {
+    failedNotice = text;
+    writeNotice = text;
+  }
   /**
    * MOR-6205: the slot of a Store that did not land. The next Store dialog
    * opens on it, so the operator does not pick the group and channel again.
@@ -946,6 +970,7 @@
         && (!timedOut || failure.code === 'command_timeout'));
     releaseFailureClaim = release;
     const sequence = ++writeSequence;
+    pendingWrite = { action, slot, group, channel };
     const key = radioKey;
     const identity = radioIdentity;
     const current = () => sequence === writeSequence && key === radioKey && identity === radioIdentity;
@@ -965,6 +990,7 @@
         }
       }
     } finally {
+      if (sequence === writeSequence) pendingWrite = null;
       release();
     }
   }
@@ -1029,25 +1055,26 @@
       }
     }
     const landed = entry !== null ? slotLabel(entry.group, entry.channel) : slot;
+    failedNotice = null;
     switch (result.outcome) {
       case 'stored': writeNotice = t('core.memory.window.storeOk', { slot: landed }); break;
-      case 'not-stored': writeNotice = t('core.memory.window.storeNotStored', { slot }); break;
+      case 'not-stored': showFailure(t('core.memory.window.storeNotStored', { slot })); break;
       case 'mismatch':
-        writeNotice = t('core.memory.window.storeMismatch', {
+        showFailure(t('core.memory.window.storeMismatch', {
           slot,
           frequency: entry?.frequencyHz != null ? formatFrequencyText(entry.frequencyHz) : '',
           mode: entry?.mode ?? '',
-        });
+        }));
         break;
       case 'cleared': writeNotice = t('core.memory.window.clearOk', { slot: landed }); break;
-      case 'still-stored': writeNotice = t('core.memory.window.clearStillStored', { slot }); break;
-      case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
+      case 'still-stored': showFailure(t('core.memory.window.clearStillStored', { slot })); break;
+      case 'unread': showFailure(t('core.memory.window.readBackFailed', { slot })); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused':
-        writeNotice = refusalText(result, slot, action);
+        showFailure(refusalText(result, slot, action));
         break;
       case 'timed-out':
-        writeNotice = t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot });
+        showFailure(t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot }));
         break;
     }
   }

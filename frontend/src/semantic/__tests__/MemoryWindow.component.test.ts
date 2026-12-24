@@ -2312,6 +2312,78 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(document.activeElement).toBe(root.querySelector('[data-testid="mw-clear-cancel"]'));
   });
 
+  /** A window whose radio key can change, with Store or Clear already sent. */
+  async function sentThen(action: 'store' | 'clear', overrides: Partial<MemoryWindowRadio>) {
+    const radio = writeRadio(overrides);
+    const props = proxy({
+      radio, local: { onTune: vi.fn(() => true) }, vfo: VFO, onClose: vi.fn(), radioKey: 'epoch-1',
+    });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    flushSync();
+    mounted.push(() => { unmount(component); target.remove(); });
+    await ready(radio.book);
+    const press = (testid: string) => {
+      (target.querySelector(`[data-testid="${testid}"]`) as HTMLElement).click();
+      flushSync();
+    };
+    press(action === 'store' ? 'mw-store' : 'mw-clear-radio/0/0');
+    press(action === 'store' ? 'mw-store-go' : 'mw-clear-go');
+    await settle();
+    const notice = () => target.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim() ?? null;
+    return { props, target, press, notice, reconnect: (key: string) => { props.radioKey = key; flushSync(); } };
+  }
+  const notReady = {
+    outcome: 'refused' as const, entry: null, frequencyHz: null, mode: null, message: 'session closed',
+  };
+
+  it.each([
+    ['store', 'Group 0 · 01 was stored.'],
+    ['clear', 'Group 0 · 00 was cleared.'],
+  ] as const)('a reconnect with a %s in flight says the result is not known', async (action, ending) => {
+    let answer: (result: never) => void = () => {};
+    const pending = () => new Promise<never>((resolve) => { answer = resolve; });
+    const view = await sentThen(action, { onStore: pending, onClear: pending });
+    view.reconnect('epoch-2');
+    const unknown = `The radio did not answer in time. It is not known whether ${ending}`;
+    expect(view.notice()).toBe(unknown);
+    // The late answer belongs to the old connection; a second reconnect changes nothing.
+    answer({ ...notReady, group: 0, channel: 1 } as never);
+    await settle();
+    view.reconnect('epoch-3');
+    expect(view.notice()).toBe(unknown);
+  });
+
+  it('a reconnect keeps the verdict of a failed Store and the chosen slot', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const view = await sentThen('store', { onStore: async ({ group, channel }) => ({ ...notReady, group, channel }) });
+    warn.mockRestore();
+    const verdict = 'The radio is not ready. Check Group 0 · 01, then try again in a moment.';
+    expect(view.notice()).toBe(verdict);
+    view.reconnect('epoch-2');
+    expect(view.notice()).toBe(verdict);
+    // The next dialog replaces the verdict and opens on the same slot.
+    view.press('mw-store');
+    expect(view.notice()).toBeNull();
+    expect((view.target.querySelector('[data-testid="mw-store-channel"]') as HTMLSelectElement).value).toBe('1');
+  });
+
+  it('a reconnect drops the notice of a Store that worked', async () => {
+    const view = await sentThen('store', {});
+    expect(view.notice()).toContain('Stored in');
+    view.reconnect('epoch-2');
+    expect(view.notice()).toBeNull();
+  });
+
+  it('another radio drops the pending write and its notice', async () => {
+    const view = await sentThen('store', { onStore: () => new Promise<never>(() => {}) });
+    view.props.radio = writeRadio({ name: 'IC-9700' });
+    view.props.radioKey = 'other';
+    flushSync();
+    expect(view.notice()).toBeNull();
+  });
+
   it('a wiring radio-key change closes the pending Store and Clear dialogs', async () => {
     const radio = writeRadio();
     const props = proxy({
