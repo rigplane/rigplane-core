@@ -2135,7 +2135,7 @@ class TestStartupBusyHoldBudget:
         lifecycle busy cooldown, no hold signal — the
         release-and-fresh-login path is automatic-reconnect-only.
         """
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         radio._has_connected_once = True
         radio._session_lifecycle._connected_once = True
         mt = ConnectMockTransport()
@@ -2204,7 +2204,7 @@ class TestSoftReconnectFullConnectBusy:
 
         from rigplane.web.handlers.control import ControlHandler
 
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         clock = _VirtualMonotonic()
@@ -2306,7 +2306,7 @@ class TestSoftReconnectControlGate:
 
     @pytest.mark.asyncio
     async def test_noop_requires_live_control_session(self) -> None:
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         clock = _VirtualMonotonic()
