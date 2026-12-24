@@ -33,6 +33,34 @@ describe('changing an "In RigPlane" channel', () => {
     expect(onStored).toHaveBeenCalledTimes(2);
   });
 
+  it('channels saved by an earlier version survive an edit and its undo unchanged', async () => {
+    // The stored text as today's app writes it, plus what must not get lost:
+    // a field this version does not know and two damaged entries.
+    const stored = '{"1":{"freq":145250000,"mode":"FM","name":"Pine Ridge","note":"kept"},'
+      + '"2":{"freq":7074000,"mode":"USB","name":"FT8"},"5":null,"9":{"freq":"14.074","mode":"USB","name":"Bad"}}';
+    localStorage.setItem(MEMORY_STORAGE_KEY, stored);
+    const send = localChangeSender(() => {});
+
+    const changed = await send(editName('New'));
+    expect(changed.outcome).toBe('done');
+    expect(localStorage.getItem(MEMORY_STORAGE_KEY)).toBe(stored.replace('Pine Ridge', 'New'));
+
+    const undone = await send({
+      group: 0, channel: 1, expected: changed.revision!, action: 'restore', revision: changed.keptRevision!,
+    });
+    expect(undone.outcome).toBe('done');
+    expect(localStorage.getItem(MEMORY_STORAGE_KEY)).toBe(stored);
+  });
+
+  it('never writes to a number without a usable channel', async () => {
+    const before = localStorage.getItem(MEMORY_STORAGE_KEY);
+    const answer = await localChangeSender(() => {})({
+      group: 0, channel: 7, expected: 'empty', action: 'edit', edit: { name: 'X' },
+    });
+    expect(answer.outcome).toBe('refused');
+    expect(localStorage.getItem(MEMORY_STORAGE_KEY)).toBe(before);
+  });
+
   it('undo refuses when another tab has changed the channel since', async () => {
     const send = localChangeSender(() => {});
     const changed = await send(editName('Mine'));
