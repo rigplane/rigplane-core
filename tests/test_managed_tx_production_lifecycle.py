@@ -97,6 +97,7 @@ async def test_full_reconnect_retires_then_services_pending_off_debt(tmp_path) -
     store.begin_provider_generation()
     first_transport, second_transport = object(), object()
     radio = object.__new__(CoreRadio)
+    radio._reconnect_task = None
     radio._civ_runtime = CivRuntime(radio)
     radio._managed_tx_composition = composition
     radio._managed_tx_arm_lock = asyncio.Lock()
