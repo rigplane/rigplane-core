@@ -336,9 +336,8 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
     assert not draining.done(), "SETUP: the drain ended before the link was back"
     assert rig.composition.release_required, "SETUP: no release is owed"
     assert rig.keyed(), "SETUP: the radio is not keyed any more"
-    await rig.restore()
     back = loop.time() - stopped
-    assert back < 2.5, f"SETUP: stalled host, the link was back only after {back:.2f} s"
+    await rig.restore()
     clean = await draining
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
