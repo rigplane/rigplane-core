@@ -3003,7 +3003,9 @@ class YaesuCatRadio:
         ``self._state`` mirror, which the observation adapter does not
         write and which can therefore be stale (the MOR-507 rule for the
         filter-width mode). The one resolver serves the poll, ``get`` and
-        ``set``; a caller never chooses the group.
+        ``set``; a caller never chooses the group. The caller holds
+        ``_mode_lock`` across this read and its own ``PA`` exchange, so a
+        retune from another client cannot land between them (MOR-6284).
 
         Raises:
             CommandError: No declared group covers the tuned frequency.
@@ -3032,8 +3034,9 @@ class YaesuCatRadio:
         if not self.profile.pre_band_groups:
             result = await self._query("get_preamp")
             return int(result["value"])
-        band_group = await self._preamp_band_group(receiver)
-        result = await self._query("get_preamp", band=band_group.group)
+        async with self._mode_lock:
+            band_group = await self._preamp_band_group(receiver)
+            result = await self._query("get_preamp", band=band_group.group)
         if result["band"] != str(band_group.group):
             raise CatReplyValidationError(
                 "preamp band group mismatch: requested "
@@ -3074,8 +3077,10 @@ class YaesuCatRadio:
                 f"Preamp level must be one of {sorted(pre_values)} for "
                 f"{self._config.model!r}, got {level}"
             )
-        band = 0
-        if self.profile.pre_band_groups:
+        if not self.profile.pre_band_groups:
+            await self._write("set_preamp", band="0", value=str(level))
+            return
+        async with self._mode_lock:
             band_group = await self._preamp_band_group(receiver)
             if level not in band_group.values:
                 raise CommandError(
@@ -3084,8 +3089,9 @@ class YaesuCatRadio:
                     f"{band_group.group} ({band_group.min_hz}-"
                     f"{band_group.max_hz} Hz), got {level}"
                 )
-            band = band_group.group
-        await self._write("set_preamp", band=str(band), value=str(level))
+            await self._write(
+                "set_preamp", band=str(band_group.group), value=str(level)
+            )
 
     # -- D3: DSP (NB/NR/Notch) ----------------------------------------------
 

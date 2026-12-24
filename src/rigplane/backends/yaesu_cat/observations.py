@@ -464,6 +464,7 @@ class YaesuObservationAdapter:
                 observations.append(
                     adapter.observation(_SUB_FREQ, value, native_id="read_freq")
                 )
+        await self._follow_preamp_band_group(adapter, observations)
         sub_mode: str | None = None
         if (
             self._has_runtime_capability("dual_rx")
@@ -1186,54 +1187,8 @@ class YaesuObservationAdapter:
                         _MAIN_ATT, int(value), native_id="read_attenuator"
                     )
                 )
-        # PA's P1 is the band group of the tuned frequency, not a receiver
-        # digit: the radio resolves it inside ``read_preamp`` from a fresh
-        # frequency read (MOR-6247), so this lane needs no frequency of its
-        # own — but on such a profile that nested read is an unaccounted
-        # FA, so it waits while the scheduler withholds the frequency path,
-        # exactly as a table-index width waits for a withheld mode read
-        # (MOR-507). A profile without groups sends no FA and is ungated.
-        if (
-            self._has_runtime_capability("preamp")
-            and self._can_poll(_MAIN_PREAMP)
-            and (
-                not self.radio.profile.pre_band_groups
-                or not self._declared_read_deferred((_MAIN_FREQ,))
-            )
-        ):
-            ok, value = await self._safe_read(
-                "main.preamp",
-                lambda: self.radio.read_preamp(0),
-                paths=(_MAIN_PREAMP,),
-            )
-            if ok:
-                observations.append(
-                    adapter.observation(_MAIN_PREAMP, value, native_id="read_preamp")
-                )
-        # SUB twin of the MAIN preamp read above (MOR-6307): ``PA`` has no
-        # receiver digit, so SUB's preamp is the band group of SUB's tuned
-        # frequency — ``read_preamp(1)`` resolves it from a fresh FB read
-        # (MOR-6247). Same gates as the other SUB reads plus the MAIN lane's
-        # band-group deferral, here against the withheld SUB frequency.
-        if (
-            self._has_runtime_capability("dual_rx")
-            and self._has_runtime_capability("preamp")
-            and self._can_poll(_SUB_PREAMP)
-            and self._available(_SUB_PREAMP)
-            and (
-                not self.radio.profile.pre_band_groups
-                or not self._declared_read_deferred((_SUB_FREQ,))
-            )
-        ):
-            ok, value = await self._safe_read(
-                "sub.preamp",
-                lambda: self.radio.read_preamp(1),
-                paths=(_SUB_PREAMP,),
-            )
-            if ok:
-                observations.append(
-                    adapter.observation(_SUB_PREAMP, value, native_id="read_preamp")
-                )
+        await self._poll_preamp(adapter, observations, receiver=0)
+        await self._poll_preamp(adapter, observations, receiver=1)
         if self._can_poll(_MAIN_AGC):
             ok, value = await self._safe_read(
                 "main.agc",
@@ -2349,6 +2304,77 @@ class YaesuObservationAdapter:
             transport="serial",
             clock=self.clock,
         )
+
+    async def _poll_preamp(
+        self,
+        adapter: ProviderObservationAdapter,
+        observations: list[Observation],
+        *,
+        receiver: int,
+    ) -> None:
+        """Read one receiver's preamp, where the profile declares that field.
+
+        PA's P1 is the band group of the tuned frequency, not a receiver
+        digit: the radio resolves it inside ``read_preamp`` from a fresh
+        frequency read (MOR-6247), so SUB's preamp is the group of SUB's
+        frequency (MOR-6307). On such a profile that nested read is an
+        unaccounted FA/FB, so it waits while the scheduler withholds the
+        frequency path, exactly as a table-index width waits for a withheld
+        mode read (MOR-507). A profile without groups sends no frequency read
+        and is ungated.
+        """
+        label, path, freq = (
+            ("main.preamp", _MAIN_PREAMP, _MAIN_FREQ)
+            if receiver == 0
+            else ("sub.preamp", _SUB_PREAMP, _SUB_FREQ)
+        )
+        if (
+            not self._has_runtime_capability("preamp")
+            or (receiver != 0 and not self._has_runtime_capability("dual_rx"))
+            or not self._can_poll(path)
+            or not self._available(path)
+            or (
+                self.radio.profile.pre_band_groups
+                and self._declared_read_deferred((freq,))
+            )
+        ):
+            return
+        ok, value = await self._safe_read(
+            label, lambda: self.radio.read_preamp(receiver), paths=(path,)
+        )
+        if ok:
+            observations.append(
+                adapter.observation(path, value, native_id="read_preamp")
+            )
+
+    async def _follow_preamp_band_group(
+        self,
+        adapter: ProviderObservationAdapter,
+        observations: list[Observation],
+    ) -> None:
+        """Publish the new band group's preamp together with the frequency.
+
+        The step labels follow the published frequency at once, the preamp
+        value only the slow lane: until its next read the previous group's
+        number would stand under the new group's labels (MOR-6284).
+        """
+        store = getattr(self.radio, "_state_store", None)
+        if not isinstance(store, StateStore):
+            return
+        if not self.radio.profile.pre_band_groups:
+            return
+        resolve = self.radio.profile.resolve_pre_band_group
+        tuned = {item.path: item.value for item in observations}
+        snapshot = store.snapshot()
+        for receiver, path in ((0, _MAIN_FREQ), (1, _SUB_FREQ)):
+            if path not in tuned:
+                continue
+            try:
+                published = snapshot.field(path).value
+            except KeyError:
+                continue
+            if resolve(published) != resolve(tuned[path]):
+                await self._poll_preamp(adapter, observations, receiver=receiver)
 
     def _can_poll(self, path: FieldPath) -> bool:
         capability = self.profile.capability_for(path)

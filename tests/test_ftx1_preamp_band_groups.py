@@ -11,6 +11,7 @@ and ``set``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,12 @@ import pytest
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.exceptions import CatReplyValidationError, CommandError
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
+from rigplane.core.state_store import StateStore
 from rigplane.profiles.control_domain import preamp_band_group
 from rigplane.profiles.rig_loader import RigLoadError, load_rig
 from rigplane.testing.timing import await_until
@@ -341,6 +348,81 @@ async def test_the_tuned_receiver_picks_the_group() -> None:
     radio._transport.write = AsyncMock()  # noqa: SLF001
     await radio.set_preamp(1, receiver=1)
     assert radio._transport.write.call_args_list == [call("PA21;")]  # noqa: SLF001
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+async def test_a_retune_waits_for_the_preamp_exchange(operation: str) -> None:
+    """MOR-6284: a second client retunes MAIN from 20 m to 70 cm while the
+    preamp request sits between ``FA`` and ``PA``. The retune goes out after
+    the ``PA`` line, so the step lands on the group it was meant for."""
+    radio = _connected_ftx1()
+    wire: list[str] = []
+    retunes: list[asyncio.Task[None]] = []
+
+    async def query(command: str, *args: Any, **kwargs: Any) -> str:
+        wire.append(command)
+        if command == "FA;":
+            retunes.append(asyncio.create_task(radio.set_freq(_UHF)))
+            # Let the other client run as far as it can.
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return f"FA{_HF:09d}"
+        return "PA02"
+
+    async def write(command: str, *args: Any, **kwargs: Any) -> None:
+        wire.append(command)
+
+    radio._transport.query = AsyncMock(side_effect=query)  # noqa: SLF001
+    radio._transport.write = AsyncMock(side_effect=write)  # noqa: SLF001
+    if operation == "get":
+        assert await radio.get_preamp() == 2
+    else:
+        await radio.set_preamp(1)
+    await asyncio.gather(*retunes)
+    assert wire == [
+        "FA;",
+        "PA0;" if operation == "get" else "PA01;",
+        f"FA{_UHF:09d};",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stored", "tuned", "reads"),
+    [
+        (_HF, _UHF, ["PA2;"]),
+        (_HF, 7_074_000, []),  # same group: the slow lane is enough
+        (None, _UHF, []),  # first reading: nothing old to replace
+    ],
+)
+async def test_a_band_group_change_publishes_the_new_groups_preamp_with_it(
+    stored: int | None, tuned: int, reads: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6284: the frequency that switches the step labels and the preamp
+    they describe arrive in one batch."""
+    radio, fake, wire = _radio_on_sim(monkeypatch)
+    assert fake.model.handle("PA21;") is None
+    fake.frequency_hz = tuned
+    store = StateStore()
+    if stored is not None:
+        store.apply(
+            Observation(
+                path=FieldPath.active("main", "freq_mode", "freq_hz"),
+                value=stored,
+                source=SourceMetadata(source="poll_response", provider="test"),
+                timestamp_monotonic=1.0,
+            )
+        )
+    radio._state_store = store
+    await radio._transport.connect()
+    try:
+        wire.clear()
+        batch = await YaesuObservationAdapter.from_radio(radio).poll_medium()
+    finally:
+        await radio._transport.close()
+    assert [line for line in wire if line.startswith("PA")] == reads
+    values = {str(item.path): item.value for item in batch}
+    assert values["receiver.main.active.freq_mode.freq_hz"] == tuned
+    assert values.get(_PREAMP_PATH) == (1 if reads else None)
 
 
 # ---------------------------------------------------------------------------
