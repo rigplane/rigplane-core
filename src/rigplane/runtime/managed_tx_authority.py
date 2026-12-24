@@ -1566,7 +1566,12 @@ class ManagedTxAuthority:
         transition = reduce_managed_tx(self._state, event)
         changed = transition.state != self._state
         was_clean = self._state_is_clean_locked()
+        release_was_owed = self._release_is_owed_locked()
         self._state = transition.state
+        if not release_was_owed and self._release_is_owed_locked():
+            # This release is for what began before it; what begins while it
+            # finishes is ours again (MOR-6200).
+            self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
         # A new stop, a new key and a finished release each start the bound over.
@@ -1585,7 +1590,7 @@ class ManagedTxAuthority:
             # it still counts as ours (MOR-6200).
             if not was_clean:
                 if isinstance(event, ReleaseGivenUp):
-                    self._abort_fence.unrecorded_tx_at = self._clock()
+                    self._abort_fence.unrecorded_tx = True
                 else:
                     self._idle_since = self._clock()
             self._release_drained.set()
@@ -1836,13 +1841,9 @@ class ManagedTxAuthority:
 
         The one question every automatic release asks. A radio's PTT reading
         is no part of it: it never says who keyed. An unrecorded transmission
-        counts until a release finishes after it began. Equal times count
-        too: a coarse clock cannot tell which came first.
+        counts until a release that began after it has finished.
         """
-        unrecorded = self._abort_fence.unrecorded_tx_at
-        return not self._state_is_clean_locked() or (
-            unrecorded is not None and unrecorded >= self._idle_since
-        )
+        return not self._state_is_clean_locked() or self._abort_fence.unrecorded_tx
 
     def _radio_tx_refusal_locked(self) -> str | None:
         """Refusal code while the radio transmits and Core holds and owes no TX."""

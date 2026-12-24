@@ -350,4 +350,4 @@ async def test_only_a_command_that_can_key_leaves_a_transmission_of_ours(
     radio._local_tx_work = LocalTxWorkRunner(fence)
     await getattr(radio, command)(*args)
     radio._transport.write.assert_awaited_once()
-    assert (fence.unrecorded_tx_at is not None) is keys_radio
+    assert fence.unrecorded_tx is keys_radio

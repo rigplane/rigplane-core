@@ -205,7 +205,7 @@ def _our_cw_is_playing(managed: ManagedTxAuthority) -> None:
 
     A shutdown from plain receive has nothing to release and sends nothing.
     """
-    managed._abort_fence.unrecorded_tx_at = 0.0
+    managed._abort_fence.unrecorded_tx = True
 
 
 @dataclass

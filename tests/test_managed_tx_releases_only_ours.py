@@ -32,12 +32,21 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.runtime.managed_tx_state import ManagedTxOutcome, ReleaseGivenUp
+from rigplane.runtime.managed_tx_state import (
+    AbortOperation,
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+    ManagedTxOutcome,
+    ReleaseGivenUp,
+)
 from rigplane.runtime.radio import IcomRadio
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
 
 pytestmark = pytest.mark.timeout(60)
+
+_Operation = ActuationOperation | AbortOperation
 
 
 class _Ftx1(_YaesuStartupFake):
@@ -247,7 +256,8 @@ async def test_a_lost_link_owes_the_release_of_our_cw_or_tune(rig: _Rig) -> None
     assert not rig.composition.release_required
 
 
-async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig) -> None:
+@_AUTOMATIC
+async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig, act: _Act) -> None:
     """A finished release after our CW: the next transmission is not ours."""
 
     async def send(_is_current: Callable[[], bool]) -> None:
@@ -258,8 +268,63 @@ async def test_cw_or_tune_ended_by_a_release_is_over(rig: _Rig) -> None:
     assert not rig.transmitting()
     rig.key_at_radio()
     before = rig.offs()
-    await _disconnect(rig)
+    await act(rig)
     _expect_left_alone(rig, before)
+
+
+@_AUTOMATIC
+async def test_cw_or_tune_started_while_a_release_finishes_is_released(
+    rig: _Rig, act: _Act, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That release was for what came before: this transmission is still ours."""
+    radio = rig.composition._actuator  # noqa: SLF001
+    actuate = radio.actuate
+
+    async def send(_is_current: Callable[[], bool]) -> None:
+        rig.key_at_radio()
+
+    async def cw_starts_after_the_write(
+        token: EffectToken, operation: _Operation, *, is_current: Callable[[], bool]
+    ) -> ActuationResult:
+        result = await actuate(token, operation, is_current=is_current)
+        if operation is ActuationOperation.FORCE_RECEIVE:
+            await rig.composition.local_tx_work_runner.run(send)
+        return result
+
+    with monkeypatch.context() as finishing:
+        finishing.setattr(radio, "actuate", cw_starts_after_the_write)
+        assert await rig.composition.authority.force_off() is ManagedTxOutcome.ACCEPTED
+    assert not rig.composition.release_required
+    assert rig.transmitting()
+    before = rig.offs()
+    await act(rig)
+    _expect_released(rig, before)
+
+
+@_AUTOMATIC
+async def test_a_release_still_owed_for_our_cw_or_tune_is_sent(
+    rig: _Rig, act: _Act, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio = rig.composition._actuator  # noqa: SLF001
+
+    async def send(_is_current: Callable[[], bool]) -> None:
+        rig.key_at_radio()
+
+    async def lost(
+        _token: EffectToken, _operation: _Operation, *, is_current: Callable[[], bool]
+    ) -> ActuationResult:
+        del is_current
+        return ActuationResult.UNCERTAIN
+
+    await rig.composition.local_tx_work_runner.run(send)
+    before = rig.offs()
+    with monkeypatch.context() as silent:
+        silent.setattr(radio, "actuate", lost)
+        await rig.composition.authority.force_off()
+        assert rig.composition.release_required
+        assert rig.offs() == before
+    await act(rig)
+    _expect_released(rig, before)
 
 
 async def test_an_asked_release_ends_a_foreign_transmission(rig: _Rig) -> None:

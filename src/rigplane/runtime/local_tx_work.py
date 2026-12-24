@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -43,7 +42,7 @@ class LocalTxWorkRunner:
         """
         token = self._abort_fence.issue()
         if keys_radio:
-            self._abort_fence.unrecorded_tx_at = time.monotonic()
+            self._abort_fence.unrecorded_tx = True
 
         async def invoke() -> _T:
             return await work(lambda: self._abort_fence.is_current(token))
