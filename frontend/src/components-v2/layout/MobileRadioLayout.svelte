@@ -748,6 +748,24 @@
       },
     };
   }
+  // MOR-6531: the live height of the notice above the tuning strip, 0 while
+  // none shows, as `--m-mod-notice-height` on the document element: the
+  // collapsed extension buttons float above the strip outside this layout and
+  // must stay above the notice too, or they would cover its close button.
+  function modNoticeHeight(host: HTMLElement) {
+    const root = document.documentElement;
+    const sync = () => root.style.setProperty('--m-mod-notice-height', `${host.getBoundingClientRect().height}px`);
+    // Absent in the component-test DOM, as above.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
+    resize?.observe(host);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        root.style.removeProperty('--m-mod-notice-height');
+      },
+    };
+  }
 </script>
 
 <!-- MOR-6056: the ONE definition of a status line — the link-loss line or
@@ -1272,8 +1290,8 @@
   </main>
   <!-- ═══ TX SETTINGS MODAL ═══ -->
   <BottomSheet bind:open={txSettingsOpen} title={t('core.mobile.sheet.txSettings')}>
-          <!-- MOR-1245 — while this sheet is open, the fixed overlay below
-               stays the one banner: TxPanel's inline copy is suppressed. -->
+          <!-- MOR-1245 — while this sheet is open, the layout's own notice
+               floats above it and stays the one banner: TxPanel's inline copy is suppressed. -->
           <TxPanel showManagedTotControl={true} suppressModInputTxWarning
             scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
           <!-- One home for the microphone controls on the phone: inline in this
@@ -1288,6 +1306,20 @@
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
+
+  <!-- MOR-617 / MOR-6531: the MOD-input TX notice, in the page flow between
+       the scrolling keys and the strip: the key area gets shorter and
+       scrolls, no key lies under the notice, and PTT keeps its place under
+       the finger that has just brought the notice up. Outside the scroller,
+       so an operator cannot scroll past it while keying (MOR-1094). While
+       the TX settings sheet is open it floats above that sheet instead: the
+       sheet has its own PTT, covers this row, and carries no notice of its
+       own (MOR-1245). -->
+  {#if txCapable}
+    <div class="m-mod-input-warning" class:m-mod-input-flow={!txSettingsOpen} use:modNoticeHeight>
+      <ModInputTxWarning />
+    </div>
+  {/if}
 
   <!-- ═══ TUNING STRIP ═══ -->
   <nav class="m-tuning-strip" data-bottom-bar>
@@ -1491,11 +1523,12 @@
 <!-- Global feedback / power-health / TX indication are hosted by
      AppGlobalHost at the App composition root (MOR-1059). -->
 
-<!-- MOR-617: floating MOD-input TX warning — keying happens via the FAB or
-     the landscape strip, so the banner must be visible outside the TX
-     settings sheet (where TxPanel renders its inline copy). The wrapper is
-     pointer-transparent; the banner itself stays clickable. -->
-{#if txCapable}
+<!-- MOR-617: floating MOD-input TX warning, landscape only (MOR-6531: the
+     portrait one stands in the page flow above). Landscape has no flow to
+     stand in — a full-screen panorama under the bar — so it floats over the
+     waterfall, clear of the bar's keys. The wrapper is pointer-transparent;
+     the banner itself stays clickable. -->
+{#if txCapable && isLandscape}
   <div class="m-mod-input-warning">
     <ModInputTxWarning />
   </div>
@@ -1528,16 +1561,28 @@
     bottom: calc(96px + env(safe-area-inset-bottom, 0px));
     z-index: 9000;
     pointer-events: none;
+    /* MOR-6531: the shared banner only tints what is behind it; on the phone
+       this opaque box is behind it, never the page. */
+    border-radius: 4px;
+    background: var(--v2-bg-card, #111);
   }
 
   .m-mod-input-warning > :global(*) {
     pointer-events: auto;
   }
 
-  @media (orientation: portrait) {
-    .m-mod-input-warning {
-      right: max(96px, calc(84px + env(safe-area-inset-right, 0px)));
-    }
+  /* MOR-6531: portrait — a plain row of the page. The spacing sits on the
+     banner, so the row has no height while there is none. */
+  .m-mod-input-warning.m-mod-input-flow {
+    position: static;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    border-radius: 0;
+  }
+
+  .m-mod-input-flow > :global(*) {
+    margin: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
   }
 
   /* ── Landscape layout ── */
