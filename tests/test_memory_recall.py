@@ -2362,6 +2362,7 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
         "memoryChannel": None,
         "memoryChannelName": None,
         "lastCommandedSource": "memory",
+        "lastRecalledGroup": 0,
         "lastRecalledChannel": 7,
     }
     # A leaf CI-V never reports is null with no status row (the goldens'
