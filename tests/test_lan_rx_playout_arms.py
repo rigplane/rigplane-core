@@ -21,6 +21,7 @@ from rigplane.audio.lan_stream import (
     _RX_HEADROOM,
     _RX_MAX_DELAY,
     _RX_MIN_DELAY,
+    _RxDatagram,
     _RxPlayoutBuffer,
 )
 from rigplane.core.types import AudioCodec
@@ -709,3 +710,64 @@ def test_shrink_keeps_ulaw_and_opus_bytes_untouched(
     assert buffer.delay == pytest.approx(_RX_MIN_DELAY)
     assert len(_shrink_drops(delivered)) >= 5
     assert all(payload == generated[seq] for seq, payload in delivered)
+
+
+@pytest.mark.parametrize(
+    ("codec", "width", "channels", "dropped_value", "successor_value"),
+    [
+        (AudioCodec.PCM_1CH_16BIT, 2, 1, 10000, -10000),
+        (AudioCodec.PCM_2CH_16BIT, 2, 2, 10000, -10000),
+        # Stereo 8-bit: with 2 bytes per frame the byte/frame mix-up
+        # shortens the fade, while mono 8-bit (1 byte per frame) hides it.
+        (AudioCodec.PCM_2CH_8BIT, 1, 2, 200, 50),
+    ],
+)
+def test_shrink_crossfade_spans_about_3ms(
+    codec: AudioCodec,
+    width: int,
+    channels: int,
+    dropped_value: int,
+    successor_value: int,
+) -> None:
+    """MOR-6538: the shrink crossfade spans ~3 ms whatever the frame size."""
+    rate = 48_000
+    stride = rate // 50  # one 20 ms packet worth of frames
+    silence = 0 if width == 2 else 128
+
+    def encode(value: int) -> bytes:
+        out = bytearray()
+        for _ in range(stride):
+            if width == 2:
+                out += struct.pack("<h", value)
+                out += struct.pack("<h", silence) * (channels - 1)
+            else:
+                out.append(value)
+                out += bytes((silence,)) * (channels - 1)
+        return bytes(out)
+
+    def channel_zero(payload: bytes) -> list[int]:
+        if width == 2:
+            return list(struct.unpack(f"<{len(payload) // 2}h", payload))[0::channels]
+        return list(payload)[0::channels]
+
+    buffer = _RxPlayoutBuffer(codec, rate, ManualClock())
+    next_seq = 7
+    dropped = encode(dropped_value)
+    original = encode(successor_value)
+    buffer._buffer[next_seq] = _RxDatagram(
+        packet=AudioPacket(0x80, next_seq, original, received_at=0.0),
+        duration=0.020,
+        opus_plc=b"",
+        reordered=False,
+    )
+    buffer._crossfade_successor(dropped, next_seq)
+    faded = channel_zero(buffer._buffer[next_seq].packet.data)
+    changed = 0
+    for sample in faded:
+        if sample != successor_value:
+            changed += 1
+        else:
+            break
+    fade_frames = changed + 1  # the full-weight tail frame equals the data
+    assert fade_frames == round(rate * 0.003)
+    assert fade_frames / rate == pytest.approx(0.003, abs=0.0005)
