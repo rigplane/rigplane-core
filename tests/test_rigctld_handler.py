@@ -11,6 +11,8 @@ from unittest.mock import ANY, AsyncMock
 import pytest
 
 from _caps import FULL_ICOM_CAPS
+from fake_rigctld import FakeRigctldServer, FakeRigctldState
+from rigplane.backends.rigctld_client import RigctldClientRadio
 from test_radio import MockTransport
 
 from rigplane.commands import CONTROLLER_ADDR
@@ -7378,3 +7380,82 @@ async def test_stale_state_cached_read_refusal_logged_once(
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
+
+
+# ---------------------------------------------------------------------------
+# Serving an external rigctld radio (MOR-6177)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
+    """Core's rigctld server serves an external daemon in Hamlib's units.
+
+    ``meters.s_meter`` on this backend is dB relative to S9 (not a raw
+    0..241 value), ``operator_controls.power_level`` a 0..1 fraction and
+    SWR a true ratio: the server must not re-scale them through the
+    profile radios' raw-domain formulas. ``\\get_powerstat`` answers the
+    server's reachable state, as for every radio.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            radio.radio_state.main.s_meter = -40
+            radio.radio_state.power_level = 0.5
+            handler = RigctldHandler(radio, RigctldConfig())
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.ok
+            assert resp.values == ["-40"]
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == ["0.500000"]
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.ok
+            assert float(resp.values[0]) == pytest.approx(1.2)
+
+            resp = await handler.execute(get_cmd("get_powerstat"))
+            assert resp.ok
+            assert resp.values == ["1"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_unlisted_level_is_enimpl() -> None:
+    """A daemon that lists no meter/power levels: no fabricated readings.
+
+    STRENGTH must not invent S0, RFPOWER must not answer ~0, and the
+    backend refusal must surface as ENIMPL rather than EINTERNAL.
+    """
+    state = FakeRigctldState(
+        dump_state_get_level="0x1",
+        dump_state_set_level="0x1",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            handler = RigctldHandler(radio, RigctldConfig())
+            server.commands_seen.clear()
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.error == HamlibError.ENIMPL
+
+            assert not any(
+                command.startswith(("l STRENGTH", "l RFPOWER", "l SWR"))
+                for command in server.commands_seen
+            )
+        finally:
+            await radio.disconnect()

@@ -90,10 +90,8 @@ _MEDIUM_READ_POLICY = AcquisitionPolicy(
     cadence_seconds=2.0,
     freshness_ttl_seconds=8.0,
 )
-#: MOR-6177: TX meters ride the medium tier but are read only while
-#: transmitting (the poller gates on the just-read PTT); ``tx_only`` keeps
-#: them out of the startup gate's unobserved-path set, the same exclusion
-#: the profile-loaded ``tx_only`` meters get.
+#: MOR-6177: TX meters ride the medium tier, read only while transmitting;
+#: ``tx_only`` keeps them out of the startup gate's unobserved-path set.
 _TX_METER_POLICY = AcquisitionPolicy(
     cadence_seconds=2.0,
     freshness_ttl_seconds=8.0,
@@ -147,10 +145,8 @@ def build_external_rigctld_acquisition_profile(
     declared as today). A control the statement does not list is
     declared UNSUPPORTED, so it is neither polled nor advertised.
 
-    MOR-6177: *level_support* is the same block's meter and power level
-    statement, under the inverse rule -- a meter or the power setting
-    exists ONLY once the daemon lists the level, so with no statement
-    (``None``) none of the four paths is declared at all.
+    MOR-6177: *level_support* is the same block's meter/power statement --
+    a path exists ONLY once the daemon lists the level.
     """
 
     def _control_capability(
@@ -530,13 +526,10 @@ class RigctldClientObservationAdapter:
         )
 
     async def read_meters(self, *, transmitting: bool) -> tuple[Observation, ...]:
-        """The medium-tier meter reads for the current RF state (MOR-6177).
+        """Medium-tier meter reads for the current RF state (MOR-6177).
 
-        The S-meter is read in receive; the power and SWR meters only
-        while transmitting. Each read rides the shared refusal ledger, so
-        a level that answers "not available" backs off instead of polling
-        forever at full rate, and a failure never touches the
-        silent-radio tally (that tally belongs to the critical reads).
+        S-meter in receive, power/SWR only while transmitting, all on the
+        shared refusal ledger -- never the silent-radio tally.
         """
         reads: tuple[tuple[FieldPath, str, Callable[[], Awaitable[Observation]]], ...]
         if transmitting:
@@ -699,7 +692,9 @@ class RigctldClientObservationAdapter:
         unanswered read records the declared-command defect that ends
         startup. MOR-6327: the daemon's own silence report counts the
         same way — ``RPRT -5``/``-6`` is the radio never answering, not
-        an answer. A
+        an answer — and so does a frequency of 0 Hz (a SmartSDR radio
+        with no open slice, raised as the same timeout by the
+        frequency decoder before anything is written or published). A
         ``RadioConnectionError`` never counts: link quality — the
         connection a timeout closes, or a plain drop such as rigctld
         restarting — reaches the backend as a transport error and must not

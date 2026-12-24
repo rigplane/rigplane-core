@@ -2017,3 +2017,50 @@ async def test_set_power_reaches_the_daemon_through_the_command_queue() -> None:
                 await poller._execute_command(SetPower(5, unit="watts"))  # noqa: SLF001
         finally:
             await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_zero_frequency_counts_as_unanswered_and_recovers() -> None:
+    """MOR-6327: a frequency of 0 Hz is an unanswered read, not a reading.
+
+    A SmartSDR radio with no open slice answers ``f`` with ``0``: three
+    such reads flip ``serial_no_reply``/``radio_ready`` at the existing
+    limit without writing 0 to state or publishing it, and the first real
+    frequency clears the tally without a reconnect.
+    """
+    from rigplane.web.runtime_helpers import classify_radio_health
+
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.radio_ready is True
+            scheduler = AcquisitionScheduler(
+                profile=build_external_rigctld_acquisition_profile(vfo_supported=True)
+            )
+            radio._acquisition_scheduler = scheduler  # noqa: SLF001
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            observation = await adapter.read_freq()
+            assert observation.value == 14_074_000
+            assert radio.radio_state.main.freq == 14_074_000
+
+            server.state.frequency_hz = 0
+            for _ in range(3):
+                with pytest.raises(RadioTimeoutError):
+                    await adapter.read_freq()
+            assert radio.radio_state.main.freq == 14_074_000
+            assert radio.serial_no_reply is True
+            assert radio.radio_ready is False
+            assert radio.connected is True
+            assert classify_radio_health(radio)["likelyCause"] == "radio_not_responding"
+            defect = scheduler.startup_defect
+            assert defect is not None
+            assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+
+            server.state.frequency_hz = 14_074_000
+            observation = await adapter.read_freq()
+            assert observation.value == 14_074_000
+            assert radio.serial_no_reply is False
+            assert radio.radio_ready is True
+        finally:
+            await radio.disconnect()

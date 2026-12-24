@@ -90,9 +90,8 @@ _SUPPORTED_COMMANDS = {
     "set_rf_power",
 }
 
-#: MOR-6177: the daemon's ``has_get_level``/``has_set_level`` statement a
-#: meter or power command needs, named by its :class:`RigctldLevelSupport`
-#: field. A command whose level the daemon does not list is not supported.
+#: MOR-6177: the level statement each meter/power command needs; a command
+#: whose level the daemon does not list is not supported.
 _LEVEL_COMMAND_REQUIREMENTS = {
     "get_s_meter": "strength",
     "get_power_meter": "power_meter",
@@ -109,12 +108,9 @@ _LEVEL_COMMAND_REQUIREMENTS = {
 #: width in Hz, and no passband is 1..3 Hz wide.
 _FILTER_NUMBER_MAX = 3
 
-#: MOR-6177: the standard S-unit scale Hamlib's ``STRENGTH`` level already
-#: speaks -- "effective (calibrated) signal strength relative to S9, in dB"
-#: (``include/hamlib/rig.h`` line 1160), 6 dB per S-unit below S9. The same
-#: table serves every Hamlib radio, so the provider publishes it as its
-#: ``meterCalibrations`` in place of a profile table; the ``raw`` axis is
-#: display geometry only (the state value is already the ``actual`` dB).
+#: MOR-6177: Hamlib's ``STRENGTH`` unit is dB relative to S9, 6 dB per
+#: S-unit -- the same table serves every Hamlib radio. ``raw`` is display
+#: geometry only; the state value is already the ``actual`` dB.
 _HAMLIB_S_METER_CALIBRATION = [
     *(
         {"raw": 6 * unit, "actual": float(6 * unit - 54), "label": f"S{unit}"}
@@ -310,10 +306,16 @@ class RigctldClientObservationPoller:
         # ``authority_unavailable`` until the operator reconnects, while
         # a release (``force_off``) never needs the provider and keeps
         # working throughout.
+        # MOR-6232 review: a new connection also means a new statement --
+        # forget the previous daemon's lists and read them again through
+        # the same shared step ``connect()`` uses (a release that is owed
+        # still goes first, and a read that retires the link reopens once
+        # without asking again instead of re-asking on every poll cycle).
         try:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
             logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
+        await self._radio._forget_and_read_daemon_statement()  # noqa: SLF001
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -638,9 +640,8 @@ class RigctldClientObservationPoller:
             case SelectVfo(vfo=vfo):
                 await self._radio.set_vfo_slot(vfo)
             case SetPower(level=level, unit=unit):
-                # MOR-6177: the wire takes the rigctl 0.0..1.0 fraction of
-                # the 0-255 level; a watts-tagged write is a unit error,
-                # never a reinterpretation.
+                # MOR-6177: the wire takes the 0.0..1.0 fraction; a
+                # watts-tagged write is a unit error, never reinterpreted.
                 if unit != "raw_255":
                     raise CommandError(
                         f"external rigctld takes raw_255 power levels, got {unit!r}"
@@ -919,8 +920,7 @@ class RigctldClientRadio:
 
     managed_tx_transport_lifecycle_owned = True
 
-    #: MOR-6177: ``L RFPOWER`` takes the rigctl 0.0..1.0 fraction, which is
-    #: the 0-255 RigPlane scale divided by 255 -- the ``raw_255`` wire unit.
+    #: MOR-6177: ``L RFPOWER`` takes the 0.0..1.0 fraction of the 0-255 scale.
     native_power_unit = "raw_255"
 
     # Provider-owned state contract (MOR-2901): this backend reports its
@@ -969,26 +969,25 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
-        # MOR-6175: the modes the daemon named with ``M ?``, and whether it
-        # was asked since the last explicit ``connect()``. The client's own
-        # reconnect neither asks again nor forgets the list: the same
-        # address is the same daemon.
+        # MOR-6175: the modes the daemon named with ``M ?``, and whether
+        # it was asked on the current connection. Forgotten on every new
+        # connection (explicit or automatic) and read again: the same
+        # address may serve another radio now.
         self._modes: tuple[str, ...] = ()
         self._modes_asked = False
         # MOR-6232: the daemon's preamp values in daemon order, read with
-        # ``+\dump_state`` once per explicit connect, next to the mode
-        # list. RigPlane level ``i`` selects ``values[i - 1]``; level 0
-        # is off. Empty until the daemon answered; kept while
-        # disconnected.
+        # ``+\dump_state`` next to the mode list. RigPlane level ``i``
+        # selects ``values[i - 1]``; level 0 is off. Empty until the
+        # daemon answered, and forgotten on every new connection with
+        # the rest of the daemon's statement; kept while disconnected.
         self._preamp_db_values: tuple[int, ...] = ()
         # MOR-181: which of the six gated controls the daemon's mask
         # lines list for both directions, read from the same block.
         # ``None`` until a block parsed: missing information must not
         # remove controls, so nothing is withdrawn on it.
         self._control_support: RigctldControlSupport | None = None
-        # MOR-6177: the daemon's meter and power level statement from the
-        # same mask lines. Unlike the six controls, a meter or the power
-        # control exists ONLY when listed: ``None`` declares none.
+        # MOR-6177: the same block's meter/power level statement. A meter
+        # exists ONLY when listed: ``None`` declares none.
         self._level_support: RigctldLevelSupport | None = None
         self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
@@ -1034,17 +1033,65 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
-        # MOR-6175: the operator asked back in, so the daemon is asked for
-        # its mode list again.
-        self._modes_asked = False
-        # MOR-6232: the preamp values are asked again with it.
-        self._preamp_lists_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
         # A page fetches the capabilities once per connection epoch, so the
         # lists must be there before connect() returns, not one poll later.
+        await self._forget_and_read_daemon_statement()
+
+    def _forget_daemon_statements(self) -> None:
+        """Forget what the daemon said, before reading it again.
+
+        MOR-6232 review. Every new connection -- the explicit
+        ``connect()`` and the poller's own ``_reconnect_transport`` --
+        starts from no statement, so a daemon that now serves another
+        radio is never described by the previous radio's lists. A
+        release that is owed still goes first: the once-reads below
+        keep their own ``release_required`` guard. MOR-181: the control
+        masks are forgotten with the rest -- a daemon that refuses
+        ``+\\dump_state`` after a reconnect leaves support unknown
+        (``None``), so all six tags stay declared, instead of keeping
+        the previous radio's answer. MOR-6177: the meter and power level
+        masks join the same forget -- a reconnect starts with no meters
+        and no power control, never the previous radio's listing.
+        """
+        self._modes = ()
+        self._modes_asked = False
+        self._preamp_db_values = ()
+        self._preamp_lists_asked = False
+        self._control_support = None
+        self._level_support = None
+
+    async def _forget_and_read_daemon_statement(self) -> None:
+        """Forget the daemon's statement and read it again on this connection.
+
+        MOR-6232 review. The one path the explicit ``connect()`` and the
+        poller's own ``_reconnect_transport`` share: every new connection
+        starts from no statement, so a daemon that now serves another
+        radio is never described by the previous radio's lists. The
+        once-reads ask, and a capability read that retired the link (a
+        silent ``+\\dump_state``) is followed by exactly one reopen that
+        asks nothing again on the new connection (the asked flags are
+        already set) -- web startup waits for readiness before it creates
+        the poller that could reconnect, so a daemon that served ``f``,
+        ``m`` and ``t`` must still connect. No retry loop: if the reopen
+        fails the link stays down and the next poll cycle tries again
+        through this same path. After a reopen the managed-TX command
+        path is published for the live connection; the callers publish it
+        before the reads.
+        """
+        self._forget_daemon_statements()
         await self._read_modes_once()
         await self._read_preamp_lists_once()
+        if not self._intentional_disconnect and not self._transport.connected:
+            try:
+                await self._transport.connect()
+            except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+                logger.info(
+                    "rigctld-client reopen after capability read failed: %s", exc
+                )
+                return
+            await self._publish_managed_tx_command_path()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -1160,16 +1207,11 @@ class RigctldClientRadio:
 
     @property
     def provider_meter_calibrations(self) -> dict[str, list[dict[str, Any]]]:
-        """The meter scale geometry of the Hamlib value domain (MOR-6177).
+        """Scale geometry of the Hamlib value domain (MOR-6177).
 
-        ``STRENGTH`` answers dB relative to S9 and ``SWR`` a true ratio for
-        every Hamlib radio, so the standard tables are a fact of the
-        protocol, not a per-radio fabrication: the provider publishes them
-        through the existing ``meterCalibrations`` document, which a
-        profile-less backend otherwise never carries. A level the daemon
-        does not list gets no table; no block parsed, no tables at all.
-        ``RFPOWER_METER`` is relative (0..1), so no power table: the meter
-        rides the neutral raw-domain bar instead of a borrowed watts claim.
+        ``STRENGTH`` is dB re S9 and ``SWR`` a true ratio for every Hamlib
+        radio, so the provider publishes the standard tables through the
+        existing ``meterCalibrations`` document. Unlisted level, no table.
         """
         support = self._level_support
         if support is None:
@@ -1233,9 +1275,9 @@ class RigctldClientRadio:
         # daemon's mask lines list the control for both directions
         # (``_control_support``); with no block parsed the set stays as
         # today, since missing information must not remove controls.
-        # MOR-6177: the meter and power tags are the inverse rule -- they
-        # exist ONLY once the daemon lists the level, so an unread or
-        # level-less block declares neither.
+        # MOR-6177: the ``meters`` tag is the inverse rule -- it exists
+        # ONLY once the daemon lists a meter level, so an unread or
+        # level-less block declares none.
         caps = {"tx", "rf_gain", "af_level", "preamp", "attenuator", "nb", "nr"}
         support = self._control_support
         if support is not None:
@@ -1255,8 +1297,9 @@ class RigctldClientRadio:
         if level_support is not None:
             if level_support.strength or level_support.power_meter or level_support.swr:
                 caps.add("meters")
-            if level_support.rfpower_get and level_support.rfpower_set:
-                caps.add("power_control")
+        # MOR-6177: no ``power_control`` -- that tag is the power ON/OFF
+        # button, which an external daemon cannot do. The RF power *level*
+        # still works through ``PowerControlCapable``.
         if self._vfo_supported:
             caps.add("vfo")
         caps |= _declared_read_side_tags(self.provider_acquisition_profile())
@@ -1733,11 +1776,7 @@ class RigctldClientRadio:
         await self._transport.command(f"U NR {1 if on else 0}")
 
     def _require_level(self, field: str, command: str) -> None:
-        """Refuse a meter/power level the daemon never listed (MOR-6177).
-
-        The refusal comes before anything is written, so an unsupported
-        power set never reaches the radio.
-        """
+        """Refuse a level the daemon never listed, before anything is written."""
         support = self._level_support
         if support is None or not getattr(support, field):
             raise CommandError(
@@ -1745,8 +1784,7 @@ class RigctldClientRadio:
             )
 
     async def get_s_meter(self, receiver: int = 0) -> int:
-        """S-meter in dB relative to S9 -- Hamlib's own STRENGTH unit, which
-        IS the engineering unit of the ``meters.s_meter`` state field."""
+        """S-meter in dB relative to S9 (Hamlib's STRENGTH unit)."""
         self._require_main_receiver(receiver, "get_s_meter")
         self._require_level("strength", "l STRENGTH")
         return await self._transport.query_decoded(
@@ -1756,8 +1794,7 @@ class RigctldClientRadio:
         )
 
     async def get_power_meter(self) -> int:
-        """TX power meter, raw 0-255. Hamlib's ``RFPOWER_METER`` is a
-        relative 0.0..1.0 deflection -- never a fabricated watts reading."""
+        """TX power meter, raw 0-255 (RFPOWER_METER is a 0..1 deflection)."""
         self._require_level("power_meter", "l RFPOWER_METER")
         return await self._transport.query_decoded(
             "l RFPOWER_METER",
@@ -1808,12 +1845,13 @@ class RigctldClientRadio:
             self._vfo_supported = True
 
     async def _read_modes_once(self) -> None:
-        """Ask the daemon for its mode list, once per explicit connect.
+        """Ask the daemon for its mode list, once per connection.
 
         MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
         mode table and touches nothing on the radio. It waits while a
-        transmit release is owed. No answer or a refusal leaves the list as
-        it was; a lost connection is healed by the ordinary reconnect.
+        transmit release is owed. No answer or a refusal leaves the
+        forgotten list empty; a lost connection is healed by the
+        ordinary reconnect.
         """
         composition = getattr(self, "_managed_tx_composition", None)
         if (
@@ -1830,16 +1868,16 @@ class RigctldClientRadio:
             logger.info("rigctld-client mode list unavailable: %s", exc)
 
     async def _read_preamp_lists_once(self) -> None:
-        """Ask the daemon for its preamp values, once per explicit connect.
+        """Ask the daemon for its preamp values, once per connection.
 
         MOR-6232. ``+\\dump_state`` is read-only: rigctld answers it from
         its own capability block and touches nothing on the radio. Like
         the mode list it waits while a transmit release is owed, and the
         wait is bounded by the transport's own read timeout. A refusal,
-        an unsupported command or an unparsable block leaves the values
-        as they were (an empty list then allows only level 0); a
-        truncated reply retires the connection like any other failed
-        read and the ordinary reconnect heals it. Transports without the
+        an unsupported command or an unparsable block leaves the
+        forgotten values empty (an empty list then allows only level 0);
+        a truncated reply retires the connection like any other failed
+        read and the reconnect heals it. Transports without the
         capability read (test doubles) are simply skipped.
 
         MOR-181 reads the six control mask lines from the same block:
@@ -1892,6 +1930,15 @@ def _decode_frequency(lines: list[str]) -> int:
     if freq < 0:
         raise CommandError(
             f"External rigctld returned invalid negative frequency: {freq}."
+        )
+    # MOR-6327: a frequency of 0 Hz is no reading -- a SmartSDR radio
+    # with no open slice answers ``f`` with ``0``. It raises the
+    # transport's own unanswered-read timeout (never ``CommandError``),
+    # so it counts in the existing tally, is never written to state and
+    # is never published; the first real frequency clears the tally.
+    if freq == 0:
+        raise RadioTimeoutError(
+            "External rigctld returned frequency 0: the radio has no open slice."
         )
     return freq
 

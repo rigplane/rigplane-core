@@ -91,8 +91,10 @@ def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | N
     """Return the preamp dB values of a capability block, in daemon order.
 
     MOR-6232. RigPlane preamp level ``i`` selects ``values[i - 1]``;
-    level 0 is off. A bare ``0`` line is an empty list (a radio with no
-    such step); a blank line or any non-integer token is not a list.
+    level 0 is off. A bare ``0`` line and a blank line are both an empty
+    list: Hamlib prints an empty dB list as nothing before the newline
+    (``rigctl_parse.c``), so a radio with no such step has a blank preamp
+    line. Any non-integer token is not a list.
     """
 
     if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
@@ -101,10 +103,14 @@ def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | N
 
 
 def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
-    """Parse one ``\\dump_state`` preamp line into dB values."""
+    """Parse one ``\\dump_state`` preamp line into dB values.
+
+    A blank line is an empty list, not a malformed block: Hamlib prints
+    an empty dB list as nothing before the newline.
+    """
     tokens = line.split()
     if not tokens:
-        return None
+        return ()
     values: list[int] = []
     for token in tokens:
         try:
@@ -131,10 +137,8 @@ _RIG_LEVEL_RF = 1 << 4
 _RIG_FUNC_NB = 1 << 1
 _RIG_FUNC_NR = 1 << 9
 
-#: Bit positions of the meter and power levels MOR-6177 gates, from the
-#: same header: ``RIG_LEVEL_RFPOWER`` bit 12 (line 1140), ``RIG_LEVEL_SWR``
-#: bit 28 (line 1158), ``RIG_LEVEL_STRENGTH`` bit 30 (line 1160) and
-#: ``RIG_LEVEL_RFPOWER_METER`` bit 32 (line 1162).
+#: MOR-6177: ``RIG_LEVEL_*`` bit positions from the same header (RFPOWER 12,
+#: SWR 28, STRENGTH 30, RFPOWER_METER 32).
 _RIG_LEVEL_RFPOWER = 1 << 12
 _RIG_LEVEL_SWR = 1 << 28
 _RIG_LEVEL_STRENGTH = 1 << 30
@@ -197,12 +201,10 @@ def parse_dump_state_control_support(
 
 @dataclass(frozen=True, slots=True)
 class RigctldLevelSupport:
-    """Which meter and power levels a daemon lists, get and set apart.
+    """Meter/power levels a daemon lists, get and set apart (MOR-6177).
 
-    MOR-6177. Read from the same six mask lines as MOR-181's control
-    support. The three meters are read-only levels, so only their
-    ``has_get_level`` bit counts; ``RFPOWER`` is the output power setting,
-    gated per direction so a read-only daemon offers no control.
+    Same six mask lines as control support; meters are get-only, RFPOWER
+    is gated per direction so a read-only daemon offers no control.
     """
 
     strength: bool
@@ -215,12 +217,9 @@ class RigctldLevelSupport:
 def parse_dump_state_level_support(
     block: DumpStateBlock,
 ) -> RigctldLevelSupport | None:
-    """Return which meter/power levels the block's mask lines list, or ``None``.
+    """Meter/power levels the block's mask lines list, or ``None``.
 
-    MOR-6177. ``None`` when the block carries no masks to read, exactly as
-    :func:`parse_dump_state_control_support`: missing information is no
-    statement, and a meter or control exists only once the daemon lists
-    that level.
+    MOR-6177: no masks to read is no statement, as in control support.
     """
 
     if block.preamp_index < 0:
