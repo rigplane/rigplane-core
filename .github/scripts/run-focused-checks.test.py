@@ -217,7 +217,6 @@ class FocusedChecksContractTest(unittest.TestCase):
                     "frontend/tests/e2e/i18n/desktop.spec.ts",
                     "frontend/tests/e2e/journey/operator.spec.ts",
                     "frontend/tests/e2e/remote/remote.spec.ts",
-                    "frontend/tests/e2e/renderers/spectrum.spec.ts",
                 ]
             ),
         )
@@ -235,7 +234,6 @@ class FocusedChecksContractTest(unittest.TestCase):
                 "playwright-i18n",
                 "playwright-journey",
                 "playwright-remote",
-                "playwright-renderer",
             ],
         )
         self.assertTrue(
@@ -250,6 +248,8 @@ class FocusedChecksContractTest(unittest.TestCase):
                 "test",
                 "-c",
                 "./playwright.visual.config.ts",
+                "--output",
+                str(self.repo / ".playwright-focused-output/visual/output"),
                 "tests/e2e/visual/gallery.spec.ts",
             ],
         )
@@ -263,26 +263,65 @@ class FocusedChecksContractTest(unittest.TestCase):
                 "./playwright.remote.config.ts",
                 "--project",
                 "chromium",
+                "--output",
+                str(self.repo / ".playwright-focused-output/remote/output"),
                 "tests/e2e/remote/remote.spec.ts",
-            ],
-        )
-        self.assertEqual(
-            calls[4][0],
-            [
-                "npx",
-                "playwright",
-                "test",
-                "-c",
-                "./playwright.renderer.config.ts",
-                "--project",
-                "chromium",
-                "tests/e2e/renderers/spectrum.spec.ts",
             ],
         )
         for _, kwargs in calls:
             self.assertEqual(kwargs["cwd"], self.repo / "frontend")
             self.assertNotIn("shell", kwargs)
             self.assertEqual(kwargs["env"]["CI"], "1")
+
+    def test_playwright_configs_get_their_own_output_and_report_folders(
+        self,
+    ) -> None:
+        plan = self.build(
+            pytest_raw="[]",
+            ruff_raw="[]",
+            vitest_raw="[]",
+            playwright_raw=json.dumps(
+                [
+                    "frontend/tests/e2e/visual/gallery.spec.ts",
+                    "frontend/tests/e2e/i18n/desktop.spec.ts",
+                    "frontend/tests/e2e/journey/operator.spec.ts",
+                    "frontend/tests/e2e/remote/remote.spec.ts",
+                ]
+            ),
+        )
+        seen: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_run(argv: list[str], **kwargs: object):
+            seen.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0)
+
+        MODULE.execute_plan(plan, repo=self.repo, runner=fake_run)
+        outputs: list[str] = []
+        reports: list[str] = []
+        for argv, kwargs in seen:
+            output = argv[argv.index("--output") + 1]
+            outputs.append(output)
+            env = kwargs["env"]
+            self.assertEqual(
+                env["PLAYWRIGHT_HTML_OUTPUT_DIR"], env["PLAYWRIGHT_HTML_REPORT"]
+            )
+            reports.append(env["PLAYWRIGHT_HTML_OUTPUT_DIR"])
+        # One root, one output dir and one report folder per config: a mixed
+        # dispatch cannot clear an earlier config's artifacts.
+        self.assertEqual(len(set(outputs)), len(outputs))
+        self.assertEqual(len(set(reports)), len(reports))
+        for output, report in zip(outputs, reports):
+            self.assertTrue(
+                output.startswith(str(self.repo / ".playwright-focused-output") + "/")
+            )
+            self.assertTrue(
+                report.startswith(str(self.repo / ".playwright-focused-output") + "/")
+            )
+            self.assertNotEqual(output, report)
+        self.assertEqual(
+            sorted(Path(item).parent.name for item in outputs),
+            ["i18n", "journey", "remote", "visual"],
+        )
 
     def test_playwright_specs_sharing_a_config_share_one_command(self) -> None:
         plan = self.build(
@@ -343,6 +382,22 @@ class FocusedChecksContractTest(unittest.TestCase):
                     vitest_raw="[]",
                     playwright_raw=raw,
                 )
+
+    def test_playwright_rejects_macos_only_renderer_specs(self) -> None:
+        # The renderer config launches Chromium with --use-angle=metal, so a
+        # Linux-only focused run rejects these at plan time like the
+        # WebKit-only folders.
+        with self.assertRaises(MODULE.InputError) as raised:
+            self.build(
+                pytest_raw="[]",
+                ruff_raw="[]",
+                vitest_raw="[]",
+                playwright_raw=json.dumps(
+                    ["frontend/tests/e2e/renderers/spectrum.spec.ts"]
+                ),
+            )
+        self.assertIn("macOS-only", str(raised.exception))
+        self.assertIn("Linux-only", str(raised.exception))
 
     def test_playwright_outputs_gate_provisioning(self) -> None:
         output = Path(self.tempdir.name) / "github-output"
@@ -407,6 +462,58 @@ class FocusedChecksContractTest(unittest.TestCase):
         self.assertIn("retention-days: 2", upload)
         self.assertIn("include-hidden-files: true", upload)
         self.assertIn("if-no-files-found: ignore", upload)
+        # P1-2: one artifact root for every config, so a mixed dispatch keeps
+        # each config's --output and report folder; the old per-config paths
+        # are gone.
+        self.assertIn("target/.playwright-focused-output", upload)
+        self.assertNotIn("target/.playwright-output", upload)
+        self.assertNotIn("target/frontend/test-results", upload)
+        self.assertNotIn("target/frontend/playwright-report", upload)
+        self.assertNotIn("i18n/.output", upload)
+
+    def test_workflow_runs_pixel_suites_on_arm64_with_browser_env(
+        self,
+    ) -> None:
+        workflow = SCRIPT.parents[1] / "workflows/focused.yml"
+        text = workflow.read_text()
+        # P1-1: a pixel dispatch runs on the ARM64 build pool visual.yml uses;
+        # anything else stays on the arch-neutral build pool.
+        self.assertIn("runs-on-allowlist:", text)
+        runs_on = next(
+            line
+            for line in text.splitlines()
+            if line.strip().startswith("runs-on:")
+        )
+        self.assertIn("frontend/tests/e2e/visual/", runs_on)
+        self.assertIn("frontend/tests/e2e/i18n/", runs_on)
+        self.assertIn('["self-hosted", "Linux", "ARM64", "build"]', runs_on)
+        self.assertIn('["self-hosted", "Linux", "build"]', runs_on)
+        # P1-1: the job sets the Chromium variables visual.yml and quick.yml
+        # set for every Playwright run.
+        for name in (
+            "DBUS_SESSION_BUS_ADDRESS: 'disabled:'",
+            "FC_FONTATIONS: '1'",
+            "VK_ICD_FILENAMES: ''",
+        ):
+            self.assertIn(name, text)
+
+    def test_workflow_run_step_sets_focused_ports(self) -> None:
+        workflow = SCRIPT.parents[1] / "workflows/focused.yml"
+        text = workflow.read_text()
+        # P2: the focused job shares its host with the quick legs, so it
+        # takes its own journey window and preview/fixture ports.
+        step = text.split("- name: Run focused checks", 1)[1].split(
+            "- name:", 1
+        )[0]
+        for name in (
+            "JOURNEY_PORT_OFFSET: '6800'",
+            "RP_I18N_PREVIEW_PORT: '4175'",
+            "RP_VISUAL_PORT: '5419'",
+            "RP_GALLERY_PORT: '5519'",
+            "RP_HARNESS_REACH_PORT: '5619'",
+            "RP_PLACEHOLDER_GUARD_PORT: '5621'",
+        ):
+            self.assertIn(name, step)
 
 
 if __name__ == "__main__":

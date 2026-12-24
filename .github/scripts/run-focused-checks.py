@@ -25,11 +25,11 @@ PLAYWRIGHT_SPEC_SUFFIX = ".spec.ts"
 # Spec directory -> (config, needs_python_servers, project, pixel_baselines).
 # The config mirrors the npm script / quick.yml leg that already runs those
 # specs: visual and i18n pixel suites, the placeholder-guard and harness-reach
-# guard scans, the journey fake-server scenarios, the remote matrix (Chromium
-# project only: the focused run installs Chromium, never WebKit), and the
-# renderer fixtures. needs_python_servers mirrors the journey legs (uv +
-# Python 3.11 + `uv sync --all-extras` before the run, because the config
-# starts its fake web servers through `uv run`).
+# guard scans, the journey fake-server scenarios, and the remote matrix
+# (Chromium project only: the focused run installs Chromium, never WebKit).
+# needs_python_servers mirrors the journey legs (uv + Python 3.11 +
+# `uv sync --all-extras` before the run, because the config starts its fake
+# web servers through `uv run`).
 PLAYWRIGHT_ROUTES: tuple[tuple[str, str, bool, str | None, bool], ...] = (
     ("frontend/tests/e2e/visual/", "playwright.visual.config.ts", False, None, True),
     ("frontend/tests/e2e/i18n/", "playwright.i18n.config.ts", False, None, True),
@@ -61,13 +61,6 @@ PLAYWRIGHT_ROUTES: tuple[tuple[str, str, bool, str | None, bool], ...] = (
         "chromium",
         False,
     ),
-    (
-        "frontend/tests/e2e/renderers/",
-        "playwright.renderer.config.ts",
-        False,
-        "chromium",
-        False,
-    ),
 )
 
 # Spec directories whose only config drives WebKit (no CI leg runs them):
@@ -76,6 +69,24 @@ PLAYWRIGHT_WEBKIT_ONLY = (
     "frontend/tests/e2e/held-key/",
     "frontend/tests/e2e/slow-link/",
 )
+
+# Spec directories whose only config launches Chromium with a macOS-only
+# backend (`--use-angle=metal --enable-gpu` in playwright.renderer.config.ts):
+# the focused run installs Chromium on Linux only, so these are rejected at
+# plan time like the WebKit-only folders.
+PLAYWRIGHT_MACOS_ONLY = (
+    "frontend/tests/e2e/renderers/",
+)
+
+# Artifact root for the Playwright configs of one dispatch, relative to the
+# checkout root. Playwright empties outputDir at the start of every
+# `playwright test` invocation, so a mixed dispatch that runs several configs
+# serially would let each later config clear the earlier one's artifacts
+# (frontend/test-results, journey's ../.playwright-output, the i18n .output
+# dir, the shared frontend/playwright-report). Every config therefore gets its
+# own --output directory and HTML report folder under this root, which the
+# focused workflow uploads as one artifact.
+FOCUSED_PLAYWRIGHT_ROOT = ".playwright-focused-output"
 
 
 class InputError(ValueError):
@@ -126,6 +137,12 @@ def _playwright_route(value: str) -> tuple[str, bool, str | None, bool]:
             raise InputError(
                 f"Playwright spec needs WebKit but the focused run is "
                 f"Chromium-only: {value!r}"
+            )
+    for prefix in PLAYWRIGHT_MACOS_ONLY:
+        if value.startswith(prefix):
+            raise InputError(
+                f"Playwright spec needs a macOS-only Chromium backend but the "
+                f"focused run is Linux-only: {value!r}"
             )
     for prefix, config, needs_python, project, pixel in PLAYWRIGHT_ROUTES:
         if value.startswith(prefix):
@@ -320,30 +337,46 @@ def execute_plan(
         # script / quick.yml leg that already runs those specs; the specs
         # are passed as positional filters, the way test:e2e:chrome-top-inset
         # passes chrome-top-inset.spec.ts. Ports come from the configs
-        # themselves (no parallel legs share this job, so no port offset);
-        # CI=1 selects the CI reporters and refuses reused servers, the same
-        # as the ambient CI=true on the runner.
+        # themselves, shifted by the focused job's JOURNEY_PORT_OFFSET /
+        # RP_*_PORT step env when this job shares a host with the quick legs
+        # (MOR-2830); CI=1 selects the CI reporters and refuses reused
+        # servers, the same as the ambient CI=true on the runner.
         grouped: dict[str, list[str]] = {}
         for value in playwright_targets:
             config = _playwright_route(str(value))[0]
             grouped.setdefault(config, []).append(str(value))
+        pw_root = repo / FOCUSED_PLAYWRIGHT_ROOT
         for config, specs in grouped.items():
             project = _playwright_route(specs[0])[2]
-            argv = ["npx", "playwright", "test", "-c", f"./{config}"]
-            if project is not None:
-                argv += ["--project", project]
-            argv += [
-                str(PurePosixPath(spec).relative_to("frontend")) for spec in specs
-            ]
             short = Path(config).name.removeprefix("playwright.").removesuffix(
                 ".config.ts"
             )
+            # Each config writes its own --output directory and HTML report
+            # folder under one root (FOCUSED_PLAYWRIGHT_ROOT), so a mixed
+            # dispatch cannot clear an earlier config's artifacts. Both HTML
+            # directory variables point at the same folder: OUTPUT_DIR is the
+            # current name, REPORT the legacy one, and unknown variables are
+            # ignored, so exactly one of them takes effect on any version.
+            output_dir = pw_root / short / "output"
+            report_dir = pw_root / short / "report"
+            argv = ["npx", "playwright", "test", "-c", f"./{config}"]
+            if project is not None:
+                argv += ["--project", project]
+            argv += ["--output", str(output_dir)]
+            argv += [
+                str(PurePosixPath(spec).relative_to("frontend")) for spec in specs
+            ]
             commands.append(
                 (
                     f"playwright-{short}",
                     argv,
                     repo / "frontend",
-                    {**os.environ, "CI": "1"},
+                    {
+                        **os.environ,
+                        "CI": "1",
+                        "PLAYWRIGHT_HTML_OUTPUT_DIR": str(report_dir),
+                        "PLAYWRIGHT_HTML_REPORT": str(report_dir),
+                    },
                 )
             )
 

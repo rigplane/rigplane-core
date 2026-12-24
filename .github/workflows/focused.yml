@@ -42,10 +42,23 @@ concurrency:
 
 jobs:
   focused:
-    # Any home build runner, with DOKS core-build as overflow (owner 2026-12-16: a test run must not
-    # wait for one busy host). The arm64 heavy slot this used to require is a single runner.
-    runs-on: [self-hosted, linux, build]
+    # Pixel suites (visual, i18n) run on the same ARM64 build pool their
+    # baselines were rendered on (visual.yml); every other target runs on any
+    # home build runner, with DOKS core-build as overflow (owner 2026-12-16:
+    # a test run must not wait for one busy host).
+    # runs-on-allowlist: pixel input selects ["self-hosted", "Linux", "ARM64",
+    # "build"] (the visual.yml pool), everything else ["self-hosted",
+    # "Linux", "build"]; both are approved self-hosted pools, never
+    # GitHub-hosted.
+    runs-on: ${{ (contains(inputs.playwright_targets, 'frontend/tests/e2e/visual/') || contains(inputs.playwright_targets, 'frontend/tests/e2e/i18n/')) && fromJSON('["self-hosted", "Linux", "ARM64", "build"]') || fromJSON('["self-hosted", "Linux", "build"]') }}
     timeout-minutes: 15
+    # MOR-3778: presetting the variables Chromium's browser process adds at
+    # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
+    # loop test. Nothing in this repo reads them.
+    env:
+      DBUS_SESSION_BUS_ADDRESS: 'disabled:'
+      FC_FONTATIONS: '1'
+      VK_ICD_FILENAMES: ''
     steps:
       - name: Check out trusted workflow controls
         uses: actions/checkout@v6
@@ -143,6 +156,18 @@ jobs:
           FOCUSED_PLAYWRIGHT_TARGETS: ${{ inputs.playwright_targets }}
           UV_PYTHON: ${{ inputs.diagnostics && '3.11.17' || '3.11' }}
           FOCUSED_DIAGNOSTICS: ${{ inputs.diagnostics }}
+          # Several e2e legs can share one CI host (MOR-2830): the focused job
+          # takes its own journey port window and preview/fixture ports, clear
+          # of quick's journey shards (offsets 0..2400), its i18n preview
+          # ports (4173 pixel, 4174 ui-i18n), the fixture defaults quick and
+          # visual.yml serve (5399/5499/5599/5601), and full.yml's 12000
+          # journey window.
+          JOURNEY_PORT_OFFSET: '6800'
+          RP_I18N_PREVIEW_PORT: '4175'
+          RP_VISUAL_PORT: '5419'
+          RP_GALLERY_PORT: '5519'
+          RP_HARNESS_REACH_PORT: '5619'
+          RP_PLACEHOLDER_GUARD_PORT: '5621'
         run: >-
           python3 control/.github/scripts/run-focused-checks.py
           --repo target
@@ -182,20 +207,18 @@ jobs:
           # run; only the upload is conditional.
           retention-days: 1
 
-      # The Playwright configs write outside frontend/: journey/remote to
-      # target/.playwright-output, the default test-results and html report
-      # to frontend/, the i18n suite to its .output dir. Uploaded always,
-      # green or red, for two days; empty when no spec writes anything.
+      # Every Playwright config writes its own --output directory and HTML
+      # report folder under target/.playwright-focused-output (see
+      # run-focused-checks.py), so a mixed dispatch uploads one root.
+      # Uploaded always, green or red, for two days; empty when no spec
+      # writes anything.
       - name: Upload Playwright results
         if: always() && steps.plan.outputs.has_playwright == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: focused-playwright-${{ inputs.revision }}-${{ github.run_attempt }}
           path: |
-            target/.playwright-output
-            target/frontend/test-results
-            target/frontend/playwright-report
-            target/frontend/tests/e2e/i18n/.output
+            target/.playwright-focused-output
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 2
