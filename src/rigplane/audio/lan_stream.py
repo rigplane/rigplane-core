@@ -511,18 +511,25 @@ class _RxPlayoutBuffer:
         ms = round(min(excursion, _RX_MAX_DELAY - _RX_HEADROOM) * 1000)
         if ms + round(_RX_HEADROOM * 1000) <= round(_RX_MIN_DELAY * 1000):
             return
-        self._last_excursion = max(self._last_excursion, now)
+        if (ms / 1000 + _RX_HEADROOM) > self.delay - self._last_duration:
+            # Only an excursion that needs the present delay restarts the calm
+            # window; a smaller one just limits how far the delay may fall.
+            self._last_excursion = max(self._last_excursion, now)
         while self._peaks and self._peaks[0][0] <= now - _RX_CALM_WINDOW:
             self._peaks.popleft()
         while self._peaks and self._peaks[-1][1] <= ms:
             self._peaks.pop()
         self._peaks.append((now, ms))
 
-    def target(self, now: float) -> float:
+    def _needed(self, now: float) -> float:
+        """The delay that covers every excursion inside the calm window."""
         for arrived, ms in self._peaks.copy():
             if arrived > now - _RX_CALM_WINDOW:
                 return (ms + round(_RX_HEADROOM * 1000)) / 1000
-        return max(_RX_MIN_DELAY, self.delay - self._decay_budget(now))
+        return _RX_MIN_DELAY
+
+    def target(self, now: float) -> float:
+        return max(self._needed(now), self.delay - self._decay_budget(now))
 
     def _decay_budget(self, now: float) -> float:
         calm_since = max(self._last_excursion + _RX_CALM_WINDOW, self._decay_at)
@@ -756,15 +763,16 @@ class _RxPlayoutBuffer:
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
             if self._resuming and seq == self._newest and not timely:
                 # Keep the old deadlines for the earlier media in a burst.
-                # Restart at the newest arrival without adding buffer delay.
-                self.delay = max(self.delay, target)
-                self._media_at = arrival - self.delay
+                # Restart at the newest arrival like a new stream: buffer it for
+                # the delay the link needed before the gap. The burst's peaks
+                # were measured on the clock this restart replaces (MOR-6520).
+                self._media_at = arrival
                 self._lag = 0.0
                 self._cadence_samples.clear()
                 self._cadence_low = None
-                source_at = self._media_at
-                deadline = arrival
-                timely = True
+                self._peaks.clear()
+                self._last_excursion = now
+                return None
         # A late event-loop wakeup cannot send a backlog past the hard cap.
         past_cap = now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
         expired = past_cap or now >= deadline + duration
@@ -785,7 +793,7 @@ class _RxPlayoutBuffer:
             budget = self._decay_budget(now)
             if (
                 budget + _CLOCK_EPSILON >= duration
-                and self.delay - _RX_MIN_DELAY >= duration
+                and self.delay - self._needed(now) >= duration
             ):
                 # Use this silence slot to shorten a grown jitter delay.
                 self.delay -= duration
@@ -909,19 +917,21 @@ class _RxPlayoutBuffer:
         # Paced lag tracks the source clock. Only unpaced waits can be undone
         # by consuming buffered media during calm playout.
         repayable_lag = 0.0 if self._paced_source else self._lag
-        reduction = self.delay - _RX_MIN_DELAY + repayable_lag
+        needed = min(self.delay, self._needed(now))
+        reduction = self.delay - needed + repayable_lag
+        if reduction <= _CLOCK_EPSILON:
+            # Calm time spent at the needed delay must not pay for a sudden
+            # drop when the excursion that needed it leaves the window.
+            self._decay_at = now
+            return False
         budget = self._decay_budget(now)
         successor = self._buffer.get(next_seq)
-        if (
-            successor is None
-            or reduction <= _CLOCK_EPSILON
-            or budget + _CLOCK_EPSILON < min(duration, reduction)
-        ):
+        if successor is None or budget + _CLOCK_EPSILON < min(duration, reduction):
             return False
         if reduction < duration:
             self._media_at -= repayable_lag
             self._lag -= repayable_lag
-            self.delay = _RX_MIN_DELAY
+            self.delay = needed
             return False
         if self._frame_bytes:
             data = datagram.packet.data
