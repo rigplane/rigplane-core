@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane._poller_types import (
     CommandQueue,
     EnableScope,
@@ -329,7 +329,9 @@ async def test_get_reads_emit_hamlib_observations() -> None:
 
 @pytest.mark.asyncio
 async def test_observation_poller_drains_web_commands_before_readback() -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the queued SetPreamp(2) needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -455,7 +457,9 @@ async def test_refused_ptt_cycle_completes_with_write_reconciled() -> None:
     PTT publishes unknown each cycle without the raw PTT path, the VFO
     still arrives, and a queued control write is still reconciled.
     """
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the queued SetPreamp(2) needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -738,7 +742,9 @@ async def test_observation_poller_discards_nonmatching_readback_expectation() ->
 async def test_observation_poller_discards_expectation_when_readback_unavailable(
     cancel: bool,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``set_preamp`` level-2 intent needs the daemon's list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -858,7 +864,9 @@ async def test_observation_poller_reconciles_slow_control_set_without_waiting_fo
     path_text: str,
     expected_value: object,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``set_preamp`` parameter needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -936,7 +944,9 @@ async def test_observation_poller_reconciles_slow_control_set_without_waiting_fo
 async def test_observation_poller_correlates_slow_control_after_overlay_ttl_edge() -> (
     None
 ):
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the level-2 intent needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -1151,7 +1161,9 @@ async def test_radio_observation_poller_emits_adapter_covered_reads() -> None:
 async def test_stale_external_rigctld_poll_clears_correlation_at_generation_boundary(
     slow: bool,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the slow ``SetPreamp(2)`` needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         async with RigctldClientRadio(host=server.host, port=server.port) as radio:
             store = StateStore()
             queue = CommandQueue()
@@ -1359,7 +1371,10 @@ async def test_vfo_observation_available_when_rigctld_supports_it() -> None:
 
 @pytest.mark.asyncio
 async def test_ptt_and_slow_control_reads_cover_declared_rigctld_capabilities() -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``preamp_db = 12`` reading maps to level 1 only
+    # through the daemon's own list.
+    state = FakeRigctldState(dump_state_model_id=1, preamp_db_values=(12, 20))
+    async with FakeRigctldServer(state=state) as server:
         server.state.ptt = 1
         server.state.preamp_db = 12
         server.state.att_db = 18
