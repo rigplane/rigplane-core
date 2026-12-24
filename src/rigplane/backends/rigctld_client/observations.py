@@ -186,6 +186,10 @@ def build_external_rigctld_acquisition_profile(
             return FieldCapability(
                 path=path,
                 availability=FieldAvailability.UNSUPPORTED,
+                # MOR-6177: a level the daemon does not list can never be
+                # observed, so startup must not wait for it -- the same
+                # rule MOR-181's ``_control_capability`` applies.
+                startup_required=False,
                 diagnostic=f"External rigctld does not list the {level} level",
             )
         return FieldCapability(
@@ -307,6 +311,35 @@ def build_external_rigctld_acquisition_profile(
                 ),
             )
         )
+    field_policies = {
+        _FREQ: _MEDIUM_READ_POLICY,
+        _MODE: _MEDIUM_READ_POLICY,
+        _FILTER: _MEDIUM_READ_POLICY,
+        _PTT: _MEDIUM_READ_POLICY,
+        OBSERVED_PTT_PATH: _MEDIUM_READ_POLICY,
+        _ACTIVE_VFO: _MEDIUM_READ_POLICY,
+        _RF_GAIN: _SLOW_CONTROL_POLICY,
+        _AF_LEVEL: _SLOW_CONTROL_POLICY,
+        _PREAMP: _SLOW_CONTROL_POLICY,
+        _ATT: _SLOW_CONTROL_POLICY,
+        _NB: _SLOW_CONTROL_POLICY,
+        _NR: _SLOW_CONTROL_POLICY,
+    }
+    # MOR-6177: a meter/power path gets a policy exactly when the daemon
+    # listed the level (the same condition its capability carries).
+    # ``AcquisitionScheduler.unobserved_startup_paths`` waits on every
+    # ``field_policies`` key whose capability is startup-required, so a
+    # policy without the daemon's listing would hold startup for a path
+    # that can never be observed.
+    if level_support is not None:
+        if level_support.strength:
+            field_policies[_S_METER] = _MEDIUM_READ_POLICY
+        if level_support.power_meter:
+            field_policies[_POWER_METER] = _TX_METER_POLICY
+        if level_support.swr:
+            field_policies[_SWR_METER] = _TX_METER_POLICY
+        if level_support.rfpower_get and level_support.rfpower_set:
+            field_policies[_POWER_LEVEL] = _SLOW_CONTROL_POLICY
     return RadioAcquisitionProfile(
         provider="external_rigctld",
         capabilities=tuple(capabilities),
@@ -314,24 +347,7 @@ def build_external_rigctld_acquisition_profile(
             cadence_seconds=2.0,
             freshness_ttl_seconds=8.0,
         ),
-        field_policies={
-            _FREQ: _MEDIUM_READ_POLICY,
-            _MODE: _MEDIUM_READ_POLICY,
-            _FILTER: _MEDIUM_READ_POLICY,
-            _PTT: _MEDIUM_READ_POLICY,
-            OBSERVED_PTT_PATH: _MEDIUM_READ_POLICY,
-            _ACTIVE_VFO: _MEDIUM_READ_POLICY,
-            _S_METER: _MEDIUM_READ_POLICY,
-            _POWER_METER: _TX_METER_POLICY,
-            _SWR_METER: _TX_METER_POLICY,
-            _POWER_LEVEL: _SLOW_CONTROL_POLICY,
-            _RF_GAIN: _SLOW_CONTROL_POLICY,
-            _AF_LEVEL: _SLOW_CONTROL_POLICY,
-            _PREAMP: _SLOW_CONTROL_POLICY,
-            _ATT: _SLOW_CONTROL_POLICY,
-            _NB: _SLOW_CONTROL_POLICY,
-            _NR: _SLOW_CONTROL_POLICY,
-        },
+        field_policies=field_policies,
     )
 
 

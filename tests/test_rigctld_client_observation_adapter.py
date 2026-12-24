@@ -33,6 +33,7 @@ from rigplane.backends.rigctld_client.observations import (
 from rigplane.backends.rigctld_client.transport import (
     RigctldCommandError,
     RigctldControlSupport,
+    RigctldLevelSupport,
 )
 from rigplane.core.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason, StartupAborted
@@ -1335,14 +1336,45 @@ def test_capability_gaps_are_explicit_for_external_rigctld_profile() -> None:
     ),
     ids=("no-statement", "lists-nothing"),
 )
+@pytest.mark.parametrize(
+    "level_support",
+    (
+        None,
+        # A statement that lists none of the meter/power levels.
+        RigctldLevelSupport(
+            strength=False,
+            power_meter=False,
+            swr=False,
+            rfpower_get=False,
+            rfpower_set=False,
+        ),
+        # A statement that lists every level, both RFPOWER directions.
+        RigctldLevelSupport(
+            strength=True,
+            power_meter=True,
+            swr=True,
+            rfpower_get=True,
+            rfpower_set=True,
+        ),
+    ),
+    ids=("no-statement", "lists-nothing", "lists-everything"),
+)
 def test_unsupported_capabilities_are_never_required_at_startup(
     vfo_supported: bool,
     control_support: RigctldControlSupport | None,
+    level_support: RigctldLevelSupport | None,
 ) -> None:
-    """MOR-181: startup never waits for a control the daemon does not list."""
+    """MOR-181/MOR-6177: startup never waits for what the daemon does not list.
+
+    A control or level without the daemon's statement can never be
+    observed, so it must not hold the startup gate -- including when no
+    block parsed at all (``None``), the MOR-6177 regression where the
+    meter/power policies sat in ``field_policies`` unconditionally.
+    """
     profile = build_external_rigctld_acquisition_profile(
         vfo_supported=vfo_supported,
         control_support=control_support,
+        level_support=level_support,
     )
     scheduler = AcquisitionScheduler(profile=profile)
 
@@ -1351,6 +1383,19 @@ def test_unsupported_capabilities_are_never_required_at_startup(
     # Not vacuous: the profile always leaves pollable paths outstanding.
     assert pending
     assert all(profile.capability_for(path).can_poll for path in pending)
+    # The level paths join the startup set exactly when the daemon listed
+    # them (the TX meters never join: their policies are ``tx_only``).
+    s_meter = FieldPath.receiver("main", "meters", "s_meter")
+    power_meter = FieldPath.global_("meters", "power")
+    swr_meter = FieldPath.global_("meters", "swr")
+    power_level = FieldPath.global_("operator_controls", "power_level")
+    listed = level_support is not None
+    assert (s_meter in pending) is bool(listed and level_support.strength)
+    assert (power_level in pending) is bool(
+        listed and level_support.rfpower_get and level_support.rfpower_set
+    )
+    assert power_meter not in pending
+    assert swr_meter not in pending
 
 
 @pytest.mark.asyncio
