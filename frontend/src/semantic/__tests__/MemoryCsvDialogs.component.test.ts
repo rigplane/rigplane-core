@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import MemoryCsvDialogs from '../MemoryCsvDialogs.svelte';
 import { loadMemoryChannels, persistMemoryChannels } from '../memory-channels';
-import { localRow } from '../memory-window-model';
+import type { MemoryEntryDto } from '../../lib/types/memory-list';
+import { localRow, rowFromEntry } from '../memory-window-model';
 
 const cleanups: Array<() => void> = [];
 const onImported = vi.fn();
@@ -211,6 +212,19 @@ describe('CSV import dialog: modes the connected radio does not have', () => {
 });
 
 describe('CSV export dialog', () => {
+  it('says before saving how many channels have an unknown shift or tone, and where the note is', () => {
+    const repeater = (channel: number): MemoryEntryDto => ({
+      group: 0, channel, empty: false, status: 'stored', name: 'R', frequencyHz: 145_600_000, mode: 'FM',
+      duplex: 'minus', offsetHz: null, toneMode: 'tone', toneCentiHz: null,
+    });
+    const entries = [repeater(1), repeater(2)];
+    render('export', { shown: entries.map((entry) => rowFromEntry(entry, true)), entries });
+    expect([...(at('mc-export-losses')?.querySelectorAll('li') ?? [])].map((item) => item.textContent)).toEqual([
+      'Channels with an unknown shift, a note is in Comment: 2',
+      'Channels with an unknown tone, a note is in Comment: 2',
+    ]);
+  });
+
   it('names the losses before saving and copies the same text', async () => {
     const writeText = vi.fn(async (_: string) => undefined);
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
