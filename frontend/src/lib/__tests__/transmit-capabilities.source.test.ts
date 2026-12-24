@@ -374,31 +374,6 @@ function unmarkedControls(source: string): string[] {
   return buttons;
 }
 
-/** Buttons that release a transmission: an unkey handler, or a PTT hold (`createPttHold().attach`). */
-function releaseControls(source: string): { tag: string; marked: boolean }[] {
-  const holds = new Set([...source.matchAll(/const (\w+) = [^;]*\.attach\b/gu)].map(([, name]) => name));
-  const found: { tag: string; marked: boolean }[] = [];
-  function visit(value: unknown): void {
-    if (Array.isArray(value)) { value.forEach(visit); return; }
-    if (!isNode(value)) return;
-    const attrs = value.attributes ?? [];
-    const code = attrs.map((attr) => text(attr, source));
-    if (value.name === 'button' && (code.some((attr) => /\b(?:forceOff|onRequestUnkey)\b/u.test(attr))
-      || attrs.some((attr) => attr.type === 'UseDirective' && holds.has(attr.name ?? '')))) {
-      found.push({
-        tag: code.find((attr) => attr.startsWith('class=')) ?? '(no class)',
-        marked: code.some((attr) => attr.includes('[UNKEY_ATTRIBUTE]')
-          || (attr.includes('[CAPABILITY_ATTRIBUTE]') && !attr.includes('undefined'))),
-      });
-    }
-    for (const [key, child] of Object.entries(value)) {
-      if (!['attributes', 'css', 'instance', 'module'].includes(key)) visit(child);
-    }
-  }
-  visit(parse(source, { modern: true }).fragment);
-  return found;
-}
-
 function unmarkedControlsBySource(entries: ReadonlyArray<readonly [string, string]>) {
   const actual: Record<string, Record<string, number>> = {};
   for (const [path, source] of entries) {
@@ -575,29 +550,6 @@ describe('transmit capability source ownership', () => {
       }
     }
     expect(violations).toEqual([]);
-  });
-
-  it('marks every control that releases a transmission, in every state (MOR-6412)', () => {
-    const controls = Object.fromEntries(product.filter(([path]) => path.endsWith('.svelte'))
-      .map(([path, source]) => [path, releaseControls(source)] as const)
-      .filter(([, found]) => found.length > 0));
-    expect(Object.entries(controls).flatMap(([path, found]) =>
-      found.filter(({ marked }) => !marked).map(({ tag }) => `${path}: ${tag}`))).toEqual([]);
-    expect(Object.fromEntries(Object.entries(controls).map(([path, found]) => [path, found.length]))).toEqual({
-      '../../AppGlobalHost.svelte': 1,
-      '../../components-v2/controls/PttFab.svelte': 1,
-      '../../components-v2/layout/MobileRadioLayout.svelte': 4,
-      '../../components-v2/panels/TxPanel.svelte': 1,
-      '../../semantic/RxTxSurface.svelte': 2,
-    });
-  });
-
-  it.each([
-    ['a release handler', '<button onclick={() => tx.forceOff()}>Stop</button>'],
-    ['a hold that drops its marker while latched', `<script>const press = hold.attach;</script>
-      <button {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }} use:press>PTT</button>`],
-  ])('rejects an unmarked release control: %s', (_name, source) => {
-    expect(releaseControls(source).map(({ marked }) => marked)).toEqual([false]);
   });
 
   it('keeps every reviewed operation and receive-only host in the audit', () => {

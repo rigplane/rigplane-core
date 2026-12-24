@@ -507,6 +507,16 @@ describe('operation variants and composite renderers', () => {
     flushSync();
     const release = target.querySelector('button')!;
     expect(release.closest(markerSelector), NEVER_GUARDED.unkey.reason).toBeNull();
+    expect(release.hasAttribute('data-rp-unkey')).toBe(true);
+  });
+
+  it.each([
+    ['ptt-strip-unkey', { releaseRequired: true }],
+    ['ptt-fab-unkey', { releaseRequired: true, radioTx: 'on' }],
+  ] as const)('marks the portrait release %s (MOR-6412)', async (testId, owed) => {
+    harness.tx = { ...IDLE_TX, ...owed };
+    await render('mobile');
+    expect(target.querySelector(`[data-testid="${testId}"]`)!.hasAttribute('data-rp-unkey')).toBe(true);
   });
 
   it('also marks the phone landscape PTT', async () => {
