@@ -174,7 +174,7 @@ export class CanvasSurface {
         ? null
         : new IntersectionObserver(
             (entries) => {
-              this.intersecting = entries[0]?.isIntersecting === true;
+              this.intersecting = entries.at(-1)?.isIntersecting === true;
               this.updateVisibility();
             },
             { rootMargin: this.options.rootMargin },

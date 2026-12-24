@@ -46,6 +46,8 @@ from ._usb_pairing import (
     candidates_for_serial_port,
     same_endpoint_records,
 )
+from . import _usb_raw_linux
+from ._usb_names import endpoint_name_key
 from ._usb_raw_linux import RawLinux
 from ._usb_raw_macos import RawMacos
 from ._usb_reader_failure import reader_overrun
@@ -178,6 +180,18 @@ class AudioTopologyUnavailableError(AudioDeviceSelectionError):
     pairing_check: PairingCheckFailure | None = None
 
 
+class AudioDeviceHeldCardError(AudioDeviceSelectionError):
+    """The radio's Linux sound card is held, so PortAudio never listed it.
+
+    MOR-6256: raised in place of the not-found refusal the held card caused
+    (``no_codec``, ``override_not_found`` or one direction's), chained from
+    it. Only the reason changes: ``missing_direction`` is the replaced
+    refusal's own, and the re-scan and retry treat it like that refusal.
+    """
+
+    detail_reason: AudioStartFailureDetailReason = "card_held_not_listed"
+
+
 class AudioDriverLifecycleError(RuntimeError):
     """Raised on invalid USB audio lifecycle operations."""
 
@@ -268,6 +282,9 @@ AudioStartFailureDetailReason = Literal[
     "audio_library_missing",
     "open_timeout",
     "device_in_use",
+    # A ``device_in_use`` whose cause Core knows: on Linux the radio's sound
+    # card is held by another program, so the OS never listed it (MOR-6256).
+    "card_held_not_listed",
     "device_access_denied",
     "format",
     # Core has no typed reason for it.
@@ -408,6 +425,10 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
         (AudioLibraryMissingError, "audio_library_missing", "audio_library_missing"),
         (AudioCaptureOpenTimeoutError, "open_timeout", "open_timeout"),
         (AudioDeviceBusyError, "device_in_use", "device_in_use"),
+        # MOR-6256: the held-card refusal publishes as in-use with its known
+        # cause; it has no holder, facts or candidates (the chain has no
+        # busy error), and keeps the replaced refusal's missing_direction.
+        (AudioDeviceHeldCardError, "device_in_use", "card_held_not_listed"),
         (AudioFormatUnsupportedError, "format", "format"),
     )
     # The outermost classified exception is the newest failure.
@@ -448,6 +469,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                         _in_use_holder(chain) if category == "device_in_use" else None
                     ),
                     busy=_in_use_facts(chain) if category == "device_in_use" else None,
+                    missing_direction=getattr(error, "missing_direction", None),
                 )
     # Nothing typed before it: a selection refusal Core does not classify
     # still knows why it refused.
@@ -1400,6 +1422,56 @@ def _no_device(direction: AudioDirection) -> AudioDeviceSelectionError:
 
 SelectionRefusal = AudioDeviceSelectionError | WindowsAudioTopologyError
 """What a direction's selection refused with; its start raises it."""
+
+
+def _held_card_selection(
+    selection: UsbAudioSelection,
+    records: RawWindows | RawMacos | RawLinux,
+    card: str | None,
+    saved: tuple[str | None, str | None],
+) -> UsbAudioSelection:
+    """The selection with a held Linux card's refusals named in-use (MOR-6256).
+
+    PortAudio opens each ALSA card to read its capabilities and silently
+    drops one another program holds, so the radio's held card fails as "not
+    found" (``no_codec``, ``override_not_found`` or a missing direction).
+    Where the pairing proves the card is the radio's — its ``unlisted_card``
+    or the paired ``codec_node`` — each refused side whose own direction of
+    the card reads held right now is replaced by the held-card refusal,
+    chained from it and keeping its ``missing_direction``: the reason
+    changes, nothing else. A saved selector counts only when it means this
+    card (the stable path form or the card's name); a side without one that
+    inherited the other side's refusal is judged with the other side's
+    selector, so a saved external card that is gone never turns into "the
+    radio's card is held". No device, program or person name in the error.
+    """
+    if not (isinstance(records, RawLinux) and card):
+        return selection
+    row = next((r for r in records.audio_devices if r.get("usb_device") == card), {})
+    card_num = str(row.get("device", ""))[4:]
+    name = endpoint_name_key(f"{row.get('name', '')} (hw:{card_num},0)")
+    sides: list[UsbAudioDevice | SelectionRefusal] = []
+    plans = zip((selection.rx, selection.tx), ("capture", "render"), strict=True)
+    for index, (side, flow) in enumerate(plans):
+        selector = saved[index] if saved[index] is not None else saved[1 - index]
+        reason = getattr(side, "detail_reason", None) or getattr(side, "reason", None)
+        target = (selector or "").partition("|")[2]
+        means_card = (card + ":pcm0").casefold() == target.casefold() or (
+            endpoint_name_key(target.removeprefix("name:")) == name
+        )
+        if (
+            reason in ("no_codec", "override_not_found", "no_rx_device", "no_tx_device")
+            and (selector is None or means_card)
+            and _usb_raw_linux.alsa_direction_held(row, flow) is True
+        ):
+            held = AudioDeviceHeldCardError(
+                "The radio's sound card is in use and was not listed.",
+                missing_direction=getattr(side, "missing_direction", None),
+            )
+            held.__cause__ = side
+            side = held
+        sides.append(side)
+    return UsbAudioSelection(sides[0], sides[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -2470,21 +2542,39 @@ class UsbAudioDriver:
                 and snapshot.os == "windows"
                 else {}
             )
+            refusal: WindowsAudioTopologyError | None = None
             if self._config.rx_device is not None or self._config.tx_device is not None:
-                return _select_usb_audio_devices(
+                selection = _select_usb_audio_devices(
                     devices,
                     rx_device=self._config.rx_device,
                     tx_device=self._config.tx_device,
                     snapshot=snapshot,
                     **prefer,
                 )
-            mapping = pair(snapshot, serial_port, self._usb_identity, **prefer)
-            if isinstance(mapping, PairRefused):
-                raise pairing_refusal_error(mapping)
-            return UsbAudioSelection(
-                _mapped_device(devices, mapping.rx_index, "rx"),
-                _mapped_device(devices, mapping.tx_index, "tx"),
+                mapping = None
+                if isinstance(records, RawLinux) and "override_not_found" in {
+                    getattr(s, "detail_reason", None)
+                    for s in (selection.rx, selection.tx)
+                }:
+                    mapping = pair(snapshot, serial_port, self._usb_identity, **prefer)
+            else:
+                mapping = pair(snapshot, serial_port, self._usb_identity, **prefer)
+                if isinstance(mapping, PairRefused):
+                    refusal = pairing_refusal_error(mapping)
+                    selection = UsbAudioSelection(refusal, refusal)
+                else:
+                    selection = UsbAudioSelection(
+                        _mapped_device(devices, mapping.rx_index, "rx"),
+                        _mapped_device(devices, mapping.tx_index, "tx"),
+                    )
+            card = getattr(mapping, "codec_node", None) or getattr(
+                mapping, "unlisted_card", None
             )
+            saved = (self._config.rx_device, self._config.tx_device)
+            selection = _held_card_selection(selection, records, card, saved)
+            if refusal is not None and selection.rx is selection.tx is refusal:
+                raise refusal
+            return selection
         candidates = [d for d in devices if _name_score(d.name) < 99]
         for direction in ("rx", "tx"):
             identities = {

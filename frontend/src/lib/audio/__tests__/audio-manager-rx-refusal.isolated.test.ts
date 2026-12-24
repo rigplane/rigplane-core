@@ -677,6 +677,46 @@ describe('RX refusal reason routing (MOR-3823)', () => {
     );
   });
 
+  // MOR-6256: on Linux the held card was never listed, so the frame's
+  // additive detailReason tells "in use" from "not there"; the exact wire
+  // frame the backend emits
+  // (src/rigplane/web/handlers/audio.py: _notify_relay_start_failure).
+  const CARD_HELD_TOAST_TEXT =
+    "The radio's sound card is in use by another program. On the computer the radio is connected to, close programs that use sound: WSJT-X, browser tabs, the volume control window. If that does not help, turn this card off in the sound settings and try again.";
+
+  it('device_in_use with detailReason card_held_not_listed gets the held-card toast', async () => {
+    const { audioManager, audio, notify, socket } = await rig('localhost');
+    serverText(socket, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device_in_use',
+      reason: 'device_in_use',
+      detailReason: 'card_held_not_listed',
+    });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('error', CARD_HELD_TOAST_TEXT, 'rxAudioCardHeld');
+    expect(audioManager.rxEnabled).toBe(false);
+    expect(audio.getAudioState().rxError).toBe(true);
+  });
+
+  it.each([
+    ['an unknown detail reason', 'held_by_pulseaudio'],
+    ['a non-string detail reason', 42],
+  ])('device_in_use with %s keeps the generic in-use toast', async (_label, detailReason) => {
+    const { notify, socket } = await rig('localhost');
+    serverText(socket, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device_in_use',
+      reason: 'device_in_use',
+      detailReason,
+    });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      "The radio's audio input is in use by another program. Close it, then turn the audio on again.",
+      'rxAudioDeviceInUse',
+    );
+  });
+
   // P22: Windows refused the open with E_ACCESSDENIED — another program
   // holds the endpoint or the microphone privacy toggle blocks it.
   const ACCESS_DENIED_TOAST_TEXT =
@@ -962,6 +1002,29 @@ describe('RX refusal toast through the real runtime notification path (MOR-3823)
     const socket = FakeWebSocket.instances[0];
     socket.open();
     serverText(socket, IN_USE_REFUSAL_FRAME);
+    flushSync();
+
+    expect(renderedErrorToasts()).toEqual([text]);
+  });
+
+  it.each([
+    ['en-US', 'The radio\'s sound card is in use by another program. On the computer the radio is connected to, close programs that use sound: WSJT-X, browser tabs, the volume control window. If that does not help, turn this card off in the sound settings and try again.'],
+    ['ru-RU', 'Звуковая карта радио занята другой программой. На компьютере, к которому подключено радио, закройте программы со звуком: WSJT-X, вкладки браузера, окно громкости. Если не помогло, выключите эту карту в настройках звука и попробуйте снова.'],
+    ['ja-JP', '無線機のサウンドカードは別のプログラムが使用中です。無線機を接続しているパソコンで、音声を使うプログラム（WSJT-X、ブラウザーのタブ、音量調整のウィンドウ）を閉じてください。解決しない場合は、サウンド設定でこのカードをオフにして、もう一度お試しください。'],
+  ])('renders the held-card sentence in %s through the real runtime path', (locale, text) => {
+    setLocale(locale as 'en-US' | 'ru-RU' | 'ja-JP');
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    runtimeBoundAudioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device_in_use',
+      reason: 'device_in_use',
+      detailReason: 'card_held_not_listed',
+    });
     flushSync();
 
     expect(renderedErrorToasts()).toEqual([text]);

@@ -25,15 +25,16 @@ vi.mock('$lib/transport/ws-client', () => ({
 import RxAudioRestoreStatus from '../RxAudioRestoreStatus.svelte';
 import { setLocale } from '$lib/i18n';
 import { retryAudio } from '$lib/runtime/commands/audio-retry';
+import { setAudioSessionState } from '$lib/stores/rx-silence.svelte';
 
 const failure: AudioReceiveFailurePublic = {
   stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
 };
 const locales: [LocaleCode, string, string, string, string, string][] = [
-  ['en-US', 'Retry', 'Audio retry is not supported.', 'Audio retry is not available in the current state.',
-    'Audio retry is not available while transmitting.', 'Audio retry was refused.'],
-  ['ru-RU', 'Повторить', 'Повторное восстановление звука не поддерживается.', 'Повторное восстановление звука сейчас недоступно.',
-    'Повторное восстановление звука недоступно во время передачи.', 'В повторном восстановлении звука отказано.'],
+  ['en-US', 'Retry', 'Retry is not supported.', 'Retry is not available right now.',
+    'Retry is not available while transmitting.', 'Retry did not work.'],
+  ['ru-RU', 'Повторить', 'Повтор не поддерживается.', 'Повтор сейчас недоступен.',
+    'Во время передачи повтор недоступен.', 'Повторить не удалось.'],
   ['ja-JP', '再試行', '音声の再試行はサポートされていません。', '現在の状態では音声を再試行できません。',
     '送信中は音声を再試行できません。', '音声の再試行が拒否されました。'],
 ];
@@ -58,6 +59,7 @@ function reply(result: Record<string, unknown>, id = transport.sendCommand.mock.
 beforeEach(() => {
   transport.sendCommand.mockReset().mockReturnValue(true);
   setLocale('en-US');
+  setAudioSessionState(null);
 });
 afterEach(async () => {
   if (component) await unmount(component);
@@ -67,6 +69,7 @@ afterEach(async () => {
   vi.useRealTimers();
   document.body.innerHTML = '';
   setLocale('en-US');
+  setAudioSessionState(null);
 });
 
 describe('RX restoration retry', () => {
@@ -120,6 +123,58 @@ describe('RX restoration retry', () => {
     });
   });
 
+  it('clears a refusal by itself 5 s after it appeared, bringing the message with Retry back', async () => {
+    vi.useFakeTimers();
+    const target = render();
+    const button = retryButton(target);
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' });
+    await tick();
+    expect(target.textContent).toContain('Retry is not available right now.');
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(target.textContent).toContain('Retry is not available right now.');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.textContent).not.toContain('Retry is not available right now.');
+    expect(target.textContent).toContain('RX audio could not be restored');
+    expect(button.disabled).toBe(false);
+  });
+
+  it('re-arms the 5 s clock on a new press and never fires the timer after unmount', async () => {
+    vi.useFakeTimers();
+    const target = render();
+    const button = retryButton(target);
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' });
+    await tick();
+    await vi.advanceTimersByTimeAsync(4_000);
+    // A new press starts the clock anew: the second refusal still stands
+    // 4.999 s after IT appeared.
+    button.click();
+    reply({ accepted: false, reason: 'unsupported' }, transport.sendCommand.mock.calls[1][2]!);
+    await tick();
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(target.textContent).toContain('Retry is not supported.');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.textContent).not.toContain('Retry is not supported.');
+    // A refusal whose timer is still pending must not fire after unmount.
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' }, transport.sendCommand.mock.calls[2][2]!);
+    await tick();
+    // The refusal's own 5 s clock is the only timer left (the command's
+    // 10 s timeout went with its reply), so the clear below is proven on
+    // a timer that really exists.
+    expect(vi.getTimerCount()).toBe(1);
+    await unmount(component!);
+    component = null;
+    // The timer is really cleared by the unmount, not merely silent.
+    expect(vi.getTimerCount()).toBe(0);
+    // No clock fire after unmount: running every timer to completion must
+    // simply do nothing (a leaked timer would throw on the dead component).
+    await vi.runAllTimersAsync();
+    await tick();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each(['not-sent', 'error', 'invalid-result', 'disconnected', 'timeout'])('re-enables after %s and shows a failure', async (outcome) => {
     vi.useFakeTimers();
     if (outcome === 'not-sent') transport.sendCommand.mockReturnValue(false);
@@ -132,10 +187,13 @@ describe('RX restoration retry', () => {
     } else if (outcome === 'invalid-result') reply({});
     else if (outcome === 'disconnected') {
       for (const handler of transport.transitions) handler({ state: 'disconnected', epoch: 2 });
-    } else if (outcome === 'timeout') await vi.runAllTimersAsync();
+    // The command's own 10 s timeout (audio-retry.ts) — never
+    // runAllTimersAsync, which would also fire the MOR-6056 5 s
+    // refusal-dismiss clock and clear the refusal being asserted.
+    } else if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
     await tick();
     expect(button.disabled).toBe(false);
-    expect(target.textContent).toContain('Audio retry failed. Please try again.');
+    expect(target.textContent).toContain('Retry did not work. Please try again.');
   });
 
   it('removes pending listeners when unmounted', async () => {
@@ -153,6 +211,48 @@ describe('RX restoration retry', () => {
     const button = retryButton(render());
     expect(button.textContent).not.toContain('[missing:');
     expect(button.textContent?.trim()).not.toBe('Retry');
+  });
+});
+
+describe('RX restore in progress (MOR-6056)', () => {
+  const restoringTexts: [LocaleCode, string][] = [
+    ['en-US', 'Restoring RX audio…'],
+    ['ru-RU', 'Восстанавливаю звук приёма (RX)…'],
+    ['ja-JP', 'RX 音声を復旧しています…'],
+  ];
+
+  it.each(restoringTexts)('shows the line in %s with no button and no failure styling', (locale, text) => {
+    setLocale(locale);
+    setAudioSessionState('recovering');
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring-message"]')?.textContent).toBe(text);
+    expect(target.querySelector('button')).toBeNull();
+    expect(target.querySelector('[data-testid="rx-audio-restore-failed"]')).toBeNull();
+  });
+
+  it('disappears once the session reports a live state', () => {
+    setAudioSessionState('recovering');
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).not.toBeNull();
+    setAudioSessionState('rx_only');
+    flushSync();
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(target.textContent).toBe('');
+  });
+
+  it('lets the failure text and Retry win over the restoring line', () => {
+    setAudioSessionState('recovering');
+    const target = render();
+    expect(target.querySelector('[data-testid="rx-audio-restore-failed"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(retryButton(target).textContent?.trim()).toBe('Retry');
+  });
+
+  it.each(['bogus', null] as (string | null)[])('shows nothing for the state %j', (state) => {
+    setAudioSessionState(state);
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(target.textContent).toBe('');
   });
 });
 
