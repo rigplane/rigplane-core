@@ -7,6 +7,7 @@
 <script lang="ts">
   import { t } from '$lib/i18n';
   import {
+    formatCsvMode,
     importMemoryCsv,
     MAX_MEMORY_CSV_BYTES,
     MAX_MEMORY_CSV_ROWS,
@@ -24,6 +25,7 @@
   import {
     applyCsvImport,
     assignNumbers,
+    csvModeQuestions,
     defaultChoice,
     mappingOf,
     occupiedNumbers,
@@ -33,24 +35,29 @@
     rememberMatch,
     type ColumnMatch,
     type CsvImportPlan,
+    type CsvImportRow,
+    type CsvModeQuestion,
     type MatchTarget,
   } from './memory-csv-import';
   import { formatFrequencyText } from './memory-window-model';
 
   interface Props {
+    /** The connected radio's modes; empty without a radio. */
+    modes: readonly string[];
     /** The list as saved, after an import. */
     onImported: (channels: Map<number, MemoryEntry>) => void;
     onClose: () => void;
   }
 
-  let { onImported, onClose }: Props = $props();
+  let { modes, onImported, onClose }: Props = $props();
 
   const STATUS = {
     new: 'core.memory.csv.status.new',
     'number-in-use': 'core.memory.csv.status.inUse',
     'already-there': 'core.memory.csv.status.already',
   } as const;
-  const MODES = ['FM', 'AM', 'USB', 'LSB', 'CW'];
+  /** Offered for a row without a mode when no radio is connected. */
+  const COMMON_MODES = ['FM', 'AM', 'USB', 'LSB', 'CW'];
 
   let fileInput: HTMLInputElement | undefined = $state();
   let fileName = $state('');
@@ -65,15 +72,20 @@
   let numberColumn = $state<string | null>(null);
   let occupied = $state.raw<ReadonlySet<number>>(new Set<number>());
   let chosen = $state.raw<ReadonlySet<number>>(new Set<number>());
-  let fallbackMode = $state('');
+  /** The user's answers, by the file's mode ('' for rows without one). */
+  let modeAnswers = $state<Record<string, string>>({});
   let imported = $state<{ count: number; skipped: number } | null>(null);
 
   let numbers = $derived(plan === null ? new Map<number, number>() : assignNumbers(plan, chosen, occupied));
   let free = $derived(MAX_MEMORY_CHANNELS - occupied.size);
-  let modeNeeded = $derived(plan?.rows.some((row) => row.mode === null && chosen.has(row.line)) ?? false);
+  let modeOptions = $derived(modes.length > 0 ? modes : COMMON_MODES);
+  let modeQuestions = $derived(plan === null ? [] : csvModeQuestions(plan, modes));
+  let modesAnswered = $derived(
+    plan?.rows.every((row) => !chosen.has(row.line) || modeOf(row) !== null) ?? false,
+  );
   let canImport = $derived(
     plan !== null && plan.errorCount === 0 && chosen.size > 0
-      && numbers.size === chosen.size && (!modeNeeded || fallbackMode !== ''),
+      && numbers.size === chosen.size && modesAnswered,
   );
   let matchProblem = $derived.by(() => {
     if (match === null) return null;
@@ -97,13 +109,32 @@
       : t('core.memory.csv.errorLine', { line, problem: what });
   }
 
+  function answerOf(question: CsvModeQuestion): string | null {
+    const picked = modeAnswers[question.fileMode ?? ''];
+    if (picked === '') return null; // "Choose…" picked again
+    // The radio can change under the open window: an answer it lacks is none.
+    return picked !== undefined && modeOptions.includes(picked) ? picked : question.suggested;
+  }
+
+  /** The mode the row is imported with; null until the user picks one. */
+  function modeOf(row: CsvImportRow): string | null {
+    const question = modeQuestions.find((candidate) => candidate.fileMode === row.mode);
+    return question === undefined ? row.mode : answerOf(question);
+  }
+
+  function modeText(row: CsvImportRow): string {
+    const mode = modeOf(row);
+    if (row.kind === 'already-there' || row.mode === null || mode === row.mode) return mode ?? row.mode ?? '';
+    return `${formatCsvMode(row.mode).text} → ${mode ?? '?'}`;
+  }
+
   function reset(): void {
     problem = null;
     sample = [];
     match = null;
     plan = null;
     imported = null;
-    fallbackMode = '';
+    modeAnswers = {};
     text = '';
   }
 
@@ -188,7 +219,7 @@
   /** Compare the file with the list as it is now. */
   function preview(read: MemoryCsvImportResult): void {
     occupied = occupiedNumbers();
-    plan = planCsvImport(read, loadMemoryChannels(), occupied);
+    plan = planCsvImport(read, loadMemoryChannels(), occupied, modes);
     chosen = defaultChoice(plan, occupied);
   }
 
@@ -201,7 +232,7 @@
 
   function confirmImport(): void {
     if (plan === null || !canImport) return;
-    const outcome = applyCsvImport(plan, numbers, fallbackMode || null);
+    const outcome = applyCsvImport(plan, numbers, modeOf);
     if (outcome.status === 'saved') {
       plan = null;
       problem = null;
@@ -271,14 +302,17 @@
         {#if plan.lostColumns.length > 0}
           <p data-testid="mc-lost">{t('core.memory.csv.importLost', { columns: plan.lostColumns.join(', ') })}</p>
         {/if}
-        {#if modeNeeded}
+        {#each modeQuestions as question (question.fileMode)}
           <UiSelect
-            testid="mc-mode"
-            label={t('core.memory.csv.modeMissing')}
-            options={[{ value: '', label: t('core.memory.csv.modeChoose') }, ...MODES.map((mode) => ({ value: mode, label: mode }))]}
-            bind:value={fallbackMode}
+            testid={question.fileMode === null ? 'mc-mode' : `mc-mode-${question.label}`}
+            label={question.fileMode === null
+              ? t('core.memory.csv.modeMissing')
+              : t('core.memory.csv.modeUnsupported', { mode: question.label, count: question.count })}
+            options={[{ value: '', label: t('core.memory.csv.modeChoose') }, ...modeOptions.map((mode) => ({ value: mode, label: mode }))]}
+            value={answerOf(question) ?? ''}
+            onchange={(value) => { modeAnswers[question.fileMode ?? ''] = value; }}
           />
-        {/if}
+        {/each}
         <ul class="mc-scroll mc-rows" data-testid="mc-rows">
           {#each plan.rows as row (row.line)}
             <li data-testid="mc-row-{row.line}" class:is-error={row.kind === 'error'}>
@@ -295,7 +329,7 @@
                     />
                   {:else}{row.name}{/if}
                 </span>
-                <span>{row.frequencyHz === null ? '' : formatFrequencyText(row.frequencyHz)} {row.mode ?? fallbackMode}</span>
+                <span>{row.frequencyHz === null ? '' : formatFrequencyText(row.frequencyHz)} {modeText(row)}</span>
                 <small>{t(STATUS[row.kind])}</small>
               {/if}
             </li>

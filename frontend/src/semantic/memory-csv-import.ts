@@ -7,11 +7,12 @@
  * user ticks it, and then it takes a free number; every column the list has no
  * place for is named. The radio is never touched.
  */
-import type {
-  MemoryCsvColumnMapping,
-  MemoryCsvField,
-  MemoryCsvImportResult,
-  MemoryCsvRowError,
+import {
+  formatCsvMode,
+  type MemoryCsvColumnMapping,
+  type MemoryCsvField,
+  type MemoryCsvImportResult,
+  type MemoryCsvRowError,
 } from '../lib/memory-csv';
 import {
   damagedMemoryChannels,
@@ -29,7 +30,7 @@ export interface CsvImportRow {
   /** The number the file gives the channel; null when it gives none. */
   number: number | null;
   frequencyHz: number | null;
-  /** Null when the file has no mode for the row: the user picks one. */
+  /** As in the file; null when it has none. See {@link csvModeQuestions}. */
   mode: string | null;
   name: string;
   error: MemoryCsvRowError | null;
@@ -59,10 +60,47 @@ export function occupiedNumbers(): Set<number> {
   );
 }
 
+/** A mode of the file the rows cannot keep; the user picks what replaces it. */
+export interface CsvModeQuestion {
+  /** The mode as the row carries it; null when the file has none. */
+  fileMode: string | null;
+  /** The file's own spelling; empty when the file has none. */
+  label: string;
+  /** Rows that can be imported and need the answer. */
+  count: number;
+  /** The answer unless the user picks another one. */
+  suggested: string | null;
+}
+
+/** Narrow FM or AM on a radio that has only the wide one: the same channel, tuned wide. */
+function wideMode(mode: string, radioModes: readonly string[]): string | null {
+  const wide = mode.endsWith('-N') ? mode.slice(0, -2) : null;
+  return wide !== null && radioModes.includes(wide) ? wide : null;
+}
+
+/** One question per mode the connected radio does not have, and one for rows
+ *  without a mode. No modes known (no radio): every mode stays as it is. */
+export function csvModeQuestions(plan: CsvImportPlan, radioModes: readonly string[]): CsvModeQuestion[] {
+  const questions = new Map<string | null, CsvModeQuestion>();
+  for (const { kind, mode } of plan.rows) {
+    if (kind !== 'new' && kind !== 'number-in-use') continue;
+    if (mode !== null && (radioModes.length === 0 || radioModes.includes(mode))) continue;
+    const question = questions.get(mode) ?? {
+      fileMode: mode,
+      label: mode === null ? '' : formatCsvMode(mode).text,
+      count: 0,
+      suggested: mode === null ? null : wideMode(mode, radioModes),
+    };
+    questions.set(mode, { ...question, count: question.count + 1 });
+  }
+  return [...questions.values()];
+}
+
 export function planCsvImport(
   result: MemoryCsvImportResult,
   existing: ReadonlyMap<number, MemoryEntry>,
   occupied: ReadonlySet<number>,
+  radioModes: readonly string[],
 ): CsvImportPlan {
   const numbered = result.dialect.fieldColumns.channel !== undefined;
   const lost = new Set<string>();
@@ -81,7 +119,9 @@ export function planCsvImport(
     const mode = channel.mode ?? null;
     // An unnamed channel is named by its frequency, as "Save frequency" does.
     const name = channel.name?.trim() || formatFrequencyText(frequencyHz);
-    const there = known.some((entry) => sameEntry(entry, { frequencyHz, mode, name }));
+    const replaced = mode !== null && !radioModes.includes(mode) ? wideMode(mode, radioModes) : null;
+    const there = known.some((entry) => sameEntry(entry, { frequencyHz, mode, name })
+      || (replaced !== null && sameEntry(entry, { frequencyHz, mode: replaced, name })));
     const number = numbered ? channel.channel : null;
     const inUse = number !== null && occupied.has(number);
     return {
@@ -157,7 +197,7 @@ export type CsvImportOutcome =
 export function applyCsvImport(
   plan: CsvImportPlan,
   numbers: ReadonlyMap<number, number>,
-  modeForRowsWithout: string | null,
+  modeOf: (row: CsvImportRow) => string | null,
 ): CsvImportOutcome {
   if (plan.errorCount > 0) return { status: 'not-saved' };
   const occupied = occupiedNumbers();
@@ -170,7 +210,7 @@ export function applyCsvImport(
       if (row.kind === 'number-in-use') skipped += 1;
       continue;
     }
-    const mode = row.mode ?? modeForRowsWithout;
+    const mode = modeOf(row);
     if (row.frequencyHz === null || mode === null) return { status: 'not-saved' };
     next.set(number, { freq: row.frequencyHz, mode, name: row.name });
   }

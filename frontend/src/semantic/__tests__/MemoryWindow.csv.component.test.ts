@@ -6,12 +6,12 @@ import { persistMemoryChannels } from '../memory-channels';
 let cleanup: (() => void) | null = null;
 const at = (testid: string): HTMLElement | null => document.querySelector(`[data-testid="${testid}"]`);
 
-function render(): void {
+function render(modes?: readonly string[]): void {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const component = mount(MemoryWindow, {
     target,
-    props: { radio: null, local: { onTune: vi.fn(() => true) }, onClose: vi.fn() },
+    props: { radio: null, local: { onTune: vi.fn(() => true), modes }, onClose: vi.fn() },
   });
   flushSync();
   cleanup = () => { void unmount(component); target.remove(); };
@@ -35,6 +35,18 @@ describe('MemoryWindow — CSV', () => {
     at('mc-import-go')?.click();
     flushSync();
     expect(at('mw-row-local/5')?.textContent).toContain('Alpha');
+  });
+
+  it('hands the radio\'s modes to the import', async () => {
+    render(['USB', 'FM']);
+    at('mc-import-open')?.click();
+    flushSync();
+    const input = at('mc-file') as HTMLInputElement;
+    const file = new File(['Location,Name,Frequency,Mode\n5,Alpha,145.5,NFM'], 'a.csv');
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => { flushSync(); expect(at('mc-rows')).not.toBeNull(); }, { timeout: 20_000 });
+    expect(at('mc-row-2')?.textContent).toContain('NFM → FM');
   });
 
   it('exports the rows the search leaves', () => {

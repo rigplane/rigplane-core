@@ -51,5 +51,9 @@ other column that holds values.
   preview to add it under a free number.
 - After the import the window says: "Added to the RigPlane list. The radio's own
   memory is not changed."
+- With a radio connected, a mode the radio does not have is named with the number
+  of its channels, and you choose the mode to use instead. `NFM` becomes `FM`,
+  and `NAM` becomes `AM`, unless you choose another. Without a radio, every mode
+  is kept as it is in the file.
 - The list holds 99 channels. If the file has more, choose which to import.
 - A file may have up to 1,000 channels and 2 MB. Control characters are refused.

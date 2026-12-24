@@ -1606,6 +1606,7 @@
     entries={place === 'radio' ? (radio?.book.entries ?? []) : null}
     radioName={place === 'radio' ? (radio?.name ?? null) : null}
     partial={place === 'radio' && (book?.status !== 'ready' || book.partial)}
+    modes={local.modes}
     onImported={(channels) => { localChannels = channels; }}
   />
 </div>
