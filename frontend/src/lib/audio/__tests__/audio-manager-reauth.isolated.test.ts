@@ -388,6 +388,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   it('a session that comes late reaches the audio opened without one (MOR-4646)', async () => {
     mode = 'local'; firstClaimLost = true;
     const env = await rig();
+    env.controllerClient.setLateSessionGate(() => true);
     env.runtime.setRxLive(true);
     await settle();
     const keyless = socket('audio');

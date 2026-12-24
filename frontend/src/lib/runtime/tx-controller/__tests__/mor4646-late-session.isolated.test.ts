@@ -27,6 +27,10 @@ const grant = () => reply({ controller_key: KEY, generation: 1, ttl_ms: 6000, he
 const settle = () => vi.advanceTimersByTimeAsync(1);
 const tick = () => vi.advanceTimersByTimeAsync(2000);
 
+const hang = (signal?: AbortSignal | null) => new Promise<Response>((_resolve, reject) => {
+  signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+});
+
 type Air = { intent: ManagedTransmitIntent; observedPtt: 'on' | 'off'; releaseRequired?: boolean };
 const RX: Air = { intent: { kind: 'rx' }, observedPtt: 'off' };
 let air: Air;
@@ -35,7 +39,7 @@ let posts: number;
 let deletes: string[];
 /** The station's answers to the session requests after the failed one; then it grants. */
 let answers: Array<(signal?: AbortSignal | null) => Promise<Response>>;
-let modeAnswered: boolean;
+let mode: 'local' | 'remote' | 'hanging';
 
 function key(name: string): void {
   commands.push(name);
@@ -109,7 +113,7 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
   beforeEach(() => {
     vi.resetModules(); vi.useFakeTimers();
     instances.length = 0; h.contexts.clear(); h.startMic.mockReset().mockResolvedValue(null);
-    air = RX; commands = []; posts = 0; deletes = []; answers = []; modeAnswered = true;
+    air = RX; commands = []; posts = 0; deletes = []; answers = []; mode = 'local';
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubGlobal('WebSocket', StationSocket);
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
@@ -123,8 +127,8 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
           if (posts === 1) throw new TypeError('Failed to fetch');
           return (answers.shift() ?? (async () => grant()))(init.signal);
         }
-        if (!modeAnswered) return new Promise<Response>(() => {});
-        return reply({ protocol_version: 1, mode: 'local', state: 'idle' });
+        if (mode === 'hanging') return hang(init?.signal);
+        return reply({ protocol_version: 1, mode, state: 'idle' });
       }
       if (path === '/api/v1/managed-transmit') return reply(document());
       if (path === '/api/v1/managed-transmit/command') {
@@ -170,10 +174,7 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
 
   it('a request without an answer refuses neither the press nor its release, and is asked again', async () => {
     const page = await loadWithoutSession();
-    modeAnswered = false;
-    answers.push((signal) => new Promise((_resolve, reject) => {
-      signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
-    }));
+    mode = 'hanging';
     await tick();
     page.tx.pttOn();
     await settle();
@@ -181,9 +182,40 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
     await settle();
     expect(commands).toEqual(['ptt_on', 'ptt_off']);
     page.expectUndisturbed();
-    await vi.advanceTimersByTimeAsync(10_000);
+    mode = 'local';
+    answers.push(hang); // the claim itself hangs once as well
+    await vi.advanceTimersByTimeAsync(18_000);
     expect(posts).toBe(3);
     page.expectLateSession();
+    page.host.dispose();
+  });
+
+  it('asks nothing after a disconnect, and again once the page is connected', async () => {
+    const page = await loadWithoutSession();
+    const { systemController } = await import('$lib/runtime/system-controller');
+    let land!: (response: Response) => void;
+    answers.push(() => new Promise((resolve) => { land = resolve; }));
+    await tick();
+    expect(posts).toBe(2);
+    await systemController.disconnect();
+    land(grant()); // lands on a page that has left
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(2);
+    expect(page.controllerClient.session).toBe(false);
+    expect(deletes).toEqual([KEY]);
+    systemController.connect();
+    instances[1].simulateOpen();
+    await tick();
+    expect(page.controllerClient.session).toBe(true);
+    page.host.dispose();
+  });
+
+  it('a station switched to remote mode is not asked for its exclusive grant', async () => {
+    const page = await loadWithoutSession();
+    mode = 'remote';
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(1);
+    page.expectUndisturbed();
     page.host.dispose();
   });
 

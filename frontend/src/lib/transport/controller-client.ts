@@ -132,7 +132,7 @@ export class ControllerClient {
   private timer: ReturnType<typeof setInterval> | null = null;
   /** The request for the owed session now on its way; never a second one beside it. */
   private claim: { abort: AbortController; askedAt: number } | null = null;
-  private transmissionInPlay: (() => boolean) | null = null;
+  private lateSessionGate: (() => boolean) | null = null;
   private losses = new Set<() => void>();
   private reauths = new Set<() => void>();
   private changes = new Set<() => void>();
@@ -189,10 +189,10 @@ export class ControllerClient {
     this.reauths.add(callback); return () => { this.reauths.delete(callback); };
   }
 
-  /** MOR-4646: the page's managed TX says whether a transmission is in play. */
-  setTransmissionProbe(probe: () => boolean): () => void {
-    this.transmissionInPlay = probe;
-    return () => { if (this.transmissionInPlay === probe) this.transmissionInPlay = null; };
+  /** MOR-4646: the page says when it may take a session it still owes; without a page nothing is asked. */
+  setLateSessionGate(gate: () => boolean): () => void {
+    this.lateSessionGate = gate;
+    return () => { if (this.lateSessionGate === gate) this.lateSessionGate = null; };
   }
 
   onChange(callback: () => void): () => void {
@@ -422,7 +422,9 @@ export class ControllerClient {
       } catch (error) {
         if (signal?.aborted || error instanceof ControllerClientError) throw error;
       }
-      if (granted !== null && granted.status === 201 && this.adopt(granted.value)) {
+      const grant = granted?.status === 201 ? this.decodeGrant(granted.value) : null;
+      if (grant !== null) {
+        this.adopt(grant);
         this._localSessions = true;
       } else if (this._localSessions) {
         const value = granted?.value;
@@ -448,7 +450,9 @@ export class ControllerClient {
         && Object.hasOwn(messages, value.error) ? value.error as Code : 'controller_not_ready';
       throw new ControllerClientError(code);
     }
-    if (!this.adopt(value)) throw new ControllerClientError('controller_invalid');
+    const grant = this.decodeGrant(value);
+    if (grant === null) throw new ControllerClientError('controller_invalid');
+    this.adopt(grant);
     this.changed();
   }
 
@@ -472,9 +476,7 @@ export class ControllerClient {
       controller_role: value.controller_role ?? 'primary' };
   }
 
-  private adopt(value: unknown): boolean {
-    const grant = this.decodeGrant(value);
-    if (grant === null) return false;
+  private adopt(grant: Grant): void {
     this.#grant = grant;
     this._epoch += 1;
     this.prepared = true;
@@ -482,7 +484,6 @@ export class ControllerClient {
     this.lastAck = this.clock();
     this.stopTimer();
     if (this.role === 'primary') this.startTimer();
-    return true;
   }
 
   private startTimer(): void { this.timer ??= setInterval(() => this.tick(), 2000); }
@@ -490,6 +491,7 @@ export class ControllerClient {
   private stopTimer(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    this.claim?.abort.abort(); // no tick is left to end it
   }
 
   private tick(): void {
@@ -505,23 +507,35 @@ export class ControllerClient {
    * MOR-4646: ask for the owed local session beside the live state; nothing
    * on the page changes until the grant is here. Adopting it re-attaches the
    * channels, and closing the control socket ends a held transmission at the
-   * station. So a grant that lands on a transmission is handed back, and the
-   * session stays owed until a tick finds the page receiving.
+   * station. So a grant the page may not take now is handed back, and the
+   * session stays owed.
    */
   private async claimOwedSession(): Promise<void> {
-    if (this.transmissionInPlay?.()) return;
+    if (!this.lateSessionGate?.()) return;
     const claim = { abort: new AbortController(), askedAt: this.clock() };
+    const { signal } = claim.abort;
     this.claim = claim;
-    const granted = await this.postBrowser(claim.abort.signal).catch(() => null);
+    let grant: Grant | null = null;
+    let refused = false;
+    try {
+      const status: unknown = await (await apiFetch('/api/v1/controller', { signal, redirect: 'error' })).json();
+      // Switched to remote mode meanwhile, the station would answer the same
+      // claim with its one exclusive grant.
+      refused = record(status) && status.mode === 'remote';
+      if (!refused) {
+        const granted = await this.postBrowser(signal);
+        if (granted.status === 201) grant = this.decodeGrant(granted.value);
+        refused = grant === null && granted.status < 500;
+      }
+    } catch { /* no answer: still owed */ }
     this.claim = null;
     const owed = this.#grant === null && this.timer !== null;
-    const grant = granted?.status === 201 ? this.decodeGrant(granted.value) : null;
     if (grant === null) {
-      if (owed && granted !== null && granted.status < 500) this.stopTimer();
-    } else if (!owed || this.transmissionInPlay?.()) {
+      if (owed && refused) this.stopTimer();
+    } else if (!owed || !this.lateSessionGate?.()) {
       await this.handBack(grant).catch(() => { /* the server TTL reaps it */ });
     } else {
-      this.adopt(granted?.value);
+      this.adopt(grant);
       this._localSessions = true;
       this.changed();
       this.reattach();

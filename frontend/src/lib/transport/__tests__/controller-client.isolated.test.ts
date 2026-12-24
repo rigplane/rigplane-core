@@ -510,6 +510,7 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
     expect(posts).toBe(1);
     expect(client.session).toBe(false);
@@ -546,6 +547,7 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
     await vi.advanceTimersByTimeAsync(4000);
     expect(posts).toBe(3);
@@ -569,6 +571,7 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
     expect(client.session).toBe(false);
     expect(client.active).toBe(true);
@@ -576,6 +579,23 @@ describe('controller protocol v1 client', () => {
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
     await client.release();
     expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+  });
+
+  it('drops the request on its way when the client is disposed', async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return response({ ...status, mode: 'local' });
+      if (init.signal) signals.push(init.signal);
+      return signals.length === 0 ? response({}, 503) : new Promise<Response>(() => {});
+    }));
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
+    await client.prepare();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(signals.map((signal) => signal.aborted)).toEqual([false]);
+    await client.release();
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
   });
 
   it('stops asking once the client is disposed', async () => {
@@ -586,6 +606,7 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
     await vi.advanceTimersByTimeAsync(4000);
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3);
@@ -611,6 +632,7 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { controllerClient } = await import('../controller-client');
     const { ManagedTransmitClient } = await import('../managed-transmit-client');
+    controllerClient.setLateSessionGate(() => true);
     await controllerClient.prepare();
     expect(controllerClient.session).toBe(false);
     const managed = new ManagedTransmitClient();
@@ -636,12 +658,13 @@ describe('controller protocol v1 client', () => {
     }));
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
     const epoch = client.epoch;
     const changed = vi.fn();
     client.onChange(changed);
     await vi.advanceTimersByTimeAsync(2000);
-    expect(calls).toEqual(['GET', 'POST', 'POST']);
+    expect(calls).toEqual(['GET', 'POST', 'GET', 'POST']);
     expect(changed).not.toHaveBeenCalled();
     expect([client.remote, client.active, client.current(epoch)]).toEqual([false, true, true]);
     land(response(grant, 201));
@@ -660,8 +683,9 @@ describe('controller protocol v1 client', () => {
     vi.stubGlobal('fetch', fetcher);
     const { ControllerClient } = await import('../controller-client');
     const client = new ControllerClient();
+    client.setLateSessionGate(() => true);
     await client.prepare();
-    client.setTransmissionProbe(() => posts === 2);
+    client.setLateSessionGate(() => posts !== 2);
     await vi.advanceTimersByTimeAsync(2000);
     expect(posts).toBe(2);
     expect(client.session).toBe(false);

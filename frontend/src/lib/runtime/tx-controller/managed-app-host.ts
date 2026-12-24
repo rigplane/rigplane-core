@@ -41,9 +41,13 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   }
   const browser = createManagedBrowserDependencies();
   const controller = new ManagedTxController(browser.dependencies);
-  const offProbe = controllerClient.setTransmissionProbe(() => controller.transmissionInPlay());
   let disposed = false;
   let controlSessionEpoch: number | null = null;
+  // A late session re-attaches the control channel: only over a connected one
+  // (not after a disconnect), and never over a transmission (MOR-4646).
+  const offLateSession = controllerClient.setLateSessionGate(
+    () => controlSessionEpoch !== null && !controller.transmissionInPlay(),
+  );
   let providerGeneration: number | null = null;
   let contextRevision = 0;
   let refreshInFlight: { revision: number; promise: Promise<void>; queued: boolean } | null = null;
@@ -105,7 +109,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     disposed = true;
     for (const cleanup of [offBarrier, offSession, offLifecycle]) cleanup();
     void controller.releaseSession().finally(() => {
-      offProbe();
+      offLateSession();
       controller.dispose();
       browser.dispose();
     });
