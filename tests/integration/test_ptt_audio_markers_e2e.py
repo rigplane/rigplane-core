@@ -121,8 +121,9 @@ class _RadioAudio(Protocol):
 class _LanAudio:
     """The Icom LAN simulator's own audio port."""
 
-    def __init__(self, sim: MockIcomRadio, tmp_path: Path) -> None:
+    def __init__(self, sim: MockIcomRadio, tmp_path: Path, *, deaf: bool) -> None:
         self._sim = sim
+        self._deaf = deaf  # the radio streams on, without what it should hear
         self._wav = tmp_path / "rx.wav"
         self._set_source(b"\x00\x00", 48_000)  # a quiet band, not the byte ramp
 
@@ -138,7 +139,7 @@ class _LanAudio:
         """Nothing to do: the simulator streams on the event loop."""
 
     async def play_rx(self, pcm: bytes, rate: int) -> None:
-        self._set_source(pcm, rate)
+        self._set_source(bytes(len(pcm)) if self._deaf else pcm, rate)
         # The simulator skips RX bursts when the loop stalls for 100 ms; on a
         # virtual clock a busy host cannot cause that.
         loop = asyncio.get_running_loop()
@@ -344,7 +345,7 @@ async def _rig(
         audio: _RadioAudio
         config: BackendConfig
         if facts["transport"] == "lan":
-            audio = _LanAudio(backend.radio, tmp_path)
+            audio = _LanAudio(backend.radio, tmp_path, deaf=fault == "rx_lost")
             config = LanBackendConfig(
                 host=facts["host"],
                 port=facts["control_port"],
@@ -384,7 +385,7 @@ async def _rig(
 
 
 @contextlib.contextmanager
-def _lan_audio_lost(rig: _Rig, lost: bool) -> Any:
+def _lan_audio_port_dead(rig: _Rig, lost: bool) -> Any:
     """The LAN radio's audio port dead for the block (USB loses its audio by
     being wired to another sound device, see ``_rig``)."""
     dead = lost and isinstance(rig.backend.radio, MockIcomRadio)
@@ -421,16 +422,14 @@ async def _run_scenario(
         rx_spec = MarkerSpec(**{**vars(_RX_MARKER), "sample_rate": client.rx_rate})
         tx_spec = MarkerSpec(**{**vars(_TX_MARKER), "sample_rate": client.tx_rate})
 
-        # RX: the radio hears the marker, the client must.
+        # RX: once the stream runs, the radio hears the marker; the client must.
+        await rig.reached(lambda: bool(client.rx_pcm))
         marker = render_marker_pcm16(rx_spec)
         loud = np.count_nonzero(np.frombuffer(marker, dtype="<i2"))
-        with _lan_audio_lost(rig, fault == "rx_lost"):
-            await audio.play_rx(marker, client.rx_rate)
-            await rig.reached(
-                lambda: (
-                    np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
-                )
-            )
+        await audio.play_rx(marker, client.rx_rate)
+        await rig.reached(
+            lambda: np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
+        )
         heard = bytes(client.rx_pcm)
 
         # PTT: the radio itself must transmit, and Core must see it do so.
@@ -447,7 +446,7 @@ async def _run_scenario(
             problems["ptt"] = ["Core never saw the radio transmit"]
 
         # TX: each frame must be on air before the next is sent.
-        with _lan_audio_lost(rig, fault == "tx_lost"):
+        with _lan_audio_port_dead(rig, fault == "tx_lost"):
             sent = 0
             for seq, frame in enumerate(
                 _frames(render_marker_pcm16(tx_spec), client.tx_rate)
