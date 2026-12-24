@@ -129,6 +129,7 @@ import { sendCommand } from '$lib/transport/ws-client';
 import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { getCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
+import { setControlConnected, setRadioHealth, setRadioReady, setRigConnected } from '$lib/stores/connection.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/declarations';
@@ -191,6 +192,16 @@ function useState(state: ServerState, caps: Capabilities): void {
   resetRadioState();
   setRadioState(state);
   setCapabilities(caps);
+  // MOR-6203: the window's liveness reads the shared transport gate
+  // (`isLiveRadioAvailable`), not the mocked `h.state` — drive it through
+  // the connection store's own setters so a "connected radio" is live.
+  const connection = (state as unknown as {
+    connection?: { rigConnected?: unknown; radioReady?: unknown; controlConnected?: unknown };
+  }).connection;
+  setRigConnected(connection?.rigConnected === true);
+  setRadioReady(connection?.radioReady === true);
+  setControlConnected(connection?.controlConnected === true);
+  setRadioHealth(null);
 }
 
 /** Mounts the REAL `RadioLayout` behind a reactive `skinId`, with a resolved
@@ -713,4 +724,100 @@ it('a reconnect to another radio of the same layout starts a fresh read; rows of
   await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the fresh read');
   expect(fetchMock.mock.calls.length).toBeGreaterThan(requestsBefore);
   expect(recallOf()?.disabled).toBe(false);
+});
+
+it('a radio drop turns the place view-only with the notice and sends nothing; return goes live again (MOR-6203)', async () => {
+  // The defect: browser-to-server link up, radio unplugged
+  // (`rigConnected=false`, `radioReady=false`) — the window stayed live,
+  // Store answered the raw "radio health is degraded". The place must follow
+  // the SAME shared rule the transport refuses commands with.
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab',
+    capabilities: ['memory_read', 'memory_write', 'memory_clear'],
+  };
+  useState(liveState(), caps);
+  renderHosted();
+  const dialog = openMemory();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the stored row');
+  const recallOf = () => dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`);
+  const storeButtonOf = () => dialog.querySelector<HTMLButtonElement>('[data-testid="mw-store"]');
+  expect(recallOf()?.disabled).toBe(false);
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
+  expect(storeButtonOf()?.disabled).toBe(false);
+
+  // An already open Store dialog must not send once the radio drops.
+  press(storeButtonOf()!);
+  flushSync();
+  expect(q('[data-testid="mw-store-channel"]')).not.toBeNull();
+  const storeGoOf = () => q<HTMLButtonElement>('[data-testid="mw-store-go"]');
+
+  // The radio is unplugged; the session stays connected.
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+  expect(storeButtonOf()?.disabled).toBe(true);
+  expect(storeButtonOf()?.title).toBeTruthy();
+  expect(storeGoOf()?.disabled).toBe(true);
+  vi.mocked(sendCommand).mockClear();
+  press(recallOf()!);
+  flushSync();
+  press(storeGoOf()!);
+  flushSync();
+  expect(commands()).toEqual([]);
+
+  // The radio is back on the same connection: the kept book goes live again.
+  setRigConnected(true);
+  setRadioReady(true);
+  setControlConnected(true);
+  setRadioHealth(null);
+  flushSync();
+
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
+  expect(recallOf()?.disabled).toBe(false);
+  expect(storeButtonOf()?.disabled).toBe(false);
+  expect(dialog.querySelector(`[data-testid="${testid}"]`)).not.toBeNull();
+  press(recallOf()!);
+  flushSync();
+  expect(commands().length).toBeGreaterThan(0);
+});
+
+it('a window opened while the radio is already unavailable shows the place with the notice (MOR-6203)', async () => {
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab', capabilities: ['memory_read'],
+  };
+  useState(liveState(), caps);
+  setRigConnected(false);
+  setRadioReady(false);
+  setRadioHealth(null);
+  renderHosted();
+  const dialog = openMemory();
+  // The radio place is there with the notice — not hidden, no crash.
+  expect(dialog.querySelector('[data-testid="mw-place-radio"]')).not.toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the kept row');
+  expect(dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`)?.disabled).toBe(true);
+  vi.mocked(sendCommand).mockClear();
+  press(dialog.querySelector(`[data-testid="${testid}"] button`) as HTMLElement);
+  flushSync();
+  expect(commands()).toEqual([]);
 });

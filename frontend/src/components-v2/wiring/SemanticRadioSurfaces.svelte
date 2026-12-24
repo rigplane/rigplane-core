@@ -42,6 +42,7 @@
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
+  import { isLiveRadioAvailable } from '$lib/stores/connection.svelte';
   import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
   import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import {
@@ -779,8 +780,18 @@
     // the connection is lost the place stays sticky: the rows keep showing
     // but turn view-only (live: false), so a recall cannot hit a station of
     // the radio now on the wire, which the kept list no longer describes.
-    if (!caps || session.state !== 'connected') {
+    // MOR-6203: the same shared rule the transport uses to refuse commands
+    // (`isLiveRadioAvailable`) also gates liveness — an unplugged radio
+    // (rigConnected/radioReady false) is view-only with the same notice,
+    // and the book stays to go live again on return.
+    const radioAvailable = isLiveRadioAvailable();
+    const live = session.state === 'connected' && radioAvailable;
+    if (!caps) {
       if (memoryRadio !== null && memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
+      return;
+    }
+    if (!live && memoryRadio !== null) {
+      if (memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
       return;
     }
     const memory = caps.memory;
@@ -849,7 +860,7 @@
       readable,
       numberSelect,
       book: memoryBook,
-      live: true,
+      live,
       onTune: memoryHandlers.onRecallListed,
       onTuneNumber: memoryHandlers.onRecall,
       canStore,
