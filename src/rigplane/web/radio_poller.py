@@ -368,6 +368,7 @@ from .._poller_types import (  # noqa: E402
     validate_command_queue_entry_currency,
     DisableScope,
     EnableScope,
+    ChangeMemorySlot,
     MemoryClear,
     MemoryToVfo,
     MemoryWrite,
@@ -2145,6 +2146,7 @@ class RadioPoller:
         command_source = source
         from ..radio_protocol import (
             MemoryCapable,
+            MemoryChangeCapable,
         )
 
         match cmd:
@@ -3234,6 +3236,28 @@ class RadioPoller:
             case MemoryClear(channel=channel, group=group):
                 if isinstance(radio, MemoryCapable):
                     await radio.memory_clear(channel, group=group)
+            case ChangeMemorySlot():
+                if not isinstance(radio, MemoryChangeCapable):
+                    raise CommandError("this radio cannot change a stored channel")
+
+                def is_current() -> bool:
+                    try:
+                        if validate_currency is not None:
+                            validate_currency()
+                    except (CommandError, PermissionError):
+                        return False
+                    return True
+
+                cmd.started.set()
+                changed = await radio.change_memory_slot(
+                    cmd.group,
+                    cmd.channel,
+                    cmd.expected,
+                    cmd.change,
+                    is_current=is_current,
+                )
+                if not cmd.reply.done():
+                    cmd.reply.set_result(changed)
             case SetMemoryContents(mem=mem):
                 if isinstance(radio, MemoryCapable):
                     await radio.set_memory_contents(mem)

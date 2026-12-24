@@ -25,6 +25,7 @@
     "get_usb_mod_level": null,
     "get_utc_offset": null,
     "get_xfc_status": null,
+    "memory_change": null,
     "memory_clear": null,
     "memory_to_vfo": null,
     "memory_write": null,
@@ -414,6 +415,11 @@
     "get_xfc_status": {
       "effect_class": "read",
       "params": [],
+      "state_field": null
+    },
+    "memory_change": {
+      "effect_class": "forbidden",
+      "params": null,
       "state_field": null
     },
     "memory_clear": {

@@ -14,6 +14,7 @@ from typing import Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
 from rigplane.core.exceptions import CommandError
+from rigplane.core.memory_change import MemoryChange, MemoryChangeResult
 from rigplane.core.radio_owned_modes import ModeWriteCorrelation, mode_write_correlation
 from rigplane.core.state_pipeline_contracts import (
     CommandIntent,
@@ -40,6 +41,7 @@ __all__ = [
     "DisableScope",
     "EnableScope",
     "MemoryClear",
+    "ChangeMemorySlot",
     "MemoryToVfo",
     "MemoryWrite",
     "PttOff",
@@ -779,6 +781,25 @@ class MemoryClear:
 
 
 @dataclass(frozen=True, slots=True)
+class ChangeMemorySlot:
+    """One checked change of a stored channel (MOR-6206).
+
+    The queue's own future carries no value, so the result comes back in
+    ``reply``. ``started`` tells a change that never ran (nothing was written)
+    from one that may have been.
+    """
+
+    group: int
+    channel: int
+    expected: str
+    change: MemoryChange
+    reply: asyncio.Future[MemoryChangeResult] = field(compare=False, repr=False)
+    started: asyncio.Event = field(
+        default_factory=asyncio.Event, compare=False, repr=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class SetMemoryContents:
     mem: Any  # MemoryChannel dataclass
 
@@ -1003,6 +1024,7 @@ Command: TypeAlias = (
     | MemoryWrite
     | MemoryToVfo
     | MemoryClear
+    | ChangeMemorySlot
     | SetMemoryContents
     | SetBsr
     | SetDataOffModInput

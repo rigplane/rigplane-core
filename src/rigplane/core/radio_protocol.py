@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from rigplane.runtime._poller_types import CommandQueue
     from rigplane.scope import ScopeFrame
     from .tx_observation import TxStateReading
+    from .memory_change import MemoryChange, MemoryChangeResult
     from .types import BandStackRegister, MemoryChannel, MemoryEntry, ScopeFixedEdge
 
 __all__ = [
@@ -140,6 +141,7 @@ __all__ = [
     "ProviderAcquisitionProfileCapable",
     "ModeCatalogCapable",
     "MemoryCapable",
+    "MemoryChangeCapable",
     "MemoryReadCapable",
     "RadioIdentity",
     "RadioIdentityStatus",
@@ -2438,6 +2440,27 @@ class MemoryReadCapable(Protocol):
         self, group: int, channels: Sequence[int]
     ) -> list[MemoryEntry]:
         """Read the given channels of one group, in order."""
+        ...
+
+
+@runtime_checkable
+class MemoryChangeCapable(Protocol):
+    """Radio can change one stored channel by number (MOR-6206).
+
+    The method existing says nothing about a model: the profile's
+    ``[memory] record_changes_proven`` switches the operation on.
+    """
+
+    async def change_memory_slot(
+        self,
+        group: int,
+        channel: int,
+        expected: str,
+        change: MemoryChange,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> MemoryChangeResult:
+        """Apply ``change`` if the slot still holds revision ``expected``."""
         ...
 
 

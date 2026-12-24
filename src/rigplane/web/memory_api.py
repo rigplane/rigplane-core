@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal, NotRequired, Self, TypedDict
 
+from rigplane.commands._memory_edit import editable_memory_fields
 from rigplane.core.memory_change import (
     MemoryChange,
     MemoryChangeOutcome,
@@ -115,6 +116,21 @@ _YAESU_MR_MT_FIELDS: tuple[MemoryField, ...] = (
     "toneMode",
 )
 
+#: The page's name of each :class:`MemoryEdit` field.
+_EDIT_FIELDS: dict[str, MemoryField] = {
+    "name": "name",
+    "frequency_hz": "frequency",
+    "mode": "mode",
+    "filter": "filter",
+    "data_mode": "dataMode",
+    "duplex": "duplex",
+    "offset_hz": "offset",
+    "tone_mode": "toneMode",
+    "tone_centihz": "tone",
+    "tsql_centihz": "tsql",
+    "dtcs_code": "dtcs",
+}
+
 _DUPLEX: dict[RepeaterShiftDirection, DuplexValue] = {
     RepeaterShiftDirection.SIMPLEX: "simplex",
     RepeaterShiftDirection.PLUS: "plus",
@@ -177,13 +193,17 @@ class MemoryEntryPayload(TypedDict):
     dtcsPolarity: NotRequired[int | None]
     split: NotRequired[bool]
     txBlock: NotRequired[MemoryBlockPayload | None]
+    # The value ``memory_change`` must name; only where changes are allowed.
+    revision: NotRequired[str]
 
 
 class MemoryPagePayload(TypedDict):
     """The response body: the profile's bounds plus the requested page.
 
     ``fields`` (MOR-6209) says what a stored record of this radio carries;
-    the window hides the columns whose names are absent.
+    the window hides the columns whose names are absent. ``editable``
+    (MOR-6206) is there only when ``memory_change`` is allowed for this
+    radio, and names the fields an edit can take.
     """
 
     addressing: Literal["group_channel", "band_channel", "channel"]
@@ -192,6 +212,7 @@ class MemoryPagePayload(TypedDict):
     channels: MemoryRangePayload
     recall: bool
     fields: list[MemoryField]
+    editable: NotRequired[list[MemoryField]]
     entries: list[MemoryEntryPayload]
 
 
@@ -327,6 +348,8 @@ def entry_payload(entry: MemoryEntry) -> MemoryEntryPayload:
         "empty": entry.empty,
         "status": "empty" if entry.empty else "stored",
     }
+    if entry.revision is not None:
+        payload["revision"] = entry.revision
     if entry.empty:
         return payload
     payload.update(
@@ -378,7 +401,7 @@ def page_payload(
     memory: MemoryProfile, group: int, entries: list[MemoryEntry]
 ) -> MemoryPagePayload:
     """The response body: the profile's bounds plus the requested page."""
-    return {
+    payload: MemoryPagePayload = {
         "addressing": memory.addressing,
         "group": group,
         "groups": {"first": memory.first_group, "last": memory.last_group},
@@ -387,6 +410,12 @@ def page_payload(
         "fields": fields_for_memory(memory),
         "entries": [entry_payload(entry) for entry in entries],
     }
+    if memory.record_changes_proven:
+        editable = editable_memory_fields(memory)
+        payload["editable"] = [
+            field for name, field in _EDIT_FIELDS.items() if name in editable
+        ]
+    return payload
 
 
 # --- One checked change of one slot (MOR-6206, MOR-6207) --------------------

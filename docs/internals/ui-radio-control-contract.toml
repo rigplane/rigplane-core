@@ -281,7 +281,7 @@ gap_owner = "MOR-1407,MOR-1408,MOR-1409"
 [[families]]
 id = "scan_memory_bandstack"
 capabilities = ["scan", "memory", "band_stack"]
-intents = ["scan_start", "scan_stop", "scan_set_df_span", "scan_set_resume", "set_memory_mode", "memory_write", "memory_to_vfo", "memory_clear", "set_memory_contents", "set_bsr"]
+intents = ["scan_start", "scan_stop", "scan_set_df_span", "scan_set_resume", "set_memory_mode", "memory_write", "memory_to_vfo", "memory_clear", "memory_change", "set_memory_contents", "set_bsr"]
 command_route = "existing scan/memory command route"
 observation_route = "existing provider read/event where supported; explicit unsupported/write-only otherwise"
 field_paths = ["global.slow_state.scanning", "global.slow_state.scan_type", "global.slow_state.scan_resume_mode", "global.vfo.tuning_source", "global.vfo.memory_channel", "global.vfo.memory_channel_name", "global.vfo.last_commanded_source", "global.vfo.last_recalled_group", "global.vfo.last_recalled_channel"]

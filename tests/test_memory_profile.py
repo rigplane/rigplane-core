@@ -82,6 +82,14 @@ def test_loader_reads_the_memory_section(tmp_path: Path) -> None:
     assert _load(tmp_path, "").memory is None
 
 
+def test_loader_reads_the_record_changes_switch(tmp_path: Path) -> None:
+    key = "record_changes_proven"
+    assert _load(tmp_path, _GOOD).memory.record_changes_proven is False
+    assert _load(tmp_path, _GOOD + f"{key} = true\n").memory.record_changes_proven
+    with pytest.raises(RigLoadError, match=f"{key} must be a boolean"):
+        _load(tmp_path, _GOOD + f"{key} = 1\n")
+
+
 def test_loader_reads_memory_group_rules(tmp_path: Path) -> None:
     memory = _load(
         tmp_path, _GOOD + "dd_groups = [3]\noffset_10mhz_groups = [3]\n"

@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from rigplane.core.memory_change import MemoryClearSlot
 from rigplane.core.tx_interlock_contract import (
     TX_INTERLOCK_COMMAND_FAMILY_METADATA as CORE_TX_INTERLOCK_METADATA,
 )
@@ -23,6 +24,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, FreshnessState, StateStore
 from rigplane.runtime._poller_types import (
+    ChangeMemorySlot,
     MemoryClear,
     MemoryToVfo,
     PttOff,
@@ -69,6 +71,11 @@ from rigplane.runtime.tx_interlock import (
     is_exact_raw_transmission_end_frame,
     resolve_rf_state,
 )
+
+
+def _memory_change() -> ChangeMemorySlot:
+    # The policy looks at the type only; no loop, so no reply future.
+    return ChangeMemorySlot(1, 7, "ab", MemoryClearSlot(), None)  # type: ignore[arg-type]
 
 
 def test_runtime_reexports_the_canonical_core_contract_by_identity() -> None:
@@ -177,7 +184,11 @@ def test_unapproved_disruptive_operations_still_defer() -> None:
 
 def test_memory_write_and_clear_defer_only_while_rf_is_tx() -> None:
     """MOR-3644: a keyed radio holds memory writes/clears; known RX passes."""
-    for command in (MemoryClear(channel=1), SetMemoryContents(mem=_mem())):
+    for command in (
+        MemoryClear(channel=1),
+        SetMemoryContents(mem=_mem()),
+        _memory_change(),
+    ):
         held = evaluate_tx_interlock(command, rf_state=RfState.TX)
         assert held.disposition is TxInterlockDisposition.DEFER
         assert held.allowed is False
@@ -248,6 +259,7 @@ def test_command_family_metadata_pins_typed_policy_without_classifying_defaults(
         (MemoryToVfo(channel=1), TxInterlockCommandFamily.MEMORY),
         (MemoryClear(channel=1), TxInterlockCommandFamily.MEMORY),
         (SetMemoryContents(mem=_mem()), TxInterlockCommandFamily.MEMORY),
+        (_memory_change(), TxInterlockCommandFamily.MEMORY),
         (SetRitTxStatus(on=True), TxInterlockCommandFamily.RIT_XIT),
     )
 

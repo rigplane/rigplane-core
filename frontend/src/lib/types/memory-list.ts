@@ -60,6 +60,8 @@ export interface MemoryEntryDto {
   dtcsPolarity?: number | null;
   split?: boolean;
   txBlock?: MemoryBlockDto | null;
+  /** What `memory_change` must name (MOR-6206); absent when changes are off. */
+  revision?: string;
 }
 
 export interface MemoryPageDto {
@@ -69,5 +71,7 @@ export interface MemoryPageDto {
   channels: { first: number; last: number };
   recall: boolean;
   fields?: MemoryField[];
+  /** The fields an edit can take (MOR-6206); absent when changes are off. */
+  editable?: MemoryField[];
   entries: MemoryEntryDto[];
 }

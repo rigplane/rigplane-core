@@ -73,6 +73,7 @@ from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
+from rigplane.runtime.memory_change import change_memory_slot
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -212,6 +213,11 @@ from rigplane.runtime._dual_rx_runtime import (
     radio_not_ready,
     receiver_not_selected,
     selection_unknown_not_ready,
+)
+from rigplane.core.memory_change import (
+    MemoryChange,
+    MemoryChangeResult,
+    record_revision,
 )
 from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
@@ -6746,11 +6752,30 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         entries: list[MemoryEntry] = []
         for channel in channels:
             async with memory_slot_operation(self):
-                entry, _record = await self._read_memory_slot(
+                entry, record = await self._read_memory_slot(
                     memory, group, channel, priority=Priority.BACKGROUND
                 )
+            if memory.record_changes_proven and not entry.unreadable:
+                entry = _replace_dataclass(entry, revision=record_revision(record))
             entries.append(entry)
         return entries
+
+    async def change_memory_slot(
+        self,
+        group: int,
+        channel: int,
+        expected: str,
+        change: MemoryChange,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> MemoryChangeResult:
+        """Edit, copy into, restore or clear one stored channel (MOR-6206).
+
+        See :func:`rigplane.runtime.memory_change.change_memory_slot`.
+        """
+        return await change_memory_slot(
+            self, group, channel, expected, change, is_current=is_current
+        )
 
     async def _read_memory_slot(
         self,

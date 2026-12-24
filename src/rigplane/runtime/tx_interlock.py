@@ -22,6 +22,7 @@ from rigplane.core.tx_interlock_contract import (
     TxInterlockDisposition,
 )
 from rigplane.runtime._poller_types import (
+    ChangeMemorySlot,
     MemoryClear,
     MemoryToVfo,
     PttOff,
@@ -316,6 +317,7 @@ _DEFER_TYPES = (
     # a wrong-frequency channel behind; deferred like the other memory
     # family members, never a hard block (a known-RX pass must stay easy).
     MemoryClear,
+    ChangeMemorySlot,
     SetMemoryContents,
 )
 
@@ -387,7 +389,8 @@ def get_tx_interlock_command_family_metadata(
     ):
         family = TxInterlockCommandFamily.VFO_TOPOLOGY
     elif isinstance(
-        command, (SetMemoryMode, MemoryToVfo, MemoryClear, SetMemoryContents)
+        command,
+        (SetMemoryMode, MemoryToVfo, MemoryClear, ChangeMemorySlot, SetMemoryContents),
     ):
         family = TxInterlockCommandFamily.MEMORY
     elif isinstance(command, (SetRitTxStatus, SetRitFrequency)):

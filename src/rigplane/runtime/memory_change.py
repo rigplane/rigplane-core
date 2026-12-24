@@ -21,7 +21,11 @@ from typing import TYPE_CHECKING, assert_never
 
 from rigplane.commands import parse_ack_nak
 from rigplane.commands._memory_edit import check_record_fits, edit_memory_record
-from rigplane.core.exceptions import RigplaneError, StaleBeforeWireError
+from rigplane.core.exceptions import (
+    ConnectionError,
+    RigplaneError,
+    StaleBeforeWireError,
+)
 from rigplane.core.memory_change import (
     EMPTY_REVISION,
     MemoryChange,
@@ -73,7 +77,10 @@ async def change_memory_slot(
     memory = radio._profile.memory
     if memory is None or not memory.record_changes_proven:
         return MemoryChangeResult("refused", "not_proven")
-    radio._check_connected()
+    try:
+        radio._check_connected()
+    except ConnectionError as exc:
+        return MemoryChangeResult("not_sent", "no_connection", str(exc))
     radio._start_civ_worker()
     commander = radio._commander
     if commander is None:

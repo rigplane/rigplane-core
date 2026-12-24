@@ -36,6 +36,7 @@ from ...core.exceptions import (
     VfoNotRestoredError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
+from ...core.memory_change import MemoryChangeResult, MemoryCopyFrom
 from ...core.radio_protocol import TuningSource
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
@@ -81,6 +82,7 @@ from ..protocol import (  # noqa: TID251
 )
 from ..api_contract import AudioRetryResult  # noqa: TID251
 from ..radio_poller import (  # noqa: TID251
+    ChangeMemorySlot,
     CommandQueue,
     ResetFilterWidth,
     ScanSetDfSpan,
@@ -207,6 +209,7 @@ from ...ws import WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
     from ...radio_protocol import Radio
+    from ..memory_api import MemoryChangeRequest  # noqa: TID251
 
 from ...capabilities import (
     CAP_AF_LEVEL,
@@ -229,6 +232,7 @@ from ...radio_protocol import (
     CivCommandCapable,
     ControlDomainCapable,
     MemoryCapable,
+    MemoryChangeCapable,
     PowerControlCapable,
 )
 
@@ -960,6 +964,7 @@ class ControlHandler:
             "memory_write",
             "memory_to_vfo",
             "memory_clear",
+            "memory_change",
             "set_memory_contents",
             "set_bsr",
             "get_acc1_mod_level",
@@ -1782,7 +1787,7 @@ class ControlHandler:
         if (
             name == "set_memory_mode"
             and (params.get("recall") is True or "source" in params)
-        ) or name in ("memory_write", "memory_clear"):
+        ) or name in ("memory_write", "memory_clear", "memory_change"):
             queued = asyncio.Event()
             task = asyncio.create_task(
                 self._respond_to_command(cmd_id, name, params, recall_queued=queued)
@@ -3750,6 +3755,43 @@ class ControlHandler:
             q.recall_queued.set()
         await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
 
+    async def _run_memory_change(
+        self, request: MemoryChangeRequest, q: _CommandMetadataQueue
+    ) -> MemoryChangeResult:
+        """Queue one change and wait for how it ended (MOR-6206).
+
+        The usual step timeout bounds only the wait in the queue. A change
+        that has started ends by its own timeouts, and one that breaks off
+        after its start is ``uncertain``: the radio may have been written.
+        """
+        from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+        loop = asyncio.get_running_loop()
+        completion: asyncio.Future[None] = loop.create_future()
+        command = ChangeMemorySlot(
+            request.group,
+            request.channel,
+            request.expected,
+            request.change,
+            loop.create_future(),
+        )
+        q.put_ordered(command, future=completion)
+        if q.recall_queued is not None:
+            q.recall_queued.set()
+        await asyncio.wait({completion}, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
+        if not completion.done() and command.started.is_set():
+            await asyncio.wait({completion})
+        if command.reply.done():
+            return command.reply.result()
+        detail = None
+        if not completion.done():
+            completion.cancel()
+        elif not completion.cancelled() and (error := completion.exception()):
+            detail = str(error)
+        if command.started.is_set():
+            return MemoryChangeResult("uncertain", "no_answer", detail)
+        return MemoryChangeResult("not_sent", "interrupted", detail)
+
     async def _enqueue_rc_memory(
         self,
         name: str,
@@ -3897,6 +3939,33 @@ class ControlHandler:
                 group, channel = _strict_memory_address(params, memory)
                 await self._confirm_memory_command(MemoryClear(channel, group), q)
                 return {"channel": channel}
+            case "memory_change":
+                from .. import memory_api  # noqa: TID251
+
+                if q.source != "websocket":
+                    # The HTTP reply comes from the command batch, which
+                    # cannot carry how the change ended.
+                    raise CommandUnsupportedError(
+                        "memory_change is not supported over HTTP; "
+                        "use the control WebSocket"
+                    )
+                if not isinstance(radio, MemoryChangeCapable):
+                    raise CommandUnsupportedError(
+                        "this radio does not support changing a stored channel"
+                    )
+                request = memory_api.MemoryChangeRequest.parse(
+                    {key: params[key] for key in params if key != "session_id"}
+                )
+                memory = _verified_write_memory(radio)
+                _strict_memory_address(
+                    {"channel": request.channel, "group": request.group}, memory
+                )
+                if isinstance(copy := request.change, MemoryCopyFrom):
+                    _strict_memory_address(
+                        {"channel": copy.channel, "group": copy.group}, memory
+                    )
+                result = await self._run_memory_change(request, q)
+                return dict(memory_api.change_payload(result))
             case "set_memory_contents":
                 if not isinstance(radio, MemoryCapable):
                     raise ValueError(

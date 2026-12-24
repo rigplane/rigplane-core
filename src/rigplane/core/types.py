@@ -860,6 +860,9 @@ class MemoryProfile:
     ``return_restores_vfo`` is False on a radio that stays on the memory's
     frequency, mode and tone when a command returns it to the VFO, so the
     backend puts back what the VFO held before the recall (MOR-6430).
+    ``record_changes_proven`` is True only once editing, copying and clearing
+    a stored record was checked on that radio (MOR-6206); until then RigPlane
+    offers and sends none of it.
     """
 
     addressing: MemoryAddressing
@@ -882,6 +885,7 @@ class MemoryProfile:
     write_layout: MemoryWriteLayout | None = field(default=None, kw_only=True)
     other_vfo_readable: bool = field(default=True, kw_only=True)
     return_restores_vfo: bool = field(default=True, kw_only=True)
+    record_changes_proven: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -923,8 +927,9 @@ class MemoryEntry:
     (an empty slot, or a backend without one, e.g. the FTX-1).
     ``unreadable`` (MOR-6209) marks a slot the radio answered but whose
     record cannot be decoded: it carries only its address, with
-    ``empty`` false. It stays the last field, so positional calls keep
-    their order.
+    ``empty`` false. ``revision`` is the fingerprint of the stored bytes a
+    change has to name (MOR-6206), given only where the profile allows
+    changes. New fields go last, so positional calls keep their order.
     """
 
     group: int
@@ -945,6 +950,7 @@ class MemoryEntry:
     split: bool = False
     tx_block: MemoryBlock | None = None
     unreadable: bool = False
+    revision: str | None = None
 
 
 @dataclass

@@ -2657,6 +2657,7 @@ _MEMORY_KEYS = frozenset(
         "write_layout",
         "other_vfo_readable",
         "return_restores_vfo",
+        "record_changes_proven",
     }
 )
 _MEMORY_ADDRESSING = frozenset({"group_channel", "band_channel", "channel"})
@@ -2865,8 +2866,12 @@ def _parse_memory(
             "and channel addressing"
         )
     mode_facts: dict[str, bool] = {}
-    for key in ("other_vfo_readable", "return_restores_vfo"):
-        fact = raw.get(key, True)
+    for key, default in (
+        ("other_vfo_readable", True),
+        ("return_restores_vfo", True),
+        ("record_changes_proven", False),
+    ):
+        fact = raw.get(key, default)
         if not isinstance(fact, bool):
             raise RigLoadError(f"{filename}: [memory].{key} must be a boolean")
         mode_facts[key] = fact
