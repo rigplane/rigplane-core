@@ -107,6 +107,7 @@ def handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
 @pytest.fixture
 def ic7610_handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
     """The mock names its model, so the handler resolves that profile."""
+    mock_radio.profile = None  # else the auto-made mock attribute wins
     mock_radio.model = "IC-7610"
     return RigctldHandler(mock_radio, config)
 
