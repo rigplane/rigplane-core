@@ -27,7 +27,7 @@ import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { t } from '$lib/i18n';
 import type { MemoryTagLeave } from '../../../primitives/memory-tag/memory-tag';
-import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection } from '../props/panel-props';
+import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection, tuningSourceView } from '../props/panel-props';
 import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
@@ -361,7 +361,7 @@ export function makeMemoryHandlers() {
     /** MOR-5872: the memory tag's way back to the VFO. */
     onReturnToVfo: (): boolean => selectTuningSource('vfo'),
     onToggleTuningSource: (): boolean => {
-      const current = getRadioState()?.tuningSource;
+      const current = tuningSourceView(getRadioState())?.source;
       if (current !== 'memory' && current !== 'vfo') return false;
       const pending = pendingTuningSource;
       let from = current;
