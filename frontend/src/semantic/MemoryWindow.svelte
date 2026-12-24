@@ -321,7 +321,11 @@
     // loaded through the owner module — a second browser tab may have
     // written the shared key since this window mounted, and writing the
     // mount-time list back whole would erase its entries.
-    if (!saveFrequencyKnown || vfo === null) return;
+    if (!saveFrequencyKnown || vfo === null) {
+      // The radio dropped while the name was typed.
+      nameError = t('core.memory.window.saveDisabledUnknown');
+      return;
+    }
     const next = loadMemoryChannels();
     const channel = lowestFreeChannel(next, damagedMemoryChannels());
     if (channel === null) {

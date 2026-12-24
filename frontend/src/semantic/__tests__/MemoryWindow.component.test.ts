@@ -811,6 +811,32 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Simplex');
   });
 
+  it('says why Save does nothing when the radio stops reporting while the dialog is open', () => {
+    const props = proxy({
+      radio: null, local: { onTune: vi.fn(() => true) }, onClose: vi.fn(),
+      vfo: { frequencyHz: 145_500_000, mode: 'FM' } as { frequencyHz: number; mode: string } | null,
+    });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    flushSync();
+    mounted.push(() => { unmount(component); target.remove(); });
+    (target.querySelector('[data-testid="mw-empty-save"]') as HTMLElement).click();
+    flushSync();
+    props.vfo = null;
+    flushSync();
+    (target.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+    expect(target.querySelector('[data-testid="mw-name-error"]')?.textContent)
+      .toBe('The radio has not reported its frequency yet.');
+    expect(storedChannels()).toEqual({});
+    props.vfo = { frequencyHz: 7_100_000, mode: 'LSB' };
+    flushSync();
+    (target.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()[1]).toMatchObject({ freq: 7_100_000, mode: 'LSB' });
+  });
+
   it('an unnamed save takes the frequency as the name, never a blank', () => {
     const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
     // An empty list offers the ONE save button in the centre (MOR-6204).
