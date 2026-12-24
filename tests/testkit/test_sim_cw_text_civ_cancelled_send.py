@@ -15,6 +15,7 @@ the request with the fenced work); it now gets ``command_cancelled``.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -70,6 +71,8 @@ class _HoldSecondFrame(RecordedAnswerTable):
         if parsed.command != _SEND_CW:
             return None
         self.payloads.append(bytes(frame[5:-1]))
+        if len(self.payloads) == 1:
+            time.sleep(1.2)  # a stalled loop
         if len(self.payloads) == 2:
             self.holding.set()
             return RecordedCivAnswer("silence", None)
@@ -115,6 +118,7 @@ async def test_force_off_mid_send_answers_command_cancelled(
     async with _managed_civ_web(tmp_path) as s:
         sending = asyncio.create_task(_OUTCOME[entry](s.port, TEXT))
         await asyncio.wait_for(s.table.holding.wait(), 5)
+        time.sleep(1.2)  # a stalled loop
         # The second frame is on the wire and waits for an ACK that never comes.
         assert not sending.done()
         status, body = await _request(
