@@ -474,3 +474,36 @@ def test_decay_waiting_for_an_older_excursion_is_not_saved_up() -> None:
     after = {round(at): delay for at, delay, _ in trace}
     assert after[62] >= 0.300 - 3 * _RX_DECAY_RATE
     assert after[74] == pytest.approx(0.120, abs=0.015)
+
+
+def test_latency_recovers_within_a_minute_of_a_recorded_stall() -> None:
+    """MOR-6520: eight gaps of 135-601 ms in 2.4 s with no number missing.
+
+    The fixture holds (arrival time, sequence number) of an IC-705 LAN stream
+    around the stall, no audio and no address. A nominal stream follows it,
+    with the 100 ms ingress gaps the same link shows between stalls.
+    """
+    fixture = Path(__file__).parent / "data" / "ic705_rx_stall_10s.json"
+    recorded = json.loads(fixture.read_text())
+    assert [seq for _, seq in recorded] == list(range(len(recorded)))
+    rows = recorded + [
+        (recorded[-1][0] + (seq // 2 - recorded[-1][1] // 2) / 50, seq)
+        for seq in range(len(recorded), len(recorded) + 9000)
+    ]
+    arrivals: list[Arrival] = []
+    for at, seq in rows:
+        if at > 10 and at % 20 < 0.100:
+            at += 0.100 - at % 20
+        size, ident = (556, 0x80) if seq % 2 else (1364, 0x81)
+        arrivals.append((at, size, seq, ident))
+    gaps = [
+        (after, after - before)
+        for (before, *_), (after, *_) in zip(arrivals, arrivals[1:])
+    ]
+    stall_end = max(at for at, gap in gaps if gap > 0.120)
+    trace = playout_trace(arrivals)
+    assert max(held for _, _, held in trace) > 0.300
+    recovered = [row for row in trace if row[0] >= stall_end + 60]
+    # A 100 ms gap needs 140 ms; one 20 ms block may wait on top of that.
+    assert max(delay for _, delay, _ in recovered) <= 0.140 + 0.0143
+    assert max(held for _, _, held in recovered) <= 0.140 + 0.020 + 0.0143
