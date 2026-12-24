@@ -92,6 +92,7 @@ function createRig() {
   const submitCalls: ManagedOperation[] = [];
   let stopNotices = 0;
   let refusals = 0;
+  const linkRefusals: string[] = [];
   let invalidations = 0;
   let keyNotes = 0;
   let keyClears = 0;
@@ -193,6 +194,10 @@ function createRig() {
       applyKey(operation);
       return 'accepted';
     },
+    // A start dropped because the radio link went away (MOR-6111) has its own notice.
+    onRadioLinkRefusal: (operation) => {
+      linkRefusals.push(operation);
+    },
     onLatchRefusal: () => {
       refusals += 1;
     },
@@ -223,6 +228,7 @@ function createRig() {
     submitCalls,
     notices: () => stopNotices,
     refusals: () => refusals,
+    linkRefusals: () => linkRefusals,
     invalidations: () => invalidations,
     keyNotes: () => keyNotes,
     keyClears: () => keyClears,
@@ -1138,7 +1144,8 @@ describe('MOR-5766 fourth pass: two overlapping transmit_on hide each other', ()
     rig.controller.transmitOn();
     await flush();
     rig.controller.dropUnsentStart();
-    expect(rig.refusals()).toBe(1);
+    expect(rig.linkRefusals()).toEqual(['transmit_on']);
+    expect(rig.refusals()).toBe(0);
 
     rig.releaseMic();
     await flush();
@@ -1163,7 +1170,8 @@ describe('MOR-5766 fourth pass: two overlapping transmit_on hide each other', ()
     rig.controller.pttOn();
     await flush();
     rig.controller.dropUnsentStart();
-    expect(rig.refusals()).toBe(1);
+    expect(rig.linkRefusals()).toEqual(['ptt_on']);
+    expect(rig.refusals()).toBe(0);
 
     rig.releaseMic();
     await flush();
