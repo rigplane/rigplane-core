@@ -155,7 +155,9 @@ async def test_one_serial_loss_voids_client_keys_once(
         opens_fail = port_gone
         fake.silence(30.0)
         assert await await_until(
-            lambda: bool(keys) and radio.conn_state is not RadioConnectionState.CONNECTED,
+            lambda: (
+                bool(keys) and radio.conn_state is not RadioConnectionState.CONNECTED
+            ),
             timeout=10.0,
             description="the silent link was never declared down",
         )

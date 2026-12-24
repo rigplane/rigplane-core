@@ -7095,6 +7095,33 @@ async def test_powerstat_ack_records_last_commanded_and_answers_clear_it(
     )
 
 
+def test_one_outage_begins_one_provider_generation(radio: IcomRadio) -> None:
+    """MOR-6296: every provider generation ends all clients' controller keys, so
+    the attempts of one LAN outage add none; the loss and the new session do."""
+    store = radio._state_store  # noqa: SLF001
+
+    def begun(*reasons: str) -> int:
+        before = store.provider_generation
+        epoch = radio._civ_epoch  # noqa: SLF001
+        for reason in reasons:
+            radio._civ_runtime.advance_generation(reason)  # noqa: SLF001
+        # Each step still retires the requests of the one before it.
+        assert radio._civ_epoch == epoch + len(reasons)  # noqa: SLF001
+        return store.provider_generation - before
+
+    assert begun("connect") == 1
+    # Lost before the radio ever answered: the loss still voids every key.
+    assert begun("watchdog-timeout") == 1
+    assert begun(*("reconnect-attempt", "release") * 3) == 0
+    assert begun("connect") == 1
+    assert begun("watchdog-timeout") == 1
+    # A frame heard inside the outage may have refilled the store.
+    radio._civ_runtime._stamp_liveness()  # noqa: SLF001
+    assert begun("reconnect-attempt") == 1
+    # The operator's own disconnect is never taken for another attempt.
+    assert begun("disconnect") == 1
+
+
 @pytest.mark.asyncio
 async def test_fire_and_forget_power_on_writes_no_power_on_observation(
     radio: IcomRadio,

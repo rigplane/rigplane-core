@@ -1013,6 +1013,37 @@ async def test_canonical_ptt_cancelled_read_does_not_emit_success(
 
 
 @pytest.mark.asyncio
+async def test_failed_reconnects_add_no_provider_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6296: every provider generation ends all clients' controller keys, so
+    one outage begins one, however many attempts it takes; the next loss begins
+    its own."""
+    radio, poller, store, _clock, _emitted = _canonical_ptt_path(monkeypatch)
+    transport = radio._transport  # noqa: SLF001
+    transport._maybe_reconnect_needed = lambda: True  # noqa: SLF001
+    transport.last_valid_frame_monotonic = 1.0
+    transport.connected = False
+    before = store.provider_generation
+
+    transport.reconnect = AsyncMock(side_effect=OSError("port gone"))
+    for _ in range(3):
+        await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 1
+
+    async def reopened() -> None:
+        transport.connected = True
+
+    transport.reconnect = AsyncMock(side_effect=reopened)
+    await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 1
+
+    # Lost again before the radio answered once.
+    await poller._try_reconnect()  # noqa: SLF001
+    assert store.provider_generation == before + 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("advance_store", [False, True])
 async def test_canonical_ptt_reconnect_discards_late_old_read(
     monkeypatch: pytest.MonkeyPatch, advance_store: bool
