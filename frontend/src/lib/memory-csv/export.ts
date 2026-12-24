@@ -17,7 +17,7 @@ import {
   quoteField,
   stripControlChars,
 } from './table';
-import { formatDtcsPolarity, MEMORY_CSV_COLUMNS } from './mapping';
+import { formatCsvMode, formatDtcsPolarity, MEMORY_CSV_COLUMNS } from './mapping';
 
 export interface MemoryCsvExportOptions {
   /**
@@ -123,9 +123,9 @@ function exportRow(
   if (channel.filter !== undefined && channel.filter !== null) {
     notes.push(drop(index, 'filter', String(channel.filter)));
   }
-  if (channel.txBlock !== undefined && channel.txBlock !== null) {
-    notes.push(drop(index, 'txBlock', 'present'));
-  }
+  // The second block matters only on a split channel. Its frequency goes into
+  // Offset below; its own mode and tones have no column.
+  if (channel.split && channel.txBlock) notes.push(drop(index, 'txBlock', 'present'));
 
   let duplexCell = '';
   if (channel.split) {
@@ -156,23 +156,25 @@ function exportRow(
       value: String(offsetHz),
     });
   }
-  let offsetCell: string;
+  const unknown = (column: string, field: string): void => {
+    notes.push({ row: index, column, field, code: 'value-unknown', from: null, to: null });
+  };
+  let offsetCell = '';
   if (channel.split) {
-    const txHz = frequencyHz + (offsetHz ?? 0);
-    if (txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
+    // The radio's record keeps the transmit frequency in its second block; an
+    // imported split channel has none and carries the difference in offsetHz.
+    const txHz = channel.txBlock?.frequencyHz ?? (offsetHz ? frequencyHz + offsetHz : null);
+    if (txHz === null) {
+      unknown('Offset', 'offsetHz');
+    } else if (!Number.isInteger(txHz) || txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
       return fail({ code: 'out-of-range', column: 'Offset', value: String(txHz) });
+    } else {
+      offsetCell = formatMhz(txHz);
     }
-    if (offsetHz === null) {
-      notes.push({
-        row: index,
-        column: 'Offset',
-        field: 'offsetHz',
-        code: 'default-applied',
-        from: null,
-        to: 'receive frequency',
-      });
-    }
-    offsetCell = formatMhz(txHz);
+  } else if (duplexCell !== '' && offsetHz === null) {
+    // FTX-1: the shift size is a band menu value. Writing 0 would turn the
+    // repeater into a simplex channel without a word.
+    unknown('Offset', 'offsetHz');
   } else {
     offsetCell = formatMhz(offsetHz ?? 0);
   }
@@ -201,6 +203,10 @@ function exportRow(
   if (rTone.error) return fail(rTone.error);
   const cTone = checkTone(index, 'cToneFreq', channel.tsqlCentiHz);
   if (cTone.error) return fail(cTone.error);
+
+  if (toneMode === 'tone' && rTone.cell === '') unknown('rToneFreq', 'toneCentiHz');
+  if (toneMode === 'tsql' && cTone.cell === '') unknown('cToneFreq', 'tsqlCentiHz');
+  if (toneMode === 'dtcs' && channel.dtcsCode == null) unknown('DtcsCode', 'dtcsCode');
 
   let dtcsCell = '';
   if (channel.dtcsCode !== undefined && channel.dtcsCode !== null) {
@@ -257,7 +263,18 @@ function exportRow(
         to: stripped.text,
       });
     }
-    modeCell = stripped.text;
+    const spelled = formatCsvMode(stripped.text);
+    modeCell = spelled.text;
+    if (!spelled.known) {
+      notes.push({
+        row: index,
+        column: 'Mode',
+        field: 'mode',
+        code: 'value-changed',
+        from: channel.mode,
+        to: spelled.text,
+      });
+    }
   }
 
   const cells = [
