@@ -23,15 +23,17 @@ async function open(page: Page, width: number, height: number, options: Extensio
   await page.evaluate(() => document.fonts.ready);
 }
 
-/** Selectors whose element is hit at its centre and at all four (inset) corners. */
+/** Selectors whose centre is hit and with no floating window over the centre or the edges. */
 function uncovered(page: Page, selectors: string[]): Promise<string[]> {
   return page.evaluate((list) => list.filter((selector) => {
     const element = document.querySelector(selector);
     if (!element) return false;
     const { left, top, right, bottom } = element.getBoundingClientRect();
-    return [[(left + right) / 2, (top + bottom) / 2], [left + 6, top + 6], [right - 6, top + 6],
-      [left + 6, bottom - 6], [right - 6, bottom - 6]]
-      .every(([x, y]) => element.contains(document.elementFromPoint(x, y)));
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
+    return element.contains(document.elementFromPoint(x, y))
+      && [[x, top + 6], [x, bottom - 6], [left + 6, y], [right - 6, y]]
+        .every(([px, py]) => !document.elementFromPoint(px, py)?.closest('.local-extension-host'));
   }), selectors);
 }
 
@@ -73,6 +75,13 @@ for (const [width, height] of [[1600, 900], [1280, 800]]) {
     expect(await uncovered(page, [UNKEY])).toEqual([]);
   });
 }
+
+test('stacked layout: an unused window makes way when UNKEY is scrolled into view', async ({ page }) => {
+  await open(page, 900, 700, { extensions: [CW] });
+  await expect(page.locator(UNKEY)).not.toBeInViewport();
+  await page.locator(UNKEY).scrollIntoViewIfNeeded();
+  await expect.poll(() => uncovered(page, [UNKEY])).toEqual([UNKEY]);
+});
 
 test('phone width: a fresh window opens collapsed, Restore opens it and the choice is kept', async ({ page }) => {
   await open(page, 390, 844, { extensions: [CW] });
