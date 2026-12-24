@@ -124,7 +124,8 @@ async def test_frames_withheld_by_the_gate_are_not_said(channels: Any) -> None:
 
     assert case.radio.pushed == []
     assert case.codes == set()
-    assert (case.facts[0]["frames_received"], case.facts[0]["frames_pushed"]) == (100, 0)
+    assert case.facts[0]["frames_received"] == 100
+    assert case.facts[0]["frames_pushed"] == 0
 
 
 async def test_an_armed_channel_that_never_transmits_blames_the_browser(
