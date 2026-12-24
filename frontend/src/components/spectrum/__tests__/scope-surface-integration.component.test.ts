@@ -905,6 +905,32 @@ describe('scope canvases on CanvasSurface + ScopeRenderScheduler (MOR-4271)', ()
     expect(readSentSubscription(restoredSubscription.sourceId)).toMatchObject(restoredSubscription);
   });
 
+  it('a visible waterfall keeps the frames coming when the spectrum is scrolled out (MOR-5711)', async () => {
+    mountAllUnsized();
+    await openChannels();
+    emitFrame();
+    holdPanelCanvasesAtZero();
+    sizeAllReal();
+    const sourceId = readSubscription().sourceId;
+    const scrollTo = (spectrumInView: boolean, waterfallInView: boolean) => {
+      for (const element of new Set(intersectionObservers.map((o) => o.element))) {
+        if (element.closest('.spectrum-area')) fireIntersection(element, spectrumInView);
+        else if (element.closest('.waterfall-content')) fireIntersection(element, waterfallInView);
+      }
+      flushSync();
+      return readSentSubscription(sourceId).maxFps;
+    };
+
+    expect(scrollTo(true, true)).toBe(20);
+    expect(scrollTo(false, true)).toBe(20);
+    expect(scrollTo(false, false)).toBe(0);
+    expect(scrollTo(false, true)).toBe(20);
+    hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    flushSync();
+    expect(readSentSubscription(sourceId).maxFps).toBe(0);
+  });
+
   // -------------------------------------------------------------------------
   // (d) one backing-store re-application per canvas on a DPR change
   // -------------------------------------------------------------------------
