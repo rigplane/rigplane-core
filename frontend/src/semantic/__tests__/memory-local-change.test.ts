@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadMemoryChannels, MEMORY_STORAGE_KEY, persistMemoryChannels, type MemoryEntry } from '../memory-channels';
+import { changeMessage } from '../memory-change-text';
 import { localChangeSender, localRevision } from '../memory-local-change';
 
 const OLD: MemoryEntry = { freq: 145_250_000, mode: 'FM', name: 'Pine Ridge' };
@@ -70,6 +71,22 @@ describe('changing an "In RigPlane" channel', () => {
     });
     expect(undone).toMatchObject({ outcome: 'changed', reason: 'slot_changed' });
     expect(loadMemoryChannels().get(1)?.name).toBe('Theirs');
+  });
+
+  it('trims a name and never saves an empty one', async () => {
+    const send = localChangeSender(() => {});
+    const empty = await send(editName('   '));
+    expect(empty).toMatchObject({ outcome: 'refused', reason: 'name_required' });
+    expect(changeMessage(empty)).toBe('Enter a name for the channel.');
+    expect(loadMemoryChannels().get(1)).toEqual(OLD);
+    await send(editName('  New '));
+    expect(loadMemoryChannels().get(1)?.name).toBe('New');
+  });
+
+  it('a channel changed meanwhile is not said to be in the radio', async () => {
+    const changed = await localChangeSender(() => {})(editName('New', 'an older revision'));
+    expect(changed.outcome).toBe('changed');
+    expect(changeMessage(changed)).not.toMatch(/radio/i);
   });
 
   it('keeps a channel another tab saved meanwhile', async () => {
