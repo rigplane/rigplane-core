@@ -148,6 +148,8 @@ class YaesuCatPoller:
         self._tx_target_known_generation: tuple[str | None, int] | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self._advance_provider_generation: Callable[[], int] | None = None
+        # The current outage already began its provider generation (MOR-6296).
+        self._outage_generation_begun = False
         self._pending_receiver_select: CommandQueueEntry | None = None
         self._pending_readbacks: dict[FieldPath, tuple[Any, ...]] = {}
         self._deferred_tx_lane = DeferredTxCommandLane()
@@ -661,9 +663,16 @@ class YaesuCatPoller:
         self._reconnecting = True
         self._reopened_provider = None
         self._cancel_deferred_entry("serial reconnect")
+        # MOR-6296: one provider generation per outage. A repeated attempt has
+        # nothing new to void and would end the keys clients just re-claimed.
+        same_outage = (
+            self._outage_generation_begun
+            and getattr(transport, "last_valid_frame_monotonic", None) is None
+        )
         transport.last_valid_frame_monotonic = None
-        advance = self._advance_provider_generation
+        advance = None if same_outage else self._advance_provider_generation
         provider_generation = None if advance is None else advance()
+        self._outage_generation_begun = True
         reconnect_generation = self._captured_provider_generation()
         previous_writer = getattr(transport, "_writer", None)
         try:
@@ -694,6 +703,7 @@ class YaesuCatPoller:
                 self._reopened_provider = (transport, writer, reconnect_generation)
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
+                self._outage_generation_begun = False
                 logger.info("YaesuCatPoller: reconnected successfully")
         except RadioConnectionError:
             if (

@@ -151,6 +151,11 @@ _FREQ_BCD_LEN = 5
 _SCOPE_BACKLOG_SHED_THRESHOLD = 256
 _SCOPE_BACKLOG_KEEP_LATEST = 64
 _RAW_RECEIVED_FRAME_BYTES_LIMIT = 256
+# ``advance_generation`` reasons of a lost link and of the attempts to get it
+# back, LAN and serial. Every other reason opens or closes a session.
+_OUTAGE_REASONS = frozenset(
+    {"watchdog-timeout", "reconnect-attempt", "release", "serial-soft-reconnect"}
+)
 _POWER_ON_PATH = FieldPath.global_("tx_state", "power_on")
 
 #: Fallback freshness TTLs for CI-V observations, keyed ``(scope, family,
@@ -782,6 +787,8 @@ class CivRuntime:
             tuple[asyncio.Task[None], asyncio.Task[None]] | None
         ) = None
         self._soft_recovery_epoch: int | None = None
+        # The current outage already began its provider generation (MOR-6296).
+        self._outage_generation_begun = False
         self._raw_received_frame_bytes: dict[int, tuple[CivFrame, bytes]] = {}
         self._ptt_observer: Callable[[ProviderPttObservation], None] | None = None
         self._ptt_observer_provider_generation: int | None = None
@@ -1238,6 +1245,12 @@ class CivRuntime:
     def advance_generation(self, reason: str) -> None:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
+        same_outage = (
+            reason in _OUTAGE_REASONS
+            and self._outage_generation_begun
+            and self._host.last_valid_frame_monotonic is None
+        )
+        self._outage_generation_begun = reason in _OUTAGE_REASONS
         self._host.last_valid_frame_monotonic = None
         self.reply_health.last_reply_monotonic = None
         self._host._scope_assembler.shed_incomplete()
@@ -1255,7 +1268,11 @@ class CivRuntime:
                 reason,
                 dropped,
             )
-        self._host._state_store.begin_provider_generation()
+        # MOR-6296: a provider generation ends every client's controller key,
+        # so an outage begins one at the loss. Its later attempts find nothing
+        # new to void and would only end the key a client has just re-claimed.
+        if not same_outage:
+            self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
             session.invalidate_now(
