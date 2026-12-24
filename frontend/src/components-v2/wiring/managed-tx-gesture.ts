@@ -111,14 +111,32 @@ export interface UnkeyPress {
 // click would stop the wrong element or nothing. One flag per layout
 // remembers a primary press until its click passes, letting the click tell
 // its own press (already stopped) from a keyboard press (stops now) and a
-// foreign press (never stops).
+// foreign press (never stops). A press whose click never comes (dragged off,
+// propagation stopped) must not own every later click: a tap's click follows
+// its pointerup by at most about 300 ms, so the press owns a click only
+// while the pointer is down or shortly after its lift.
+const UNKEY_PRESS_CLICK_WINDOW_MS = 500;
+
 export function createUnkeyPress(target: UnkeyPressTarget): UnkeyPress {
   let destroyed = false;
   let pressPending = false;
-  const onPressWindow = (event: PointerEvent) => { if (event.button === 0) pressPending = true; };
-  const onCancelWindow = () => { pressPending = false; };
-  const onClickWindow = () => { pressPending = false; };
+  let lastPointerUpAt: number | null = null;
+  const onPressWindow = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    pressPending = true;
+    lastPointerUpAt = null;
+  };
+  // Sampled here, not from the event: one clock for both moments, and no
+  // dependence on synthetic timeStamps in tests.
+  const onReleaseWindow = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    pressPending = false;
+    lastPointerUpAt = performance.now();
+  };
+  const onCancelWindow = () => { pressPending = false; lastPointerUpAt = null; };
+  const onClickWindow = () => { pressPending = false; lastPointerUpAt = null; };
   window.addEventListener('pointerdown', onPressWindow, true);
+  window.addEventListener('pointerup', onReleaseWindow, true);
   window.addEventListener('pointercancel', onCancelWindow, true);
   window.addEventListener('click', onClickWindow);
 
@@ -129,8 +147,13 @@ export function createUnkeyPress(target: UnkeyPressTarget): UnkeyPress {
     };
     const onClick = (event: MouseEvent) => {
       if (event.button !== 0 || destroyed) return;
+      // A click without a press of its own (keyboard, or a VoiceOver click
+      // with no pointerdown) stops — unless it still belongs to a press:
+      // the pointer is down, or its lift was within the window.
+      const owned = pressPending
+        || (lastPointerUpAt !== null && performance.now() - lastPointerUpAt <= UNKEY_PRESS_CLICK_WINDOW_MS);
       // Detail 0 alone also matches a lifted finger's click on a swapped-in button.
-      if ((event.detail === 0 && !(event as PointerEvent).pointerType) || !pressPending) target.stop();
+      if ((event.detail === 0 && !(event as PointerEvent).pointerType) || !owned) target.stop();
     };
     node.addEventListener('pointerdown', onPointerDown);
     node.addEventListener('click', onClick);
@@ -147,6 +170,7 @@ export function createUnkeyPress(target: UnkeyPressTarget): UnkeyPress {
     destroy() {
       destroyed = true;
       window.removeEventListener('pointerdown', onPressWindow, true);
+      window.removeEventListener('pointerup', onReleaseWindow, true);
       window.removeEventListener('pointercancel', onCancelWindow, true);
       window.removeEventListener('click', onClickWindow);
     },

@@ -529,3 +529,81 @@ describe('shared UNKEY press', () => {
     expect(target.stop).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('shared UNKEY press ownership window (MOR-5766)', () => {
+  let nodes: HTMLElement[] = [];
+  let presses: ReturnType<typeof createUnkeyPress>[] = [];
+  let now = 1000;
+  let nowSpy: ReturnType<typeof vi.spyOn> | null = null;
+  beforeEach(() => {
+    now = 1000;
+    nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => {
+    nowSpy?.mockRestore();
+    nowSpy = null;
+    for (const press of presses) press.destroy();
+    for (const node of nodes) node.remove();
+    nodes = [];
+    presses = [];
+  });
+
+  function setup() {
+    const target = { stop: vi.fn() };
+    const press = createUnkeyPress(target);
+    presses.push(press);
+    const mountButton = () => {
+      const node = document.createElement('button');
+      document.body.appendChild(node);
+      nodes.push(node);
+      const action = press.attach(node);
+      return { node, detach: () => { action.destroy(); node.remove(); } };
+    };
+    const mountPlain = () => {
+      const node = document.createElement('button');
+      document.body.appendChild(node);
+      nodes.push(node);
+      return node;
+    };
+    return { target, press, mountButton, mountPlain };
+  }
+
+  const down = (el: EventTarget, init: PointerEventInit = {}) =>
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0, ...init }));
+  const up = (el: EventTarget, init: PointerEventInit = {}) =>
+    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, button: 0, ...init }));
+  // A VoiceOver click on iOS: no pointerdown before it, detail 1.
+  const voiceClick = (el: EventTarget) =>
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+
+  it('a press elsewhere with no click owns no click after the window: a detail-1 click stops', () => {
+    const { target, mountButton, mountPlain } = setup();
+    const plain = mountPlain();
+    down(plain);
+    up(plain);
+    now += 600;
+    voiceClick(mountButton().node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a press elsewhere with no click still owns a click within the window', () => {
+    const { target, mountButton, mountPlain } = setup();
+    const plain = mountPlain();
+    down(plain);
+    up(plain);
+    now += 300;
+    voiceClick(mountButton().node);
+    expect(target.stop).not.toHaveBeenCalled();
+  });
+
+  it('an own press dragged off owns no click after the window: one more stop', () => {
+    const { target, mountButton } = setup();
+    const { node } = mountButton();
+    down(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+    up(document.body);
+    now += 600;
+    voiceClick(node);
+    expect(target.stop).toHaveBeenCalledTimes(2);
+  });
+});

@@ -85,6 +85,11 @@ export class ManagedTxController {
   // MOR-5766: generations of this page's own `transmit_on` attempts with no
   // answer yet. One flag hid a newer attempt behind an older one's answer.
   #transmitInFlight = new Set<number>();
+  // MOR-5766: this page's own key attempts with no answer yet, and whether
+  // an attempt that settled while a newer one was still unanswered may have
+  // keyed. An older answer never ends a newer attempt's claim.
+  #keysInFlight = 0;
+  #keysSettledUncertain = false;
   #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
@@ -108,15 +113,25 @@ export class ManagedTxController {
   async refresh(): Promise<void> {
     const onCycle = this.#onCycle;
     const revision = this.dependencies.snapshotRevision?.() ?? null;
+    // A read that started before this page's own press or stop must not
+    // clear that press's unconfirmed-stop debt when it answers late: the
+    // stop may still be unanswered while the finger is already off (MOR-5766).
+    const generation = this.#generation;
     try { await this.dependencies.refresh(); } catch { this.dependencies.invalidate(); }
     this.#publish();
-    if (this.#state.fresh && this.#state.intent !== 'latched') {
-      this.#latchStopUnconfirmed = false;
-      this.#latchStopGeneration = null;
+    // A debt kept a moment longer is harmless; the next refresh clears it.
+    // While this page's own key is still unanswered a receive confirms
+    // nothing — the key may arrive after the read — so the debts stay
+    // until the last key settles (MOR-5766).
+    if (generation === this.#generation && this.#keysInFlight === 0) {
+      if (this.#state.fresh && this.#state.intent !== 'latched') {
+        this.#latchStopUnconfirmed = false;
+        this.#latchStopGeneration = null;
+      }
+      // A fresh document that no longer shows a held PTT confirms the hold's
+      // stop; a stale one, or one still showing the hold, keeps the debt.
+      if (this.#state.fresh && this.#state.intent !== 'momentary') this.#holdStopUnconfirmed = false;
     }
-    // A fresh document that no longer shows a held PTT confirms the hold's
-    // stop; a stale one, or one still showing the hold, keeps the debt.
-    if (this.#state.fresh && this.#state.intent !== 'momentary') this.#holdStopUnconfirmed = false;
     if (
       onCycle !== null && 'cycle' in onCycle && onCycle === this.#onCycle
       && this.#flow !== 'idle'
@@ -277,7 +292,11 @@ export class ManagedTxController {
           this.#latchStopUnconfirmed = false;
           this.#latchStopGeneration = null;
         }
-        if (generation === this.#generation) this.#holdStopUnconfirmed = false;
+        // While this page's own key is still unanswered the acceptance
+        // confirms nothing — the key may arrive after the stop (MOR-5766):
+        // the debt stays until the last key settles, whose re-read then
+        // ends it when the station is in receive.
+        if (generation === this.#generation && this.#keysInFlight === 0) this.#holdStopUnconfirmed = false;
       }
     }
     catch (error) { failure = error; this.dependencies.invalidate(); }
@@ -291,6 +310,12 @@ export class ManagedTxController {
     if (!stopped && !reported && !repeat && !this.#disposed && (!automatic || ownTxActive)) {
       this.dependencies.onStopFailed?.(failure);
     }
+    // A failed stop of this page's own transmission re-reads the server:
+    // when the radio did stop after all, the debt ends here instead of
+    // turning the next press into a redundant stop. With the radio still
+    // keyed the fresh document keeps the debt, so the next press stops
+    // again (MOR-5766). A failed foreign stop re-reads nothing.
+    if (!stopped && !this.#disposed && ownTxActive) void this.refresh();
   }
 
   async releaseSession(): Promise<void> {
@@ -393,7 +418,7 @@ export class ManagedTxController {
     this.#pttAttempted = true;
     // The key is sent now — stale data read uncertain until the answer.
     // Arm before awaiting, so the claim covers the whole flight.
-    this.dependencies.noteKeySent?.();
+    this.#armKeyClaim();
     let outcome: Outcome;
     let failure: unknown;
     try { outcome = await this.dependencies.sendPtt('ptt_on'); }
@@ -401,12 +426,8 @@ export class ManagedTxController {
     // The claim settles with the answer even when a stop already moved
     // on: a refusal ends it, an unreadable failure keeps it — the radio
     // may still have keyed.
-    if (outcome === 'accepted'
-      || (failure !== undefined && this.dependencies.isRefusal?.(failure) !== true)) {
-      this.dependencies.noteKeyAnswered?.();
-    } else {
-      this.dependencies.clearKeyClaim?.();
-    }
+    this.#settleKeyClaim(outcome === 'accepted'
+      || (failure !== undefined && this.dependencies.isRefusal?.(failure) !== true));
     if (generation !== this.#generation || this.#flow !== 'ptt') {
       this.#publish();
       return;
@@ -444,7 +465,7 @@ export class ManagedTxController {
     this.#transmitInFlight.add(generation);
     this.#latchGeneration = generation;
     // The key is sent now — arm the claim for the whole flight.
-    this.dependencies.noteKeySent?.();
+    this.#armKeyClaim();
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
     finally { this.#transmitInFlight.delete(generation); }
@@ -460,43 +481,76 @@ export class ManagedTxController {
     // this page overtook, sends nothing: the server owns its outcome.
     if (this.#overtakenTransmits.delete(generation)) {
       if (!refused) {
-        this.dependencies.noteKeyAnswered?.();
         // The late stop is this latch's own: mark it owed so the stop is
         // a new request that reports once, and a later press stops it.
-        if (this.#flow === 'idle') {
-          this.#latchStopUnconfirmed = true;
-          void this.forceOff({ automatic: true });
-        } else {
-          this.#latchStopUnconfirmed = true;
-          this.#latchStopGeneration = this.#generation;
-        }
+        // Arm BEFORE settling: the last key's settle re-reads while a debt
+        // is set, and that read must see this debt — its generation capture
+        // then predates the automatic stop below, so the stop's own
+        // increment keeps the read from clearing what it just armed.
+        // Settling first would start the read before the debt exists, and
+        // the unchanged generation would let it clear the new debt.
+        this.#latchStopUnconfirmed = true;
+        if (this.#flow !== 'idle') this.#latchStopGeneration = this.#generation;
+        this.#settleKeyClaim(true);
+        if (this.#flow === 'idle') void this.forceOff({ automatic: true });
       } else {
-        this.dependencies.clearKeyClaim?.();
+        this.#settleKeyClaim(false);
       }
       this.#publish();
       return;
     }
     if (generation !== this.#generation || this.#flow !== 'transmit') {
-      if (!refused) this.dependencies.noteKeyAnswered?.();
-      else this.dependencies.clearKeyClaim?.();
+      this.#settleKeyClaim(!refused);
       this.#publish();
       return;
     }
     if (outcome === 'accepted') {
       this.#latchStopUnconfirmed = false;
       this.#latchStopGeneration = null;
-      this.dependencies.noteKeyAnswered?.();
+      this.#settleKeyClaim(true);
       this.#completeOnCycle();
     } else {
       this.#onCycle = null;
       this.#flow = 'idle';
       this.#stopAudio();
-      if (!refused) this.dependencies.noteKeyAnswered?.();
-      else this.dependencies.clearKeyClaim?.();
+      this.#settleKeyClaim(!refused);
       if (failure !== undefined) this.dependencies.invalidate();
       this.dependencies.onLatchRefusal?.(failure);
     }
     this.#publish();
+  }
+
+  /** Arms the page's key claim for one attempt with no answer yet. */
+  #armKeyClaim(): void {
+    this.#keysInFlight += 1;
+    this.dependencies.noteKeySent?.();
+  }
+
+  /**
+   * Settles one own key. While a newer attempt is still unanswered only
+   * remember whether this one may have keyed; the claim ends with the last
+   * answer — answered when any of them may have keyed, refused otherwise.
+   * Late answers after release, abandon or dispose still settle once:
+   * nothing there resets the count but a settle.
+   */
+  #settleKeyClaim(mayHaveKeyed: boolean): void {
+    if (this.#keysInFlight > 0) this.#keysInFlight -= 1;
+    if (this.#keysInFlight > 0) {
+      if (mayHaveKeyed) this.#keysSettledUncertain = true;
+      return;
+    }
+    this.#keysInFlight = 0;
+    const uncertain = mayHaveKeyed || this.#keysSettledUncertain;
+    this.#keysSettledUncertain = false;
+    if (uncertain) this.dependencies.noteKeyAnswered?.();
+    else this.dependencies.clearKeyClaim?.();
+    // A refused last key leaves a stop debt with no later answer to clear
+    // it: the next press would stop instead of keying. Re-read once — with
+    // no key unanswered a receive now truthfully ends the debt (MOR-5766).
+    if (!this.#disposed
+      && (this.#latchStopUnconfirmed || this.#holdStopUnconfirmed)) {
+      void this.refresh();
+    }
   }
 
   #hasOwnLatch(): boolean {

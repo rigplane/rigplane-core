@@ -1072,8 +1072,14 @@ describe('MOR-5766 fourth pass: two overlapping transmit_on hide each other', ()
     await flush();
 
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off']);
-    expect(rig.isKeyClaimed()).toBe(false);
+    // An accepted key may still have keyed, so the refused key ends nothing:
+    // the claim stays uncertain until a fresh receive (MOR-5766).
+    expect(rig.isKeyClaimed()).toBe(true);
     expect(rig.notices()).toBe(0);
+
+    rig.showFresh();
+    await rig.controller.refresh();
+    expect(rig.isKeyClaimed()).toBe(false);
   });
 
   it('e. a latch waiting for the microphone is dropped while the older key is in flight', async () => {
