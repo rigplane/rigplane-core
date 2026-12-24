@@ -85,6 +85,10 @@ WSJT-X, like any other program, **plays into `RigPlane Virtual Cable Output`**
 and **records from `RigPlane Virtual Cable Input`**. A program never plays into
 the Input end.
 
+These are the macOS and Windows names. On Linux, RigPlane Pro creates two
+separate devices instead of one cable: in WSJT-X choose **Input**
+`Monitor of RigPlane RX` and **Output** `RigPlane TX`.
+
 The audio bridge routes:
 - **Decode:** radio RX → rigplane plays into Cable Output → WSJT-X records from Cable Input
 - **Transmit:** WSJT-X plays into Cable Output → rigplane records from Cable Input → radio TX
