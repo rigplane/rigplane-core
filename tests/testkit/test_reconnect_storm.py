@@ -52,7 +52,7 @@ _FREQ_HZ = 14_074_000  # the simulator's default frequency
 
 _EVENT_AT_S = 0.1
 _DOWN_FOR_S = 3.0
-_BUSY_FOR_S = 0.5
+_BUSY_FOR_S = 4.0
 
 # The drop without the notice runs with the CI-V data watchdog's patient OpenClose
 # window ``_civ_rx._OPENCLOSE_DEADLINE`` (60 s in the source) set to _PATIENCE_S.
@@ -551,25 +551,30 @@ async def test_long_civ_silence_with_live_control_never_reconnects(
             await asyncio.wait_for(radio.disconnect(), 10.0)
 
 
-async def test_power_off_with_notice_recovers_with_one_login(
+async def test_power_off_with_notice_recovers_with_fresh_logins(
     sim: MockIcomRadio,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A post-reboot login that lands while the simulator is up but still inside
-    # its busy window (``reboot(down_for=…, busy_for=…)``: ``_conninfo_status``
-    # answers conninfo with civ_port=0 error=0xFFFFFFFF until down_for +
-    # busy_for) drives ``_connect_once`` into the within-attempt reject pause,
-    # ``ControlPhaseRuntime._STATUS_REJECT_COOLDOWN`` (30 s). This test pins
-    # the one-login recovery, not that pause, and 30 s exceeds every budget
-    # here. A busy
-    # reject is only generated for a conninfo that arrived at or after the
-    # radio came back, so pausing exactly ``busy_for`` lands the retry at or
-    # after the busy window ends — whatever runner load did to the login's
-    # position inside the window.
+    """A busy refusal on the recovery's connect is released and re-logged in.
+
+    MOR-6378: a login refused as busy is never granted later, so a
+    post-reboot login that lands inside the simulator's busy window
+    (``reboot(down_for=…, busy_for=…)``: ``_conninfo_status`` answers
+    conninfo with civ_port=0 error=0xFFFFFFFF until down_for + busy_for)
+    no longer re-sends conninfo on the refused token after a pause. Each
+    refusal is released and retried with a fresh login — several logins
+    inside the 4 s busy window, then a granted fresh login and a stable
+    session. The window spans seconds so the busy path is exercised
+    whatever runner load does to a single attempt's position in it.
+
+    The busy cooldown is shortened to 1 s before the radio is built (the
+    lifecycle binds it at construction); it paces the fresh logins, so the
+    4 s window cannot hold more than a handful of them.
+    """
     monkeypatch.setattr(
         "rigplane.runtime._control_phase.ControlPhaseRuntime._STATUS_REJECT_COOLDOWN",
-        _BUSY_FOR_S,
+        1.0,
     )
     run = await _ride_out(
         sim,
@@ -580,7 +585,12 @@ async def test_power_off_with_notice_recovers_with_one_login(
         _EVENT_AT_S + _DOWN_FOR_S + _BUSY_FOR_S + _RECOVERY_S,
     )
     assert run.recovered_after_s is not None, run.report()
-    assert run.logins == 1, run.report()
+    # The busy window was exercised (busy conninfo rejects), and every
+    # refusal was answered with a fresh login: at least the busy-issued
+    # login plus the granted one — never a conninfo re-send on the
+    # refused login, so no single-login recovery is pinned here.
+    assert run.busy_rejects >= 1, run.report()
+    assert 2 <= run.logins <= 6, run.report()
     assert run.opens_after <= 3, run.report()
     assert run.states_after == [_CONNECTED], run.report()
     assert run.storm_lines == [], run.report()

@@ -783,16 +783,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._session_lifecycle: CoreRadioSessionLifecycle = CoreRadioSessionLifecycle(
             self._session_mechanism,
             max_connect_attempts=4,
-            # In-process SDK retry is immediate: the meaningful wait between
-            # attempts is the radio's own keepalive window, and the lifecycle
-            # already RELEASES the (partial) session before each retry, so no
-            # client-side cooldown sleep is needed here.  The within-attempt
-            # conninfo retry pacing for reconnects and not-ready sessions
-            # still lives in ``_connect_once`` (``_STATUS_RETRY_PAUSE``).  The
-            # longer-lived Pro service constructs the lifecycle with the
-            # default 10/30 s cooldowns.
+            # A not-ready session (data-port discovery cooldown) retries at
+            # once: the lifecycle already RELEASES the (partial) session
+            # before each retry.  The within-attempt conninfo pacing for
+            # civ_port=0 without 0xFFFFFFFF lives in ``_connect_once``
+            # (``_STATUS_RETRY_PAUSE``).
             not_ready_cooldown_s=0.0,
-            reject_cooldown_s=0.0,
+            # A busy reject is released and re-logged-in, never re-sent on
+            # the refused login (MOR-6378), so this pause is what paces the
+            # fresh logins.  Without it they would follow back to back.
+            reject_cooldown_s=ControlPhaseRuntime._STATUS_REJECT_COOLDOWN,
             # Start-up busy-hold policy (MOR-3391, widened MOR-5490): on
             # the first connect a status-stage busy reject with a
             # profile- or default-selected (never operator-forced) codec,
@@ -802,8 +802,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # at or after first-busy plus the live-holder threshold proves
             # a LIVE session holds the radio (part 1b), which stops with
             # the honest busy error.
-            # Later connects keep the immediate attempts above; their
-            # status-stage busy path stays in ``_connect_once``.
+            # Later connects use ``reject_cooldown_s`` and
+            # ``max_connect_attempts`` above (MOR-6378); the start-up budget,
+            # the live-holder stop and the hold signal stay start-up only.
             first_connect_busy_cooldown_s=(ControlPhaseRuntime._STATUS_REJECT_COOLDOWN),
             first_connect_busy_budget_s=(
                 ControlPhaseRuntime.STARTUP_BUSY_HOLD_BUDGET_S
