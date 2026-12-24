@@ -147,6 +147,21 @@ class _ReadbackCorrelation:
     expires_at_monotonic: float
 
 
+@dataclass(frozen=True, slots=True)
+class _FrequencyCheck:
+    """One accepted ``F`` whose effect the radio still has to show (MOR-6250).
+
+    ``kept`` holds the frequencies the radio may have stood on when the
+    write went out: the last one read, and the earlier writes no read has
+    confirmed yet.
+    """
+
+    entry: "CommandQueueEntry"
+    requested: int
+    kept: frozenset[int]
+    seen_unchanged: bool = False
+
+
 class RigctldClientObservationPoller:
     """Production observation poller for external Hamlib rigctld reads."""
 
@@ -168,6 +183,7 @@ class RigctldClientObservationPoller:
         self._tasks: list[asyncio.Task[None]] = []
         self._stop_requested = False
         self._pending_readback_entries: list[_ReadbackCorrelation] = []
+        self._frequency_check: _FrequencyCheck | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self._clock = clock
         self._managed_tx_authority: ManagedWriteAdmission | None = None
@@ -205,6 +221,7 @@ class RigctldClientObservationPoller:
 
         def retire_and_advance() -> int:
             self._finish_readbacks(self._pending_readback_entries, "provider_lost")
+            self._frequency_check = None
             return advance()
 
         self._radio.bind_provider_generation(advance=retire_and_advance)
@@ -247,6 +264,7 @@ class RigctldClientObservationPoller:
             )
             self._connection_generation_bound = False
         self._finish_readbacks(self._pending_readback_entries, "cancelled")
+        self._frequency_check = None
 
     async def _run_loop(
         self,
@@ -346,6 +364,7 @@ class RigctldClientObservationPoller:
                     )
                 )
             )
+            self._check_frequency_was_accepted(observations)
         observations = []
 
         def _publish_unknown_ptt() -> None:
@@ -496,6 +515,7 @@ class RigctldClientObservationPoller:
                 raise
             successful.append(entry)
             self._track_readback_entry(cmd, correlation)
+            self._track_frequency_write(entry)
 
         for _ in range(self._command_queue.pending_count):
             entry = self._command_queue.take_entry()
@@ -517,6 +537,55 @@ class RigctldClientObservationPoller:
                     exc_info=True,
                 )
         return tuple(successful)
+
+    def _track_frequency_write(self, entry: "CommandQueueEntry") -> None:
+        """Remember an accepted ``F`` until a read shows what it did."""
+        from ..._poller_types import SelectVfo, SetFreq
+
+        if isinstance(entry.command, SelectVfo):
+            # The next read answers for the other VFO.
+            self._frequency_check = None
+        if not isinstance(entry.command, SetFreq):
+            return
+        kept = {self._radio.radio_state.main.freq}
+        previous = self._frequency_check
+        if previous is not None:
+            kept |= {previous.requested, *previous.kept}
+        self._frequency_check = _FrequencyCheck(
+            entry=entry, requested=entry.command.freq, kept=frozenset(kept)
+        )
+
+    def _check_frequency_was_accepted(
+        self, observations: Sequence[Observation]
+    ) -> None:
+        """Report a frequency the daemon accepted and the radio refused.
+
+        MOR-6250. rigctld answers ``RPRT 0`` when the radio rejects the
+        frequency (FTX-1 outside its bands), so only the readback tells.
+        Refused means the radio still stands where it stood before the
+        write; a value rounded to the radio's own step is not a refusal.
+        Two polls in a row must say so, because a radio may answer the
+        first read before it has finished moving.
+        """
+        check = self._frequency_check
+        observed = next(
+            (item.value for item in observations if item.path.name == "freq_hz"), None
+        )
+        if check is None or observed is None:
+            return
+        if observed == check.requested or observed not in check.kept:
+            self._frequency_check = None
+            return
+        if not check.seen_unchanged:
+            self._frequency_check = replace(check, seen_unchanged=True)
+            return
+        self._frequency_check = None
+        refusal = CommandError(
+            f"The radio did not accept {check.requested / 1e6:.6f} MHz "
+            f"and stayed on {observed / 1e6:.6f} MHz."
+        )
+        logger.warning("rigctld-client frequency refused: %s", refusal)
+        self._mark_queued_command_failed(check.entry, refusal)
 
     def _track_readback_entry(
         self, command: Any, correlation: _ReadbackCorrelation | None
