@@ -102,7 +102,7 @@
   "core.statusbar.skin.selectorLabel": "UI スキンを選択",
   "core.statusbar.skin.srLabel": "スキン",
   "core.statusbar.nowPlaying.dialogLabel": "局の詳細",
-  "core.statusbar.nowPlaying.live": "LIVE",
+  "core.statusbar.nowPlaying.bySchedule": "番組表",
   "core.statusbar.nowPlaying.frequency": "周波数:",
   "core.statusbar.nowPlaying.location": "所在地:",
   "core.statusbar.nowPlaying.language": "言語:",

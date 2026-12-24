@@ -54,6 +54,13 @@ describe('locale catalog parity (MOR-2715)', () => {
     }
   });
 
+  it('says "By schedule" about a broadcast station in every locale (MOR-6492)', () => {
+    const key = 'core.statusbar.nowPlaying.bySchedule';
+    expect(enUSCatalog[key]).toBe('By schedule');
+    expect(CATALOGS['ru-RU'][key]).toBe('По расписанию');
+    expect(CATALOGS['ja-JP'][key]).toBe('番組表');
+  });
+
   for (const [locale, catalog] of Object.entries(CATALOGS)) {
     it(`${locale} covers every en-US key outside the documented gaps`, () => {
       const exempt = new Set([...KNOWN_GAPS[locale], ...INVARIANT_KEYS]);

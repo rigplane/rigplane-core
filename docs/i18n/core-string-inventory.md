@@ -160,7 +160,7 @@ Representative strings:
   `alert()` strings.
 - Now-Playing popover (lines 213–245): static labels `Frequency:`,
   `Location:`, `Language:`, `Country:`, `Target:`, `Schedule:`, `Band:`,
-  `Details:`, `Source:`, `LIVE`, plus aria-labels `Station details`.
+  `Details:`, `Source:`, `By schedule`, plus aria-labels `Station details`.
 
 Glossary tokens: `ON`, `OFF`, `MAIN`, `SUB`, `LIVE`, scope/audio/control
 labels are protocol-stable.
