@@ -186,7 +186,7 @@ from rigplane.commands import (
     parse_powerstat,
     set_vfo,
 )
-from rigplane.commands import layout_decode_available
+from rigplane.commands._memory_layout import layout_decode_available
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
 from rigplane.commands import get_repeater_tsql as _get_repeater_tsql_cmd
@@ -6314,11 +6314,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         On ``band_channel`` addressing there is no CI-V band select: the
         write lands in the band the radio is on. A group that does not
-        match the band of the radio's current frequency — or a current
-        frequency no profile range knows — refuses before any frame is
-        sent.
+        match the band of the ACTIVE receiver's current frequency — or a
+        current frequency no profile range knows — refuses before any
+        frame is sent.
         """
-        freq_hz = int(self._radio_state.receiver("MAIN").freq or 0)
+        freq_hz = int(self._radio_state.receiver(self._radio_state.active).freq or 0)
         band = (
             self._memory_band_for_frequency(memory, freq_hz) if freq_hz > 0 else None
         )
@@ -6397,7 +6397,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     memory, group, to_addr=self._radio_addr
                 )
             )
-        elif group != memory.first_group:
+        elif memory.addressing == "channel" and group != memory.first_group:
             raise ValueError(
                 f"memory group must be {memory.first_group}, got {group}"
             )

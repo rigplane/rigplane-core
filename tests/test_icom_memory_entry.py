@@ -12,10 +12,10 @@ import pytest
 
 from rigplane.commands import (
     build_memory_entry_read,
-    layout_decode_available,
     parse_memory_entry,
     parse_memory_layout_entry,
 )
+from rigplane.commands._memory_layout import layout_decode_available
 from rigplane.commands.memory import _encode_memory_address
 from rigplane.core.types import (
     MemoryBlock,

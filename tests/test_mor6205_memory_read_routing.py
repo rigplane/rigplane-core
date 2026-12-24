@@ -1,4 +1,4 @@
-"""MOR-6205: a single-channel ``1A 00`` read is a read, not a write.
+"""MOR-6205: CI-V reply routing for memory commands.
 
 Measured on a real IC-7300: ``GET /api/v1/memories?start=99&count=1``
 answered 502 (``CI-V response timed out``) although the radio replies to
@@ -11,9 +11,8 @@ FB/FA and the data reply was ignored. The reply matcher had the same
 Both now take the address length from the radio's profile (``[memory]``
 addressing) through the one shared ``memory_address_len`` helper: a read
 expects a data reply that echoes the address, a clear (address + ``FF``)
-and a write (address + record) expect ACK. Every test below fails without
-the fix: the read assertions expect a data reply the old code never
-awaited.
+and a write (address + record) expect ACK. The bare ``09`` Store also
+expects ACK.
 """
 
 from __future__ import annotations
@@ -27,9 +26,10 @@ from test_radio import MockTransport
 from rigplane.commands import (
     build_memory_clear,
     build_memory_entry_read,
-    memory_address_len,
+    build_memory_write,
 )
 from rigplane.commands._frame import parse_civ_frame
+from rigplane.commands._memory_layout import memory_address_len
 from rigplane.commands.memory import _encode_memory_address
 from rigplane.core.civ import request_key_from_frame
 from rigplane.core.types import MemoryEntry
@@ -101,6 +101,16 @@ def test_write_expects_ack(model: str) -> None:
         frame, memory_address_len=memory_address_len(profile.memory)
     )
     assert key.data_prefix == b""
+
+
+def test_bare_memory_write_expects_ack() -> None:
+    profile = get_radio_profile("IC-705")
+    radio = _radio("IC-705")
+    frame = parse_civ_frame(
+        build_memory_write(to_addr=radio._radio_addr, cmd_map=profile.command_map)
+    )
+    assert (frame.command, frame.sub, frame.data) == (0x09, None, b"")
+    assert radio._civ_runtime._civ_expects_response(frame) is False
 
 
 def test_address_lengths_cover_all_three_kinds() -> None:

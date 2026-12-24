@@ -29,7 +29,7 @@ from rigplane.core.civ import (
     request_key_from_frame,
 )
 from rigplane.commands.commander import IcomCommander, Priority
-from rigplane.commands.memory import memory_address_len as _profile_memory_address_len
+from rigplane.commands._memory_layout import memory_address_len
 from rigplane.commands.scope import SCOPE_SELECTOR_MAIN, SCOPE_SELECTOR_SUB
 from rigplane.commands import (
     CONTROLLER_ADDR,
@@ -5045,9 +5045,8 @@ class CivRuntime:
         """The loaded profile's ``1A 00`` address length, or None.
 
         MOR-6205: the read-or-write decision and the reply matcher both
-        take the length from the profile's ``[memory]`` addressing via the
-        shared ``commands.memory.memory_address_len`` helper -- no model
-        list, no length literals here. A profile with no memory section
+        take the length from the profile's ``[memory]`` addressing via
+        ``memory_address_len``. A profile with no memory section
         (or an unknown addressing) answers None: ``1A 00`` then stays a
         SET.
         """
@@ -5055,7 +5054,7 @@ class CivRuntime:
         if memory is None:
             return None
         try:
-            return _profile_memory_address_len(memory)
+            return memory_address_len(memory)
         except ValueError:
             return None
 
@@ -5091,10 +5090,9 @@ class CivRuntime:
             # clear writes FF after the address, a write carries a whole
             # record -- both longer than the address, both SETs (MOR-6205).
             return True
-        if frame.command in (0x08, 0x17):
-            # 0x08: every form selects (the bare 08 is "Select the Memory
-            # mode", MOR-4219) and is answered with an ACK/NAK; no shipped
-            # profile declares a memory-mode read.
+        if frame.command in (0x08, 0x09, 0x17):
+            # Memory select (08) and memory write (09) both expect ACK/NAK,
+            # including their bare forms.
             return False
         if frame.command == 0x27:
             # Scope-control GETs for subs 0x14, 0x15, 0x16, 0x17, 0x19, 0x1A,

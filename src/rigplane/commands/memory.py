@@ -68,6 +68,7 @@ from ._frame import (
     expose_command_key,
     require_cmd_map,
 )
+from ._memory_layout import memory_address_len, require_write_layout
 from .tone import _decode_tone_freq, _encode_tone_freq, _require_profile_tone
 
 if TYPE_CHECKING:
@@ -228,7 +229,7 @@ def build_memory_clear(
     built. A grouped memory requires an explicit ``group``: clearing an
     unnamed group could erase a slot in a group the caller never named.
     """
-    layout = _require_write_layout(memory)
+    layout = require_write_layout(memory)
     group = _required_memory_group(group, memory, "clear")
     address = _encode_memory_address(memory, group, channel)
     if layout.clear == "0b_channel":
@@ -307,7 +308,7 @@ def build_memory_contents_set(
 
     if not isinstance(mem, MC):
         raise TypeError(f"Expected MemoryChannel, got {type(mem)}")
-    layout = _require_write_layout(memory)
+    layout = require_write_layout(memory)
     group = _required_memory_group(mem.group, memory, "write")
     address = _encode_memory_address(memory, group, mem.channel)
     if mem.mode != _MODE_DD:
@@ -346,22 +347,6 @@ def _required_memory_group(group: int | None, memory: MemoryProfile, verb: str) 
             )
         return 0
     return group
-
-
-def _require_write_layout(memory: MemoryProfile) -> MemoryWriteLayout:
-    """The structurally valid write layout this profile declares, or refuse.
-
-    The runtime admission gate (:func:`rigplane.profiles.admit_memory_write`)
-    is the policy check; this is the builder's own precondition, so a
-    direct SDK call on a layout-less profile cannot build a record either.
-    """
-    layout = memory.write_layout
-    if not isinstance(layout, MemoryWriteLayout) or layout.validation_errors():
-        raise ValueError(
-            "this profile declares no verified memory write layout "
-            "([memory].write_layout)"
-        )
-    return layout
 
 
 def _dd_memory_mode(mode_code: int, memory: MemoryProfile, group: int) -> bool:
@@ -862,12 +847,6 @@ build_band_stack_set = set_bsr
 _MEMORY_BLOCK_LEN = 47
 _MODE_DD = 0x22  # IC-9700 digital data mode (1.2 GHz)
 _MEMORY_NAME_LEN = 16
-# The ``1A 00`` address length of each ``[memory].addressing`` shape, the
-# one table every address-length question in this package answers from
-# (MOR-6205): ``channel`` (IC-7300/MK2, IC-7610, FTX-1) is the 2-byte BCD
-# channel alone, ``band_channel`` (IC-9700) prepends the 1-byte band code,
-# ``group_channel`` (IC-705) the 2-byte group.
-_MEMORY_ADDRESS_LEN = {"channel": 2, "group_channel": 4, "band_channel": 3}
 _DUPLEX_BY_NIBBLE = {
     0: RepeaterShiftDirection.SIMPLEX,
     1: RepeaterShiftDirection.MINUS,
@@ -879,21 +858,6 @@ _TONE_MODE_BY_NIBBLE = {
     2: ToneSquelchType.TSQL,
     3: ToneSquelchType.DTCS,
 }
-
-
-def memory_address_len(memory: MemoryProfile) -> int:
-    """The ``1A 00`` address length of this profile's ``[memory]`` shape.
-
-    The shared read-or-write decision (``runtime/_civ_rx.py``) and the reply
-    matcher (``core/civ.py``) both take it from here, so a read is an
-    address-length frame for every addressing kind, a clear (address +
-    ``FF``) and a write (address + record) never are. Refuses an addressing
-    name this package does not implement.
-    """
-    try:
-        return _MEMORY_ADDRESS_LEN[memory.addressing]
-    except KeyError:
-        raise ValueError(f"{memory.addressing} is not a CI-V memory layout") from None
 
 
 def _encode_memory_address(memory: MemoryProfile, group: int, channel: int) -> bytes:
@@ -1066,20 +1030,6 @@ def parse_memory_entry(data: bytes, memory: MemoryProfile) -> MemoryEntry:
 # refuse -- the slot reads back ``unreadable``, never a guess.
 
 
-def layout_decode_available(memory: MemoryProfile) -> bool:
-    """Whether one channel of this profile decodes from its write layout.
-
-    The structural check the write builder applies
-    (:func:`_require_write_layout`), without raising: the read side needs
-    no CTCSS domain, only a buildable record shape.
-    """
-    try:
-        _require_write_layout(memory)
-    except ValueError:
-        return False
-    return True
-
-
 def parse_memory_layout_entry(
     data: bytes, memory: MemoryProfile, *, data_mode_count: int
 ) -> MemoryEntry:
@@ -1094,7 +1044,7 @@ def parse_memory_layout_entry(
     with no decoder here) raises ``ValueError``; the caller reports the
     slot ``unreadable``.
     """
-    layout = _require_write_layout(memory)
+    layout = require_write_layout(memory)
     address_len = memory_address_len(memory)
     group_len = address_len - 2
     if len(data) < address_len + 1:

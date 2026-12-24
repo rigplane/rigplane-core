@@ -6020,7 +6020,7 @@ class WebServer:
         """
         from rigplane.core.radio_protocol import MemoryReadCapable
 
-        from ..commands import layout_decode_available
+        from ..commands._memory_layout import layout_decode_available
         from .memory_api import page_payload, parse_memory_query  # noqa: TID251
 
         radio = self._radio

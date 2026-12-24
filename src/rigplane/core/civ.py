@@ -235,14 +235,13 @@ def request_key_from_frame(
 ) -> CivRequestKey:
     """Build request key from an outgoing CI-V frame.
 
-    ``memory_address_len`` is the profile's ``[memory]`` address length
-    (``commands.memory.memory_address_len``): a ``1A 00`` frame exactly
-    that long (and not ending in the clear's ``FF``) is a channel read
-    whose reply must echo the address, so the whole data is the match
-    prefix. A clear (address + ``FF``) and a write (address + record) are
-    SETs and carry no prefix. Without the length (callers with no
-    profile) the historical fixed decision applies: a 3- or 4-byte
-    ``1A 00`` frame carries its data as the prefix.
+    ``memory_address_len`` is the profile's ``[memory]`` address length:
+    a ``1A 00`` frame exactly that long (and not ending in the clear's
+    ``FF``) is a channel read. Its reply must echo the address, so the
+    whole data is the match prefix. A clear (address + ``FF``) and a
+    write (address + record) are SETs and carry no prefix. Without the
+    length (callers with no profile) the historical fixed decision
+    applies: a 3- or 4-byte ``1A 00`` frame carries its data as the prefix.
     """
     if (frame.command, frame.sub) == (0x1A, 0x00) and memory_address_len is not None:
         # A profiled caller refines the ``1A 00`` decision to its own

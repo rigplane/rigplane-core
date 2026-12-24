@@ -1468,10 +1468,18 @@ class TestGroupedRecallAndConfirmedWrite:
         from rigplane.web.radio_poller import MemoryWrite
 
         handler, queue = self._handler("IC-7610")
-        assert await handler._enqueue_command(
-            "memory_write", {"channel": 5}
-        ) == {"channel": 5}
-        assert queue.drain() == [MemoryWrite(5, 0)]
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryWrite(5, 0)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
 
     @pytest.mark.asyncio
     async def test_websocket_store_without_a_memory_section(self) -> None:
@@ -1480,10 +1488,18 @@ class TestGroupedRecallAndConfirmedWrite:
         # IC-905 declares no [memory] section: the channel-only slot write
         # stays open, but a named group has no bounds to check against.
         handler, queue = self._handler("IC-905")
-        assert await handler._enqueue_command(
-            "memory_write", {"channel": 5}
-        ) == {"channel": 5}
-        assert queue.drain() == [MemoryWrite(5, None)]
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryWrite(5, None)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
         with pytest.raises(ValueError, match="no groups"):
             await handler._enqueue_command(
                 "memory_write", {"channel": 5, "group": 0}
@@ -1593,6 +1609,39 @@ def _store_clock(
     _scope_clock(monkeypatch, clock)
 
 
+_STORE_DRIVE_STEP_S = 0.005
+_STORE_DRIVE_LIMIT_S = 5.0
+
+
+async def _drive_store(
+    task: asyncio.Task[Any], clock: VirtualClock, description: str
+) -> Any:
+    """Drive the virtual clock until a Store task settles (MOR-6205).
+
+    A Store sends one acknowledged frame after another with the CI-V
+    minimum interval between them, and that gap waits on the loop's
+    timers: a directly awaited Store stalls on a clock nobody moves. Run
+    the Store as a task and elapse the clock in small steps until it is
+    done (the in-process transports answer at once, so a healthy Store
+    settles in a step or two). A Store that never settles fails here
+    instead of hanging the run to the wall-clock limit. The task's own
+    result -- or its own error -- propagates to the caller unchanged.
+    """
+    try:
+        deadline = clock.now + _STORE_DRIVE_LIMIT_S
+        while not task.done() and clock.now < deadline:
+            await clock.elapse(_STORE_DRIVE_STEP_S)
+        assert task.done(), (
+            f"{description} did not finish in "
+            f"{_STORE_DRIVE_LIMIT_S:.0f}s of virtual time"
+        )
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 class TestStoreSelectAndWrite:
     """The backend Store: one locked select+write, every frame ACKed.
 
@@ -1604,14 +1653,16 @@ class TestStoreSelectAndWrite:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_group_channel_store_selects_group_then_channel_then_writes(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-705", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 7))
         try:
-            await radio.memory_write(5, 7)
+            await _drive_store(task, virtual_clock, "the group/channel Store")
         finally:
             radio._connected = False
         sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
@@ -1622,14 +1673,16 @@ class TestStoreSelectAndWrite:
         assert all(frame[-1:] == b"\xfd" for frame in sent)
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_channel_radio_store_selects_channel_then_writes(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-7610", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 0))
         try:
-            await radio.memory_write(5, 0)
+            await _drive_store(task, virtual_clock, "the channel Store")
         finally:
             radio._connected = False
         sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
@@ -1637,20 +1690,30 @@ class TestStoreSelectAndWrite:
         assert all(len(frame) > 5 for frame in sent)
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize(
+        ("group", "freq_hz"), [(2, 446_000_000), (3, 1_296_000_000)]
+    )
     async def test_matching_band_store_selects_channel_then_writes(
-        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+        group: int,
+        freq_hz: int,
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
-        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        radio = _store_radio("IC-9700", transport, virtual_clock, freq_hz)
+        task = asyncio.create_task(radio.memory_write(7, group))
         try:
-            await radio.memory_write(7, 2)
+            await _drive_store(task, virtual_clock, "the matching-band Store")
         finally:
             radio._connected = False
         sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
         assert [frame[4] for frame in sent] == [0x08, 0x09]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_select_nak_sends_no_later_frame(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
@@ -1659,37 +1722,41 @@ class TestStoreSelectAndWrite:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport(replies=[0xFA])
         radio = _store_radio("IC-705", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 7))
         try:
             with pytest.raises(CommandRejectedError):
-                await radio.memory_write(5, 7)
+                await _drive_store(task, virtual_clock, "the NAKed Store")
         finally:
             radio._connected = False
         assert len(transport.sent_packets) == 1
         assert transport.sent_packets[0][CIV_HEADER_SIZE:][4:6] == b"\x08\xa0"
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("ack_count", [1, 2], ids=["channel-silent", "write-silent"])
     async def test_silent_write_sends_no_later_frame(
-        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+        ack_count: int,
     ) -> None:
         from rigplane.core.types import CivFrame
 
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-705", transport, virtual_clock)
-        radio._send_civ_raw = AsyncMock(
-            side_effect=[
-                CivFrame(0xE0, 0xA4, 0xFB, None, b"", 0),
-                CivFrame(0xE0, 0xA4, 0xFB, None, b"", 0),
-                None,
-            ]
-        )
+        ack = CivFrame(0xE0, 0xA4, 0xFB, None, b"", 0)
+        send = AsyncMock(side_effect=[ack] * ack_count + [None])
+        radio._send_civ_raw = send
+        task = asyncio.create_task(radio.memory_write(5, 7))
         try:
             with pytest.raises(CommandError, match="No response for memory write"):
-                await radio.memory_write(5, 7)
+                await _drive_store(task, virtual_clock, "the silent Store")
         finally:
             radio._connected = False
-        assert radio._send_civ_raw.await_count == 2
-        assert transport.sent_packets == []
+        sent = [call.args[0][4:-1] for call in send.await_args_list]
+        expected = [b"\x08\xa0\x00\x07", b"\x08\x00\x05", b"\x09"]
+        assert sent == expected[: ack_count + 1]
 
 
 class TestBandChannelGuard:
@@ -1702,52 +1769,83 @@ class TestBandChannelGuard:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("group", [1, 4], ids=["different-band", "out-of-range"])
     async def test_store_in_a_foreign_band_is_refused_before_any_frame(
-        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock, group: int
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        task = asyncio.create_task(radio.memory_write(7, group))
         try:
             with pytest.raises(
                 ValueError, match="switch the radio to that band first"
             ):
-                await radio.memory_write(7, 1)
+                await _drive_store(task, virtual_clock, "the foreign-band Store")
         finally:
             radio._connected = False
         assert transport.sent_packets == []
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_store_with_an_unknown_frequency_is_refused_before_any_frame(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-9700", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(7, 2))
         try:
             with pytest.raises(
                 ValueError, match="switch the radio to that band first"
             ):
-                await radio.memory_write(7, 2)
+                await _drive_store(task, virtual_clock, "the unknown-frequency Store")
         finally:
             radio._connected = False
         assert transport.sent_packets == []
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_store_outside_every_range_is_refused_before_any_frame(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         _store_clock(monkeypatch, virtual_clock)
         transport = _StoreAckTransport()
         radio = _store_radio("IC-9700", transport, virtual_clock, 100_000_000)
+        task = asyncio.create_task(radio.memory_write(7, 1))
         try:
             with pytest.raises(
                 ValueError, match="switch the radio to that band first"
             ):
-                await radio.memory_write(7, 1)
+                await _drive_store(task, virtual_clock, "the out-of-range Store")
         finally:
             radio._connected = False
         assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_store_reads_the_active_receiver_not_main(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        """The band guard reads the ACTIVE receiver (MOR-6205).
+
+        MAIN sits on band 2 (446 MHz) while the active SUB sits on band 1
+        (145 MHz): storing into band 1 must succeed. Reading MAIN instead
+        would refuse it as a foreign band.
+        """
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        radio._radio_state.receiver("SUB").freq = 145_000_000
+        radio._radio_state.active = "SUB"
+        task = asyncio.create_task(radio.memory_write(7, 1))
+        try:
+            await _drive_store(task, virtual_clock, "the active-receiver Store")
+        finally:
+            radio._connected = False
+        sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
+        assert [frame[4] for frame in sent] == [0x08, 0x09]
 
 
 # ---------------------------------------------------------------------------
