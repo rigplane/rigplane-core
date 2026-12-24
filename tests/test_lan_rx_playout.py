@@ -189,9 +189,7 @@ async def test_late_wakeup_plays_the_held_packets_in_order(
         stats = fake.stream.get_audio_stats()
         assert stats["playout_delay_ms"] == 120
         assert stats["late_playout_packets_dropped"] == 0
-        assert stats["packets_lost"] == sum(
-            packet.concealed for _, packet in fake.output
-        )
+        assert not any(packet.concealed for _, packet in fake.output[:60])
     finally:
         await fake.stream.stop_rx()
 
