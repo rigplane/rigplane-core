@@ -30,7 +30,10 @@ from rigplane.backends.rigctld_client.observations import (
     build_external_rigctld_acquisition_profile,
     resolve_external_rigctld_poll_intervals,
 )
-from rigplane.backends.rigctld_client.transport import RigctldCommandError
+from rigplane.backends.rigctld_client.transport import (
+    RigctldCommandError,
+    RigctldControlSupport,
+)
 from rigplane.core.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason, StartupAborted
 from rigplane.core.acquisition_scheduler import AcquisitionScheduler, AcquisitionStatus
@@ -1313,6 +1316,41 @@ def test_capability_gaps_are_explicit_for_external_rigctld_profile() -> None:
     assert "power state" in power_result.message
     assert vfo_result.status is AcquisitionStatus.UNAVAILABLE
     assert "VFO slot" in vfo_result.message
+
+
+@pytest.mark.parametrize("vfo_supported", (True, False))
+@pytest.mark.parametrize(
+    "control_support",
+    (
+        None,
+        # A statement that lists none of the six gated controls.
+        RigctldControlSupport(
+            preamp=False,
+            attenuator=False,
+            rf_gain=False,
+            af_level=False,
+            nb=False,
+            nr=False,
+        ),
+    ),
+    ids=("no-statement", "lists-nothing"),
+)
+def test_unsupported_capabilities_are_never_required_at_startup(
+    vfo_supported: bool,
+    control_support: RigctldControlSupport | None,
+) -> None:
+    """MOR-181: startup never waits for a control the daemon does not list."""
+    profile = build_external_rigctld_acquisition_profile(
+        vfo_supported=vfo_supported,
+        control_support=control_support,
+    )
+    scheduler = AcquisitionScheduler(profile=profile)
+
+    pending = scheduler.unobserved_startup_paths(())
+
+    # Not vacuous: the profile always leaves pollable paths outstanding.
+    assert pending
+    assert all(profile.capability_for(path).can_poll for path in pending)
 
 
 @pytest.mark.asyncio
