@@ -136,7 +136,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
       }
       if (path === '/api/v1/managed-transmit') {
         reads.push(new Headers(init?.headers).get('X-RigPlane-Controller') ?? '');
-        return invalid ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
+        return invalid && mode === 'local' ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
       }
       if (path === '/api/v1/capabilities') return reply(caps());
       return reply({});
