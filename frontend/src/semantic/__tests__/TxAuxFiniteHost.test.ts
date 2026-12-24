@@ -89,10 +89,10 @@ describe('TxAuxFiniteHost native composition', () => {
       availability: { structural: true, operational: false, message } }) });
     const vox = target.querySelector<HTMLButtonElement>('[data-testid="tx-aux-vox"]')!;
     expect(vox.disabled).toBe(true);
-    expect(vox.title).toBe(message ?? 'Not yet observed');
+    expect(vox.title.split('\n')[1]).toBe(message ?? 'Not yet observed');
     const description = vox.getAttribute('aria-describedby')!;
     expect(description).toBeTruthy();
-    expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(vox.title);
+    expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(vox.title.split('\n')[1]);
     r.props.view = base();
     flushSync();
     expect(vox.disabled).toBe(false);
@@ -123,7 +123,7 @@ describe('TxAuxFiniteHost native composition', () => {
     expect(atu.ariaPressed).toBe('true');
     expect(atu.textContent).toBe('ATU');
     expect(atu.getAttribute('aria-label')).toBe('ATU');
-    expect(atu.title).toBe('ATU: tuning');
+    expect(atu.title.split('\n')[1]).toBe('ATU: tuning');
     r.dispose();
   });
 
@@ -132,7 +132,7 @@ describe('TxAuxFiniteHost native composition', () => {
     const vox = target.querySelector<HTMLButtonElement>('[data-testid="tx-aux-vox"]')!;
     const tune = target.querySelector<HTMLButtonElement>('[data-testid="tx-aux-atu-tune"]')!;
     expect(vox.disabled).toBe(true);
-    expect(vox.title).toBe('Not yet observed');
+    expect(vox.title.split('\n')[1]).toBe('Not yet observed');
     expect(tune.disabled).toBe(true);
     expect(tune.title.length).toBeGreaterThan(0);
     const reasons = target.querySelector('[data-testid="tx-aux-tune-blocked"]')!;
@@ -156,7 +156,7 @@ describe('TxAuxFiniteHost native composition', () => {
     const vox = target.querySelector<HTMLButtonElement>('[data-testid="tx-aux-vox"]')!;
     expect(vox.disabled).toBe(true);
     expect(vox.getAttribute('data-disabled-reason')).toBe('field-not-observed');
-    expect(vox.title).toBe('Not yet observed');
+    expect(vox.title.split('\n')[1]).toBe('Not yet observed');
     bypassClick(vox);
     expect(r.onToggle).not.toHaveBeenCalled();
     r.dispose();
@@ -203,7 +203,7 @@ describe('TxAuxFiniteHost external leases', () => {
     const vox = target.querySelector<HTMLButtonElement>('[data-testid="external-VOX"]')!;
     expect(atu.ariaPressed).toBe('true');
     expect(atu.getAttribute('aria-label')).toBe('ATU');
-    expect(atu.title).toBe('ATU: tuning');
+    expect(atu.title.split('\n')[1]).toBe('ATU: tuning');
     expect(vox.disabled).toBe(true);
     expect(vox.hasAttribute('aria-pressed')).toBe(false);
     expect(vox.getAttribute('aria-label')).toBe('VOX');

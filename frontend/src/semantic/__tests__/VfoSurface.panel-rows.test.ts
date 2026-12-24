@@ -2198,7 +2198,7 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
       const description = key.getAttribute('aria-describedby')!;
       expect(description).toBeTruthy();
       expect(root.querySelector(`#${description}`)?.textContent).toBe('Not yet observed');
-      expect(key.getAttribute('title')).toBe('Not yet observed');
+      expect(key.getAttribute('title')?.split('\n')[1]).toBe('Not yet observed');
     });
 
     it('emits the toggle-vfo-memory intent, and through the surface it reaches only its own callback', () => {

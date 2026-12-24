@@ -446,12 +446,12 @@ describe('key intent gating', () => {
       const momentary = { ...inertHandlers(), momentary: true };
       withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
         expect(s.key().textContent?.trim()).toBe(label);
-        expect(s.key().title).toBe(label);
+        expect(s.key().title).toBe(t('core.tooltips.desktop.pttHold'));
         expect(s.key().getAttribute('aria-label')).toBe(label);
       }, momentary);
       withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
         expect(s.key().textContent?.trim()).toBe('Key transmitter');
-        expect(s.key().hasAttribute('title')).toBe(false);
+        expect(s.key().title).toBe(t('core.tooltips.desktop.ptt'));
         expect(s.key().getAttribute('aria-label')).toBe('Key transmitter');
       });
     } finally { setLocale(previous); }

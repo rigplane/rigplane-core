@@ -235,7 +235,7 @@ describe('the disabled reason is exposed on hover and to screen readers (MOR-142
     const view = withField(base(), 'vox', { availability: { structural: true, operational: false } });
     withSurface(view, snap(), (s) => {
       const control = s.control('vox')!;
-      expect(control.title).toBe('Not yet observed');
+      expect(control.title.split('\n')[1]).toBe('Not yet observed');
       expect(describedText(control)).toBe('Not yet observed');
     });
   });
@@ -244,7 +244,7 @@ describe('the disabled reason is exposed on hover and to screen readers (MOR-142
     const view = withField(base(), 'rfPower', { availability: { structural: true, operational: false } });
     withSurface(view, snap(), (s) => {
       const input = s.input('rfPower')!;
-      expect(s.control('rfPower')!.title).toBe('Not yet observed');
+      expect(s.control('rfPower')!.title.split('\n')[1]).toBe('Not yet observed');
       expect(describedText(input)).toBe('Not yet observed');
     });
   });
@@ -252,7 +252,7 @@ describe('the disabled reason is exposed on hover and to screen readers (MOR-142
   it('carries no reason text on hover or for screen readers once a control is usable', () => {
     withSurface(base(), snap(), (s) => {
       const control = s.control('vox')!;
-      expect(control.title).toBe('');
+      expect(control.title).not.toContain('\n');
       expect(control.hasAttribute('aria-describedby')).toBe(false);
     });
   });
@@ -277,7 +277,7 @@ describe('the disabled reason is exposed on hover and to screen readers (MOR-142
         // `isDisabled` above already draws).
         const control = s.control(field)!;
         const el = control instanceof HTMLButtonElement ? control : s.input(field)!;
-        expect(control.title || el.title, field).toBe('Not yet observed');
+        expect((control.title || el.title).split('\n')[1], field).toBe('Not yet observed');
         expect(describedText(el), field).toBe('Not yet observed');
       });
     },
@@ -390,7 +390,7 @@ describe('ATU TUNE is gated by the server TX projection, exactly like the key in
     expect(keyBlockedReasons(view, tx)).toEqual([]);
     withSurface(view, tx, (s) => {
       expect(s.tune()!.disabled).toBe(false);
-      expect(s.tune()!.title).toBe('');
+      expect(s.tune()!.title).not.toContain('\n');
       expect(s.tuneReasons()).toEqual([]);
       s.tune()!.click();
       flushSync();
@@ -478,7 +478,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
   it('carries no reason text on hover or for screen readers once TUNE is usable', () => {
     withSurface(base(), snap(), (s) => {
       const tune = s.tune()!;
-      expect(tune.title).toBe('');
+      expect(tune.title).not.toContain('\n');
       expect(tune.hasAttribute('aria-describedby')).toBe(false);
     });
   });
@@ -492,7 +492,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
     withSurface(view, tx, (s) => {
       const tune = s.tune()!;
       const expected = keyBlockedReasons(view, tx).map((code) => blockedLabel(code)).join('; ');
-      expect(tune.title).toBe(expected);
+      expect(tune.title.split('\n')[1]).toBe(expected);
       expect(describedText(tune)).toBe(expected);
     });
   });
@@ -505,7 +505,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
     const reasons = keyBlockedReasons(view, tx);
     expect(reasons.length).toBeGreaterThan(1);
     withSurface(view, tx, (s) => {
-      expect(s.tune()!.title).toBe(reasons.map((code) => blockedLabel(code)).join('; '));
+      expect(s.tune()!.title.split('\n')[1]).toBe(reasons.map((code) => blockedLabel(code)).join('; '));
     });
   });
 
@@ -517,7 +517,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
     const view = withField(base(), 'atu', { unknown: true });
     withSurface(view, snap(), (s) => {
       const tune = s.tune()!;
-      expect(tune.title).toBe('Not yet observed');
+      expect(tune.title.split('\n')[1]).toBe('Not yet observed');
       expect(describedText(tune)).toBe('Not yet observed');
     });
   });
@@ -528,7 +528,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
     const view = withField(base(), 'atu', { unknown: true });
     const tx = snap({ radioTx: 'on' });
     withSurface(view, tx, (s) => {
-      expect(s.tune()!.title).toBe('Not yet observed');
+      expect(s.tune()!.title.split('\n')[1]).toBe('Not yet observed');
     });
   });
 
@@ -777,7 +777,7 @@ describe('seven TX/VOX levels consume command feedback', () => {
     const status = r.row(field).querySelector<HTMLElement>('[data-command-status]')!;
     expect(status.textContent).toContain('unavailable');
     expect(status.classList).toContain('sr-only');
-    expect(r.row(field).title).toBe('Not yet observed');
+    expect(r.row(field).title.split('\n')[1]).toBe('Not yet observed');
     expect(describedText(r.input(field))).toBe('Not yet observed');
     expect(r.input(field).getAttribute('aria-valuetext')).toBe(
       `${label}; ${label}: unavailable`,

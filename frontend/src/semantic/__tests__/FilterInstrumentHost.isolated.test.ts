@@ -45,7 +45,7 @@ describe('FilterInstrumentHost finite ownership', () => {
     flushSync();
     const button = target.querySelector<HTMLButtonElement>('[data-testid^="filter-mode-"]')!;
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(message ?? 'Not yet observed');
+    expect(button.title.split('\n')[1]).toBe(message ?? 'Not yet observed');
     unmount(component);
   });
   it('renders Standard MOD IN from confirmed truth while pending stays distinct', () => {

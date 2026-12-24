@@ -1586,7 +1586,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     });
     for (const op of ['equalize', 'swap'] as const) {
       const button = target.querySelector<HTMLButtonElement>(`[data-vfo-${op}]`)!;
-      expect(button.title, op).toBe('');
+      expect(button.title, op).not.toContain('\n');
       expect(button.hasAttribute('aria-describedby'), op).toBe(false);
     }
   });
@@ -1609,7 +1609,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     for (const op of ['equalize', 'swap'] as const) {
       const button = target.querySelector<HTMLButtonElement>(`[data-vfo-${op}]`)!;
       expect(button.disabled, op).toBe(false);
-      expect(button.title, op).toBe('');
+      expect(button.title, op).not.toContain('\n');
       button.click();
     }
     expect(onEqualizeVfos).toHaveBeenCalledOnce();
@@ -1653,9 +1653,9 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const model = validateRadioViewModel({ ...withRadioWide(), split: { status: 'unknown' } });
     const target = mountSurface({ viewModel: model });
     // Neither equalize nor swap depends on split — neither carries this reason.
-    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title).toBe('');
+    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title).not.toContain('\n');
     const toggle = target.querySelector<HTMLButtonElement>('[data-vfo-split]')!;
-    expect(toggle.title).toBe('The radio has not confirmed the split state yet.');
+    expect(toggle.title.split('\n')[1]).toBe('The radio has not confirmed the split state yet.');
     expect(describedText(target, toggle)).toBe('The radio has not confirmed the split state yet.');
   });
 
@@ -1663,7 +1663,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const model = validateRadioViewModel({ ...withRadioWide(), dualWatch: { status: 'unknown' } });
     const target = mountSurface({ viewModel: model });
     const toggle = target.querySelector<HTMLButtonElement>('[data-vfo-dual-watch]')!;
-    expect(toggle.title).toBe('The radio has not confirmed the dual watch state yet.');
+    expect(toggle.title.split('\n')[1]).toBe('The radio has not confirmed the dual watch state yet.');
     expect(describedText(target, toggle)).toBe('The radio has not confirmed the dual watch state yet.');
   });
 
@@ -1677,7 +1677,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const button = target.querySelectorAll<HTMLButtonElement>('[data-vfo-select]')[0];
     const expected = "The radio has not confirmed this VFO's A/B identity yet, so it can't be selected.";
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(expected);
+    expect(button.title.split('\n')[1]).toBe(expected);
     expect(describedText(target, button)).toBe(expected);
   });
 
@@ -1686,7 +1686,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const button = target.querySelectorAll<HTMLButtonElement>('[data-vfo-select]')[0];
     const expected = "This receiver is not available right now, so it can't be selected.";
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(expected);
+    expect(button.title.split('\n')[1]).toBe(expected);
     expect(describedText(target, button)).toBe(expected);
   });
 
@@ -1694,7 +1694,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const target = mountSurface({ viewModel: base });
     const button = target.querySelector<HTMLButtonElement>('[data-vfo-select]')!;
     expect(button.disabled).toBe(false);
-    expect(button.title).toBe('');
+    expect(button.title).not.toContain('\n');
     expect(button.hasAttribute('aria-describedby')).toBe(false);
   });
 
