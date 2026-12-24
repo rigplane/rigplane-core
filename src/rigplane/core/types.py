@@ -53,8 +53,8 @@ AUDIO_HEADER_SIZE = 0x18
 class PacketType(IntEnum):
     """Packet type codes from the Icom LAN UDP protocol.
 
-    The type field is at offset 0x04 in every packet header (2 bytes LE).
-    Values derived from wfview reference implementation.
+    The type field is at offset 0x04 in every packet header (2 bytes LE)
+    (learned from wfview's reverse engineering of the protocol).
     """
 
     DATA = 0x00
@@ -71,9 +71,8 @@ class AudioCodec(IntEnum):
 
     Values match the codec byte at offsets 0x72 (rxcodec) and 0x73 (txcodec)
     in the conninfo packet. Opus codecs (0x40/0x41) are only available
-    when the radio reports connection_type == "WFVIEW".
-
-    Reference: wfview audioconverter.h lines 123-133.
+    when the radio reports connection_type == "WFVIEW"
+    (learned from wfview's reverse engineering of the protocol).
     """
 
     ULAW_1CH = 0x01
@@ -276,9 +275,9 @@ _DEFAULT_CODEC_PREFERENCE: tuple[AudioCodec, ...] = (
     # NOTE: the stereo value (0x10) is safe in the conninfo ``rxcodec`` field
     # *only* because ``_control_phase._send_conninfo`` explicitly forces the
     # ``txcodec`` field to a mono value — IC-7610 stock firmware rejects the
-    # session with ``error=0xFFFFFFFF`` if ``txcodec`` itself is stereo (its
-    # mic path is mono-only, same constraint wfview enforces via its UI at
-    # ``settingswidget.cpp:118-124``).  Issue #794.
+    # session with ``error=0xFFFFFFFF`` if ``txcodec`` itself is stereo: its
+    # mic path is mono-only, the same constraint wfview enforces via its UI
+    # (learned from wfview's reverse engineering of the protocol).  Issue #794.
     AudioCodec.PCM_2CH_16BIT,
     AudioCodec.PCM_1CH_16BIT,
     AudioCodec.ULAW_2CH,
@@ -946,7 +945,8 @@ class BandStackRegister:
     Represents a quick-recall frequency/mode setting for a band.
 
     Attributes:
-        band: Band code (0x00-0x18, see availableBands in wfview).
+        band: Band code (0x00-0x18; learned from wfview's reverse engineering
+            of the protocol).
         register: Register number (1-3).
         frequency_hz: Frequency in Hz.
         mode: Mode code (BCD-encoded).

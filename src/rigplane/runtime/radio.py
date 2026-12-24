@@ -761,7 +761,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_sample_rate = self._audio_rx_sample_rate
         self._radio_addr = self._profile.civ_addr if radio_addr is None else radio_addr
         # GET commands use a shorter timeout than the general connection timeout.
-        # wfview-style: send once, short deadline, fall back to cache.
+        # Send once, short deadline, fall back to cache
+        # (learned from wfview's reverse engineering of the protocol).
         self._civ_get_timeout: float = min(timeout, 2.0)
         # Composed runtimes (P0 decomposition); order: civ first so control_phase can call it.
         self._civ_runtime: CivRuntime = CivRuntime(self)
@@ -5985,7 +5986,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self,
         body: "Callable[[], Awaitable[None]]",
     ) -> None:
-        """Run operation with snapshot/restore guard (wfview-style safety pattern)."""
+        """Run operation with snapshot/restore guard
+        (learned from wfview's reverse engineering of the protocol)."""
         self._check_connected()
 
         async def _body() -> dict[str, object]:

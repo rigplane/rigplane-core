@@ -1,6 +1,5 @@
-"""Radio model presets with CI-V addresses and capabilities.
-
-Reference: wfview rigs/*.rig files and rigidentities.h.
+"""Radio model presets with CI-V addresses and capabilities
+(learned from wfview's reverse engineering of the protocol).
 """
 
 import logging
@@ -100,7 +99,7 @@ RADIOS: dict[str, RadioModel] = {
         has_wifi=True,
     ),
     # Xiegu G7250 (MOR-4436): 0xA0 is the only address answering over LAN
-    # in wfview mode (LIVE 2026-11-13, V1.0.1; the vendor G7250.rig uses
+    # in wfview mode (LIVE 2026-11-13, V1.0.1; the vendor definition uses
     # CIVAddress=160 too). Over USB serial the radio answers any address
     # and echoes it, so discovery names it through the Xiegu 0x1D 0x19
     # model id (`72 50`), never through this address row. 0xA0, not the
@@ -117,7 +116,8 @@ RADIOS: dict[str, RadioModel] = {
 
 #: Mapping from CI-V address to (model name, model ID bytes).
 #: Model ID is the 2-byte BCD identifier from the 0x19 0x00 response.
-#: Source: wfview rigidentities.h, except rows carrying their own comment.
+#: Model IDs learned from wfview's reverse engineering of the protocol,
+#: except rows carrying their own comment.
 SERIAL_RADIO_MAP: dict[int, tuple[str, bytes]] = {
     0x98: ("IC-7610", b"\x01\x06"),
     0xA4: ("IC-705", b"\x01\x05"),

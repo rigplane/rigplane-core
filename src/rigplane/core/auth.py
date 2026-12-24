@@ -1,7 +1,7 @@
 """Authentication logic for the Icom LAN protocol.
 
 Implements credential encoding and login/conninfo packet construction
-based on the wfview reference implementation.
+(learned from wfview's reverse engineering of the protocol).
 """
 
 import struct
@@ -18,7 +18,8 @@ __all__ = [
     "parse_status_response",
 ]
 
-# XOR-style substitution table from wfview (icomudpbase.h passcode()).
+# XOR-style substitution table
+# (learned from wfview's reverse engineering of the protocol).
 # Index = (ascii_value + position) mod range; value = encoded byte.
 PASSCODE_SEQUENCE: bytes = bytes(
     [

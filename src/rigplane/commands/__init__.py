@@ -11,7 +11,7 @@ For dual-receiver radios (IC-7610), commands marked Command29=true use::
 
 where ``receiver`` = ``0x00`` (MAIN) or ``0x01`` (SUB).
 
-Reference: wfview icomcommander.cpp, IC-7610.rig
+Frame layout (learned from wfview's reverse engineering of the protocol).
 """
 
 # Re-export everything from sub-modules -- no logic in this file.
