@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from unittest import mock
 from unittest.mock import ANY, AsyncMock
 
 import pytest
 
 from _caps import FULL_ICOM_CAPS
+from fake_rigctld import FakeRigctldServer, FakeRigctldState
+from rigplane.backends.rigctld_client import RigctldClientRadio
 from test_radio import MockTransport
 
 from rigplane.commands import CONTROLLER_ADDR
@@ -7378,3 +7381,199 @@ async def test_stale_state_cached_read_refusal_logged_once(
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
+
+
+# ---------------------------------------------------------------------------
+# Serving an external rigctld radio (MOR-6177)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
+    """Core's rigctld server serves an external daemon in Hamlib's units.
+
+    ``meters.s_meter`` on this backend is dB relative to S9 (not a raw
+    0..241 value), ``operator_controls.power_level`` a 0..1 fraction and
+    SWR a true ratio: the server must not re-scale them through the
+    profile radios' raw-domain formulas. The legacy mirror is never
+    consulted for this backend (its getters leave ``self._state``
+    alone), so the answers come from the daemon's live reads.
+    ``\\get_powerstat`` answers the server's reachable state, as for
+    every radio.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.ok
+            assert resp.values == ["-40"]
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == [f"{128 / 255:.6f}"]
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.ok
+            assert float(resp.values[0]) == pytest.approx(1.2)
+
+            resp = await handler.execute(get_cmd("get_powerstat"))
+            assert resp.ok
+            assert resp.values == ["1"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_unlisted_level_is_enimpl() -> None:
+    """A daemon that lists no meter/power levels: no fabricated readings.
+
+    STRENGTH must not invent S0, RFPOWER must not answer ~0, and the
+    backend refusal must surface as ENIMPL rather than EINTERNAL.
+    """
+    state = FakeRigctldState(
+        dump_state_get_level="0x1",
+        dump_state_set_level="0x1",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            handler = RigctldHandler(radio, RigctldConfig())
+            server.commands_seen.clear()
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(set_cmd("set_level", "RFPOWER", "0.5"))
+            assert resp.error == HamlibError.ENIMPL
+
+            assert not any(
+                command.startswith(("l STRENGTH", "l RFPOWER", "l SWR", "L RFPOWER"))
+                for command in server.commands_seen
+            )
+        finally:
+            await radio.disconnect()
+
+
+def _recorded_rigctld_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version."""
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
+    )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "hamlib_version"), [(1036, "4_7_2"), (2037, "4_7_2")]
+)
+async def test_get_level_rfpower_meter_external_fallback_answers_fraction(
+    model_id: int, hamlib_version: str
+) -> None:
+    """``l RFPOWER_METER`` with no fresh value answers the live fraction.
+
+    The recorded FT-891 and TS-590SG daemons both list the meter: with
+    nothing fresh in the store the direct fallback answers the live
+    0.5 read as 128/255 -- never the raw 0..255 number. Profile radios
+    keep their raw answers (pinned by ``test_get_level_rfpower_meter``).
+    """
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.ok
+            assert resp.values == [f"{128 / 255:.6f}"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "hamlib_version"), [(1036, "4_7_2"), (2037, "4_7_2")]
+)
+async def test_get_level_rfpower_meter_external_projection_answers_fraction(
+    model_id: int, hamlib_version: str
+) -> None:
+    """``l RFPOWER_METER`` from a fresh projection answers the fraction.
+
+    A fresh stored raw deflection of 200 is served as 200/255 with no
+    radio call. Profile radios keep their engineering value (pinned by
+    ``test_get_level_physical_meter_projected_engineering_value_passes_through``).
+    """
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            _apply_store_value(
+                handler._state_store,  # noqa: SLF001
+                "global.meters.power",
+                200,
+                max_age=60.0,
+            )
+            server.commands_seen.clear()
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.ok
+            assert resp.values == [f"{200 / 255:.6f}"]
+            assert "l RFPOWER_METER" not in server.commands_seen
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_answers_live_value_never_default() -> None:
+    """STRENGTH and RFPOWER never answer the stale-default mirror.
+
+    The legacy mirror is eligible here (``freq > 0``) but its meter
+    fields are the untouched defaults the backend's getters never
+    write: the server answers the daemon's live values, not 0.
+    """
+    state = FakeRigctldState(strength_db=-23, rfpower=0.25)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            assert radio.radio_state.main.s_meter == 0
+            assert radio.radio_state.power_level == 0
+            handler = RigctldHandler(radio, RigctldConfig())
+            server.commands_seen.clear()
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.ok
+            assert resp.values == ["-23"]
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == [f"{64 / 255:.6f}"]
+
+            assert "l STRENGTH" in server.commands_seen
+            assert "l RFPOWER" in server.commands_seen
+        finally:
+            await radio.disconnect()

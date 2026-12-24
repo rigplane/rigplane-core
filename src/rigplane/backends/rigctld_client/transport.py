@@ -137,6 +137,13 @@ _RIG_LEVEL_RF = 1 << 4
 _RIG_FUNC_NB = 1 << 1
 _RIG_FUNC_NR = 1 << 9
 
+#: MOR-6177: ``RIG_LEVEL_*`` bit positions from the same header (RFPOWER 12,
+#: SWR 28, STRENGTH 30, RFPOWER_METER 32).
+_RIG_LEVEL_RFPOWER = 1 << 12
+_RIG_LEVEL_SWR = 1 << 28
+_RIG_LEVEL_STRENGTH = 1 << 30
+_RIG_LEVEL_RFPOWER_METER = 1 << 32
+
 
 @dataclass(frozen=True, slots=True)
 class RigctldControlSupport:
@@ -189,6 +196,49 @@ def parse_dump_state_control_support(
         af_level=bool(get_level & _RIG_LEVEL_AF and set_level & _RIG_LEVEL_AF),
         nb=bool(get_func & _RIG_FUNC_NB and set_func & _RIG_FUNC_NB),
         nr=bool(get_func & _RIG_FUNC_NR and set_func & _RIG_FUNC_NR),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RigctldLevelSupport:
+    """Meter/power levels a daemon lists, get and set apart (MOR-6177).
+
+    Same six mask lines as control support; meters are get-only, RFPOWER
+    is gated per direction so a read-only daemon offers no control.
+    """
+
+    strength: bool
+    power_meter: bool
+    swr: bool
+    rfpower_get: bool
+    rfpower_set: bool
+
+
+def parse_dump_state_level_support(
+    block: DumpStateBlock,
+) -> RigctldLevelSupport | None:
+    """Meter/power levels the block's mask lines list, or ``None``.
+
+    MOR-6177: no masks to read is no statement, as in control support.
+    """
+
+    if block.preamp_index < 0:
+        return None
+    first = block.preamp_index + 2
+    if first + 6 > len(block.lines):
+        return None
+    try:
+        _get_func, _set_func, get_level, set_level, _get_parm, _set_parm = (
+            int(block.lines[index].strip(), 16) for index in range(first, first + 6)
+        )
+    except ValueError:
+        return None
+    return RigctldLevelSupport(
+        strength=bool(get_level & _RIG_LEVEL_STRENGTH),
+        power_meter=bool(get_level & _RIG_LEVEL_RFPOWER_METER),
+        swr=bool(get_level & _RIG_LEVEL_SWR),
+        rfpower_get=bool(get_level & _RIG_LEVEL_RFPOWER),
+        rfpower_set=bool(set_level & _RIG_LEVEL_RFPOWER),
     )
 
 
