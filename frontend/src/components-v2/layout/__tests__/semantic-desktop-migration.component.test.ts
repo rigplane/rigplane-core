@@ -94,6 +94,7 @@ vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
   applyModeDefault: vi.fn(),
 }));
 vi.mock('$lib/stores/connection.svelte', () => ({
+  isLiveRadioAvailable: vi.fn(() => true),
   getConnectionStatus: vi.fn(() => ({ connected: false })),
   getWsConnected: vi.fn(() => false),
   hasEverConnected: vi.fn(() => false),
