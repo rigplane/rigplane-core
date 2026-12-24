@@ -343,6 +343,38 @@ def build_memory_contents_set(
     )
 
 
+@expose_command_key(lambda cmd_map: "set_memory_contents")
+@require_cmd_map
+def build_memory_record_set(
+    record: bytes,
+    memory: MemoryProfile,
+    group: int,
+    channel: int,
+    to_addr: int,
+    from_addr: int = CONTROLLER_ADDR,
+    *,
+    cmd_map: CommandMap,
+) -> bytes:
+    """Build the ``1A 00`` SET frame that writes ``record`` byte for byte.
+
+    ``record`` is what a read of a slot of the same radio returned after the
+    address, possibly edited (:mod:`.memory_edit`), so nothing is encoded
+    here (MOR-6206).
+    """
+    expected = require_write_layout(memory).wire_record_length()
+    if len(record) != expected:
+        raise ValueError(f"memory record is {len(record)} bytes, expected {expected}")
+    if 0xFD in record:
+        raise ValueError("memory record contains 0xFD, the CI-V frame terminator")
+    return _build_from_map(
+        cmd_map,
+        "set_memory_contents",
+        to_addr=to_addr,
+        from_addr=from_addr,
+        data=_encode_memory_address(memory, group, channel) + record,
+    )
+
+
 def _keep_name_and_mark(
     record: bytes, stored: bytes, layout: MemoryWriteLayout
 ) -> bytes:

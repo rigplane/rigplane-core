@@ -167,6 +167,7 @@ requires-map	memory.py:build_memory_group_set
 requires-map	memory.py:build_memory_mode_get
 requires-map	memory.py:build_memory_mode_select
 requires-map	memory.py:build_memory_mode_set
+requires-map	memory.py:build_memory_record_set
 requires-map	memory.py:build_memory_to_vfo
 requires-map	memory.py:build_memory_write
 requires-map	memory.py:get_bsr
