@@ -107,7 +107,7 @@ import { ManagedTxController } from '../managed-controller';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { txClaim } from '../../../../semantic/rx-tx-surface';
 
-function makeDoc(input: DocInput = {}) {
+function makeDoc(input: DocInput = {}): StoreDoc {
   return {
     schemaVersion: 1 as const,
     sampledAt: '2026-12-24T00:00:00.000Z',

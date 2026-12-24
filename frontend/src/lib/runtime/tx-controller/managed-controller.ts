@@ -487,8 +487,10 @@ export class ManagedTxController {
         // settling first changes nothing else.
         this.#settleKeyClaim(true);
         this.#latchStopUnconfirmed = true;
-        if (this.#flow !== 'idle') this.#latchStopGeneration = this.#generation;
-        if (this.#flow === 'idle') void this.forceOff({ automatic: true });
+        // Read anew: the compiler still holds the value from before the await.
+        const flow = this.#flow as 'idle' | 'ptt' | 'transmit';
+        if (flow === 'idle') void this.forceOff({ automatic: true });
+        else this.#latchStopGeneration = this.#generation;
       } else {
         this.#settleKeyClaim(false);
       }
