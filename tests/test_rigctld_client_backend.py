@@ -2138,7 +2138,10 @@ async def test_rigctld_silent_dump_state_survives_poll_reconnects() -> None:
             assert radio.provider_preamp_values == ()
 
             poller = RigctldClientObservationPoller(
-                radio, callback=lambda _: None, medium_interval=0.02, slow_interval=3600.0
+                radio,
+                callback=lambda _: None,
+                medium_interval=0.02,
+                slow_interval=3600.0,
             )
             await poller.start()
             try:
@@ -2194,7 +2197,10 @@ async def test_rigctld_poll_reconnect_reads_the_new_daemon() -> None:
             server.state.preamp_db_values = ()
             server.state.modes = ("AM", "FM")
             poller = RigctldClientObservationPoller(
-                radio, callback=lambda _: None, medium_interval=0.02, slow_interval=3600.0
+                radio,
+                callback=lambda _: None,
+                medium_interval=0.02,
+                slow_interval=3600.0,
             )
             await poller.start()
             try:
