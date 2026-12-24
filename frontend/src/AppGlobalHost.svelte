@@ -281,7 +281,8 @@
           <!-- The phone has no top bar, so its way out is here: it stops the
                server's radio connection, and this page stays to try again. -->
           <button
-            type="button" class="disconnect-btn" onclick={() => getHostUi()?.disconnectRadio()}
+            type="button" class="disconnect-btn" title={t('core.statusbar.connection.toggleActive')}
+            onclick={() => getHostUi()?.disconnectRadio()}
           >
             {t('core.statusbar.connection.actionDisconnect')}
           </button>

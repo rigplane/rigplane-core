@@ -73,8 +73,8 @@ for (const view of VIEWS) {
       if (view.name !== 'computer') {
         await writeFile(seam, 'refuse');
         await expect(overlay).toBeVisible();
-        await disconnect.click();
-        await page.getByTestId('confirm-dialog-confirm').click();
+        await disconnect.click({ timeout: 10_000 });
+        await page.getByTestId('confirm-dialog-confirm').click({ timeout: 10_000 });
         // No dead end: the server stops its radio connection, the page stays
         // connected to the server and says so, with the way back.
         const banner = page.getByTestId('session-hold-status');
@@ -87,14 +87,15 @@ for (const view of VIEWS) {
         await snap('4-disconnected');
 
         await rm(seam);
-        await banner.getByRole('button', { name: ru['core.app.radioTryAgain'] }).click();
+        await banner.getByRole('button', { name: ru['core.app.radioTryAgain'] }).click({ timeout: 10_000 });
         await expect.poll(state).toMatchObject({ connection: { radioReady: true } });
         await expect(banner).toHaveCount(0);
         await expect(overlay).toHaveCount(0);
         const readout = page.locator('.m-vfo-freq, .m-ls-vfo').first();
         const shown = await readout.innerText();
         const tuned = (await state()).main.freqHz as number;
-        await page.locator('button.m-tune-btn:not(.m-tune-fast), button.m-ls-tune-btn').last().click();
+        const stepUp = page.locator('button.m-tune-btn:not(.m-tune-fast), button.m-ls-tune-btn').last();
+        await stepUp.click({ timeout: 10_000 });
         await expect.poll(async () => (await state()).main.freqHz).toBeGreaterThan(tuned);
         await expect(readout).not.toHaveText(shown, { useInnerText: true });
       }
