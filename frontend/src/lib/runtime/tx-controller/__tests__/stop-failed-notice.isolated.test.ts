@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createManagedTxGesture } from '../../../../components-v2/wiring/managed-tx-gesture';
 import {
   ManagedTxController,
   type ManagedOperation,
@@ -186,5 +187,81 @@ describe('ManagedTxController failed-stop notice (MOR-6352)', () => {
     await flush();
     expect(rig.submitCalls).toEqual(['force_off', 'transmit_on']);
     expect(rig.notices()).toBe(1);
+  });
+
+  function driveThroughGesture(rig: ReturnType<typeof createRig>) {
+    // The page has not confirmed the latch yet, so the gesture routes the
+    // tap as a press (pttOn) with a delayed release (pttOff) — the documented
+    // trigger for the pttOn stop path — instead of a direct forceOff.
+    let pendingRelease: (() => void) | null = null;
+    const gesture = createManagedTxGesture(
+      { latched: () => false, transmitAvailable: () => true },
+      {
+        pttOn: () => rig.controller.pttOn(),
+        pttOff: () => { void rig.controller.pttOff(); },
+        transmitOn: () => rig.controller.transmitOn(),
+        forceOff: () => { void rig.controller.forceOff(); },
+      },
+      {
+        schedule: (callback: () => void) => { pendingRelease = callback; return callback; },
+        cancel: () => { pendingRelease = null; },
+      },
+    );
+    return {
+      gesture,
+      release: () => { pendingRelease?.(); pendingRelease = null; },
+    };
+  }
+
+  it('own-latch tap: the press reports, the release repeats silently, the next press reports again (MOR-6352)', async () => {
+    const rig = createRig(async (operation) =>
+      operation === 'transmit_on' ? 'accepted' : 'rejected',
+    );
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on']);
+    const { gesture, release } = driveThroughGesture(rig);
+    try {
+      gesture.down();
+      await flush();
+      gesture.up();
+      release();
+      await flush();
+      expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+      expect(rig.notices()).toBe(1);
+
+      gesture.down();
+      await flush();
+      expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off']);
+      expect(rig.notices()).toBe(2);
+
+      gesture.up();
+      release();
+      await flush();
+      expect(rig.notices()).toBe(2);
+    } finally {
+      gesture.destroy();
+    }
+  });
+
+  it('own-latch double tap: the second down repeats the stop silently (MOR-6352)', async () => {
+    const rig = createRig(async (operation) =>
+      operation === 'transmit_on' ? 'accepted' : 'rejected',
+    );
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on']);
+    const { gesture } = driveThroughGesture(rig);
+    try {
+      gesture.down();
+      await flush();
+      gesture.up();
+      gesture.down();
+      await flush();
+      expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+      expect(rig.notices()).toBe(1);
+    } finally {
+      gesture.destroy();
+    }
   });
 });

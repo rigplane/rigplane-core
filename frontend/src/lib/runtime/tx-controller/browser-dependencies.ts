@@ -165,7 +165,10 @@ export function createManagedBrowserDependencies() {
       const toastCode = managedTxRefusalToastCode(code);
       emitLocalNotification('error', messageFromReasonCode(toastCode), toastCode);
     },
-    onStopFailed: () => {
+    onStopFailed: (error) => {
+      const code = error instanceof ManagedTransmitError || error instanceof LocalTxRefusal ? error.code
+        : error === undefined ? 'tx_request_rejected' : 'tx_request_failed';
+      console.warn(`[tx] Stop request failed: ${code}`);
       emitLocalNotification('error', messageFromReasonCode('txStopFailed'), 'txStopFailed');
     },
     setTot: setManagedTransmitTot,
