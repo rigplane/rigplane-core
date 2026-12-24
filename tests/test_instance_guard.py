@@ -26,6 +26,7 @@ from rigplane.backends.config import (
 from rigplane.cli._instance_guard import (
     ResidentAlreadyRunningError,
     ResidentLock,
+    _read_holder_pid,
     acquire_resident_lock,
     guards_backend,
     radio_lock_identity,

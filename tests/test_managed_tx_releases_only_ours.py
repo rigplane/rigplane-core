@@ -4,9 +4,8 @@ Every place that ends a transmission without being asked is driven twice, on
 two rig profiles: with our key on (PTT-off is written) and with the operator
 keying the radio at its front panel (nothing is written).
 
-``tests/integration/test_leaves_foreign_tx.py`` covers a dropped LAN link and
-the audio socket over the full web stack. A radio keyed when the process
-starts is ``tests/test_mor4186_startup_unkey.py``.
+A radio keyed when the process starts is ``tests/test_mor4186_startup_unkey.py``
+and ``tests/integration/test_start_after_previous_exit.py``.
 
 FAKE RADIOS ONLY: the LAN simulator and the FTX-1 wire fake.
 """

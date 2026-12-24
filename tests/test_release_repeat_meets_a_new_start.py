@@ -26,11 +26,7 @@ from rigplane.core import state_store
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.types import CivFrame
-from rigplane.runtime import (
-    local_tx_work,
-    managed_tx_authority,
-    managed_tx_effect_lane,
-)
+from rigplane.runtime import managed_tx_authority, managed_tx_effect_lane
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.radio import CoreRadio
@@ -142,12 +138,7 @@ async def test_ptt_off_writes_after_a_new_start(
     expected: list[float],
 ) -> None:
     """``answers``: the radio still answers the ordinary PTT poll."""
-    for module in (
-        local_tx_work,
-        managed_tx_authority,
-        managed_tx_effect_lane,
-        state_store,
-    ):
+    for module in (managed_tx_authority, managed_tx_effect_lane, state_store):
         monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=virtual_clock))
     air = _Air(virtual_clock)
     radio = _Ftx1(air) if model == "FTX-1" else _ic7610(air)
