@@ -15,6 +15,11 @@ from rigplane.discovery import (
     probe_hamlib_rigctld_targets,
     rank_hamlib_probe,
 )
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until_released,
+    virtual_clock,
+)
 
 _ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m", r"\dump_state"}
 _FORBIDDEN_PROBE_COMMANDS = {
@@ -323,6 +328,7 @@ async def test_probe_identifies_dummy_from_dump_state_model_number() -> None:
     assert candidate.suggested_model == "1 Hamlib Dummy"
     assert candidate.confidence == "high"
     assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert results[0].reported_model_id == 1
     # The reported number adds no ``observedIdentity`` key.
     assert set(candidate.observed_identity) == {
         "rigctld_endpoint",
@@ -402,6 +408,7 @@ async def test_probe_refused_dump_state_behaves_as_before() -> None:
         for record in results[0].audit
         if record.status == "unsupported"
     } == {"read_model"}
+    assert results[0].reported_model_id is None
 
 
 async def test_probe_malformed_dump_state_model_number_is_ignored() -> None:
@@ -520,6 +527,8 @@ async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
     assert candidate.confidence == "medium"
     assert candidate.safe_next_action == "confirm_model"
     assert all(item.kind != "rigctld_dump_state" for item in candidate.evidence)
+    # Ranking drops a number it cannot name; the result still carries it.
+    assert results[0].reported_model_id == 9999
 
 
 @pytest.mark.parametrize(
@@ -722,3 +731,60 @@ def test_rank_hint_without_reported_number_is_not_high() -> None:
     assert candidates[0].suggested_model == "3073 Icom IC-7300"
     assert candidates[0].confidence == "medium"
     assert candidates[0].safe_next_action == "confirm_model"
+
+
+@pytest.mark.timeout(60)  # only stops a hang
+@virtual_clock
+async def test_target_timeout_keeps_finished_reads(clock: VirtualClock) -> None:
+    """An overall target timeout keeps the reads that already finished."""
+    from rigplane.backends.discovery import build_hamlib_discovery_payload
+
+    catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7610"))
+    # The last reply never comes, so only the target timeout can end the probe.
+    behavior = FakeRigctldBehavior(silent_commands={r"\dump_state"})
+    state = FakeRigctldState(info="Model 3073 Icom IC-7610", dump_state_model_id=3073)
+    # The transport drains stale bytes with a 1 ms wait before each command, so
+    # virtual time has to move while the three reads run. The limits are far above
+    # anything the steps below can release (at most 30 s), so time cannot decide.
+    options = ProbeOptions(enabled=True, command_timeout=2000.0, target_timeout=1000.0)
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        probe = asyncio.ensure_future(
+            probe_hamlib_rigctld_targets(
+                [HamlibProbeTarget(host=server.host, port=server.port)],
+                options=options,
+                catalog=catalog,
+            )
+        )
+        # The probe asks for the model only after the other reads were answered.
+        # The bound only stops a hang.
+        await await_until_released(
+            lambda: any("dump_state" in line for line in server.commands_seen),
+            clock,
+            step=0.01,
+            interval=0.01,
+            timeout=30.0,
+            description="the probe to ask for the model",
+        )
+        await clock.elapse(options.target_timeout)
+        results = await probe
+
+    assert len(results) == 1
+    by_operation = {(record.operation, record.status) for record in results[0].audit}
+    assert ("read_info", "ok") in by_operation
+    assert ("read_frequency", "ok") in by_operation
+    assert ("read_mode", "ok") in by_operation
+    assert ("probe_target", "timeout") in by_operation
+
+    payload = build_hamlib_discovery_payload(
+        catalog=catalog,
+        serial_radios=[],
+        serial_scan_enabled=False,
+        candidates_requested=False,
+        validation_results=results,
+    )
+    validation = payload["validation"]
+    assert validation["frequencyReadable"] is True
+    assert validation["modeReadable"] is True
+    assert validation["answered"] is True
+    assert validation["status"] == "partial"

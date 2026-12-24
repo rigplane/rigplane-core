@@ -40,6 +40,7 @@ This page defines the **officially supported** public API of `rigplane`. Use the
 | Symbol | Description |
 |--------|-------------|
 | `build_hamlib_discovery_payload` | Build the stable Hamlib-assisted discovery JSON payload (`rigplane.discovery.hamlib.v1` schema). Promoted from internal `rigplane.cli` to public API in MOR-911. Canonical import: `from rigplane.backends.discovery import build_hamlib_discovery_payload` or `from rigplane import build_hamlib_discovery_payload`. |
+| `HamlibValidationPayload` | TypedDict of the `validation` object `build_hamlib_discovery_payload` emits under `hamlib.validation` when endpoints were probed: the read-only probe's facts, reported and not reconciled — `status`, `frequencyReadable`, `modeReadable`, `identityEvidence`, `audit`, `reportedModel` (the model number the endpoint gave, or `null`), `answered` (whether any read came back). Nested entries are `HamlibReportedModel` and `HamlibAuditPayload`. Canonical import: `from rigplane.backends.discovery import HamlibValidationPayload`. |
 
 ### LAN radio discovery
 
@@ -397,6 +398,8 @@ without a major version.
 - Hamlib discovery: `build_hamlib_discovery_payload` (canonical:
   `rigplane.backends.discovery`; also via `from rigplane import
   build_hamlib_discovery_payload`; promoted from internal CLI in MOR-911)
+  and its `validation` object type `HamlibValidationPayload` (canonical:
+  `rigplane.backends.discovery`)
 - LAN radio liveness: `probe_lan_radio` (canonical:
   `rigplane.backends.discovery`; also via `from rigplane import
   probe_lan_radio`; unicast "Are You There" for one known host, MOR-3669)

@@ -441,7 +441,7 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def set_scope_mode(self, mode: int) -> None:
         """Set the scope mode through the shared session."""
         await self.scope_session().configure(
-            receiver=self._scope_controls().receiver, mode=mode
+            receiver=self._scope_controls().receiver, user_choice=True, mode=mode
         )
 
     async def get_scope_span(self) -> int:
@@ -456,7 +456,7 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def set_scope_span(self, span: int) -> None:
         """Set the scope span through the shared session."""
         await self.scope_session().configure(
-            receiver=self._scope_controls().receiver, span=span
+            receiver=self._scope_controls().receiver, user_choice=True, span=span
         )
 
     async def get_scope_edge(self) -> int:
@@ -471,7 +471,7 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def set_scope_edge(self, edge: int) -> None:
         """Set the fixed-edge slot through the shared session."""
         await self.scope_session().configure(
-            receiver=self._scope_controls().receiver, edge=edge
+            receiver=self._scope_controls().receiver, user_choice=True, edge=edge
         )
 
     async def get_scope_hold(self) -> bool:
@@ -701,7 +701,8 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
         if step is not None and (start_hz % step or end_hz % step):
             raise ValueError("scope fixed edges must follow the profile frequency step")
         await self.scope_session().configure(
-            fixed_edge=ScopeFixedEdge(range_index, edge, start_hz, end_hz)
+            user_choice=True,
+            fixed_edge=ScopeFixedEdge(range_index, edge, start_hz, end_hz),
         )
 
     async def get_scope_rbw(self) -> int:

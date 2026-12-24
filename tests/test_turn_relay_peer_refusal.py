@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from rigplane.testing.timing import VirtualClock
 
 ice = pytest.importorskip("aioice.ice", reason="needs the [webrtc] extra")
 stun = pytest.importorskip("aioice.stun")
@@ -182,7 +181,6 @@ async def _dial(
     challenge_private: bool = False,
     private_count: int = 1,
     private_bind_delay: float | None = 0,
-    connected: asyncio.Event | None = None,
 ) -> tuple[_TurnResponder, list[Any]]:
     """Connect two relay-only peers; ``refused`` names who sees the private one."""
     install_ice_gathering_policy()
@@ -278,8 +276,6 @@ async def _dial(
                     assert public_addr in server.accepted
                 await second_peer.connect()
                 await first
-                if connected is not None:
-                    connected.set()
                 await offerer.send(b"through both relays")
                 assert await answerer.recv() == b"through both relays"
                 await answerer.send(b"and back")
@@ -319,36 +315,24 @@ async def test_relay_connects_after_private_peer_refusal(refused: str) -> None:
 
 
 @pytest.mark.timeout(15)
+@pytest.mark.realtime(
+    reason="real loopback relay: a virtual clock runs past datagrams still in flight"
+)
 @pytest.mark.parametrize(
     ("private_count", "private_bind_delay"),
     [(9, 0.25), (1, None)],
     ids=["nine-delayed-refusals", "silent-private-peer"],
 )
 async def test_relay_connects_after_slow_private_binds(
-    virtual_clock: VirtualClock, private_count: int, private_bind_delay: float | None
+    private_count: int, private_bind_delay: float | None
 ) -> None:
-    connected = asyncio.Event()
-    dial = asyncio.create_task(
-        _dial(
-            "offerer",
-            private_count=private_count,
-            private_bind_delay=private_bind_delay,
-            connected=connected,
-        )
+    server, unhandled = await _dial(
+        "offerer",
+        private_count=private_count,
+        private_bind_delay=private_bind_delay,
     )
-    try:
-        # Only the connect waits on timers; the data exchange is real loopback I/O,
-        # which a clock that keeps advancing would outrun.
-        await virtual_clock.elapse_until(
-            lambda: connected.is_set() or dial.done(),
-            limit=10,
-            description="relay dial",
-        )
-        _, unhandled = await dial
-        assert not unhandled, unhandled
-    finally:
-        dial.cancel()
-        await asyncio.gather(dial, return_exceptions=True)
+    assert server.selected == ["relay", "relay"]
+    assert not unhandled, unhandled
 
 
 @pytest.mark.timeout(15)

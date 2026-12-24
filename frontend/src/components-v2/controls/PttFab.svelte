@@ -30,7 +30,7 @@
   Part of #840 / epic #818 mobile IA followup.
 -->
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { Mic, MicOff } from 'lucide-svelte';
   import type { PttHold } from '../wiring/managed-tx-gesture';
   import type { ManagedTxClaim } from '../../semantic/rx-tx-surface';
@@ -54,6 +54,7 @@
 <!-- Unkey is never gated: in latched mode this button only releases TX. -->
 <button
   {...{ [CAPABILITY_ATTRIBUTE]: mode === 'latched' ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+  {...{ [UNKEY_ATTRIBUTE]: mode === 'latched' ? '' : undefined }}
   class="ptt-fab"
   class:ptt-fab-held={mode === 'held'}
   class:ptt-fab-latched={mode === 'latched'}

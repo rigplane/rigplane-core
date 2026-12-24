@@ -1674,7 +1674,11 @@ class WebServer:
             max_sessions_per_client=self._config.max_controller_sessions_per_ip,
         )
         self._command_queue.bind_controller(self._controller)
-        self._controller_handler_tasks: dict[ControllerTicket, asyncio.Task[Any]] = {}
+        #: Done when the channel's handler has ended. Not the connection's task:
+        #: closing the socket of a vanished peer can take minutes (MOR-6200).
+        self._controller_handler_tasks: dict[
+            ControllerTicket, asyncio.Future[None]
+        ] = {}
         self._controller_audio_cleanup: set[asyncio.Future[Any]] = set()
         self._controller_enforcement_ready = False
         self._controller_installed = False
@@ -3335,7 +3339,12 @@ class WebServer:
     def _on_provider_generation(self, _generation: int) -> None:
         """Fail active Web work at the canonical provider invalidation edge."""
         controller = getattr(self, "_controller", None)
-        if isinstance(controller, ControllerAuthority):
+        # MOR-6111: a retry ending a generation the radio never answered ends
+        # nothing a client could have relied on; everything below still runs.
+        # Outside a notification the property is True, so a direct call
+        # revokes as before.
+        had_facts = self.command_state_store.ended_generation_had_radio_facts
+        if isinstance(controller, ControllerAuthority) and had_facts:
             controller.revoke()
         broadcaster = getattr(self, "_audio_broadcaster", None)
         if isinstance(broadcaster, AudioBroadcaster):
@@ -9236,6 +9245,7 @@ class WebServer:
         # have no keepalive task — the controller session watchdog is the
         # one expiry mechanism (it aborts the registered channel).
         keepalive: asyncio.Task[Any] | None = None
+        ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         if transport == "ws":
             keepalive = asyncio.create_task(
                 cast(Any, conn).keepalive_loop(self._config.keepalive_interval)
@@ -9245,9 +9255,7 @@ class WebServer:
                 self._controller.add_channel(ticket, conn.abort)
             if ticket.remote:
                 self._controller.add_channel(ticket, conn.abort)
-                task = asyncio.current_task()
-                assert task is not None
-                self._controller_handler_tasks[ticket] = task
+                self._controller_handler_tasks[ticket] = ended
         try:
             if ticket is None or kind == "api":
                 # No ambient session on the api channel — keyless or keyed:
@@ -9266,6 +9274,7 @@ class WebServer:
                 exc,
             )
         finally:
+            ended.set_result(None)
             if ticket is not None:
                 self._controller.detach(ticket)
                 self._controller_handler_tasks.pop(ticket, None)
