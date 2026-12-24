@@ -198,6 +198,9 @@ async def test_addressed_store_refusal(
     try:
         if prefix:
             await radio.set_memory_mode(4, group=recalled_group)
+            # Something changed at the radio: RigPlane no longer claims memory
+            # mode, so the Store is tried and the radio may still refuse it.
+            radio._forget_commanded_tuning_state()
         if scenario == "returned to VFO":
             await radio.select_tuning_source(TuningSource.VFO)
         if scenario == "reconnected":
@@ -228,6 +231,33 @@ async def test_addressed_store_refusal(
         # was NAKed: the radio is certainly still on the target slot.
         expected = "memory_store_refused_left_on_target"
     assert getattr(error.value, "reason_code", None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "addr", "group"), [("IC-705", 0xA4, 12), ("IC-7610", 0x98, 0)]
+)
+async def test_select_and_write_store_is_refused_in_a_commanded_memory(
+    model: str, addr: int, group: int
+) -> None:
+    """The radio would keep an occupied channel's old content and answer ok."""
+    transport = MockTransport()
+    _ack_each(transport, 12, addr)  # a radio that would accept every frame
+    radio = _radio(model, transport)
+    try:
+        await radio.set_memory_mode(4, group=group)
+        before = len(transport.sent_packets)
+        with pytest.raises(CommandRejectedError) as error:
+            await radio.memory_write(9, group=group)
+        assert len(transport.sent_packets) == before
+        assert getattr(error.value, "reason_code") == "memory_store_refused_restored"
+        assert _commanded_tuning_pair(radio) == ("memory", 4)
+
+        await radio.select_tuning_source(TuningSource.VFO)
+        await radio.memory_write(9, group=group)
+        assert transport.sent_packets[-1][CIV_HEADER_SIZE:][4:-1] == b"\x09"
+    finally:
+        radio._connected = False
 
 
 @pytest.mark.asyncio

@@ -256,6 +256,28 @@ async def test_what_the_record_cannot_carry_is_left_to_the_radio(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", _RECORD_STORE)
+@pytest.mark.parametrize("case", ["split on", "tone and tsql"])
+async def test_what_the_record_cannot_carry_is_refused_in_memory_mode(
+    store, virtual_clock: VirtualClock, model: str, case: str
+) -> None:
+    radio, peer = store(model)
+    old = _seed(model, peer, 7, mark=0)
+    await _run(radio, virtual_clock, radio.set_memory_mode(98, group=0))
+    before = len(peer.sent)
+    peer.state[b"\x0f" if case == "split on" else b"\x16\x42"] = b"\x01"
+
+    with pytest.raises(MemoryStoreRejectedError) as error:
+        await _run(radio, virtual_clock, radio.memory_write(7))
+
+    assert error.value.outcome == "restored"
+    assert not [f for f in peer.sent[before:] if f[0] in (0x08, 0x09) or len(f) > 4]
+    assert peer.selected == b"\x00\x98"
+    assert peer._slots[b"\x00\x07"] == old
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", _RECORD_STORE)
 @pytest.mark.parametrize(
     "read",
     [
