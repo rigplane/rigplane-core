@@ -366,8 +366,10 @@ async def test_an_automatic_release_still_cancels_a_queued_key(rig: _Rig) -> Non
     before = rig.offs()
     assert await authority.release_ours() is ManagedTxOutcome.ACCEPTED
     await asyncio.gather(queued, return_exceptions=True)
-    assert queued.cancelled() or queued.exception() or (
-        queued.result().outcome is ManagedTxOutcome.REJECTED
+    assert (
+        queued.cancelled()
+        or queued.exception()
+        or (queued.result().outcome is ManagedTxOutcome.REJECTED)
     )
     assert not rig.transmitting()
     assert rig.offs() == before

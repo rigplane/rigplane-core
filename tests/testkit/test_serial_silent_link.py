@@ -145,7 +145,9 @@ async def _poll_loop(radio: Ic7300SerialRadio, stop: asyncio.Event) -> None:
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("keyed_by_us", [True, False], ids=["our-key", "no-key"])
 async def test_silent_link_declares_link_down_in_budget_and_parks_tx(
+    keyed_by_us: bool,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     virtual_clock: VirtualClock,
@@ -223,6 +225,15 @@ async def test_silent_link_declares_link_down_in_budget_and_parks_tx(
                 "the poller never reached the wire"
             )
 
+            if keyed_by_us:
+                key_task = asyncio.create_task(composition.authority.transmit_on())
+                key_deadline = virtual_clock() + _TASK_SETTLE_S
+                while not key_task.done() and virtual_clock() < key_deadline:
+                    await virtual_clock.elapse(_WATCHDOG_TICK_S)
+                assert key_task.done(), "the key never settled on the answering fake"
+                assert await key_task is ManagedTxOutcome.ACCEPTED
+            assert fake.ptt is keyed_by_us
+
             with caplog.at_level(
                 logging.ERROR, logger="rigplane.backends._icom_serial_base"
             ):
@@ -287,22 +298,27 @@ async def test_silent_link_declares_link_down_in_budget_and_parks_tx(
                 # _shutdown_managed_tx_composition): drain a short budget for an
                 # accepted force_receive, then set termination and wait a settle
                 # budget for the result. On the silent wire no force_receive can
-                # be accepted, so the drain must time out and shutdown must
-                # terminate and say so -- the MOR-3211 characterization of the
-                # dead-wire unkey: shutdown cannot confirm it and must not hang
-                # or pretend it drained.
+                # be accepted, so with our key on the drain must time out and
+                # shutdown must terminate and say so -- the MOR-3211
+                # characterization of the dead-wire unkey: shutdown cannot
+                # confirm it and must not hang or pretend it drained. With no
+                # key of ours nothing is owed and it drains (MOR-6200).
                 termination = asyncio.Event()
                 shutdown_task = asyncio.create_task(composition.shutdown(termination))
                 await virtual_clock.elapse(_SHUTDOWN_DRAIN_S + _WATCHDOG_TICK_S)
-                assert not shutdown_task.done(), (
+                assert shutdown_task.done() is not keyed_by_us, (
                     "shutdown settled inside the drain budget on a silent wire, "
                     "where no force_receive can be accepted"
+                    if keyed_by_us
+                    else "shutdown waited for a release nobody owes"
                 )
                 termination.set()
                 await virtual_clock.elapse(_SHUTDOWN_SETTLE_S)
                 result = await shutdown_task
-                assert result is ShutdownResult.TERMINATED
-                assert any(
+                assert result is (
+                    ShutdownResult.TERMINATED if keyed_by_us else ShutdownResult.DRAINED
+                )
+                assert keyed_by_us is any(
                     record.levelno >= logging.WARNING
                     and record.name == "rigplane.runtime.managed_tx_authority"
                     and _SHUTDOWN_TERMINATED_LOG in record.getMessage()
