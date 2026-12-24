@@ -265,15 +265,14 @@ class RigctldClientObservationPoller:
         # working throughout.
         # MOR-6232 review: a new connection also means a new statement --
         # forget the previous daemon's lists and read them again through
-        # the same once-reads ``connect()`` uses (a release that is owed
-        # still goes first).
-        self._radio._forget_daemon_statements()  # noqa: SLF001
+        # the same shared step ``connect()`` uses (a release that is owed
+        # still goes first, and a read that retires the link reopens once
+        # without asking again instead of re-asking on every poll cycle).
         try:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
             logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
-        await self._radio._read_modes_once()  # noqa: SLF001
-        await self._radio._read_preamp_lists_once()  # noqa: SLF001
+        await self._radio._forget_and_read_daemon_statement()  # noqa: SLF001
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -952,30 +951,11 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
-        # MOR-6175/MOR-6232 review: the operator asked back in, so the
-        # previous daemon's statement is forgotten and read again.
-        self._forget_daemon_statements()
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
         # A page fetches the capabilities once per connection epoch, so the
         # lists must be there before connect() returns, not one poll later.
-        await self._read_modes_once()
-        await self._read_preamp_lists_once()
-        # MOR-6232 review: a capability read that retired the link (a
-        # silent ``+\dump_state``) must not leave ``connect()`` with the
-        # connection down -- web startup waits for readiness before it
-        # creates the poller that could reconnect, so a daemon that served
-        # ``f``, ``m`` and ``t`` before this change must still connect.
-        # Reopen once, without asking again on the new connection (the
-        # asked flags above are already set), and keep the managed-TX
-        # command path published for the live connection.
-        if not self._intentional_disconnect and not self._transport.connected:
-            try:
-                await self._transport.connect()
-            except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
-                logger.info("rigctld-client reconnect after capability read failed: %s", exc)
-                return
-            await self._publish_managed_tx_command_path()
+        await self._forget_and_read_daemon_statement()
 
     def _forget_daemon_statements(self) -> None:
         """Forget what the daemon said, before reading it again.
@@ -991,6 +971,37 @@ class RigctldClientRadio:
         self._modes_asked = False
         self._preamp_db_values = ()
         self._preamp_lists_asked = False
+
+    async def _forget_and_read_daemon_statement(self) -> None:
+        """Forget the daemon's statement and read it again on this connection.
+
+        MOR-6232 review. The one path the explicit ``connect()`` and the
+        poller's own ``_reconnect_transport`` share: every new connection
+        starts from no statement, so a daemon that now serves another
+        radio is never described by the previous radio's lists. The
+        once-reads ask, and a capability read that retired the link (a
+        silent ``+\\dump_state``) is followed by exactly one reopen that
+        asks nothing again on the new connection (the asked flags are
+        already set) -- web startup waits for readiness before it creates
+        the poller that could reconnect, so a daemon that served ``f``,
+        ``m`` and ``t`` must still connect. No retry loop: if the reopen
+        fails the link stays down and the next poll cycle tries again
+        through this same path. After a reopen the managed-TX command
+        path is published for the live connection; the callers publish it
+        before the reads.
+        """
+        self._forget_daemon_statements()
+        await self._read_modes_once()
+        await self._read_preamp_lists_once()
+        if not self._intentional_disconnect and not self._transport.connected:
+            try:
+                await self._transport.connect()
+            except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+                logger.info(
+                    "rigctld-client reopen after capability read failed: %s", exc
+                )
+                return
+            await self._publish_managed_tx_command_path()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
