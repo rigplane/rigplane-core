@@ -86,7 +86,7 @@
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { projectHeaderFrequency } from '$lib/runtime/adapters/tx-capabilities';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
-  import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
+  import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
   import { onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
@@ -575,11 +575,17 @@
     abort: () => pttGesture.abort(),
   });
   const pttButton = pttHold.attach;
+  // MOR-5766 fifth pass: every stop control sends on the pointer's way
+  // down, through the one shared `createUnkeyPress` rule next to
+  // `createPttHold` — the element may be gone by release. The buttons keep
+  // their labels, titles, focus and tab order.
+  const unkeyPress = createUnkeyPress({ stop: () => { void txCtl.forceOff(); } });
+  const unkeyButton = unkeyPress.attach;
   // Losing TX capability ends the transmission even while the finger is down.
   $effect(() => {
     if (!txCapable) { pttHold.abort(); pttGesture.abort(); }
   });
-  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); });
+  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); unkeyPress.destroy(); });
 
   // ── ATU (long-press = tune) ──
   let atuTimer: ReturnType<typeof setTimeout> | null = null;
@@ -849,7 +855,7 @@
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
           title="Unkey transmitter"
-          onclick={() => txCtl.forceOff()}
+          use:unkeyButton
         >UNKEY</button>
         {#if txCapable && pttFabClaim !== 'owed-on-air'}
           <!-- MOR-6189: a release that is only owed or unconfirmed (claim
@@ -1373,7 +1379,7 @@
         aria-label="Unkey transmitter"
         title={t('core.mobile.tx.unkey')}
         data-testid="ptt-strip-unkey"
-        onclick={() => txCtl.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {/if}
     {#if pttFabClaim === 'owed-on-air'}
@@ -1389,7 +1395,7 @@
         aria-label="Unkey transmitter"
         title="Unkey transmitter"
         data-testid="ptt-fab-unkey"
-        onclick={() => txCtl.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {:else if txCapable}
       <PttFab

@@ -33,7 +33,10 @@ const LANDSCAPE = { width: 932, height: 430 };
 
 type Intent = 'rx' | 'ptt' | 'transmit';
 
-function managedTransmitDocument(intent: Intent) {
+function managedTransmitDocument(
+  intent: Intent,
+  extra: { releaseRequired?: boolean; observedPtt?: 'off' | 'on' | 'unknown' } = {},
+) {
   return {
     schemaVersion: 1,
     sampledAt: new Date().toISOString(),
@@ -41,13 +44,13 @@ function managedTransmitDocument(intent: Intent) {
       status: 'available',
       intent: intent === 'ptt' ? { kind: 'ptt', owner: 'mobile-e2e-session' }
         : intent === 'transmit' ? { kind: 'transmit' } : { kind: 'rx' },
-      releaseRequired: intent !== 'rx',
+      releaseRequired: extra.releaseRequired ?? intent !== 'rx',
       lastError: null,
       lastActuation: null,
       abortErrors: [],
       tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },
     },
-    txObservation: { observedPtt: intent === 'rx' ? 'off' : 'on' },
+    txObservation: { observedPtt: extra.observedPtt ?? (intent === 'rx' ? 'off' : 'on') },
   };
 }
 
@@ -70,6 +73,10 @@ test.use({ hasTouch: true, isMobile: true });
 interface PrepareControls {
   /** Fake intent before the page acts (a transmission started elsewhere). */
   initialIntent?: Intent;
+  /** Serve an owed-release RX document with this readback (a stop is owed). */
+  initialReleaseOwed?: { observedPtt: 'on' | 'off' | 'unknown' };
+  /** After the first force_off, report verified RX (the release clears). */
+  reportRxAfterForceOff?: boolean;
   /** Every GET /api/v1/managed-transmit fails. */
   failReads?: boolean;
   /** GETs fail once the page's `transmit_on` POST reaches the fake. */
@@ -90,6 +97,7 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
   let intent: Intent = controls.initialIntent ?? 'rx';
   let transmitOnPosted = false;
   let forceOffAborted = false;
+  let forceOffPosted = false;
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value));
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
@@ -121,6 +129,7 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
     if (request.method() === 'POST' && pathname === '/api/v1/managed-transmit/command') {
       const { operation } = request.postDataJSON() as { operation: string };
       commands.push(operation);
+      if (operation === 'force_off') forceOffPosted = true;
       if (operation === 'force_off' && controls.failFirstForceOff === true && !forceOffAborted) {
         forceOffAborted = true;
         await route.abort('failed');
@@ -174,10 +183,19 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
         return;
       }
     }
+    // An owed release the station still reports as transmit (UNKEY stands in
+    // PTT's place); once the page's stop arrives, the station reports
+    // verified receive (PTT comes back under the finger).
+    const owedNow = controls.initialReleaseOwed !== undefined
+      && !(controls.reportRxAfterForceOff === true && forceOffPosted);
+    const owedPtt = controls.initialReleaseOwed?.observedPtt ?? 'off';
     const responses: Record<string, unknown> = {
       '/api/v1/state': state,
       '/api/v1/capabilities': capabilities,
-      '/api/v1/managed-transmit': managedTransmitDocument(intent),
+      '/api/v1/managed-transmit': managedTransmitDocument(intent, {
+        releaseRequired: owedNow || intent !== 'rx',
+        observedPtt: owedNow ? owedPtt : intent === 'rx' ? 'off' : 'on',
+      }),
       '/api/v1/info': mockInfo,
       '/api/v1/controller': mockLocalControllerStatus,
     };
@@ -641,6 +659,78 @@ test('MOR-6429: one tap on UNKEY ends the locked landscape transmission with exa
 // latched (TX LOCK, latched for real above); TX… LOCK and KEYING… are
 // checked in the same box and locked styles by swapping the key's text,
 // which is all the shared rule changes between the three.
+
+// ── MOR-5766 fifth pass: the stop leaves on the finger's way down ──
+// While a release is owed and the station reports transmit, UNKEY stands in
+// PTT's place; when receive is reported, PTT comes back. If that happens
+// between press and release, the page finds no click on UNKEY: the operator
+// pressed UNKEY and no `force_off` left the page (6 of 8 tries with two late
+// key commands on the stand). Finger down must already stop, so the swap
+// under the finger cannot steal the stop.
+test('MOR-5766: a stop owed on transmit survives the UNKEY/PTT swap under the finger', async ({ page }) => {
+  const commands = await prepare(page, {
+    initialReleaseOwed: { observedPtt: 'on' },
+    reportRxAfterForceOff: true,
+  });
+  await open(page, PORTRAIT);
+
+  const unkey = page.locator('[data-testid="ptt-fab-unkey"]');
+  await expect(unkey).toBeVisible();
+  await expect(page.locator('.ptt-fab')).toHaveCount(0);
+
+  const box = await unkey.boundingBox();
+  expect(box).not.toBeNull();
+  const x = box!.x + box!.width / 2;
+  const y = box!.y + box!.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    // The stop is already on its way while the finger is still down. The
+    // old markup sends nothing here: its stop travels on the click, and the
+    // click belongs to the release — which lands on the PTT that the
+    // station's receive swaps back under the finger, so the old page never
+    // sends at all and this poll times out on it.
+    await expect.poll(() => commands.filter((command) => command === 'force_off')).toHaveLength(1);
+    // The station's receive arrives: PTT is back under the same finger.
+    await expect(page.locator('.ptt-fab')).toBeVisible();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally {
+    await cdp.detach();
+  }
+  await settle(page);
+  // Exactly the one stop: the lift over the returned PTT must not key.
+  expect(commands).toEqual(['force_off']);
+});
+
+test('MOR-5766: lifting a PTT press after the page swaps UNKEY under the finger sends no stop', async ({ page }) => {
+  const controls: PrepareControls = {};
+  const commands = await prepare(page, controls);
+  await open(page, PORTRAIT);
+  await expect(page.locator('.ptt-fab')).toBeVisible();
+  await expect(page.locator('[data-testid="ptt-fab-unkey"]')).toHaveCount(0);
+
+  const box = await boxOf(page, '.ptt-fab');
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    await expect.poll(() => commands).toEqual(['ptt_on']);
+    // The station now owes a release: UNKEY swaps in under the same finger.
+    controls.initialReleaseOwed = { observedPtt: 'on' };
+    await expect(page.locator('[data-testid="ptt-fab-unkey"]')).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator('.ptt-fab')).toHaveCount(0);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally {
+    await cdp.detach();
+  }
+  // The lift lands on UNKEY as that press's click — it owns no stop, and
+  // the PTT hold's own release is the only thing that follows the key.
+  await expect.poll(() => commands).toEqual(['ptt_on', 'ptt_off']);
+  await settle(page);
+  expect(commands).not.toContain('force_off');
+});
+
 test('MOR-6429: the locked landscape key never clips TX LOCK, TX… LOCK or KEYING…', async ({ page }) => {
   const commands = await prepare(page);
   await open(page, LANDSCAPE);

@@ -262,6 +262,7 @@ vi.mock('$lib/runtime/props/panel-props', async (importOriginal) => {
 });
 
 import MobileRadioLayout from '../MobileRadioLayout.svelte';
+import type { ManagedAppTxServerSnapshot } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import mobileLayoutSource from '../MobileRadioLayout.svelte?raw';
 import { hasTx, hasDualReceiver, hasSpectrum, getCapabilities, getScopeSource } from '$lib/stores/capabilities.svelte';
 import type { Capabilities } from '$lib/types/capabilities';
@@ -2766,5 +2767,167 @@ describe('mobile header memory tag (MOR-5759)', () => {
     expect(back.querySelector('[data-memory-tag]')).toBeNull();
     rotate(false);
     expect(back.querySelector('[data-memory-tag]')).toBeNull();
+  });
+});
+
+// ── MOR-5766 fifth pass: every stop control sends on the pointer's way down ──
+//
+// One shared press rule (`createUnkeyPress`), pinned against each real
+// button with real pointer events: one stop per press whatever happens to
+// the element afterwards, one stop per keyboard/click() press, none for a
+// foreign press or a secondary button. Only `force_off` operations are
+// counted below.
+describe('mobile UNKEY press rule (MOR-5766 fifth pass)', () => {
+  const OWED_UNKNOWN: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed',
+  };
+  const OWED_ON_AIR: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed',
+  };
+  const VERIFIED_RX: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'off', releaseRequired: false,
+  };
+
+  const down = (el: Element, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  const upOn = (el: Element | Document, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  /** The detail-0 activation click the browser fires for Enter, Space, or `click()`. */
+  const activate = (el: HTMLElement) => { el.click(); flushSync(); };
+  /** A real pointer-caused click: taps and mouse clicks carry detail > 0. */
+  const pointerClick = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    flushSync();
+  };
+  const keyPress = (el: HTMLElement, key: string) => {
+    // jsdom fires no activation click for keys; the click below is the one
+    // the browser produces (on key down for Enter, on key up for Space).
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    activate(el);
+  };
+  const forceOffs = () => tx.trace().filter((t) => t.operation === 'force_off').length;
+  const unkeyIn = (t: HTMLElement, sel: string) => t.querySelector<HTMLButtonElement>(sel)!;
+
+  /** Runs the press matrix against one mounted stop button. */
+  function pinPressMatrix(
+    mountControl: () => HTMLElement,
+    unkeySel: string,
+    owed: ManagedAppTxServerSnapshot,
+    otherSel: string,
+    removeControl: (t: HTMLElement, unkey: HTMLButtonElement) => void,
+  ) {
+    it(`${unkeySel}: press and release: one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: press, element removed, release elsewhere: one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      removeControl(t, unkey);
+      upOn(document);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it.each(['Enter', ' '] as const)(`${unkeySel}: %s: one stop`, (key) => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      keyPress(unkeyIn(t, unkeySel), key);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: click(): one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      activate(unkeyIn(t, unkeySel));
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: pointer down on ${otherSel}, up and click on UNKEY: no stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      // A real pointer click lands on the element under the lifted finger.
+      down(t.querySelector<HTMLElement>(otherSel)!);
+      upOn(unkeyIn(t, unkeySel));
+      pointerClick(unkeyIn(t, unkeySel));
+      expect(forceOffs()).toBe(0);
+    });
+
+    it(`${unkeySel}: press, drag off, then Enter: two stops in all`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(document.body);
+      keyPress(unkey, 'Enter');
+      expect(forceOffs()).toBe(2);
+    });
+
+    it(`${unkeySel}: secondary mouse button: no stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey, { button: 2, pointerId: 2 });
+      upOn(unkey, { button: 2, pointerId: 2 });
+      unkey.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+      flushSync();
+      expect(forceOffs()).toBe(0);
+    });
+  }
+
+  // The portrait FAB-place UNKEY (owed-on-air): unmounting it is the
+  // measured fault — the Svelte branch swap the station's receive triggers.
+  describe('portrait FAB-place UNKEY (ptt-fab-unkey)', () => {
+    const mountOwedOnAir = () => mountMobile();
+    const swapToPtt = (t: HTMLElement) => {
+      tx.emitServerSnapshot(VERIFIED_RX);
+      flushSync();
+      expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+      expect(t.querySelector('.ptt-fab')).not.toBeNull();
+    };
+    pinPressMatrix(mountOwedOnAir, '[data-testid="ptt-fab-unkey"]', OWED_ON_AIR, '.m-tune-btn', swapToPtt);
+  });
+
+  // The portrait strip UNKEY beside the FAB (owed/unconfirmed): same swap.
+  describe('portrait strip UNKEY (ptt-strip-unkey)', () => {
+    const swapToIdle = (t: HTMLElement) => {
+      tx.emitServerSnapshot(VERIFIED_RX);
+      flushSync();
+      expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
+      expect(t.querySelector('.ptt-fab')).not.toBeNull();
+    };
+    pinPressMatrix(mountMobile, '[data-testid="ptt-strip-unkey"]', OWED_UNKNOWN, '.ptt-fab', swapToIdle);
+  });
+
+  // The landscape bar UNKEY: always mounted while TX-capable; removal is a
+  // full unmount here (no snapshot unmounts it while the capability holds).
+  describe('landscape UNKEY (m-ls-unkey)', () => {
+    const mountLandscapeOwed = () => mountLandscape();
+    const unmountLayout = (t: HTMLElement) => {
+      const instance = components.pop();
+      expect(instance).toBeDefined();
+      unmount(instance!);
+      expect(t.querySelector('.m-ls-unkey')).toBeNull();
+    };
+    pinPressMatrix(mountLandscapeOwed, '.m-ls-unkey', OWED_UNKNOWN, '.m-ls-ptt', unmountLayout);
   });
 });

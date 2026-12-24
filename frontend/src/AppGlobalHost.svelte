@@ -17,6 +17,7 @@
   import { getHostUi, powerRequestAllowed } from '$lib/local-extensions/host-ui';
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+  import { createUnkeyPress } from './components-v2/wiring/managed-tx-gesture';
   import { faultMessage, txClaim } from './semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
 
@@ -31,6 +32,12 @@
   let txState = $state.raw(tx.snapshot());
   const stopWatchingTx = tx.subscribe((next) => { txState = next; });
   onDestroy(() => stopWatchingTx());
+  // MOR-5766 fifth pass: the stop leaves on the pointer's way down, not on
+  // the click — the element may be gone by release. One shared
+  // `createUnkeyPress` rule; the button keeps its label, title and focus.
+  const unkeyPress = createUnkeyPress({ stop: () => { void tx.forceOff(); } });
+  const unkeyButton = unkeyPress.attach;
+  onDestroy(() => unkeyPress.destroy());
 
   // MOR-5433 round 2: the lamp follows the radio's readback, not our
   // command (`txClaim` in `semantic/rx-tx-surface.ts`, the one shared rule).
@@ -180,7 +187,7 @@
       <button
         type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
         aria-label="Unkey transmitter" title="Unkey transmitter"
-        onclick={() => tx.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {/if}
   {/if}

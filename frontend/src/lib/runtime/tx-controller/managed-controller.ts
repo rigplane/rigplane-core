@@ -355,9 +355,12 @@ export class ManagedTxController {
     } else if (this.#pttAttempted) return;
     // The session stays alive: a late `transmit_on` from before still gets
     // its stop, so only the unsent start is dropped — never the overtaken
-    // marks or the unconfirmed-stop debts.
+    // marks or the unconfirmed-stop debts. The attempt flag is reset as
+    // `abandonSession` does, or the next latch would send `ptt_off` for an
+    // attempt that never went out (mor6111-press-link-drop-followup).
     ++this.#generation;
     this.#flow = 'idle';
+    this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
     this.invalidate();

@@ -528,12 +528,39 @@ describe('key intent gating', () => {
     expect(handlers.onPttUp).toHaveBeenCalledTimes(2);
     expect(handlers.onRequestKey).not.toHaveBeenCalled();
   });
-  it('requires both action callbacks and binds them directly without a silent optional path', () => {
-    expect(rxTxSurfaceSource).toContain('onRequestKey: () => void;');
-    expect(rxTxSurfaceSource).toContain('onRequestUnkey: () => void;');
-    expect(rxTxSurfaceSource).toContain('onclick={onRequestKey}');
-    expect(rxTxSurfaceSource).toContain('onclick={onRequestUnkey}');
-    expect(rxTxSurfaceSource).not.toMatch(/onRequest(?:Key|Unkey)\?[:.]/);
+  // The one shared UNKEY press rule on the desktop surface: the stop leaves
+  // on the pointer's way down, so a tap never stops twice and a foreign
+  // press never stops here. Only `onRequestUnkey` calls are counted below.
+  it('pointer down on UNKEY stops once, at once', () => {
+    const onRequestUnkey = vi.fn();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      s.unkey().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+      flushSync();
+      expect(onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, { onRequestKey: vi.fn(), onRequestUnkey });
+  });
+
+  it('a full pointer sequence on UNKEY stops once', () => {
+    const onRequestUnkey = vi.fn();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      const unkey = s.unkey();
+      unkey.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+      flushSync();
+      expect(onRequestUnkey).toHaveBeenCalledTimes(1);
+      unkey.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1 }));
+      unkey.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+      flushSync();
+      expect(onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, { onRequestKey: vi.fn(), onRequestUnkey });
+  });
+
+  it('a keyboard click on UNKEY stops once', () => {
+    const onRequestUnkey = vi.fn();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      s.unkey().click();
+      flushSync();
+      expect(onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, { onRequestKey: vi.fn(), onRequestUnkey });
   });
 
   it.each(PERMITTED)('%s: emits exactly one key intent when permit is allowed and the authority is idle/RX', (id) => {
@@ -1246,5 +1273,115 @@ describe('MOR-2705 — a view-model disabled reason reads as a sentence, not a f
       expect(description?.textContent).not.toContain('txTarget: field-not-observed');
       expect(description?.textContent).toContain(viewBlockedLabel({ field: 'txTarget', code: 'field-not-observed' }));
     });
+  });
+});
+
+// ── MOR-5766 fifth pass: the stop leaves on the pointer's way down ─────────
+//
+// The UNKEY press rule, pinned against the real button with real pointer
+// events: one stop per press whatever happens to the element afterwards, one
+// stop per keyboard/click() press, none for a foreign press or a secondary
+// button. The stop count below IS the `onRequestUnkey` call count.
+describe('unkey press rule (MOR-5766 fifth pass)', () => {
+  const down = (el: Element, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  const upOn = (el: Element | Document, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  /** The activation click the browser fires for a tap, Enter, or Space. */
+  const activate = (el: HTMLElement) => { el.click(); flushSync(); };
+  /** A real pointer-caused click: taps and mouse clicks carry detail > 0. */
+  const pointerClick = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    flushSync();
+  };
+  const keyPress = (el: HTMLElement, key: string) => {
+    // jsdom fires no activation click for keys; the click below is the one
+    // the browser produces (on key down for Enter, on key up for Space).
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    activate(el);
+  };
+  const freshHandlers = () => ({ onRequestKey: vi.fn(), onRequestUnkey: vi.fn() });
+
+  it('press and release: one stop', () => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      down(s.unkey());
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+      upOn(s.unkey());
+      activate(s.unkey());
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, handlers);
+  });
+
+  it('press, element removed, release elsewhere: one stop', () => {
+    const handlers = freshHandlers();
+    const s = render(topologyFixtures['1/single'], IDLE_RX, handlers);
+    try {
+      down(s.unkey());
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+    } finally {
+      s.dispose();
+    }
+    upOn(document);
+    expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['Enter', ' '] as const)('%s: one stop', (key) => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      keyPress(s.unkey(), key);
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, handlers);
+  });
+
+  it('click(): one stop', () => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      activate(s.unkey());
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+    }, handlers);
+  });
+
+  it('pointer down on the key, up and click on UNKEY: no stop', () => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      down(s.key());
+      upOn(s.unkey());
+      // The browser delivers a real pointer click (detail > 0) to the
+      // element under the lifted finger.
+      pointerClick(s.unkey());
+      expect(handlers.onRequestUnkey).not.toHaveBeenCalled();
+    }, handlers);
+  });
+
+  it('press, drag off, then Enter: two stops in all', () => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      down(s.unkey());
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(1);
+      upOn(document.body);
+      keyPress(s.unkey(), 'Enter');
+      expect(handlers.onRequestUnkey).toHaveBeenCalledTimes(2);
+    }, handlers);
+  });
+
+  it('secondary mouse button: no stop', () => {
+    const handlers = freshHandlers();
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      down(s.unkey(), { button: 2, pointerId: 2 });
+      upOn(s.unkey(), { button: 2, pointerId: 2 });
+      s.unkey().dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+      flushSync();
+      expect(handlers.onRequestUnkey).not.toHaveBeenCalled();
+    }, handlers);
   });
 });

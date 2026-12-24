@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createManagedTxGesture, createPttHold } from '../managed-tx-gesture';
+import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../managed-tx-gesture';
 
 function fixture(latchAllowed = true) {
   const mode = { latchAllowed };
@@ -387,5 +387,114 @@ describe('shared PTT hold (MOR-3817)', () => {
     pointer(node, 'pointerdown', { pointerId: 3 });
     expect(target.release).not.toHaveBeenCalled();
     expect(target.press).toHaveBeenCalledOnce();
+  });
+});
+
+describe('shared UNKEY press', () => {
+  let nodes: HTMLElement[] = [];
+  let presses: ReturnType<typeof createUnkeyPress>[] = [];
+  afterEach(() => {
+    for (const press of presses) press.destroy();
+    for (const node of nodes) node.remove();
+    nodes = [];
+    presses = [];
+  });
+
+  function setup() {
+    const target = { stop: vi.fn() };
+    const press = createUnkeyPress(target);
+    presses.push(press);
+    const mountButton = () => {
+      const node = document.createElement('button');
+      document.body.appendChild(node);
+      nodes.push(node);
+      const action = press.attach(node);
+      return { node, detach: () => { action.destroy(); node.remove(); } };
+    };
+    const mountPlain = () => {
+      const node = document.createElement('button');
+      document.body.appendChild(node);
+      nodes.push(node);
+      return node;
+    };
+    return { target, press, mountButton, mountPlain };
+  }
+
+  const down = (el: EventTarget, init: PointerEventInit = {}) =>
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0, ...init }));
+  const up = (el: EventTarget, init: PointerEventInit = {}) =>
+    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, button: 0, ...init }));
+  // A real tap or mouse click carries detail > 0; Enter, Space and `click()` carry 0.
+  const tapClick = (el: EventTarget) =>
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+
+  it('stops on the way down, and the tap click stops nothing more', () => {
+    const { target, mountButton } = setup();
+    const { node } = mountButton();
+    down(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+    up(node);
+    tapClick(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a press stopped on the way down stays stopped when the button is gone before release', () => {
+    const { target, mountButton } = setup();
+    const { node, detach } = mountButton();
+    down(node);
+    expect(target.stop).toHaveBeenCalledOnce();
+    detach();
+    up(document);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('ignores the tap click of a press that landed elsewhere, even when the button mounted later', () => {
+    const { target, mountButton, mountPlain } = setup();
+    down(mountPlain());
+    const { node } = mountButton();
+    tapClick(node);
+    expect(target.stop).not.toHaveBeenCalled();
+  });
+
+  it('a keyboard click after that foreign press still stops', () => {
+    const { target, mountButton, mountPlain } = setup();
+    down(mountPlain());
+    const { node } = mountButton();
+    tapClick(node);
+    expect(target.stop).not.toHaveBeenCalled();
+    node.click();
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a pointer-caused click with no press at all still stops', () => {
+    const { target, mountButton } = setup();
+    tapClick(mountButton().node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a press that ended with its own click elsewhere owns no later click', () => {
+    const { target, mountButton, mountPlain } = setup();
+    const plain = mountPlain();
+    down(plain);
+    tapClick(plain);
+    tapClick(mountButton().node);
+    expect(target.stop).toHaveBeenCalledOnce();
+  });
+
+  it('a secondary button never stops', () => {
+    const { target, mountButton } = setup();
+    const { node } = mountButton();
+    down(node, { button: 2, pointerId: 2 });
+    up(node, { button: 2, pointerId: 2 });
+    node.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+    expect(target.stop).not.toHaveBeenCalled();
+  });
+
+  it('two presses in a row stop twice', () => {
+    const { target, mountButton } = setup();
+    const { node } = mountButton();
+    down(node);
+    down(node, { pointerId: 2 });
+    expect(target.stop).toHaveBeenCalledTimes(2);
   });
 });

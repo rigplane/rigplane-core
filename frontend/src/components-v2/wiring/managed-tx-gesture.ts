@@ -95,6 +95,63 @@ export function createManagedTxGesture(
   return { down, up, abort, destroy };
 }
 
+/** What a stop (UNKEY) press drives; `stop` sends exactly one stop request. */
+export interface UnkeyPressTarget {
+  stop(): void;
+}
+
+export interface UnkeyPress {
+  /** Svelte action for a stop button; detaching it never stops. */
+  attach(node: HTMLElement): { destroy(): void };
+  destroy(): void;
+}
+
+// A stop leaves on the pointer's way down: the element under the finger can
+// change before release (the page swaps UNKEY for PTT), so waiting for the
+// click would stop the wrong element or nothing. One flag per layout
+// remembers a primary press until its click passes, letting the click tell
+// its own press (already stopped) from a keyboard press (stops now) and a
+// foreign press (never stops).
+export function createUnkeyPress(target: UnkeyPressTarget): UnkeyPress {
+  let destroyed = false;
+  let pressPending = false;
+  const onPressWindow = (event: PointerEvent) => { if (event.button === 0) pressPending = true; };
+  const onCancelWindow = () => { pressPending = false; };
+  const onClickWindow = () => { pressPending = false; };
+  window.addEventListener('pointerdown', onPressWindow, true);
+  window.addEventListener('pointercancel', onCancelWindow, true);
+  window.addEventListener('click', onClickWindow);
+
+  const attach: UnkeyPress['attach'] = (node) => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (destroyed || event.button !== 0) return;
+      target.stop();
+    };
+    const onClick = (event: MouseEvent) => {
+      if (event.button !== 0 || destroyed) return;
+      if (event.detail === 0 || !pressPending) target.stop();
+    };
+    node.addEventListener('pointerdown', onPointerDown);
+    node.addEventListener('click', onClick);
+    return {
+      destroy() {
+        node.removeEventListener('pointerdown', onPointerDown);
+        node.removeEventListener('click', onClick);
+      },
+    };
+  };
+
+  return {
+    attach,
+    destroy() {
+      destroyed = true;
+      window.removeEventListener('pointerdown', onPressWindow, true);
+      window.removeEventListener('pointercancel', onCancelWindow, true);
+      window.removeEventListener('click', onClickWindow);
+    },
+  };
+}
+
 /** What a PTT hold drives; `abort` is page loss (hidden, window blur) or teardown, and must be safe when nothing is held. */
 export interface PttHoldTarget {
   press(): void;
