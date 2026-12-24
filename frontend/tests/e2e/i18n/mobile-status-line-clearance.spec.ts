@@ -2211,7 +2211,7 @@ for (const viewport of PAINT_VIEWPORTS) {
 
 // The exact wire shape each producer emits (see the header above).
 const TX_NOTICES = [
-  { level: 'error', message: 'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.', code: 'txStopFailed', category: 'command' },
+  { level: 'error', message: 'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.', code: 'txStopFailed', category: 'command' },
   { level: 'warning', message: 'MOD input is not USB: your voice will not go out', code: 'modInputNotUsb', params: { source: 'MIC', expected: 'USB' }, category: 'audio' },
   { level: 'error', message: 'TX audio failed: microphone track ended', code: 'txAudioDeviceLost', params: { reason: 'microphone track ended' }, category: 'command' },
 ] as const;
@@ -2220,12 +2220,12 @@ const TX_NOTICES = [
 // the English `reason` the template does not carry itself).
 const EXPECTED_TX_NOTICE_TEXTS: Record<'en-US' | 'ru-RU', readonly string[]> = {
   'en-US': [
-    'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.',
+    'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
     'MOD input is MIC, not USB — your voice will not go out. Set the radio\'s MOD input to USB.',
     'Microphone disconnected — TX audio stopped — microphone track ended',
   ],
   'ru-RU': [
-    'Команда прекратить передачу не прошла. Если радио всё ещё передаёт, повторите или остановите передачу на самом радио.',
+    'Станция не подтвердила, что передача прекращена. Если радио всё ещё передаёт, повторите или остановите передачу на самом радио.',
     'Вход MOD установлен в MIC, а не USB — голос не выйдет в эфир. Установите на радио вход MOD в USB.',
     'Микрофон отключён — TX-аудио остановлено — microphone track ended',
   ],
