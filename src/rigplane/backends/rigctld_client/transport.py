@@ -91,8 +91,10 @@ def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | N
     """Return the preamp dB values of a capability block, in daemon order.
 
     MOR-6232. RigPlane preamp level ``i`` selects ``values[i - 1]``;
-    level 0 is off. A bare ``0`` line is an empty list (a radio with no
-    such step); a blank line or any non-integer token is not a list.
+    level 0 is off. A bare ``0`` line and a blank line are both an empty
+    list: Hamlib prints an empty dB list as nothing before the newline
+    (``rigctl_parse.c``), so a radio with no such step has a blank preamp
+    line. Any non-integer token is not a list.
     """
 
     if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
@@ -101,10 +103,14 @@ def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | N
 
 
 def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
-    """Parse one ``\\dump_state`` preamp line into dB values."""
+    """Parse one ``\\dump_state`` preamp line into dB values.
+
+    A blank line is an empty list, not a malformed block: Hamlib prints
+    an empty dB list as nothing before the newline.
+    """
     tokens = line.split()
     if not tokens:
-        return None
+        return ()
     values: list[int] = []
     for token in tokens:
         try:
