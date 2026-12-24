@@ -195,6 +195,7 @@ function assertIdentifiers() {
   const unkeys = target.querySelectorAll('.rx-tx-unkey, .m-ls-unkey, .ptt-fab-latched, .ptt-latched');
   for (const unkey of unkeys) {
     expect(unkey.closest(markerSelector), NEVER_GUARDED.unkey.reason).toBeNull();
+    expect(unkey.hasAttribute('data-rp-unkey'), 'a release control is marked (MOR-6412)').toBe(true);
   }
   expect(target.querySelector(markerSelector)).not.toBeNull();
 }

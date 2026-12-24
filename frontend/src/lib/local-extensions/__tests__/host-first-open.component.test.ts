@@ -1,0 +1,122 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import LocalExtensionsHost from '../LocalExtensionsHost.svelte';
+import { LOCAL_SUPERVISOR_META_NAME, type LocalExtensionManifest } from '../manifest';
+import type { LocalExtensionHostApiV3, LocalExtensionHostWindow } from '../host-api';
+import { UNKEY_ATTRIBUTE } from '../../transmit-capabilities';
+
+const manifest: LocalExtensionManifest = {
+  version: 1,
+  host_api: '3.0',
+  extensions: [{ id: 'alpha', entry: '/ext/alpha.js', mount: 'floating-overlay', title: 'ALPHA' }],
+};
+
+let app: ReturnType<typeof mount> | undefined;
+let button: { left: number; top: number };
+
+function setViewport(width: number, height: number) {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+}
+
+const rect = (left: number, top: number, width: number, height: number) =>
+  ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
+const panel = () => document.querySelector<HTMLElement>('section.local-extension-panel')!;
+const place = () => panel().style.getPropertyValue('--lx-x');
+async function frames() {
+  for (let frame = 0; frame < 3; frame += 1) await new Promise(requestAnimationFrame);
+  flushSync();
+}
+function addUnkey() {
+  const row = document.createElement('div');
+  row.append(document.createElement('button'));
+  row.firstElementChild!.setAttribute(UNKEY_ATTRIBUTE, '');
+  document.body.append(row);
+  return row;
+}
+async function start() {
+  app = mount(LocalExtensionsHost, { target: document.body });
+  await vi.waitFor(() => expect((window as LocalExtensionHostWindow).rigplaneExtensionHost).toBeDefined());
+  const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
+  await vi.waitFor(() => {
+    host.register({ id: 'alpha', render: () => {} });
+    flushSync();
+    expect(panel()).not.toBeNull();
+  });
+  await frames();
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  setViewport(1600, 900);
+  button = { left: 1378, top: 381 };
+  const meta = document.createElement('meta');
+  meta.name = LOCAL_SUPERVISOR_META_NAME;
+  document.head.append(meta);
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(manifest), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    if (this.hasAttribute(UNKEY_ATTRIBUTE)) return rect(button.left, button.top, 206, 28);
+    if (this.classList.contains('local-extension-host')) return rect(0, 0, window.innerWidth, window.innerHeight);
+    const style = (this as HTMLElement).style;
+    const x = style.getPropertyValue('--lx-x');
+    return x ? rect(parseInt(x, 10), parseInt(style.getPropertyValue('--lx-y'), 10), 560, 600)
+      : rect(window.innerWidth - 572, window.innerHeight - 612, 560, 600);
+  });
+});
+
+afterEach(async () => {
+  if (app) { await unmount(app); app = undefined; }
+  document.body.replaceChildren();
+  document.querySelector(`meta[name="${LOCAL_SUPERVISOR_META_NAME}"]`)?.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  setViewport(1024, 768);
+});
+
+describe('first-open place of a floating window (MOR-6412)', () => {
+  it('moves clear when the buttons first appear after the window', async () => {
+    await start();
+    expect(place()).toBe('');
+    addUnkey();
+    await frames();
+    expect(place()).toBe('810px');
+  });
+
+  it('is placed again when the window size changes', async () => {
+    addUnkey();
+    await start();
+    expect(place()).toBe('810px');
+    button = { left: 1058, top: 374 };
+    setViewport(1280, 800);
+    window.dispatchEvent(new Event('resize'));
+    await frames();
+    expect(place()).toBe('490px');
+  });
+
+  it('stops watching once the buttons have been seen: a scroll or a page change does not move it', async () => {
+    addUnkey();
+    await start();
+    const searches = vi.spyOn(Document.prototype, 'querySelectorAll');
+    const measured = vi.mocked(Element.prototype.getBoundingClientRect);
+    measured.mockClear();
+    button = { left: 900, top: 381 };
+    addUnkey().remove();
+    document.dispatchEvent(new Event('scroll'));
+    await frames();
+    expect(place()).toBe('810px');
+    expect(searches).not.toHaveBeenCalled();
+    expect(measured).not.toHaveBeenCalled();
+  });
+
+  it('does not search or measure the page for unrelated changes while the buttons are missing', async () => {
+    await start();
+    const searches = vi.spyOn(Document.prototype, 'querySelectorAll');
+    const measured = vi.mocked(Element.prototype.getBoundingClientRect);
+    measured.mockClear();
+    document.body.append(document.createElement('span'));
+    await frames();
+    expect(searches).not.toHaveBeenCalled();
+    expect(measured).not.toHaveBeenCalled();
+  });
+});

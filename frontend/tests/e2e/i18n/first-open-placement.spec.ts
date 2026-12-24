@@ -76,14 +76,7 @@ for (const [width, height] of [[1600, 900], [1280, 800]]) {
   });
 }
 
-test('stacked layout: an unused window makes way when UNKEY is scrolled into view', async ({ page }) => {
-  await open(page, 900, 700, { extensions: [CW] });
-  await expect(page.locator(UNKEY)).not.toBeInViewport();
-  await page.locator(UNKEY).scrollIntoViewIfNeeded();
-  await expect.poll(() => uncovered(page, [UNKEY])).toEqual([UNKEY]);
-});
-
-test('phone width: a fresh window opens collapsed, Restore opens it and the choice is kept', async ({ page }) => {
+test('phone width: a fresh window opens collapsed and Restore opens it', async ({ page }) => {
   await open(page, 390, 844, { extensions: [CW] });
   const panel = page.locator('.local-extension-panel');
   await expect(panel).toHaveAttribute('data-local-extension-dock-mode', 'collapsed');
@@ -92,8 +85,47 @@ test('phone width: a fresh window opens collapsed, Restore opens it and the choi
 
   await page.getByRole('button', { name: 'Restore CW CONSOLE' }).click();
   await expect(panel).toHaveAttribute('data-local-extension-dock-mode', 'floating');
-  await page.reload();
-  await expect(panel).toHaveAttribute('data-local-extension-dock-mode', 'floating');
   await page.waitForTimeout(300);
   await expect(panel).toHaveAttribute('data-local-extension-dock-mode', 'floating');
 });
+
+for (const version of [1, 2] as const) {
+  test(`a stored v${version} mode without a position is not a saved place`, async ({ page }) => {
+    await open(page, 390, 844, {
+      extensions: [CW], layout: { version, extensions: { 'cw-console': { mode: 'floating' } } },
+    });
+    await expect(page.locator('.local-extension-panel'))
+      .toHaveAttribute('data-local-extension-dock-mode', 'collapsed');
+    expect(await uncovered(page, ['.ptt-fab'])).toEqual(['.ptt-fab']);
+  });
+}
+
+for (const [width, height] of [[1600, 900], [1280, 800]]) {
+  test(`meter-like page updates cost no layout work once a window is placed at ${width}x${height}`, async ({ page }) => {
+    await page.addInitScript(() => {
+      const counter = window as unknown as { buttonSearches: number };
+      counter.buttonSearches = 0;
+      const search = Document.prototype.querySelectorAll;
+      Document.prototype.querySelectorAll = function (this: Document, selector: string) {
+        if (selector.includes('data-rp-unkey')) counter.buttonSearches += 1;
+        return search.call(this, selector);
+      } as typeof search;
+    });
+    await open(page, width, height, { extensions: [CW] });
+    await expect.poll(() => uncovered(page, [PTT, UNKEY])).toEqual([PTT, UNKEY]);
+    await page.waitForTimeout(500);
+    const searches = await page.evaluate(async () => {
+      const counter = window as unknown as { buttonSearches: number };
+      const before = counter.buttonSearches;
+      const meter = document.body.appendChild(document.createElement('div'));
+      for (let frame = 0; frame < 30; frame += 1) {
+        meter.replaceChildren(document.createElement('span'));
+        await new Promise(requestAnimationFrame);
+      }
+      meter.remove();
+      return { before, during: counter.buttonSearches - before };
+    });
+    expect(searches.before).toBeGreaterThan(0);
+    expect(searches.during).toBe(0);
+  });
+}
