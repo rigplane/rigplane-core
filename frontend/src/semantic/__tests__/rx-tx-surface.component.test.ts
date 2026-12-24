@@ -17,6 +17,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import RxTxSurface from '../RxTxSurface.svelte';
 import { ManagedTxController } from '$lib/runtime/tx-controller/managed-controller';
 import { projectManagedTx } from '$lib/runtime/tx-controller/managed-state';
+import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import rxTxSurfaceSource from '../RxTxSurface.svelte?raw';
 import { topologyFixtures, withAudioOnlyScope, type TopologyFixtureId } from '../fixtures/topologies';
 import type { DisabledReason, RadioViewModel } from '../radio-view-model';
@@ -291,6 +292,48 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
         expect(s.state().textContent).not.toContain('TX');
       });
     } finally { setLocale(previous); }
+  });
+
+  // MOR-5777. `rejected` reaches the line only from a refused release; the
+  // sentence promises a repeat, so it needs the release to be still owed.
+  const refusedStop = {
+    phase: 'failed', intent: null, radioTx: 'unknown', txRisk: 'uncertain',
+    fault: 'rejected', lastOperation: 'force_receive', releaseRequired: true,
+  } as const;
+
+  it.each([
+    ['en-US', 'The radio did not accept the command to stop transmitting. RigPlane keeps sending it.'],
+    ['ru-RU', 'Радио не приняло команду закончить передачу. RigPlane повторяет её.'],
+    ['ja-JP', '無線機が送信終了のコマンドを受け付けませんでした。RigPlaneが送り直しています。'],
+  ] as const)('a refused stop that is being repeated reads as its sentence in %s', (locale, message) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      withSurface(topologyFixtures['1/single'], snap(refusedStop), () => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.dataset.fault).toBe('rejected');
+      });
+    } finally { setLocale(previous); }
+  });
+
+  it.each([
+    ['a refused PTT start', { lastOperation: 'ptt_on' }],
+    ['a refused TX LOCK start', { lastOperation: 'transmit_on' }],
+    ['a release that is no longer repeated', { releaseRequired: false }],
+    ['a server that does not say what was sent', { lastOperation: null }],
+  ] as const)('%s never gets the sentence of a repeated stop', (_name, change) => {
+    expect(faultMessage(snap({ ...refusedStop, ...change })))
+      .toBe(t('core.rxTx.fault.code', { code: 'rejected' }));
+  });
+
+  it('the server document of a refused stop carries what the sentence needs', () => {
+    const tx = new ManagedAppTxHarness();
+    tx.emitServerSnapshot({
+      observedPtt: 'on', releaseRequired: true, lastError: 'rejected',
+      lastActuation: { operation: 'force_receive', result: 'rejected', attemptId: 'a1' },
+    });
+    expect(faultMessage(tx.controller.snapshot())).toBe(t('core.rxTx.fault.releaseRefused'));
   });
 
   it('the accepted-but-silent notice is likewise never a refusal and never key-blocking', () => {
