@@ -288,7 +288,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../semantic/MemoryChannelTable.svelte": notTx("Memory browser and ordinary frequency/mode recall; the edit/delete row actions edit the browser-local catalogue only, and the row Clear — on stored and unreadable rows alike — asks once before clearing the listed radio channel — none of this keys the transmitter.", 6),
   "../../semantic/MemoryCsvButtons.svelte": notTx("Opens the CSV import and export dialogs of the memory list; sends no radio command.", 2),
   "../../semantic/MemoryCsvExportDialog.svelte": notTx("Saves the listed channels to a file; sends no radio command.", 3),
-  "../../semantic/MemoryCsvImportDialog.svelte": notTx("Reads a file into the browser-local catalogue; sends no radio command.", 5),
+  "../../semantic/MemoryCsvImportDialog.svelte": notTx("Reads a file into the browser-local catalogue; sends no radio command.", 6),
   "../../semantic/MemoryEditDialog.svelte": notTx("Edits a stored memory channel; does not key the transmitter.", 3),
   "../../semantic/MemoryNumberGrid.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 2),
   "../../semantic/MemoryReturn.svelte": notTx("Returns the radio from memory to VFO mode; does not key TX.", 1),
