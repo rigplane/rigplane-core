@@ -64,6 +64,7 @@ export interface ServerStatePublic {
   memoryChannel?: number | null;
   memoryChannelName?: string | null;
   lastCommandedSource?: string | null;
+  lastRecalledGroup?: number | null;
   lastRecalledChannel?: number | null;
   yaesu?: {
     [k: string]: number | null;
