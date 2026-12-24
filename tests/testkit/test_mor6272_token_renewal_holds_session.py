@@ -88,6 +88,8 @@ async def held_radio(
         password="testpass",
         profile=resolve_radio_profile(model="IC-7610"),
         auto_reconnect=True,
+        # A timed-out read must count as lost, not be answered from the cache.
+        cache_ttl_s={"freq": 0.0},
     )
     connect = asyncio.create_task(radio.connect())
     try:
