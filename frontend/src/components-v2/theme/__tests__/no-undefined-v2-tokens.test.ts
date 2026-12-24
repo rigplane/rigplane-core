@@ -63,6 +63,9 @@ function readNames(source: string): string[] {
 // directive, or a scoped declaration inside a component <style> block.
 const defined = new Set(declaredNames(readFileSync(TOKENS_CSS, 'utf8')));
 
+// Known limit: a name counts as defined when ANY component declares it, so a
+// name declared in one component but only read in another still passes.
+
 const files = [...walk(SRC)].filter((f) => f !== SELF);
 const sources = new Map(files.map((f) => [f, readFileSync(f, 'utf8')]));
 

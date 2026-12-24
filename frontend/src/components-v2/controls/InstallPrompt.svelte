@@ -82,8 +82,8 @@
   }
 
   .install-btn {
-    background: var(--v2-accent-cyan);
-    color: var(--v2-bg-panel);
+    background: #00bcd4;
+    color: #1a1a2e;
     border: none;
     border-radius: 4px;
     padding: 4px 14px;

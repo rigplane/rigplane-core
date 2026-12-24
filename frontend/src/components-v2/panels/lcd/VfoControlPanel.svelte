@@ -137,7 +137,7 @@
   .lcd-btn:active,
   .lcd-btn.active {
     color: inherit;
-    border-color: var(--v2-accent-cyan);
+    border-color: var(--v2-border);
   }
   /* MOR-2729: the BK key's width comes from the hidden sizer above —
      every possible text stacked in one grid cell, so the layout never

@@ -1236,7 +1236,7 @@
   .standard-bottom-dock { min-height: 48px; }
   .standard-panel-owner.cross-drop-target,
   .standard-bottom-dock.cross-drop-target {
-    outline: 2px solid var(--v2-accent-cyan);
+    outline: 2px solid #4af;
     outline-offset: -2px;
   }
   .standard-panel-owner :global(.semantic-control-panel),
@@ -1277,13 +1277,13 @@
   .standard-tx-disclosure:hover,
   .standard-tx-settings-trigger[aria-expanded='true'],
   .standard-tx-disclosure[aria-expanded='true'] {
-    border-color: var(--v2-accent-cyan); color: var(--v2-accent-cyan);
+    border-color: #4af; color: #4af;
   }
   .standard-tx-settings-popover {
     position: fixed; z-index: 1200; box-sizing: border-box;
     display: flex; flex-direction: column; gap: 8px;
     width: min(360px, calc(100vw - 16px)); padding: 10px; overflow: auto;
-    border: 1px solid var(--v2-accent-cyan); border-radius: 4px;
+    border: 1px solid #4af; border-radius: 4px;
     background: var(--v2-bg-panel, #111820); box-shadow: 0 10px 28px rgba(0,0,0,.55);
   }
   .standard-tx-scalar-seat { min-width: 0; }
