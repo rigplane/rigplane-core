@@ -67,16 +67,16 @@
 
 <div class="ws-io" data-testid="workspace-import-export">
   <div class="ws-io-actions">
-    <UiButton testid="workspace-export-button" onclick={handleExport}>
+    <UiButton testid="workspace-export-button" title={t('core.settings.workspace.exportHint')} onclick={handleExport}>
       {#snippet children()}{t('core.settings.workspace.exportButton')}{/snippet}
     </UiButton>
   </div>
 
   <div class="ws-io-row">
-    <span class="ws-io-title">{t('core.settings.workspace.importFileLabel')}</span>
+    <span class="ws-io-title" title={t('core.settings.workspace.importFileHint')}>{t('core.settings.workspace.importFileLabel')}</span>
     <div class="ws-io-control">
       <div class="ws-io-file-row">
-        <UiButton testid="workspace-import-file-button" onclick={() => fileInput?.click()}>
+        <UiButton testid="workspace-import-file-button" title={t('core.settings.workspace.importFileHint')} onclick={() => fileInput?.click()}>
           {#snippet children()}{t('core.settings.workspace.importFileButton')}{/snippet}
         </UiButton>
         {#if fileName !== ''}

@@ -154,19 +154,19 @@
 
 {#if canList}
   {#if bare}
-    <!-- MOR-6325 bare: the dialog card carries the heading, so the hint comes
-         first and the select spans the full row width below it (build point 2).
+    <!-- MOR-6325 bare: the dialog card carries the heading, so the select spans
+         the full row width; its explanation is its tooltip (MOR-6159).
          The select keeps its native popup and its keyed options, but looks
          like the other selects: the same UiSelect field values and chevron. -->
     <div class="tx-input-device is-bare" role="group" aria-label={labelText}
       data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
-      <p class="tx-input-device-lead">{t('core.txMic.inputDevice.help')}</p>
       <div class="tx-input-device-field">
         <div class="tx-input-device-control">
           <select
             class="ui-focus-ring"
             data-testid="tx-input-device-select"
             aria-label={labelText}
+            title={t('core.txMic.inputDevice.help')}
             value={choice?.deviceId ?? ''}
             onchange={choose}
           >
@@ -200,6 +200,7 @@
             type="button"
             class="tx-input-device-names"
             data-testid="tx-input-device-show-names"
+            title={t('core.txMic.inputDevice.showNames.hint')}
             onclick={showNames}
           >{t('core.txMic.inputDevice.showNames')}</button>
         {/if}
@@ -273,24 +274,15 @@
     letter-spacing: 0.08em;
     color: var(--v2-text-dim);
   }
-  /* MOR-6325 bare: rows of the dialog card. The hint comes first, the
-     select spans the full row width below it (build point 2). The select
-     looks like the other selects: the same UiSelect field values, chevron
-     and shared .ui-focus-ring frame. The phone sheet keeps the default below. */
+  /* MOR-6325 bare: rows of the dialog card. The select spans the full
+     row width and looks like the other selects: the same UiSelect field
+     values, chevron and shared .ui-focus-ring frame. The phone sheet keeps the default below. */
   .tx-input-device.is-bare {
     margin: 0;
     padding: 0;
     border: 0;
     color: var(--ui-text);
     font-size: 14px;
-  }
-  .tx-input-device.is-bare .tx-input-device-lead {
-    margin: 0;
-    padding: 13px 18px;
-    border-top: 1px solid var(--ui-line);
-    color: var(--ui-text-soft);
-    font-size: 13px;
-    line-height: 1.4;
   }
   .tx-input-device.is-bare .tx-input-device-field {
     display: flex;

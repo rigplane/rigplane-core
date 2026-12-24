@@ -132,7 +132,7 @@
       {/if}
       <div class="ws-notice-actions">
         {#if notice.kind === 'forward-read-only'}
-          <UiButton testid="workspace-override-reset" onclick={handleReset}>
+          <UiButton testid="workspace-override-reset" title={t('core.settings.workspace.resetHint')} onclick={handleReset}>
             {#snippet children()}{t('core.settings.workspace.overrideButton')}{/snippet}
           </UiButton>
         {/if}
@@ -144,10 +144,11 @@
   {/if}
 
   <div class="ws-row">
-    <span class="ws-row-title">{t('core.settings.workspace.layoutLabel')}</span>
+    <span class="ws-row-title" title={t('core.settings.workspace.layoutHint')}>{t('core.settings.workspace.layoutLabel')}</span>
     <div class="ws-control">
       <UiSelect
         ariaLabel={t('core.settings.workspace.layoutLabel')}
+        title={t('core.settings.workspace.layoutHint')}
         options={layoutOptions}
         value={workspace.layout}
         testid="workspace-layout-select"
@@ -158,10 +159,11 @@
 
   {#if declared}
     <div class="ws-row">
-      <span class="ws-row-title">{t('core.settings.workspace.designLanguageLabel')}</span>
+      <span class="ws-row-title" title={t('core.settings.workspace.designLanguageHint')}>{t('core.settings.workspace.designLanguageLabel')}</span>
       <div class="ws-control">
         <UiSelect
           ariaLabel={t('core.settings.workspace.designLanguageLabel')}
+          title={t('core.settings.workspace.designLanguageHint')}
           options={languageOptions}
           value={language}
           testid="workspace-language-select"
@@ -172,10 +174,11 @@
   {/if}
 
   <div class="ws-row">
-    <span class="ws-row-title">{t('core.settings.workspace.themeLabel')}</span>
+    <span class="ws-row-title" title={t('core.settings.workspace.themeHint')}>{t('core.settings.workspace.themeLabel')}</span>
     <div class="ws-control">
       <UiSelect
         ariaLabel={t('core.settings.workspace.themeLabel')}
+        title={t('core.settings.workspace.themeHint')}
         options={themeOptions}
         value={workspace.theme}
         testid="workspace-theme-select"
@@ -185,7 +188,7 @@
   </div>
 
   <div class="ws-actions">
-    <UiButton testid="workspace-reset-button" onclick={handleReset}>
+    <UiButton testid="workspace-reset-button" title={t('core.settings.workspace.resetHint')} onclick={handleReset}>
       {#snippet children()}{t('core.settings.workspace.resetButton')}{/snippet}
     </UiButton>
     {#if previous}
@@ -193,7 +196,6 @@
         {#snippet children()}{t('core.settings.workspace.undoButton')}{/snippet}
       </UiButton>
     {/if}
-    <p class="ws-hint">{t('core.settings.workspace.resetHint')}</p>
   </div>
 </div>
 
@@ -231,10 +233,6 @@
     padding: 13px 18px;
     border-top: 1px solid var(--ui-line);
   }
-  .ws-actions .ws-hint {
-    flex-basis: 100%;
-    margin: 0;
-  }
   .ws-notice {
     margin: 13px 18px 0;
     border: 1px solid var(--ui-danger);
@@ -255,12 +253,6 @@
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
-  }
-  .ws-hint {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--ui-text-soft);
   }
 
   @container settings-page (max-width: 600px) {

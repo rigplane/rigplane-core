@@ -236,6 +236,21 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     unmount(component);
   });
 
+  it('explains its rows and the reset with tooltips, not paragraphs (MOR-6159)', () => {
+    const { target, component } = setup();
+    const catalog = enUS as Record<string, string>;
+    for (const [testid, key] of [
+      ['workspace-layout-select', 'layoutHint'], ['workspace-language-select', 'designLanguageHint'],
+      ['workspace-theme-select', 'themeHint'], ['workspace-reset-button', 'resetHint'],
+    ]) {
+      const text = catalog[`core.settings.workspace.${key}`];
+      expect(text, key).toBeTypeOf('string');
+      expect(target.querySelector<HTMLElement>(`[data-testid="${testid}"]`)?.title, testid).toBe(text);
+    }
+    expect(target.querySelector('p')).toBeNull();
+    unmount(component);
+  });
+
   it('catalog source ships every key the component reads', () => {
     const required = [
       'core.settings.workspace.layoutLabel', 'core.settings.workspace.designLanguageLabel',

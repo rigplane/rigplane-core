@@ -130,15 +130,14 @@ describe('LanguageSelector', () => {
     // en-US active by default — string comes from the catalog so we
     // verify it tracks the bundled English source.
     expect(sel.getAttribute('aria-label')).toBe('Choose language');
-    expect(sel.getAttribute('title')).toBe('Choose language');
+    expect(sel.getAttribute('title')).toContain('Selecting a language');
     unmount(component);
   });
 
-  it('renders a hint paragraph for screen readers / sighted users', () => {
+  it('keeps the explanation out of the card: tooltip only (MOR-6159)', () => {
     const { target, component } = setup();
-    const hint = target.querySelector('[data-testid="language-hint"]');
-    expect(hint).not.toBeNull();
-    expect(hint!.textContent).toContain('Selecting a language');
+    expect(target.querySelector('p')).toBeNull();
+    expect(target.textContent).not.toContain('Selecting a language');
     unmount(component);
   });
 

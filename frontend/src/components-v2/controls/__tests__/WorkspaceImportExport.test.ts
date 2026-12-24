@@ -160,6 +160,7 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
 
   it('catalog source ships every key the component reads', () => {
     const required = [
+      'core.settings.workspace.exportHint', 'core.settings.workspace.importFileHint',
       'core.settings.workspace.exportButton', 'core.settings.workspace.importFileLabel',
       'core.settings.workspace.importPasteLabel', 'core.settings.workspace.importButton',
       'core.settings.workspace.importRejectedTitle',

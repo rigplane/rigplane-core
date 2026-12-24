@@ -1,7 +1,7 @@
 /**
  * MOR-6325 — the desktop Settings dialog rebuilt like the program's Settings
  * window: a section menu on the left, one page at a time, cards with a
- * heading, rows of title + hint + control.
+ * heading, rows of title + control; explanations are tooltips (MOR-6159).
  *
  * RED first: `DesktopSettingsDialog.svelte` does not exist yet, so every
  * test below fails. The dialog mounts the REAL preference controls (the same
@@ -204,7 +204,7 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     );
   });
 
-  it('the Transmit page: mic choices with the help below, the TX device select with its names', async () => {
+  it('the Transmit page: mic choices and the TX device select, explained by tooltips', async () => {
     open();
 
     await vi.waitFor(() => {
@@ -219,7 +219,17 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     const mic = target.querySelector('[data-testid="tx-mic-processing"]');
     expect(mic?.querySelector('[data-testid="tx-mic-processing-raw"]')).not.toBeNull();
     expect(mic?.querySelector('[data-testid="tx-mic-processing-browser"]')).not.toBeNull();
-    expect(mic?.textContent).toContain('Raw sends the microphone as it is');
+    // MOR-6159: each choice explains itself on hover and on the focused input;
+    // no explanation paragraph stands in the card.
+    for (const [option, text] of [
+      ['raw', 'Sends the microphone as it is'],
+      ['browser', 'Can help with a noisy room'],
+    ]) {
+      const input = mic!.querySelector<HTMLInputElement>(`[data-testid="tx-mic-processing-${option}"]`)!;
+      expect(input.title).toContain(text);
+      expect(input.closest('label')?.title).toBe(input.title);
+    }
+    expect(target.querySelectorAll('[data-testid="settings-page-transmit"] p')).toHaveLength(0);
     // The card heading does not repeat the row: one visible heading per card.
     const micHeadings = [...target.querySelectorAll('.st-card-title, .sp-card-title')].filter(
       (heading) => heading.textContent?.trim() === 'Microphone processing',
@@ -234,18 +244,23 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     expect([...select.options].map((option) => option.textContent)).toContain(
       'CABLE Output (VB-Audio Virtual Cable)',
     );
-    // The levels hint sits below the TX input card.
-    expect(target.textContent).toContain('Transmit levels (RF power, mic gain) stay in the TX panel.');
+    expect(select.title).toContain('choose the virtual audio cable');
+    // Where the levels are: a tooltip of the Transmit section key and title.
+    const levels = 'RF power and mic gain are in the TX panel.';
+    expect(menuButtons()[0].title).toBe(levels);
+    expect(target.querySelector<HTMLElement>('.st-page-title')?.title).toBe(levels);
+    expect(target.textContent).not.toContain(levels);
   });
 
   it('the Appearance page: language, workspace rows, file button and folded 3D detail', async () => {
     open({ initialSection: 'appearance' });
 
-    // Language: the hint and the control under the heading, no repeated row.
+    // Language: the control under the heading, explained by its tooltip.
     const language = target.querySelector('[data-testid="language-selector"]')!;
     expect(language.querySelector('[data-testid="language-select"]')).not.toBeNull();
-    expect(language.querySelector('[data-testid="language-hint"]')).not.toBeNull();
-    expect(language.textContent).toContain('Selecting a language updates the UI immediately');
+    expect(language.querySelector<HTMLSelectElement>('[data-testid="language-select"]')?.title)
+      .toContain('Selecting a language updates the UI immediately');
+    expect(target.querySelectorAll('[data-testid="settings-page-appearance"] p')).toHaveLength(0);
 
     // Workspace rows.
     expect(target.querySelector('[data-testid="workspace-layout-select"]')).not.toBeNull();

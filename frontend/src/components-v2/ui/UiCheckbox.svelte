@@ -50,6 +50,7 @@
     <input
       {id}
       type="checkbox"
+      {title}
       data-testid={testid}
       aria-describedby={describedby}
       bind:checked
