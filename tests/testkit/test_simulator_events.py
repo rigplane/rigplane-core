@@ -221,6 +221,67 @@ async def test_keepalive_silence_shorter_than_watchdog_keeps_session(
             await radio.disconnect()
 
 
+@pytest.mark.timeout(30)
+async def test_recovery_without_auto_reconnect_gives_up_on_a_busy_radio(
+    sim: MockIcomRadio,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6378: with no reconnect loop, three busy refusals end the session.
+
+    The data-path recovery logs in afresh three times. Each refusal, the last
+    one included, is followed by one busy cooldown; then the radio is given up
+    although it is still busy.
+    """
+    radio = _client(sim, auto_reconnect=False)
+    clock = VirtualClock()
+    waits: list[float] = []
+    cooldown = _control_phase.ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
+    with fast_connect():
+        await radio.connect()
+        try:
+            logins_before = sim.login_count
+            real_sleep = asyncio.sleep
+
+            async def paced_sleep(delay: float) -> None:
+                if delay == cooldown:
+                    waits.append(delay)
+                    await clock.sleep(delay)
+                else:
+                    await real_sleep(delay)
+
+            # Only the simulator's busy window and the busy cooldown use
+            # virtual time, and only a cooldown moves it. The reboot sends no
+            # power-off notice: its 0.02 s window is timed on the same clock,
+            # so it would never end and the simulator would ignore every login.
+            clock.scope_to(monkeypatch, simulator)
+            monkeypatch.setattr(simulator, "asyncio", asyncio)
+            for module in (_control_phase, session_lifecycle):
+                clock.scope_to(monkeypatch, module)
+                monkeypatch.setattr(module, "time", time)
+                monkeypatch.setattr(module.asyncio, "sleep", paced_sleep)
+
+            sim.reboot(at=0.1, down_for=0.0, busy_for=1000.0)
+
+            def given_up() -> bool:
+                # The recovery also passes DISCONNECTED before its first login.
+                state = radio.conn_state
+                return bool(waits) and state is RadioConnectionState.DISCONNECTED
+
+            await await_until(
+                given_up,
+                timeout=20.0,
+                interval=0.02,
+                description="the recovery giving up",
+            )
+            assert waits == [cooldown] * 3
+            assert sim.busy_rejects == 3
+            assert sim.login_count - logins_before == 3
+            assert clock() < sim._busy_until
+            assert not radio.connected
+        finally:
+            await radio.disconnect()
+
+
 async def test_keepalive_silence_longer_than_watchdog_fires_link_down() -> None:
     """Silence longer than the watchdog trips it and the client recovers.
 
