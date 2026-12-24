@@ -25,6 +25,8 @@ export interface ManagedTxDependencies {
    * check `sendCommand` applies to a hold, wired in browser-dependencies to
    * stay inert while the control session is down. Absent in unit fakes. */
   isLiveRadioAvailable?: () => boolean;
+  /** A stop the page asked for did not go through; the page shows one notice. */
+  onStopFailed?(error?: unknown): void;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
   /** Browser-only presentation clock; never a TX or transport authority. */
@@ -57,6 +59,7 @@ export class ManagedTxController {
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
   #submitInFlight = false;
+  #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
   #offAuthorityChanged: () => void;
@@ -127,7 +130,8 @@ export class ManagedTxController {
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
     // The release of a stop press repeats a stop that is not confirmed yet.
-    if (this.#stopPress && this.#latchStopUnconfirmed) void this.forceOff();
+    // The repeat is silent: the press already reported (MOR-6352).
+    if (this.#stopPress && this.#latchStopUnconfirmed) void this.forceOff({ repeat: true });
     ++this.#generation;
     this.#flow = 'idle';
     this.#stopPress = false;
@@ -147,7 +151,8 @@ export class ManagedTxController {
   transmitOn(): void {
     if (this.#stopPress) {
       this.#stopPress = false;
-      if (this.#hasOwnLatch()) void this.forceOff();
+      // The repeat is silent: the press already reported (MOR-6352).
+      if (this.#hasOwnLatch()) void this.forceOff({ repeat: true });
       return;
     }
     if (this.#radioLinkDown() || !this.dependencies.snapshot().fresh) {
@@ -160,7 +165,7 @@ export class ManagedTxController {
     void this.#sendTransmitOn(generation);
   }
 
-  async forceOff(options: { automatic?: boolean } = {}): Promise<void> {
+  async forceOff(options: { automatic?: boolean; repeat?: boolean } = {}): Promise<void> {
     if (this.#forceOffInFlight !== null && this.#flow === 'idle' && !this.#hasOwnLatch()) {
       await this.#forceOffInFlight;
       if (!options.automatic) setTxError(false);
@@ -186,23 +191,32 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  async #forceOff(options: { automatic?: boolean }): Promise<void> {
-    if (this.#hasOwnLatch() && !options.automatic) this.#latchStopUnconfirmed = true;
+  async #forceOff(options: { automatic?: boolean; repeat?: boolean }): Promise<void> {
+    const automatic = options.automatic === true;
+    const repeat = options.repeat === true;
+    const ownTxActive = this.#flow !== 'idle' || this.#hasOwnLatch();
+    if (this.#hasOwnLatch() && !automatic) this.#latchStopUnconfirmed = true;
     const generation = ++this.#generation;
     const latch = this.#latchGeneration;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
+    let stopped = false;
+    let failure: unknown;
     try {
-      if (await this.dependencies.submit('force_off') === 'accepted' && latch === this.#latchGeneration) {
-        this.#latchStopUnconfirmed = false;
+      if (await this.dependencies.submit('force_off') === 'accepted') {
+        stopped = true;
+        if (latch === this.#latchGeneration) this.#latchStopUnconfirmed = false;
       }
     }
-    catch { this.dependencies.invalidate(); }
+    catch (error) { failure = error; this.dependencies.invalidate(); }
     finally {
-      if (!options.automatic) setTxError(false);
-      if (generation === this.#generation) this.#stopAudio({ automatic: options.automatic === true });
+      if (!automatic) setTxError(false);
+      if (generation === this.#generation) this.#stopAudio({ automatic });
       this.#publish();
+    }
+    if (!stopped && !repeat && !this.#disposed && (!automatic || ownTxActive)) {
+      this.dependencies.onStopFailed?.(failure);
     }
   }
 
@@ -270,6 +284,7 @@ export class ManagedTxController {
   }
 
   dispose(): void {
+    this.#disposed = true;
     ++this.#generation;
     this.#offAuthorityChanged();
     this.#offAudioDied();

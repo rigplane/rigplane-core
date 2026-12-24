@@ -535,6 +535,7 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
       const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]')!;
       expect(unkey).not.toBeNull();
+      expect(unkey.hasAttribute('data-rp-unkey')).toBe(true);
       unkey.click();
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     } finally {
@@ -1021,5 +1022,70 @@ describe('previous session waiting message (MOR-4884)', () => {
     flushSync();
     expect(document.querySelector('[data-testid="session-hold-status"]')).toBeNull();
     unmount(instance);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MOR-6352 — on a phone (430x932) the centred lamp/UNKEY/badge covers
+// the toast stack. The host publishes the lower edge of what is shown as
+// `--rp-global-tx-bottom`; Toast consumes it in `top` inside one narrow
+// `@media` rule. jsdom does no layout, so these rows assert the published
+// value per surface combination.
+// ---------------------------------------------------------------------------
+describe('MOR-6352 — the host publishes the top-centre stack lower edge for narrow toasts', () => {
+  const PROP = '--rp-global-tx-bottom';
+  const LAMP_EDGE = 'calc(var(--rp-chrome-top, 0px) + 24px)';
+  const UNKEY_EDGE = 'calc(var(--rp-chrome-top, 0px) + 64px)';
+  const FAULT_EDGE = 'calc(var(--rp-chrome-top, 0px) + 50px)';
+  const edge = () => (hostEl() as HTMLElement | null)?.style.getPropertyValue(PROP) ?? '';
+
+  it('publishes the lamp edge for lamp only', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'on' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).not.toBeNull();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+      expect(faultEl()).toBeNull();
+      expect(edge()).toBe(LAMP_EDGE);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('publishes the UNKEY edge for lamp plus UNKEY', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      txHarness.emitStale();
+      flushSync();
+      expect(txEl()).not.toBeNull();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).not.toBeNull();
+      expect(edge()).toBe(UNKEY_EDGE);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('publishes the fault edge for the fault badge with no lamp', () => {
+    const instance = mountAt(AppGlobalHost);
+    try {
+      emitTx({ observedPtt: 'off', lastError: 'release-not-confirmed' });
+      expect(txEl()).toBeNull();
+      expect(faultEl()?.getAttribute('data-fault')).toBe('release-not-confirmed');
+      expect(edge()).toBe(FAULT_EDGE);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('publishes nothing with nothing shown', () => {
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull();
+      expect(faultEl()).toBeNull();
+      expect(['', '0px']).toContain(edge());
+    } finally {
+      unmount(instance);
+    }
   });
 });

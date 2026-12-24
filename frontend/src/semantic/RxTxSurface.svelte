@@ -11,7 +11,7 @@
   colors. Idle receiving and unknown states do not reserve an indicator row.
 -->
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import '../components-v2/controls/control-button.css';
   import { t } from '$lib/i18n';
@@ -232,6 +232,7 @@
     <!-- Unkey is never gated (NEVER_GUARDED.unkey): no capability attribute,
          no `disabled`, no conditional rendering, no guard in the handler. -->
     <button
+      {...{ [UNKEY_ATTRIBUTE]: '' }}
       type="button" class="rx-tx-unkey v2-control-button v2-control-button--pill" data-testid="rx-tx-unkey"
       data-surface="hardware"
       aria-label="Unkey transmitter"

@@ -1027,6 +1027,32 @@ async def test_tx_sink_records_production_frames_until_the_session_ends(
         ctrl.close()
 
 
+@pytest.mark.realtime(reason="Uses the LAN simulator's loopback sockets")
+async def test_tx_sink_drops_audio_numbers_already_heard(
+    server: MockIcomRadio, client: _UdpClient
+) -> None:
+    """A stream that restarts its audio numbers loses the repeats, like on the
+    G7250 (MOR-6522); the wrap past 0xFFFF is no repeat, and a new
+    OpenClose(open) starts anew."""
+    radio_id = await _open_audio(client, server)
+    seq = 0
+
+    async def send(*inner: int) -> list[int]:
+        nonlocal seq
+        before = len(server.audio_tx_frames)
+        for number in inner:
+            seq += 1
+            client.send(_tx_audio(seq, number, bytes(64), radio_id), server.audio_port)
+        await _await_client_seq_value(server, seq)
+        return [frame.inner_seq for frame in server.audio_tx_frames[before:]]
+
+    assert await send(0, 1, 2) == [0, 1, 2]
+    assert await send(0, 1, 2, 3) == [3]
+    assert await send(0x7000, 0xE000, 0xFFFF, 0) == [0x7000, 0xE000, 0xFFFF, 0]
+    await _open_audio(client, server)
+    assert await send(0, 1) == [0, 1]
+
+
 # ---------------------------------------------------------------------------
 # TX sink capture: payload bytes and PTT state per frame (capture_tx_audio)
 # ---------------------------------------------------------------------------

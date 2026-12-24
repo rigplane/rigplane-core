@@ -253,6 +253,39 @@ def _raw_transaction_body_ends_transmission(payload: object) -> bool:
     return ends
 
 
+def _managed_force_off_body(payload: object) -> bool:
+    """True when the body is exactly one managed ``force_off`` command.
+
+    Any extra key, a missing operation, or another operation keeps
+    today's credential requirement — the handler answers those with
+    its own 400/403, and the gate must not admit them on a dead key.
+    """
+    return isinstance(payload, dict) and payload == {"operation": "force_off"}
+
+
+def _transmission_end_classifier(path: str) -> Callable[[object], bool] | None:
+    """Classifier proving a body only ends a transmission, chosen per path.
+
+    One shared choice for the remote credential gate and the local
+    dead-key fallback below, so the two never drift: the
+    managed-transmit command admits exactly ``{"operation":
+    "force_off"}``, single commands and batch steps classify with the
+    handler's own parsing, and raw transactions with the exact frame
+    the handler would send. Remote mode never peeks the
+    managed-transmit command (it passes that path through untouched).
+    Any other path has no exemption and keeps today's refusal.
+    """
+    if path == "/api/v1/managed-transmit/command":
+        return _managed_force_off_body
+    if path == "/api/v1/commands":
+        return _single_command_body_ends_transmission
+    if path == "/api/v1/commands/batch":
+        return _batch_body_all_transmission_end
+    if path == "/api/v1/civ/transaction":
+        return _raw_transaction_body_ends_transmission
+    return None
+
+
 def _batch_transaction_step_frame(raw_step: Any) -> bytes | None:
     """Frame a raw batch transaction step would send, or None when malformed.
 
@@ -400,23 +433,6 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
                 return "controller_tx_unsupported"
         return None
     return None
-
-
-async def _buffered_reader_for_transmission_end_frame(
-    headers: dict[str, str] | None,
-    reader: asyncio.StreamReader | None,
-) -> asyncio.StreamReader | None:
-    """Re-buffer the body when it is exactly a transmission-end frame.
-
-    Returns a fresh reader over the same bytes for the handler, or None
-    when the body does not build to a frame that ends a transmission —
-    missing, oversize, unreadable, or malformed — so the caller keeps
-    today's route refusal.
-    """
-    buffered, exempt = await _peek_http_body(
-        headers, reader, _raw_transaction_body_ends_transmission
-    )
-    return buffered if exempt else None
 
 
 # ---------------------------------------------------------------------------
@@ -1037,54 +1053,41 @@ async def dispatch_http_with_controller_gate(
             )
             return
         try:
-            if path == "/api/v1/civ/transaction":
-                # A raw transaction whose frame ends a transmission
-                # is exempt from the route refusal, matching the
-                # executor's capture exemption: the peek rebuilds
-                # the exact bytes the handler would send, so a
-                # malformed or non-exempt body keeps today's
-                # refusal below.
-                replacement = await _buffered_reader_for_transmission_end_frame(
-                    headers, reader
-                )
-                if replacement is not None:
-                    await _dispatch_http_routes(
-                        server, writer, method, path, headers, replacement, query
-                    )
-                    return
-                raise ControllerError("controller_local_required")
-            if path in ("/api/v1/commands", "/api/v1/commands/batch"):
-                # A typed transmission end passes the same way: the peek
-                # classifies the body with the handler's own parsing, so a
-                # malformed, oversize, unreadable, or keying body keeps
-                # today's credential requirement below.  A batch is exempt
-                # only when every step ends a transmission.  The peeked
-                # bytes are replayed downstream either way, so a request
-                # that goes on to present a credential is handled from the
-                # same bytes it sent.  Only POST is peeked — the only
-                # method these paths serve — so other methods keep
-                # today's credential-first refusal.  A failed peek hands
-                # downstream a spent reader, bounding the hold to one
-                # read timeout.
-                buffered: asyncio.StreamReader | None = None
-                exempt = False
-                if method == "POST":
-                    if path == "/api/v1/commands/batch":
-                        is_exempt: Callable[[object], bool] = (
-                            _batch_body_all_transmission_end
-                        )
-                    else:
-                        is_exempt = _single_command_body_ends_transmission
-                    buffered, exempt = await _peek_http_body(headers, reader, is_exempt)
+            # A body that only ends a transmission is exempt from the
+            # route refusal, matching the executor's capture exemption:
+            # the peek classifies with the handler's own parsing (the
+            # exact frame it would send for raw transactions).  On the
+            # raw path a malformed, oversize, unreadable, or keying body
+            # keeps today's refusal below.  On the two command paths the
+            # original reader goes on to the credential check instead, so
+            # a request presenting the live key is answered by the
+            # handler itself.  A batch is exempt only when every step
+            # ends a transmission.  The peeked bytes are replayed
+            # downstream either way, so a request that goes on to present
+            # a credential is handled from the same bytes it sent.  Only
+            # POST is peeked — the only method these paths serve, except
+            # the raw path which keeps its existing any-method peek — so
+            # other methods keep today's credential-first refusal.  A
+            # failed peek hands downstream a spent reader, bounding the
+            # hold to one read timeout.
+            classifier = _transmission_end_classifier(path)
+            if classifier is not None and (
+                method == "POST" or path == "/api/v1/civ/transaction"
+            ):
+                buffered, exempt = await _peek_http_body(headers, reader, classifier)
                 if exempt:
                     assert buffered is not None
                     await _dispatch_http_routes(
                         server, writer, method, path, headers, buffered, query
                     )
                     return
+                if path == "/api/v1/civ/transaction":
+                    raise ControllerError("controller_local_required")
                 if buffered is not None:
                     reader = buffered
-            elif path != "/api/v1/eibi/fetch" or method != "POST":
+            elif classifier is None and (
+                path != "/api/v1/eibi/fetch" or method != "POST"
+            ):
                 raise ControllerError("controller_local_required")
             ticket = controller.credential((headers or {}).get("x-rigplane-controller"))
             with controller.bind(ticket):
@@ -1103,10 +1106,23 @@ async def dispatch_http_with_controller_gate(
         return
     # Capture local HTTP currency too: a handoff cannot revive its delayed work.
     # A request naming a multi-client session acts as that session (MOR-3534).
+    # A refused key still ends a transmission (MOR-6352): a window whose
+    # session ended while another program transmits must stop RF exactly
+    # like a keyless request does, instead of answering 403.
     key = (headers or {}).get("x-rigplane-controller")
     try:
         ticket = controller.capture() if key is None else controller.credential(key)
     except ControllerError as exc:
+        if key is not None and method == "POST":
+            classifier = _transmission_end_classifier(path)
+            if classifier is not None:
+                buffered, exempt = await _peek_http_body(headers, reader, classifier)
+                if exempt:
+                    assert buffered is not None
+                    await _dispatch_http_routes(
+                        server, writer, method, path, headers, buffered, query
+                    )
+                    return
         await server._send_json(
             writer,
             exc.status,
