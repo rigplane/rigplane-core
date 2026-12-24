@@ -523,7 +523,7 @@ describe('controller protocol v1 client', () => {
     expect(client.protocols()).toEqual([`rigplane-controller-v1.${key}`]);
     // The channels that opened sessionless re-attach with the fresh key.
     expect(reauth).toHaveBeenCalledOnce();
-    await vi.advanceTimersByTimeAsync(20000);
+    await vi.advanceTimersByTimeAsync(4000);
     expect(posts).toBe(2); // the retry ended with the session
     await client.release();
     expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({

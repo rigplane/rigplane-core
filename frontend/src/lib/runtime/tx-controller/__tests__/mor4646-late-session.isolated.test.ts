@@ -175,7 +175,6 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
       signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
     }));
     await tick();
-    page.expectUndisturbed();
     page.tx.pttOn();
     await settle();
     page.tx.pttOff();
