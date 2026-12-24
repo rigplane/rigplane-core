@@ -1182,8 +1182,8 @@ function resetForProviderGeneration(generation: number): void {
   _acceptedProviderGeneration = null;
   _expectedProviderGeneration = generation;
   // MOR-6363: a reconnect attempt for a radio that is away anyway keeps the
-  // view until the new generation is described. No command leaves meanwhile:
-  // `sendCommand` and the transmit gate refuse by the same liveness.
+  // view until the new generation is described. The command and transmit gates
+  // read the connection facts, which an emptied view would not reset either.
   const shown = getRadioState()?.providerGeneration;
   if (shown === undefined || isLiveRadioAvailable()) clearRadioView();
   else keepView(shown);
