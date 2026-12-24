@@ -345,6 +345,56 @@ async def running_radio(
                 await sim.stop()
 
 
+@pytest.mark.timeout(60)
+async def test_restart_connects_as_soon_as_the_radio_answers_discovery(
+    running_radio: _RunningRadio, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6463: a restart waits for the radio, not for a busy cooldown.
+
+    After a clean disconnect the radio ignores control discovery for longer
+    than one whole discovery (10 s), then answers. No login was refused, so
+    the next discovery must follow at once: the client is connected well
+    before the 40 s at which a 30 s cooldown would let it ask again.
+    """
+    run = running_radio
+    stop = asyncio.create_task(run.radio.disconnect())
+    await run.clock.elapse(5.0)
+    assert stop.done()
+    stop.result()
+    assert not run.sim.session_held
+    logins = run.sim.login_count
+
+    run.sim.reboot(at=0.0, down_for=12.0, busy_for=0.0)
+    await run.clock.elapse(0.0)
+    caplog.clear()
+    restarted = IcomRadio(
+        "127.0.0.1",
+        port=run.sim.control_port,
+        username="testuser",
+        password="testpass",
+        profile=resolve_radio_profile(model="IC-7610"),
+    )
+    connect = asyncio.create_task(restarted.connect())
+    try:
+        with caplog.at_level("WARNING", logger="rigplane.runtime.session_lifecycle"):
+            await run.clock.elapse(30.0)
+        assert connect.done(), "still not connected 18 s after the radio answers"
+        connect.result()
+        assert run.sim.login_count == logins + 1
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "rigplane.runtime.session_lifecycle"
+        ] == ["discovery attempt 1/9 got no answer"]
+    finally:
+        if not connect.done():
+            connect.cancel()
+            await run.clock.elapse(10.0)
+        close = asyncio.create_task(restarted.disconnect())
+        await run.clock.elapse(10.0)
+        assert close.done()
+
+
 async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_reconnect(
     running_radio: _RunningRadio,
 ) -> None:
