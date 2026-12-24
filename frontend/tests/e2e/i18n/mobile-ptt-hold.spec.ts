@@ -524,3 +524,146 @@ test('MOR-6372: space on the focused PTT ends the own latch with failed reads', 
   await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
   await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
 });
+
+// ── MOR-6429: a double tap in phone landscape locks without losing the key ──
+// The landscape PTT used to unmount on latch, so the second tap's lift
+// clicked the UNKEY that slid into its place (`transmit_on`, then
+// `force_off` 30–150 ms later). Now the key stays mounted and reads
+// TX LOCK like the portrait FAB. Real CDP touch input throughout — a
+// synthetic click would never reproduce the lift-miss. On the old markup
+// this fails three ways: TX LOCK never renders (the key is gone), the
+// finger is over UNKEY at lift, and the lift sends `force_off`.
+const LANDSCAPE_SMALL = { width: 667, height: 375 };
+
+async function boxOf(page: Page, selector: string) {
+  const box = await page.locator(selector).boundingBox();
+  expect(box, `${selector} has no box`).not.toBeNull();
+  return box!;
+}
+
+/** Double-taps the landscape PTT with real touch and latches; the finger is down when it returns. */
+async function latchLandscapeHold(page: Page, firstHoldMs: number, gapMs: number) {
+  const box = await boxOf(page, '.m-ls-ptt');
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+  await page.waitForTimeout(firstHoldMs);
+  const heldPtt = await boxOf(page, '.m-ls-ptt');
+  const heldUnkey = await boxOf(page, '.m-ls-unkey');
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.waitForTimeout(gapMs);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+  return { cdp, x, y, heldPtt, heldUnkey };
+}
+
+async function fingerOnPtt(page: Page, x: number, y: number) {
+  return page.evaluate(([px, py]: [number, number]) => {
+    const el = document.elementFromPoint(px, py);
+    return el?.closest?.('button.m-ls-ptt') != null;
+  }, [x, y]);
+}
+
+for (const viewport of [LANDSCAPE, LANDSCAPE_SMALL]) {
+  for (const secondHoldMs of [170, 250]) {
+    test(`MOR-6429: landscape ${viewport.width}x${viewport.height} double tap with a ${secondHoldMs} ms second hold locks and the lift stays on PTT`, async ({ page }) => {
+      const commands = await prepare(page);
+      await open(page, viewport);
+      const label = `${viewport.width}x${viewport.height}/${secondHoldMs}ms`;
+      const idlePtt = await boxOf(page, '.m-ls-ptt');
+      const idleUnkey = await boxOf(page, '.m-ls-unkey');
+
+      const hold = await latchLandscapeHold(page, 120, 60);
+      try {
+        // The second tap is still down: the station has answered
+        // transmit_on and reports the locked state, and the key reads
+        // TX LOCK without moving.
+        await page.waitForTimeout(secondHoldMs);
+        await expect.poll(() => commands, { timeout: 5_000 }).toContain('transmit_on');
+        await expect(page.locator('.m-ls-ptt'), `${label}: the locked key left the bar while the finger is down`).toHaveText(/TX LOCK/, { timeout: 5_000 });
+
+        const lockedPtt = await boxOf(page, '.m-ls-ptt');
+        const lockedUnkey = await boxOf(page, '.m-ls-unkey');
+        expect(hold.heldPtt, `${label}: the PTT box moved between idle and held`).toEqual(idlePtt);
+        expect(hold.heldUnkey, `${label}: the UNKEY box moved between idle and held`).toEqual(idleUnkey);
+        expect(lockedPtt, `${label}: the PTT box moved between idle and locked`).toEqual(idlePtt);
+        expect(lockedUnkey, `${label}: the UNKEY box moved between idle and locked`).toEqual(idleUnkey);
+        expect(await fingerOnPtt(page, hold.x, hold.y), `${label}: the finger is over UNKEY at lift, not PTT`).toBe(true);
+
+        await hold.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      } finally {
+        await hold.cdp.detach();
+      }
+      await settle(page);
+
+      expect(commands.filter((command) => command === 'transmit_on'), `${label}: expected exactly one transmit_on in [${commands.join(',')}]`).toHaveLength(1);
+      expect(commands, `${label}: a force_off followed the lift in [${commands.join(',')}]`).not.toContain('force_off');
+      expect(commands.intent()).toBe('transmit');
+    });
+  }
+}
+
+test('MOR-6429: one tap on TX LOCK ends the locked landscape transmission with exactly one force_off', async ({ page }) => {
+  const commands = await prepare(page);
+  await open(page, LANDSCAPE);
+  const hold = await latchLandscapeHold(page, 120, 60);
+  await page.waitForTimeout(170);
+  await expect(page.locator('.m-ls-ptt')).toHaveText(/TX LOCK/, { timeout: 5_000 });
+  await hold.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await hold.cdp.detach();
+  await expect.poll(() => commands.intent()).toBe('transmit');
+
+  const before = commands.filter((command) => command === 'force_off').length;
+  await page.touchscreen.tap(hold.x, hold.y);
+  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(before + 1);
+  await expect.poll(() => commands.intent()).toBe('rx');
+});
+
+test('MOR-6429: one tap on UNKEY ends the locked landscape transmission with exactly one force_off', async ({ page }) => {
+  const commands = await prepare(page);
+  await open(page, LANDSCAPE);
+  const hold = await latchLandscapeHold(page, 120, 60);
+  await page.waitForTimeout(170);
+  await expect(page.locator('.m-ls-ptt')).toHaveText(/TX LOCK/, { timeout: 5_000 });
+  await hold.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await hold.cdp.detach();
+  await expect.poll(() => commands.intent()).toBe('transmit');
+
+  const unkey = await boxOf(page, '.m-ls-unkey');
+  await page.touchscreen.tap(unkey.x + unkey.width / 2, unkey.y + unkey.height / 2);
+  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(1);
+  await expect.poll(() => commands.intent()).toBe('rx');
+  expect(commands.filter((command) => command === 'transmit_on')).toHaveLength(1);
+});
+
+// MOR-6429, second step: every locked label fits the fixed 52×44 key
+// without clipping. The fake server only yields the on-air claim while
+// latched (TX LOCK, latched for real above); TX… LOCK and KEYING… are
+// checked in the same box and locked styles by swapping the key's text,
+// which is all the shared rule changes between the three.
+test('MOR-6429: the locked landscape key never clips TX LOCK, TX… LOCK or KEYING…', async ({ page }) => {
+  const commands = await prepare(page);
+  await open(page, LANDSCAPE);
+  const hold = await latchLandscapeHold(page, 120, 60);
+  await page.waitForTimeout(250);
+  await expect(page.locator('.m-ls-ptt')).toHaveText(/TX LOCK/, { timeout: 5_000 });
+  await hold.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await hold.cdp.detach();
+  await expect.poll(() => commands.intent()).toBe('transmit');
+
+  for (const label of ['TX LOCK', 'TX… LOCK', 'KEYING…']) {
+    const box = await page.evaluate((text: string) => {
+      const key = document.querySelector<HTMLElement>('.m-ls-ptt')!;
+      key.textContent = text;
+      void key.offsetWidth;
+      return {
+        scrollWidth: key.scrollWidth,
+        clientWidth: key.clientWidth,
+        scrollHeight: key.scrollHeight,
+        clientHeight: key.clientHeight,
+      };
+    }, label);
+    expect(box.scrollWidth, `${label} clips horizontally`).toBeLessThanOrEqual(box.clientWidth);
+    expect(box.scrollHeight, `${label} clips vertically`).toBeLessThanOrEqual(box.clientHeight);
+  }
+});

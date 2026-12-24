@@ -45,6 +45,7 @@
   import MobileChipBar from './mobile-chip-bar.svelte';
   import EssentialsPanel from '../panels/EssentialsPanel.svelte';
   import PttFab from '../controls/PttFab.svelte';
+  import { pttKeyLabel } from '../controls/ptt-key-label';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
   import { ValueControl } from '../controls/value-control';
   import { rfPowerDisplay, validRfPowerScale } from '../../primitives/scalar/value-control-core';
@@ -508,8 +509,9 @@
 
   let owned = $derived(txState.intent === 'momentary');
   // MOR-5457: a retained (stale) claim carries no intent; a stale snapshot
-  // from any other source must not read as latched either — it would hide
-  // the landscape PTT and route a new press to force-off.
+  // from any other source must not read as latched either — MOR-6429 keeps
+  // the landscape PTT mounted while locked, so a stale latch would read
+  // TX LOCK and route a new press to force-off instead of keying.
   let latched = $derived(txState.fresh && txState.intent === 'latched');
   // The server projection is the only displayed RF truth; stale never means RX.
   let managedTxRf: 'on' | 'off' | 'unknown' = $derived(
@@ -849,21 +851,32 @@
           title="Unkey transmitter"
           onclick={() => txCtl.forceOff()}
         >UNKEY</button>
-        {#if txCapable && !latched && pttFabClaim !== 'owed-on-air'}
+        {#if txCapable && pttFabClaim !== 'owed-on-air'}
           <!-- MOR-6189: a release that is only owed or unconfirmed (claim
                'owed' — the radio does NOT report transmit) keeps PTT in
-               this row and working, with UNKEY beside it; only while the
-               radio itself REPORTS transmit (claim 'owed-on-air') does
-               UNKEY take PTT's place. The same ONE `txClaim` rule the
-               portrait control reads. -->
+               this row and working, with UNKEY beside it. MOR-6429: a
+               locked transmission keeps it too — the latch's second tap
+               must land on this same key (the portrait FAB never leaves
+               its place either), so the PTT stays mounted while locked.
+               The text is the shared `pttKeyLabel` rule, so the locked key
+               reads TX LOCK / TX… LOCK / KEYING… exactly like the FAB.
+               While locked the key only releases (title names the UNKEY
+               action; the text names the key, so no aria-label), and like
+               the FAB it carries no capability gate — Unkey is never
+               gated. Only while a release is still owed and the radio
+               itself REPORTS transmit (claim 'owed-on-air') does UNKEY
+               take PTT's place. The same ONE `txClaim` rule the portrait
+               control reads. -->
           <button
+            type="button"
             class="m-ls-ptt"
-            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
             class:m-ptt-held={owned}
+            class:m-ptt-latched={latched}
             use:pttButton
-            title={t('core.mobile.tx.pushToTalk')}
+            title={latched ? t('core.mobile.tx.unkey') : t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
+            {pttKeyLabel(pttMode, pttFabClaim)}
           </button>
         {/if}
       {/if}
@@ -1755,8 +1768,12 @@
     font-family: 'Roboto Mono', monospace;
     font-size: 11px;
     font-weight: 700;
-    min-width: 52px;
-    min-height: 44px;
+    /* MOR-6429: one fixed box in every state (PTT, TX, TX…, TX LOCK,
+       TX… LOCK, KEYING…) — the idle 52×44 box is unchanged, so UNKEY
+       and the bar keep their place; never narrower, never taller. */
+    width: 52px;
+    height: 44px;
+    flex-shrink: 0;
     padding: 4px 10px;
     border-radius: 4px;
     border: 2px solid var(--v2-accent-red, #ef4444);
@@ -1831,6 +1848,23 @@
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
+  }
+
+  /* MOR-6429: the locked key wears the portrait latch colours (the dark
+     red of `.ptt-fab-latched`), so locked and held differ as they do on
+     the FAB. The locked labels wrap to two lines in the same 52×44 box —
+     the padding shrinks instead of the box, so TX LOCK, TX… LOCK and
+     KEYING… all fit; the idle look does not change by a pixel. */
+  .m-ls-ptt.m-ptt-latched {
+    background: #991b1b;
+    border-color: #7f1d1d;
+    color: #fff;
+    font-size: 10px;
+    line-height: 1.2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    padding: 2px 4px;
   }
 
   .m-ls-step-picker {
