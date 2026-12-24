@@ -1661,16 +1661,20 @@ async def test_recovery_resumes_the_held_session_when_the_link_returns(
     )
 
 
+async def _endless_pause() -> None:
+    await asyncio.Event().wait()
+
+
 async def test_a_wake_ends_only_the_pause_between_attempts() -> None:
     lc, _mech, _events = make_lifecycle()
-    pause = asyncio.ensure_future(lc.recovery_pause(asyncio.sleep(3600.0)))
+    pause = asyncio.ensure_future(lc.recovery_pause(_endless_pause()))
     await asyncio.sleep(0)
     assert not pause.done()
     lc.wake_recovery()
     await asyncio.wait_for(pause, timeout=10.0)
 
     # Consumed: the next pause is a real one again.
-    pause = asyncio.ensure_future(lc.recovery_pause(asyncio.sleep(3600.0)))
+    pause = asyncio.ensure_future(lc.recovery_pause(_endless_pause()))
     for _ in range(5):
         await asyncio.sleep(0)
     assert not pause.done()
