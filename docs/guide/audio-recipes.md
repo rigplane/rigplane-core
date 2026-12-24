@@ -435,9 +435,11 @@ The direction matters:
 
 WSJT-X, like any other program, plays into `RigPlane Virtual Cable Output` and
 records from `RigPlane Virtual Cable Input`. A program never plays into the
-Input end. These are the macOS and Windows names; on Linux, RigPlane Pro
-creates two separate devices, and WSJT-X records from
-`Monitor of RigPlane RX` and plays into `RigPlane TX`.
+Input end. These are the names of the cable that ships with RigPlane Pro on
+macOS and Windows; with your own virtual cable (for example VB-Cable on
+Windows) use its two ends the same way. On Linux, RigPlane Pro creates two
+separate devices, and WSJT-X records from `Monitor of RigPlane RX` and plays
+into `RigPlane TX`.
 
 The RigPlane cable is a single loopback: audio played into the Output end
 appears on the Input end. In the web server, captured audio reaches the
