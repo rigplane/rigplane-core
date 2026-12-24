@@ -109,6 +109,7 @@
   import { claimCommandFailure } from '$lib/stores/command-failure-claim';
   import { fieldClaimsEscape } from '../components-v2/ui/dialog-behaviour';
   import {
+    damagedMemoryChannels,
     loadMemoryChannels,
     MEMORY_STORAGE_KEY,
     persistMemoryChannels,
@@ -207,7 +208,7 @@
   let saveFrequencyKnown = $derived(
     vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '' && vfo.mode !== 'UNKNOWN',
   );
-  let freeChannel = $derived(lowestFreeChannel(localChannels));
+  let freeChannel = $derived(lowestFreeChannel(localChannels, damagedMemoryChannels()));
   let canSave = $derived(saveFrequencyKnown && freeChannel !== null);
   /** Why "Save frequency" is unavailable — a floating tooltip, never a block. */
   let saveDisabledReason = $derived(
@@ -271,7 +272,7 @@
     if (dialog.kind === 'save') {
       if (!canSave || vfo === null) return;
       const next = loadMemoryChannels();
-      const channel = lowestFreeChannel(next);
+      const channel = lowestFreeChannel(next, damagedMemoryChannels());
       if (channel === null) {
         nameError = t('core.memory.window.saveDisabledFull');
         return;
@@ -328,7 +329,9 @@
     // Fresh load, same reason as confirmNameDialog (MOR-6204).
     const next = loadMemoryChannels();
     // The old number wins; a channel saved since took it → the first gap.
-    const channel = next.has(deleted.channel) ? lowestFreeChannel(next) : deleted.channel;
+    const damaged = damagedMemoryChannels();
+    const channel = next.has(deleted.channel) || damaged.has(deleted.channel)
+      ? lowestFreeChannel(next, damaged) : deleted.channel;
     if (channel === null) {
       writeNotice = t('core.memory.window.saveDisabledFull');
       return;

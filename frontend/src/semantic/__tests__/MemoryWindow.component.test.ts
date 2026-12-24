@@ -1118,6 +1118,20 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     }
   });
 
+  it('a damaged entry is skipped, never offered as free and never overwritten', () => {
+    const damaged = { 1: null, 3: { freq: 'x', mode: 'FM', name: 'Bad' }, note: 7 };
+    otherTab({ ...damaged, 2: entry('Two') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    expect(root.querySelectorAll('[data-testid^="mw-row-local/"]')).toHaveLength(1);
+
+    click(root, 'mw-save');
+    click(root, 'mw-name-save');
+    expect(stored()).toMatchObject({ ...damaged, 2: entry('Two'), 4: { freq: 14_074_000, mode: 'USB' } });
+    click(root, 'mw-delete-local/2');
+    expect(stored()).toMatchObject(damaged);
+    expect(stored()[2]).toBeUndefined();
+  });
+
   it('Undo into a list that filled up says why and stays offered', () => {
     otherTab(full(), false);
     const root = render({ radio: null, vfo: VFO });

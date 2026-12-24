@@ -160,11 +160,15 @@ export function columnsFor(
 /**
  * MOR-6204: the lowest free channel number of the local catalogue — a saved
  * frequency never asks the operator for a number, it takes the first gap.
+ * `reserved` numbers hold damaged entries and are not free (MOR-6318).
  * Null when the catalogue is full.
  */
-export function lowestFreeChannel(channels: ReadonlyMap<number, MemoryEntry>): number | null {
+export function lowestFreeChannel(
+  channels: ReadonlyMap<number, MemoryEntry>,
+  reserved: ReadonlySet<number> = new Set(),
+): number | null {
   for (let channel = 1; channel <= MAX_MEMORY_CHANNELS; channel += 1) {
-    if (!channels.has(channel)) return channel;
+    if (!channels.has(channel) && !reserved.has(channel)) return channel;
   }
   return null;
 }
