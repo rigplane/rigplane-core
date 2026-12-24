@@ -1964,7 +1964,8 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
   });
 
   it('sends no DATA from the keyboard on a link that does not offer it', () => {
-    h.caps = { ...h.caps!, capabilities: h.caps!.capabilities.filter((tag) => tag !== 'data_mode') };
+    const tags = h.caps!.capabilities as string[];
+    h.caps = { ...h.caps!, capabilities: tags.filter((tag) => tag !== 'data_mode') };
     expect(dispatchKeyboardRadioAction({ action: 'cycle_data_mode' })).toBe(true);
     expect(h.sendCommand).not.toHaveBeenCalled();
   });

@@ -30,7 +30,7 @@ import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
 import { FULL_RF_POWER_SCALE, type RfPowerScale } from '../../../primitives/scalar/value-control-core';
-import { modInputStateKey } from '$lib/radio/mod-input';
+import { modInputStateKey, modInputsOffered } from '$lib/radio/mod-input';
 
 /* ── Private helpers ─────────────────────────────────────────── */
 
@@ -916,7 +916,7 @@ export function toModeProps(
       ? modInputSource : null,
     modInputChoices,
     hasModInput:
-      hasCap(caps, 'data_mode') && modInputChoices.length > 0 && modInputKey !== null
+      modInputsOffered(caps) && modInputChoices.length > 0 && modInputKey !== null
       && state !== null && isFieldRead(state, modInputKey),
   };
 }
