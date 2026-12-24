@@ -727,6 +727,7 @@ async def test_tx_under_fault_matrix(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
 async def test_a_cut_link_sends_the_owed_off_first_and_nothing_keys(
     tmp_path: Path,
 ) -> None:
