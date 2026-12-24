@@ -14,6 +14,7 @@
 <script module lang="ts">
   import type { MemoryBookController } from '../lib/runtime/memory-list.svelte';
   import type {
+    MemoryActionState,
     RadioClearRequest,
     RadioMemoryResult,
     RadioStoreRequest,
@@ -74,6 +75,8 @@
   export interface MemoryWindowProps {
     /** Null when the connected radio has no memory features at all. */
     radio: MemoryWindowRadio | null;
+    /** Shared dispatch authority for the radio place. */
+    radioActions?: MemoryActionState;
     local: MemoryWindowLocal;
     /** The observed memory channel (radio place); group null = unreported. */
     rx?: { group: number | null; channel: number } | null;
@@ -122,7 +125,7 @@
   } from './memory-window-model';
   import { slotStatus } from './memory-list-format';
 
-  let { radio, local, rx = null, vfo = null, radioKey = null, onClose }: MemoryWindowProps = $props();
+  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
   let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
@@ -367,6 +370,10 @@
   // read on is lost, the window says so in plain words (whatever the read
   // state is) and every tune control is visibly unavailable, not just inert.
   let lostConnection = $derived(place === 'radio' && radio !== null && !radio.live);
+  let radioDisabledReason = $derived(
+    lostConnection ? t('core.memory.window.connectionLost')
+      : radioActions?.blockedReason ? t(radioActions.blockedReason) : undefined,
+  );
 
   // MOR-6204: a view-only list (a lost connection, or a profile that cannot
   // recall) never pairs "click to tune" with "read only" in the footer —
@@ -376,7 +383,7 @@
   );
   let tuneHints = $derived(
     place !== 'radio'
-      || (radio !== null && radio.live && (book === undefined || book.status !== 'ready' || book.recall)),
+      || (radio !== null && radioDisabledReason === undefined && (book === undefined || book.status !== 'ready' || book.recall)),
   );
 
   function groupLabel(group: number): string {
@@ -412,14 +419,14 @@
     if (!row.tunable) return;
     if (place === 'radio') {
       // A view-only book (its connection lost) never recalls.
-      if (radio?.live) radio.onTune(row.group, row.channel);
+      if (radio?.live && radioDisabledReason === undefined) radio.onTune(row.group, row.channel);
     } else if (row.frequencyHz !== null) {
       local.onTune(row.frequencyHz, row.mode);
     }
   }
 
   function tuneNumber(channel: number): boolean {
-    return radio?.live === true && radio.onTuneNumber(channel);
+    return radio?.live === true && radioDisabledReason === undefined && radio.onTuneNumber(channel);
   }
 
   // ── MOR-6205: Store into the radio / Clear a channel ──
@@ -432,13 +439,12 @@
   // and updates the row. Where the radio cannot report back, the window
   // says only what was sent.
 
-  /** The current frequency and mode are known — the same rule as "Save
-   *  frequency" above: never a fabricated 0 Hz / '' or the UNKNOWN
-   *  stand-in for an unread mode. */
-  let storeKnown = $derived(
-    vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '' && vfo.mode !== 'UNKNOWN',
+  let storeReading = $derived(
+    radioActions === undefined ? (saveFrequencyKnown ? vfo : null) : radioActions.reading,
   );
-  let writable = $derived(radio !== null && radio.live);
+  let storeAuthorityReason = $derived(
+    radioDisabledReason ?? (storeReading === null ? t('core.memory.window.storeReadingUnknown') : undefined),
+  );
   let showStore = $derived(
     place === 'radio' && radio !== null && radio.canStore === true && radio.onStore !== undefined,
   );
@@ -463,6 +469,10 @@
     place === 'radio' && radio !== null && !numberGrid && groups !== null
       ? groupFilter === 'all' ? groups.first : groupFilter
       : null,
+  );
+  let storeDisabledReason = $derived(
+    storeAuthorityReason ?? (storeSpan === null || (!numberGrid && storeDefaultGroup === null)
+      ? t('core.memory.window.reading') : undefined),
   );
 
   type StoreConfirm = {
@@ -548,14 +558,12 @@
   }
 
   function openStoreDialog(): void {
-    if (!showStore || !writable || !storeKnown || vfo === null || storeSpan === null) return;
+    if (!showStore || storeDisabledReason || storeReading === null || storeSpan === null) return;
     const group = storeDefaultGroup;
-    // A readable radio without the book's groups cannot name a slot yet.
-    if (!numberGrid && group === null) return;
     storeDialog = {
       group,
       channel: suggestedChannel(group, storeSpan),
-      snapshot: { frequencyHz: vfo.frequencyHz, mode: vfo.mode },
+      snapshot: { ...storeReading },
       confirm: null,
     };
     writeNotice = null;
@@ -628,7 +636,7 @@
    *  honest cannot-tell question. Nothing is written before the answer. */
   async function confirmStoreDialog(): Promise<void> {
     const dialog = storeDialog;
-    if (dialog === null || radio === null || storeProbing) return;
+    if (dialog === null || radio === null || storeProbing || storeAuthorityReason) return;
     if (dialog.confirm !== null) {
       void sendStore(dialog);
       return;
@@ -700,7 +708,7 @@
   }
 
   function openClearRow(row: MemoryRow): void {
-    if (!showClearRow || !writable) return;
+    if (!showClearRow || radioDisabledReason) return;
     clearDialog = {
       group: row.group,
       channel: row.channel,
@@ -715,7 +723,7 @@
   }
 
   function openClearPicker(): void {
-    if (!showClearPicker || !writable || storeSpan === null) return;
+    if (!showClearPicker || radioDisabledReason || storeSpan === null) return;
     clearDialog = {
       group: null,
       channel: suggestedChannel(null, storeSpan),
@@ -740,7 +748,7 @@
   async function confirmClearDialog(): Promise<void> {
     const dialog = clearDialog;
     const send = radio?.onClear;
-    if (dialog === null || send === undefined) return;
+    if (dialog === null || send === undefined || radioDisabledReason) return;
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
@@ -852,7 +860,7 @@
   }
 
   function rowButtons(): HTMLElement[] {
-    return [...(rootEl?.querySelectorAll<HTMLElement>('[data-mw-row]:not([disabled])') ?? [])];
+    return [...(rootEl?.querySelectorAll<HTMLElement>('[data-mw-row]:not([disabled], [aria-disabled="true"])') ?? [])];
   }
 
   function handleKeydown(event: KeyboardEvent): void {
@@ -995,10 +1003,8 @@
       <div class="mw-write">
         <UiButton
           testid="mw-store"
-          disabled={!writable || !storeKnown || storeSpan === null}
-          title={!writable
-            ? t('core.memory.window.connectionLost')
-            : !storeKnown ? saveDisabledReason : storeSpan === null ? t('core.memory.window.reading') : undefined}
+          disabled={storeDisabledReason !== undefined}
+          title={storeDisabledReason}
           haspopupDialog
           expanded={storeDialog !== null}
           onclick={openStoreDialog}
@@ -1012,8 +1018,8 @@
       <div class="mw-write">
         <UiButton
           testid="mw-clear-open"
-          disabled={!writable}
-          title={!writable ? t('core.memory.window.connectionLost') : undefined}
+          disabled={radioDisabledReason !== undefined}
+          title={radioDisabledReason}
           haspopupDialog
           expanded={clearDialog !== null}
           onclick={openClearPicker}
@@ -1054,6 +1060,7 @@
       first={radio.numberSelect.first}
       last={radio.numberSelect.last}
       disabled={lostConnection}
+      disabledReason={radioDisabledReason}
       onTune={tuneNumber}
     />
   {:else}
@@ -1152,12 +1159,11 @@
               {groupLabel}
               onSort={handleSort}
               onTune={tune}
+              tuneDisabledReason={place === 'radio' ? radioDisabledReason : undefined}
               onRename={place === 'local' ? openRenameDialog : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
               onClear={showClearRow ? openClearRow : undefined}
-              clearDisabledReason={showClearRow && !writable
-                ? t('core.memory.window.connectionLost')
-                : undefined}
+              clearDisabledReason={showClearRow ? radioDisabledReason : undefined}
             />
           {/if}
           {#if book?.status === 'error'}
@@ -1318,7 +1324,8 @@
     <UiButton
       variant="primary"
       testid="mw-store-go"
-      disabled={storeProbing}
+      disabled={storeProbing || storeAuthorityReason !== undefined}
+      title={storeAuthorityReason}
       onclick={confirmStoreDialog}
     >{#snippet children()}{t('core.memory.window.store')}{/snippet}</UiButton>
   {/snippet}
@@ -1357,6 +1364,8 @@
     <UiButton
       variant="danger"
       testid="mw-clear-go"
+      disabled={radioDisabledReason !== undefined}
+      title={radioDisabledReason}
       onclick={() => void confirmClearDialog()}
     >{#snippet children()}{t('core.memory.window.clear')}{/snippet}</UiButton>
   {/snippet}

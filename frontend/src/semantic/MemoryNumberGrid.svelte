@@ -12,6 +12,7 @@
     last: number;
     /** MOR-6204: true while the connection is lost — slots are visibly off. */
     disabled?: boolean;
+    disabledReason?: string;
     onTune: (channel: number) => boolean;
   }
 </script>
@@ -20,7 +21,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { first, last, disabled = false, onTune }: MemoryNumberGridProps = $props();
+  let { first, last, disabled = false, disabledReason, onTune }: MemoryNumberGridProps = $props();
 
   let whyOpen = $state(false);
 
@@ -58,14 +59,16 @@
   </div>
   <div class="mw-grid">
     {#each channels as channel (channel)}
+      {@const label = `${t('core.memory.window.tune')} · ${String(channel).padStart(2, '0')}`}
       <button
         type="button"
         class="mw-slot ui-focus-ring"
-        aria-label="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
-        title="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
+        aria-label={label}
+        title={disabledReason ?? label}
         data-testid="mw-slot-{channel}"
         {disabled}
-        onclick={() => onTune(channel)}
+        aria-disabled={disabledReason !== undefined ? 'true' : undefined}
+        onclick={() => { if (!disabled && disabledReason === undefined) onTune(channel); }}
       >{String(channel).padStart(2, '0')}</button>
     {/each}
   </div>
@@ -143,12 +146,12 @@
   }
 
   /* MOR-6204: a lost connection leaves the slots visibly off, not dead. */
-  .mw-slot:disabled {
+  .mw-slot:is(:disabled, [aria-disabled='true']) {
     opacity: 0.45;
     cursor: not-allowed;
   }
 
-  .mw-slot:disabled:hover {
+  .mw-slot:is(:disabled, [aria-disabled='true']):hover {
     background: var(--ui-button);
     border-color: var(--ui-edge);
   }

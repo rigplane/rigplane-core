@@ -423,6 +423,8 @@
   "core.memory.window.column.shift": "Сдвиг, кГц",
   "core.memory.window.column.tone": "Тон",
   "core.memory.window.connectionLost": "Соединение потеряно — список только для просмотра.",
+  "core.memory.window.receiverUnknown": "Ждём, пока радио сообщит, какой приёмник активен.",
+  "core.memory.window.storeReadingUnknown": "Ждём, пока радио сообщит текущую частоту и режим.",
   "core.memory.window.delete": "Удалить",
   "core.memory.window.deleted": "Удалено: {name}",
   "core.memory.window.groupLabel": "Группа {number}",

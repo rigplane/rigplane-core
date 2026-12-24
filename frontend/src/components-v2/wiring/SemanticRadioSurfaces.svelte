@@ -76,7 +76,7 @@
     getModeArmed, getAgcArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
-    requestRadioClear, requestRadioStore,
+    getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
   import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -2189,6 +2189,7 @@
     {#snippet children()}
       <MemoryWindow
         radio={memoryRadio}
+        radioActions={controlSession.state === 'connected' ? getMemoryActionState() : undefined}
         radioKey={memoryRadioKey}
         local={{ onTune: tuneLocalChannel }}
         rx={memoryRx}

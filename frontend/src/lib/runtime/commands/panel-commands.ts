@@ -21,6 +21,7 @@ import {
   getCapabilities,
 } from '$lib/stores/capabilities.svelte';
 import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
+import { getControlSession } from '$lib/transport/ws-client';
 import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
@@ -207,14 +208,15 @@ function activePbtLattice(): { filterWidthHz: number; stepHz: number } | null {
 
 /* ── Memory Handlers ─────────────────────────────────────────────── */
 
-type MemorySnapshot = { frequencyHz: number | null; mode: string | null };
+export interface MemoryActionState {
+  blockedReason: 'core.memory.window.connectionLost' | 'core.memory.window.receiverUnknown' | null;
+  reading: { frequencyHz: number; mode: string } | null;
+}
 
 /**
  * Fresh-only, deliberately — the one such gate MOR-2425/R40 does not widen.
- * This predicate resolves the identity a command is DISPATCHED against
- * (which receiver is active, which slot, its frequency and mode), never a
- * value the web paints. MOR-1601 pins the refusal: the "toggles only a
- * fresh observed active receiver" case in
+ * This predicate resolves current observations for commands. MOR-1601
+ * pins the refusal in the "toggles only a fresh observed active receiver" case in
  * `__tests__/panel-commands.intent.isolated.test.ts` sets
  * `fieldStatus.active.freshness` to `'stale'` and requires no command.
  */
@@ -227,7 +229,12 @@ function observedAvailableField(
     && status.availability === 'available';
 }
 
-function currentMemorySnapshot(): MemorySnapshot | null {
+/** MOR-4853: channel commands need a receiver, but no A/B slot. Only Store
+ * needs a reading. Without a reported slot it uses the receiver readout. */
+export function getMemoryActionState(): MemoryActionState {
+  if (getControlSession().state !== 'connected') {
+    return { blockedReason: 'core.memory.window.connectionLost', reading: null };
+  }
   const context = currentA03cContext();
   // MOR-1423: same single-receiver `active` bypass as knownActiveReceiver
   // (MOR-1418) — on a one-receiver radio, active is tautologically MAIN
@@ -238,38 +245,29 @@ function currentMemorySnapshot(): MemorySnapshot | null {
     && (activeObserved ? context.state.active : singleReceiver ? 'MAIN' : undefined);
   if (!context
     || (active !== 'MAIN' && active !== 'SUB')
-    || knownA03cReceiver(context, active) === null) return null;
+    || knownA03cReceiver(context, active) === null) {
+    return { blockedReason: 'core.memory.window.receiverUnknown', reading: null };
+  }
 
   const receiverKey = active === 'SUB' ? 'sub' : 'main';
   const receiver = context.state[receiverKey];
-  if (!receiver) return null;
-
-  let source: { freqHz?: number | null; mode?: string | null } = receiver;
-  let base = `${receiverKey}.`;
-  const relative = context.caps.vfoScheme === 'ab'
-    && relativeVfoIdentityUnknown(context.state, context.caps, receiverKey);
+  const slot = receiver.activeSlot;
   const unslotted = context.caps.vfoScheme === 'single'
     || context.caps.vfoScheme === 'ab_shared';
-  if (!relative && !unslotted) {
-    const slot = receiver.activeSlot;
-    if (!observedAvailableField(context.state, `${receiverKey}.activeSlot`)
-      || (slot !== 'A' && slot !== 'B')) return null;
-    const slotKey = slot === 'A' ? 'vfoA' : 'vfoB';
-    const slotted = receiver[slotKey];
-    if (!slotted) return null;
-    source = slotted;
-    base = `${receiverKey}.${slotKey}.`;
-  }
-
-  const frequencyHz = source.freqHz;
-  const mode = source.mode;
-  return {
-    frequencyHz: observedAvailableField(context.state, `${base}freqHz`)
-      && Number.isSafeInteger(frequencyHz) && (frequencyHz as number) > 0
-      ? frequencyHz as number : null,
-    mode: observedAvailableField(context.state, `${base}mode`)
-      && typeof mode === 'string' && mode.length > 0 ? mode : null,
-  };
+  const slotKey = !unslotted
+    && (slot === 'A' || slot === 'B')
+    && observedAvailableField(context.state, `${receiverKey}.activeSlot`)
+    ? (slot === 'A' ? 'vfoA' : 'vfoB') : null;
+  const source = slotKey === null ? receiver : receiver[slotKey];
+  const base = slotKey === null ? receiverKey : `${receiverKey}.${slotKey}`;
+  const frequencyHz = source?.freqHz;
+  const mode = source?.mode;
+  const reading = typeof frequencyHz === 'number' && Number.isSafeInteger(frequencyHz) && frequencyHz > 0
+    && typeof mode === 'string' && mode !== '' && mode !== 'UNKNOWN'
+    && observedAvailableField(context.state, `${base}.freqHz`)
+    && observedAvailableField(context.state, `${base}.mode`)
+    ? { frequencyHz, mode } : null;
+  return { blockedReason: null, reading };
 }
 
 function validMemoryChannel(channel: number): boolean {
@@ -316,7 +314,7 @@ export function makeMemoryHandlers() {
   return {
     fetchPage: (...args: Parameters<typeof runtime.fetchMemoryPage>) => runtime.fetchMemoryPage(...args),
     onRecall: (channel: number): boolean => {
-      if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
+      if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       if (serverRecalls()) {
         // MOR-5724: `recall: true` is what puts the radio on the channel in
         // the Memory mode. `{channel}` alone is the select a Store writes
@@ -332,7 +330,8 @@ export function makeMemoryHandlers() {
     /** Recall of a channel listed from the radio itself (MOR-3627); an explicit click, never automatic. */
     onRecallListed: (group: number, channel: number): boolean => {
       if (!hasCapability('memory_read') || !Number.isSafeInteger(group) || group < 0
-        || !Number.isSafeInteger(channel) || channel < 0) return false;
+        || !Number.isSafeInteger(channel) || channel < 0
+        || getMemoryActionState().blockedReason !== null) return false;
       // MOR-5724: with `recall` the server answers with the radio's outcome,
       // so a refused or unanswered recall is reported as one.
       const params = serverRecalls() ? { channel, group, recall: true } : { channel, group };
@@ -362,16 +361,15 @@ export function makeMemoryHandlers() {
       return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
     onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
-      const snapshot = currentMemorySnapshot();
-      if (!validMemoryChannel(channel) || !snapshot || snapshot.frequencyHz === null
-        || snapshot.mode === null || frequencyHz !== snapshot.frequencyHz
+      const { reading: snapshot } = getMemoryActionState();
+      if (!validMemoryChannel(channel) || !snapshot || frequencyHz !== snapshot.frequencyHz
         || mode !== snapshot.mode) return false;
       dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
       dispatchRadioIntent({ name: 'memory_write', params: {} });
       return true;
     },
     onClear: (channel: number): boolean => {
-      if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
+      if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       dispatchRadioIntent({ name: 'memory_clear', params: { channel } });
       return true;
     },
@@ -505,9 +503,11 @@ export async function requestRadioStore(
   };
   // The VFO may have moved since the dialog opened (the dial, another tab):
   // store only what the dialog showed, never a reading nobody saw.
-  const snapshot = currentMemorySnapshot();
-  if (!snapshot || snapshot.frequencyHz === null || snapshot.mode === null
-    || snapshot.frequencyHz !== request.frequencyHz || snapshot.mode !== request.mode) {
+  const { blockedReason, reading } = getMemoryActionState();
+  if (blockedReason !== null || reading === null) {
+    return { ...base, outcome: 'refused', message: t(blockedReason ?? 'core.memory.window.storeReadingUnknown') };
+  }
+  if (reading.frequencyHz !== request.frequencyHz || reading.mode !== request.mode) {
     return { ...base, outcome: 'refused', message: t('core.memory.window.writeStale') };
   }
   // Literal intents (`name:` first): the completeness ledger parses this
@@ -567,8 +567,9 @@ export async function requestRadioClear(
     mode: null as string | null,
     message: null as string | null,
   };
-  if (currentMemorySnapshot() === null) {
-    return { ...base, outcome: 'refused', message: t('core.memory.window.writeStale') };
+  const { blockedReason } = getMemoryActionState();
+  if (blockedReason !== null) {
+    return { ...base, outcome: 'refused', message: t(blockedReason) };
   }
   // Literal intents (`name:` first): the completeness ledger parses this
   // file's source for them (panel-commands-completeness.test.ts).

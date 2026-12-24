@@ -423,6 +423,8 @@
   "core.memory.window.column.shift": "Shift, kHz",
   "core.memory.window.column.tone": "Tone",
   "core.memory.window.connectionLost": "The connection was lost — the list is view only.",
+  "core.memory.window.receiverUnknown": "Waiting for the radio to report which receiver is active.",
+  "core.memory.window.storeReadingUnknown": "Waiting for the radio to report the current frequency and mode.",
   "core.memory.window.delete": "Delete",
   "core.memory.window.deleted": "Deleted: {name}",
   "core.memory.window.groupLabel": "Group {number}",

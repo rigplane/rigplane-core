@@ -29,7 +29,7 @@ export { holdTuningGesture, isTuningBurstObservation, memoryTagLeave } from '../
 // MOR-6205: the new memory window's Store/Clear — the wiring root imports
 // these through the adapter binder, never the command facade directly
 // (semantic-surface-handler-binder.isolated.test.ts).
-export { requestRadioClear, requestRadioStore } from '../commands/panel-commands';
+export { getMemoryActionState, requestRadioClear, requestRadioStore } from '../commands/panel-commands';
 import { toRadioViewModel } from './radio-view-model-adapter';
 import {
   getManagedAppTxController, type ManagedAppTxController,

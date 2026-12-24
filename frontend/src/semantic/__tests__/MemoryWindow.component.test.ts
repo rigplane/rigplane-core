@@ -1208,6 +1208,41 @@ describe('MemoryWindow — the number grid', () => {
     slot.click();
     expect(radio.onTuneNumber).not.toHaveBeenCalled();
   });
+
+  it('disables Recall, Store and Clear with a tooltip until the active receiver is known', () => {
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 99 },
+      canStore: true, canClear: true, onStore: vi.fn(), onClear: vi.fn(),
+    });
+    const radioActions = proxy({
+      blockedReason: 'core.memory.window.receiverUnknown' as string | null,
+      reading: null as { frequencyHz: number; mode: string } | null,
+    });
+    const root = render({ radio, radioActions });
+    const reason = 'Waiting for the radio to report which receiver is active.';
+    for (const id of ['mw-slot-5', 'mw-store', 'mw-clear-open']) {
+      const button = root.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+      expect(button.getAttribute('aria-disabled')).toBe('true');
+      expect(button.title).toBe(reason);
+      button.click();
+    }
+    expect(root.textContent).not.toContain(reason);
+    expect(root.querySelector('[data-testid="mw-store-go"], [data-testid="mw-clear-go"]')).toBeNull();
+    expect(radio.onTuneNumber).not.toHaveBeenCalled();
+
+    radioActions.blockedReason = null;
+    radioActions.reading = { frequencyHz: 7_100_000, mode: 'LSB' };
+    flushSync();
+    const slot = root.querySelector<HTMLButtonElement>('[data-testid="mw-slot-5"]')!;
+    expect(slot.getAttribute('aria-disabled')).toBeNull();
+    slot.click();
+    expect(radio.onTuneNumber).toHaveBeenCalledWith(5);
+    const store = root.querySelector<HTMLButtonElement>('[data-testid="mw-store"]')!;
+    expect(store.getAttribute('aria-disabled')).toBeNull();
+    store.click();
+    flushSync();
+    expect(root.textContent).toContain('7.100 000 LSB');
+  });
 });
 
 describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () => {

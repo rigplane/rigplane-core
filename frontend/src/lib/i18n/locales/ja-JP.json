@@ -450,6 +450,8 @@
   "core.memory.window.column.shift": "シフト, kHz",
   "core.memory.window.column.tone": "トーン",
   "core.memory.window.connectionLost": "接続が切れました — リストは参照専用です。",
+  "core.memory.window.receiverUnknown": "無線機から使用中の受信機の情報を待っています。",
+  "core.memory.window.storeReadingUnknown": "無線機から現在の周波数とモードの情報を待っています。",
   "core.memory.window.delete": "削除",
   "core.memory.window.deleted": "削除しました: {name}",
   "core.memory.window.groupLabel": "グループ {number}",

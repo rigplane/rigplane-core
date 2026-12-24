@@ -19,6 +19,7 @@
     groupLabel: (group: number) => string;
     onSort: (column: MemoryColumnId) => void;
     onTune: (row: MemoryRow) => void;
+    tuneDisabledReason?: string;
     /**
      * MOR-6204: row actions of the local catalogue (rename / delete). Both
      * or neither — a place without them renders no action cell at all. The
@@ -44,7 +45,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, tuneDisabledReason, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -147,11 +148,12 @@
             class="mw-face ui-focus-ring"
             style:--mw-cols={template}
             disabled={!row.tunable}
+            aria-disabled={tuneDisabledReason !== undefined ? 'true' : undefined}
             aria-label={label(row)}
-            title={label(row)}
+            title={tuneDisabledReason ?? (row.tunable ? label(row) : t('core.memory.window.readOnly'))}
             aria-current={observed ? 'true' : undefined}
             data-mw-row
-            onclick={() => onTune(row)}
+            onclick={() => { if (row.tunable && tuneDisabledReason === undefined) onTune(row); }}
           >
             <span class="mw-num">
               {#if observed}
@@ -366,7 +368,7 @@
     background: transparent;
   }
 
-  .mw-face:disabled {
+  .mw-face:is(:disabled, [aria-disabled='true']) {
     /* MOR-6204: an untunable row (a view-only book, a lost connection) is
        visibly unavailable — dimmed with the not-allowed cursor — never a
        control that silently does nothing. */

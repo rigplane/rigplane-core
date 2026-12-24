@@ -271,6 +271,9 @@ const memoryHandlers = Object.freeze({
   onClear: (_channel: number): boolean => false,
 });
 export function getMemoryHandlers() { return memoryHandlers; }
+export function getMemoryActionState() {
+  return { blockedReason: 'core.memory.window.connectionLost', reading: null } as const;
+}
 
 export function getAfLevelControlFeedback() { return unavailableScalarFeedback('af-level'); }
 export function getRfPowerControlFeedback() { return unavailableScalarFeedback('rf-power'); }
