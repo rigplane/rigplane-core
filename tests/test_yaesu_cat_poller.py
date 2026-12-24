@@ -48,6 +48,7 @@ import rigplane.backends.yaesu_cat.transport as yaesu_cat_transport_module
 from rigplane.profiles import get_radio_profile
 from rigplane.radio_state import RadioState
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -1041,6 +1042,80 @@ async def test_failed_reconnects_add_no_provider_generation(
     # Lost again before the radio answered once.
     await poller._try_reconnect()  # noqa: SLF001
     assert store.provider_generation == before + 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_outage_command_and_held_ptt_do_not_act_on_the_new_session(
+    virtual_clock: VirtualClock, tmp_path: Path
+) -> None:
+    """MOR-6296: the key a client claims after the loss works in the new
+    session; the tuning and the held PTT it sent during the outage do not."""
+    radio, poller, store, composition, actuator = await _managed_reconnect_path(
+        tmp_path
+    )
+    transport, authority = radio._transport, composition.authority  # noqa: SLF001
+    queue = CommandQueue()
+    poller._command_queue = queue  # noqa: SLF001
+    poller._bind_connection_generation()  # noqa: SLF001
+    radio.set_freq = AsyncMock()
+    controller = ControllerAuthority(
+        ready=lambda: True,
+        cleanup=AsyncMock(),
+        release_session=authority.owner_disconnect,
+    )
+    queue.bind_controller(controller)
+    store.subscribe_provider_generation(lambda _generation: controller.revoke())
+    reopen = transport.connect.side_effect
+
+    async def attempt() -> None:
+        transport._last_reconnect = 0  # noqa: SLF001
+        for _ in range(5):
+            transport._stats.record_error("port gone")  # noqa: SLF001
+        running = asyncio.ensure_future(poller._try_reconnect())  # noqa: SLF001
+        await virtual_clock.elapse(1.0)
+        await running
+
+    try:
+        transport.connect.side_effect = CatTransportError("port gone")
+        await attempt()
+        key = controller.acquire("browser")["controller_key"]
+        await attempt()
+        ticket = controller.attach(key, "primary", "phone")
+        with controller.bind(ticket):
+            queue.put(SetFreq(7_111_000))
+            held = await authority.submit_ptt(True, ticket.tx_owner)
+        assert held.outcome is ManagedTxOutcome.REJECTED
+
+        async def last_attempt() -> None:
+            with controller.bind(ticket):
+                queue.put_ordered(SetFreq(7_122_000))
+            await reopen()
+
+        transport.connect.side_effect = last_attempt
+        await attempt()
+        assert (await authority.snapshot()).provider_generation is not None
+        await poller._drain_commands()  # noqa: SLF001
+        radio.set_freq.assert_not_awaited()
+        assert not [
+            operation
+            for _token, operation in actuator.operations
+            if operation is ActuationOperation.PTT_ON
+        ]
+
+        with controller.bind(ticket):
+            queue.put(SetFreq(7_133_000))
+            await poller._drain_commands()  # noqa: SLF001
+            radio.set_freq.assert_awaited_once_with(7_133_000, receiver=0)
+            keyed = await authority.submit_ptt(True, ticket.tx_owner)
+        assert keyed.outcome is ManagedTxOutcome.ACCEPTED
+    finally:
+        actuator.finish_on.set()
+        controller.revoke()
+        await controller.settle()
+        termination = asyncio.Event()
+        termination.set()
+        await composition.shutdown(termination)
 
 
 @pytest.mark.asyncio
