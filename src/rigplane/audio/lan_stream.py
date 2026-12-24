@@ -37,7 +37,7 @@ AUDIO_HEADER_SIZE = 0x18
 # TX audio ident value
 TX_IDENT = 0x0080
 
-#: Maximum audio payload per UDP packet (matches wfview chunking).
+#: Maximum audio payload per UDP packet accepted by the radio.
 #: IC-7610 silently drops packets with larger payloads.
 MAX_AUDIO_PAYLOAD = 1364
 
@@ -1293,8 +1293,7 @@ class AudioStream:
         """Send an audio frame to the radio.
 
         Large payloads (e.g. raw PCM) are automatically chunked to fit the
-        IC-7610 maximum audio payload size (1364 bytes per UDP packet),
-        matching the wfview chunking behaviour.
+        radio's maximum audio payload size (1364 bytes per UDP packet).
 
         Args:
             audio_data: Payload encoded with the negotiated TX audio codec.

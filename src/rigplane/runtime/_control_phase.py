@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 #: ``rigplane.backends.discovery.discover_lan_radios``.
 _DiscoverFn = Callable[..., Awaitable[list[dict[str, object]]]]
 
-# Packet size constants (per wfview packettypes.h).
+# Packet sizes of the Icom LAN UDP control packets, in bytes.
 OPENCLOSE_SIZE = 0x16
 TOKEN_ACK_SIZE = 0x40
 CONNINFO_SIZE = 0x90

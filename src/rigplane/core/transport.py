@@ -356,7 +356,7 @@ class IcomTransport:
                 When omitted, the transport keeps the previous wildcard/default
                 bind behavior.
             local_port: Local UDP port to bind to (0 = random).
-                wfview binds CI-V/audio sockets to the same port sent in
+                The CI-V/audio sockets bind the same local port advertised in
                 conninfo so the radio knows where to send data.
             sock: Pre-bound UDP socket to reuse.  When provided the socket
                 is connected to *(host, port)*, set non-blocking, and handed
@@ -705,11 +705,12 @@ class IcomTransport:
             self._ping_task = asyncio.create_task(self._ping_loop())
 
     def start_idle_loop(self) -> None:
-        """Start periodic idle keepalive task (wfview-style).
+        """Start periodic idle keepalive task.
 
         Sends a tracked control packet every IDLE_PERIOD when no other
         tracked packet has been sent recently.  This keeps the radio's
-        CI-V/audio session alive.  wfview: idleTimer -> sendControl(true, 0, 0).
+        CI-V/audio session alive; the timer resets each time a tracked
+        packet is sent.
         """
         if self._idle_task is None or self._idle_task.done():
             self._idle_task = asyncio.create_task(self._idle_loop())
@@ -823,7 +824,8 @@ class IcomTransport:
         self, seq: int, data: bytes, *, is_current: Callable[[], bool] | None = None
     ) -> None:
         """Store a sent packet for potential retransmission."""
-        # Mirror wfview behavior: clear tracked TX buffer on sequence rollover.
+        # Clear tracked TX buffer on sequence rollover: seq 0 starts a new
+        # epoch whose retransmit requests can never match older packets.
         if seq == 0:
             self.tx_buffer.clear()
             self._tx_guards.clear()
@@ -1378,9 +1380,9 @@ class IcomTransport:
     async def _idle_loop(self) -> None:
         """Background task: send idle keepalive when no tracked packet sent recently.
 
-        Reference: wfview icomudpbase.cpp — idleTimer fires every IDLE_PERIOD (100ms).
-        If triggered, sends sendControl(tracked=true, type=0, seq=0) to keep the
-        radio session alive.  The timer is reset each time sendTrackedPacket() runs.
+        If no tracked packet has been sent for IDLE_PERIOD (100ms), sends a
+        tracked idle control packet (type=0x00, seq=0) to keep the radio
+        session alive.  The timer resets each time a tracked packet runs.
         """
         idle_count = 0
         try:

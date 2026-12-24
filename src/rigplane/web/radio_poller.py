@@ -230,7 +230,7 @@ logger = logging.getLogger(__name__)
 
 _GAP: float = 0.012
 _GAP_SERIAL: float = 0.050  # serial CI-V needs more breathing room
-_FAST_INTERVAL: float = 0.025  # meters — wfview queue interval for LAN (25ms)
+_FAST_INTERVAL: float = 0.025  # meters — LAN queue interval (25ms)
 _FAST_INTERVAL_SERIAL: float = 0.100  # serial: 10 polls/sec for responsive meters
 _PTT_PATH = FieldPath.global_("tx_state", "ptt")
 _WEB_IMMEDIATE_BLOCK_FAMILIES = (

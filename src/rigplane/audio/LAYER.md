@@ -150,7 +150,7 @@ radio reference takes it as a duck-typed `AudioTransport`-shaped object
   using the existing fixture set (no one-off mocks).
 - **Change the LAN audio packet layout** → wire format in
   `audio/lan_stream.py`; update `AUDIO_HEADER_SIZE` and the parser/
-  builder; cross-check with wfview reference and the PCM/Opus codec ID
+  builder; cross-check against the PCM/Opus codec ID
   matrix (`docs/api/public-api-surface.md`).
 - **Touch `audio/usb_driver.py`** → keep platform paths gated behind
   `_require_*()`; macOS uses `audio/_macos_uid.py` for IORegistry

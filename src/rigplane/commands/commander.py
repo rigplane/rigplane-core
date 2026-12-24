@@ -115,7 +115,7 @@ def _fail_item(item: _QueueItem, exc: BaseException) -> None:
 
 
 class IcomCommander:
-    """wfview-style serialized command executor with priorities.
+    """Serialized command executor with priorities.
 
     Features:
     - strict in-order execution within priority levels

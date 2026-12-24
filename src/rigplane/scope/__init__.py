@@ -2,8 +2,6 @@
 
 Wave data arrives as CI-V 0x27/0x00 packets in sequence bursts.
 ScopeAssembler reconstructs complete frames from multi-packet sequences.
-
-Reference: wfview icomcommander.cpp parseSpectrum() line 1921.
 """
 
 from __future__ import annotations
@@ -174,7 +172,7 @@ class _ReceiverState:
                 )
 
             # Center mode: start=center_freq, end=bandwidth.
-            # Adjust to real edge frequencies per wfview parseSpectrum().
+            # Adjust from center/bandwidth to real edge frequencies.
             if self._mode == 0:
                 center = self._start_freq
                 bw = self._end_freq

@@ -58,8 +58,6 @@ async def watchdog_loop(radio: IcomRadio) -> None:
 
     If no packets are received for ``watchdog_timeout`` seconds,
     triggers a reconnect attempt.
-
-    Reference: wfview icomudpaudio.cpp watchdog() — 30s timeout.
     """
     last_activity = time.monotonic()
     last_health_log = time.monotonic()

@@ -69,7 +69,7 @@ both, enforced by the `independence-low` contract in `.importlinter`.
   (pre-refactor byte equality) is pinned in `tests/scope/test_levels.py`.
 - **Track a new wire-format field in `0x27/0x00`** → extend `ScopeFrame`
   and the sequence-1 decode block in `_ReceiverState.feed`; cross-check
-  against wfview's `parseSpectrum()` (icomcommander.cpp:1921).
+  against the 0x27/0x00 frame fixtures in `tests/test_scope*.py`.
 
 ## See also
 

@@ -761,7 +761,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_sample_rate = self._audio_rx_sample_rate
         self._radio_addr = self._profile.civ_addr if radio_addr is None else radio_addr
         # GET commands use a shorter timeout than the general connection timeout.
-        # wfview-style: send once, short deadline, fall back to cache.
+        # GET path: send once, short deadline, fall back to cache.
         self._civ_get_timeout: float = min(timeout, 2.0)
         # Composed runtimes (P0 decomposition); order: civ first so control_phase can call it.
         self._civ_runtime: CivRuntime = CivRuntime(self)
@@ -2726,7 +2726,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         bcd_index_byte = self._profile.encode_filter_width(
             width_hz, mode_name, data_mode=data_mode
         )
-        # CI-V 1A 03: 1-byte BCD index (wfview-confirmed). cmd29-wrapped
+        # CI-V 1A 03: 1-byte BCD index; cmd29-wrapped
         # where the profile routes it, else plain to the selected receiver.
         self._require_cmd29_route(
             0x1A,
@@ -2764,7 +2764,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._check_connected()
         self._require_receiver(receiver, operation="get_filter_width")
 
-        # CI-V 1A 03: 1-byte BCD index for every Icom rig (wfview-confirmed).
+        # CI-V 1A 03: 1-byte BCD index for every Icom rig.
         # cmd29-wrapped where the profile routes it, else plain for the
         # selected receiver only.
         self._require_cmd29_route(
@@ -5985,7 +5985,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self,
         body: "Callable[[], Awaitable[None]]",
     ) -> None:
-        """Run operation with snapshot/restore guard (wfview-style safety pattern)."""
+        """Run operation with snapshot/restore guard."""
         self._check_connected()
 
         async def _body() -> dict[str, object]:

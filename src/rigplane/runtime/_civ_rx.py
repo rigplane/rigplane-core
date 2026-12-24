@@ -718,10 +718,10 @@ _CTL_MEM_OBSERVED_GETTERS: dict[str, tuple[FieldPath, int]] = {
     "get_vox_delay": (FieldPath.global_("operator_controls", "vox_delay"), 1),
 }
 
-# CI-V data watchdog (wfview icomudpcivdata::watchdog)
-# If no CI-V data for this long, send open_close to restart the stream.
-_CIV_DATA_WATCHDOG_TIMEOUT = 2.0  # seconds (wfview: 2000ms)
-_CIV_DATA_WATCHDOG_RETRY = 0.1  # retry interval (wfview: 100ms via startCivDataTimer)
+# CI-V data watchdog: if no CI-V data arrives for this long, send
+# open_close to restart the stream.
+_CIV_DATA_WATCHDOG_TIMEOUT = 2.0  # seconds
+_CIV_DATA_WATCHDOG_RETRY = 0.1  # retry interval (seconds)
 # Patient OpenClose before handing a live-but-unanswered port to lifecycle
 # recovery. A port that has gone completely silent gives up much sooner.
 _OPENCLOSE_DEADLINE = 60.0
@@ -1659,7 +1659,7 @@ class CivRuntime:
         """DETECT CI-V data stalls; nudge with OpenClose, then HAND OFF recovery.
 
         This is the stall DETECTOR only. It watches CI-V data flow, sends
-        patient OpenClose nudges (wfview icomudpcivdata.cpp:31 pattern — never
+        patient OpenClose nudges (detection only — never
         escalates), and at the safety-net deadline ``_OPENCLOSE_DEADLINE`` hands
         recovery off to a detached task (:meth:`_watchdog_recover`).
 
