@@ -214,11 +214,12 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
     const page = await loadWithoutSession();
     const { setRadioReady } = await import('$lib/stores/connection.svelte');
     h.startMic.mockReturnValue(new Promise(() => {}));
-    page.tx.pttOn();
+    page.tx.transmitOn();
     await tick();
     expect(posts).toBe(1);
     // The radio is lost and retried on a control socket that stays open: the
-    // waiting start is dropped, and a new press is refused.
+    // waiting lock is dropped, and a new press is refused. (A waiting hold
+    // would end by that refused press alone.)
     setRadioReady(false);
     page.host.refreshAuthority(2);
     expect(page.tx.pttOn()).toBe(false);
