@@ -1002,11 +1002,21 @@ class _RxPlayoutBuffer:
             for channel in range(channels):
                 offset = (frame * channels + channel) * width
                 if width == 2:
-                    old = int.from_bytes(dropped[offset : offset + 2], "little", signed=True)
-                    new = int.from_bytes(data[offset : offset + 2], "little", signed=True)
-                    head += round(old + (new - old) * weight).to_bytes(2, "little", signed=True)
+                    old = int.from_bytes(
+                        dropped[offset : offset + 2], "little", signed=True
+                    )
+                    new = int.from_bytes(
+                        data[offset : offset + 2], "little", signed=True
+                    )
+                    head += round(old + (new - old) * weight).to_bytes(
+                        2, "little", signed=True
+                    )
                 else:
-                    head.append(round(dropped[offset] + (data[offset] - dropped[offset]) * weight))
+                    head.append(
+                        round(
+                            dropped[offset] + (data[offset] - dropped[offset]) * weight
+                        )
+                    )
         self._buffer[next_seq] = replace(
             successor,
             packet=replace(successor.packet, data=bytes(head) + data[len(head) :]),
