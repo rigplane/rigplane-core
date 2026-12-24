@@ -1701,10 +1701,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._session_lifecycle._reconnect_loop_caller = (
                 self._reconnect_connect_running
             )
+            # MOR-6437: the owner stopped this radio before, so this connect
+            # is one login on request, not the start of another busy wait.
+            self._session_lifecycle._after_owner_stop = (
+                owner_stop_epoch > 0 and not self._reconnect_connect_running
+            )
             try:
                 await self._session_lifecycle.connect()
             finally:
                 self._session_lifecycle._reconnect_loop_caller = False
+                self._session_lifecycle._after_owner_stop = False
                 self._reconnect_connect_running = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that

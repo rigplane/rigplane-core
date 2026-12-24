@@ -15,6 +15,7 @@ import { resetRadioState } from '$lib/stores/radio.svelte';
 import { setRxError, setTxError } from '$lib/stores/audio.svelte';
 import { getAuthHeaders } from '$lib/auth';
 import { apiFetch } from '$lib/api/api-fetch';
+import { t } from '$lib/i18n';
 
 export interface EibiStation {
   name?: string;
@@ -83,6 +84,31 @@ export class SystemController {
       body: JSON.stringify({ state: 'off' }),
     });
     if (!resp.ok) throw new Error(await resp.text());
+  }
+
+  /** Stop the server's radio connection and its retries, for every page. */
+  disconnectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/disconnect');
+  }
+
+  /** Ask the server for one radio connect; settles when that connect ends. */
+  connectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/connect');
+  }
+
+  private async _radioLinkAction(path: string): Promise<void> {
+    let detail: string;
+    try {
+      const resp = await apiFetch(path, { method: 'POST', headers: getAuthHeaders() });
+      if (resp.ok) return;
+      const body: { error?: string; message?: string } = await resp.json().catch(() => ({}));
+      // The served session state already tells every page about this one.
+      if (body.error === 'radio_session_busy') return;
+      detail = body.message ?? `HTTP ${resp.status}`;
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+    }
+    emitLocalNotification('error', t('core.app.backendError', { detail }));
   }
 
   /** Disconnect all frontend channels: WS, audio, MediaSession. Default is

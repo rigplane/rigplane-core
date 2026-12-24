@@ -223,11 +223,14 @@ class ControlPhaseRuntime:
 
         _reconnect = getattr(h, "_has_connected_once", False)
         # MOR-6378: automatic recovery takes the release-and-fresh-login
-        # busy path; a user Connect keeps the immediate failure it had.
-        automatic_reconnect = self._automatic_full_connect or bool(
-            getattr(
-                getattr(h, "_session_lifecycle", None), "_reconnect_loop_caller", False
-            )
+        # busy path; a user Connect keeps the immediate failure it had —
+        # except after an owner stop (MOR-6437), where the lifecycle ends the
+        # connect on the first busy refusal and so needs the same typed signal.
+        lifecycle = getattr(h, "_session_lifecycle", None)
+        automatic_reconnect = (
+            self._automatic_full_connect
+            or bool(getattr(lifecycle, "_reconnect_loop_caller", False))
+            or bool(getattr(lifecycle, "_after_owner_stop", False))
         )
         try:
             if _reconnect:
