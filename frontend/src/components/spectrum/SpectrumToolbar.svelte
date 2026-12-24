@@ -1301,7 +1301,7 @@
 
   .gear-label {
     flex: 0 0 40px;
-    color: var(--text-muted);
+    color: var(--v2-text-popover-muted);
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;

@@ -62,6 +62,10 @@
   --v2-text-disabled: #4D6074;
   --v2-text-subdued: #8ca0b8;
   --v2-text-subtle: #7b8da1;
+  /* Popovers of the unhosted scope toolbar: they read the dark-only --text and
+   * --text-muted while their surface follows the theme (MOR-6436). */
+  --v2-text-popover: #e6edf3;
+  --v2-text-popover-muted: #8b949e;
   /* Text that kept one fixed colour in every theme (MOR-6436): violet station
    * headings, the red of a hovered close button, the amber of the LCD keys. */
   --v2-text-violet: #C084FC;

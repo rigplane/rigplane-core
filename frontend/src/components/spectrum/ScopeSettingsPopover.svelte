@@ -155,7 +155,7 @@
   .close-btn {
     background: transparent;
     border: none;
-    color: var(--text-muted);
+    color: var(--v2-text-popover-muted);
     cursor: pointer;
     font-size: 12px;
     padding: 0 2px;
@@ -163,7 +163,7 @@
   }
 
   .close-btn:hover {
-    color: var(--text);
+    color: var(--v2-text-popover);
   }
 
   .setting-group {
@@ -175,7 +175,7 @@
   }
 
   .setting-label {
-    color: var(--text-muted);
+    color: var(--v2-text-popover-muted);
     text-transform: uppercase;
     letter-spacing: 0.05em;
     white-space: nowrap;
@@ -192,7 +192,7 @@
     background: transparent;
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 3px;
-    color: var(--text-muted);
+    color: var(--v2-text-popover-muted);
     font-family: inherit;
     font-size: inherit;
     cursor: pointer;
@@ -202,7 +202,7 @@
 
   .setting-btn:hover {
     background: rgba(255, 255, 255, 0.08);
-    color: var(--text);
+    color: var(--v2-text-popover);
   }
 
   .setting-btn.active {

@@ -49,6 +49,8 @@
   --v2-text-violet: #7a2f5e;
   --v2-text-danger: var(--v2-meter-tx-text);
   --v2-text-lcd-amber: var(--v2-meter-source-power-text);
+  --v2-text-popover: var(--v2-text-primary);
+  --v2-text-popover-muted: var(--v2-text-secondary);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
