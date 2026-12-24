@@ -202,6 +202,8 @@ class _WsKeyClient:
         self._path = path
         self._writer: Any = None
         self._reader: Any = None
+        self._frames: asyncio.Queue[Any] | None = None
+        self._drain: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
         if self.controller_key is None:
@@ -229,10 +231,30 @@ class _WsKeyClient:
             assert response.startswith(b"HTTP/1.1 101 "), response[:200]
         if self._path.startswith("/api/v1/ws"):
             await _ws_skip_handshake(self._reader)
+            # The server drops a client whose socket stays full for 3 s, and a
+            # test waits on the radio longer than that: keep reading, as a
+            # browser does.
+            self._frames = asyncio.Queue()
+            self._drain = asyncio.ensure_future(self._keep_reading(self._frames))
+
+    async def _keep_reading(self, frames: asyncio.Queue[Any]) -> None:
+        try:
+            while True:
+                frames.put_nowait(await _ws_recv_frame(self._reader, timeout=3600.0))
+        except Exception as exc:  # handed to the next read of the test
+            frames.put_nowait(exc)
+
+    async def _next_frame(self) -> tuple[int, bytes]:
+        if self._frames is None:
+            return await _ws_recv_frame(self._reader, timeout=10.0)
+        frame = await asyncio.wait_for(self._frames.get(), timeout=10.0)
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
 
     async def _until(self, matches: Any) -> dict[str, Any]:
         while True:
-            opcode, payload = await _ws_recv_frame(self._reader, timeout=10.0)
+            opcode, payload = await self._next_frame()
             if opcode != 0x1:
                 continue  # RX audio frames on the audio channel
             message = json.loads(payload)
@@ -281,11 +303,15 @@ class _WsKeyClient:
         await self._writer.drain()
 
     def kill(self) -> None:
+        if self._drain is not None:
+            self._drain.cancel()
         if self._writer is not None:
             self._writer.close()
 
     async def close(self) -> None:
         self.kill()
+        if self._drain is not None:
+            await asyncio.gather(self._drain, return_exceptions=True)
 
 
 class _RigctldKeyClient:

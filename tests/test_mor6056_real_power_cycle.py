@@ -31,6 +31,8 @@ job before each virtual step.
 """
 
 import asyncio
+import contextlib
+import functools
 import json
 import logging
 import threading
@@ -149,6 +151,10 @@ class _PowerCyclePump:
         self.slow = False
         self.reads: list[SimpleNamespace] = []
         self._reads_lock = threading.Lock()
+        # Real-socket bytes per connection (MOR-6056 Repair 1): installed
+        # by ``_power_cycle_rig``; None until then, so the pump also
+        # works bare.
+        self._wire = None
 
     def wrap_reader(self, fast_read):
         def read(timeout_s, **kwargs):
@@ -218,12 +224,45 @@ class _PowerCyclePump:
                 timeout=60.0,
                 description=f"the PortAudio worker pool settling ({description})",
             )
-            await self.clock.elapse(0)
+            await self._advance(0, description)
             read = self._in_flight_read()
             if pool.inflight <= len(self._blocked_records()) and (
                 read is None or self._live_record() is not None
             ):
                 return
+
+    async def _wait_wire_quiet(self, description):
+        """Real-time wait until no open connection holds bytes back.
+
+        Bytes a test's server or client already wrote must reach the
+        peer's reader before virtual time moves: virtual seconds that
+        pass meanwhile read as silence to the session's watchdog. The
+        bound fails loudly, naming the connection and the missing
+        bytes; a closed or closing connection no longer counts.
+        """
+        if self._wire is None:
+            return
+        deadline = time.monotonic() + _WIRE_QUIET_TIMEOUT_S
+        while True:
+            pending = self._wire.in_flight()
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                detail = "; ".join(
+                    f"{label} ({missing} bytes)" for label, missing in pending
+                )
+                raise AssertionError(
+                    f"timed out after {_WIRE_QUIET_TIMEOUT_S:g}s of real time "
+                    "waiting for socket bytes to reach the peer's reader "
+                    f"({description}); still in flight: {detail}"
+                )
+            time.sleep(0.01)
+            await asyncio.sleep(0)
+
+    async def _advance(self, delta, description):
+        """One virtual step, never while socket bytes are in flight."""
+        await self._wait_wire_quiet(description)
+        await self.clock.elapse(delta)
 
     async def elapse(self, delta, description=""):
         clock = self.clock
@@ -240,16 +279,16 @@ class _PowerCyclePump:
                     description=f"the due USB tree read finishing ({description})",
                 )
                 record.ended = clock()
-                await clock.elapse(0)
+                await self._advance(0, description)
                 continue
             remaining = target - clock()
             if remaining <= 0:
-                await clock.elapse(0)
+                await self._advance(0, description)
                 return
             step = min(_STEP_S, remaining)
             if record is not None:
                 step = min(step, record.due - clock())
-            await clock.elapse(step)
+            await self._advance(step, description)
 
     async def wait_for(self, condition, description, timeout=30.0):
         deadline = time.monotonic() + timeout
@@ -411,6 +450,145 @@ class _PowerCycleBackend(RefreshingFakeAudioBackend):
         return True
 
 
+#: How long one pump step waits, in real time, for socket bytes to
+#: reach the peer's reader before it fails loudly instead of hanging.
+_WIRE_QUIET_TIMEOUT_S = 60.0
+
+
+def _wire_key(transport):
+    """The connection *transport* belongs to, the same on both ends.
+
+    A normalized ``(sockname, peername)`` pair, so the client's writer
+    and the server side's reader share one key. ``None`` when the
+    transport names no socket (a closed transport, or none at all).
+    """
+    if transport is None:
+        return None
+    try:
+        sock = transport.get_extra_info("sockname")
+        peer = transport.get_extra_info("peername")
+    except Exception:
+        return None
+    if sock is None or peer is None:
+        return None
+    try:
+        return tuple(sorted((sock, peer), key=repr))
+    except Exception:
+        return None
+
+
+def _wire_label(key) -> str:
+    """Name the connection *key* for the in-flight error."""
+
+    def fmt(endpoint) -> str:
+        if isinstance(endpoint, tuple) and len(endpoint) == 2:
+            return f"{endpoint[0]}:{endpoint[1]}"
+        return repr(endpoint)
+
+    return " <-> ".join(fmt(endpoint) for endpoint in key)
+
+
+def _transport_closed(transport) -> bool:
+    try:
+        return bool(transport.is_closing())
+    except Exception:
+        return True
+
+
+class _WireLedger:
+    """Written bytes against bytes fed to the peer's reader, per connection.
+
+    One per rig: the pump consults it before every virtual step, so
+    virtual time stands still while real bytes are on a localhost
+    socket. A connection whose every known writer is closed or closing
+    no longer counts. Readers without a real transport (the fake
+    serial cable's bare ``StreamReader``) are never counted: there is
+    no transport to key them on.
+    """
+
+    def __init__(self) -> None:
+        self._flows: dict = {}
+        self._writers: dict = {}
+
+    def note_written(self, transport, count: int) -> None:
+        key = _wire_key(transport)
+        if key is None or count <= 0:
+            return
+        try:
+            flow = self._flows.setdefault(key, [0, 0])
+            flow[0] += count
+            known = self._writers.setdefault(key, [])
+            if transport not in known:
+                known.append(transport)
+        except TypeError:
+            return
+
+    def note_fed(self, transport, count: int) -> None:
+        key = _wire_key(transport)
+        if key is None or count <= 0:
+            return
+        try:
+            flow = self._flows.setdefault(key, [0, 0])
+            flow[1] += count
+        except TypeError:
+            return
+
+    def in_flight(self) -> list:
+        """``[(connection label, missing bytes)]`` for every open
+        connection holding bytes the peer's reader was not fed yet."""
+        pending = []
+        for key, (written, fed) in self._flows.items():
+            missing = written - fed
+            if missing <= 0:
+                continue
+            known = self._writers.get(key, ())
+            if known and all(_transport_closed(t) for t in known):
+                continue
+            pending.append((_wire_label(key), missing))
+        return pending
+
+
+def _install_wire_ledger(pump, monkeypatch) -> None:
+    """Count the rig's real-socket bytes in the pump's ledger.
+
+    ``StreamWriter.write``/``writelines`` against
+    ``StreamReader.feed_data``, keyed per connection. ``monkeypatch``
+    reverts it after the test: no global state is left behind.
+    """
+    wire = _WireLedger()
+    pump._wire = wire
+    write = asyncio.StreamWriter.write
+    writelines = asyncio.StreamWriter.writelines
+    feed_data = asyncio.StreamReader.feed_data
+
+    def counting_write(self, data):
+        result = write(self, data)
+        transport = getattr(self, "transport", None)
+        if transport is None:  # pragma: no cover - property exists on 3.11+
+            transport = getattr(self, "_transport", None)
+        wire.note_written(transport, len(data))
+        return result
+
+    def counting_writelines(self, lines):
+        lines = list(lines)
+        result = writelines(self, lines)
+        transport = getattr(self, "transport", None)
+        if transport is None:  # pragma: no cover - property exists on 3.11+
+            transport = getattr(self, "_transport", None)
+        for line in lines:
+            wire.note_written(transport, len(line))
+        return result
+
+    def counting_feed_data(self, data):
+        result = feed_data(self, data)
+        wire.note_fed(getattr(self, "_transport", None), len(data))
+        return result
+
+    monkeypatch.setattr(asyncio.StreamWriter, "write", counting_write)
+    monkeypatch.setattr(asyncio.StreamWriter, "writelines", counting_writelines)
+    monkeypatch.setattr(asyncio.StreamReader, "feed_data", counting_feed_data)
+
+
 def _power_cycle_rig(personality, clock, monkeypatch):
     """A serial radio of *personality* on the fake cable, real USB driver,
     real reconnect machinery (poller for Yaesu, CI-V watchdog for Icom).
@@ -491,6 +669,7 @@ def _power_cycle_rig(personality, clock, monkeypatch):
     session = radio.audio_session
     session._monotonic = clock
     session._bus._monotonic = clock
+    _install_wire_ledger(pump, monkeypatch)
     return SimpleNamespace(
         radio=radio,
         driver=driver,
@@ -498,6 +677,9 @@ def _power_cycle_rig(personality, clock, monkeypatch):
         cable=cable,
         pump=pump,
         poller=poller,
+        # Every ``_gated`` / ``_lock_holder`` fake the body parks the
+        # product on (MOR-6056 Repair 2): the teardown opens them first.
+        gates=[],
     )
 
 
@@ -531,6 +713,21 @@ def _block(n: int) -> bytes:
     return n.to_bytes(2, "little") * 960
 
 
+async def _await_frame(task, pump, description: str) -> None:
+    """Wait for *task*, which reads a real localhost socket.
+
+    The server's audio sender may sit on its own timer (up to 0.5 s) before
+    it writes, so virtual time is released, but by at most one second. The
+    socket takes REAL time, and virtual seconds that pass meanwhile are
+    silence to the session's watchdog (MOR-6337): from there the clock is
+    held still."""
+    for _ in range(round(1.0 / _STEP_S)):
+        if task.done():
+            return
+        await pump.elapse(_STEP_S, description)
+    await await_until(task.done, timeout=60.0, interval=0.001, description=description)
+
+
 async def _expect_format(reader, pump) -> None:
     async def collect():
         while True:
@@ -544,9 +741,7 @@ async def _expect_format(reader, pump) -> None:
 
     task = asyncio.create_task(collect())
     try:
-        await pump.wait_for(
-            lambda: task.done() or None, description="the audio_format answer"
-        )
+        await _await_frame(task, pump, "the audio_format answer")
         await task
     finally:
         if not task.done():
@@ -568,9 +763,7 @@ async def _expect_block(reader, pump, n: int) -> None:
 
     task = asyncio.create_task(collect())
     try:
-        await pump.wait_for(
-            lambda: task.done() or None, description=f"block {n} on the wire"
-        )
+        await _await_frame(task, pump, f"block {n} on the wire")
         await task
     finally:
         if not task.done():
@@ -590,6 +783,78 @@ async def _ws_audio_start(server, pump):
     return reader, writer
 
 
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_socket_bytes_in_flight_hold_the_virtual_clock(
+    clock, monkeypatch, personality
+):
+    """Repair 1: bytes held back on the wire move no virtual time.
+
+    From here every socket read lands 100 ms late in real time (a
+    ``threading.Timer`` plus ``call_soon_threadsafe`` holding back
+    ``feed_data``). The pump waits that out in real time before every
+    virtual step, so receiving the next block burns almost none of the
+    one virtual second ``_await_frame`` would otherwise release — and
+    the block still arrives intact.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    timers: list[threading.Timer] = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # Every socket read from here lands 100 ms late in real time.
+        # The delayed call still runs the counting wrapper the rig
+        # installed, so the ledger sees the hold-back.
+        loop = asyncio.get_running_loop()
+        real_feed_data = asyncio.StreamReader.feed_data
+
+        def delayed_feed_data(self, data):
+            snapshot = bytes(data)
+            timer = threading.Timer(
+                0.1,
+                loop.call_soon_threadsafe,
+                args=(functools.partial(real_feed_data, self, snapshot),),
+            )
+            timer.daemon = True
+            timers.append(timer)
+            timer.start()
+
+        monkeypatch.setattr(asyncio.StreamReader, "feed_data", delayed_feed_data)
+
+        started = clock()
+        await _inject(backend, pump, 2)
+        await _expect_block(reader, pump, 2)
+        moved = clock() - started
+        assert moved < 0.9, (
+            f"the virtual clock moved {moved:.2f}s while 100 ms of real "
+            "bytes were on the wire"
+        )
+    finally:
+        try:
+            await _teardown(rig, server, writers, stop, keepalive)
+        finally:
+            # The teardown ran with every hold-back delivered, so no
+            # byte it still needs is lost: cancel what never fired and
+            # join what did, before the loop closes (``_real_poll_delay``
+            # in timing.py keeps the same order for one timer).
+            for timer in timers:
+                timer.cancel()
+            for timer in timers:
+                timer.join()
+
+
 async def _start_rig(rig, monkeypatch):
     """Connect, start the poller (Yaesu) and the CI-V keepalive (Icom)."""
     radio = rig.radio
@@ -604,7 +869,21 @@ async def _start_rig(rig, monkeypatch):
     return stop, keepalive
 
 
+def _open_gates(rig) -> None:
+    """Open every fake gate the rig owns (MOR-6056 Repair 2).
+
+    The first step of every teardown, before anything that waits for
+    the product: a body that failed mid-way may leave a ``_gated`` /
+    ``_lock_holder`` gate closed, and the product waits on it while
+    the teardown waits on the product. A failing body then ends with
+    its own AssertionError within seconds, not with the watchdog.
+    """
+    for gate in getattr(rig, "gates", ()):
+        gate.set()
+
+
 async def _teardown(rig, server, writers, stop=None, keepalive=None):
+    _open_gates(rig)
     rig.pump.slow = False
     rig.pump.release_all()
     if stop is not None:
@@ -731,7 +1010,9 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
         feeding = asyncio.Event()
         feeder = asyncio.create_task(_feed_blocks(rig, feeding, count))
         try:
-            await clock.elapse(10.0)  # before the loss
+            # Through the pump: the feeder keeps frames on the wire while
+            # the reader takes them off it.
+            await rig.pump.elapse(10.0, "frames before the loss")
 
             # Control lost; the codec stays.
             if fault == "port_gone":
@@ -740,7 +1021,7 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
                 rig.cable.respond = False
             await _wait_link_down(rig)
             assert driver.rx_running, "the loss closed a healthy capture"
-            await clock.elapse(60.0)  # during
+            await rig.pump.elapse(60.0, "frames during the outage")
             assert driver.rx_running, "the outage closed a healthy capture"
             assert backend.rx_streams == [old_stream]
 
@@ -751,7 +1032,7 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
                 rig.cable.respond = True
             await _wait_link_up(rig)
             # After: frames keep coming, as they do for a healthy codec.
-            await clock.elapse(10.0)
+            await rig.pump.elapse(10.0, "frames after the return")
             assert driver.rx_running, "the return closed a healthy capture"
             assert backend.rx_streams == [old_stream], "the return reopened it"
             assert backend.refresh_devices_calls == 0
@@ -762,7 +1043,14 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
             # parks the main task, and nobody moves the clock any more.
             feeder.cancel()
             await asyncio.gather(feeder, return_exceptions=True)
-            await clock.elapse(1.0)  # the last blocks reach the listener
+            # Through the pump: the last blocks leave the server ...
+            await rig.pump.elapse(1.0, "the last blocks leaving the server")
+            # ... and cross the socket, which takes real time. A block that
+            # never comes is reported by the comparison below.
+            with contextlib.suppress(AssertionError):
+                await await_until(
+                    lambda: len(numbers) >= count[-1] or reading.done(), timeout=60.0
+                )
             reading.cancel()
             (result,) = await asyncio.gather(reading, return_exceptions=True)
         if isinstance(result, BaseException) and not isinstance(
@@ -911,20 +1199,22 @@ async def test_audio_dies_after_control_recovers(clock, monkeypatch, personality
         feeder = asyncio.create_task(_feed_blocks(rig, feeding, count))
         try:
             # CAT lost; audio keeps flowing for 10 s afterwards.
+            # Through the pump: the feeder keeps frames on the wire.
             rig.cable.present = False
             await _wait_link_down(rig)
             assert driver.rx_running, "the loss closed a healthy capture"
-            await clock.elapse(10.0)
+            await pump.elapse(10.0, "frames while only CAT is lost")
             assert backend.rx_streams == [old_stream]
 
-            # Now the codec dies too.
+            # Now the codec dies too. Through the pump: the feeder's last
+            # frame may still be on the wire.
             feeding.set()
             # The feeder sleeps on the VIRTUAL clock: a bare ``await`` of it
             # parks the main task, and nobody moves the clock any more.
             feeder.cancel()
             await asyncio.gather(feeder, return_exceptions=True)
             rig.backend.set_radio_present(False)
-            await clock.elapse(30.0)
+            await pump.elapse(30.0, "the outage with the codec dead")
 
             # Both return; audio comes back by itself on a NEW stream.
             await _power_on(rig)
@@ -1747,8 +2037,12 @@ async def test_flapping_link_codec_gone_three_opens_one_failure(
 # seconds of CI-V evidence, longer than the 3 s liveness window, so "the
 # link returns inside the window" cannot exist for it.
 @pytest.mark.parametrize("personality", ["yaesu"])
+# At once: the capture is new while the link return is still being acted on.
+# 1.5 s after the last frame: a watchdog tick of the new capture falls past
+# the old window (last frame + 3 s) while its own 3 s still run.
+@pytest.mark.parametrize("away_until_s", [0.0, 1.5])
 async def test_listener_back_within_the_window_keeps_its_new_capture(
-    clock, monkeypatch, personality
+    clock, monkeypatch, personality, away_until_s
 ):
     """A listener leaves and is back within 3 s of the return: its NEW capture stays.
 
@@ -1794,30 +2088,48 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
             timeout=10.0,
         )
         assert not driver.rx_running
+        away_s = max(0.0, away_until_s - (clock() - last_frame_at))
+        await pump.elapse(away_s, "the listener away")
+        opened: list[float] = []
+        open_rx = backend.open_rx
+
+        def timed_open_rx(device, **kwargs):
+            opened.append(clock())
+            return open_rx(device, **kwargs)
+
+        monkeypatch.setattr(backend, "open_rx", timed_open_rx)
         reader, writer = await _ws_audio_start(server, pump)
         writers.append(writer)
         new_stream = backend.rx_streams[-1]
         assert new_stream is not old_stream and driver.rx_running
-        back_at = clock()
-        assert back_at - last_frame_at < 2.5, "the listener came back too late"
+        (opened_at,) = opened
+        assert opened_at - last_frame_at < 2.5, "the listener came back too late"
 
-        # Past the edge of the window (last frame + 3 s): still the same
-        # capture — nothing closed it, nothing re-opened it.
-        await clock.elapse(3.5 - (clock() - last_frame_at))
+        # 2.5 s after ITS opening, 0.5 s short of its own 3 s: still the
+        # same capture — nothing closed it, nothing re-opened it.
+        await clock.elapse(opened_at + 2.5 - clock())
+        if away_until_s:
+            assert clock() - last_frame_at > 3.5, "not past the old window"
         assert backend.rx_streams == [old_stream, new_stream]
         assert driver.rx_running
 
         # Frames keep it alive, as a healthy codec's do: the same stream
-        # object 10 s later, every block delivered once.
+        # object 10 s later, every block delivered once. Through the
+        # pump: the reader takes every block off the wire as it comes.
         numbers: list[int] = []
         reading = asyncio.create_task(_read_blocks(reader, numbers))
         try:
             await _inject(backend, pump, 2)
             for n in range(3, 13):
-                await clock.elapse(1.0)
+                await pump.elapse(1.0, "a second between frames")
                 assert backend.rx_streams == [old_stream, new_stream]
                 await _inject(backend, pump, n)
-            await clock.elapse(1.0)
+            await pump.elapse(1.0, "the last blocks off the socket")
+            await await_until(
+                lambda: len(numbers) >= 11 or reading.done(),
+                timeout=60.0,
+                description="the eleven blocks off the socket",
+            )
         finally:
             reading.cancel()
             (result,) = await asyncio.gather(reading, return_exceptions=True)
@@ -2065,6 +2377,7 @@ async def test_transmit_sound_during_the_repair_leaves_one_log_line(
     finally:
         caught.detach(session_module.logger)
         bridge_log.detach(bridge_module.logger)
+        _open_gates(rig)
         try:
             if pressed is not None:
                 off = await pump.finish(
@@ -2313,6 +2626,7 @@ async def test_tones_after_the_failed_restoration_open_once_and_retry_carries_th
     finally:
         caught.detach(session_module.logger)
         bridge_log.detach(bridge_module.logger)
+        _open_gates(rig)
         rig.pump.slow = False
         try:
             await pump.finish(bridge.stop(), "bridge stop")
