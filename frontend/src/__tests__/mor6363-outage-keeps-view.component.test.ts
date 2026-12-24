@@ -61,6 +61,11 @@ import App from '../App.svelte';
 import { disconnectAll } from '$lib/transport/ws-client';
 import { getRadioState } from '$lib/stores/radio.svelte';
 
+// jsdom has no Web Animations; a notice only needs its transition to end.
+Element.prototype.animate ??= function animate() {
+  return { cancel() {}, finished: Promise.resolve(), onfinish: null } as unknown as Animation;
+};
+
 type Envelope = Record<string, unknown> & { data: Record<string, unknown> };
 type Outage = { capabilities: Capabilities; away: Envelope; back: Envelope };
 const outages = outageTrace as unknown as Record<'icom' | 'yaesu', Outage>;
@@ -249,7 +254,7 @@ describe.each(RADIOS)('MOR-6363 %s away', (radio) => {
   it('the same radio with other abilities: renewed at once, still away', async () => {
     await openPage(outage, 'away');
     await publish(outage, 'away', 2);
-    const others = { ...outage.capabilities, modes: outage.capabilities.modes.slice(0, 2) };
+    const others = { ...outage.capabilities, antennas: (outage.capabilities.antennas ?? 0) + 1 };
     await publish(outage, 'away', 3, others);
     expect({ emptied, scopeCloses }).toEqual({ emptied: 1, scopeCloses: 1 });
     expect(getRadioState()?.providerGeneration).toBe(3);
