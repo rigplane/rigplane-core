@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import MemoryCsvDialogs from '../MemoryCsvDialogs.svelte';
-import { loadMemoryChannels } from '../memory-channels';
+import { loadMemoryChannels, persistMemoryChannels } from '../memory-channels';
 import { localRow } from '../memory-window-model';
 
 const cleanups: Array<() => void> = [];
@@ -47,6 +47,21 @@ describe('CSV import dialog', () => {
     expect(at('mc-imported')?.textContent).toContain('1');
     expect([...loadMemoryChannels()]).toEqual([[1, { freq: 145_500_000, mode: 'FM', name: 'Alpha' }]]);
     expect(onImported).toHaveBeenCalledTimes(1);
+  });
+
+  it('says where the channels went and counts the rows skipped for a number in use', async () => {
+    const mine = { freq: 7_100_000, mode: 'LSB', name: 'Mine' };
+    persistMemoryChannels(new Map([[1, mine]]));
+    render('import');
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,FM\n2,Beta,145.6,FM', 'mc-rows');
+    expect(at('mc-in-use')?.textContent).toContain('1');
+    expect((at('mc-row-2')?.querySelector('input') as HTMLInputElement).checked).toBe(false);
+    click('mc-import-go');
+    expect(at('mc-imported')?.textContent)
+      .toContain("Added to the RigPlane list. The radio's own memory is not changed.");
+    expect(at('mc-skipped')?.textContent).toContain('1');
+    expect(loadMemoryChannels().get(1)).toEqual(mine);
+    expect(loadMemoryChannels().get(2)?.name).toBe('Beta');
   });
 
   it('lists every failing line and blocks the import', async () => {

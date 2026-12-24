@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { importMemoryCsv } from '../../lib/memory-csv';
 import type { MemoryEntryDto } from '../../lib/types/memory-list';
-import { loadMemoryChannels, persistMemoryChannels, type MemoryEntry } from '../memory-channels';
+import { loadMemoryChannels, MEMORY_STORAGE_KEY, persistMemoryChannels, type MemoryEntry } from '../memory-channels';
 import { csvChannels, csvFileName, planCsvExport } from '../memory-csv-export';
 import {
   applyCsvImport,
   assignNumbers,
   defaultChoice,
+  occupiedNumbers,
   planCsvImport,
   recallMatch,
   rememberMatch,
@@ -20,8 +21,11 @@ const entry = (group: number, channel: number, extra: Partial<MemoryEntryDto> = 
 });
 const rowsOf = (entries: MemoryEntryDto[]): MemoryRow[] =>
   entries.map((item) => rowFromEntry(item, true)).filter((row): row is MemoryRow => row !== null);
-const plan = (text: string, existing: Map<number, MemoryEntry> = new Map()) =>
-  planCsvImport(importMemoryCsv(text), existing);
+/** The plan against the list as stored, the way the window makes it. */
+const plan = (text: string) => planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers());
+/** Choose lines (default: what the window chooses) and import them. */
+const run = (rows: ReturnType<typeof plan>, chosen = defaultChoice(rows, occupiedNumbers()), mode: string | null = null) =>
+  applyCsvImport(rows, assignNumbers(rows, chosen, occupiedNumbers()), mode);
 const fill = (count: number): Map<number, MemoryEntry> =>
   new Map(Array.from({ length: count }, (_, i) => [i + 1, { freq: 7_000_000 + i, mode: 'LSB', name: `L${i}` }]));
 
@@ -61,8 +65,7 @@ describe('CSV export plan', () => {
   it('exports the local list and reads it back unchanged', () => {
     const list = fill(3);
     const { channels } = csvChannels([...list].map(([number, item]) => localRow(number, item)), null);
-    const back = planCsvImport(importMemoryCsv(planCsvExport(channels, 0).csv), new Map());
-    expect(applyCsvImport(back, defaultChoice(back, new Map()), null)).toMatchObject({ status: 'saved', count: 3 });
+    expect(run(plan(planCsvExport(channels, 0).csv))).toMatchObject({ status: 'saved', count: 3, skipped: 0 });
     expect(loadMemoryChannels()).toEqual(list);
   });
 
@@ -78,7 +81,7 @@ describe('CSV import plan', () => {
   it('writes nothing while one row fails', () => {
     const bad = plan(`${FILE}1,Good,145.5,,,,,FM,,\n2,Bad,abc,,,,,FM,,`);
     expect(bad.errorCount).toBe(1);
-    expect(applyCsvImport(bad, new Set([2]), null).status).toBe('not-saved');
+    expect(run(bad).status).toBe('not-saved');
     expect(loadMemoryChannels().size).toBe(0);
   });
 
@@ -89,39 +92,72 @@ describe('CSV import plan', () => {
       .toEqual(['Duplex', 'Offset']);
   });
 
-  it('never replaces an entry: a taken number moves to a free one', () => {
+  it('skips and counts a row whose number is in use; the stored channel stays', () => {
     const existing = fill(2);
     persistMemoryChannels(existing);
-    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,\n0,B,145.6,,,,,FM,,\n4,C,145.7,,,,,FM,,`, existing);
-    const chosen = defaultChoice(rows, existing);
-    expect([...assignNumbers(rows, chosen, existing).values()].sort()).toEqual([3, 4, 5]);
-    expect(assignNumbers(rows, chosen, existing).get(4)).toBe(4);
-    expect(applyCsvImport(rows, chosen, null)).toMatchObject({ status: 'saved', count: 3 });
+    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,\n4,C,145.7,,,,,FM,,`);
+    expect(rows.rows.map((row) => row.kind)).toEqual(['number-in-use', 'new']);
+    expect(rows.inUseCount).toBe(1);
+    expect(run(rows)).toMatchObject({ status: 'saved', count: 1, skipped: 1 });
     const saved = loadMemoryChannels();
+    expect([...saved.keys()]).toEqual([1, 2, 4]);
     expect(saved.get(1)).toEqual(existing.get(1));
-    expect(saved.get(4)?.name).toBe('C');
+  });
+
+  it('never writes over a damaged entry: its number counts as in use and it stays as stored', () => {
+    const damaged = { freq: 'broken', note: 'keep me' };
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({ 1: damaged }));
+    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,\n2,B,145.6,,,,,FM,,`);
+    expect(rows.rows.map((row) => row.kind)).toEqual(['number-in-use', 'new']);
+    expect(run(rows)).toMatchObject({ status: 'saved', count: 1, skipped: 1 });
+    expect(JSON.parse(localStorage.getItem(MEMORY_STORAGE_KEY)!)).toEqual({
+      1: damaged, 2: { freq: 145_600_000, mode: 'FM', name: 'B' },
+    });
+  });
+
+  it('gives a skipped row the user ticks a free number, past stored and damaged ones', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({ 1: { freq: 7e6, mode: 'LSB', name: 'L' }, 2: null }));
+    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,`);
+    expect(run(rows, new Set([2]))).toMatchObject({ status: 'saved', count: 1, skipped: 0 });
+    expect([...loadMemoryChannels().keys()]).toEqual([1, 3]);
+  });
+
+  it('writes nothing when a shown number was taken after the preview', () => {
+    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,\n2,B,145.6,,,,,FM,,`);
+    const numbers = assignNumbers(rows, defaultChoice(rows, occupiedNumbers()), occupiedNumbers());
+    const other = new Map([[2, { freq: 7_100_000, mode: 'LSB', name: 'Other tab' }]]);
+    persistMemoryChannels(other);
+    expect(applyCsvImport(rows, numbers, null)).toEqual({ status: 'list-changed' });
+    expect(loadMemoryChannels()).toEqual(other);
+  });
+
+  it('numbers a file without a number column freely instead of skipping its rows', () => {
+    persistMemoryChannels(fill(1));
+    const result = importMemoryCsv('Name,MHz,Mode\nA,145.5,FM', { mapping: { 0: 'name', 1: 'frequencyHz', 2: 'mode' } });
+    const rows = planCsvImport(result, loadMemoryChannels(), occupiedNumbers());
+    expect(rows.rows[0].kind).toBe('new');
+    expect(run(rows)).toMatchObject({ status: 'saved', count: 1 });
+    expect(loadMemoryChannels().get(2)?.name).toBe('A');
   });
 
   it('marks a channel that is already there and does not offer it again', () => {
-    const existing = new Map([[7, { freq: 145_500_000, mode: 'FM', name: 'A' }]]);
-    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,`, existing);
+    persistMemoryChannels(new Map([[7, { freq: 145_500_000, mode: 'FM', name: 'A' }]]));
+    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,`);
     expect(rows.rows[0].kind).toBe('already-there');
-    expect(defaultChoice(rows, existing).size).toBe(0);
+    expect(defaultChoice(rows, occupiedNumbers()).size).toBe(0);
   });
 
-  it('chooses as many rows as fit and refuses a choice that does not', () => {
-    const existing = fill(98);
-    persistMemoryChannels(existing);
-    const rows = plan(`${FILE}1,A,145.5,,,,,FM,,\n2,B,145.6,,,,,FM,,`, existing);
-    expect(defaultChoice(rows, existing)).toEqual(new Set([2]));
-    expect(applyCsvImport(rows, new Set([2, 3]), null)).toEqual({ status: 'no-room' });
-    expect(loadMemoryChannels().size).toBe(98);
+  it('chooses as many rows as fit; a row without room gets no number', () => {
+    persistMemoryChannels(fill(98));
+    const rows = plan(`${FILE}0,A,145.5,,,,,FM,,\n0,B,145.6,,,,,FM,,`);
+    expect(defaultChoice(rows, occupiedNumbers())).toEqual(new Set([2]));
+    expect(assignNumbers(rows, new Set([2, 3]), occupiedNumbers())).toEqual(new Map([[2, 99]]));
   });
 
   it('needs a mode for a row without one', () => {
     const rows = plan('Location,Frequency\n1,145.5');
-    expect(applyCsvImport(rows, new Set([2]), null).status).toBe('not-saved');
-    expect(applyCsvImport(rows, new Set([2]), 'FM').status).toBe('saved');
+    expect(run(rows).status).toBe('not-saved');
+    expect(run(rows, undefined, 'FM').status).toBe('saved');
     expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: '145.500 000' });
   });
 
@@ -129,7 +165,7 @@ describe('CSV import plan', () => {
     const rows = plan(`${FILE}1,A,145.5,,,,,FM,,`);
     const full = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
     try {
-      expect(applyCsvImport(rows, new Set([2]), null)).toEqual({ status: 'not-saved' });
+      expect(run(rows)).toEqual({ status: 'not-saved' });
     } finally {
       full.mockRestore();
     }
