@@ -1716,6 +1716,23 @@ async def test_recovery_attempts_the_radio_answers_stay_counted(
     assert mech.soft_reconnect_calls == 3
 
 
+async def test_instant_failures_beside_a_live_control_channel_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pings are answered between the attempts, never within one."""
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    lc._recovery_backoff_s = (0.0,)
+    monkeypatch.setattr(mech, "last_control_packet_at", lambda: clock.now - 0.25)
+    mech.set_soft_reconnect_failures(10_000)
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
+    assert mech.soft_reconnect_calls <= 7
+    assert clock.now - 1_000.0 <= 7.0
+
+
 async def _parked_busy_wait(
     lc: CoreRadioSessionLifecycle, monkeypatch: pytest.MonkeyPatch
 ) -> asyncio.Event:

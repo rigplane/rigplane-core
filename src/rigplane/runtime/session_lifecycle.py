@@ -1438,6 +1438,7 @@ class CoreRadioSessionLifecycle:
         waited = False
         attempt = 0
         counted = 0
+        heard = self._mech.last_control_packet_at()
         while counted < self._max_recovery_attempts:
             attempt += 1
             self._recovery_attempt = attempt
@@ -1479,7 +1480,10 @@ class CoreRadioSessionLifecycle:
                 )
                 now = time.monotonic()
                 last_packet = self._mech.last_control_packet_at()
-                if last_packet is None or last_packet >= started:
+                if last_packet is None or last_packet != heard:
+                    # Heard since the previous attempt, not only during this
+                    # one: an attempt that fails at once hears nothing.
+                    heard = last_packet
                     counted += 1
                     continue
                 if (

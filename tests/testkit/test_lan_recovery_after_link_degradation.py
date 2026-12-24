@@ -418,7 +418,7 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
     ("cut_s", "new_logins", "back_within_s"),
-    [(45.0, 0, 3.0), (60.0, 0, 3.0), (80.0, 0, 3.0), (110.0, 1, 15.0)],
+    [(45.0, 0, 2.0), (60.0, 0, 2.0), (80.0, 0, 2.0), (110.0, 1, 15.0)],
 )
 async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     running_radio: _RunningRadio, cut_s: float, new_logins: int, back_within_s: float
@@ -436,15 +436,7 @@ async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     run.sim.fault_plan = _cut_link()
     await run.observe(cut_s)
 
-    restored_hz = run.frequency + 1_000
-    run.sim.set_frequency(restored_hz)
-    run.sim.fault_plan = None
-    with run.failure_diagnostics():
-        await run.clock.elapse_until(
-            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
-            limit=back_within_s,
-            description=f"usable radio after a {cut_s:.0f} s cut",
-        )
+    assert await _returned_after(run, 20.0) <= back_within_s, run.diagnostic()
     assert run.sim.login_count == logins + new_logins, run.diagnostic()
     assert run.sim.busy_rejects == busy_rejects, run.diagnostic()
 
@@ -456,6 +448,31 @@ def _cut_link() -> FaultPlan:
         civ_to_client=FaultRule(drop_probability=1.0),
         civ_from_client=FaultRule(drop_probability=1.0),
     )
+
+
+async def _returned_after(run: _RunningRadio, limit: float) -> float:
+    """Virtual seconds from the link's return to a frequency read over it.
+
+    ``limit`` leaves room for the harness: a read can outrun the real loopback
+    delivery and time out once. How fast the session itself came back is the
+    lifecycle's own CONNECTED event, whose delay is returned.
+    """
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    run.sim.fault_plan = None
+    returned_at = run.clock() - run.started_at
+    seen = len(run.lifecycle)
+    with run.failure_diagnostics():
+        await run.clock.elapse_until(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            limit=limit,
+            description="usable radio after the link returned",
+        )
+        connected = [
+            at for at, state, *_ in run.lifecycle[seen:] if state == "connected"
+        ]
+        assert connected, "the link came back without a recovered session"
+    return connected[0] - returned_at
 
 
 async def _press(run: _RunningRadio, server: WebServer, action: str) -> tuple[int, Any]:
@@ -485,15 +502,7 @@ async def test_connect_during_the_hold_joins_the_running_recovery(
     assert await _press(run, server, "connect") == (200, {"status": "reconnecting"})
     await run.observe(28.0)
 
-    restored_hz = run.frequency + 1_000
-    run.sim.set_frequency(restored_hz)
-    run.sim.fault_plan = None
-    with run.failure_diagnostics():
-        await run.clock.elapse_until(
-            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
-            limit=2.5,
-            description="usable radio after the link returned at second 40",
-        )
+    assert await _returned_after(run, 20.0) <= 2.0, run.diagnostic()
     await run.observe(30.0)
     assert run.sim.login_count == logins, run.diagnostic()
     assert run.sim.busy_rejects == 0, run.diagnostic()
