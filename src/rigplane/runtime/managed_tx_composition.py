@@ -25,6 +25,7 @@ from rigplane.core.tx_safety import (
 from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
+    ManagedTxSubmission,
     ShutdownResult,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
@@ -145,6 +146,7 @@ class ManagedTxComposition:
         prepare_provider: _ProviderHook = _no_provider_hook,
         retire_provider: _ProviderHook = _no_provider_hook,
         tx_readback_supported: bool | None = None,
+        previous_exit_clean: bool = False,
     ) -> None:
         if not isinstance(actuator, ManagedTxActuator):
             raise TypeError("production managed TX requires a normalized actuator")
@@ -181,6 +183,10 @@ class ManagedTxComposition:
         self._events: dict[int, _ProviderEvent] = {}
         self._retired_generations: set[int] = set()
         self._next_provider_generation = 0
+        #: Whether a key left by a previous process is ruled out or released.
+        #: Asked once per process: a later one is not ours (MOR-6200). A
+        #: previous process that ended cleanly left none.
+        self.startup_settled = previous_exit_clean
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
@@ -309,12 +315,18 @@ class ManagedTxComposition:
         if self._live_transport_identity is not identity:
             return
         if self._active_provider is not None:
-            submission = await self._authority.submit_force_off()
+            submission = await self._submit_automatic_release()
             await submission.wait_settlement()
         self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
         self._poison_active()
         await self._join_transition_locked()
+
+    async def _submit_automatic_release(self) -> ManagedTxSubmission:
+        """Release our own transmission; any one until the start is settled."""
+        if self.startup_settled:
+            return await self._authority.submit_release_ours()
+        return await self._authority.submit_force_off()
 
     async def release_command_path(
         self, identity: object, timeout: float, *, eligible: bool
@@ -450,7 +462,7 @@ class ManagedTxComposition:
         try:
             # Admitted after ``close_ingress_for_shutdown`` too: a closed
             # ingress refuses keying, never a release (Codex gate P0).
-            await self._authority.submit_force_off()
+            await self._submit_automatic_release()
         except Exception:
             # Only a closed, terminated or already shutting-down
             # authority refuses; its own shutdown path then owes and
@@ -491,10 +503,11 @@ class ManagedTxComposition:
     async def _record_startup_release(self) -> _StartupRelease | None:
         """MOR-4186: record a release debt for a rig still keyed at the edge.
 
-        Runs once at every provider activation — process start and every
-        radio (re)connect, the one edge every backend already reports
-        through :meth:`transport_ready` — while the authority still holds
-        no provider: no managed ingress can be admitted yet, so a TX
+        Runs at the provider activations of a process until one of them
+        establishes PTT (MOR-6200: a key found at a later reconnect is the
+        operator's; one of ours is already owed), on the one edge every
+        backend reports through :meth:`transport_ready`, while the authority
+        still holds no provider: no managed ingress can be admitted yet, so a TX
         this process owns can never be caught by this release (the
         review's P1-1 race). PTT is read through the backend's normal
         read path (:class:`~rigplane.core.radio_protocol.TransmitStateReadable`);
@@ -517,8 +530,11 @@ class ManagedTxComposition:
         rig untouched and logs at WARNING. Never raises: this is part
         of the connect path.
         """
+        if self.startup_settled:
+            return None
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
+            self.startup_settled = True
             return None
         backend = getattr(actuator, "backend_id", None)
         backend_label = (
@@ -539,6 +555,7 @@ class ManagedTxComposition:
                 # A managed-TX owner or a release this process already
                 # owes covers the rig; the startup release is only for
                 # a key nothing in this process made.
+                self.startup_settled = True
                 return None
             reading = await actuator.read_transmit_state()
         except Exception:
@@ -551,6 +568,8 @@ class ManagedTxComposition:
             )
             return None
         if reading.value is not True:
+            if reading.value is False:
+                self.startup_settled = True
             if reading.value is None:
                 logger.info(
                     "managed_tx.startup_unkey: PTT unreadable at connect "
@@ -585,6 +604,7 @@ class ManagedTxComposition:
                 exc_info=True,
             )
             return None
+        self.startup_settled = True
         return _StartupRelease(backend_label, model_label)
 
     async def _log_startup_release(self, release: _StartupRelease) -> None:
@@ -708,6 +728,8 @@ class ManagedTxComposition:
                     raise RuntimeError("managed TX retirement lost provider event")
                 await self._retire_once(event)
 
+            if not self.startup_settled:
+                await self._submit_automatic_release()
             result = await self._authority.shutdown(
                 retire_provider=retire, termination=termination
             )

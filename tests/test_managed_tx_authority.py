@@ -200,6 +200,14 @@ def authority(
     return managed, clock, wakeup, store, fence, lane
 
 
+def _our_cw_is_playing(managed: ManagedTxAuthority) -> None:
+    """What ``LocalTxWorkRunner`` leaves: ours, with no intent (MOR-6200).
+
+    A shutdown from plain receive has nothing to release and sends nothing.
+    """
+    managed._abort_fence.unrecorded_tx = True
+
+
 @dataclass
 class _Answering:
     """A radio that reports transmit every ``period`` seconds while ``answers``.
@@ -1036,6 +1044,7 @@ async def test_unavailable_start_and_shutdown_overlap_drains_new_generation(
     replacement_first: bool,
 ) -> None:
     managed, _, _, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     retired: list[int] = []
     old_gate: asyncio.Event | None = None
 
@@ -1161,6 +1170,7 @@ async def test_shutdown_retries_each_nonacceptance_before_retirement(
     first_result: ActuationResult,
 ) -> None:
     managed, clock, wakeup, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     lane.results.extend((first_result, ActuationResult.ACCEPTED))
     retired: list[int] = []
 
@@ -1192,6 +1202,7 @@ async def test_shutdown_retries_each_nonacceptance_before_retirement(
 @pytest.mark.asyncio
 async def test_offline_shutdown_drains_after_replacement_arrives() -> None:
     managed, _, _, _, _, lane = authority(generation=None)
+    _our_cw_is_playing(managed)
     retired: list[int] = []
 
     async def retire(generation: int) -> None:
@@ -1215,6 +1226,7 @@ async def test_offline_shutdown_drains_after_replacement_arrives() -> None:
 @pytest.mark.asyncio
 async def test_replacement_during_shutdown_stales_old_release() -> None:
     managed, _, _, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     old_gate = lane.block_next()
     shutdown = asyncio.create_task(
         managed.shutdown(
@@ -1237,6 +1249,7 @@ async def test_replacement_during_shutdown_stales_old_release() -> None:
 @pytest.mark.asyncio
 async def test_termination_before_initial_release_acceptance_preserves_debt() -> None:
     managed, _, _, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     release_gate = lane.block_next()
     termination = asyncio.Event()
     retired: list[int] = []
@@ -1263,6 +1276,7 @@ async def test_termination_before_initial_release_acceptance_preserves_debt() ->
 @pytest.mark.asyncio
 async def test_termination_poisons_a_concurrent_arrival_settlement() -> None:
     managed, _, _, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     lane.results.append(ActuationResult.REJECTED)
     termination = asyncio.Event()
     retired: list[int] = []
@@ -1314,6 +1328,7 @@ async def test_retirement_failure_does_not_close_authority() -> None:
 @pytest.mark.asyncio
 async def test_shutdown_is_shielded_idempotent_and_blocks_new_ingress() -> None:
     managed, _, _, _, _, lane = authority(generation=7)
+    _our_cw_is_playing(managed)
     gate = lane.block_next()
     retired: list[int] = []
     termination = asyncio.Event()
@@ -1486,6 +1501,7 @@ async def test_real_fence_releases_before_cleanup_and_shutdown_waits_for_cleanup
         fence,
         provider_generation=None if entry == "offline_shutdown" else 7,
     )
+    _our_cw_is_playing(managed)
     task = asyncio.create_task(
         managed.force_off()
         if entry == "force_off"
@@ -1545,6 +1561,7 @@ async def test_shutdown_termination_cancels_owned_cleanup_without_waiting_for_ga
     managed = ManagedTxAuthority(
         FakeLane(), FakeConfigStore(None), fence, provider_generation=None
     )
+    _our_cw_is_playing(managed)
     task = asyncio.create_task(
         managed.shutdown(
             retire_provider=lambda _: asyncio.sleep(0), termination=termination
@@ -1849,6 +1866,7 @@ async def test_abort_currency_ends_when_current_force_receive_settles() -> None:
 
 async def test_shutdown_currency_observes_termination_synchronously() -> None:
     managed, _, _, _, _, lane = authority(seconds=None)
+    _our_cw_is_playing(managed)
     allow_off, termination = lane.block_next(), asyncio.Event()
     task = asyncio.create_task(
         managed.shutdown(
@@ -2019,6 +2037,7 @@ async def test_shutdown_logs_whether_its_release_was_confirmed(
     caplog: pytest.LogCaptureFixture, confirmed: bool
 ) -> None:
     managed, _, _, _, _, lane = authority(seconds=None)
+    _our_cw_is_playing(managed)
     if not confirmed:
         lane.results.append(ActuationResult.UNCERTAIN)
     termination = asyncio.Event()

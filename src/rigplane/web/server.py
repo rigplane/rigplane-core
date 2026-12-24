@@ -6523,7 +6523,7 @@ class WebServer:
         authority = self._managed_tx_authority()
         if authority is None:
             raise ControllerError("controller_not_ready", 503)
-        await authority.force_off()
+        await authority.release_ours()
         tasks = tuple(self._controller_handler_tasks.values())
         if tasks:
             await asyncio.gather(
@@ -6579,7 +6579,7 @@ class WebServer:
         if ticket.remote and self._controller.fence_audio(ticket, source):
             authority = self._managed_tx_authority()
             if authority is not None:
-                await authority.force_off()
+                await authority.release_ours()
 
     def _controller_track_audio_stop(self, stop: Awaitable[Any]) -> asyncio.Future[Any]:
         """Retain cleanup currency through timeout; a refused close stays blocked."""
