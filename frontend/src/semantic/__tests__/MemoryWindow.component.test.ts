@@ -1944,6 +1944,42 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(claimed('radio_nak')).toBe(false);
   });
 
+  it('after a refused Store the next dialog opens on the same group and channel (MOR-6205)', async () => {
+    const outcomes = ['refused', 'stored'] as const;
+    let attempt = 0;
+    const onStore = vi.fn(async ({ group, channel }: { group: number | null; channel: number }) => ({
+      ...storeResult(channel, group ?? 0), outcome: outcomes[attempt++], entry: null, errorCode: 'radio_nak',
+    }));
+    const radio = writeRadio({ onStore });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+    const press = async (testid: string) => {
+      (root.querySelector(`[data-testid="${testid}"]`) as HTMLElement).click();
+      flushSync();
+      await settle();
+    };
+    const chosen = () => [
+      channelSelect(root, 'mw-store-group').value, channelSelect(root, 'mw-store-channel').value,
+    ];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await press('mw-store');
+    choose(channelSelect(root, 'mw-store-group'), '1');
+    choose(channelSelect(root, 'mw-store-channel'), '2'); // unreadable: asks once
+    await press('mw-store-go');
+    await press('mw-store-go');
+    expect(onStore).toHaveBeenLastCalledWith(expect.objectContaining({ group: 1, channel: 2 }));
+
+    await press('mw-store');
+    expect(chosen()).toEqual(['1', '2']);
+    await press('mw-store-go');
+    await press('mw-store-go');
+    warn.mockRestore();
+    // It landed this time: the dialog suggests a free channel again.
+    await press('mw-store');
+    expect(chosen()).toEqual(['0', '1']);
+  });
+
   it('a refused write is shown, not silent', async () => {
     const onStore = vi.fn(async () => ({
       outcome: 'refused' as const, group: 0, channel: 1,

@@ -165,6 +165,7 @@
     query = '';
     // A pending write belongs to the old identity.
     storeDialog = null;
+    retrySlot = null;
     clearDialog = null;
     writeNotice = null;
   });
@@ -180,6 +181,7 @@
     if (key === lastRadioKey) return;
     lastRadioKey = key;
     storeDialog = null;
+    retrySlot = null;
     clearDialog = null;
     writeNotice = null;
   });
@@ -581,6 +583,11 @@
   /** The last write's plain-words outcome (working, then the verdict). */
   let writeNotice = $state<string | null>(null);
   let writeSequence = 0;
+  /**
+   * MOR-6205: the slot of a Store that did not land. The next Store dialog
+   * opens on it, so the operator does not pick the group and channel again.
+   */
+  let retrySlot = $state<{ group: number | null; channel: number } | null>(null);
 
   /** `Group 0 · 05` on a grouped radio, `05` elsewhere. */
   function slotLabel(group: number | null, channel: number): string {
@@ -637,10 +644,13 @@
 
   function openStoreDialog(): void {
     if (!showStore || storeDisabledReason || storeReading === null || storeSpan === null) return;
-    const group = storeDefaultGroup;
+    // A group chosen in the rail since then wins over the kept slot.
+    const kept = retrySlot !== null && (groupFilter === 'all' || retrySlot.group === null
+      || retrySlot.group === groupFilter) ? retrySlot : null;
+    const group = kept !== null ? kept.group : storeDefaultGroup;
     storeDialog = {
       group,
-      channel: suggestedChannel(group, storeSpan),
+      channel: kept !== null ? kept.channel : suggestedChannel(group, storeSpan),
       snapshot: { ...storeReading },
       confirm: null,
     };
@@ -738,6 +748,7 @@
       // MOR-6318: the radio dropped while the read ran — say why nothing was
       // sent instead of asking a question the transport would refuse later.
       storeDialog = null;
+      retrySlot = { group: dialog.group, channel: dialog.channel };
       writeNotice = storeAuthorityReason;
       return;
     }
@@ -870,9 +881,15 @@
       timedOut = result.outcome === 'timed-out';
       if (!current()) return;
       applyWriteResult(result, slot, action);
+      if (action === 'store') {
+        retrySlot = result.outcome === 'stored' || result.outcome === 'sent' ? null : { group, channel };
+      }
       if (result.confirmation) {
         const confirmed = await result.confirmation;
-        if (confirmed && current()) applyWriteResult(confirmed, slot, action);
+        if (confirmed && current()) {
+          applyWriteResult(confirmed, slot, action);
+          if (action === 'store') retrySlot = null;
+        }
       }
     } finally {
       release();
