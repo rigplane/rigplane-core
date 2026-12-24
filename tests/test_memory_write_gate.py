@@ -1788,6 +1788,25 @@ class TestBandChannelGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
+    async def test_store_refuses_if_band_changes_while_waiting_for_slot_lock(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        try:
+            async with radio._memory_select_lock:
+                task = asyncio.create_task(radio.memory_write(7, 2))
+                await virtual_clock.elapse(0)
+                radio._radio_state.receiver("MAIN").freq = 145_000_000
+            with pytest.raises(ValueError, match="frequency 145000000 Hz is in band 1"):
+                await _drive_store(task, virtual_clock, "the queued Store")
+        finally:
+            radio._connected = False
+        assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_store_with_an_unknown_frequency_is_refused_before_any_frame(
         self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:

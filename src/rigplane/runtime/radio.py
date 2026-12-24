@@ -6496,8 +6496,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             group = memory.first_group
         if memory is not None:
             assert group is not None
-            if memory.addressing == "band_channel":
-                self._refuse_band_channel_mismatch(memory, group)
             if memory.addressing == "group_channel" and not self.supports_command(
                 "set_memory_group"
             ):
@@ -6513,6 +6511,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         address = f"{group}/{channel}" if group is not None else str(channel)
         operation = f"memory write {address}"
         async with memory_slot_operation(self):
+            if memory is not None and memory.addressing == "band_channel":
+                assert group is not None
+                self._refuse_band_channel_mismatch(memory, group)
             generation = self._state_store.provider_generation
             record_frame = await self._operating_state_record(memory, group, channel)
             if generation != self._state_store.provider_generation:
