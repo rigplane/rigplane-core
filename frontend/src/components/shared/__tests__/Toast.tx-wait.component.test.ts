@@ -213,6 +213,7 @@ describe('a transmit start that waits says for what (MOR-6408)', () => {
     await pass(0);
     FakeWebSocket.last!.open();
     await pass(300);
+    expect(waitText()).toBeNull();
     FakeWebSocket.last!.text(soundReady);
     for (let i = 0; i < 20; i += 1) {
       await pass(250);
