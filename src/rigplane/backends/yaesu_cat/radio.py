@@ -5310,7 +5310,7 @@ class YaesuCatRadio:
         async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
             try:
                 return await read()
-            except (CatTransportError, CatParseError):
+            except (CommandError, CatTransportError, CatParseError):
                 return None
 
         # A failed read here must not cost the operator the recall itself.
