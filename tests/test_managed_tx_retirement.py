@@ -740,8 +740,6 @@ async def test_rigctld_reconnect_publishes_writer_reopened_by_startup_ptt_timeou
         )
         await radio.disconnect()
         generation = store.provider_generation
-        # As if the first read had failed: only an open question is asked again.
-        composition.startup_settled = False
         await radio.connect()
         assert timed_out.closed
         assert timed_out.writes == [b"v\n", b"t\n"]

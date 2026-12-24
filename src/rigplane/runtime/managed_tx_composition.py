@@ -184,7 +184,7 @@ class ManagedTxComposition:
         self._retired_generations: set[int] = set()
         self._next_provider_generation = 0
         #: Whether a key left by a previous process is ruled out or released.
-        #: Asked once per process: a later one is not ours (MOR-6200). A
+        #: Answered once per process: a later one is not ours (MOR-6200). A
         #: previous process that ended cleanly left none.
         self.startup_settled = previous_exit_clean
         self._transition_lock = asyncio.Lock()
@@ -503,14 +503,19 @@ class ManagedTxComposition:
     async def _record_startup_release(self) -> _StartupRelease | None:
         """MOR-4186: record a release debt for a rig still keyed at the edge.
 
-        Runs at the provider activations of a process until one of them
-        establishes PTT (MOR-6200: a key found at a later reconnect is the
-        operator's; one of ours is already owed), on the one edge every
-        backend reports through :meth:`transport_ready`, while the authority
-        still holds no provider: no managed ingress can be admitted yet, so a TX
+        Runs once at every provider activation — process start and every
+        radio (re)connect, the one edge every backend already reports
+        through :meth:`transport_ready` — while the authority still holds
+        no provider: no managed ingress can be admitted yet, so a TX
         this process owns can never be caught by this release (the
-        review's P1-1 race). PTT is read through the backend's normal
-        read path (:class:`~rigplane.core.radio_protocol.TransmitStateReadable`);
+        review's P1-1 race). The read itself is needed every time: on a
+        link that does not answer it, the time-out and the reopened
+        transport must come before the provider is published, not under
+        the first key. It leads to a release only until the start is
+        settled (MOR-6200): a key found at a later reconnect is the
+        operator's, one of ours is already owed. PTT is read through the
+        backend's normal read path
+        (:class:`~rigplane.core.radio_protocol.TransmitStateReadable`);
         only a reading that positively says transmitting with a verified
         readback (the protocol's freshness proof — a bare value is not)
         while this process owes no release (the state a SIGKILLed Core
@@ -530,8 +535,6 @@ class ManagedTxComposition:
         rig untouched and logs at WARNING. Never raises: this is part
         of the connect path.
         """
-        if self.startup_settled:
-            return None
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
             self.startup_settled = True
@@ -566,6 +569,8 @@ class ManagedTxComposition:
                 "leaving the rig untouched",
                 exc_info=True,
             )
+            return None
+        if self.startup_settled:
             return None
         if reading.value is not True:
             if reading.value is False:
@@ -729,7 +734,8 @@ class ManagedTxComposition:
                 await self._retire_once(event)
 
             if not self.startup_settled:
-                await self._submit_automatic_release()
+                # Unknown counts as ours: the shutdown below then releases, once.
+                self._abort_fence.unrecorded_tx = True
             result = await self._authority.shutdown(
                 retire_provider=retire, termination=termination
             )
