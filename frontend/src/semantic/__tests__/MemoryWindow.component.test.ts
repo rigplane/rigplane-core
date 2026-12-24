@@ -2316,3 +2316,35 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(target.querySelector('[data-testid="mw-clear-ask"]')).toBeNull();
   });
 });
+
+describe('MOR-6388 a tune request never disappears', () => {
+  const seedLocal = () => localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({ 5: { freq: 14_074_000, mode: 'USB', name: 'x' } }));
+  const notice = (root: HTMLElement) => root.querySelector('[data-testid="mw-tune-notice"]')?.textContent ?? null;
+  it('a RigPlane row is off with the reason in its tooltip, and works once the reason is gone', () => {
+    seedLocal();
+    const local = proxy({ onTune: vi.fn(() => true), tuneBlockedReason: 'core.memory.window.receiverUnknown' as string | null });
+    const root = render({ radio: null, local });
+    const row = root.querySelector<HTMLButtonElement>('[data-testid="mw-row-local/5"] button')!;
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    expect(row.title).toBe('Waiting for the radio to report which receiver is active.');
+    row.click(); flushSync();
+    expect(local.onTune).not.toHaveBeenCalled();
+    const field = root.querySelector<HTMLInputElement>('.mw-find input')!;
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); flushSync();
+    expect(notice(root)).toBe('Waiting for the radio to report which receiver is active.');
+    local.tuneBlockedReason = null; flushSync();
+    expect(notice(root)).toBeNull();
+    row.click();
+    expect(local.onTune).toHaveBeenCalledWith(14_074_000, 'USB');
+  });
+  it('a number the handler declines is reported, and the notice goes with the next sent tune', () => {
+    const onTuneNumber = vi.fn(() => false);
+    const root = render({ radio: radioOf({ readable: false, numberSelect: { first: 1, last: 99 }, onTuneNumber }) });
+    const slot = root.querySelector<HTMLElement>('[data-testid="mw-slot-5"]')!;
+    slot.click(); flushSync();
+    expect(notice(root)).not.toBeNull();
+    onTuneNumber.mockReturnValue(true);
+    slot.click(); flushSync();
+    expect(notice(root)).toBeNull();
+  });
+});
