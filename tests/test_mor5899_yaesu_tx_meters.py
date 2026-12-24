@@ -42,14 +42,26 @@ _RADIOS = [
 ]
 
 
+class _SilentAlcRadio(FakeCatRadio):
+    """A radio that never answers the ALC read, neither data nor ``?;``."""
+
+    def _reply_for(self, body: str) -> str | None:
+        return None if body == "RM4" else super()._reply_for(body)
+
+
 @asynccontextmanager
-async def _serving(tmp_path: Path, profile: str, sub: str):
+async def _serving(
+    tmp_path: Path,
+    profile: str,
+    sub: str,
+    wire_type: type[FakeCatRadio] = FakeCatRadio,
+):
     recorded = (
         RecordedCatAnswerTable.from_cat_pairs(read_cat_rows(_PAIRS))
         if profile == "ftx1"
         else None
     )
-    wire = FakeCatRadio(profile=profile, recorded_answers=recorded)
+    wire = wire_type(profile=profile, recorded_answers=recorded)
     for meter, main in (("3", "000"), ("4", "020"), ("5", "093"), ("6", "048")):
         wire.hold(f"RM{meter}", f"{main}{sub}")
     await wire.start()
@@ -128,3 +140,26 @@ async def test_power_and_swr_are_published_while_keyed_only(
         )
         assert _state(server).powerMeter is None
         assert wire.ptt is False
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize(("profile", "sub"), _RADIOS)
+async def test_an_unanswered_alc_read_does_not_hide_power_and_swr(
+    tmp_path: Path, profile: str, sub: str
+) -> None:
+    async with _serving(tmp_path, profile, sub, _SilentAlcRadio) as (wire, server):
+        _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
+        await await_until(
+            lambda: "RM4;" in wire.commands,
+            timeout=_SETTLE_S,
+            description="ALC asked while keyed",
+        )
+        await await_until(
+            lambda: _state(server).swrMeter is not None,
+            timeout=_SETTLE_S,
+            description="SWR published although ALC stays silent",
+        )
+        keyed = _state(server)
+        assert keyed.powerMeter == 93
+        assert keyed.swrMeter == pytest.approx(1.5)
+        assert keyed.alcMeter is None
