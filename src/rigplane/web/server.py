@@ -189,6 +189,7 @@ from .handlers.scope_summary import (  # noqa: TID251
 )
 from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
+    AudioStartHook,
     ATTACH_ACK_KINDS,
     RIGCTL_VERSIONS,
     ChannelAttachedAck,
@@ -9036,6 +9037,7 @@ class WebServer:
         *,
         transport: TransportKind,
         track_owners: set[str] | None = None,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         """Attach one client channel through the single shared mechanism.
 
@@ -9080,7 +9082,13 @@ class WebServer:
 
         try:
             await self.serve_client_channel(
-                conn, kind, ticket, params, peer, transport=transport
+                conn,
+                kind,
+                ticket,
+                params,
+                peer,
+                transport=transport,
+                on_audio_start=on_audio_start,
             )
         finally:
             if (
@@ -9099,6 +9107,7 @@ class WebServer:
         peer: tuple[str, int],
         *,
         transport: TransportKind,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         """Serve one attached channel: handlers, caps, keepalive, cleanup.
 
@@ -9165,6 +9174,7 @@ class WebServer:
                 controller_track_stop=self._controller_track_audio_stop,
                 managed_tx_authority=self._managed_tx_authority(),
                 server=self,
+                on_audio_start=on_audio_start,
             )
         elif kind == "rigctl":
             owner = ticket.tx_owner

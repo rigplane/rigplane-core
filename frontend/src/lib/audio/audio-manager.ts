@@ -96,6 +96,16 @@ const SERVER_RX_DEVICE_REASONS = new Set([
 // neither the exclusive open nor the shared fallback could start RX.
 const SERVER_RX_DEVICE_IN_USE = 'device_in_use';
 
+/** MOR-6256: on Linux the radio's sound card is held by another program or
+ *  the computer's sound system, so the OS never listed it — the in-use
+ *  category with the `card_held_not_listed` detail reason, told apart from
+ *  "device not found". The frame carries the detail reason additively; an
+ *  unknown or missing one keeps the generic in-use text. */
+const RX_AUDIO_CARD_HELD: RxFailureAdvice = {
+  text: 'The radio\'s sound card is in use by another program. On the computer the radio is connected to, close programs that use sound: WSJT-X, browser tabs, the volume control window. If that does not help, turn this card off in the sound settings and try again.',
+  code: 'rxAudioCardHeld',
+};
+
 /** One RX-start refusal's operator advice: the English fallback text and the
  *  toast code that resolves the localized sentence (`core.toast.<code>`). */
 interface RxFailureAdvice {
@@ -1064,7 +1074,12 @@ class AudioManager {
           this._operatorNotifier?.('error', STATION_DEVICE_NEEDED.text, STATION_DEVICE_NEEDED.code);
         } else if (msg.reason === SERVER_RX_DEVICE_IN_USE) {
           const holder = (msg as { holder?: unknown }).holder;
-          if (typeof holder === 'string' && HOLDER_PROGRAM_NAME.test(holder)) {
+          const detailReason = (msg as { detailReason?: unknown }).detailReason;
+          if (detailReason === 'card_held_not_listed') {
+            // MOR-6256: the card is held, not absent — the advice says where
+            // to look; no device, program or person name.
+            this._operatorNotifier?.('error', RX_AUDIO_CARD_HELD.text, RX_AUDIO_CARD_HELD.code);
+          } else if (typeof holder === 'string' && HOLDER_PROGRAM_NAME.test(holder)) {
             this._operatorNotifier?.(
               'error',
               `The radio's audio input is in use by ${holder}. Close it, then turn the audio on again.`,

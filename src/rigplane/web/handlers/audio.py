@@ -57,6 +57,7 @@ from ...env_config import (
 )
 from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
+from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
 from ..api_contract import (  # noqa: TID251
     AudioBusyFactsRecord,
@@ -2435,6 +2436,8 @@ class AudioBroadcaster:
             reason = audio_start_failure_reason(exc)
         if holder is None:
             holder = audio_start_failure_holder(exc)
+        detail_reason = classify_audio_start_failure(exc).detail_reason
+        known_cause = reason == "device_in_use" and detail_reason != "device_in_use"
         payload = encode_json(
             {
                 "type": "error",
@@ -2447,6 +2450,9 @@ class AudioBroadcaster:
                 "reason": reason,
                 # The holding program's file name for the in-use category only.
                 **({"holder": holder} if holder else {}),
+                # MOR-6256: the cause behind the in-use category when it says
+                # more than "in use"; a plain in-use frame stays as before.
+                **({"detailReason": detail_reason} if known_cause else {}),
             }
         )
         for ws in [client] if client is not None else list(self._client_ws.values()):
@@ -2723,6 +2729,7 @@ class AudioHandler:
         | None = None,
         managed_tx_authority: ManagedTxAuthority | None = None,
         server: Any = None,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         self._ws = ws
         self._radio = radio
@@ -2735,6 +2742,7 @@ class AudioHandler:
         self._controller_audio_loss = controller_audio_loss
         self._controller_track_stop = controller_track_stop
         self._managed_tx_authority = managed_tx_authority
+        self._on_audio_start = on_audio_start
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
@@ -2885,14 +2893,19 @@ class AudioHandler:
                 if suppression is None:
                     await self._send_rx_noise_suppression_type_error(msg)
                     return
+                identity = _parse_client_identity(msg)
+                if self._on_audio_start is not None:
+                    await self._on_audio_start("rx", identity)
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
-                    identity=_parse_client_identity(msg),
+                    identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
                     listening_focus=_parse_listening_focus(msg) or "both",
                 )
             elif direction == "tx":
+                if self._on_audio_start is not None:
+                    await self._on_audio_start("tx", None)
                 if self._controller is not None and self._controller_ticket is not None:
                     try:
                         self._controller.validate(self._controller_ticket)

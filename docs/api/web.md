@@ -1478,7 +1478,13 @@ around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
 `no_tx_device`, `topology_mismatch`), the stream open (`audio_library_missing`,
 `open_timeout`, `device_in_use`, `device_access_denied`, `format`), or
 `unclassified` when Core has no typed reason
-(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). Receivers
+(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). One more
+value names a known cause behind the `device_in_use` category:
+`card_held_not_listed` (MOR-6256) — on Linux the radio's sound card is held by
+another program or by the computer's sound system, so PortAudio (which opens
+each card to read its capabilities and silently leaves a held one out) never
+listed it; what looked like `no_codec`, `override_not_found` or a missing
+direction is the held card instead. Receivers
 keep a value they do not know. `detail.candidates` is the list the refusal
 itself offered, or one taken after the failure through the on-demand candidate
 listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
@@ -1489,14 +1495,18 @@ and is empty. Each entry has `direction`, `hostApi`, `nearRadio` and
 `usb_audio_codec`, `usb_audio`, `icom`, `yaesu`, `kenwood`, `c_media`,
 `cmedia`, `ftdi`, `other` — and never a stable id, a device name or a path, so
 a support event may carry it (`src/rigplane/web/handlers/audio.py:
-audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
-carries the category, never the detail reason. This is an additive field; the
+audio_candidate_summary`). The `/api/v1/audio` error frame is unchanged apart
+from one additive key: a `device_in_use` frame whose cause says more than the
+category also carries `detailReason` (MOR-6256); every other frame carries
+the category, never the detail reason. This is an additive field; the
 schema version remains 1.
 
 When the refusal is one direction's own (MOR-6241), `detail` also carries
 `missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
-is present for `no_rx_device`, `no_tx_device`, `override_not_found` and
-`topology_mismatch`, and absent for every other reason. It names no device. Receive and transmit select
+is present for `no_rx_device`, `no_tx_device`, `override_not_found`,
+`topology_mismatch`, and for `card_held_not_listed` only when the refusal it
+replaced carried one; it is absent for every other
+reason. It names no device. Receive and transmit select
 their device each on its own: a receive start asks only for a capture device, a
 transmit start only for a playback device, and each is refused with its own
 reason when that device is missing while the other direction keeps running
@@ -1544,7 +1554,10 @@ this OS, or found no active session; it is never guessed); keep a value you do
 not know. `holderInfo.exe` is the holder's executable file name and
 `holderInfo.pid` its process id, present only when a session was resolved — never
 a path, never a user name. `holder` keeps its meaning: the same file name, for
-receivers that read only it.
+receivers that read only it. The held-card refusal
+(`card_held_not_listed`, MOR-6256) is the one `device_in_use` without any of
+this: the card was never opened, so there is no `endpoint`, no `mode`, no
+`osError` and no `holder` — Core knows neither the device nor the program.
 
 Unlike the rest of `detail`, this local API (Core to the Pro app) carries the
 endpoint's name and index on purpose: the Pro app shows the name to the user,
@@ -1877,7 +1890,11 @@ radio — e.g. a powered-off rig whose serial port is open but whose identity
 read never answered); it is assigned by the shared RX admission
 (`AudioBroadcaster._start_relay`), never per radio. Receivers must tolerate
 unknown categories with the generic failure handling. Exception text
-is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); the same category
+is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); a `device_in_use` frame
+whose cause says more than the category also carries `detailReason`
+(`card_held_not_listed` when the radio's sound card is held on Linux and was
+never listed, MOR-6256) — additive, older clients ignore it, and a plain
+in-use frame carries no such key; the same category
 appears under `audioReceive.failure.reason` in `GET /api/v1/info`.
 
 An `audio_start` with `direction: "tx"` that the device selection refuses for
@@ -1885,9 +1902,11 @@ the transmit direction alone — the station computer lists no playback device
 for the radio (MOR-6241) — is answered on the same open socket with
 `{"type": "error", "message": "audio_start: TX audio failed to start: <category>", "reason": <detail reason>}`:
 `message` carries the publishable category (`other` for a missing device,
-`usb_topology_unavailable` when several are listed and none can be chosen)
+`device_in_use` when the card is held, `usb_topology_unavailable` when
+several are listed and none can be chosen)
 and `reason` the typed detail reason behind it (`no_tx_device`,
-`override_not_found`, `topology_mismatch`, `unavailable`), never exception
+`override_not_found`, `topology_mismatch`, `unavailable`,
+`card_held_not_listed`), never exception
 text or a device name. It is decided by the refusal's type, not by text.
 The socket stays open and this client's receive goes on; the client ends
 only the transmit attempt. Every other transmit start failure keeps its
