@@ -468,7 +468,9 @@ export class WsChannel {
             && typeof tracked.command.params.channel === 'number';
           this._emitCommandResult(raw, socketEpoch);
           const refusalCode = typeof raw.code === 'string' ? raw.code : null;
-          const refusalToast = refusalCode === null ? null : managedTxRefusalToastCode(refusalCode);
+          // MOR-6430: the radio left memory mode without its earlier VFO settings.
+          const refusalToast = refusalCode !== null ? managedTxRefusalToastCode(refusalCode)
+            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored' : null;
           const refusalFields = refusalToast === null ? {} : { code: refusalToast };
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);
           if (refusalCode !== null && (raw.ok === false || raw.type === 'error' || raw.status === 'error')) {

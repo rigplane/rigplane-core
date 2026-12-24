@@ -525,6 +525,26 @@ describe('WsChannel', () => {
     },
   );
 
+  it('tells the operator in their language that the VFO was not put back (MOR-6430)', async () => {
+    const { WsChannel } = await import('../ws-client');
+    const { t } = await import('$lib/i18n');
+    const ch = new WsChannel();
+    const received: WsIncoming[] = [];
+    ch.onMessage((m) => received.push(m));
+
+    ch.connect('ws://test');
+    instances[0].simulateOpen();
+    ch.send({ type: 'cmd', name: 'set_memory_mode', id: 'vm-2', params: { source: 'vfo' } });
+    instances[0].simulateMessage(JSON.stringify({
+      type: 'response', id: 'vm-2', ok: false, error: 'vfo_not_restored', message: 'not restored: tone',
+    }));
+
+    expect(received.at(-1)).toMatchObject({
+      type: 'notification', level: 'error', code: 'vfoNotRestored',
+      message: t('core.toast.vfoNotRestored'),
+    });
+  });
+
   it.each([
     ['memory_write', 'command_timeout'],
     ['memory_clear', 'command_timeout'],

@@ -431,6 +431,7 @@
   "core.toast.scopeRefusedByStation": "ステーションがスコープ接続を拒否しました: {reason}。再接続してください。",
   "core.toast.scopeRefusedNoReason": "ステーションがスコープ接続を拒否しました: 理由は通知されていません。再接続してください。",
   "core.toast.scopeEnableResultInvalid": "スコープの有効化結果が無効です",
+  "core.toast.vfoNotRestored": "無線機は VFO に戻りましたが、以前の設定の一部が復元されていません。周波数、モード、トーンを確認してください。",
   "core.toast.unknown": "問題が発生しました。しばらくしてから再試行してください。",
   "core.memory.open": "メモリー",
   "core.memory.returnToVfo": "VFO に戻る",
