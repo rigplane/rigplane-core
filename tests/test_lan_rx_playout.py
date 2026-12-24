@@ -124,6 +124,39 @@ def test_underrun_does_not_feed_playout_delay_back_into_target() -> None:
     assert buffer.pop(clock()) == late
 
 
+@pytest.mark.parametrize("late", [0.008, 0.030, 0.510])
+@virtual_clock
+async def test_held_packets_dropped_by_a_late_wakeup_are_counted(
+    clock: VirtualClock, late: float
+) -> None:
+    """MOR-6504: a packet that arrived in time is delivered or counted."""
+    fake = LanAudioFake(clock)
+    radio = IcomRadio("192.0.2.1", model="IC-7610")
+    radio._audio_stream = fake.stream
+    bus = radio.audio_bus
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in range(18):  # 120 ms of media, all before its deadline
+            fake.send(index, 1112 if index % 3 == 2 else 1364)
+        # The loop is busy past the first deadline: no timer fires meanwhile.
+        clock.advance(_RX_MIN_DELAY + late)
+        await clock.elapse(1.0)
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        assert delivered == sorted(set(delivered))
+        stats = fake.stream.get_audio_stats()
+        dropped = stats["late_playout_packets_dropped"]
+        assert dropped == 18 - len(delivered)
+        if late > 0.5:  # past the 600 ms latency cap for the oldest packets
+            assert dropped >= 5
+        assert stats["stale_packets_dropped"] == 0
+        assert bus.stats["late_playout_packets_dropped"] == dropped
+    finally:
+        await fake.stream.stop_rx()
+    assert fake.stream.get_audio_stats()["late_playout_packets_dropped"] == dropped
+
+
 @pytest.mark.parametrize(("payload_size", "limit"), [(1364, 192), (2048, 128)])
 @virtual_clock
 async def test_lan_playout_memory_budget(
