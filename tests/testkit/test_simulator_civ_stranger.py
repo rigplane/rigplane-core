@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from rigplane.core.exceptions import DiscoveryTimeout
 from rigplane.runtime.radio import IcomRadio
 from rigplane.transport import IcomCivTransport
 from rigplane_testkit.icom import MockIcomRadio
@@ -33,7 +34,7 @@ async def test_client_of_another_fake_does_not_take_the_scope_stream(
         await radio.connect()
         owner = sim._civ_owner_addr
         monkeypatch.setattr("rigplane.core.transport.DISCOVERY_TIMEOUT", 0.05)
-        with pytest.raises(TimeoutError):  # the port is as good as dead to it
+        with pytest.raises(DiscoveryTimeout):  # the port is as good as dead to it
             await stranger.connect("127.0.0.1", sim.civ_port)
         assert "never logged in here" in caplog.text
         assert sim._civ_owner_addr == owner
