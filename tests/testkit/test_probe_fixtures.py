@@ -332,6 +332,8 @@ EXTRA_SINCE_CAPTURE = (
     # MOR-6459: declared for LAN after this USB capture; over USB the real
     # radio refuses 1A 05 00 66 too (LIVE 2026-12-24).
     "get_data1_mod_input",
+    "get_data2_mod_input",
+    "get_data3_mod_input",
     "get_data_off_mod_input",
     "get_tx_band_count",
     "get_tx_band_edge",

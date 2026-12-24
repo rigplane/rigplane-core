@@ -919,6 +919,10 @@ get_data_off_mod_input = [0x1A, 0x05, 0x00, 0x66]
 set_data_off_mod_input = [0x1A, 0x05, 0x00, 0x66]
 get_data1_mod_input = [0x1A, 0x05, 0x00, 0x66]
 set_data1_mod_input = [0x1A, 0x05, 0x00, 0x66]
+get_data2_mod_input = { absent = "LIVE G7250 LAN 2026-12-24: one DATA level only (1A 06 02 01 and 1A 06 03 01 read back 01)" }
+set_data2_mod_input = { absent = "LIVE G7250 LAN 2026-12-24: one DATA level only (1A 06 02 01 and 1A 06 03 01 read back 01)" }
+get_data3_mod_input = { absent = "LIVE G7250 LAN 2026-12-24: one DATA level only (1A 06 02 01 and 1A 06 03 01 read back 01)" }
+set_data3_mod_input = { absent = "LIVE G7250 LAN 2026-12-24: one DATA level only (1A 06 02 01 and 1A 06 03 01 read back 01)" }
 get_transceiver_status = [0x1C, 0x00]
 set_transceiver_status = [0x1C, 0x00]  # inherited from X6200, not probed on G7250
 
