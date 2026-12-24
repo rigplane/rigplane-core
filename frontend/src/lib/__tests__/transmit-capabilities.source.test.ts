@@ -78,6 +78,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
   "../../AppGlobalHost.svelte": {
     "button data-testid=\"global-tx-unkey\"": notTx("Emergency receive/release must remain reachable."),
     "button class=\"disconnect-btn\"": notTx("Disconnects the transport; outside the TX-operation marker contract."),
+    "button onclick={() => runSessionAction(action.run)}": notTx("Stops or retries the server's radio connection; never keys."),
   },
   "../../components-v2/controls/ManagedTotControl.svelte": {
     "input data-testid=\"managed-tot-draft\"": notTx("Edits a local draft; only Save applies the transmit timeout."),

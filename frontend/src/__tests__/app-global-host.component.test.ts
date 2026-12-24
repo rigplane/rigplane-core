@@ -412,7 +412,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
       flushSync();
       expect(powerEl()).toBeNull();
       expect(document.querySelector('[data-testid="session-hold-status"] button')?.textContent)
-        .toBe('core.app.radioTryAgain');
+        .toBe('Try again');
     } finally {
       release();
       unmount(instance);
