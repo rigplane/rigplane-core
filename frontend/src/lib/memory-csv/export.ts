@@ -18,13 +18,14 @@ import {
   stripControlChars,
 } from './table';
 import {
+  NEUTRAL_TONE_CELLS,
   exportedColumns,
-  formatCsvMode,
+  exportedCsvMode,
   formatDtcsPolarity,
   type MemoryCsvCanonicalColumn,
 } from './mapping';
 
-/** One row by column name; a column that is absent is blank. */
+/** One row by column name; an absent column is blank, or neutral if it is a tone value. */
 type CsvCells = Partial<Record<MemoryCsvCanonicalColumn, string>>;
 
 export interface MemoryCsvExportOptions {
@@ -39,7 +40,7 @@ function drop(row: number, field: string, from: string): MemoryCsvNote {
   return { row, column: null, field, code: 'value-dropped', from, to: null };
 }
 
-/** Sanitise a free-text cell (Name, Comment, Mode): strip controls, guard formulas. */
+/** Sanitise a free-text cell (Name, Comment): strip controls, guard formulas. */
 function textCell(
   row: number,
   column: string,
@@ -168,8 +169,8 @@ function exportRow(
     notes.push({ row: index, column, field, code: 'value-unknown', from: null, to: null });
   };
   // CHIRP opens a blank Offset as 0 and a tone type without its value as 88.5
-  // or 023 NN, without a warning, and those could then go into a radio. A
-  // setting whose value is unknown is therefore left blank and named in Comment.
+  // or 023 NN, without a warning, and those could then go into a radio. So
+  // Duplex and Tone stay blank without their value, and Comment names them.
   const unreported: string[] = [];
   let offsetCell = '';
   if (channel.split) {
@@ -183,6 +184,7 @@ function exportRow(
       unknown('Offset', 'offsetHz');
       unreported.push('split on');
       duplexCell = '';
+      offsetCell = formatMhz(0);
     } else if (!Number.isInteger(txHz) || txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
       return fail({ code: 'out-of-range', column: 'Offset', value: String(txHz) });
     } else {
@@ -193,6 +195,7 @@ function exportRow(
     unknown('Offset', 'offsetHz');
     unreported.push(`shift ${duplexCell}`);
     duplexCell = '';
+    offsetCell = formatMhz(0);
   } else {
     offsetCell = formatMhz(offsetHz ?? 0);
   }
@@ -252,9 +255,10 @@ function exportRow(
       return fail({ code: 'bad-format', column: 'DtcsPolarity', value: String(channel.dtcsPolarity) });
     }
     const spelling = formatDtcsPolarity(channel.dtcsPolarity);
-    if (spelling === null) {
-      // A byte that is not one of the four polarities is never written as a
-      // default: the cell stays blank and the loss is reported.
+    if (spelling !== null) {
+      polarityCell = spelling;
+    } else if (toneMode === 'dtcs') {
+      // A byte that is not one of the four polarities: Tone is blanked below.
       notes.push({
         row: index,
         column: 'DtcsPolarity',
@@ -263,8 +267,6 @@ function exportRow(
         from: String(channel.dtcsPolarity),
         to: null,
       });
-    } else {
-      polarityCell = spelling;
     }
   }
 
@@ -279,28 +281,27 @@ function exportRow(
   const named = textCell(index, 'Name', 'name', channel.name ?? '');
   if (named.note) notes.push(named.note);
 
-  const commentRaw = [
-    commentFor?.(channel, index),
-    ...(unreported.length > 0 ? [unreported.join(', '), 'values not reported by the radio'] : []),
-  ].filter(Boolean).join('; ');
-  const commented = textCell(index, 'Comment', 'comment', commentRaw);
-  if (commented.note) notes.push(commented.note);
-
-  const spelled = formatCsvMode(channel.mode ?? '');
-  const moded = textCell(index, 'Mode', 'mode', spelled.text);
-  const modeCell = moded.cell;
-  if (moded.note) {
-    notes.push(moded.note);
-  } else if (modeCell !== '' && !spelled.known) {
+  // An unknown mode would make CHIRP refuse the row: the nearest one is written.
+  const mode = channel.mode?.trim() ?? '';
+  const spelled = exportedCsvMode(mode);
+  if (!spelled.known) {
     notes.push({
       row: index,
       column: 'Mode',
       field: 'mode',
       code: 'value-changed',
       from: channel.mode ?? null,
-      to: modeCell,
+      to: spelled.text,
     });
   }
+
+  const commentRaw = [
+    commentFor?.(channel, index),
+    spelled.known ? null : `mode ${mode || 'not known'}`,
+    ...(unreported.length > 0 ? [unreported.join(', '), 'values not reported by the radio'] : []),
+  ].filter(Boolean).join('; ');
+  const commented = textCell(index, 'Comment', 'comment', commentRaw);
+  if (commented.note) notes.push(commented.note);
 
   return {
     cells: {
@@ -314,7 +315,7 @@ function exportRow(
       cToneFreq: cTone.cell,
       DtcsCode: dtcsCell,
       DtcsPolarity: polarityCell,
-      Mode: modeCell,
+      Mode: spelled.text,
       Comment: commented.cell,
     },
     result: { row: index, ok: true, error: null, notes },
@@ -333,9 +334,11 @@ export function exportMemoryCsv(
     if (cells !== null) written.push(cells);
   });
   const columns = exportedColumns(written);
+  const neutral: CsvCells = NEUTRAL_TONE_CELLS;
   const lines = [
     columns.join(','),
-    ...written.map((cells) => columns.map((column) => quoteField(cells[column] ?? '', ',')).join(',')),
+    ...written.map((cells) =>
+      columns.map((column) => quoteField(cells[column] || neutral[column] || '', ',')).join(',')),
   ];
   return { csv: lines.join('\n'), rows, fileNotes: [] };
 }
