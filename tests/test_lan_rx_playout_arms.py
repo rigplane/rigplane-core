@@ -9,8 +9,16 @@ import random
 import statistics
 from pathlib import Path
 
+import pytest
+
 from rigplane.audio import AudioPacket
-from rigplane.audio.lan_stream import _RxPlayoutBuffer
+from rigplane.audio.lan_stream import (
+    _RX_CALM_WINDOW,
+    _RX_DECAY_RATE,
+    _RX_MAX_DELAY,
+    _RX_MIN_DELAY,
+    _RxPlayoutBuffer,
+)
 from rigplane.core.types import AudioCodec
 from rigplane.testing.timing import ManualClock
 
@@ -341,3 +349,88 @@ def test_two_short_gaps_on_a_full_rate_source_are_not_paced() -> None:
         if not (10.0 <= row[0] < 10.15 or 12.0 <= row[0] < 12.15)
     ]
     assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0
+
+
+def two_gaps(duration: float, kind: str, *, late_wakeups: bool) -> list[Arrival]:
+    """Two 1.5 s gaps at 10 s and 20 s, then 90 ms ingress stalls every 10 s.
+
+    ``paused``: the radio stops and resumes with the next sequence number.
+    ``lost``: the numbers keep advancing but nothing arrives.
+    ``held``: everything arrives in one burst when the gap ends.
+    """
+    rows: list[Arrival] = []
+    for sent, size, seq, ident in pairs(duration, 50):
+        at = sent
+        for start in (10.0, 20.0):
+            if kind == "paused" and at >= start:
+                at += 1.5
+            elif kind != "paused" and start <= sent < start + 1.5:
+                at = start + 1.5 if kind == "held" else float("inf")
+        if late_wakeups and at >= 30 and at % 10 < 0.090:
+            at += 0.090 - at % 10
+        rows.append((at, size, seq, ident))
+    return rows
+
+
+@pytest.mark.parametrize("late_wakeups", [False, True])
+@pytest.mark.parametrize("kind", ["paused", "lost", "held"])
+def test_playout_delay_recovers_after_two_gaps(kind: str, late_wakeups: bool) -> None:
+    """MOR-6520: the delay leaves its cap although small excursions continue."""
+    # Calm window plus the whole decay range, counted from the last gap end.
+    recovery = _RX_CALM_WINDOW + (_RX_MAX_DELAY - _RX_MIN_DELAY) / _RX_DECAY_RATE
+    result = replay(
+        two_gaps(120.0, kind, late_wakeups=late_wakeups),
+        21.5 + recovery + 1.0,
+        pop_latency=0.020 if late_wakeups else 0.0,
+    )
+    print(kind, late_wakeups, result)
+    # A 90 ms stall needs 130 ms; one datagram is at most 14.2 ms.
+    limit = 130 + 14.3 if late_wakeups else 120
+    assert result["delay_ms_final"] <= limit
+    # Each gap costs at most its own length of the media that arrived.
+    assert result["discarded_though_arrived_seconds"] <= 3.0
+
+
+def test_playout_resumes_with_jitter_margin_after_a_pause() -> None:
+    """MOR-6520: on-time packets after a restart are not measured as late."""
+    rng = random.Random(6520)
+    arrivals = [
+        (at + rng.uniform(0, 0.060) if at > 23 else at, size, seq, ident)
+        for at, size, seq, ident in two_gaps(60.0, "paused", late_wakeups=False)
+    ]
+    result = replay(arrivals, 60.0)
+    assert result["delay_ms_max"] == 120
+    # The cursor overruns a paused radio by at most the concealment budget.
+    assert result["discarded_though_arrived_seconds"] <= 2 * _RX_MAX_DELAY
+
+
+def test_decay_waiting_for_an_older_excursion_is_not_saved_up() -> None:
+    """MOR-6520: when a peak leaves the window the delay still falls slowly."""
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    arrivals = pairs(80.0, 50)
+    # 500 ms at 5 s, then 260 ms at 30 s: the decay reaches 300 ms near 47 s
+    # and must wait there until 60 s.
+    held = [
+        (
+            5.5 if 5 <= at < 5.5 else 30.26 if 30 <= at < 30.26 else at,
+            size,
+            seq,
+            ident,
+        )
+        for at, size, seq, ident in arrivals
+    ]
+    delays: list[tuple[float, float]] = []
+    for at, size, seq, ident in held:
+        while (deadline := buffer.deadline) is not None and deadline < at:
+            clock.advance(max(0.0, deadline - clock()))
+            buffer.pop(clock())
+            delays.append((clock(), buffer.delay))
+        clock.advance(max(0.0, at - clock()))
+        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
+        buffer.push(packet, clock())
+    waiting = [delay for at, delay in delays if 52 <= at <= 59]
+    assert min(waiting) == max(waiting) == pytest.approx(0.300, abs=0.001)
+    after = {round(at): delay for at, delay in delays}
+    assert after[62] >= 0.300 - 3 * _RX_DECAY_RATE
+    assert after[74] == pytest.approx(0.120, abs=0.015)
