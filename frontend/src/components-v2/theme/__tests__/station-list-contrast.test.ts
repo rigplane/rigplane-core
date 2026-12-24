@@ -32,7 +32,7 @@ function ruleBody(style: string, pattern: RegExp): string {
 }
 
 function colorVar(body: string): string {
-  const m = body.match(/color:\s*(var\(--[\w-]+\))/);
+  const m = body.match(/(?:^|[;\s{])color:\s*(var\(--[\w-]+(?:\s*,[^)]*)?\))/);
   expect(m, `expected a var() color in: ${body.trim().slice(0, 120)}`).not.toBeNull();
   return m![1];
 }
@@ -45,7 +45,7 @@ function rgbaOf(body: string): [number, number, number, number] {
 }
 
 function bgVar(body: string): string {
-  const m = body.match(/background:\s*(var\(--[\w-]+\)[^;]*)/);
+  const m = body.match(/background:\s*(var\(--[\w-]+(?:\s*,[^)]*)?\)[^;]*)/);
   expect(m, `expected a var() background in: ${body.trim().slice(0, 120)}`).not.toBeNull();
   return m![1];
 }
@@ -149,6 +149,23 @@ const statusBarBg = bgVar(ruleBody(statusStyle, /\.status-bar\s*\{([^}]*)\}/));
 const nowPlayingBg = rgbaOf(ruleBody(statusStyle, /\.now-playing\s*\{([^}]*)\}/));
 const npLiveBg = rgbaOf(ruleBody(statusStyle, /\.np-live\s*\{([^}]*)\}/));
 
+/** Split a captured `var(--name[, fallback])` into its token name and fallback. */
+function varRef(expr: string): { name: string; fallback: string | null } {
+  const m = expr.match(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)/);
+  expect(m, `expected a var() reference in: ${expr}`).not.toBeNull();
+  return { name: m![1], fallback: m![2]?.trim() ?? null };
+}
+
+const colFreqRef = varRef(colFreqColor);
+const sortableHoverRef = varRef(sortableHoverColor);
+const pageBtnHoverRef = varRef(pageBtnHoverColor);
+const fetchBtnRef = varRef(fetchBtnColor);
+const tuneBtnRef = varRef(tuneBtnColor);
+const npLiveRef = varRef(npLiveColor);
+const modalRef = varRef(modalBg);
+const theadRef = varRef(theadBg);
+const statusBarRef = varRef(statusBarBg);
+
 describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () => {
   it('components read the pinned tokens and surfaces', () => {
     // Text colours: the S meter colour for list text, the cyan badge colour
@@ -193,46 +210,46 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
 
   for (const { id, tokens } of skins) {
     it(`${id}: station text and LIVE mark are >= ${MIN_RATIO}:1`, () => {
-      const text = (name: string): [number, number, number] => {
-        const v = resolve(name, tokens, base);
-        expect(v, `${id} has no resolvable ${name}`).toBeTruthy();
-        expect(v!, `${id} ${name} is not a hex literal`).toMatch(/^#[0-9a-fA-F]{3,6}$/);
+      // Measure the colours the components actually declare: a component
+      // that switches to an unreadable variable must fail here, not just
+      // in the pin test above.
+      const paint = (ref: { name: string; fallback: string | null }): [number, number, number] => {
+        const v = resolve(ref.name, tokens, base) ?? ref.fallback;
+        expect(v, `${id} has no resolvable ${ref.name}`).toBeTruthy();
+        expect(v!, `${id} ${ref.name} is not a hex literal`).toMatch(/^#[0-9a-fA-F]{3,6}$/);
         return rgbOf(v!);
       };
-      const cardHex = resolve('--v2-bg-card', tokens, base)!;
-      const darkestHex = resolve('--v2-bg-darkest', tokens, base)!;
-      expect(cardHex, `${id} has no resolvable --v2-bg-card`).toMatch(/^#[0-9a-fA-F]{3,6}$/);
-      expect(darkestHex, `${id} has no resolvable --v2-bg-darkest`).toMatch(
-        /^#[0-9a-fA-F]{3,6}$/,
-      );
-      const cardRgb = rgbOf(cardHex);
-      const darkestRgb = rgbOf(darkestHex);
+      const colFreqFg = paint(colFreqRef);
+      const sortableHoverFg = paint(sortableHoverRef);
+      const pageBtnHoverFg = paint(pageBtnHoverRef);
+      const fetchFg = paint(fetchBtnRef);
+      const tuneFg = paint(tuneBtnRef);
+      const liveFg = paint(npLiveRef);
+      const modalRgb = paint(modalRef);
+      const theadRgb = paint(theadRef);
+      const statusRgb = paint(statusBarRef);
 
-      const sText = text('--v2-meter-source-s-text');
-      const badgeCyan = text('--v2-badge-cyan-text');
-      const swrText = text('--v2-meter-source-swr-text');
-
-      // Frequency column: on the card, and in an expanded row (cyan tint).
-      // Sortable-header hover and page-button hover share the card surface.
-      const expandedCard = composite(cardRgb, expandedBg);
-      // Fetch button: cyan badge text on its own cyan tint over the card.
-      const fetchBg = composite(cardRgb, fetchBtnBg);
+      // Frequency column: on the modal card, and in an expanded row (cyan tint).
+      const expandedCard = composite(modalRgb, expandedBg);
+      // Sortable-header hover sits in the thead surface; page-button hover
+      // and the fetch button sit on the modal card.
+      const fetchBg = composite(modalRgb, fetchBtnBg);
       // Tune button: inside the expanded detail row (detail tint over card).
-      const tuneBg = composite(composite(cardRgb, detailRowBg), tuneBtnBg);
+      const tuneBg = composite(composite(modalRgb, detailRowBg), tuneBtnBg);
       // LIVE mark: green tint over the now-playing tint over the status bar.
       const liveBg = composite(
-        composite(darkestRgb, nowPlayingBg),
+        composite(statusRgb, nowPlayingBg),
         npLiveBg,
       );
 
       const pairs: Array<{ label: string; fg: [number, number, number]; bg: [number, number, number] }> = [
-        { label: 'frequency column', fg: sText, bg: cardRgb },
-        { label: 'frequency column (expanded row)', fg: sText, bg: expandedCard },
-        { label: 'sortable header hover', fg: sText, bg: cardRgb },
-        { label: 'page button hover', fg: sText, bg: cardRgb },
-        { label: 'fetch button', fg: badgeCyan, bg: fetchBg },
-        { label: 'tune button (expanded row)', fg: badgeCyan, bg: tuneBg },
-        { label: 'LIVE mark', fg: swrText, bg: liveBg },
+        { label: 'frequency column', fg: colFreqFg, bg: modalRgb },
+        { label: 'frequency column (expanded row)', fg: colFreqFg, bg: expandedCard },
+        { label: 'sortable header hover', fg: sortableHoverFg, bg: theadRgb },
+        { label: 'page button hover', fg: pageBtnHoverFg, bg: modalRgb },
+        { label: 'fetch button', fg: fetchFg, bg: fetchBg },
+        { label: 'tune button (expanded row)', fg: tuneFg, bg: tuneBg },
+        { label: 'LIVE mark', fg: liveFg, bg: liveBg },
       ];
 
       for (const { label, fg, bg } of pairs) {
