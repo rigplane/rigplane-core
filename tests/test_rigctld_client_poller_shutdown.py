@@ -1,15 +1,33 @@
 """Deterministic shutdown races at the rigctld transport await boundary."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from fake_rigctld import FakeRigctldServer
+from rigplane import cli
 from rigplane.backends.rigctld_client.radio import (
     RigctldClientObservationPoller,
     RigctldClientRadio,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.runtime.managed_tx_authority import ShutdownResult
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until,
+    await_until_released,
+)
+from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.web_startup import (
+    attach_managed_tx_composition,
+    prepare_managed_tx_observation_generation,
+)
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -229,3 +247,129 @@ async def test_web_shutdown_during_real_tcp_reconnect(monkeypatch, caplog):
                     _, writer = task.result()
                     writer.close()
                     await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+
+
+@asynccontextmanager
+async def _managed_rig(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
+    """The production managed-TX graph and poller on a fake daemon.
+
+    ``failed_connects`` counts the transport opens the poller lost.
+    """
+    fake = FakeRigctldServer()
+    await fake.start()
+    radio = RigctldClientRadio(host=fake.host, port=fake.port)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await radio.connect()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    prepare_managed_tx_observation_generation(server)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    store = server.command_state_store
+    poller = radio.create_observation_poller(callback=lambda _: None)
+    poller.bind_provider_generation(
+        capture=lambda: store.provider_generation,
+        advance=store.begin_provider_generation,
+    )
+    rig = SimpleNamespace(
+        fake=fake,
+        host=fake.host,
+        port=fake.port,
+        composition=composition,
+        failed_connects=0,
+        shutting=None,
+    )
+    connect = radio._transport.connect
+
+    async def counted_connect() -> None:
+        try:
+            await connect()
+        except Exception:
+            rig.failed_connects += 1
+            raise
+
+    monkeypatch.setattr(radio._transport, "connect", counted_connect)
+    await poller.start()
+    try:
+        yield rig
+    finally:
+        clock = asyncio.get_running_loop().time
+        assert isinstance(clock, VirtualClock)
+        if rig.shutting is None:
+            rig.shutting = asyncio.create_task(
+                cli._shutdown_managed_tx_composition(composition)
+            )
+        # Bounded by the drain and settle times, also when the release is lost.
+        await await_until_released(
+            rig.shutting.done, clock, step=0.5, description="the shutdown to end"
+        )
+        await rig.shutting
+        await poller.stop()
+        await radio.disconnect()
+        await rig.fake.stop()
+
+
+async def _lose_link(rig: SimpleNamespace, clock: VirtualClock) -> None:
+    """Stop the daemon and stop the clock at the first failed reconnect."""
+    await rig.fake.stop()
+    await await_until_released(
+        lambda: (
+            rig.failed_connects
+            and rig.composition.authority.snapshot_nowait().provider_generation is None
+        ),
+        clock,
+        timeout=30,
+        description="the first reconnect to fail",
+    )
+
+
+async def test_link_returning_between_polls_carries_the_owed_release(
+    virtual_clock: VirtualClock, tmp_path, monkeypatch
+):
+    """MOR-6465: keyed, link lost, quit, link back 2 s into the 3 s drain.
+
+    The poll cadence is 2 s, so the poll-driven reconnect tries 1.5 s and
+    3.5 s after the signal and misses this link.
+    """
+    async with _managed_rig(tmp_path, monkeypatch) as rig:
+        submission = await rig.composition.authority.submit_transmit_on()
+        await submission.wait_settlement()
+        assert rig.fake.state.ptt == 1
+        await _lose_link(rig, virtual_clock)
+        await virtual_clock.elapse(0.5)
+        rig.shutting = asyncio.create_task(
+            cli._shutdown_managed_tx_composition(rig.composition)
+        )
+        await virtual_clock.elapse(2.0)
+        assert not rig.shutting.done()
+        assert rig.composition.release_required
+
+        # The same radio, still keyed, behind a daemon that is back.
+        rig.fake = FakeRigctldServer(
+            host=rig.host, port=rig.port, state=rig.fake.state
+        )
+        await rig.fake.start()
+        assert rig.fake.state.ptt == 1
+        await virtual_clock.elapse(0.3)
+        await await_until(
+            lambda: rig.fake.state.ptt == 0,
+            timeout=10,
+            description="the owed release to reach the radio inside the drain",
+        )
+        await await_until(
+            rig.shutting.done, timeout=10, description="the drain to finish"
+        )
+        result = await rig.composition.shutdown(asyncio.Event())
+        assert result is ShutdownResult.DRAINED
+        assert "T 1" not in rig.fake.commands_seen
+
+
+async def test_lost_link_without_an_owed_release_keeps_the_poll_cadence(
+    virtual_clock: VirtualClock, tmp_path, monkeypatch
+):
+    async with _managed_rig(tmp_path, monkeypatch) as rig:
+        await _lose_link(rig, virtual_clock)
+        assert not rig.composition.release_required
+        failed = rig.failed_connects
+        await virtual_clock.elapse(1.5)
+        assert rig.failed_connects == failed
