@@ -2056,8 +2056,10 @@ class TestStartupBusyHoldBudget:
         async def _capture_conninfo(*_args: object, **_kwargs: object) -> None:
             conninfo_tokens.append(radio._token)
 
-        async def _wait_probe(_seconds: float) -> None:
+        async def _wait_probe(seconds: float) -> None:
             nonlocal second_connect
+            if seconds < 1:
+                return  # the patch also catches the handshake's short sleeps
             stub = SimpleNamespace(_radio=radio)
             guard = ControlHandler._backend_recovering(stub)  # noqa: SLF001
             wait_probes.append(
@@ -2118,6 +2120,7 @@ class TestStartupBusyHoldBudget:
         assert radio._audio_codec == AudioCodec.PCM_2CH_16BIT
         assert radio.conn_state is RadioConnectionState.CONNECTED
         assert radio.startup_busy_hold_event.is_set() is False
+        await radio.disconnect()
         assert radio.startup_busy_hold_retry_in_seconds is None
         await radio.disconnect()
 

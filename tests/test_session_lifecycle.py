@@ -1639,7 +1639,7 @@ async def test_connect_during_recovery_busy_wait_sends_no_second_login(
     from rigplane.radio import IcomRadio
     from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
 
-    radio = IcomRadio("127.0.0.1")
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
     lc, mech, _events = _mor6378_lifecycle(
         _VirtualClock(), monkeypatch, max_recovery_attempts=3
     )
@@ -1667,7 +1667,7 @@ async def test_second_connect_during_reconnect_task_wait_sends_no_login(
     """Power-on during the reconnect task's wait answers at once, no login."""
     from rigplane.radio import IcomRadio
 
-    radio = IcomRadio("127.0.0.1")
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
     lc, mech, _events = _mor6378_lifecycle(_VirtualClock(), monkeypatch)
     radio._session_lifecycle = lc
     lc._connected_once = True

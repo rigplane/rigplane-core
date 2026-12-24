@@ -392,6 +392,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # Watchdog timing (used by _watchdog_loop)
     WATCHDOG_CHECK_INTERVAL = 0.5
+    # True while ``connect`` runs on the radio's reconnect task (MOR-6378).
+    _reconnect_connect_running = False
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
     # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
@@ -1671,17 +1673,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
         """
-        if self._session_lifecycle._reconnect_loop_caller:
+        if self._reconnect_connect_running:
             # MOR-6378: the reconnect task holds the lock below for as long
             # as the radio stays busy; answer now instead of waiting on it.
             raise ConnectionError("backend is already managing radio recovery")
         async with self._connect_lock:
             if self.connected:
                 return
-            if self._session_lifecycle.recovery_in_flight():
-                # MOR-6378: the data-path recovery owns the link's login
-                # loop; it does not take this lock.
-                raise ConnectionError("backend is already managing radio recovery")
             # A new connect starts a fresh audio-silence episode (MOR-3401):
             # a repair budget exhausted on the old connection is forgotten.
             session = getattr(self, "_audio_session", None)
@@ -1697,13 +1695,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # after our own link died (MOR-6378): the lifecycle paces its
             # busy refusals and never gives up. Cleared below whatever happens.
             reconnect_task = getattr(self, "_reconnect_task", None)
-            self._session_lifecycle._reconnect_loop_caller = (
+            self._reconnect_connect_running = (
                 reconnect_task is not None and asyncio.current_task() is reconnect_task
+            )
+            self._session_lifecycle._reconnect_loop_caller = (
+                self._reconnect_connect_running
             )
             try:
                 await self._session_lifecycle.connect()
             finally:
                 self._session_lifecycle._reconnect_loop_caller = False
+                self._reconnect_connect_running = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop

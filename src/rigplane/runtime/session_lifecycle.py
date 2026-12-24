@@ -905,6 +905,9 @@ class CoreRadioSessionLifecycle:
             return
         if self._state is LifecycleState.CONNECTED:
             return
+        if self.recovery_in_flight():
+            # MOR-6378: the data-path recovery owns the link's login loop.
+            raise RigplaneConnectionError("backend is already managing radio recovery")
         self._connect_task = asyncio.ensure_future(self._run_connect())
         try:
             await self._connect_task
