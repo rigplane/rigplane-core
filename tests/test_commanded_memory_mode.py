@@ -179,12 +179,18 @@ async def test_choosing_a_vfo_ends_the_claim(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("model", "addr", "_frames"), _ICOM)
-@pytest.mark.parametrize(("slot", "data"), [("A", "00"), ("B", "01"), (None, "")])
-async def test_the_return_selects_the_vfo_that_was_active(
-    model: str, addr: int, _frames: int, slot: str | None, data: str
+@pytest.mark.parametrize(
+    ("model", "addr"), [("IC-705", 0xA4), ("IC-7300", 0x94), ("IC-7300MK2", 0xB6)]
+)
+@pytest.mark.parametrize("slot", ["A", "B", None])
+async def test_the_return_leaves_the_choice_of_vfo_to_the_radio(
+    model: str, addr: int, slot: str | None
 ) -> None:
-    """Without an observed slot the profile's bare VFO select is sent."""
+    """Core's A/B slot is what it selected, not what the operator pressed.
+
+    ``07 00`` / ``07 01`` would move an operator who chose the other VFO at
+    the radio, so the return is the bare ``07`` whatever slot Core believes in.
+    """
     radio = _radio(model, MockTransport())
     sent: list[bytes] = []
 
@@ -195,33 +201,21 @@ async def test_the_return_selects_the_vfo_that_was_active(
     radio._send_civ_expect = expect  # type: ignore[method-assign]
     store = radio.state_store
     poller = RadioPoller(radio, CommandQueue(), state_store=store)
-    for path, value in (
-        (FieldPath.global_("tx_state", "ptt"), False),
-        (FieldPath.active_slot("0"), slot),
-    ):
-        if value is not None:
-            store.apply_current(
-                Observation(
-                    path=path,
-                    value=value,
-                    source=SourceMetadata(source="test", provider="tests"),
-                    timestamp_monotonic=store._freshness_clock.now(),
-                    max_age=60,
-                )
+    if slot is not None:
+        store.apply_current(
+            Observation(
+                path=FieldPath.active_slot("0"),
+                value=slot,
+                source=SourceMetadata(source="test", provider="tests"),
+                timestamp_monotonic=store._freshness_clock.now(),
+                max_age=60,
             )
-
-    async def read(*, selected: bool) -> object:
-        raise AssertionError("readback is not under test")
-
-    radio.read_relative_vfo = read  # type: ignore[method-assign]
+        )
     try:
-        try:
-            await poller._execute(SetMemoryMode(TuningSource.VFO))
-        except AssertionError:
-            assert slot is not None
+        await poller._execute(SetMemoryMode(TuningSource.VFO))
     finally:
         radio._connected = False
-    assert sent[0].hex() == f"fefe{addr:02x}e007{data}fd"
+    assert [frame.hex() for frame in sent] == [f"fefe{addr:02x}e007fd"]
     assert _claim(radio)[0] == "vfo"
 
 
