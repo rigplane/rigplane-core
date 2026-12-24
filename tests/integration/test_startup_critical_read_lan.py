@@ -75,6 +75,16 @@ async def test_main_frequency_startup_failure_and_second_start(
     monkeypatch.setattr(cli, "acquire_resident_lock", lambda identity: None)
     snapshots = []
     retry_starts = []
+    gate_opened = []
+    begin_retry = AcquisitionScheduler.begin_startup_read_retry
+
+    def record_gate_open(self, **kwargs):
+        gate_opened.append(time.monotonic())
+        return begin_retry(self, **kwargs)
+
+    monkeypatch.setattr(
+        AcquisitionScheduler, "begin_startup_read_retry", record_gate_open
+    )
     retry_exhausted = AcquisitionScheduler.startup_read_retry_exhausted
 
     def record_retry(self, path, *, attempts, initial_budget, now):
@@ -272,6 +282,13 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert event.exit_class == "exited_with_code"
             assert event.exit_code == code
             failure = event.critical_read
+            # The gate's timer starts before its first own read and stops after
+            # its last one, inside the startup step. How much host work the
+            # step does outside that timer is not bounded (MOR-6455).
+            assert len(gate_opened) == start + 1
+            gate_reads = [at for at in reads if at >= gate_opened[start]]
+            gate_reads_seconds = gate_reads[-1] - gate_reads[0]
+            assert gate_reads_seconds > 0
             assert failure.path == str(FREQ)
             assert failure.command == "25 00"
             assert failure.outcome == (
@@ -286,7 +303,7 @@ async def test_main_frequency_startup_failure_and_second_start(
                 assert len(retry_starts) == first_retry + (start == 0)
                 assert failure == snapshots[-1][0].critical_read
                 assert 0 < failure.elapsed_seconds < 40
-                assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
+                assert gate_reads_seconds <= failure.elapsed_seconds <= gate_seconds
                 assert "refused" in output.err
                 assert "Refusing to start a half-working server." in output.err
                 assert FREQ not in snapshots[-1][1]
@@ -299,7 +316,7 @@ async def test_main_frequency_startup_failure_and_second_start(
             # A fire-and-forget initial fetch is not a correlated refusal
             # attempt. Unanswered accounting includes that fetch (MOR-4995).
             assert len(reads) == failure.attempts + (outcome == "refused")
-            assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
+            assert gate_reads_seconds <= failure.elapsed_seconds <= gate_seconds
             assert failure.elapsed_seconds <= snapshots[-1][2] - reads[0]
             assert str(FREQ) in output.err
             assert "command '25 00'" in output.err
