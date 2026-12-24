@@ -80,6 +80,7 @@ async def _simulator(row: Row, **options: Any) -> AsyncIterator[MockIcomRadio]:
     sim = build_lan_personality(
         resolve_radio_profile(model=row.model),
         stateful_ptt=True,
+        main_sub_selectors=True,
         transmit_rule=row.rule,
         **options,
     )
@@ -170,7 +171,8 @@ async def test_control_simulator_keys_the_wrong_side(row: Row) -> None:
     async with _simulator(wrong) as sim, _core(row, sim) as radio:
         await _prepare(sim, radio, row)
         await _key(sim, radio)
-        _assert_keyed(sim, row)
+        with pytest.raises(AssertionError, match="keyed the wrong receiver"):
+            _assert_keyed(sim, row)
 
 
 @pytest.mark.parametrize("row", SPLIT_ROWS, ids=_ids(SPLIT_ROWS))
@@ -182,14 +184,16 @@ async def test_control_split_confirmed_but_ignored(row: Row) -> None:
         await _prepare(sim, radio, row)  # Core sees the ACK
         assert sim.ignored_count == 1
         await _key(sim, radio)
-        _assert_keyed(sim, row)
+        with pytest.raises(AssertionError, match="keyed the wrong receiver"):
+            _assert_keyed(sim, row)
 
 
 @pytest.mark.parametrize("row", SPLIT_ROWS, ids=_ids(SPLIT_ROWS))
 async def test_control_split_refused(row: Row) -> None:
     async with _simulator(row) as sim, _core(row, sim) as radio:
         sim.refused_civ_commands.add(_SPLIT_SET_ON)
-        await _prepare(sim, radio, row)
+        with pytest.raises(CommandError, match="rejected split"):
+            await _prepare(sim, radio, row)
         assert sim.refused_count == 1
         assert not sim.split_on
 
@@ -238,7 +242,8 @@ async def test_control_tuning_confirmed_but_ignored() -> None:
             await _tune(radio, _SUB)
         # Core reads nothing back here: only the simulator's values show it.
         await radio.set_freq(_MAIN.frequency_hz)
-        await _holds(sim, _MAIN)
+        with pytest.raises(AssertionError, match="the simulator to hold"):
+            await _holds(sim, _MAIN)
         assert (sim.vfo("MAIN"), sim.vfo("SUB")) == before
 
 
