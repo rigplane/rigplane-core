@@ -579,7 +579,7 @@ async function fingerOnPtt(page: Page, x: number, y: number) {
   return page.evaluate(([px, py]: [number, number]) => {
     const el = document.elementFromPoint(px, py);
     return el?.closest?.('button.m-ls-ptt') != null;
-  }, [x, y]);
+  }, [x, y] as [number, number]);
 }
 
 for (const viewport of [LANDSCAPE, LANDSCAPE_SMALL]) {
