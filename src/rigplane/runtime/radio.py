@@ -1671,6 +1671,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
         """
+        if self._session_lifecycle._reconnect_loop_caller:
+            # MOR-6378: the reconnect task holds the lock below for as long
+            # as the radio stays busy; answer now instead of waiting on it.
+            raise ConnectionError("backend is already managing radio recovery")
         async with self._connect_lock:
             if self.connected:
                 return

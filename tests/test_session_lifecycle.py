@@ -1664,7 +1664,7 @@ async def test_connect_during_recovery_busy_wait_sends_no_second_login(
 async def test_second_connect_during_reconnect_task_wait_sends_no_login(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A second ``connect()`` waits behind the reconnect task's own loop."""
+    """Power-on during the reconnect task's wait answers at once, no login."""
     from rigplane.radio import IcomRadio
 
     radio = IcomRadio("127.0.0.1")
@@ -1680,13 +1680,10 @@ async def test_second_connect_during_reconnect_task_wait_sends_no_login(
 
     first = asyncio.ensure_future(_automatic())
     await asyncio.wait_for(parked.wait(), timeout=10.0)
-    second = asyncio.ensure_future(radio.connect())
-    done, _pending = await asyncio.wait({second}, timeout=0.05)
-
-    assert not done
+    with pytest.raises(ConnectionError, match="already managing radio recovery"):
+        await asyncio.wait_for(radio.connect(), timeout=10.0)
     assert mech.connect_calls == 1
     assert lc._reconnect_loop_caller is True
 
-    second.cancel()
     first.cancel()
-    await asyncio.wait({first, second})
+    await asyncio.wait({first})
