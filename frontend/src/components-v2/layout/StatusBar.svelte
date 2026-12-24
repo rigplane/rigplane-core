@@ -491,7 +491,7 @@
         <span class="np-icon">📻</span>
         <span class="np-station">{nowPlaying.station}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
-        {#if nowPlaying.on_air && nowPlaying.time_str !== 'local'}<span class="np-live">{t('core.statusbar.nowPlaying.bySchedule')}</span>{/if}
+        {#if nowPlaying.on_air && nowPlaying.time_str !== 'local'}<span class="np-schedule">{t('core.statusbar.nowPlaying.bySchedule')}</span>{/if}
       </button>
       {#if nowPlayingExpanded}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -910,11 +910,11 @@
     white-space: nowrap;
   }
 
-  .np-live {
+  .np-schedule {
     font-size: 8px;
     font-weight: 700;
-    color: #4ade80;
-    background: rgba(74, 222, 128, 0.15);
+    color: var(--v2-text-dim, #888);
+    background: var(--v2-bg-input, #1a1a2e);
     padding: 1px 4px;
     border-radius: 2px;
     letter-spacing: 0.05em;
