@@ -2435,6 +2435,10 @@ for (const { orientation, viewport, root } of [
 
       const line = page.getByTestId('radio-link-line');
       await expect(line).toBeVisible();
+      // Before the checks: a run on the old rule must leave its picture too.
+      await page.screenshot({
+        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}.png`),
+      });
       expect(await effectiveFilters(line), `${name}: the connection-loss line is veiled`).toEqual([]);
 
       const stale = orientation === 'landscape'
@@ -2446,9 +2450,6 @@ for (const { orientation, viewport, root } of [
         expect(await effectiveFilters(page.locator(selector).first()),
           `${name}: ${selector} is not veiled exactly once`).toEqual([VEIL]);
       }
-      await page.screenshot({
-        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}.png`),
-      });
     });
   }
 }
