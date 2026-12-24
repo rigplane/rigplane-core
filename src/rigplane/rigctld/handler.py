@@ -251,6 +251,22 @@ def _is_external_rigctld_radio(radio: object) -> bool:
         return False
 
 
+def _is_external_rigctld_radio(radio: object) -> bool:
+    """Whether ``radio`` is the external-rigctld backend (MOR-6177).
+
+    Its state already speaks Hamlib's units (dB S-meter, 0..1 power
+    fraction), so the raw-domain mirrors must not re-scale it. Detected
+    through the acquisition contract, never a model name.
+    """
+    profile_getter = getattr(radio, "provider_acquisition_profile", None)
+    if not callable(profile_getter):
+        return False
+    try:
+        return getattr(profile_getter(), "provider", None) == "external_rigctld"
+    except Exception:  # pragma: no cover - defensive: never refuse a read
+        return False
+
+
 # Functions: hamlib name → get/set method names
 _FUNC_GET: dict[str, str] = {
     "NB": "get_nb",
