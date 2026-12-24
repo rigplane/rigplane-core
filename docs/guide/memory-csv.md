@@ -20,7 +20,7 @@ search apply. The window names everything the file cannot carry before you save.
 | `rToneFreq`, `cToneFreq` | Transmit tone and tone squelch, Hz |
 | `DtcsCode`, `DtcsPolarity` | DTCS code; `NN`, `NR`, `RN` or `RR`, transmit first |
 | `Mode` | Mode; `CW-R`, `RTTY-R`, `FM-N`, `AM-N` and `C4FM-DN` are written `CWR`, `RTTYR`, `NFM`, `NAM` and `DN` |
-| `Comment` | The radio's own group and channel, when it has groups |
+| `Comment` | The radio's own group and channel, when it has groups; a shift or tone whose value the radio does not report |
 
 `Skip`, `URCALL`, `RPT1CALL`, `RPT2CALL` and `DVCODE` are always blank.
 `RxDtcsCode`, `CrossMode`, `TStep` and `Power` are not written, because a channel
@@ -32,7 +32,10 @@ Import reads files with or without these columns.
   channel have no column.
 - When two groups hold the same channel number, the channels are numbered from 1.
 - The FTX-1 does not report the shift size or the tone frequency of a channel.
-  The shift cells stay blank, and the tone columns are left out.
+  CHIRP would fill a missing value with its own default, so `Duplex` and `Tone`
+  stay blank on such a channel, and `Comment` says what was set, for example
+  "shift +, tone on; values not reported by the radio". Set them again before
+  you write the file to a radio.
 
 ## Import
 
