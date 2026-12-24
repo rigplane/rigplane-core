@@ -574,7 +574,7 @@ test.describe('memory seam, IC-705 simulator: Store in memory mode', () => {
   test('an occupied target keeps its contents and the window reports a mismatch', async ({ page }) => {
     const window = await openMemorySurface(page);
     await expect(page.getByTestId('mw-row-radio/0/6')).toBeVisible();
-    await window.getByTestId('mw-row-radio/0/5').locator(':scope > button').click();
+    await window.getByTestId('mw-row-radio/0/5').locator(':scope > button').click({ timeout: 5_000 });
     await expectServerMain(page, { freqHz: 7_200_000, mode: 'LSB' });
 
     await page.getByTestId('mw-store').click({ timeout: 5_000 });
