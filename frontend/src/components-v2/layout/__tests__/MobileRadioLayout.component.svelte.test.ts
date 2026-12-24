@@ -787,6 +787,45 @@ describe('tune strip buttons have accessible names (MOR-2949)', () => {
   });
 });
 
+// MOR-6159 — the source scan (tooltip-coverage) proves every phone control has
+// a title; these rows prove the state-dependent ones tell the truth.
+describe('phone tooltips follow the state (MOR-6159)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['latch', 'Hold to transmit; double-tap to stay on transmit.'],
+    ['momentary', 'Transmits while held; release to receive.'],
+  ] as const)('PTT promises a lock only when the %s style allows one', (style, title) => {
+    vi.spyOn(runtime, 'pttStyle', 'get').mockReturnValue(style);
+    expect(mountMobile().querySelector<HTMLElement>('.ptt-fab')!.title).toBe(title);
+    expect(mountLandscape().querySelector<HTMLElement>('.m-ls-ptt')!.title).toBe(title);
+  });
+
+  it('a latched PTT button says how to stop', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'unknown', releaseRequired: true });
+    expect(mountMobile().querySelector<HTMLElement>('.ptt-fab')!.title)
+      .toBe('Transmit is held on; press to stop.');
+  });
+
+  it('each step in the list says how far one press tunes', () => {
+    const t = mountMobile();
+    t.querySelector<HTMLButtonElement>('.m-tune-step')!.click();
+    flushSync();
+    const options = [...t.querySelectorAll<HTMLElement>('.m-step-option')];
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) {
+      expect(option.title).toBe(`One arrow press tunes by ${option.textContent!.trim()}.`);
+    }
+  });
+
+  it('every section tab carries its own explanation', () => {
+    const titles = [...mountMobile().querySelectorAll<HTMLElement>('.m-chip')].map((chip) => chip.title);
+    expect(titles.length).toBeGreaterThan(0);
+    expect(titles).not.toContain('');
+    expect(new Set(titles).size).toBe(titles.length);
+  });
+});
+
 // MOR-2240 — phone-landscape must consume the full viewport width, and every
 // scalar the mobile path mounts must render through a formatter (percent/dB),
 // never the raw normalized float the bench caught on the AF slider.
