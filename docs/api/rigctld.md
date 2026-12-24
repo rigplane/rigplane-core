@@ -331,7 +331,7 @@ the handler in the dispatch table, and translates exceptions:
 | `x` | `get_split_mode` | GET | Split TX mode + passband Hz (profile-declared split target) |
 | `X` | `set_split_mode` | SET | Split TX mode + optional passband (profile-declared split target) |
 | `q` | `quit` | CTL | Close connection |
-| `\dump_state` | `dump_state` | CTL | Capability block; the mode masks are the profile's advertised mode list |
+| `\dump_state` | `dump_state` | CTL | Capability block; the model number, the mode masks and the preamp/attenuator lists are the served radio's. Each list holds at most seven steps (Hamlib's limit): a radio with more lists its lowest seven, the others stay settable |
 | `1` | `dump_caps` | CTL | Alias for `dump_state` |
 | `\get_info` | `get_info` | CTL | Rig info string |
 | `\chk_vfo` | `chk_vfo` | CTL | VFO mode check |
@@ -428,7 +428,7 @@ advertised set is refused with `RPRT -1`; `PKTRTTY` is not a Hamlib mode, so
 | `RFPOWER_METER`, `COMP_METER`, `ID_METER`, `VD_METER` | Normalised float | 0.0 … 1.0 |
 | `KEYSPD` | Key speed (WPM) | radio-dependent int |
 | `CWPITCH` | CW pitch (Hz) | radio-dependent int |
-| `PREAMP` | Preamp level in dB | 0 / 12 / 20 |
+| `PREAMP` | Preamp level | the numbers the profile declares for its steps (0 / 12 / 20 on the IC-7610), else the step numbers |
 | `ATT` | Attenuator in dB | the profile's attenuator values (e.g. 0–45 in 3 dB steps on the IC-7610) |
 
 **Writable levels** for `set_level`:

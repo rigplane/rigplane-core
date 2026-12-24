@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 from ..core.radio_protocol import ControlDomainCapable
 from ..core.state_pipeline_contracts import FieldPath
 from .contract import HamlibError, RigctldResponse  # noqa: TID251
+from .dump_state import dump_state_with_radio_facts  # noqa: TID251
 
 logger = logging.getLogger(__name__)
 
@@ -219,9 +220,9 @@ def _receiver_for_vfo(vfo: str | None) -> int:
 
 _YAESU_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    # rig model — placeholder only: YaesuRouting.dump_state always
-    # substitutes it from the radio's TOML (or Dummy for no declared id).
-    "1",  # RIG_MODEL_DUMMY
+    # The model number and the preamp/attenuator lists are placeholders:
+    # ``dump_state_with_radio_facts`` fills them in for the served radio.
+    "1",  # rig model
     "1",  # ITU region
     "30000.000000 56000000.000000 0x1ff -1 -1 0x3 0xf",
     "0 0 0 0 0 0 0",
@@ -662,17 +663,14 @@ class YaesuRouting:
     # -- dump / info ---------------------------------------------------------
 
     def dump_state(self) -> list[str]:
-        state = list(_YAESU_DUMP_STATE)
-        # Substitute the rig model from the radio's TOML config (closes #441),
-        # passed in typed at construction time. Hamlib's dump_state protocol
-        # requires SOME rig_model integer in line 2 — clients parse it
-        # positionally (rigctl_parse.c), and this repo's own rigctld client
-        # never reads it — so a radio whose profile declares no
-        # hamlib_model_id (MOR-6242: None, never an invented number) reports
-        # 1 = RIG_MODEL_DUMMY rather than another rig's id.
-        model_id = self._hamlib_model_id
-        state[1] = "1" if model_id is None else str(int(model_id))
-        return state
+        # The model number is the TOML's (closes #441), passed in typed at
+        # construction time; the level lists come from the profile.
+        return dump_state_with_radio_facts(
+            _YAESU_DUMP_STATE,
+            self._radio,
+            resolved_radio_profile(self._radio),
+            hamlib_model_id=self._hamlib_model_id,
+        )
 
     def get_info(self) -> str:
         raw_model = getattr(self._radio, "model", "Yaesu")

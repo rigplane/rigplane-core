@@ -78,8 +78,7 @@ class DumpStateBlock:
     lines after the filter section end, then preamp, then attenuator
     (the recorded replies in ``tests/fixtures/rigctld_dump_state_*`` pin
     every shape). The attenuator line is ``lines[preamp_index + 1]`` by
-    construction (MOR-3879): a documented position, with no code
-    reading it. ``preamp_index`` is ``-1`` when the block's sections
+    construction (MOR-3879). ``preamp_index`` is ``-1`` when the block's sections
     never close: not a list.
     """
 
@@ -102,8 +101,19 @@ def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | N
     return _parse_dump_state_db_list(block.lines[block.preamp_index])
 
 
+def parse_dump_state_attenuator_values(block: DumpStateBlock) -> tuple[int, ...] | None:
+    """Return the attenuator dB values of a capability block, in daemon order.
+
+    MOR-3879. The list behind the preamp list, with the same reading rules.
+    """
+
+    if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
+        return None
+    return _parse_dump_state_db_list(block.lines[block.preamp_index + 1])
+
+
 def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
-    """Parse one ``\\dump_state`` preamp line into dB values.
+    """Parse one ``\\dump_state`` preamp or attenuator line into dB values.
 
     A blank line is an empty list, not a malformed block: Hamlib prints
     an empty dB list as nothing before the newline.

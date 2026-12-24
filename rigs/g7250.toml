@@ -411,6 +411,8 @@ values = [0, 20]
 # LIVE G7250 2026-11-09 (MOR-4352): read back 00 (off).
 [preamp]
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-6 / page 6:
 # 0x16 0x12 [Real] 00 OFF, 01 FAST, 03 SLOW; 02 MID is [Compat] (stored per

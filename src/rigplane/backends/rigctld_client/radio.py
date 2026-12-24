@@ -47,11 +47,12 @@ from .transport import (
     RigctldControlSupport,
     RigctldLevelSupport,
     RigctldTransport,
+    parse_dump_state_attenuator_values,
     parse_dump_state_control_support,
     parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
-from ...profiles import MeterCalibrationPoint
+from ...profiles import MeterCalibrationPoint, attenuator_on_step
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -986,6 +987,8 @@ class RigctldClientRadio:
         # (explicit or automatic): the same address may serve another
         # radio now. Kept while disconnected.
         self._preamp_db_values: tuple[int, ...] = ()
+        # MOR-3879: the daemon's attenuator values, same block, same life.
+        self._attenuator_db_values: tuple[int, ...] = ()
         # MOR-181: which of the six gated controls the daemon's mask
         # lines list for both directions, read from the same block.
         # ``None`` until a block parsed: missing information must not
@@ -1068,6 +1071,7 @@ class RigctldClientRadio:
         their own ``release_required`` guard.
         """
         self._preamp_db_values = ()
+        self._attenuator_db_values = ()
         self._preamp_lists_asked = False
         self._control_support = None
         self._level_support = None
@@ -1759,8 +1763,21 @@ class RigctldClientRadio:
         return await self.get_attenuator_level(receiver) > 0
 
     async def set_attenuator(self, on: bool, receiver: int = 0) -> None:
+        """Switch the attenuator; "on" is the daemon's only step.
+
+        The profile-backed rule (``IcomRadio.set_attenuator``) on the
+        daemon's list: with several steps, or none named, "on" has no one
+        meaning and is refused before anything is written.
+        """
         self._require_main_receiver(receiver, "set_attenuator")
-        await self._transport.command(f"L ATT {'6' if on else '0'}")
+        db = attenuator_on_step(self._attenuator_db_values) if on else 0
+        if db is None:
+            raise CommandError(
+                "set_attenuator(on=True) is ambiguous for this external rigctld: "
+                f"it lists the attenuator values {list(self._attenuator_db_values)}; "
+                "call set_attenuator_level with the desired dB value instead"
+            )
+        await self.set_attenuator_level(db, receiver)
 
     async def get_attenuator_level(self, receiver: int = 0) -> int:
         self._require_main_receiver(receiver, "get_attenuator_level")
@@ -1769,6 +1786,14 @@ class RigctldClientRadio:
             response_lines=1,
             decode=lambda lines: _parse_int_level(lines[0], "attenuator"),
         )
+
+    def attenuator_db_steps(self) -> tuple[int, ...]:
+        """The daemon's attenuator dB values behind 0 (off).
+
+        MOR-3879. Read with ``+\\dump_state`` like the preamp values; only
+        off until the daemon answered.
+        """
+        return (0, *self._attenuator_db_values)
 
     def project_attenuator_observation_value(self, db: int) -> int:
         return db
@@ -1922,6 +1947,7 @@ class RigctldClientRadio:
         try:
             block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
+            attenuator_values = parse_dump_state_attenuator_values(block)
             support = parse_dump_state_control_support(block)
             level_support = parse_dump_state_level_support(block)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
@@ -1929,6 +1955,8 @@ class RigctldClientRadio:
             return
         if values is not None:
             self._preamp_db_values = values
+        if attenuator_values is not None:
+            self._attenuator_db_values = attenuator_values
         if support is not None:
             self._control_support = support
         if level_support is not None:

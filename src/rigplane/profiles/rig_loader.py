@@ -899,6 +899,7 @@ class RigConfig:
     pre_values: tuple[int, ...] | None
     pre_labels: dict[str, str] | None
     pre_band_groups: tuple[PreampBandGroup, ...]
+    pre_hamlib_db: dict[int, int] | None = field(default=None, kw_only=True)
     agc_modes: tuple[int, ...] | None
     agc_labels: dict[str, str] | None
     agc_readback_modes: tuple[int, ...] | None
@@ -1233,6 +1234,7 @@ class RigConfig:
             pre_values=self.pre_values,
             pre_labels=self.pre_labels,
             pre_band_groups=self.pre_band_groups,
+            pre_hamlib_db=self.pre_hamlib_db,
             agc_modes=self.agc_modes,
             agc_labels=self.agc_labels,
             agc_readback_modes=self.agc_readback_modes,
@@ -2077,6 +2079,34 @@ def _parse_pre_band_groups(
                 f"{later.group} both cover {max(later.min_hz, earlier.min_hz)} Hz"
             )
     return tuple(groups)
+
+
+def _parse_pre_hamlib_db(
+    filename: str, raw: Any, pre_values: tuple[int, ...] | None
+) -> dict[int, int] | None:
+    """Parse ``[preamp].hamlib_db``: preamp step -> rigctld dB (MOR-3879).
+
+    Every key names a declared non-zero step and every number is a distinct
+    positive integer, so a number a client sends selects one step. A step may
+    be left out: it then has no number on the rigctld wire.
+    """
+    if raw is None:
+        return None
+    section = f"{filename}: [preamp].hamlib_db"
+    if not isinstance(raw, dict) or not raw:
+        raise RigLoadError(f"{section} must be a non-empty table of step = dB")
+    steps = {str(step): step for step in pre_values or () if step != 0}
+    unknown = sorted(set(raw) - set(steps))
+    if unknown:
+        raise RigLoadError(
+            f"{section} key {unknown[0]!r} is not a non-zero step of [preamp] values"
+        )
+    numbers = list(raw.values())
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in numbers):
+        raise RigLoadError(f"{section} numbers must be positive integers")
+    if len(set(numbers)) != len(numbers):
+        raise RigLoadError(f"{section} numbers must be distinct")
+    return {steps[key]: number for key, number in raw.items()}
 
 
 def _strict_policy_bool(
@@ -4983,6 +5013,9 @@ def load_rig(path: Path) -> RigConfig:
         pre_values=pre_values,
         pre_labels=pre_labels,
         pre_band_groups=pre_band_groups,
+        pre_hamlib_db=_parse_pre_hamlib_db(
+            filename, pre_section.get("hamlib_db"), pre_values
+        ),
         agc_modes=agc_modes,
         agc_labels=agc_labels,
         agc_readback_modes=agc_readback_modes,

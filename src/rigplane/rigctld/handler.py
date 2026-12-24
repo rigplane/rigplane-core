@@ -39,7 +39,6 @@ from ..core.exceptions import (
 )
 from ..runtime.controller_authority import ControllerAuthority, ControllerError
 from ..core.radio_protocol import (
-    AttenuatorStepsCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
@@ -100,12 +99,18 @@ if TYPE_CHECKING:
     from ..runtime.managed_tx_authority import ManagedTxAuthority
 
 from ..capabilities import CAP_METERS, CAP_RIT
+from .dump_state import (  # noqa: TID251
+    attenuator_wire_steps,
+    dump_state_with_radio_facts,
+    preamp_wire_steps,
+)
 from .routing import (  # noqa: TID251
     _format_normalized_or_raw_float,
     _format_raw_scaled_float,
     _format_strength,
     create_routing,
     rated_max_power_w,
+    resolved_radio_profile,
 )
 
 __all__ = ["RigctldHandler"]
@@ -132,10 +137,12 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 
 
 # ---------------------------------------------------------------------------
-# IC-7610 hardcoded dump_state (hamlib protocol v0 positional format)
+# CI-V dump_state template (hamlib protocol v0 positional format)
 # ---------------------------------------------------------------------------
 # hamlib netrigctl.c parses dump_state as POSITIONAL bare values via atol/sscanf.
 # NO 'key: value' pairs — just bare numbers/strings, one per list entry.
+# The model number and the preamp/attenuator lists are placeholders:
+# ``dump_state_with_radio_facts`` fills them in for the served radio.
 #
 # Mode bits (RIG_MODE_*): AM=0x01 CW=0x02 USB=0x04 LSB=0x08 RTTY=0x10
 #                          FM=0x20 WFM=0x40 CWR=0x80 RTTYR=0x100
@@ -158,9 +165,9 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 #   | RIG_FUNC_NR(0x200) | RIG_FUNC_APF(0x800) | RIG_FUNC_MON(0x1000)
 #   | RIG_FUNC_LOCK(0x10000)
 #   = 0x00011B3E
-_IC7610_DUMP_STATE: list[str] = [
+_CIV_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    "3078",  # rig model (IC-7610)
+    "1",  # rig model (placeholder)
     "1",  # ITU region
     "100000.000000 60000000.000000 0x1ff -1 -1 0x3 0xf",  # RX range
     "0 0 0 0 0 0 0",  # end of RX ranges
@@ -176,8 +183,8 @@ _IC7610_DUMP_STATE: list[str] = [
     "9999",  # max_xit (±9999 Hz, shared register)
     "0",  # max_ifshift
     "0",  # announces
-    "12 20 0",  # preamp (dB values, 0-terminated)
-    "6 12 18 0",  # attenuator (dB values, 0-terminated)
+    "0",  # preamp (placeholder, 0-terminated)
+    "0",  # attenuator (placeholder, 0-terminated)
     "0x00011B3E",  # has_get_func
     "0x00011B3E",  # has_set_func
     "0x5401791B",  # has_get_level
@@ -226,27 +233,6 @@ _SET_LEVEL_FLOAT: dict[str, str] = {
     "MICGAIN": "set_mic_gain",
     "MONITOR_GAIN": "set_monitor_gain",
 }
-
-# Preamp: level index → dB (matches dump_state "12 20 0")
-_PREAMP_IDX_TO_DB: list[int] = [0, 12, 20]
-
-
-def _preamp_index_to_db(index: object) -> int | None:
-    if (
-        not isinstance(index, int)
-        or isinstance(index, bool)
-        or not 0 <= index < len(_PREAMP_IDX_TO_DB)
-    ):
-        return None
-    return _PREAMP_IDX_TO_DB[index]
-
-
-def _preamp_db_to_index(value: float) -> int:
-    db = round(value)
-    return min(
-        range(len(_PREAMP_IDX_TO_DB)),
-        key=lambda i: abs(_PREAMP_IDX_TO_DB[i] - db),
-    )
 
 
 def _is_external_rigctld_radio(radio: object) -> bool:
@@ -1010,6 +996,10 @@ class RigctldHandler:
         # resolved profile, never assumed.
         self._rated_max_power_w = rated_max_power_w(radio)
         self._routing = create_routing(radio, self._rated_max_power_w)
+        resolved = resolved_radio_profile(radio)
+        self._resolved_profile = (
+            resolved if isinstance(resolved, RadioProfile) else None
+        )
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
         self._combined_data_mode = bool(
@@ -2899,7 +2889,7 @@ class RigctldHandler:
                         ]
                     )
                 if level == "PREAMP":
-                    db = _preamp_index_to_db(projected.value)
+                    db = self._preamp_step_to_wire(projected.value)
                     if db is None:
                         return _err(HamlibError.ENAVAIL)
                     return RigctldResponse(values=[str(db)])
@@ -3058,10 +3048,10 @@ class RigctldHandler:
             )
             return RigctldResponse(values=[str(val)])
 
-        # PREAMP — returns dB (0, 12, 20)
+        # PREAMP — returns the profile's Hamlib number for the step
         if level == "PREAMP":
             idx = await self._radio.get_preamp()
-            db = _preamp_index_to_db(idx)
+            db = self._preamp_step_to_wire(idx)
             if db is None:
                 return _err(HamlibError.ENAVAIL)
             self._record_state_sample(
@@ -3108,7 +3098,10 @@ class RigctldHandler:
             "vfo_arg": cmd.vfo_arg,
         }
         if level == "PREAMP" and self._routing is None:
-            params["preamp"] = _preamp_db_to_index(value)
+            try:
+                params["preamp"] = self._preamp_wire_to_step(value)
+            except ValueError:
+                return _err(HamlibError.EINVAL)
         # RFPOWER resolves ONCE here, inside intent construction: the same
         # shared call produces the wire byte (``power_native``) and the
         # admitted readback (``power_level``) the pending overlay expects,
@@ -3137,23 +3130,31 @@ class RigctldHandler:
         )
         return _ok()
 
-    def _attenuator_db_steps(self) -> tuple[int, ...] | None:
-        """Legal attenuator dB steps the radio publishes, or ``None``.
+    def _preamp_step_to_wire(self, step: object) -> int | None:
+        """Hamlib's number for a native preamp step, ``None`` if it has none."""
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            return None
+        steps = preamp_wire_steps(self._radio, self._resolved_profile)
+        if step == 0 or steps is None:
+            return step
+        return steps.get(step)
 
-        Anything a radio or test double returns that is not a non-empty
-        sequence of plain ints yields ``None`` so the caller forwards the
-        unsnapped value.
+    def _preamp_wire_to_step(self, value: float) -> int:
+        """The native preamp step nearest to Hamlib's number.
+
+        Raises ``ValueError`` (``EINVAL``) for "on" when the radio names no
+        step: snapping would turn the preamp off and answer success.
         """
-        steps = (
-            self._radio.attenuator_db_steps()
-            if isinstance(self._radio, AttenuatorStepsCapable)
-            else None
+        number = round(value)
+        steps = preamp_wire_steps(self._radio, self._resolved_profile)
+        if steps is None:
+            return number
+        if not steps and number > 0:
+            raise ValueError("the radio names no preamp step")
+        return min(
+            (0, *sorted(steps)),
+            key=lambda step: abs(steps.get(step, 0) - number),
         )
-        if not isinstance(steps, (tuple, list)) or not steps:
-            return None
-        if any(isinstance(step, bool) or not isinstance(step, int) for step in steps):
-            return None
-        return tuple(steps)
 
     async def _execute_set_level(
         self,
@@ -3220,7 +3221,7 @@ class RigctldHandler:
             return HamlibError.OK
 
         if level == "PREAMP":
-            await self._radio.set_preamp(_preamp_db_to_index(value))
+            await self._radio.set_preamp(self._preamp_wire_to_step(value))
             return HamlibError.OK
 
         if level == "ATT":
@@ -3228,9 +3229,12 @@ class RigctldHandler:
             # tie between two steps snaps to the larger one. A radio that
             # publishes no steps gets the rounded dB unsnapped — the
             # radio (or its downstream service) decides.
-            steps = self._attenuator_db_steps()
+            steps = attenuator_wire_steps(self._radio, self._resolved_profile)
             db = round(value)
             if steps is not None:
+                if db > 0 and not any(steps):
+                    # Only "off" is named: snapping would answer success.
+                    return HamlibError.EINVAL
                 db = min(steps, key=lambda step: (abs(step - db), -step))
             await self._radio.set_attenuator_level(db)
             return HamlibError.OK
@@ -3763,7 +3767,14 @@ class RigctldHandler:
         values = list(
             self._routing.dump_state()
             if self._routing is not None
-            else _IC7610_DUMP_STATE
+            else dump_state_with_radio_facts(
+                _CIV_DUMP_STATE,
+                self._radio,
+                self._resolved_profile,
+                hamlib_model_id=getattr(
+                    self._resolved_profile, "hamlib_model_id", None
+                ),
+            )
         )
         if self._mode_profiled:
             mask = 0

@@ -108,6 +108,7 @@ __all__ = [
     "AntennaControlCapable",
     "AttenuatorObservationProjectable",
     "AttenuatorStepsCapable",
+    "attenuator_steps",
     "CwControlCapable",
     "VoiceControlCapable",
     "SystemControlCapable",
@@ -2238,6 +2239,23 @@ class AttenuatorStepsCapable(Protocol):
         accepts. Synchronous; never touches the wire.
         """
         ...
+
+
+def attenuator_steps(radio: object) -> tuple[int, ...] | None:
+    """The attenuator steps a radio publishes, or ``None``.
+
+    One typed lookup of :class:`AttenuatorStepsCapable` for every radio
+    class. Anything that is not a non-empty sequence of plain ints (a radio
+    that publishes nothing, a test double) is ``None``.
+    """
+    if getattr_static(radio, "attenuator_db_steps", None) is None:
+        return None
+    steps: object = cast(AttenuatorStepsCapable, radio).attenuator_db_steps()
+    if not isinstance(steps, (tuple, list)) or not steps:
+        return None
+    if any(isinstance(step, bool) or not isinstance(step, int) for step in steps):
+        return None
+    return tuple(steps)
 
 
 @runtime_checkable
