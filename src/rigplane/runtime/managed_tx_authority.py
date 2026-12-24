@@ -856,6 +856,21 @@ class ManagedTxAuthority:
         """Advance the abort fence and return before provider settlement."""
         return await self._submit_ingress("force_off")
 
+    async def submit_release_ours(self) -> ManagedTxSubmission:
+        """The release nobody asked for: PTT-off only if the TX may be ours.
+
+        MOR-6200: a link loss, a quit, an ended session or lost audio must not
+        cut a transmission RigPlane did not start. Queued keys and unsent CW
+        are cancelled either way.
+        """
+        return await self._submit_ingress("release_ours")
+
+    async def release_ours(self) -> ManagedTxOutcome:
+        """:meth:`submit_release_ours`, drained like :meth:`force_off`."""
+        submission = await self.submit_release_ours()
+        await submission.wait_settlement()
+        return submission.outcome
+
     async def admit_managed_write(self, intent: CommandIntent) -> bool:
         """Apply the sole managed-intent relay policy without altering ``intent``."""
         if not isinstance(intent, CommandIntent):
@@ -1090,7 +1105,7 @@ class ManagedTxAuthority:
         self._provider_generation = None
         self._retry_due = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
-        if self._state.release_required:
+        if self._ours_or_unknown_locked():
             self._reduce_locked(ForceOff(None, self._attempt_id_locked()))
         else:
             self._notify_changed_locked()
@@ -1149,7 +1164,7 @@ class ManagedTxAuthority:
                 self._require_open_locked()
                 self._shutting_down = True
                 self._shutdown_termination = termination
-                transition = self._force_off_locked()
+                transition = self._release_ours_locked()
                 self._wakeup.wake()
         if task is None:
             task = asyncio.create_task(
@@ -1202,7 +1217,12 @@ class ManagedTxAuthority:
                 if not self._state_is_clean_locked():
                     raise RuntimeError("managed TX shutdown drain lost clean state")
                 generation = self._provider_generation
-            logger.info("managed TX shutdown: force_receive accepted; release drained")
+            if transition.state.release_required:
+                logger.info(
+                    "managed TX shutdown: force_receive accepted; release drained"
+                )
+            else:
+                logger.info("managed TX shutdown: no transmission of ours to release")
             if generation is not None:
                 await retire_provider(generation)
             async with self._lock:
@@ -1325,7 +1345,9 @@ class ManagedTxAuthority:
         self, action: str, owner: str | None = None
     ) -> ManagedTxSubmission:
         async with self._lock:
-            self._require_ingress_open_locked(release=action == "force_off")
+            self._require_ingress_open_locked(
+                release=action in ("force_off", "release_ours")
+            )
             transition, full_force = self._transition_locked(action, owner)
             if transition is None:
                 transition = ManagedTxTransition(self._state, ManagedTxOutcome.REJECTED)
@@ -1348,6 +1370,8 @@ class ManagedTxAuthority:
         generation = self._provider_generation
         if action == "force_off":
             return self._force_off_locked(), True
+        if action == "release_ours":
+            return self._release_ours_locked(), True
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
                 return self._reduce_locked(
@@ -1408,6 +1432,12 @@ class ManagedTxAuthority:
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())
         )
+
+    def _release_ours_locked(self) -> ManagedTxTransition:
+        if self._ours_or_unknown_locked():
+            return self._force_off_locked()
+        self._pending_abort_cleanup.append(self._abort_fence.force_off())
+        return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
 
     def _note_tot_cut_locked(self) -> None:
         """Name the TOT cut about to fire: one WARNING line (MOR-4978).
@@ -1536,7 +1566,12 @@ class ManagedTxAuthority:
         transition = reduce_managed_tx(self._state, event)
         changed = transition.state != self._state
         was_clean = self._state_is_clean_locked()
+        release_was_owed = self._release_is_owed_locked()
         self._state = transition.state
+        if not release_was_owed and self._release_is_owed_locked():
+            # This release is for what began before it; what begins while it
+            # finishes is ours again (MOR-6200).
+            self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
         # A new stop, a new key and a finished release each start the bound over.
@@ -1551,9 +1586,13 @@ class ManagedTxAuthority:
             self._not_transmitting_due = None
         if self._state_is_clean_locked():
             # A release given up on did not end the transmission: a reading
-            # that says transmit still refuses the next key (MOR-3537).
-            if not was_clean and not isinstance(event, ReleaseGivenUp):
-                self._idle_since = self._clock()
+            # that says transmit still refuses the next key (MOR-3537), and
+            # it still counts as ours (MOR-6200).
+            if not was_clean:
+                if isinstance(event, ReleaseGivenUp):
+                    self._abort_fence.unrecorded_tx = True
+                else:
+                    self._idle_since = self._clock()
             self._release_drained.set()
         else:
             self._release_drained.clear()
@@ -1796,6 +1835,15 @@ class ManagedTxAuthority:
             and not self._state.release_required
             and self._state.pending_effect is None
         )
+
+    def _ours_or_unknown_locked(self) -> bool:
+        """Whether a transmission on the air may be ours (MOR-6200).
+
+        The one question every automatic release asks. A radio's PTT reading
+        is no part of it: it never says who keyed. An unrecorded transmission
+        counts until a release that began after it has finished.
+        """
+        return not self._state_is_clean_locked() or self._abort_fence.unrecorded_tx
 
     def _radio_tx_refusal_locked(self) -> str | None:
         """Refusal code while the radio transmits and Core holds and owes no TX."""
