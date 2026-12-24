@@ -131,9 +131,8 @@ describe('MemoryTransferDialog', () => {
 
   it('shows the exact old and new numbers before anything is sent', () => {
     const { send } = open();
-    expect(rows().map((item) => item.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
-      expect.stringMatching(/^CH1 01 .* 10$/), expect.stringMatching(/^CH2 02 .* 12$/),
-    ]);
+    const cells = rows().map((item) => [...item.querySelectorAll('td')].map((cell) => cell.textContent?.trim()));
+    expect(cells).toEqual([[expect.stringMatching(/^CH1\s+01\s/), '10'], [expect.stringMatching(/^CH2\s+02\s/), '12']]);
     expect(send).not.toHaveBeenCalled();
   });
 

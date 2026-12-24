@@ -358,7 +358,7 @@ def build_memory_record_set(
     """Build the ``1A 00`` SET frame that writes ``record`` byte for byte.
 
     ``record`` is what a read of a slot of the same radio returned after the
-    address, possibly edited (:mod:`.memory_edit`), so nothing is encoded
+    address, possibly edited (:mod:`._memory_edit`), so nothing is encoded
     here (MOR-6206).
     """
     expected = require_write_layout(memory).wire_record_length()

@@ -13,12 +13,12 @@ from pathlib import Path
 import pytest
 
 from rigplane.commands import build_memory_record_set, parse_civ_frame
-from rigplane.commands._memory_layout import record_field_offset
-from rigplane.commands.memory_edit import (
+from rigplane.commands._memory_edit import (
     decode_memory_record,
     edit_memory_record,
     editable_memory_fields,
 )
+from rigplane.commands._memory_layout import record_field_offset
 from rigplane.core.memory_change import EMPTY_REVISION, MemoryEdit, record_revision
 from rigplane.core.types import RepeaterShiftDirection, ToneSquelchType
 from rigplane.profiles import get_radio_profile

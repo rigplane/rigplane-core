@@ -20,7 +20,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never
 
 from rigplane.commands import parse_ack_nak
-from rigplane.commands.memory_edit import check_record_fits, edit_memory_record
+from rigplane.commands._memory_edit import check_record_fits, edit_memory_record
 from rigplane.core.exceptions import RigplaneError, StaleBeforeWireError
 from rigplane.core.memory_change import (
     EMPTY_REVISION,

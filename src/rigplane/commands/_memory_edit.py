@@ -218,9 +218,7 @@ def edit_memory_record(
     for field in layout.fields:
         start = record_field_offset(layout, field)
         old = record[start : start + field.length]
-        new = _edited_bytes(
-            field, old, edit, memory, group, modes, ctcss_tones_centihz
-        )
+        new = _edited_bytes(field, old, edit, memory, group, modes, ctcss_tones_centihz)
         if len(new) != field.length:
             raise ValueError(f"memory {field.field} is {len(new)} bytes")
         if new == old:
