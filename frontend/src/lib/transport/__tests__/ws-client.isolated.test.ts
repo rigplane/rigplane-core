@@ -2389,6 +2389,55 @@ describe('control channel singleton', () => {
     disconnect();
   });
 
+  it('tracks the audio_session state in the rx-silence store (MOR-6056)', async () => {
+    const { connect, disconnect } = await import('../ws-client');
+    const { isRxRestoring, isRxSilent } = await import('../../stores/rx-silence.svelte');
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+
+    const sendAudioSession = (data: Record<string, unknown>) =>
+      instances[0].simulateMessage(JSON.stringify({ type: 'event', name: 'audio_session', data }));
+
+    sendAudioSession({ state: 'recovering', reason: 'rx_silent', leg: 'rx', rxSilent: true });
+    expect(isRxRestoring()).toBe(true);
+    expect(isRxSilent()).toBe(true);
+
+    // A live state ends the restoring report.
+    sendAudioSession({ state: 'rx_only', rxSilent: false });
+    expect(isRxRestoring()).toBe(false);
+    expect(isRxSilent()).toBe(false);
+
+    // An unknown or missing state counts as "not restoring". Each case
+    // starts from `recovering`, so a handler that ignored the message
+    // would leave the store restoring and fail here (from `rx_only` both
+    // cases passed for nothing).
+    sendAudioSession({ state: 'recovering', rxSilent: true });
+    expect(isRxRestoring()).toBe(true);
+    sendAudioSession({ state: 'bogus' });
+    expect(isRxRestoring()).toBe(false);
+    sendAudioSession({ state: 'recovering', rxSilent: true });
+    expect(isRxRestoring()).toBe(true);
+    sendAudioSession({ rxSilent: false });
+    expect(isRxRestoring()).toBe(false);
+    disconnect();
+  });
+
+  it('clears a restoring audio session when the control connection drops (MOR-6056)', async () => {
+    const { connect, disconnect } = await import('../ws-client');
+    const { isRxRestoring } = await import('../../stores/rx-silence.svelte');
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+    instances[0].simulateMessage(JSON.stringify({
+      type: 'event', name: 'audio_session', data: { state: 'recovering', rxSilent: true },
+    }));
+    expect(isRxRestoring()).toBe(true);
+
+    instances[0].simulateClose();
+    expect(isRxRestoring()).toBe(false);
+    // Same dangling-reconnect reason as the MOR-1526 test above.
+    disconnect();
+  });
+
   it('rejects a same-session full snapshot that rolls revision truth backward', async () => {
     const { connect } = await import('../ws-client');
     connect('ws://test/api/v1/ws');

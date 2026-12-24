@@ -2416,23 +2416,81 @@ class _IcomSerialRadioBase(CoreRadio):
         await self._stop_serial_audio_driver()
         await self._serial_session.disconnect()
 
+    async def close_dead_audio_capture(self) -> None:
+        """Close the audio capture the frames proved dead (MOR-6056).
+
+        Called by the bus's frame-verdict re-arm
+        (``AudioBus.restart_rx(frames_decide=True)``) when an "already
+        started" answer meets no fresh frames — the repair round the
+        session's silence watchdog offers while RECOVERING, under the
+        session lock, never at a link edge by itself: a silent CI-V says
+        nothing about a healthy capture. A powered-off radio takes its USB
+        audio codec with it; the driver still believes the stream runs, so
+        the restart would meet ``AudioAlreadyStartedError`` on a dead
+        stream and the PortAudio device re-scan would decline while that
+        stream stays open. The close is the same teardown
+        ``_declare_serial_link_down`` runs at the loss
+        (``_stop_serial_audio_driver``, RX before TX like the Yaesu
+        teardown: ``UsbAudioDriver.stop_tx`` hands the device back to
+        plain receive while an RX callback is still wired) plus the cached
+        USB-tree drop a PortAudio re-scan needs before the returned device
+        becomes visible to the reopen.
+        """
+        driver = self._serial_audio_driver
+        had_rx = bool(getattr(driver, "rx_running", False))
+        self._invalidate_serial_audio_tree()
+        await self._stop_serial_audio_driver()
+        if had_rx:
+            logger.info(
+                "rigplane (%s): no new RX frame after the link return — "
+                "receive-audio capture closed",
+                self.model,
+            )
+
+    async def rx_repair_teardown_transport(self) -> None:
+        """RxRepairRadio: a serial radio has no LAN audio transport —
+        nothing to tear down. The dead USB capture is the re-arm's to
+        close (``close_dead_audio_capture``, MOR-6056)."""
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        """RxRepairRadio: nothing to rebuild; the re-arm goes through
+        ``bus.restart_rx`` in ``AudioSession._reestablish_locked``."""
+
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: join the USB device-list read the driver runs
+        (``UsbAudioDriver.wait_usb_tree_read_idle``) — a serial USB radio
+        opens its codec against that list (MOR-6056)."""
+        from ..audio.usb_driver import UsbAudioTreeDriver
+
+        driver = self._serial_audio_driver
+        if isinstance(driver, UsbAudioTreeDriver):
+            await driver.wait_usb_tree_read_idle()
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     async def _stop_serial_audio_driver(self) -> None:
+        """Stop the serial audio legs, receive first (MOR-6056).
+
+        ``UsbAudioDriver.stop_tx`` hands the device back to plain receive
+        while a receive callback is still wired (``stop_rx`` unwires it),
+        so TX first reopened plain receive on a dead device — a wasted
+        device open, and a frame of such a temporary stream could read as
+        sound. The same order as ``YaesuCatRadio.close_dead_audio_capture``.
+        """
         self._pcm_tx_fmt = None
         self._pcm_rx_user_callback = None
         self._opus_rx_user_callback = None
         self._serial_rx_delivery = None
         try:
-            await self._serial_audio_driver.stop_tx()
-        except Exception:
-            logger.debug("serial-audio: failed to stop TX path", exc_info=True)
-        try:
             await self._serial_audio_driver.stop_rx()
         except Exception:
             logger.debug("serial-audio: failed to stop RX path", exc_info=True)
+        try:
+            await self._serial_audio_driver.stop_tx()
+        except Exception:
+            logger.debug("serial-audio: failed to stop TX path", exc_info=True)
 
     def _ensure_scope_baud_guardrail(self) -> None:
         if self._serial_baudrate >= _SERIAL_SCOPE_MIN_BAUD:

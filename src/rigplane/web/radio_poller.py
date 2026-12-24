@@ -899,6 +899,7 @@ class RadioPoller:
     def _apply_bsr_readback_observations(
         self,
         *,
+        receiver: int,
         freq: int,
         mode: str,
         command_id: str | None,
@@ -917,7 +918,7 @@ class RadioPoller:
         )
         observations = (
             Observation(
-                path=FieldPath.active("0", "freq_mode", "freq_hz"),
+                path=FieldPath.active(str(receiver), "freq_mode", "freq_hz"),
                 value=freq,
                 source=metadata,
                 timestamp_monotonic=observed_at,
@@ -925,7 +926,7 @@ class RadioPoller:
                 provider_generation=provider_generation,
             ),
             Observation(
-                path=FieldPath.active("0", "freq_mode", "mode"),
+                path=FieldPath.active(str(receiver), "freq_mode", "mode"),
                 value=mode,
                 source=metadata,
                 timestamp_monotonic=observed_at,
@@ -2612,7 +2613,11 @@ class RadioPoller:
                 await _r.set_split(on)
                 if self._on_state_event:
                     self._on_state_event("split_changed", {"on": on})
-            case SetBand(band=band):
+            case SetBand(band=band, receiver=rx):
+                self._refuse_unsupported_receiver(rx, operation="set_band")
+                # MAIN is written with the same calls as before; only SUB
+                # names its receiver.
+                to_rx = {"receiver": rx} if rx else {}
                 # Band Stack Register recall: 0x1A 0x01 <bsr_code> <register>
                 # Read stored freq/mode from register 01 (latest)
                 from ..commands import bcd_decode
@@ -2648,10 +2653,11 @@ class RadioPoller:
                             mode_name,
                             filter_num,
                         )
-                        await radio.set_freq(freq)
+                        await radio.set_freq(freq, **to_rx)
                         await asyncio.sleep(self._gap)
-                        await radio.set_mode(mode_name, filter_num)
+                        await radio.set_mode(mode_name, filter_num, **to_rx)
                         self._apply_bsr_readback_observations(
+                            receiver=rx,
                             freq=freq,
                             mode=mode_name,
                             command_id=command_id,
@@ -2661,16 +2667,17 @@ class RadioPoller:
                             provider_generation=provider_generation,
                         )
                         if self._radio_state:
-                            target = self._radio_state.main
+                            state = self._radio_state
+                            target = state.sub if rx else state.main
                             if target:
                                 target.freq = freq
                                 target.mode = mode_name
                         if self._on_state_event:
                             self._on_state_event(
-                                "freq_changed", {"freq": freq, "receiver": 0}
+                                "freq_changed", {"freq": freq, "receiver": rx}
                             )
                             self._on_state_event(
-                                "mode_changed", {"mode": mode_name, "receiver": 0}
+                                "mode_changed", {"mode": mode_name, "receiver": rx}
                             )
                         bsr_ok = True
                 except Exception:
@@ -2703,9 +2710,9 @@ class RadioPoller:
                                 band,
                                 default_freq,
                             )
-                        await radio.set_freq(default_freq)
+                        await radio.set_freq(default_freq, **to_rx)
                         if default_mode is not None:
-                            await radio.set_mode(default_mode)
+                            await radio.set_mode(default_mode, **to_rx)
                     else:
                         logger.warning("set_band: unknown bsr_code=%d", band)
             case SelectVfo(vfo=vfo):

@@ -13,25 +13,34 @@ from rigplane.testing.timing import VirtualClock, await_until
 
 aioice_stun: Any = pytest.importorskip("aioice.stun", reason="aioice not installed")
 aioice_turn: Any = pytest.importorskip("aioice.turn", reason="aioice not installed")
+aioice_ice: Any = pytest.importorskip("aioice.ice", reason="aioice not installed")
 
+from rigplane.web.transport import ice_gathering  # noqa: E402
 from rigplane.web.transport.ice_gathering import (  # noqa: E402
     TURN_ALLOCATION_LOST,
     TURN_CREDENTIALS_EXPIRED,
     TURN_RECOVERY_TIMEOUT_S,
-    IceServer,
     TurnAllocationError,
+    IceServer,
+    TurnFailureReason,
+    _TurnPeerRefused,
+    apply_ice_gathering_policy,
     install_ice_gathering_policy,
-)
-
-from rigplane.web.transport.webrtc_contract import (  # noqa: E402
-    IceCandidateInit,
-    WebRtcSessionEnded,
 )
 
 _REALM = "test-realm"
 _PEER: tuple[str, int] = ("192.0.2.1", 9999)  # TEST-NET-1: bound, never contacted
 _OP_TIMEOUT_S = 10.0
 _ERROR_REASONS = {401: "Unauthorized", 437: "Allocation Mismatch", 438: "Stale Nonce"}
+_ICE_LOGGER = "rigplane.web.transport.ice_gathering"
+
+
+def _diagnostic_lines(caplog: pytest.LogCaptureFixture, event: str) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _ICE_LOGGER and record.getMessage().split(" ", 1)[0] == event
+    ]
 
 
 def _fresh_nonce(double: "_TurnDouble") -> bytes:
@@ -66,6 +75,10 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self.deletions = 0
         self.refresh_errors: list[int] = []
         self.drop_binds = False
+        self.drop_refreshes = False
+        self.held_bind_response: (
+            asyncio.Future[tuple[bytes, tuple[str, int]]] | None
+        ) = None
         self.relay_port = 19999
         self.channel_data: list[bytes] = []
         self.drop_nonce_on_error: set[int] = set()
@@ -151,6 +164,8 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     transaction_id=request.transaction_id,
                     attributes={},
                 )
+        elif attrs["LIFETIME"] and self.drop_refreshes:
+            return
         elif attrs["LIFETIME"] and self.refresh_errors:
             code = self.refresh_errors.pop(0)
             response = _error(
@@ -187,7 +202,15 @@ class _TurnDouble(asyncio.DatagramProtocol):
             response.add_message_integrity(
                 aioice_turn.make_integrity_key(attrs["USERNAME"], _REALM, "pw")
             )
-        self.transport.sendto(bytes(response), addr)
+        packet = bytes(response)
+        if (
+            request.message_method == aioice_stun.Method.CHANNEL_BIND
+            and self.held_bind_response is not None
+        ):
+            if not self.held_bind_response.done():
+                self.held_bind_response.set_result((packet, addr))
+            return
+        self.transport.sendto(packet, addr)
 
     def binds(self) -> list[tuple[str, bool, bool, bytes | None]]:
         """The recorded CHANNEL_BIND requests, in order."""
@@ -248,6 +271,33 @@ async def _double_with(bind_errors: list[int]) -> _TurnDouble:
     return double
 
 
+def _turn_server(double: _TurnDouble) -> tuple[str, int]:
+    assert double.transport is not None
+    return double.transport.get_extra_info("sockname")
+
+
+def _relay_only_connection(double: _TurnDouble) -> Any:
+    return aioice_ice.Connection(
+        ice_controlling=True,
+        transport_policy=aioice_ice.TransportPolicy.RELAY,
+        turn_server=_turn_server(double),
+        turn_username="user",
+        turn_password="pw",
+    )
+
+
+def _remote_candidate() -> Any:
+    return aioice_ice.Candidate(
+        foundation="peer",
+        component=1,
+        transport="udp",
+        priority=2130706431,
+        host=_PEER[0],
+        port=_PEER[1],
+        type="host",
+    )
+
+
 @contextlib.asynccontextmanager
 async def _allocated(double: _TurnDouble) -> AsyncIterator[Any]:
     """Own a client allocated against ``double``; both endpoints close on exit.
@@ -301,6 +351,94 @@ async def test_channel_bind_recovers_after_one_nonce_refresh(code: int) -> None:
     assert binds[1][3] == double.bind_nonces[0]
 
 
+@pytest.mark.parametrize(("tls", "port"), [(False, 3478), (True, 443)])
+async def test_turn_stream_attempt_logs_before_socket_failure(
+    tls: bool,
+    port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    install_ice_gathering_policy()
+    caplog.set_level("INFO", logger=_ICE_LOGGER)
+    connection = aioice_ice.Connection(
+        ice_controlling=True,
+        transport_policy=aioice_ice.TransportPolicy.RELAY,
+        turn_server=("turn.example.invalid", port),
+        turn_username="private-turn-user",
+        turn_password="private-turn-password",
+        turn_ssl=tls,
+        turn_transport="tcp",
+    )
+    transport = "tls" if tls else "tcp"
+    expected = [f"webrtc.turn.allocate transport={transport} port={port}"]
+    attempts: list[tuple[str, int, bool, list[str]]] = []
+
+    async def fail_stream(
+        factory: Callable[[], Any], *, host: str, port: int, ssl: bool
+    ) -> Any:
+        attempts.append(
+            (host, port, ssl, _diagnostic_lines(caplog, "webrtc.turn.allocate"))
+        )
+        raise OSError(f"Could not connect to {host}")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", fail_stream)
+    try:
+        await connection.gather_candidates()
+        assert connection.local_candidates == []
+    finally:
+        await connection.close()
+    assert attempts == [("turn.example.invalid", port, tls, expected)]
+    assert _diagnostic_lines(caplog, "webrtc.turn.allocate") == expected
+
+
+@pytest.mark.parametrize("broken_logger", [False, True])
+async def test_selected_relay_pair_is_logged_once_without_addresses(
+    broken_logger: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    install_ice_gathering_policy()
+    caplog.set_level("INFO", logger=_ICE_LOGGER)
+    if broken_logger:
+
+        def fail_log(record: Any) -> None:
+            raise RuntimeError("diagnostic sink failed")
+
+        monkeypatch.setattr(ice_gathering.logger, "handle", fail_log)
+    double = await _double_with([])
+    connection = _relay_only_connection(double)
+    try:
+        await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        await connection.add_remote_candidate(_remote_candidate())
+        connection.set_selected_pair(1, local.foundation, "peer")
+        # The same pair again is no new line; a changed pair is one more.
+        # A logging failure never reaches the caller.
+        ice_gathering._log_selected_pair(connection)  # noqa: SLF001
+        ice_gathering._log_selected_pair(connection)  # noqa: SLF001
+        other = _remote_candidate()
+        other.foundation, other.type, other.port = "other", "relay", _PEER[1] + 1
+        await connection.add_remote_candidate(other)
+        connection.set_selected_pair(1, local.foundation, "other")
+        ice_gathering._log_selected_pair(connection)  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+    lines = _diagnostic_lines(caplog, "webrtc.ice.selected")
+    assert lines == (
+        []
+        if broken_logger
+        else [
+            "webrtc.ice.selected local=relay remote=host",
+            "webrtc.ice.selected local=relay remote=relay",
+        ]
+    )
+    host, port = _PEER
+    assert not any(host in line or str(port) in line for line in lines)
+
+
 @pytest.mark.timeout(15)
 async def test_silent_queued_binds_share_one_deadline(
     virtual_clock: VirtualClock,
@@ -322,7 +460,7 @@ async def test_silent_queued_binds_share_one_deadline(
             return result
 
         async def bind_queued_peer() -> None:
-            with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+            with pytest.raises(_TurnPeerRefused):
                 await client.channel_bind(0x4001, queued_peer)
 
         monkeypatch.setattr(client, "request", delay_first_response)
@@ -342,9 +480,12 @@ async def test_silent_queued_binds_share_one_deadline(
         await virtual_clock.elapse(0.25)
         assert queued.done()
         queued.result()
-        await await_until(lambda: double.deletions == 1)
+        assert double.deletions == 0
         assert not client.transactions
         assert double.channel_data == []
+        double.drop_binds = False
+        await client.channel_bind(0x4001, queued_peer)
+        assert double.bound_peers.count(queued_peer) == 2
 
 
 @pytest.mark.timeout(15)
@@ -376,6 +517,154 @@ async def test_turn_delete_drains_sends_before_deleting(
 
 
 @pytest.mark.timeout(15)
+@pytest.mark.parametrize("late", [False, True], ids=["checking", "direct-nominated"])
+async def test_channel_bind_refusal_keeps_direct_session_open(
+    late: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    aiortc = pytest.importorskip("aiortc")
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.transport.webrtc_session import WebRtcSessionManager
+
+    caplog.set_level("INFO", logger=_ICE_LOGGER)
+    server = WebServer(None, WebConfig(webrtc_enabled=True))
+    manager = WebRtcSessionManager(None, server, "test")
+    monkeypatch.setattr(aioice_ice, "get_host_addresses", lambda **_: ["127.0.0.1"])
+    callbacks: list[TurnFailureReason] = []
+
+    def observe_policy(
+        policy: Any, *, on_turn_failure: Callable[[TurnFailureReason], None]
+    ) -> contextlib.AbstractContextManager[None]:
+        def record_failure(reason: TurnFailureReason) -> None:
+            callbacks.append(reason)
+            on_turn_failure(reason)
+
+        return apply_ice_gathering_policy(policy, on_turn_failure=record_failure)
+
+    monkeypatch.setattr(ice_gathering, "apply_ice_gathering_policy", observe_policy)
+    double = await _double_with([401])
+    double.drop_nonce_on_error = {1}
+    bind_response = asyncio.get_running_loop().create_future()
+    double.held_bind_response = bind_response
+    offerer = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    try:
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            offerer.createDataChannel("control")
+            await offerer.setLocalDescription(await offerer.createOffer())
+            host, port = _turn_server(double)
+            ice = [
+                IceServer(
+                    urls=[f"turn:{host}:{port}"], username="user", credential="pw"
+                )
+            ]
+            answer = await manager.negotiate(offerer.localDescription.sdp, "offer", ice)
+            session_id = answer["sessionId"]
+            answerer = manager._sessions[session_id].pc  # noqa: SLF001
+            connection = answerer.sctp.transport.transport._connection  # noqa: SLF001
+            answer_sdp = aiortc.RTCSessionDescription(sdp=answer["sdp"], type="answer")
+            connected = asyncio.Event()
+
+            @answerer.on("connectionstatechange")
+            def on_state() -> None:
+                if answerer.connectionState == "connected":
+                    connected.set()
+
+            # The controlling peer has gathered, but cannot nominate until
+            # it receives the answer. The responder holds the actual 401.
+            packet, addr = await bind_response
+            assert answerer.iceConnectionState == "checking"
+            assert not connection._nominated  # noqa: SLF001
+            if late:
+                await offerer.setRemoteDescription(answer_sdp)
+                await connected.wait()
+                assert connection._nominated[1].local_candidate.type == "host"  # noqa: SLF001
+
+            assert double.transport is not None
+            double.transport.sendto(packet, addr)
+            refusal = await await_until(
+                lambda: _diagnostic_lines(caplog, "webrtc.turn.peer_refused")
+            )
+            assert callbacks == []
+            assert double.deletions == 0
+            assert refusal == [
+                "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
+            ]
+
+            if not late:
+                await offerer.setRemoteDescription(answer_sdp)
+                await connected.wait()
+            assert connection._nominated[1].local_candidate.type == "host"  # noqa: SLF001
+            assert answerer.connectionState == "connected"
+            assert manager.active_session_ids == [session_id]
+            assert double.deletions == 0
+            assert _diagnostic_lines(caplog, "webrtc.turn.allocate") == [
+                f"webrtc.turn.allocate transport=udp port={port}"
+            ]
+            # One line per peer: the offerer and the answerer.
+            assert (
+                _diagnostic_lines(caplog, "webrtc.ice.selected")
+                == ["webrtc.ice.selected local=host remote=host"] * 2
+            )
+    finally:
+        await manager.close_all()
+        await offerer.close()
+        if double.transport is not None:
+            double.transport.close()
+
+
+@pytest.mark.timeout(15)
+async def test_relay_only_bind_refusal_leaves_dial_to_its_deadline(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    install_ice_gathering_policy()
+    caplog.set_level("INFO", logger=_ICE_LOGGER)
+    double = await _double_with([401])
+    double.drop_nonce_on_error = {1}
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    started = asyncio.Event()
+
+    async def dial() -> None:
+        async with asyncio.timeout(1):
+            started.set()
+            await connection.connect()
+
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        assert [candidate.type for candidate in connection.local_candidates] == [
+            "relay"
+        ]
+        connection.remote_username = "remote"
+        connection.remote_password = "password"
+        await connection.add_remote_candidate(_remote_candidate())
+        task = asyncio.create_task(dial())
+        try:
+            await started.wait()
+            refusal = await await_until(
+                lambda: _diagnostic_lines(caplog, "webrtc.turn.peer_refused")
+            )
+            assert not connection._nominated  # noqa: SLF001
+            assert not task.done()
+            assert failures == []
+            assert refusal == [
+                "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
+            ]
+            await virtual_clock.elapse(1)
+            with pytest.raises(TimeoutError):
+                await task
+            assert _diagnostic_lines(caplog, "webrtc.ice.selected") == []
+            assert double.deletions == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+
+
+@pytest.mark.timeout(15)
 @pytest.mark.parametrize(
     "url", ["turns:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp"]
 )
@@ -383,7 +672,6 @@ async def test_stalled_turn_stream_aborts_at_recovery_deadline(
     url: str, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     aiortc = pytest.importorskip("aiortc")
-    aioice_ice = pytest.importorskip("aioice.ice")
     from rigplane.web.server import WebConfig, WebServer
     from rigplane.web.transport.webrtc_session import WebRtcSessionManager
 
@@ -436,15 +724,11 @@ async def test_stalled_turn_stream_aborts_at_recovery_deadline(
 
         await virtual_clock.elapse(0.125)
         assert stream.abort_calls == 1
-        [(name, payload)] = events
-        assert name == "webrtc_session_ended"
-        ended = WebRtcSessionEnded.from_json(payload)
-        assert ended.correlation_id == "stalled-turn"
-        assert ended.reason == TURN_ALLOCATION_LOST
-        assert not ended.ever_connected
-        assert await manager.close_all() == []
+        assert manager.active_session_ids == [answer["sessionId"]]
+        assert events == []
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
-        assert stream.abort_calls == len(events) == 1
+        assert stream.abort_calls == 1
+        assert events == []
     finally:
         for stream in streams:
             stream.finish_close()
@@ -471,7 +755,6 @@ async def test_turn_pop_move_ends_correlated_session(
     reason: str,
 ) -> None:
     aiortc = pytest.importorskip("aiortc")
-    aioice_ice = pytest.importorskip("aioice.ice")
     from rigplane.web.server import WebConfig, WebServer
     from rigplane.web.transport.webrtc_session import WebRtcSessionManager
 
@@ -484,7 +767,7 @@ async def test_turn_pop_move_ends_correlated_session(
     )
     manager = WebRtcSessionManager(None, server, "test")
     monkeypatch.setattr(aioice_ice, "get_host_addresses", lambda **_: [])
-    caplog.set_level("INFO", logger="rigplane.web.transport.ice_gathering")
+    caplog.set_level("INFO", logger=_ICE_LOGGER)
 
     clients: list[Any] = []
     refresh_tasks: list[asyncio.Task[None]] = []
@@ -522,20 +805,19 @@ async def test_turn_pop_move_ends_correlated_session(
         assert "typ relay" in answer["sdp"]
         assert len(clients) == 1
         assert events == []
+        answerer = manager._sessions[answer["sessionId"]].pc  # noqa: SLF001
+        connection = answerer.sctp.transport.transport._connection  # noqa: SLF001
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        # The double handles TURN control traffic. Select the pair using
+        # aioice's non-ICE peer API so it can carry data through the relay.
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
         double.move_pop(code, refresh=refresh)
         if refresh:
             await virtual_clock.elapse(500)
         else:
-            for offset in (0, 1, 2):
-                await manager.add_ice_candidate(
-                    answer["sessionId"],
-                    IceCandidateInit(
-                        candidate=f"candidate:{offset} 1 udp 2130706431 "
-                        f"{_PEER[0]} {_PEER[1] + offset} typ host",
-                        sdpMid="0",
-                    ),
-                )
-            await virtual_clock.elapse(0.1)
+            await connection.send(b"through the selected relay")
         await await_until(lambda: events, description="terminal event after relay loss")
         # Allow a paced ICE check that saw the peer close to leave its timer.
         await virtual_clock.elapse(0.1)
@@ -556,9 +838,11 @@ async def test_turn_pop_move_ends_correlated_session(
         records = [
             record for record in caplog.records if record.msg.startswith("webrtc.turn.")
         ]
-        assert [record.msg for record in records] == [
+        method = "REFRESH" if refresh else "CHANNEL_BIND"
+        assert [record.getMessage() for record in records] == [
+            f"webrtc.turn.allocate transport=udp port={port}",
             *(["webrtc.turn.nonce_retry"] if code != 437 else []),
-            "webrtc.turn.allocation_lost",
+            f"webrtc.turn.allocation_lost method={method} error_code={code}",
             "webrtc.turn.allocation_delete",
         ]
     finally:
@@ -567,27 +851,185 @@ async def test_turn_pop_move_ends_correlated_session(
         double.transport.close()
 
 
-async def test_channel_bind_403_is_not_retried() -> None:
-    """A non-recoverable error passes straight through: no refresh, no loop."""
+async def test_channel_bind_403_is_not_retried(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A forbidden peer: no refresh, no second bind, the allocation stays."""
     install_ice_gathering_policy()
     double = await _double_with([403])
     async with _allocated(double) as client:
-        with pytest.raises(aioice_stun.TransactionFailed):
-            async with asyncio.timeout(_OP_TIMEOUT_S):
-                await client.channel_bind(0x4000, _PEER)
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            await client.send_data(b"refused", _PEER)
+            await client.send_data(b"later", _PEER)
+        assert double.deletions == 0
     assert len(double.binds()) == 1
+    assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+        "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=403"
+    ]
 
 
-async def test_channel_bind_401_without_nonce_is_not_retried() -> None:
-    """A 401 without NONCE ends the allocation without a rebind."""
+async def test_channel_bind_437_loses_the_allocation_for_any_peer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Allocation Mismatch is about the allocation, not about the peer bound."""
     install_ice_gathering_policy()
-    double = await _double_with([401])
-    double.drop_nonce_on_error = {1}
+    double = await _double_with([437])
     async with _allocated(double) as client:
         with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
             async with asyncio.timeout(_OP_TIMEOUT_S):
                 await client.channel_bind(0x4000, _PEER)
-    assert len(double.binds()) == 1
+        await await_until(lambda: double.deletions == 1)
+    assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+        "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=437"
+    ]
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [[401], [401, 401], [438, 438]],
+    ids=["bare-401", "repeated-401", "repeated-438"],
+)
+async def test_channel_bind_refusal_drops_queued_and_later_sends(
+    caplog: pytest.LogCaptureFixture, errors: list[int]
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with(list(errors))
+    if len(errors) == 1:
+        double.drop_nonce_on_error = {1}
+    bind_response = asyncio.get_running_loop().create_future()
+    double.held_bind_response = bind_response
+    failures: list[TurnFailureReason] = []
+    with apply_ice_gathering_policy(on_turn_failure=failures.append):
+        async with _allocated(double) as client:
+            async with asyncio.timeout(_OP_TIMEOUT_S), asyncio.TaskGroup() as group:
+                binding = group.create_task(client.send_data(b"binding", _PEER))
+                packet, addr = await bind_response
+                cancelled = group.create_task(client.send_data(b"cancelled", _PEER))
+                await await_until(lambda: client.peer_connect_waiters.get(_PEER))
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                queued = group.create_task(client.send_data(b"queued", _PEER))
+                await await_until(lambda: len(client.peer_connect_waiters[_PEER]) == 2)
+                assert double.transport is not None
+                double.held_bind_response = None
+                double.transport.sendto(packet, addr)
+            assert binding.result() is None
+            assert queued.result() is None
+            await client.send_data(b"later", _PEER)
+            assert _PEER not in client.peer_connect_waiters
+            assert double.bound_peers == [_PEER] * len(errors)
+            assert double.channel_data == []
+            assert double.deletions == 0
+    assert failures == []
+    assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+        f"webrtc.turn.peer_refused method=CHANNEL_BIND error_code={errors[0]}"
+    ]
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize(
+    "unreadable", [False, True], ids=["selected", "unreadable-pair"]
+)
+async def test_relay_loss_without_gather_policy(
+    unreadable: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([401])
+    double.drop_nonce_on_error = {1}
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        # Exercise the original component gather path with a failure
+        # handler installed, but without a gathering policy.
+        token = ice_gathering._turn_failure_handler.set(failures.append)  # noqa: SLF001
+        try:
+            await connection.gather_candidates()
+        finally:
+            ice_gathering._turn_failure_handler.reset(token)  # noqa: SLF001
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        if unreadable:
+            pair = connection._nominated[1]  # noqa: SLF001
+            monkeypatch.delattr(pair.protocol, "local_candidate")
+        await connection.send(b"through the selected relay")
+        await await_until(lambda: double.deletions == 1)
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=401"
+        ]
+        assert failures == ([] if unreadable else [TURN_ALLOCATION_LOST])
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
+async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+    silent: bool,
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    double.drop_nonce_on_error = {1, 2}
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        pair = connection._nominated[1]  # noqa: SLF001
+        client = pair.protocol.transport._TurnTransport__inner_protocol  # noqa: SLF001
+
+        await connection.send(b"first payload")
+        await await_until(lambda: double.channel_data == [b"first payload"])
+        double._bind_errors.append(401)  # noqa: SLF001
+
+        other_peer = (_PEER[0], _PEER[1] + 1)
+        await client.send_data(b"other peer", other_peer)
+        await client.send_data(b"other peer again", other_peer)
+        assert double.bound_peers == [_PEER, other_peer]
+        assert double.deletions == 0
+        assert failures == []
+
+        if silent:
+            double.drop_binds = True
+        else:
+            double._bind_errors.append(401)  # noqa: SLF001
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        await connection.send(b"nominated peer")
+        if silent:
+            await await_until(lambda: double.bound_peers == [_PEER, other_peer, _PEER])
+            assert failures == []
+            await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(client.transport.is_closing)
+        # The deletion datagram can still be on its way when the socket closes.
+        await await_until(lambda: double.deletions == 1)
+        assert double.bound_peers[:3] == [_PEER, other_peer, _PEER]
+        if silent:
+            assert all(peer == _PEER for peer in double.bound_peers[3:])
+        else:
+            assert len(double.bound_peers) == 3
+        assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+            "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
+        ]
+        error_code = None if silent else 401
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            f"webrtc.turn.allocation_lost method=CHANNEL_BIND error_code={error_code}"
+        ]
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+    assert double.deletions == 1
+    assert failures == [TURN_ALLOCATION_LOST]
 
 
 async def test_teardown_closes_both_endpoint_transports() -> None:
@@ -599,3 +1041,39 @@ async def test_teardown_closes_both_endpoint_transports() -> None:
     assert double.transport is not None
     assert double.transport.is_closing()
     assert client_transport.is_closing()
+
+
+@pytest.mark.timeout(15)
+async def test_silent_refresh_reports_the_selected_relay_lost_once(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """core#5372: an unanswered Refresh ends the link within the recovery limit."""
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        double.drop_refreshes = True
+
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: any(name == "REFRESH" for name, *_ in double.requests)
+        )
+        assert failures == []
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(lambda: double.deletions == 1)
+        assert failures == [TURN_ALLOCATION_LOST]
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            "webrtc.turn.allocation_lost method=REFRESH error_code=None"
+        ]
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()

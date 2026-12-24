@@ -678,6 +678,10 @@ class YaesuCatPoller:
                 await self._radio.connect()
             else:
                 await transport.reconnect()
+                # The returned link starts a new repair episode (MOR-6056).
+                session = getattr(self._radio, "_audio_session", None)
+                if getattr(session, "_rx_repair", None) is not None:
+                    session._rx_repair.on_new_connection()
             composition = getattr(self._radio, "_managed_tx_composition", None)
             writer = getattr(transport, "_writer", None)
             if (
@@ -1161,6 +1165,7 @@ class YaesuCatPoller:
             SetAutoNotch,
             SetBand,
             SetBreakIn,
+            SetBreakInDelay,
             SetCompressor,
             SetCompressorLevel,
             SetCwPitch,
@@ -1213,9 +1218,9 @@ class YaesuCatPoller:
                 await radio.set_freq(freq, receiver=rx)
             case SetMode(mode=mode, receiver=rx):
                 await radio.set_mode(mode, receiver=rx)
-            case SetBand(band=band):
+            case SetBand(band=band, receiver=rx):
                 yaesu_band = self._CIV_TO_YAESU_BAND.get(band, band)
-                await radio.set_band(yaesu_band)
+                await radio.set_band(yaesu_band, receiver=rx)
             case SelectVfo(vfo=vfo):
                 normalized = vfo.strip().upper()
                 receiver_count = radio.receiver_count
@@ -1373,6 +1378,8 @@ class YaesuCatPoller:
                 await radio.set_cw_pitch(value)
             case SetBreakIn(mode=mode):
                 await radio.set_break_in(mode)
+            case SetBreakInDelay(level=level):
+                await radio.set_break_in_delay(level)
 
             # ── TX Controls ──
             case SetCompressor(on=on):

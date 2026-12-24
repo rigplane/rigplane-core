@@ -66,6 +66,7 @@ from rigplane.web.radio_poller import (
     ResetFilterWidth,
     SelectVfo,
     SetBand,
+    SetBreakInDelay,
     SetCwPitch,
     SetFreq,
     SetMode,
@@ -3517,6 +3518,31 @@ async def test_ftx1_queued_cw_pitch_rejects_out_of_range_without_cat_write(
     assert isinstance(error, ValueError)
     assert "300-1050" in str(error)
     radio._transport.write.assert_not_awaited()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delay_ms", "expected_frame"),
+    [(30, "SD00;"), (500, "SD08;"), (3000, "SD33;")],
+)
+async def test_ftx1_queued_break_in_delay_reaches_the_radio_as_its_code(
+    delay_ms: int,
+    expected_frame: str,
+) -> None:
+    """MOR-6253: the web path must dispatch the delay, not report it unsupported."""
+    radio = YaesuCatRadio("/dev/null", profile="ftx1", audio_driver=MagicMock())
+    radio._transport._connected = True  # noqa: SLF001
+    radio._transport.write = AsyncMock()  # noqa: SLF001
+    queue = CommandQueue()
+    poller = YaesuCatPoller(radio, command_queue=queue)
+    _set_fresh_ptt_observation(poller, active=False)
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    queue.put_ordered(SetBreakInDelay(delay_ms), future=future)
+
+    await poller._drain_commands()  # noqa: SLF001
+
+    assert future.result() is None
+    assert radio._transport.write.await_args_list == [mock_call(expected_frame)]  # noqa: SLF001
 
 
 @pytest.mark.asyncio

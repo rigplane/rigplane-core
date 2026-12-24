@@ -1970,6 +1970,7 @@ choices = [
             "manual_notch_freq",
             "if_shift",
             "cw_pitch",
+            "break_in_delay",
         },
         "ic705.toml": {"rit"},
         "ic7300.toml": {"rit"},

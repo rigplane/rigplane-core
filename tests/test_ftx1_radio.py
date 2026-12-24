@@ -1932,9 +1932,9 @@ async def test_send_cw(connected_radio):
 
 @pytest.mark.asyncio
 async def test_get_break_in_delay(connected_radio):
-    # Transport strips the trailing semicolon; live FTX-1 frame is ``SD09;``.
-    connected_radio._transport.query = AsyncMock(return_value="SD09")
-    assert await connected_radio.get_break_in_delay() == 9
+    # Transport strips the trailing semicolon; live FTX-1 frame is ``SD04;``.
+    connected_radio._transport.query = AsyncMock(return_value="SD04")
+    assert await connected_radio.get_break_in_delay() == 200
     connected_radio._transport.query.assert_called_once_with("SD;")
 
 
@@ -1942,7 +1942,51 @@ async def test_get_break_in_delay(connected_radio):
 async def test_set_break_in_delay(connected_radio):
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_break_in_delay(500)
-    connected_radio._transport.write.assert_called_once_with("SD0500;")
+    assert connected_radio._transport.write.await_args_list == [call("SD08;")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected_ms"),
+    [("SD00", 30), ("SD04", 200), ("SD06", 300), ("SD33", 3000)],
+)
+async def test_get_break_in_delay_decodes_two_digit_code_to_ms(
+    connected_radio, code, expected_ms
+):
+    """MOR-6253: the FTX-1 `SD` P1 is a delay code, not milliseconds."""
+    connected_radio._transport.query = AsyncMock(return_value=code)
+    assert await connected_radio.get_break_in_delay() == expected_ms
+
+
+@pytest.mark.asyncio
+async def test_set_break_in_delay_encodes_ms_to_two_digit_code(connected_radio):
+    connected_radio._transport.write = AsyncMock()
+    await connected_radio.set_break_in_delay(3000)
+    assert connected_radio._transport.write.await_args_list == [call("SD33;")]
+
+
+@pytest.mark.asyncio
+async def test_set_break_in_delay_rejects_off_table_value_and_writes_nothing(
+    connected_radio,
+):
+    """MOR-6253: 120 ms is on no table point — ValueError, wire untouched."""
+    connected_radio._transport.write = AsyncMock()
+    with pytest.raises(ValueError, match="break_in_delay"):
+        await connected_radio.set_break_in_delay(120)
+    connected_radio._transport.write.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_break_in_delay_without_domain_passes_through():
+    """MOR-6253: no published domain (FT-991A) keeps the old passthrough."""
+    radio = YaesuCatRadio("/dev/null", profile=load_rig(_RIGS_DIR / "ft991a.toml"))
+    assert "break_in_delay" not in (radio.profile.controls or {})
+    radio._transport._connected = True
+    radio._transport.query = AsyncMock(return_value="SD0100")
+    assert await radio.get_break_in_delay() == 100
+    radio._transport.write = AsyncMock()
+    await radio.set_break_in_delay(500)
+    assert radio._transport.write.await_args_list == [call("SD0500;")]
 
 
 @pytest.mark.asyncio

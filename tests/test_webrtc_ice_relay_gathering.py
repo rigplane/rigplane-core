@@ -356,10 +356,22 @@ async def test_cancelled_caller_leaves_relay_owned_by_tracked_gather(
 def test_component_hook_does_not_access_private_connection_fields() -> None:
     source = ast.parse(inspect.getsource(ice_gathering))
     forbidden = {"_nominated", "_check_list", "_early_checks"}
+    nomination_reads = {
+        node
+        for function in source.body
+        if isinstance(function, ast.FunctionDef) and function.name == "_nominated_pairs"
+        for node in ast.walk(function)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "_nominated"
+        and isinstance(node.ctx, ast.Load)
+    }
+    # ICE diagnostics and TURN recovery share one read of the selected pairs.
+    assert len(nomination_reads) == 1
     accesses = [
         node.attr
         for node in ast.walk(source)
         if isinstance(node, ast.Attribute)
+        and node not in nomination_reads
         and (
             node.attr in forbidden
             or node.attr.startswith("_TurnTransport__")

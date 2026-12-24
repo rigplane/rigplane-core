@@ -776,6 +776,11 @@
           "kind": "integer",
           "name": "band",
           "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
         }
       ],
       "state_field": null
