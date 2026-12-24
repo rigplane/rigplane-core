@@ -195,6 +195,7 @@ from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
     ConnectionError,
+    MemoryStoreOutcome,
     MemoryStoreRejectedError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
@@ -6305,25 +6306,36 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     async def _restore_memory_recall(
         self, memory: MemoryProfile | None, target_group: int | None, generation: int
-    ) -> bool:
+    ) -> MemoryStoreOutcome:
         if self._last_memory_recall is None:
-            return False
+            return "left_on_target"
         recalled_generation, group, channel = self._last_memory_recall
         if generation != recalled_generation:
-            return False
+            return "left_on_target"
         if (
             memory is not None
             and memory.addressing == "band_channel"
             and group != target_group
         ):
-            return False
+            return "left_on_target"
+        sent_any = False
+        first = True
         try:
             for frame in self._memory_slot_select_frames(memory, group, channel):
                 if generation != self._state_store.provider_generation:
-                    return False
-                await self._expect_memory_ack(
-                    frame, f"memory restore {group}/{channel}"
-                )
+                    return "unknown" if sent_any else "left_on_target"
+                sent_any = True
+                try:
+                    await self._expect_memory_ack(
+                        frame, f"memory restore {group}/{channel}"
+                    )
+                except CommandRejectedError:
+                    # Only a NAK to the first frame leaves the radio
+                    # certainly on the target slot; a later NAK lands
+                    # between the two select frames (old group, target
+                    # channel number), so the position is unknown.
+                    return "left_on_target" if first else "unknown"
+                first = False
         except (
             CommandError,
             ConnectionError,
@@ -6331,8 +6343,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             asyncio.TimeoutError,
             OSError,
         ):
-            return False
-        return generation == self._state_store.provider_generation
+            return "unknown"
+        return (
+            "restored"
+            if generation == self._state_store.provider_generation
+            else "unknown"
+        )
 
     def _memory_band_for_frequency(
         self, memory: MemoryProfile, freq_hz: int
@@ -6432,8 +6448,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             try:
                 await self._expect_memory_ack(write, operation)
             except CommandRejectedError as exc:
-                restored = await self._restore_memory_recall(memory, group, generation)
-                raise MemoryStoreRejectedError(str(exc), restored=restored) from exc
+                outcome = await self._restore_memory_recall(memory, group, generation)
+                raise MemoryStoreRejectedError(str(exc), outcome=outcome) from exc
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""

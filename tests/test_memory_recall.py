@@ -153,6 +153,8 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
         "returned to VFO",
         "reconnected",
         "restore refused",
+        "restore last frame refused",
+        "restore timeout",
         "select refused",
     ],
 )
@@ -168,17 +170,26 @@ async def test_addressed_store_refusal(
         prefix.append("07")
     sent = prefix + (target[:1] if scenario == "select refused" else [*target, "09"])
     refused = {len(sent)}
+    silent: set[int] = set()
     if scenario == "restored":
         sent.extend(recalled)
     elif scenario == "restore refused":
         sent.extend(recalled[:1])
         refused.add(len(sent))
+    elif scenario == "restore last frame refused":
+        sent.extend(recalled)
+        refused.add(len(sent))
+    elif scenario == "restore timeout":
+        sent.extend(recalled[:1])
+        silent.add(len(sent))
     elif scenario == "select refused":
         sent.extend([*target, "09"])
         refused.add(len(sent))
         sent.extend(recalled)
 
     for index in range(1, len(sent) + 1):
+        if index in silent:
+            continue
         transport.queue_response_on_send(
             index, _answer(_NAK if index in refused else _CMD_ACK, addr)
         )
@@ -201,10 +212,19 @@ async def test_addressed_store_refusal(
     assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
         bytes.fromhex(f"fefe{addr:02x}e0{payload}fd") for payload in sent
     ]
-    expected = {
-        "restored": "memory_store_refused_restored",
-        "select refused": "memory_store_refused_restored",
-    }.get(scenario, "memory_store_refused_left_on_target")
+    if scenario in ("restored", "select refused"):
+        expected = "memory_store_refused_restored"
+    elif scenario == "restore timeout":
+        # The restore frame got no answer, so the position is unknown.
+        expected = "memory_store_refused"
+    elif scenario == "restore last frame refused" and target_group is not None:
+        # The group frame was ACKed before the channel NAK: the radio sits
+        # between the two selects (old group, target channel number).
+        expected = "memory_store_refused"
+    else:
+        # No restore frame reached the radio, or the first restore frame
+        # was NAKed: the radio is certainly still on the target slot.
+        expected = "memory_store_refused_left_on_target"
     assert getattr(error.value, "reason_code", None) == expected
 
 

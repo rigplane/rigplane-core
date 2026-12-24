@@ -529,6 +529,7 @@ describe('WsChannel', () => {
     ['memory_write', 'command_timeout'],
     ['memory_clear', 'command_timeout'],
     ['memory_write', 'memory_store_refused_restored'],
+    ['memory_write', 'memory_store_refused'],
     ['memory_write', 'memory_store_refused_left_on_target'],
   ])('delivers an addressed %s error (%s) to the window without a failure toast', async (name, error) => {
     const { WsChannel } = await import('../ws-client');

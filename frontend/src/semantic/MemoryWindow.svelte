@@ -801,7 +801,11 @@
       case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused':
-        if (action === 'store' && result.errorCode === 'memory_store_refused_restored') {
+        if (
+          action === 'store' &&
+          (result.errorCode === 'memory_store_refused_restored' ||
+            result.errorCode === 'memory_store_refused')
+        ) {
           writeNotice = t('core.memory.window.storeRefusedMemoryMode');
         } else if (action === 'store' && result.errorCode === 'memory_store_refused_left_on_target') {
           writeNotice = `${t('core.memory.window.storeRefusedMemoryMode')} ${t('core.memory.window.storeLeftOnTarget', { slot })}`;

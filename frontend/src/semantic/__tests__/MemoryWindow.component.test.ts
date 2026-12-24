@@ -1793,6 +1793,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
 
   it.each([
     ['memory_store_refused_restored', ''],
+    ['memory_store_refused', ''],
     ['memory_store_refused_left_on_target', ' The radio was left on channel Group 0 · 01.'],
   ])('shows the Store recovery message for %s', async (errorCode, suffix) => {
     const radio = writeRadio({

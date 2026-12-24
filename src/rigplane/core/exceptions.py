@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .serial_open import SerialOpenOsError
@@ -17,6 +17,7 @@ __all__ = [
     "CatReplyValidationError",
     "BackgroundSendDropped",
     "CommandRejectedError",
+    "MemoryStoreOutcome",
     "MemoryStoreRejectedError",
     "CommandNotSupportedError",
     "ModeReadbackError",
@@ -111,16 +112,30 @@ class CommandRejectedError(CommandError):
     """The radio positively refused a command (e.g. a Yaesu ``?;`` response)."""
 
 
+#: Where the radio was left after a refused Store (``09``).
+#:
+#: ``"restored"`` — the pre-Store recall was fully re-selected; ``"left_on_target"``
+#: — no restore frame reached the radio, or the first restore frame was
+#: answered with a NAK, so the radio is certainly still on the target slot;
+#: ``"unknown"`` — anything else (a restore frame was ACKed but the restore
+#: did not complete, a frame got no usable answer, or the provider generation
+#: moved after a frame was sent), so no channel is claimed.
+MemoryStoreOutcome = Literal["restored", "left_on_target", "unknown"]
+
+
 class MemoryStoreRejectedError(CommandRejectedError):
     """The radio refused Store after ACKing the target slot selection."""
 
-    def __init__(self, message: str, *, restored: bool) -> None:
+    _REASON_CODES: dict[MemoryStoreOutcome, str] = {
+        "restored": "memory_store_refused_restored",
+        "left_on_target": "memory_store_refused_left_on_target",
+        "unknown": "memory_store_refused",
+    }
+
+    def __init__(self, message: str, *, outcome: MemoryStoreOutcome) -> None:
         super().__init__(message)
-        self.reason_code = (
-            "memory_store_refused_restored"
-            if restored
-            else "memory_store_refused_left_on_target"
-        )
+        self.outcome = outcome
+        self.reason_code = self._REASON_CODES[outcome]
 
 
 class CommandNotSupportedError(CommandError):

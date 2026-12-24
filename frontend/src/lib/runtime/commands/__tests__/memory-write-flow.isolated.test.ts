@@ -379,7 +379,7 @@ describe.each([
     },
   );
 
-  it.each(['radio_nak', 'memory_store_refused_restored', 'memory_store_refused_left_on_target'])(
+  it.each(['radio_nak', 'memory_store_refused_restored', 'memory_store_refused', 'memory_store_refused_left_on_target'])(
     'preserves %s without a read-back', async (errorCode) => {
       const readSlot = vi.fn(async () => stored(0, 5));
       const result = requestMutation({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);

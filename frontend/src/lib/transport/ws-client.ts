@@ -459,7 +459,8 @@ export class WsChannel {
           }
           const memoryWindowError = raw.error === 'command_timeout'
             || raw.error === 'memory_store_refused_restored'
-            || raw.error === 'memory_store_refused_left_on_target';
+            || raw.error === 'memory_store_refused_left_on_target'
+            || raw.error === 'memory_store_refused';
           const tracked = typeof raw.id === 'string' && memoryWindowError
             ? this.trackedNonPttCommands.get(raw.id) : undefined;
           const handledByMemoryWindow = tracked?.eventEpoch === socketEpoch
