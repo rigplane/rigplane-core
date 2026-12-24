@@ -402,6 +402,20 @@ async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> N
     assert rig.keyed()
 
 
+async def test_quit_with_the_start_still_open_releases_an_unknown_key_once(
+    rig: _Rig,
+) -> None:
+    # As after an unclean exit whose first PTT reading never came.
+    rig.composition.startup_settled = False
+    rig.key_at_radio()
+    await rig.lose_link()
+    await rig.restore()
+    offs = rig.offs()
+    assert await _quit(rig)
+    assert not rig.keyed()
+    assert rig.offs() == offs + 1
+
+
 @pytest.mark.parametrize("link", ["up", "lost"])
 @pytest.mark.parametrize("rig", [*_RIGS, "ic7610-lan"], indirect=True)
 async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) -> None:
