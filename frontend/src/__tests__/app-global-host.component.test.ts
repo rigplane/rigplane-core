@@ -141,7 +141,7 @@ vi.mock('../lib/local-extensions/LocalExtensionsHost.svelte', async () => {
 import App from '../App.svelte';
 import AppGlobalHost from '../AppGlobalHost.svelte';
 import LayoutStub from './LayoutStub.svelte';
-import { bindHostUi } from '$lib/local-extensions/host-ui';
+import { bindHostUi, getHostSnapshot, publishHostSnapshot, subscribeHostSnapshot } from '$lib/local-extensions/host-ui';
 
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
 
@@ -1027,6 +1027,72 @@ describe('MOR-2997 — the phone power overlay label is centred with a side marg
       key: 'core.overlay.poweredOff.notConnectedLabel',
       length: 55,
     });
+  });
+});
+
+describe('the extension host learns which radio-link message is shown (MOR-5777)', () => {
+  const notice = () => getHostSnapshot().radioLinkNotice;
+  const change = (next: () => void) => { next(); h.notifyRuntime(); flushSync(); };
+
+  it.each([
+    ['powered_off', 'powered-off', () => { h.radioPowerOn = false; }],
+    ['switched_off', 'not-answering', () => {
+      h.radioPowerOn = true;
+      h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
+    }],
+    ['not_connected', 'not-connected', () => {
+      h.radioPowerOn = null;
+      h.radioHealth = { radioLink: 'reconnecting', likelyCause: 'radio_not_connected' };
+    }],
+  ] as const)('%s while its screen shows, null once the radio is back or the user disconnected', (value, state, off) => {
+    const instance = mountAt(AppGlobalHost);
+    const seen: unknown[] = [];
+    const stop = subscribeHostSnapshot((snapshot) => { seen.push(snapshot.radioLinkNotice); });
+    const back = () => { h.radioPowerOn = true; h.radioHealth = null; h.wsConnected = true; h.clientConnected = true; };
+    try {
+      expect(notice()).toBeNull();
+      change(off);
+      expect(powerEl()?.getAttribute('data-state')).toBe(state);
+      expect(notice()).toBe(value);
+
+      change(back);
+      expect(powerEl()).toBeNull();
+      expect(notice()).toBeNull();
+
+      change(off);
+      change(() => { h.clientConnected = false; h.wsConnected = false; });
+      expect(powerEl()).toBeNull();
+      expect(notice()).toBeNull();
+      expect(seen).toEqual([null, value, null, value, null]);
+    } finally {
+      stop();
+      unmount(instance);
+    }
+  });
+
+  it('radio_busy while the line counts down; a screen over the page wins; unmounted says nothing', () => {
+    h.session = { busy: true, retryInSeconds: 30 };
+    const instance = mountAt(AppGlobalHost);
+    expect(document.querySelector('[data-testid="session-hold-status"]')).not.toBeNull();
+    expect(notice()).toBe('radio_busy');
+
+    change(() => { h.radioPowerOn = false; });
+    expect(notice()).toBe('powered_off');
+    change(() => { h.radioPowerOn = null; });
+    expect(notice()).toBe('radio_busy');
+
+    // The other publisher of the same snapshot leaves the message alone.
+    publishHostSnapshot({ connected: true, power: null, powerSupported: false, layout: 'auto', theme: 'nord' });
+    expect(getHostSnapshot()).toMatchObject({ theme: 'nord', radioLinkNotice: 'radio_busy' });
+
+    change(() => { h.session = { busy: false, retryInSeconds: null }; });
+    expect(document.querySelector('[data-testid="session-hold-status"]')).toBeNull();
+    expect(notice()).toBeNull();
+
+    change(() => { h.radioPowerOn = false; });
+    expect(notice()).toBe('powered_off');
+    unmount(instance);
+    expect(notice()).toBeNull();
   });
 });
 

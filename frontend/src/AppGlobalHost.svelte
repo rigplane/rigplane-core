@@ -14,7 +14,9 @@
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import Toast from './components/shared/Toast.svelte';
-  import { getHostUi, powerRequestAllowed } from '$lib/local-extensions/host-ui';
+  import {
+    getHostUi, powerRequestAllowed, publishRadioLinkNotice, type RadioLinkNotice,
+  } from '$lib/local-extensions/host-ui';
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createUnkeyPress } from './components-v2/wiring/managed-tx-gesture';
@@ -95,16 +97,18 @@
   // Disconnect, so the overlay has to follow that itself. A dropped link that
   // the page is still reopening keeps the overlay.
   let userDisconnected = $derived(!runtime.connectionWs && runtime.system.clientConnected === false);
-  let overlayVisible = $derived(
-    !userDisconnected && (runtime.radioPowerOn === false || radioNotAnswering || radioNotConnected),
-  );
-  let overlayLabel = $derived(
-    radioNotConnected
-      ? 'core.overlay.poweredOff.notConnectedLabel'
-      : radioNotAnswering
-        ? 'core.overlay.poweredOff.notAnsweringLabel'
-        : 'core.overlay.poweredOff.label',
-  );
+  const OVERLAYS = {
+    not_connected: { state: 'not-connected', label: 'core.overlay.poweredOff.notConnectedLabel' },
+    switched_off: { state: 'not-answering', label: 'core.overlay.poweredOff.notAnsweringLabel' },
+    powered_off: { state: 'powered-off', label: 'core.overlay.poweredOff.label' },
+  } as const satisfies Partial<Record<RadioLinkNotice, { state: string; label: string }>>;
+  let overlayNotice = $derived.by((): keyof typeof OVERLAYS | null => {
+    if (userDisconnected) return null;
+    if (radioNotConnected) return 'not_connected';
+    if (radioNotAnswering) return 'switched_off';
+    return runtime.radioPowerOn === false ? 'powered_off' : null;
+  });
+  let overlayVisible = $derived(overlayNotice !== null);
   // This App-owned host is the warning and release surface of last resort
   // while the layout's own one cannot serve:
   //  - MOR-5457: the claim is retained through a control-socket gap
@@ -171,6 +175,11 @@
     return () => window.clearInterval(timer);
   });
 
+  // The extension host learns which of the messages below is on the page, from
+  // the values that render them. The overlay covers the page, so it wins.
+  $effect(() => publishRadioLinkNotice(overlayNotice ?? (sessionRetrySeconds !== null ? 'radio_busy' : null)));
+  onDestroy(() => publishRadioLinkNotice(null));
+
   function handlePowerOn(): void {
     getHostUi()?.setRadioPower(true, 'powered-off-overlay');
   }
@@ -213,7 +222,8 @@
     </div>
   {/if}
 
-  {#if overlayVisible}
+  {#if overlayNotice}
+    {@const overlay = OVERLAYS[overlayNotice]}
     <!-- Not modal while UNKEY shows: a modal dialog hides everything outside
          it from assistive technology, and UNKEY is outside. -->
     <div
@@ -222,15 +232,15 @@
       role="dialog"
       aria-modal={hasUnkey ? undefined : 'true'}
       data-testid="global-power-off"
-      data-state={radioNotConnected ? 'not-connected' : radioNotAnswering ? 'not-answering' : 'powered-off'}
-      aria-label={t(overlayLabel)}
+      data-state={overlay.state}
+      aria-label={t(overlay.label)}
     >
       <div class="power-off-content">
         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
           <line x1="12" y1="2" x2="12" y2="12" />
         </svg>
-        <span class="power-off-label">{t(overlayLabel)}</span>
+        <span class="power-off-label">{t(overlay.label)}</span>
         {#if serialDiagnostic}
           <span class="power-off-hint" role="alert">
             {t(`core.overlay.serial.${serialDiagnostic[1]}`)}

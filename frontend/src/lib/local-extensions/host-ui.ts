@@ -43,12 +43,25 @@ export function readHostDeclaration(doc: Document | undefined = globalThis.docum
   }
 }
 
+/**
+ * What the page itself says about the radio link right now (MOR-5777):
+ * `switched_off` the radio looks switched off, `powered_off` it reports that
+ * it is off, `not_connected` its port did not open, `radio_busy` it is in use
+ * and the page counts down to the next attempt, `operator_stop` the operator
+ * stopped the attempts (MOR-6437; not published yet). More values may follow:
+ * a reader treats an unknown one as "the page shows a message".
+ */
+export type RadioLinkNotice =
+  'switched_off' | 'powered_off' | 'not_connected' | 'radio_busy' | 'operator_stop';
+
 export interface HostSnapshot {
   connected: boolean;
   power: boolean | null;
   powerSupported: boolean;
   layout: string;
   theme: string;
+  /** null while the page shows no message of its own about the radio link. */
+  radioLinkNotice: RadioLinkNotice | null;
 }
 
 export interface ListeningSnapshot {
@@ -105,10 +118,14 @@ function channel<T>(initial: T) {
   };
 }
 
-const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'auto', theme: 'default' });
+const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'auto', theme: 'default', radioLinkNotice: null });
 const listening = channel<ListeningSnapshot>({ mode: 'local', level: null, target: 'radio', enabled: false, maxLevel: 1 });
 export const getHostSnapshot = host.get;
-export const publishHostSnapshot = host.publish;
+export const publishHostSnapshot = (next: Omit<HostSnapshot, 'radioLinkNotice'>): void =>
+  host.publish({ ...next, radioLinkNotice: host.get().radioLinkNotice });
+/** Written only by AppGlobalHost, which renders these messages. */
+export const publishRadioLinkNotice = (radioLinkNotice: RadioLinkNotice | null): void =>
+  host.publish({ ...host.get(), radioLinkNotice });
 export const subscribeHostSnapshot = host.subscribe;
 export const getListening = listening.get;
 export const publishListening = listening.publish;
