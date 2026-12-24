@@ -40,17 +40,24 @@ export type MemoryCsvCanonicalColumn = (typeof MEMORY_CSV_COLUMNS)[number];
  */
 const NEVER_EXPORTED: ReadonlySet<MemoryCsvCanonicalColumn> = new Set(['RxDtcsCode', 'CrossMode', 'TStep', 'Power']);
 
-/** Columns with a number or code, left out for the same reason when no channel has one. */
-const EXPORTED_WHEN_FILLED: ReadonlySet<MemoryCsvCanonicalColumn> = new Set([
-  'rToneFreq', 'cToneFreq', 'DtcsCode', 'DtcsPolarity',
-]);
+/**
+ * Columns with a tone value, left out when no channel in the file has one.
+ * CHIRP refuses a row where such a cell is blank and does not show the value
+ * where Tone is blank, so a cell without a value of its own gets this one.
+ */
+export const NEUTRAL_TONE_CELLS = {
+  rToneFreq: '88.5',
+  cToneFreq: '88.5',
+  DtcsCode: '023',
+  DtcsPolarity: 'NN',
+} as const satisfies Partial<Record<MemoryCsvCanonicalColumn, string>>;
 
 /** The columns of an export whose rows are `cells`, in the layout's order. */
 export function exportedColumns(
   cells: readonly Partial<Record<MemoryCsvCanonicalColumn, string>>[],
 ): MemoryCsvCanonicalColumn[] {
   return MEMORY_CSV_COLUMNS.filter((column) => !NEVER_EXPORTED.has(column)
-    && (!EXPORTED_WHEN_FILLED.has(column) || cells.some((row) => row[column])));
+    && (!(column in NEUTRAL_TONE_CELLS) || cells.some((row) => row[column])));
 }
 
 /** Columns that carry a channel field in rule-based (header-driven) import. */
@@ -130,6 +137,33 @@ export function formatCsvMode(mode: string): { text: string; known: boolean } {
   const csv = CSV_MODES.find(([rigplane]) => rigplane === mode)?.[1];
   if (csv !== undefined) return { text: csv, known: true };
   return { text: mode, known: COMMON_MODES.has(mode) };
+}
+
+/**
+ * The nearest known spelling for modes the layout has no name for, by sideband
+ * or carrier. The export names the real mode in Comment.
+ */
+const NEAREST_CSV_MODE: ReadonlyMap<string, string> = new Map([
+  ['CW-U', 'CW'],
+  ['CW-L', 'CWR'],
+  ['RTTY-L', 'RTTY'],
+  ['RTTY-U', 'RTTYR'],
+  ['DATA-U', 'USB'],
+  ['DATA-L', 'LSB'],
+  ['DATA-FM', 'FM'],
+  ['DATA-FM-N', 'NFM'],
+  ['PSK', 'USB'],
+  ['PSK-R', 'LSB'],
+  ['DIG', 'USB'],
+  ['DIGI', 'USB'],
+  ['C4FM', 'DN'],
+  ['C4FM-VW', 'DN'],
+]);
+
+/** The Mode cell of an export: always a spelling CHIRP opens; FM when nothing is nearer. */
+export function exportedCsvMode(mode: string): { text: string; known: boolean } {
+  const spelled = formatCsvMode(mode);
+  return spelled.known ? spelled : { text: NEAREST_CSV_MODE.get(mode) ?? 'FM', known: false };
 }
 
 /** The RigPlane name of a CSV mode; an unknown one passes through in upper case. */

@@ -16,7 +16,6 @@ export type CsvExportLoss =
   | 'shiftUnknown'
   | 'toneUnknown'
   | 'toneMode'
-  | 'polarity'
   | 'data'
   | 'filter'
   | 'splitDetails'
@@ -35,7 +34,7 @@ const NOTE_LOSS: Readonly<Record<string, CsvExportLoss>> = {
   toneCentiHz: 'toneUnknown',
   tsqlCentiHz: 'toneUnknown',
   dtcsCode: 'toneUnknown',
-  dtcsPolarity: 'polarity',
+  dtcsPolarity: 'toneUnknown',
   toneMode: 'toneMode',
   dataMode: 'data',
   filter: 'filter',
