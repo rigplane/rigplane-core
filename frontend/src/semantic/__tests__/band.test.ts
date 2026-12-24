@@ -194,6 +194,22 @@ describe('band (MOR-1262 slice 7A)', () => {
     expect(() => validateRadioViewModel({ ...withB, band: withoutMax })).toThrow(TypeError);
   });
 
+  it('rejects a band group missing tuneRanges (no partial 7A shape survives)', () => {
+    const withB = withBand(base);
+    const { tuneRanges: _tuneRanges, ...withoutRanges } = withB.band as BandViewModel;
+    expect(() => validateRadioViewModel({ ...withB, band: withoutRanges })).toThrow(TypeError);
+  });
+
+  it('rejects a non-array tuneRanges and a non-numeric pair bound with precise paths', () => {
+    const withB = withBand(base);
+    expect(() => validateRadioViewModel({ ...withB, band: { ...withB.band, tuneRanges: '30k-60M' } }))
+      .toThrow(/\$\.band\.tuneRanges/);
+    const ranges = [...(withB.band as BandViewModel).tuneRanges];
+    ranges[0] = { ...ranges[0], startHz: '30 kHz' as unknown as number };
+    expect(() => validateRadioViewModel({ ...withB, band: { ...withB.band, tuneRanges: ranges } }))
+      .toThrow(/\$\.band\.tuneRanges\[0\]\.startHz/);
+  });
+
   it('rejects a currentBand reading that carries a value key while unknown', () => {
     const withB = withBand(base);
     const malformed = {
@@ -220,6 +236,7 @@ describe('band (MOR-1262 slice 7A)', () => {
     expect(validated.currentBandTx).toBe('allowed');
     expect(validated.tuneMinHz).toBe(30000);
     expect(validated.tuneMaxHz).toBe(60000000);
+    expect(validated.tuneRanges).toEqual([{ startHz: 30000, endHz: 60000000 }]);
   });
 
   // ── MOR-2526: the per-receiver band map is part of the group shape ──────

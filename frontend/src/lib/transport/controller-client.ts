@@ -9,10 +9,11 @@ export { CONTROLLER_TOAST_CODES };
 // it counts as unanswered, so the caller's next attempt is still scheduled.
 const PROBE_DEADLINE_MS = 5_000;
 // MOR-5837: unanswered probes one recovery may spend on its channel's backoff
-// (1, 2, 4, 8, 16, 30 s) before it gives up: about half a minute of silence, a
-// minute when every probe runs to its deadline. Past it the owner tells the
+// (1, 2, then 4 s) before it gives up. A probe that is refused at once makes
+// the 17th fall about a minute after the drop; one that runs to its deadline
+// each time, about two and a half minutes. Past it the owner tells the
 // operator once instead of retrying forever without a word.
-const UNANSWERED_PROBE_LIMIT = 6;
+const UNANSWERED_PROBE_LIMIT = 17;
 const UNREADABLE = Symbol('unreadable');
 
 type Role = 'primary' | 'auxiliary';
