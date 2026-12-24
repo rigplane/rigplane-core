@@ -492,6 +492,48 @@ async def test_mutable_http_admin_and_raw_transactions_cannot_bypass_lease(stati
     radio.send_civ_transaction.assert_not_awaited()
 
 
+@pytest.mark.parametrize("body_kind", ["missing", "oversize"])
+async def test_remote_commands_with_live_key_are_answered_by_the_handler(
+    station, body_kind
+):
+    """MOR-6352: a credentialed commands POST with no usable body is not 403.
+
+    With no body — or a content-length over the cap — the gate has no
+    bytes to classify, so it keeps the original reader and goes on to
+    the credential check like main does. The live key passes, and the
+    handler answers with its own error instead of controller_local_required.
+    """
+    server, _ = station
+    key, _ = await remote(server)
+    if body_kind == "missing":
+        response = await request(
+            server, "POST", "/api/v1/commands/batch", None, key=key
+        )
+    else:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"{}")
+        reader.feed_eof()
+        response = Writer()
+        await server._handle_http(
+            response,
+            "POST",
+            "/api/v1/commands/batch",
+            {"content-length": str(257 * 1024), "x-rigplane-controller": key},
+            reader,
+        )
+    assert response.status == {"missing": 400, "oversize": 413}[body_kind]
+    assert (
+        response.payload
+        == {
+            "missing": {
+                "error": "missing_body",
+                "message": "JSON request body required",
+            },
+            "oversize": {"error": "request_too_large"},
+        }[body_kind]
+    )
+
+
 @pytest.fixture
 def eibi_catalogue(station, tmp_path, monkeypatch):
     server, _ = station
