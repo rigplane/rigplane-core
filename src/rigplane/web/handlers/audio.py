@@ -875,6 +875,36 @@ def tx_device_refusal(exc: BaseException) -> dict[str, str] | None:
     }
 
 
+class AudioTxOpenTimeout(TypedDict):
+    """The error frame for a transmit sound that did not open in time.
+
+    MOR-6408: receivers decide by ``direction`` and ``reason``; ``message``
+    is for a person reading the wire. No exception text, so no device name.
+    """
+
+    type: Literal["error"]
+    message: str
+    direction: Literal["tx"]
+    reason: Literal["open_timeout"]
+
+
+def tx_open_timeout(exc: BaseException) -> AudioTxOpenTimeout | None:
+    """The frame for *exc*, or ``None`` when it is not an open timeout.
+
+    Decided by type (``classify_audio_start_failure``), never by text. It
+    only names the cause: what happens to the socket and to the transmission
+    is the caller's, unchanged.
+    """
+    if classify_audio_start_failure(exc).reason != "open_timeout":
+        return None
+    return AudioTxOpenTimeout(
+        type="error",
+        message="audio_start: TX audio did not open in time",
+        direction="tx",
+        reason="open_timeout",
+    )
+
+
 def _parse_preferred_rx_codec(msg: dict[str, Any]) -> int | None:
     value = msg.get("preferred_rx_codec")
     if value in ("pcm16", "pcm", "raw"):
@@ -2979,6 +3009,16 @@ class AudioHandler:
                             )
                             await self._send_json(refusal)
                             return
+                        timed_out = tx_open_timeout(exc)
+                        if timed_out is not None:
+                            # MOR-6408: name the cause, then end the socket
+                            # as before — the client's reconnect is what
+                            # brings its receive back.
+                            logger.warning(
+                                "audio: TX start failed — the radio's "
+                                "transmit audio device did not open in time"
+                            )
+                            await self._send_json(timed_out)
                         raise
                 except BaseException:
                     await self._abort_tx_start(previous_facts, was_active)
@@ -4034,6 +4074,13 @@ class AudioHandler:
                         )
                     await self._send_json(refusal)
                     return
+                timed_out = tx_open_timeout(exc)
+                if timed_out is not None and "push_tx_error" not in (
+                    self._tx_warn_counts
+                ):
+                    # MOR-6408: the same late open as above, timing out. Told
+                    # once per transmission; the frame is dropped as before.
+                    await self._send_json(timed_out)
                 self._warn_tx_throttled(
                     "push_tx_error", "audio: push TX error", exc_info=True
                 )

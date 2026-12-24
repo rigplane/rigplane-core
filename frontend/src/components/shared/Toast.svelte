@@ -3,6 +3,7 @@
   import { fly } from 'svelte/transition';
   import { onMessage } from '../../lib/transport/ws-client';
   import { getRadioLinkState } from '$lib/stores/connection.svelte';
+  import { getTxWait, TX_WAIT_NOTICES } from '$lib/stores/tx-wait.svelte';
   import { makeCommandId } from '../../lib/types/protocol';
   import { t, messageFromReasonCode, type MessageParams } from '$lib/i18n';
 
@@ -23,6 +24,10 @@
   }
 
   let toasts = $state<ToastItem[]>([]);
+
+  // MOR-6408: lives exactly as long as the wait, so it is no ToastItem: no
+  // timer, nothing to dismiss.
+  let txWait = $derived(getTxWait());
 
   /**
    * Auto-dismiss delay for non-error toasts (info/warning), ms. One knob —
@@ -186,6 +191,12 @@
       <span class="toast-close" aria-hidden="true">×</span>
     </button>
   {/each}
+  {#if txWait !== null}
+    <div class="toast info tx-wait" data-testid="tx-audio-wait" data-wait={txWait}>
+      <span class="toast-icon" aria-hidden="true">ℹ</span>
+      <span class="toast-msg">{messageFromReasonCode(TX_WAIT_NOTICES[txWait].code)}</span>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -253,6 +264,14 @@
 
   .toast:hover {
     opacity: 0.85;
+  }
+
+  /* MOR-6408: last in the stack and never a click target, so it neither
+     moves a notice over a transmit key nor takes a press from one. */
+  .toast.tx-wait {
+    box-sizing: border-box;
+    cursor: default;
+    pointer-events: none;
   }
 
   .toast.info {

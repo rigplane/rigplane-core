@@ -578,6 +578,11 @@ class FrontendRuntime {
     audioManager.stopTx(options);
   }
 
+  /** MOR-6408: a press refused behind a still unanswered microphone request. */
+  noteTxStartPending(): void {
+    void audioManager.noteTxStartPending();
+  }
+
   /** MOR-1796: subscribe to mid-transmission local TX capture death. */
   onTxAudioDied(callback: () => void): () => void {
     return audioManager.onTxAudioDied(callback);

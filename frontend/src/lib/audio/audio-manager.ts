@@ -19,6 +19,7 @@ import {
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { getTxWait, setTxWait, TX_WAIT_NOTICES } from '../stores/tx-wait.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
@@ -125,6 +126,31 @@ const TX_STATION_DEVICE_MISSING: RxFailureAdvice = {
   text: 'The radio\'s transmit sound device was not found on the station computer. Close programs that use the radio\'s sound card, or choose the device in the audio settings there, then try again.',
   code: 'txAudioStationDeviceMissing',
 };
+
+/** MOR-6408: the radio's transmit sound did not open on the station computer
+ *  within the server's limit. The server types it as `direction: 'tx'` with
+ *  `reason: 'open_timeout'` (src/rigplane/web/handlers/audio.py:
+ *  AudioTxOpenTimeout). */
+const TX_OPEN_TIMEOUT = 'open_timeout';
+const TX_SOUND_NOT_OPENED: RxFailureAdvice = {
+  text: 'The radio\'s transmit sound did not open on the station computer, so your voice does not go out. Check whether that computer is asking for microphone access. If it is not, unplug the radio\'s USB cable, plug it back in and try again.',
+  code: 'txAudioOpenTimeout',
+};
+
+/** How long a transmit start may wait before the page says what it waits for
+ *  (MOR-6408). A quicker start shows nothing. */
+const TX_WAIT_NOTICE_MS = 1_000;
+
+/** Whether the browser says microphone access is already granted. An engine
+ *  that cannot tell counts as "not known to be granted" (MOR-6408). */
+async function microphonePermissionGranted(): Promise<boolean> {
+  try {
+    const status = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+    return status.state === 'granted';
+  } catch {
+    return false;
+  }
+}
 
 // MOR-5389: the publishable RX-start failure categories whose advice is one
 // plain sentence. `device_access_denied` (P22): Windows refused the open with
@@ -344,6 +370,13 @@ class AudioManager {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
   } | null = null;
+
+  // MOR-6408: what the current transmit start waits for, and the one timer
+  // that makes it visible. Display only: nothing reads them to decide.
+  private txWaitStage: 'microphone' | 'sound' | null = null;
+  private txWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Date.now() when the still unanswered microphone request was made. */
+  private micAskedAt: number | null = null;
 
   // Reactive state (read externally)
   get rxEnabled(): boolean { return this._rxEnabled; }
@@ -667,19 +700,57 @@ class AudioManager {
     // queued in the jitter buffer, or arriving while the radio keys, would
     // play from the speaker into the open microphone and go out on the air.
     this._holdRxForTx();
+    this._setTxWait('microphone');
     try {
       return await this._startTxCapture(epoch, startGeneration);
     } finally {
       // Only the newest attempt may end the hold, and only when it did not
       // become a running transmission; stopTx() ends it otherwise.
-      if (startGeneration === this.txStartGeneration && !this._txEnabled) this._releaseRxForTx();
+      if (startGeneration === this.txStartGeneration && !this._txEnabled) {
+        this._releaseRxForTx();
+        this._setTxWait(null);
+      }
     }
+  }
+
+  /** MOR-6408: follow what the start waits for; `null` ends it at once. The
+   *  operator sees it only after TX_WAIT_NOTICE_MS. */
+  private _setTxWait(stage: 'microphone' | 'sound' | null): void {
+    this.txWaitStage = stage;
+    if (stage === null) {
+      if (this.txWaitTimer !== null) clearTimeout(this.txWaitTimer);
+      this.txWaitTimer = null;
+      setTxWait(null);
+    } else if (this.txWaitTimer === null) {
+      this.txWaitTimer = setTimeout(() => { void this._showTxWait(); }, TX_WAIT_NOTICE_MS);
+    } else if (stage === 'sound' && getTxWait() !== null) {
+      setTxWait('sound');
+    }
+  }
+
+  private async _showTxWait(): Promise<void> {
+    const wait = this.txWaitTimer;
+    const granted = this.txWaitStage !== 'microphone' || await microphonePermissionGranted();
+    // The start ended, or a newer one began, while the browser answered.
+    if (this.txWaitTimer !== wait) return;
+    setTxWait(!granted && this.txWaitStage === 'microphone' ? 'permission' : 'sound');
+  }
+
+  /** MOR-6408: a press was refused because the microphone request of an
+   *  earlier, released one is still unanswered. Say why, or the operator
+   *  presses again and again with nothing on the screen. */
+  async noteTxStartPending(): Promise<void> {
+    const pendingSince = () => this.micAskedAt !== null && Date.now() - this.micAskedAt >= TX_WAIT_NOTICE_MS;
+    if (!pendingSince() || await microphonePermissionGranted() || !pendingSince()) return;
+    const { text, code } = TX_WAIT_NOTICES.permission;
+    this._operatorNotifier?.('warning', text, code);
   }
 
   private async _startTxCapture(epoch: number, startGeneration: number): Promise<string | null> {
     let err: TxCaptureFailure | null;
     let captureEpoch = this.txMic.captureEpoch;
     try {
+      this.micAskedAt = Date.now();
       const capture = this.txMic.start();
       captureEpoch = this.txMic.captureEpoch;
       err = await capture;
@@ -694,6 +765,8 @@ class AudioManager {
         return 'TX MIC: capture start cancelled';
       }
       err = { code: 'capture', category: 'unexpected-throw', reason: String(error), at: Date.now() };
+    } finally {
+      this.micAskedAt = null;
     }
     if (startGeneration !== this.txStartGeneration) return 'TX MIC: capture start cancelled';
     if (this.controller && !this.controller.current(epoch)) {
@@ -722,6 +795,7 @@ class AudioManager {
     setTxEnabled(true);
     // MOR-3753: a new attempt supersedes a latched TX failure.
     setTxError(false);
+    this._setTxWait('sound');
     this.connect();
     if (this.ws?.state === 'open') {
       this._sendTxStart(this.ws);
@@ -734,6 +808,8 @@ class AudioManager {
    *  capture (MOR-5829). The two travel together because the server forgets
    *  the previous transmission's facts at every start. */
   private _sendTxStart(ws: MessageTransport): void {
+    // Also a reconnect during a transmission: its sound opens anew (MOR-6408).
+    this._setTxWait('sound');
     ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
     const facts = this.txMic.inputFacts;
     if (facts) {
@@ -744,6 +820,7 @@ class AudioManager {
 
   stopTx(options?: { automatic?: boolean }): void {
     ++this.txStartGeneration;
+    this._setTxWait(null);
     // MOR-3753: an explicit stop clears a latched TX failure — including the
     // no-op stop after a failure already cleared the demand. Automatic safety
     // cleanup (ManagedTxController forceOff after _failTxAudio) passes
@@ -1040,6 +1117,7 @@ class AudioManager {
     let msg: {
       type?: unknown; codec?: unknown; opus_decode?: unknown;
       sample_rate?: unknown; channels?: unknown; message?: unknown; reason?: unknown;
+      direction?: unknown;
       rx_noise_suppression?: { supported?: unknown; applied?: unknown; error?: unknown } | null;
     };
     try {
@@ -1048,7 +1126,9 @@ class AudioManager {
       return;
     }
     if (msg?.type === 'error') {
-      if (msg.message === SERVER_TX_REFUSAL
+      if (msg.direction === 'tx' && msg.reason === TX_OPEN_TIMEOUT) {
+        this._txSoundDidNotOpen();
+      } else if (msg.message === SERVER_TX_REFUSAL
         || (this.controller?.remote()
           && (msg.message === 'controller_audio_busy' || msg.message === 'controller_invalid'))) {
         this._failTxAudio(msg.message);
@@ -1134,6 +1214,7 @@ class AudioManager {
       return;
     }
     if (msg?.type !== 'audio_tx_format') return;
+    this._setTxWait(null);
     const codec = msg.codec === 'pcm16' ? 'pcm16' : msg.codec === 'opus' ? 'opus' : null;
     if (codec === null) {
       if (this.txAdmission !== null) {
@@ -1217,6 +1298,23 @@ class AudioManager {
     );
   }
 
+  /**
+   * MOR-6408: name the cause. A start still waiting for the sound (remote
+   * control) fails here instead of at the socket close that follows. A
+   * transmission that did not wait for it (local control) is not touched:
+   * the reconnect asks for the sound again, as before.
+   */
+  private _txSoundDidNotOpen(): void {
+    if (!this._txEnabled) return;
+    if (this.txAdmission !== null) {
+      this._failTxAudio(TX_OPEN_TIMEOUT);
+      return;
+    }
+    console.error('[audio-ws] TX audio did not open on the station in time');
+    this._setTxWait(null);
+    this._operatorNotifier?.('error', TX_SOUND_NOT_OPENED.text, TX_SOUND_NOT_OPENED.code);
+  }
+
   /** End failed capture/codec audio and notify the existing canonical de-key path. */
   private _failTxAudio(failure: TxCaptureFailure | string): void {
     // A failure during preparation is returned by startTx, before TX admission.
@@ -1226,14 +1324,14 @@ class AudioManager {
     console.error(`[audio-ws] TX audio failed, stopping TX audio: ${reason}`);
     if (typeof failure === 'string') {
       // MOR-6241: the station lists no playback device for the radio — its
-      // own advice, not "the transmission ended early".
-      const stationDeviceMissing = failure.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX);
+      // own advice, not "the transmission ended early". MOR-6408: so does a
+      // sound that did not open in time.
+      const advice = failure.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX) ? TX_STATION_DEVICE_MISSING
+        : failure === TX_OPEN_TIMEOUT ? TX_SOUND_NOT_OPENED : null;
       this._operatorNotifier?.(
         'error',
-        stationDeviceMissing ? TX_STATION_DEVICE_MISSING.text : `TX audio failed: ${reason}`,
-        failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable'
-          : stationDeviceMissing ? TX_STATION_DEVICE_MISSING.code
-            : 'txAudioStopped',
+        advice?.text ?? `TX audio failed: ${reason}`,
+        advice?.code ?? (failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable' : 'txAudioStopped'),
       );
     } else {
       this._operatorNotifier?.(

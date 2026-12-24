@@ -34,6 +34,7 @@ let activeLocalAudioAttempt: LocalAudioAttempt | null = null;
 
 async function startTx(autoSwitchModInput = true): Promise<string | null> {
   if (activeLocalAudioAttempt?.lifecycle === 'starting') {
+    runtime.noteTxStartPending();
     return 'TX audio start already in progress';
   }
   if (activeLocalAudioAttempt?.lifecycle === 'running') return null;
