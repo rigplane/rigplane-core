@@ -7099,12 +7099,18 @@ def test_one_outage_begins_one_provider_generation(radio: IcomRadio) -> None:
     """MOR-6296: every provider generation ends all clients' controller keys, so
     the attempts of one LAN outage add none; the loss and the new session do."""
     store = radio._state_store  # noqa: SLF001
+    ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
 
     def begun(*reasons: str) -> int:
         before = store.provider_generation
         epoch = radio._civ_epoch  # noqa: SLF001
         for reason in reasons:
+            # A PTT read the step before still owes: its debt ends here even
+            # when no provider generation begins (MOR-6189).
+            ledger.note_dispatch(_make_frame(cmd=0x1C, sub=0x00))
+            assert ledger.owed_count == 1
             radio._civ_runtime.advance_generation(reason)  # noqa: SLF001
+            assert ledger.owed_count == 0, reason
         # Each step still retires the requests of the one before it.
         assert radio._civ_epoch == epoch + len(reasons)  # noqa: SLF001
         return store.provider_generation - before

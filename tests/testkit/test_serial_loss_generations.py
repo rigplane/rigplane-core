@@ -22,6 +22,7 @@ from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.commands.commander import Priority
+from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -134,11 +135,21 @@ async def test_one_serial_loss_voids_client_keys_once(
             description="the radio never answered",
         )
         reasons: list[str] = []
+        sessions_with_debt: list[int] = []
         advance = radio._civ_runtime.advance_generation
 
         def recording(reason: str) -> None:
             before = store.provider_generation
+            # Every attempt and the reopened session start without the PTT
+            # reads the ended session still owed (MOR-6189), new generation
+            # or not.
+            ledger = radio._civ_runtime._ptt_reply_ledger
+            ledger.note_dispatch(
+                CivFrame(to_addr=0x94, from_addr=0xE0, command=0x1C, sub=0x00)
+            )
+            assert ledger.owed_count > 0
             advance(reason)
+            sessions_with_debt.append(ledger.owed_count)
             if store.provider_generation != before:
                 reasons.append(reason)
 
@@ -171,6 +182,7 @@ async def test_one_serial_loss_voids_client_keys_once(
             timeout=15.0,
             description="the link never recovered",
         )
+        assert sessions_with_debt and not any(sessions_with_debt)
         assert (len(during), len(reasons), answer) == (1, 1, "open"), {
             "generations_during_outage": during,
             "generations_until_connected": reasons,
