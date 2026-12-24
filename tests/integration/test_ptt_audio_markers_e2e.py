@@ -43,6 +43,7 @@ from rigplane.audio.backend import (  # noqa: E402
     FakeRxStream,
     FakeTxStream,
 )
+from rigplane.audio.lan_stream import _RX_MAX_DELAY  # noqa: E402
 from rigplane.backends.config import (  # noqa: E402
     BackendConfig,
     LanBackendConfig,
@@ -91,6 +92,9 @@ _LOGIN = {"username": "testuser", "password": "testpass"}
 _FRAME_MS = 20
 # How long one leg may wait for its real event before it counts as failed.
 _PATIENCE_S = 8.0
+# Quiet frames after the RX marker, to push it out of Core's playout buffer,
+# which holds up to ``lan_stream._RX_MAX_DELAY``.
+_PLAYOUT_TAIL_FRAMES = int(_RX_MAX_DELAY * 1000) // _FRAME_MS + 2
 # A socket reader ends with the rig, not on a quiet channel.
 _READER_TIMEOUT_S = 120.0
 
@@ -127,6 +131,8 @@ class _LanAudio:
     def __init__(self, sim: MockIcomRadio, tmp_path: Path, *, deaf: bool) -> None:
         self._sim = sim
         self._deaf = deaf  # the radio streams on, without what it should hear
+        # Whether the client holds all RX audio sent so far; set by ``_rig``.
+        self.caught_up: Callable[[], bool] = lambda: True
         self._wav = tmp_path / "rx.wav"
         self._set_source(b"\x00\x00", 48_000)  # a quiet band, not the byte ramp
 
@@ -143,14 +149,20 @@ class _LanAudio:
 
     async def play_rx(self, pcm: bytes, rate: int) -> None:
         self._set_source(bytes(len(pcm)) if self._deaf else pcm, rate)
-        # The simulator skips RX bursts when the loop stalls for 100 ms; on a
-        # virtual clock a busy host cannot cause that.
+        # The simulator skips RX bursts and Core's playout drops late ones when
+        # a busy host stalls the loop. On a virtual clock a stall costs no time,
+        # and the clock waits for the real sockets before each next burst.
         loop = asyncio.get_running_loop()
         clock = VirtualClock(start=loop.time())
         clock.install(loop)
         try:
-            for _ in range(len(_frames(pcm, rate)) + 10):
+            for _ in range(len(_frames(pcm, rate)) + _PLAYOUT_TAIL_FRAMES):
                 await clock.elapse(_FRAME_MS / 1000)
+                await await_until(
+                    self.caught_up,
+                    timeout=_GATE_TIMEOUT_S,
+                    description="the client to receive the RX audio sent so far",
+                )
         finally:
             clock.uninstall(loop)
 
@@ -248,6 +260,7 @@ class _Client:
     rx_rate: int = 0
     tx_rate: int = 0
     rx_pcm: bytearray = field(default_factory=bytearray)  # mono: first channel
+    rx_seq: int = -1  # of the newest RX frame
     replies: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     async def open(self) -> None:
@@ -298,10 +311,11 @@ class _Client:
             )
             if opcode != 0x2 or payload[0] != MSG_TYPE_AUDIO_RX:
                 continue
-            _, codec, _, _, channels, _ = struct.unpack_from("<BBHHBB", payload)
+            _, codec, seq, _, channels, _ = struct.unpack_from("<BBHHBB", payload)
             assert codec == AUDIO_CODEC_PCM16, codec
             samples = np.frombuffer(payload[AUDIO_HEADER_SIZE:], dtype="<i2")
             self.rx_pcm += samples[::channels].tobytes()
+            self.rx_seq = seq
 
     async def send_tx(self, seq: int, pcm: bytes) -> None:
         await self.audio.send_binary(
@@ -338,6 +352,22 @@ class _Rig:
 
     def transmitting(self) -> bool:
         return bool(self.backend.state()["ptt"])
+
+
+def _lan_caught_up(
+    sim: MockIcomRadio, stack: _Stack, client: _Client
+) -> Callable[[], bool]:
+    """Radio -> Core -> client: the newest number sent is the newest received."""
+
+    def caught_up() -> bool:
+        stream = stack.radio._audio_stream  # noqa: SLF001
+        relayed = stack.web._audio_broadcaster._seq  # noqa: SLF001
+        return (
+            stream._rx_last_seq == (sim.audio_rx_frames_sent - 1) & 0xFFFF  # noqa: SLF001
+            and client.rx_seq == (relayed - 1) & 0xFFFF
+        )
+
+    return caught_up
 
 
 @contextlib.asynccontextmanager
@@ -396,6 +426,8 @@ async def _rig(
         try:
             await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
             await client.open()
+            if isinstance(audio, _LanAudio):
+                audio.caught_up = _lan_caught_up(backend.radio, stack, client)
             readers = [
                 asyncio.create_task(client.listen()),
                 asyncio.create_task(client.read_control()),
