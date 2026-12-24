@@ -319,17 +319,18 @@ describe('MOR-5766.1 a lost stop of an own hold still ends it (ptt_off)', () => 
     expect(rig.isAudioOpen()).toBe(true);
 
     const stop = deferred<Outcome>();
-    rig.hold('force_off', stop.promise);
+    rig.hold('ptt_off', stop.promise);
     rig.audioDied();
     await flush();
-    expect(rig.submitCalls).toEqual(['force_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
 
     stop.resolve('rejected');
     await flush();
     expect(rig.isAudioOpen()).toBe(false);
     await rig.controller.pttOff();
 
-    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off', 'ptt_off']);
+    expect(rig.submitCalls).toEqual([]);
   });
 
   it('fault: microphone lost while holding, session release sends ptt_off', async () => {
@@ -338,7 +339,7 @@ describe('MOR-5766.1 a lost stop of an own hold still ends it (ptt_off)', () => 
     await flush();
 
     const stop = deferred<Outcome>();
-    rig.hold('force_off', stop.promise);
+    rig.hold('ptt_off', stop.promise);
     rig.audioDied();
     await flush();
 
@@ -347,7 +348,7 @@ describe('MOR-5766.1 a lost stop of an own hold still ends it (ptt_off)', () => 
     await rig.controller.releaseSession();
     await vi.advanceTimersByTimeAsync(600);
 
-    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off', 'ptt_off']);
   });
 
   it('normal: a hold ends with exactly one ptt_off and no force_off', async () => {
@@ -980,12 +981,74 @@ describe('MOR-5766.5 an unanswered stop still feeds the failed line, once', () =
     await flush();
 
     const stop = deferred<Outcome>();
-    rig.hold('force_off', stop.promise);
+    rig.hold('ptt_off', stop.promise);
     rig.audioDied();
     await flush();
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(rig.notices()).toBe(1);
+  });
+});
+
+describe('MOR-6458 lost transmit audio stops only what this page owns', () => {
+  const foreign: DocInput = { intent: 'ptt', observedPtt: 'on', releaseRequired: true };
+
+  it('another holder, this page idle: nothing is sent', async () => {
+    const rig = createRig();
+    rig.showFresh(foreign);
+    rig.audioDied();
+    await flush();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(rig.submitCalls).toEqual([]);
+    expect(rig.pttCalls).toEqual([]);
+    expect(rig.notices()).toBe(0);
+  });
+
+  it('own key refused because another holds, then audio lost: no stop is sent', async () => {
+    const rig = createRig();
+    rig.showFresh(foreign);
+    rig.queue('ptt_on', Promise.resolve('rejected'));
+    rig.controller.pttOn();
+    await flush();
+    rig.audioDied();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.submitCalls).toEqual([]);
+  });
+
+  it('own hold still waiting for the microphone: nothing is sent and it never keys', async () => {
+    const rig = createRig();
+    rig.holdMic();
+    rig.controller.pttOn();
+    await flush();
+    rig.audioDied();
+    rig.releaseMic();
+    await flush();
+    expect(rig.pttCalls).toEqual([]);
+    expect(rig.submitCalls).toEqual([]);
+  });
+
+  it('own lock: force_off is sent and the audio closes', async () => {
+    const rig = createRig();
+    rig.controller.transmitOn();
+    await flush();
+    rig.audioDied();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.isAudioOpen()).toBe(false);
+  });
+
+  it('own lock whose stop failed: lost audio sends force_off again', async () => {
+    const rig = createRig();
+    rig.controller.transmitOn();
+    await flush();
+    rig.queue('force_off', Promise.resolve('rejected'));
+    rig.emitOnRefresh({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
+    await rig.controller.forceOff();
+    await flush();
+    rig.audioDied();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
   });
 });
 
