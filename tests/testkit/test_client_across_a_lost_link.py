@@ -270,7 +270,8 @@ async def test_press_during_the_outage_is_refused_and_the_next_one_keys(
         await _wait_tx(s.composition, ready=False)
         press = {"operation": "transmit_on"}
         status, body = await _http(s.port, "POST", _COMMAND, press)
-        assert status != 202, body
+        assert status == 409, body
+        assert body["result"] == "rejected", body
         restored = s.restore()
         if restored is not None:
             await restored
