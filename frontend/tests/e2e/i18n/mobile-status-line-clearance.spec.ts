@@ -250,6 +250,17 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
+    // MOR-6352: UNKEY releases through the managed-transmit command
+    // endpoint (`managed-transmit-client.ts`: `command('force_off')` → POST
+    // `…/command`, 202 when accepted). Recorded in `commands` like the WS
+    // command names so a test can count releases; no existing case posts
+    // here (they all got 404 before), so nothing else changes.
+    if (request.method() === 'POST' && pathname === '/api/v1/managed-transmit/command') {
+      const body = request.postDataJSON() as { operation?: unknown };
+      if (typeof body.operation === 'string') commands.push(body.operation);
+      await route.fulfill({ status: 202, contentType: 'application/json', body: '{}' });
+      return;
+    }
     if (request.method() !== 'GET') {
       // Controller session admission (MOR-3534: one local session per
       // browser, docs/api/web.md) is transport, not a radio write.
@@ -1853,7 +1864,7 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
 /* ── MOR-6056 web part: a recovery shorter than the line's delay ──────
    The restoring line keeps its layout space while it is still
    `visibility: hidden` (its 1 s delayed appearance). The edge the layout
-   publishes (`--m-ls-overlay-bottom`) must count only what is VISIBLE: a
+   publishes (`--m-header-bottom`) must count only what is VISIBLE: a
    recovery that ends before the line appears moves no scope message, and
    when the line does appear the edge follows at once.
 
@@ -2030,8 +2041,8 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
   if ((await resume.count()) > 0) {
     expect((await hitAtCentre(resume)).hitIsElement, `${label}: Resume is not hit at its centre`).toBe(true);
   }
-  const edge = await page.locator('.m-landscape').evaluate((el) =>
-    parseFloat(getComputedStyle(el).getPropertyValue('--m-ls-overlay-bottom')));
+  const edge = await page.evaluate(() =>
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--m-header-bottom')));
   expect(Math.abs(edge - lineBottom),
     `landscape: the published edge is not the link-loss line's lower edge (${edge.toFixed(2)} vs ${lineBottom.toFixed(2)})`)
     .toBeLessThanOrEqual(0.5);
@@ -2140,4 +2151,239 @@ for (const viewport of PAINT_VIEWPORTS) {
       `${size}/resume: the message's centre is not the spectrum part's centre`
         + ` (${(messageBox.x + messageBox.width / 2).toFixed(1)} vs ${(areaBox.x + areaBox.width / 2).toFixed(1)})`).toBeLessThanOrEqual(0.5);
   });
+}
+
+/* ── MOR-6352: notices never cover PTT or UNKEY ─────────────────────
+   The toast stack is click-intercepting (`pointer-events: all`,
+   z-index 9999), so three notices standing together must still leave every
+   transmit key hittable at its centre — in receive and while a stop is
+   owed. Two states, each in portrait 390x844, 360x740 and 320x568 and
+   landscape 932x430, 844x390, 667x375 and 568x320, each in en-US and ru-RU:
+   - state A, receive: `txStopFailed` (error), the MOD input warning and the
+     lost-microphone error together;
+   - state B, a stop is owed: the page's own "unconfirmed" lamp (the hollow
+     TX lamp, `global-tx-indication[data-tx="uncertain"]`), so UNKEY is
+     shown — the same three notices.
+   The notices arrive the way the page gets them: a `notification` frame on
+   the control socket, with the real codes and params from the producers —
+   no invented codes:
+   - `txStopFailed`, error, no params — `browser-dependencies.ts`:
+     `onStopFailed` → `emitLocalNotification('error',
+     messageFromReasonCode('txStopFailed'), 'txStopFailed')`;
+   - `modInputNotUsb`, warning, `{source, expected}` —
+     `src/rigplane/web/mod_input_warning.py`: `send_notification_to_session`
+     with `"MOD input is not USB: your voice will not go out"` and
+     `{"source": "MIC", "expected": "USB"}` (the MIC value is the one the
+     server's own `test_mod_input_warning.py` uses);
+   - `txAudioDeviceLost`, error, `{reason}` — `audio-manager.ts`:
+     `_failTxAudio` → `('error', `TX audio failed: ${reason}`,
+     'txAudioDeviceLost', { reason })` with `reason:
+     'microphone track ended'` (the value its own isolated test uses).
+   In each state every visible PTT and every visible UNKEY control
+   (`.ptt-fab`, `.m-ls-ptt`, `.m-ls-unkey`, `ptt-strip-unkey`,
+   `global-tx-unkey`) is the element hit at its centre — `hitAtCentre`
+   above — and the three notices are really visible with the texts the
+   locale resolves. State A asserts a PTT is found, state B that an UNKEY
+   is found, so the test cannot pass with nothing on the page. PTT is never
+   pressed (only `elementFromPoint` probes); in state B one trusted press
+   on the layout UNKEY sends exactly one `force_off` (counted on the
+   managed-transmit command endpoint the station mock above records).
+   In both states no notice box intersects the frequency display's box —
+   the MOR-6352 step-three rule is that a notice never covers the
+   frequency, in any viewport.
+   Portrait only, state A: the phone shows a TUNE/ATU tune control — the
+   TX chip's `.m-atu-btn` (long-press tunes the transmitter via
+   `txHandlers.onAtuTune()`; `MobileRadioLayout.svelte`, capability
+   `TRANSMIT_CAPABILITIES.tune`). It is a transmitter control, so with the
+   three notices standing it too must be the element hit at its centre.
+   Landscape shows no TUNE/ATU control at all (the bar's tune arrows step
+   the receive frequency; the TX settings sheet with its TUNE key lives in
+   the portrait branch only), so there is nothing to probe there.
+   The test must fail when the `--m-header-bottom` term is taken out of
+   `Toast.svelte`: without it the stack's `top` falls back to the chrome
+   edge — landscape: onto the bar row (the overlay column is z-index 60 and
+   its keys carry no z-index above the toasts' 9999, while the toasts are
+   `pointer-events: all` — so the right-anchored stack covers
+   `.m-ls-ptt`/`.m-ls-unkey` and the centre hit lands on the toast; the
+   global centred UNKEY keeps its own 10001 lead, the bar keys do not);
+   portrait: onto the header block, so a notice covers the frequency and
+   the no-intersection assertion below fails. */
+
+// The exact wire shape each producer emits (see the header above).
+const TX_NOTICES = [
+  { level: 'error', message: 'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.', code: 'txStopFailed', category: 'command' },
+  { level: 'warning', message: 'MOD input is not USB: your voice will not go out', code: 'modInputNotUsb', params: { source: 'MIC', expected: 'USB' }, category: 'audio' },
+  { level: 'error', message: 'TX audio failed: microphone track ended', code: 'txAudioDeviceLost', params: { reason: 'microphone track ended' }, category: 'command' },
+] as const;
+
+// What the three notices resolve to per locale (`core.toast.<code>` plus
+// the English `reason` the template does not carry itself).
+const EXPECTED_TX_NOTICE_TEXTS: Record<'en-US' | 'ru-RU', readonly string[]> = {
+  'en-US': [
+    'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
+    'MOD input is MIC, not USB — your voice will not go out. Set the radio\'s MOD input to USB.',
+    'Microphone disconnected — TX audio stopped — microphone track ended',
+  ],
+  'ru-RU': [
+    'Станция не подтвердила, что передача прекращена. Если радио всё ещё передаёт, повторите или остановите передачу на самом радио.',
+    'Вход MOD установлен в MIC, а не USB — голос не выйдет в эфир. Установите на радио вход MOD в USB.',
+    'Микрофон отключён — TX-аудио остановлено — microphone track ended',
+  ],
+};
+
+const NOTICE_VIEWPORTS = [
+  { width: 390, height: 844 },
+  { width: 360, height: 740 },
+  { width: 320, height: 568 },
+  { width: 932, height: 430 },
+  { width: 844, height: 390 },
+  { width: 667, height: 375 },
+  { width: 568, height: 320 },
+] as const;
+
+const NOTICE_PTT_CONTROLS = ['.ptt-fab', '.m-ls-ptt'];
+const NOTICE_UNKEY_CONTROLS = ['.m-ls-unkey', '[data-testid="ptt-strip-unkey"]', '[data-testid="global-tx-unkey"]'];
+
+/** Delivers the three notices the way the page gets them. */
+async function showTxNotices(prepared: Prepared): Promise<void> {
+  for (const notice of TX_NOTICES) {
+    await prepared.sendControl({ type: 'notification', ...notice });
+  }
+}
+
+/** The three notices are really shown, reading as the locale resolves them. */
+async function expectTxNotices(page: Page, label: string, locale: 'en-US' | 'ru-RU'): Promise<void> {
+  await expect(page.locator('.toast'), `${label}: not all three notices are shown`).toHaveCount(3);
+  const texts = (await page.locator('.toast .toast-msg').allTextContents())
+    .map((text) => text.trim()).sort();
+  expect(texts, `${label}: the notices do not read as sent`).toEqual([...EXPECTED_TX_NOTICE_TEXTS[locale]].sort());
+}
+
+/**
+ * Every visible PTT/UNKEY control is the element hit at its centre.
+ * Controls absent from the DOM or hidden in this orientation/state are
+ * skipped — a hidden mount proves nothing and must not fail.
+ */
+async function expectNoticeKeysClear(page: Page, label: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const selector of [...NOTICE_PTT_CONTROLS, ...NOTICE_UNKEY_CONTROLS]) {
+    const candidates = page.locator(selector);
+    const count = await candidates.count();
+    for (let i = 0; i < count; i++) {
+      const key = candidates.nth(i);
+      if (!(await key.isVisible())) continue;
+      found.push(selector);
+      expect((await hitAtCentre(key)).hitIsElement, `${label}: the notice stack covers ${selector}`).toBe(true);
+    }
+  }
+  return found;
+}
+
+/**
+ * No notice covers the frequency: no `.toast` box intersects the frequency
+ * display's box (portrait `.m-vfo-freq`, landscape `.m-ls-vfo`).
+ */
+async function expectNoticesClearOfFrequency(
+  page: Page, orientation: 'portrait' | 'landscape', label: string,
+): Promise<void> {
+  const freq = page.locator(orientation === 'portrait' ? '.m-vfo-freq' : '.m-ls-vfo');
+  await expect(freq, `${label}: no frequency display on the page — the test proves nothing`).toBeVisible();
+  const freqBox = (await freq.boundingBox())!;
+  const boxes = await page.locator('.toast').evaluateAll((els) =>
+    els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    }));
+  expect(boxes.length, `${label}: no notices on the page — the test proves nothing`).toBeGreaterThan(0);
+  for (const box of boxes) {
+    const separate = box.y + box.height <= freqBox.y + 0.5
+      || box.y >= freqBox.y + freqBox.height - 0.5
+      || box.x + box.width <= freqBox.x + 0.5
+      || box.x >= freqBox.x + freqBox.width - 0.5;
+    expect(separate, `${label}: a notice covers the frequency`).toBe(true);
+  }
+}
+
+async function trustedPointerDowns(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const targets = (window as Window & { __trustedPointerTargets?: Array<{ event: string; trusted: boolean; target: string }> })
+      .__trustedPointerTargets ?? [];
+    return targets.filter(({ event, trusted }) => event === 'pointerdown' && trusted).length;
+  });
+}
+
+for (const viewport of NOTICE_VIEWPORTS) {
+  for (const locale of ['en-US', 'ru-RU'] as const) {
+    const orientation = viewport.height > viewport.width ? 'portrait' : 'landscape';
+    const atuAsserted = orientation === 'portrait' && viewport.width !== 320;
+    test(`MOR-6352 ${orientation} ${viewport.width}x${viewport.height} ${locale}: notices never cover PTT, UNKEY, the frequency${atuAsserted ? ' or the ATU key' : ''}`, async ({ page }) => {
+      const prepared = await prepare(page, { locale });
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const label = `${orientation} ${viewport.width}x${viewport.height}/${locale}`;
+
+      // State A, receive: PTT must be on the page, then the three notices.
+      // PTT is never pressed — only `elementFromPoint` probes below.
+      prepared.setManaged(managedRx);
+      prepared.setState(mockState);
+      await page.goto('/');
+      await settled(page);
+      await expect(page.locator(orientation === 'portrait' ? '.m-layout' : '.m-landscape'),
+        `${label}/receive: the ${orientation} layout is missing`).toBeVisible();
+      const ptt = page.locator(orientation === 'portrait' ? '.ptt-fab' : '.m-ls-ptt');
+      await expect(ptt, `${label}/receive: no PTT on the page — the test proves nothing`).toBeVisible();
+      // Portrait only: open the TX chip — its ATU key is the phone's
+      // TUNE/ATU tune control (nothing like it exists in landscape).
+      let atu: ReturnType<Page['locator']> | null = null;
+      if (orientation === 'portrait') {
+        await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
+        atu = page.locator('#m-chip-panel-tx .m-atu-btn');
+        await expect(atu, `${label}/receive: no ATU on the page — the test proves nothing`).toBeVisible();
+      }
+      await showTxNotices(prepared);
+      await expectTxNotices(page, `${label}/receive`, locale);
+      const foundA = await expectNoticeKeysClear(page, `${label}/receive`);
+      expect(foundA.some((selector) => NOTICE_PTT_CONTROLS.includes(selector)),
+        `${label}/receive: no PTT was hit-tested — the test proves nothing`).toBe(true);
+      if (atu && atuAsserted) {
+        // 320 px is narrower than every other width in this file (360 px is the narrowest elsewhere), so three notices leave no room beside the ATU key.
+        expect((await hitAtCentre(atu)).hitIsElement,
+          `${label}/receive: the notice stack covers the ATU key`).toBe(true);
+      }
+      await expectNoticesClearOfFrequency(page, orientation, `${label}/receive`);
+
+      // State B, a stop is owed: the page's own unconfirmed lamp, so UNKEY
+      // is shown — with the same three notices standing.
+      prepared.setManaged(managedOwed);
+      await page.goto('/');
+      await settled(page);
+      const lamp = page.getByTestId('global-tx-indication');
+      await expect(lamp, `${label}/owed: the unconfirmed lamp is missing`).toBeVisible();
+      expect(await lamp.getAttribute('data-tx'), `${label}/owed: not the unconfirmed lamp`).toBe('uncertain');
+      const unkey = page.locator(orientation === 'portrait' ? '[data-testid="ptt-strip-unkey"]' : '.m-ls-unkey');
+      await expect(unkey, `${label}/owed: no UNKEY on the page — the test proves nothing`).toBeVisible();
+      // Both stand on the screen whole: 320 px has no room for all strip keys.
+      for (const key of [unkey, page.locator(orientation === 'portrait' ? '.ptt-fab' : '.m-ls-unkey')]) {
+        const box = (await key.boundingBox())!;
+        expect(box.x, `${label}/owed: a key starts outside the screen`).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width, `${label}/owed: a key ends outside the screen`).toBeLessThanOrEqual(viewport.width);
+      }
+      await showTxNotices(prepared);
+      await expectTxNotices(page, `${label}/owed`, locale);
+      const foundB = await expectNoticeKeysClear(page, `${label}/owed`);
+      expect(foundB.some((selector) => NOTICE_UNKEY_CONTROLS.includes(selector)),
+        `${label}/owed: no UNKEY was hit-tested — the test proves nothing`).toBe(true);
+      await expectNoticesClearOfFrequency(page, orientation, `${label}/owed`);
+
+      // One trusted press on the layout UNKEY sends exactly one force_off.
+      const forceOffsBefore = prepared.commands.filter((name) => name === 'force_off').length;
+      const downsBefore = await trustedPointerDowns(page);
+      await unkey.click();
+      await expect.poll(
+        () => prepared.commands.filter((name) => name === 'force_off').length,
+        { message: `${label}/owed: the press on UNKEY did not send exactly one force_off` },
+      ).toBe(forceOffsBefore + 1);
+      expect(await trustedPointerDowns(page),
+        `${label}/owed: the press did not reach UNKEY as one trusted press`).toBe(downsBefore + 1);
+    });
+  }
 }

@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `POST /api/v1/radio/connect` answers `{"status":"reconnecting"}` instead of 409 `backend_recovering` while the backend reconnects, and 409 `radio_session_busy` when the radio is in use. (MOR-6440)
 
-## [3.6.9rc2] - 2026-12-23
+## [3.6.9] - 2026-12-23
 
 ### Fixed
 

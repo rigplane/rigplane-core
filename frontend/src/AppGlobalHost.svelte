@@ -54,6 +54,31 @@
   let retainedClaim = $derived(!txState.fresh && (claim === 'owed' || claim === 'owed-on-air' || claim === 'unconfirmed'));
   let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim));
 
+  // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
+  // fault badge — all `position: fixed` at the top centre, z-index 10001)
+  // covers the right-anchored toast stack (z-index 9999). The host publishes
+  // the lower edge of whatever is shown as `--rp-global-tx-bottom` on this
+  // wrapper; `display: contents` still passes custom properties to the
+  // children, so `Toast.svelte` consumes it in `top` inside one narrow
+  // `@media` rule. Pure CSS contract — the host measures nothing (no
+  // observer, no readback): each edge is that element's own CSS `top` plus
+  // its stacked height from the existing sizes (lamp ~24px: 6px padding +
+  // 1px border + the 12px line box; UNKEY ~64px: 30px top + 12px padding +
+  // 3px border + the 13px line box; fault ~50px: 28px top + 6px padding +
+  // the 11px line box — all rounded up). Nothing shown publishes nothing,
+  // so the toast fallback keeps today's position.
+  let hasUnkey = $derived(showLamp && retainedClaim && (claim === 'owed' || claim === 'owed-on-air'));
+  let hasFault = $derived(!!(txState.fault || txState.notice));
+  let txBottomEdge = $derived(
+    hasUnkey
+      ? 'calc(var(--rp-chrome-top, 0px) + 64px)'
+      : hasFault
+        ? 'calc(var(--rp-chrome-top, 0px) + 50px)'
+        : showLamp
+          ? 'calc(var(--rp-chrome-top, 0px) + 24px)'
+          : undefined,
+  );
+
   // MOR-1240: while powered off, the overlay's top edge follows the
   // layout's real status bar through CSS alone: StatusBar publishes its
   // bottom edge as a document-level custom property
@@ -133,7 +158,7 @@
   }
 </script>
 
-<div class="app-global-host" data-testid="app-global-host">
+<div class="app-global-host" data-testid="app-global-host" style:--rp-global-tx-bottom={txBottomEdge}>
   <Toast />
 
   {#if sessionRetrySeconds !== null}
