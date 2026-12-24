@@ -207,7 +207,7 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     expect(countFrames(socket, 'ptt_on')).toBe(0);
     expect(posts).toEqual([]);
     expect(h.stop).not.toHaveBeenCalled();
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     await facade.pttOff();
     await settle();
@@ -243,7 +243,7 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     expect(posts).toEqual([]);
     expect(countFrames(socket, 'ptt_on')).toBe(0);
     expect(h.stop).not.toHaveBeenCalled();
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     await facade.pttOff();
     await settle();
@@ -256,6 +256,26 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     await vi.waitFor(() => expect(posts).toEqual([{ operation: 'transmit_on' }]));
     expect(notes).toHaveLength(1);
 
+    host.dispose();
+    offNotes();
+    wsClient.disconnect();
+    await settle();
+  });
+
+  it('shares one notice and its 3 s debounce with a refused command; every refusal is still logged', async () => {
+    const { wsClient, connection, host, facade, notes, offNotes } = await setup();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    connection.setRadioReady(false);
+    facade.pttOn();
+    facade.transmitOn();
+    wsClient.sendCommand('set_freq', { freq: 14_074_000, receiver: 0 });
+
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
+    expect(warn.mock.calls).toEqual(['ptt_on', 'transmit_on', 'set_freq'].map(
+      (name) => ['[cmd] blocked while radio health is degraded', name],
+    ));
+
+    warn.mockRestore();
     host.dispose();
     offNotes();
     wsClient.disconnect();
@@ -277,7 +297,7 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     await settle();
 
     expect(posts).toEqual([]);
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
 
@@ -339,7 +359,7 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     await settle();
 
     expect(posts).toEqual([]);
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
     expect(h.stop).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(facade.snapshot()).toMatchObject({ phase: 'idle' }));
     expect(posts).toEqual([]);

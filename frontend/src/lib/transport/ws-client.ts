@@ -1427,6 +1427,21 @@ const REFUSAL_NOTICE_DEBOUNCE_MS = 3_000;
 let lastRefusalNoticeAt = -Infinity;
 let lastNotSentNoticeAt = -Infinity;
 
+/**
+ * Says that `name` was refused because the radio link is down. The one owner
+ * of this notice and its debounce: `sendCommand` and a transmit start refused
+ * before it reaches `sendCommand` (MOR-6111) both report here.
+ */
+export function reportRadioLinkRefusal(name: string): void {
+  console.warn('[cmd] blocked while radio health is degraded', name);
+  const now = Date.now();
+  if (now - lastRefusalNoticeAt < REFUSAL_NOTICE_DEBOUNCE_MS) return;
+  lastRefusalNoticeAt = now;
+  _ctrl.emitLocalNotification(
+    'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
+  );
+}
+
 export function sendCommand(
   name: string,
   params: Record<string, unknown> = {},
@@ -1451,17 +1466,10 @@ export function sendCommand(
   // guard is what keeps the two policies from double-judging the same
   // command.)
   if (_ctrl.isConnected() && !isLiveRadioAvailable() && pttIntent(name, params) !== 'off') {
-    console.warn('[cmd] blocked while radio health is degraded', name);
     if (pttIntent(name, params) === null) {
       _ctrl.rejectNonPtt(commandId, 'radio health is degraded');
     }
-    const now = Date.now();
-    if (now - lastRefusalNoticeAt >= REFUSAL_NOTICE_DEBOUNCE_MS) {
-      lastRefusalNoticeAt = now;
-      _ctrl.emitLocalNotification(
-        'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
-      );
-    }
+    reportRadioLinkRefusal(name);
     return false;
   }
   return _ctrl.send({
