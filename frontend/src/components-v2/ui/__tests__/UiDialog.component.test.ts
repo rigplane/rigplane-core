@@ -10,6 +10,8 @@ import { mount, unmount, flushSync, tick, createRawSnippet } from 'svelte';
 import { proxy } from 'svelte/internal/client';
 
 import UiDialog from '../UiDialog.svelte';
+import UiMenu from '../UiMenu.svelte';
+import ConfirmDialog from '../../dialogs/ConfirmDialog.svelte';
 import { modalDialogOpen } from '../modal-count.svelte';
 
 const body = (html: string) => createRawSnippet(() => ({ render: () => `<div>${html}</div>` }));
@@ -277,5 +279,76 @@ describe('UiDialog', () => {
   it('wide dialogs take the transfer width', () => {
     const { target } = setup({ wide: true });
     expect(panel(target)!.classList.contains('is-wide')).toBe(true);
+  });
+
+  describe('a menu or confirm open on top owns the keyboard (MOR-6318)', () => {
+    const press = (key: string, shiftKey = false) => {
+      const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+      (document.activeElement ?? document.body).dispatchEvent(event);
+      flushSync();
+    };
+
+    async function over(overlay: 'menu' | 'confirm') {
+      const dialog = setup();
+      await tick();
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      const onClose = vi.fn();
+      const component = overlay === 'menu'
+        ? mount(UiMenu, {
+            target,
+            props: {
+              open: true, label: 'Actions', onAction: vi.fn(), onClose,
+              items: [{ id: 'a', label: 'Tune' }, { id: 'b', label: 'Copy' }, { id: 'c', label: 'Wipe', disabled: true }],
+            },
+          })
+        : mount(ConfirmDialog, {
+            target,
+            props: {
+              open: true, message: 'Clear it?', confirmLabel: 'Clear', cancelLabel: 'Cancel',
+              onConfirm: vi.fn(), onCancel: onClose,
+            },
+          });
+      mounted.push(component);
+      flushSync();
+      await tick();
+      return { dialog, target, onClose };
+    }
+
+    it.each(['menu', 'confirm'] as const)('Tab and Shift+Tab stay in the %s', async (overlay) => {
+      const { target } = await over(overlay);
+      const [first, second] = [...target.querySelectorAll('button')];
+      expect(document.activeElement).toBe(first);
+      press('Tab', true);
+      expect(document.activeElement).toBe(second);
+      press('Tab');
+      expect(document.activeElement).toBe(first);
+    });
+
+    it.each(['menu', 'confirm'] as const)('Escape closes only the %s', async (overlay) => {
+      const { dialog, onClose } = await over(overlay);
+      press('Escape');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(dialog.onClose).not.toHaveBeenCalled();
+    });
+
+    it('Escape reaches the menu after focus was lost to the page', async () => {
+      const { dialog, onClose } = await over('menu');
+      (document.activeElement as HTMLElement).blur();
+      press('Escape');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(dialog.onClose).not.toHaveBeenCalled();
+    });
+
+    it.each(['menu', 'confirm'] as const)('the force-off UNKEY is a step of the %s cycle', async (overlay) => {
+      const unkey = document.createElement('button');
+      unkey.setAttribute('data-tx-force-off', '');
+      document.body.appendChild(unkey);
+      const { target } = await over(overlay);
+      press('Tab', true);
+      expect(document.activeElement).toBe(unkey);
+      press('Tab');
+      expect(document.activeElement).toBe(target.querySelector('button'));
+    });
   });
 });

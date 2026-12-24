@@ -67,4 +67,20 @@ describe('UiCheckbox', () => {
     expect(values.checked).toBe(false);
     expect(onchange).not.toHaveBeenCalled();
   });
+
+  it('takes focus, and Space reaches it only while it is enabled', () => {
+    const { target, values } = setup();
+    const press = () => {
+      const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+      box(target).dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    box(target).focus();
+    expect(document.activeElement).toBe(box(target));
+    expect(press()).toBe(false); // the native toggle runs
+    values.disabled = true;
+    flushSync();
+    expect(document.activeElement).toBe(box(target));
+    expect(press()).toBe(true);
+  });
 });
