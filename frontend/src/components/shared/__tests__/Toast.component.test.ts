@@ -419,7 +419,7 @@ describe('Toast — identical-notice replacement (MOR-6352)', () => {
     // `onStopFailed` → `emitLocalNotification('error', …, 'txStopFailed')`).
     const failedStop = {
       level: 'error',
-      message: 'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.',
+      message: 'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
       code: 'txStopFailed',
     };
     for (let i = 0; i < 3; i++) {
