@@ -2822,6 +2822,16 @@
     padding-bottom: 6px;
   }
 
+  /* MOR-6431: on the narrow landscape phones the bar wraps and reaches
+     down to the middle of this area; the transmit sentence stands in the
+     lower part there, like the messages above. */
+  @media (max-width: 800px) {
+    :global(.m-landscape) .scope-tx-overlay {
+      align-items: flex-end;
+      padding-bottom: 6px;
+    }
+  }
+
   /* MOR-6056 web part (`messageLayer`, the phone's landscape mount): the
      messages come from a LAYER over the spectrum row — a second in-flow
      item of the split region's row 1 (it holds nothing in flow, so it
