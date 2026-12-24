@@ -141,7 +141,7 @@ onCommandDelivery((event) => {
   else if (event.kind === 'ack') acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch);
   else if (event.kind === 'response-ok') {
     acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.admittedLevel, event.admittedWidth);
-  } else failCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.error);
+  } else failCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.error, event.errorCode);
 });
 if (Object.prototype.hasOwnProperty.call(controlTransport, 'onCommandLifecycleDelivery')) {
   controlTransport.onCommandLifecycleDelivery((event) => applyCommandLifecycleProjection(event, getControlSession().epoch));

@@ -1757,6 +1757,29 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('the radio refused the write');
   });
 
+  it.each([
+    ['mw-store', 'mw-store-go', 'Group 0 · 01 may still be written.'],
+    ['mw-clear-radio/0/0', 'mw-clear-go', 'Group 0 · 00 may still be cleared.'],
+  ])('shows an unknown result after a timeout from %s', async (open, go, text) => {
+    const timedOut = async ({ group, channel }: { group: number | null; channel: number }) => ({
+      outcome: 'timed-out' as const, group, channel,
+      entry: null, frequencyHz: null, mode: null, message: null,
+    });
+    const radio = writeRadio({ onStore: timedOut, onClear: timedOut });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector(`[data-testid="${open}"]`) as HTMLElement).click();
+    flushSync();
+    (root.querySelector(`[data-testid="${go}"]`) as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim()).toBe(
+      `The result is unknown. ${text} Check the channel before trying again.`,
+    );
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+  });
+
   it('reads the channel on every Store press: a stale empty row still asks when the probe finds it occupied', async () => {
     // The book says channel 1 is empty (a read-back may have timed out after
     // the radio stored it): the probe wins over the stale row.

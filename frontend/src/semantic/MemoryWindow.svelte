@@ -704,7 +704,7 @@
       frequencyHz: dialog.snapshot.frequencyHz,
       mode: dialog.snapshot.mode,
     });
-    applyWriteResult(result, slot);
+    applyWriteResult(result, slot, 'store');
   }
 
   function openClearRow(row: MemoryRow): void {
@@ -752,14 +752,14 @@
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
-    applyWriteResult(await send({ group: dialog.group, channel: dialog.channel }), slot);
+    applyWriteResult(await send({ group: dialog.group, channel: dialog.channel }), slot, 'clear');
   }
 
   /** The read-back entry replaces its row (a cleared slot drops it); the
    *  notice says plainly what happened — never silence. On a radio without
    *  a list (the number grid) the entry stays out of the book: the grid is
    *  what it is, and the next Store reads the channel again (MOR-6205). */
-  function applyWriteResult(result: RadioMemoryResult, slot: string): void {
+  function applyWriteResult(result: RadioMemoryResult, slot: string, action: 'store' | 'clear'): void {
     const entry = result.entry;
     if (entry !== null && radio?.readable === true) {
       const book = radio?.book;
@@ -785,6 +785,9 @@
       case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused': writeNotice = result.message ?? t('core.memory.window.writeFailed'); break;
+      case 'timed-out':
+        writeNotice = t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot });
+        break;
     }
   }
 

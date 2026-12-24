@@ -30,6 +30,7 @@ export interface CommandDeliveryEvent {
   originalEpoch: number;
   eventEpoch: number;
   error?: string;
+  errorCode?: string;
   cancelled?: boolean;
   /** Sanitized finite 0..1 `result.admitted_level`, only on a response-ok frame. */
   admittedLevel?: number;
@@ -456,6 +457,11 @@ export class WsChannel {
             this._emitCommandLifecycle(raw, socketEpoch);
             return;
           }
+          const tracked = typeof raw.id === 'string' && raw.error === 'command_timeout'
+            ? this.trackedNonPttCommands.get(raw.id) : undefined;
+          const memoryWindowTimeout = tracked?.eventEpoch === socketEpoch
+            && (tracked.command.name === 'memory_write' || tracked.command.name === 'memory_clear')
+            && typeof tracked.command.params.channel === 'number';
           this._emitCommandResult(raw, socketEpoch);
           const refusalCode = typeof raw.code === 'string' ? raw.code : null;
           const refusalToast = refusalCode === null ? null : managedTxRefusalToastCode(refusalCode);
@@ -479,6 +485,8 @@ export class WsChannel {
             if (refusalMessage !== null) this.emitLocalNotification('error', refusalMessage, refusalToast!);
           } else if (msg.type === 'response') {
             if (msg.ok === false) {
+              // The memory window reports the unknown write or clear result.
+              if (memoryWindowTimeout) return;
               const errorMsg = refusalMessage ?? (msg.message || msg.error || 'Command failed');
               console.error(`[ws] command ${msg.id} failed (${msg.error ?? "command_failed"}): ${errorMsg}`);
               for (const h of this.messageHandlers) {
@@ -856,6 +864,7 @@ export class WsChannel {
     }
     const generic = this.trackedNonPttCommands.get(id);
     if (!generic || generic.eventEpoch !== eventEpoch) return;
+    const errorCode = typeof raw.error === 'string' ? raw.error : undefined;
     if (raw.type === 'ack') this._emitTracked(generic, 'ack', generic.eventEpoch);
     else if (raw.type === 'response') {
       this._emitTracked(
@@ -865,10 +874,12 @@ export class WsChannel {
         raw.ok === false ? String(raw.message ?? raw.error ?? 'Command failed') : undefined,
         raw.ok === false ? undefined : admittedLevelOf(raw),
         raw.ok === false ? undefined : admittedWidthOf(raw),
+        raw.ok === false ? errorCode : undefined,
       );
       this.trackedNonPttCommands.delete(id);
     } else if (raw.type === 'error' || raw.status === 'error') {
-      this._emitTracked(generic, 'error', generic.eventEpoch, String(raw.message ?? raw.error ?? 'Command failed'));
+      this._emitTracked(generic, 'error', generic.eventEpoch,
+        String(raw.message ?? raw.error ?? 'Command failed'), undefined, undefined, errorCode);
       this.trackedNonPttCommands.delete(id);
     }
     const lifecycle = this.trackedLifecycleCommands.get(id);
@@ -992,6 +1003,7 @@ export class WsChannel {
     error?: string,
     admittedLevel?: number,
     admittedWidth?: number,
+    errorCode?: string,
   ): void {
     if (tracked.seen.has(kind)) return;
     tracked.seen.add(kind);
@@ -1001,6 +1013,7 @@ export class WsChannel {
       originalEpoch: tracked.originalEpoch,
       eventEpoch,
       ...(error ? { error } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
       ...(admittedLevel !== undefined ? { admittedLevel } : {}),
       ...(admittedWidth !== undefined ? { admittedWidth } : {}),
     });

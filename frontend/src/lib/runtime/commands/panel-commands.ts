@@ -422,7 +422,7 @@ export type ReadMemorySlot = (
 export type RadioMemoryOutcome =
   | 'stored' | 'not-stored' | 'mismatch'
   | 'cleared' | 'still-stored'
-  | 'unread' | 'sent' | 'refused';
+  | 'unread' | 'sent' | 'refused' | 'timed-out';
 
 export interface RadioMemoryResult {
   outcome: RadioMemoryOutcome;
@@ -437,29 +437,31 @@ export interface RadioMemoryResult {
   message: string | null;
 }
 
+type MemoryCommandAck = {
+  outcome: 'acknowledged' | 'refused' | 'timed-out';
+  message: string | null;
+};
+
 /**
- * Settles when the lifecycle leaves `pending`: true on `acknowledged`.
  * `memory_write` and `memory_clear` are ok-after-drain (control.py:
  * `_confirm_memory_command`), so an ack means the radio took the command.
- * The write's ack below is the gate the read-back waits on. Any other
- * terminal state (refused, cancelled, timed-out, superseded) is a failure
- * with the lifecycle's message; the store retires records a few seconds
- * after they settle, which also reads as a failure here (nothing left to
- * wait on).
+ * After a timeout the server may still finish a command already executing.
  */
-function awaitCommandAck(id: string, originalEpoch: number): Promise<{ ok: boolean; message: string | null }> {
+function awaitCommandAck(id: string, originalEpoch: number): Promise<MemoryCommandAck> {
   return new Promise((resolve) => {
     const timer = setInterval(() => {
       const current = getCommandLifecycle(id, originalEpoch);
       if (!current) {
         clearInterval(timer);
-        resolve({ ok: false, message: null });
+        resolve({ outcome: 'refused', message: null });
         return;
       }
       if (current.status === 'pending') return;
       clearInterval(timer);
-      if (current.status === 'acknowledged') resolve({ ok: true, message: null });
-      else resolve({ ok: false, message: current.error ?? current.status });
+      if (current.status === 'acknowledged') resolve({ outcome: 'acknowledged', message: null });
+      else if (current.status === 'timed-out' || current.errorCode === 'command_timeout') {
+        resolve({ outcome: 'timed-out', message: null });
+      } else resolve({ outcome: 'refused', message: current.error ?? current.status });
     }, 25);
   });
 }
@@ -483,10 +485,8 @@ function isNoMemoryListing(error: unknown): boolean {
  * channel-addressed. The store is ONE addressed `memory_write` — `{channel}`
  * on a radio without groups, `{channel, group}` on a grouped one — with no
  * `set_memory_mode` select: the server answers ok only when the radio
- * acknowledged. A refused or failed command resolves `refused` with the
- * message — never a throw, never silence. A radio that cannot be read at
- * all (the server answers the single read with 404 "no memory listing")
- * keeps today's "sent" message.
+ * acknowledged. A refusal keeps the command's message. A radio with no memory
+ * listing (404 on the single-channel read) keeps the "sent" message.
  */
 export async function requestRadioStore(
   request: RadioStoreRequest,
@@ -520,7 +520,7 @@ export async function requestRadioStore(
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
   const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
-  if (!written.ok) return { ...base, outcome: 'refused', message: written.message };
+  if (written.outcome !== 'acknowledged') return { ...base, ...written };
   let entry: MemoryEntryDto | null = null;
   try {
     entry = await readSlot(request.group, request.channel);
@@ -552,7 +552,7 @@ export async function requestRadioStore(
  * single-channel read as the Store path, on every radio. `memory_clear`
  * carries the group the window chose on a grouped radio (the server
  * refuses a group-less clear there) and the bare channel elsewhere — the
- * old window's verb. Same `refused`/`sent` contract as `requestRadioStore`.
+ * old window's verb. Uses the same acknowledgement rules as `requestRadioStore`.
  */
 export async function requestRadioClear(
   request: RadioClearRequest,
@@ -572,7 +572,7 @@ export async function requestRadioClear(
   }
   // Literal intents (`name:` first): the completeness ledger parses this
   // file's source for them (panel-commands-completeness.test.ts).
-  let cleared: { ok: boolean; message: string | null };
+  let cleared: MemoryCommandAck;
   try {
     const lifecycle = request.group === null
       ? dispatchRadioIntent({ name: 'memory_clear', params: { channel: request.channel } })
@@ -581,7 +581,7 @@ export async function requestRadioClear(
   } catch (error) {
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
-  if (!cleared.ok) return { ...base, outcome: 'refused', message: cleared.message };
+  if (cleared.outcome !== 'acknowledged') return { ...base, ...cleared };
   let entry: MemoryEntryDto | null = null;
   try {
     entry = await readSlot(request.group, request.channel);

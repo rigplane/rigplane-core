@@ -1089,7 +1089,10 @@ def parse_memory_layout_entry(
             case "select":
                 if field.length != 1 or chunk[0] & 0x0F > 3:
                     raise ValueError(f"unknown select/split byte {chunk[0]:02X}")
-                max_split = 1 if memory.addressing == "group_channel" else 0
+                allows_split = memory.addressing == "group_channel" or (
+                    memory.addressing == "channel" and layout.copies == 2
+                )
+                max_split = int(allows_split)
                 if chunk[0] >> 4 > max_split:
                     raise ValueError(f"unknown select/split byte {chunk[0]:02X}")
                 split = bool(chunk[0] >> 4)

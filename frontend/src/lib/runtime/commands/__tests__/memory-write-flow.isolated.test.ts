@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { MemoryEntryDto } from '$lib/types/memory-list';
 import type { ServerState } from '$lib/types/state';
+import type { CommandDeliveryEvent } from '$lib/transport/ws-client';
 
 const h = vi.hoisted(() => ({
   state: null as ServerState | null,
   caps: null as Capabilities | null,
+  delivery: undefined as ((event: CommandDeliveryEvent) => void) | undefined,
   calls: [] as Array<{ name: string; params: Record<string, unknown>; id: string }>,
 }));
 
@@ -24,7 +26,10 @@ vi.mock('$lib/state/field-status', () => ({
 }));
 vi.mock('$lib/transport/ws-client', () => ({
   getControlSession: () => ({ state: 'connected', epoch: 7 }),
-  onCommandDelivery: () => () => undefined,
+  onCommandDelivery: (handler: (event: CommandDeliveryEvent) => void) => {
+    h.delivery = handler;
+    return () => undefined;
+  },
   onControlSessionTransition: () => () => undefined,
   sendCommand: (name: string, params: Record<string, unknown>, id: string) => {
     h.calls.push({ name, params, id });
@@ -313,4 +318,42 @@ describe('MOR-6205 requestRadioClear', () => {
       message: 'a group/band is required to address a memory channel on this radio',
     });
   });
+});
+
+describe.each([
+  ['memory_write', requestRadioStore],
+  ['memory_clear', requestRadioClear],
+] as const)('MOR-4853 %s without an acknowledgement', (name, requestMutation) => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    h.calls.length = 0;
+    h.state = state();
+    h.caps = caps();
+  });
+  afterEach(() => {
+    resetCommandLifecycle();
+    vi.useRealTimers();
+  });
+
+  it.each(['client deadline', 'command_timeout', 'radio_nak'] as const)(
+    'reports the outcome for %s', async (reason) => {
+      const readSlot = vi.fn(async () => stored(0, 5));
+      const result = requestMutation({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+      if (reason === 'client deadline') {
+        await vi.advanceTimersByTimeAsync(5_025);
+      } else {
+        h.delivery!({
+          commandId: h.calls[0].id, kind: 'response-error', originalEpoch: 7, eventEpoch: 7,
+          errorCode: reason,
+          error: reason === 'radio_nak' ? 'The radio rejected the command' : 'Timed out waiting for the radio',
+        });
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      await expect(result).resolves.toMatchObject(reason === 'radio_nak'
+        ? { outcome: 'refused', message: 'The radio rejected the command', entry: null }
+        : { outcome: 'timed-out', entry: null });
+      expect(readSlot).not.toHaveBeenCalled();
+      expect(h.calls.map((call) => call.name)).toEqual([name]);
+    },
+  );
 });

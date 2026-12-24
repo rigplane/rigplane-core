@@ -384,6 +384,50 @@ def test_layout_decode_reads_the_first_block_copy_and_the_shifted_name() -> None
     assert entry.name == "HELLO"
 
 
+@pytest.mark.parametrize(
+    ("model", "name_length"), [("IC-7300", 10), ("IC-7300MK2", 16)]
+)
+def test_two_copy_channel_layout_decodes_split(model: str, name_length: int) -> None:
+    profile = get_radio_profile(model)
+    assert profile.memory is not None
+    reply = (
+        _IC7300_STORED[:2]
+        + b"\x10"
+        + _IC7300_STORED[3:17]  # RX: 14.194 MHz USB
+        + bytes.fromhex("0000200700 00 02 00 000885 000885")  # TX: 7.2 MHz LSB
+        + b"SPLIT".ljust(name_length)
+    )
+    entry = parse_memory_layout_entry(
+        reply, profile.memory, data_mode_count=profile.data_mode_count
+    )
+    assert entry.split is True
+    assert entry.frequency_hz == 14_194_000
+    assert entry.mode == "USB"
+    assert entry.name == "SPLIT"
+
+
+def test_one_copy_channel_layout_rejects_split() -> None:
+    assert _IC7300_MEM is not None and _IC7300_MEM.write_layout is not None
+    memory = replace(
+        _IC7300_MEM, write_layout=replace(_IC7300_MEM.write_layout, copies=1)
+    )
+    reply = _IC7300_STORED[:2] + b"\x10" + _IC7300_STORED[3:17] + _IC7300_STORED[31:]
+    with pytest.raises(ValueError, match="unknown select/split byte 10"):
+        parse_memory_layout_entry(reply, memory, data_mode_count=_IC7300.data_mode_count)
+
+
+def test_band_write_layout_rejects_split_even_with_two_copies() -> None:
+    profile = get_radio_profile("IC-9700")
+    assert profile.memory is not None
+    reply = _ic9700_reply(_block(freq="0439000000"), band=2, channel=5, name=b"")
+    with pytest.raises(ValueError, match="unknown select/split byte 10"):
+        parse_memory_layout_entry(
+            reply[:3] + b"\x10" + reply[4:],
+            profile.memory,
+            data_mode_count=profile.data_mode_count,
+        )
+
+
 def test_layout_decode_of_a_7610_shaped_record() -> None:
     """The same decoder over another profile's table (the legacy IC-7610
     record: no select byte, BCD mode, Hz-BCD tones, NUL-padded name)."""
@@ -415,6 +459,12 @@ def test_layout_decode_of_a_7610_shaped_record() -> None:
         tone_mode=ToneSquelchType.OFF,
         name="TEST",
     )
+    with pytest.raises(ValueError, match="scan flag must be 00 or 01"):
+        parse_memory_layout_entry(
+            reply[:2] + b"\x10" + reply[3:],
+            ic7610.memory,
+            data_mode_count=ic7610.data_mode_count,
+        )
 
 
 @pytest.mark.parametrize(
@@ -425,7 +475,7 @@ def test_layout_decode_of_a_7610_shaped_record() -> None:
         bytes.fromhex("0100FF"),  # channel 100 is outside 1-99
         bytes.fromhex("00FAFF"),  # non-BCD address
         bytes.fromhex("0099"),  # address with no record
-        _IC7300_STORED[:2] + b"\x10" + _IC7300_STORED[3:],  # split flag
+        _IC7300_STORED[:2] + b"\x20" + _IC7300_STORED[3:],  # invalid split nibble
         _IC7300_STORED[:2] + b"\x04" + _IC7300_STORED[3:],  # select memory 4
         # tone mode 3 where the layout allows 0-2:
         _IC7300_STORED[:10] + b"\x03" + _IC7300_STORED[11:],

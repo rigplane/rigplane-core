@@ -525,6 +525,28 @@ describe('WsChannel', () => {
     },
   );
 
+  it.each(['memory_write', 'memory_clear'])('delivers an addressed %s timeout to the window without a failure toast', async (name) => {
+    const { WsChannel } = await import('../ws-client');
+    const ch = new WsChannel();
+    const receive = vi.fn();
+    const deliver = vi.fn();
+    ch.onMessage(receive);
+    ch.onCommandDelivery(deliver);
+
+    ch.connect('ws://test');
+    instances[0].simulateOpen();
+    ch.send({ type: 'cmd', name, id: 'memory-1', params: { channel: 5 } });
+    const response = {
+      type: 'response', id: 'memory-1', ok: false, error: 'command_timeout', message: 'Timed out waiting for the radio',
+    };
+    instances[0].simulateMessage(JSON.stringify(response));
+
+    expect(deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+      commandId: 'memory-1', kind: 'response-error', error: response.message, errorCode: response.error,
+    }));
+    expect(receive).toHaveBeenCalledExactlyOnceWith(response);
+  });
+
   it('drops binary frames from a replaced socket while delivering the current socket', async () => {
     const { WsChannel } = await import('../ws-client');
     const ch = new WsChannel();
