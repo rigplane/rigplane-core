@@ -4022,6 +4022,15 @@ class TestHamlibModelId:
         assert rig.hamlib_model_id is None
         assert rig.to_profile().hamlib_model_id is None
 
+    @pytest.mark.parametrize("raw", ["true", "1051.9", '"1051"', "0", "-1"])
+    def test_malformed_number_is_refused(self, tmp_path, raw):
+        """MOR-6248: ``int()`` made ``true`` Hamlib's Dummy and cut 1051.9."""
+        text = _MINIMAL_TOML.replace(
+            "[radio]\n", f"[radio]\nhamlib_model_id = {raw}\n", 1
+        )
+        with pytest.raises(RigLoadError, match=r"\[radio\]\.hamlib_model_id"):
+            load_rig(_write_toml(tmp_path, text))
+
 
 # ── Preamp domain declaration, table-driven over every shipped profile ───
 # (MOR-1523, mirrors MOR-1522's AGC table above). Reuses _SHIPPED_RIG_TOMLS.

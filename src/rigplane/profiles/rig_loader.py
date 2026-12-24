@@ -1905,6 +1905,24 @@ def _reject_unknown_keys(
         )
 
 
+def _parse_hamlib_model_id(filename: str, radio: dict[str, Any]) -> int | None:
+    """Parse the optional ``[radio].hamlib_model_id`` (MOR-6248).
+
+    Declared per rig TOML or ``None``, never a default (MOR-6242). A value
+    of another type is refused rather than converted: ``int()`` turned
+    ``true`` into 1 (Hamlib's Dummy) and ``1051.9`` into 1051.
+    """
+    if "hamlib_model_id" not in radio:
+        return None
+    value = radio["hamlib_model_id"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise RigLoadError(
+            f"{filename}: [radio].hamlib_model_id must be a positive integer, "
+            f"got {value!r}"
+        )
+    return value
+
+
 def _parse_enumerated_domain(
     filename: str,
     section: str,
@@ -4923,10 +4941,7 @@ def load_rig(path: Path) -> RigConfig:
         xiegu_model_id=xiegu_model_id,
         receiver_count=receiver_count,
         transceiver_count=int(radio.get("transceiver_count", 1)),
-        hamlib_model_id=(
-            # MOR-6242: declared per rig TOML or None — never a default.
-            int(radio["hamlib_model_id"]) if "hamlib_model_id" in radio else None
-        ),
+        hamlib_model_id=_parse_hamlib_model_id(filename, radio),
         has_lan=radio["has_lan"],
         has_wifi=radio["has_wifi"],
         default_baud=radio.get("default_baud", 19200),
