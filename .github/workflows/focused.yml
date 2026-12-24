@@ -27,6 +27,11 @@ on:
         required: false
         default: "[]"
         type: string
+      playwright_targets:
+        description: JSON array of frontend/tests/e2e spec files (.spec.ts)
+        required: false
+        default: "[]"
+        type: string
 
 permissions:
   contents: read
@@ -61,6 +66,7 @@ jobs:
           FOCUSED_PYTEST_TARGETS: ${{ inputs.pytest_targets }}
           FOCUSED_RUFF_TARGETS: ${{ inputs.ruff_targets }}
           FOCUSED_VITEST_TARGETS: ${{ inputs.vitest_targets }}
+          FOCUSED_PLAYWRIGHT_TARGETS: ${{ inputs.playwright_targets }}
           FOCUSED_DIAGNOSTICS: ${{ inputs.diagnostics }}
         run: >-
           python3 control/.github/scripts/run-focused-checks.py
@@ -103,12 +109,38 @@ jobs:
         working-directory: target/frontend
         run: npm ci
 
+      # Every quick.yml e2e leg builds first: the i18n, journey and remote
+      # configs serve frontend/dist (or its immutable snapshot). Chromium and
+      # its system packages mirror the quick-frontend-e2e provisioning steps;
+      # the font packages are required only for the pixel-comparison suites
+      # (visual, i18n), the way the visual leg alone sets
+      # PLAYWRIGHT_DEPS_REQUIRED=1.
+      - name: Build frontend for Playwright
+        if: steps.plan.outputs.has_playwright == 'true'
+        working-directory: target/frontend
+        env:
+          NODE_OPTIONS: --max-old-space-size=3072
+        run: npm run build
+
+      - name: Ensure Playwright chromium
+        if: steps.plan.outputs.has_playwright == 'true'
+        working-directory: target/frontend
+        run: npx playwright install chromium
+
+      - name: Install Playwright Chromium system dependencies
+        if: steps.plan.outputs.has_playwright == 'true'
+        working-directory: target/frontend
+        env:
+          PLAYWRIGHT_DEPS_REQUIRED: ${{ steps.plan.outputs.playwright_pixel == 'true' && '1' || '0' }}
+        run: bash "${{ github.workspace }}/control/.github/scripts/install-playwright-deps.sh"
+
       - name: Run focused checks
         env:
           FOCUSED_REVISION: ${{ inputs.revision }}
           FOCUSED_PYTEST_TARGETS: ${{ inputs.pytest_targets }}
           FOCUSED_RUFF_TARGETS: ${{ inputs.ruff_targets }}
           FOCUSED_VITEST_TARGETS: ${{ inputs.vitest_targets }}
+          FOCUSED_PLAYWRIGHT_TARGETS: ${{ inputs.playwright_targets }}
           UV_PYTHON: ${{ inputs.diagnostics && '3.11.17' || '3.11' }}
           FOCUSED_DIAGNOSTICS: ${{ inputs.diagnostics }}
         run: >-
@@ -149,6 +181,24 @@ jobs:
           # finalize step above still bounds the files on every diagnostics
           # run; only the upload is conditional.
           retention-days: 1
+
+      # The Playwright configs write outside frontend/: journey/remote to
+      # target/.playwright-output, the default test-results and html report
+      # to frontend/, the i18n suite to its .output dir. Uploaded always,
+      # green or red, for two days; empty when no spec writes anything.
+      - name: Upload Playwright results
+        if: always() && steps.plan.outputs.has_playwright == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-playwright-${{ inputs.revision }}-${{ github.run_attempt }}
+          path: |
+            target/.playwright-output
+            target/frontend/test-results
+            target/frontend/playwright-report
+            target/frontend/tests/e2e/i18n/.output
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 2
 
       - name: Upload focused result
         if: always()

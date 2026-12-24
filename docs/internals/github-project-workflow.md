@@ -123,7 +123,8 @@ gh workflow run focused.yml --ref main \
   -f revision="$candidate_sha" \
   -f pytest_targets='["tests/test_radio.py::test_frequency"]' \
   -f ruff_targets='["src/rigplane/radio.py","tests/test_radio.py"]' \
-  -f vitest_targets='[]'
+  -f vitest_targets='[]' \
+  -f playwright_targets='[]'
 ```
 
 This focused run is development evidence only. It never substitutes for the
