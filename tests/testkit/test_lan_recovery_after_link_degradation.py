@@ -507,14 +507,19 @@ async def test_connect_during_the_hold_joins_the_running_recovery(
     run.sim.keepalive_hold_s = 85.0
     server = WebServer(run.radio, WebConfig(port=0))
     logins = run.sim.login_count
+    generations: list[int] = []
+    run.radio._state_store.subscribe_provider_generation(generations.append)
     run.sim.fault_plan = _cut_link()
     await run.observe(10.0)
 
     assert await _press(run, server, "connect") == (200, {"status": "reconnecting"})
     await run.observe(28.0)
+    # MOR-6111: only a new provider generation can end the clients' keys.
+    assert generations == [], run.diagnostic()
 
     took, stages = await _usable_after_return(run, 20.0)
     assert took <= 2.0, stages
+    assert len(generations) == 1, run.diagnostic()
     await run.observe(30.0)
     assert run.sim.login_count == logins, run.diagnostic()
     assert run.sim.busy_rejects == 0, run.diagnostic()
