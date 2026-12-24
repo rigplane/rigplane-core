@@ -125,6 +125,12 @@
       "reason": "Menu row: the visible label names the action"
     }
   },
+  "../../semantic/MemoryCsvImportDialog.svelte": {
+    "input data-testid=\"mc-file\"": {
+      "count": 1,
+      "reason": "Hidden file input; the visible button beside it opens it."
+    }
+  },
   "../../semantic/MemoryEditDialog.svelte": {
     "summary {t('core.memory.edit.more')}": {
       "count": 1,
