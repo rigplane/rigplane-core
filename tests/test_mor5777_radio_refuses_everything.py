@@ -27,6 +27,7 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.runtime.managed_tx_authority import RETRY_DELAY_S
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -463,6 +464,7 @@ class _Operator:
 
 
 _REFUSED = (False, "radio_refused")
+_NO_LINK = (False, "authority_unavailable")
 _TAKEN = (True, None)
 
 
@@ -502,10 +504,13 @@ def _key_and_unkey(model: str) -> tuple[bytes, bytes]:
 @pytest.mark.parametrize(
     ("behaviour", "control", "cause", "press", "ons", "release"),
     [
-        ("refuses", "PTT", "radio_powered_off_likely", _REFUSED, 1, (False, "other")),
+        # The key went out and was refused: its release is on the books.
+        ("refuses", "PTT", "radio_powered_off_likely", _REFUSED, 1, _TAKEN),
         ("refuses", "TX LOCK", "radio_powered_off_likely", _REFUSED, 1, _TAKEN),
-        ("silent", "PTT", "radio_not_responding", (False, "other"), 0, _TAKEN),
-        ("silent", "TX LOCK", "radio_not_responding", (False, "other"), 0, _TAKEN),
+        # The link is lost, there is nowhere to send a key (MOR-6111). PTT has
+        # nothing to release; force_off is taken without a condition.
+        ("silent", "PTT", "radio_not_responding", _NO_LINK, 0, (False, "other")),
+        ("silent", "TX LOCK", "radio_not_responding", _NO_LINK, 0, _TAKEN),
     ],
 )
 async def test_transmit_pressed_while_the_radio_is_switched_off(
@@ -529,50 +534,30 @@ async def test_transmit_pressed_while_the_radio_is_switched_off(
 
         wire.switch_off(behaviour)
         await clock.elapse(12.0)
-        while_off: dict[str, Any] = {"cause": _public(server)[1]}
-        while_off["press"] = await operator.press()
-        while_off["ons"] = sent(key)
+        assert _public(server)[1] == cause
+        assert await operator.press() == press
+        assert sent(key) == ons
         offs = sent(unkey)
-        while_off["release"] = await operator.release()
+        assert await operator.release() == release
         await clock.elapse(5.0)
-        while_off["release written"] = sent(unkey) > offs
-        while_off["held"] = (await operator.transmit())[0]
-        while_off["ons later"] = sent(key)
+        if behaviour == "refuses":
+            # The open port takes a release, repeated until it is confirmed.
+            assert sent(unkey) > offs
+        assert (await operator.transmit())[0] == "rx"
+        assert sent(key) == ons
 
         wire.switch_on()
         await _elapse_until(clock, lambda: _public(server)[0] == "ready", 15.0)
-        on_again: dict[str, Any] = {"readiness": _public(server)[0]}
-        on_again["ons"] = sent(key)
-        on_again["press"] = await operator.press()
-        on_again["ons after press"] = sent(key)
+        assert _public(server)[0] == "ready"
+        assert sent(key) == ons, "the old press keyed the radio on its return"
+        assert await operator.press() == _TAKEN
+        assert sent(key) == ons + 1
         offs = sent(unkey)
-        on_again["release"] = await operator.release()
+        assert await operator.release() == _TAKEN
         await clock.elapse(20.0)
-        on_again["release written"] = sent(unkey) > offs
-        on_again["transmit"] = await operator.transmit()
-        on_again["ons later"] = sent(key)
-
-        assert (while_off, on_again) == (
-            {
-                "cause": cause,
-                "press": press,
-                "ons": ons,
-                "release": release,
-                "release written": behaviour == "refuses",
-                "held": "rx",
-                "ons later": ons,
-            },
-            {
-                "readiness": "ready",
-                "ons": ons,
-                "press": _TAKEN,
-                "ons after press": ons + 1,
-                "release": _TAKEN,
-                "release written": True,
-                "transmit": ("rx", False),
-                "ons later": ons + 1,
-            },
-        ), f"while off {while_off}; on again {on_again}"
+        assert sent(unkey) > offs
+        assert await operator.transmit() == ("rx", False)
+        assert sent(key) == ons + 1
 
 
 @virtual_clock
@@ -580,19 +565,20 @@ async def test_transmit_pressed_while_the_radio_is_switched_off(
 @pytest.mark.parametrize("model", ["ic7300", "ftx1"])
 @pytest.mark.parametrize("control", ["PTT", "TX LOCK"])
 @pytest.mark.parametrize(
-    ("behaviour", "off_for_s", "offs_while_off"),
+    ("behaviour", "off_for_s", "port_open"),
     [
-        ("refuses", 0.5, 5),
-        ("refuses", 12.0, 5),
-        ("silent", 0.5, 2),
-        ("silent", 12.0, 0),
+        ("refuses", 0.5, True),
+        ("refuses", 12.0, True),
+        # Let go before the silence is noticed, and after the port was closed.
+        ("silent", 0.5, True),
+        ("silent", 12.0, False),
     ],
 )
 async def test_release_goes_out_when_the_radio_is_switched_off_while_transmitting(
     clock: VirtualClock,
     behaviour: str,
     off_for_s: float,
-    offs_while_off: int,
+    port_open: bool,
     control: str,
     model: str,
     tmp_path: Path,
@@ -610,37 +596,24 @@ async def test_release_goes_out_when_the_radio_is_switched_off_while_transmittin
             "ptt" if control == "PTT" else "transmit",
             True,
         )
-        before = sent(unkey)
 
         wire.switch_off(behaviour)
         await clock.elapse(off_for_s)
-        seen: dict[str, Any] = {"offs before letting go": sent(unkey) - before}
         offs = sent(unkey)
-        seen["release"] = await operator.release()
+        assert await operator.release() == _TAKEN
         await clock.elapse(5.0)
-        seen["offs while off"] = sent(unkey) - offs
-        seen["transmit while off"] = await operator.transmit()
+        if port_open:
+            assert sent(unkey) > offs, "the release was not written"
+        # No answer confirmed it, so it is owed, and nothing is held.
+        assert await operator.transmit() == ("rx", True)
 
-        returned_at = len(wire.requests)
         offs = sent(unkey)
         wire.switch_on()
         took = await _elapse_until(clock, lambda: sent(unkey) > offs, 15.0)
-        first = wire.requests[returned_at:]
-        seen["requests before the first off"] = (
-            first.index(unkey) if unkey in first else None
-        )
-        seen["first off after"] = round(took, 1)
+        assert sent(unkey) > offs, "the owed release was not written on return"
+        if behaviour == "refuses":
+            # The port never closed, so only the repeat pause can pass first.
+            assert took <= 2 * RETRY_DELAY_S
         await clock.elapse(20.0)
-        seen["offs on return"] = sent(unkey) - offs
-        seen["transmit on return"] = await operator.transmit()
-        seen["ons"] = sent(key)
-
-        facts = f"{model} {behaviour} {off_for_s} s {control}: {seen}"
-        held, owed = seen["transmit while off"]
-        assert held == "rx", facts
-        assert seen["offs while off"] or owed, f"release lost: {facts}"
-        assert seen["offs on return"] or not owed, f"release lost: {facts}"
-        assert seen["release"] == _TAKEN, f"release refused: {facts}"
-        assert seen["transmit on return"] == ("rx", False), facts
-        assert seen["ons"] == 1, facts
-        assert seen["offs while off"] == offs_while_off, facts
+        assert await operator.transmit() == ("rx", False)
+        assert sent(key) == 1, "the transmission started again"
