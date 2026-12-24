@@ -6,6 +6,8 @@ import MemoryWindow, { type MemoryWindowRadio } from '../MemoryWindow.svelte';
 import MemoryFrameHarness from './MemoryFrameHarness.svelte';
 import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/memory-list.svelte';
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
+import { setLocale } from '$lib/i18n';
+import { isCommandFailureClaimed } from '$lib/stores/command-failure-claim';
 import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
 
 const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
@@ -263,7 +265,11 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-sort-group"]')).not.toBeNull();
     // In the "All channels" list the group of each row is visible, so two
     // groups holding the same channel number stay distinguishable.
-    expect(root.querySelector('[data-testid="mw-row-radio/1/0"]')?.textContent).toContain('Group 1');
+    expect(root.querySelector('[data-testid="mw-row-radio/1/0"]')?.textContent).toContain('Band 1');
+    // MOR-6318: its groups are bands, and the window calls them so.
+    expect(root.querySelector('.mw-rail h2')?.textContent).toBe('Bands');
+    expect(root.querySelector('[data-testid="mw-sort-group"]')?.textContent?.trim()).toBe('Band');
+    expect(root.textContent).not.toMatch(/\bGroups?\b/);
   });
 
   it('mode and tone share one tag row, so the badge cannot overlap the tone (MOR-6204)', async () => {
@@ -1046,6 +1052,97 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
   });
 });
 
+describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)', () => {
+  const VFO = { frequencyHz: 14_074_000, mode: 'USB' };
+  const entry = (name: string, freq = 7_074_000) => ({ freq, mode: 'LSB', name });
+
+  /** Another tab writes the list; `announce` delivers the browser's event. */
+  function otherTab(list: Record<string, unknown>, announce = true): void {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(list));
+    if (announce) window.dispatchEvent(new StorageEvent('storage', { key: MEMORY_STORAGE_KEY }));
+    flushSync();
+  }
+  const stored = () => JSON.parse(localStorage.getItem(MEMORY_STORAGE_KEY) ?? '{}');
+  const click = (root: HTMLElement, testid: string) => {
+    (root.querySelector(`[data-testid="${testid}"]`) as HTMLElement).click();
+    flushSync();
+  };
+  const notice = (root: HTMLElement) =>
+    root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim();
+  const full = () => Object.fromEntries(Array.from({ length: 99 }, (_, i) => [i + 1, entry(`CH${i + 1}`)]));
+
+  it('shows the other tab\'s change at once and turns Save off when the list fills up', () => {
+    otherTab({ 1: entry('One') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    expect(root.querySelector('[data-testid="mw-save"]')?.getAttribute('aria-disabled')).toBeNull();
+    otherTab(full());
+    expect(root.querySelector('[data-testid="mw-row-local/99"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-save"]')?.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('never deletes or renames a different channel that took the number', () => {
+    otherTab({ 1: entry('One') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    otherTab({ 1: entry('Other', 3_573_000) }, false);
+    click(root, 'mw-delete-local/1');
+    expect(stored()[1].name).toBe('Other');
+    expect(notice(root)).toContain('changed in another tab');
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Other');
+
+    click(root, 'mw-rename-local/1');
+    otherTab({ 1: entry('Third', 1_840_000) });
+    click(root, 'mw-name-save');
+    expect(stored()[1].name).toBe('Third');
+    expect(notice(root)).toContain('changed in another tab');
+  });
+
+  it('says so when the browser refuses to save, and changes nothing', () => {
+    otherTab({ 1: entry('One') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError');
+    });
+    try {
+      click(root, 'mw-delete-local/1');
+      expect(notice(root)).toBe('The browser did not save the list. Nothing was changed.');
+      expect(root.querySelector('[data-testid="mw-row-local/1"]')).not.toBeNull();
+      click(root, 'mw-save');
+      click(root, 'mw-name-save');
+      expect(root.querySelector('[data-testid="mw-name-error"]')?.textContent)
+        .toBe('The browser did not save the list. Nothing was changed.');
+      expect(root.querySelectorAll('[data-testid^="mw-row-local/"]')).toHaveLength(1);
+    } finally {
+      refuse.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('a damaged entry is skipped, never offered as free and never overwritten', () => {
+    const damaged = { 1: null, 3: { freq: 'x', mode: 'FM', name: 'Bad' }, note: 7 };
+    otherTab({ ...damaged, 2: entry('Two') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    expect(root.querySelectorAll('[data-testid^="mw-row-local/"]')).toHaveLength(1);
+
+    click(root, 'mw-save');
+    click(root, 'mw-name-save');
+    expect(stored()).toMatchObject({ ...damaged, 2: entry('Two'), 4: { freq: 14_074_000, mode: 'USB' } });
+    click(root, 'mw-delete-local/2');
+    expect(stored()).toMatchObject(damaged);
+    expect(stored()[2]).toBeUndefined();
+  });
+
+  it('Undo into a list that filled up says why and stays offered', () => {
+    otherTab(full(), false);
+    const root = render({ radio: null, vfo: VFO });
+    click(root, 'mw-delete-local/5');
+    otherTab(full());
+    click(root, 'mw-undo-delete');
+    expect(notice(root)).toBe('The list is full — delete a channel first.');
+    expect(root.querySelector('[data-testid="mw-undo-delete"]')).not.toBeNull();
+  });
+});
+
 describe('MemoryWindow — the name dialog stacked on the window frame (MOR-6204)', () => {
   // The wiring mounts the Memory window INSIDE its own dialog frame
   // (FrequencyEntryDialog), and the name dialog sits on top of both. These
@@ -1702,6 +1799,32 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(onStore).toHaveBeenCalledTimes(1);
   });
 
+  it('sends and asks nothing when the radio dropped while the probe ran (MOR-6318)', async () => {
+    let answer!: (entry: null) => void;
+    const onStore = vi.fn(async () => storeResult(1));
+    const radio = writeRadio({
+      onStore, onProbeSlot: () => new Promise<null>((resolve) => { answer = resolve; }),
+    });
+    const props = proxy({ radio, vfo: VFO, local: { onTune: vi.fn() }, onClose: vi.fn() });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    mounted.push(() => { unmount(component); target.remove(); });
+    flushSync();
+    await ready(radio.book);
+    (target.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (target.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    props.radio = { ...radio, live: false };
+    flushSync();
+    answer(null);
+    await settle();
+    expect(onStore).not.toHaveBeenCalled();
+    expect(target.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(target.querySelector('[data-testid="mw-write-notice"]')?.textContent)
+      .toBe('The connection was lost — the list is view only.');
+  });
+
   it('an unread group on a readable radio is probed before the write', async () => {
     // Group 1's page never arrives: the book knows group 0 and the spans,
     // but group 1 stays unread — the slot the dialog names for it.
@@ -1739,6 +1862,88 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     });
   });
 
+  /** Store into the suggested free channel and return the notice. */
+  async function storeNotice(result: Record<string, unknown>, props: Record<string, unknown> = {}): Promise<string> {
+    const radio = writeRadio({
+      onStore: async () => ({
+        outcome: 'refused', group: 0, channel: 1, entry: null,
+        frequencyHz: 145_250_000, mode: 'FM', message: null, ...result,
+      }),
+    });
+    const root = render({ radio, vfo: VFO, ...props });
+    await ready(radio.book);
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    return root.querySelector('[data-testid="mw-write-notice"]')?.textContent?.trim() ?? '';
+  }
+
+  it.each([
+    ['radio_nak', 'The radio did not store this.'],
+    ['unsupported_command', 'RigPlane cannot do this on this radio. Nothing was sent.'],
+    ['command_failed', 'Storing into Group 0 · 01 did not work. Check the channel, then try again.'],
+    ['a_code_from_a_newer_server', 'Storing into Group 0 · 01 did not work. Check the channel, then try again.'],
+    [undefined, 'The radio is not ready. Check Group 0 · 01, then try again in a moment.'],
+  ])('words the refusal %s plainly and keeps the raw text in the log (MOR-6318)', async (errorCode, expected) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const notice = await storeNotice({ errorCode, message: 'radio health is degraded' });
+    const logged = warn.mock.calls.flat().join(' ');
+    warn.mockRestore();
+    expect(notice).toBe(expected);
+    expect(logged).toContain('radio health is degraded');
+  });
+
+  it('says a refusal in the chosen language (MOR-6318)', async () => {
+    await setLocale('ru-RU');
+    try {
+      expect(await storeNotice({ errorCode: 'radio_nak', message: 'Radio rejected memory write' }))
+        .toBe('Радио не сохранило это.');
+    } finally {
+      await setLocale('en-US');
+    }
+  });
+
+  it('keeps the wording of a refusal the command layer already translated', async () => {
+    const stale = "The radio's frequency or mode changed — open Store again.";
+    expect(await storeNotice({ message: stale })).toBe(stale);
+  });
+
+  it('does not blame memory mode after Core itself switched the radio to the VFO (MOR-6318)', async () => {
+    const vfoLast = { lastCommandedSource: 'vfo' };
+    expect(await storeNotice({ errorCode: 'memory_store_refused_restored' }, vfoLast))
+      .toBe('The radio did not store this.');
+    expect(await storeNotice({ errorCode: 'memory_store_refused_left_on_target' }, vfoLast))
+      .toBe('The radio did not store this. The radio was left on channel Group 0 · 01.');
+  });
+
+  it('claims the failure of its own pending write until the window closes (MOR-6318)', async () => {
+    const failure = (params: Record<string, unknown>, code = 'radio_nak', name = 'memory_write') =>
+      isCommandFailureClaimed({ name, params, code });
+    const own = { group: 0, channel: 1 };
+    const radio = writeRadio({ onStore: () => new Promise<never>(() => {}) });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+    expect(failure(own)).toBe(false);
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(failure(own)).toBe(true);
+    expect(failure({ group: 0, channel: 2 })).toBe(false);
+    expect(failure(own, 'radio_nak', 'memory_clear')).toBe(false);
+    mounted.pop()?.();
+    expect(failure(own)).toBe(false);
+  });
+
+  it('after "no answer in time" only the late timeout stays claimed (MOR-6318)', async () => {
+    await storeNotice({ outcome: 'timed-out', confirmation: new Promise<never>(() => {}) });
+    const claimed = (code: string) =>
+      isCommandFailureClaimed({ name: 'memory_write', params: { group: 0, channel: 1 }, code });
+    expect(claimed('command_timeout')).toBe(true);
+    expect(claimed('radio_nak')).toBe(false);
+  });
+
   it('a refused write is shown, not silent', async () => {
     const onStore = vi.fn(async () => ({
       outcome: 'refused' as const, group: 0, channel: 1,
@@ -1754,7 +1959,8 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
     await settle();
 
-    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('the radio refused the write');
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent)
+      .toContain('The radio is not ready.');
   });
 
   it.each([

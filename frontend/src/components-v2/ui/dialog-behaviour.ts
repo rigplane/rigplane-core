@@ -12,23 +12,33 @@
 /** Default focusable selector for a dialog panel. */
 export const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
-  'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'textarea:not([disabled]), a[href], details > summary:first-of-type, ' +
+  '[tabindex]:not([tabindex="-1"])';
 
 /**
  * MOR-6204: a control CSS hid (the Memory window's group rail below its
  * container breakpoint, `display: none`) still matches the focusable
  * selector but can never take focus — Tab onto it stalls the cycle on a
- * control that is not there. Browsers answer through `checkVisibility`; a
- * layout-less test DOM falls back to the inline-style/hidden walk.
+ * control that is not there. Browsers answer through `checkVisibility`;
+ * a browser without it (and the test DOM) gets the same answer from the
+ * computed styles, so a control hidden by a stylesheet or a container
+ * query is skipped there too (MOR-6318). The content of a folded
+ * `<details>` cannot take focus, its `summary` can.
  */
 function canTakeFocus(element: HTMLElement): boolean {
-  for (let node: HTMLElement | null = element; node !== null; node = node.parentElement) {
-    if (node.hidden || node.style.display === 'none' || node.style.visibility === 'hidden') {
-      return false;
-    }
+  if (typeof element.checkVisibility === 'function') {
+    return element.checkVisibility({ checkVisibilityCSS: true });
   }
-  return typeof element.checkVisibility !== 'function'
-    || element.checkVisibility({ checkVisibilityCSS: true });
+  // `visibility` is inherited, so the element's own computed value answers.
+  if (getComputedStyle(element).visibility === 'hidden') return false;
+  let child: HTMLElement = element;
+  for (let node: HTMLElement | null = element; node !== null; node = node.parentElement) {
+    if (node.hidden || getComputedStyle(node).display === 'none') return false;
+    if (node !== child && node instanceof HTMLDetailsElement && !node.open
+      && child !== node.querySelector(':scope > summary')) return false;
+    child = node;
+  }
+  return true;
 }
 
 /** Focusable controls inside `container`, in tab order. */
@@ -154,6 +164,24 @@ export function pushModalDialog(): ModalSeat {
 export function queryForceOffControl(): HTMLElement[] {
   const control = document.querySelector<HTMLElement>('[data-tx-force-off]');
   return control === null ? [] : [control];
+}
+
+/**
+ * A key that started on the force-off UNKEY while a modal layer is open
+ * (MOR-6204 SAFETY): Tab steps back into the layer's own controls, Enter
+ * and Space keep their default action (UNKEY fires) but do not leak to the
+ * layout shortcuts, every other key is cancelled. Returns false when the
+ * key did not start there.
+ */
+export function handleForceOffKey(event: KeyboardEvent, nodes: readonly HTMLElement[]): boolean {
+  if (!(event.target instanceof HTMLElement) || !event.target.closest('[data-tx-force-off]')) {
+    return false;
+  }
+  event.stopPropagation();
+  if (event.key === 'Enter' || event.key === ' ') return true;
+  event.preventDefault();
+  if (event.key === 'Tab') (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
+  return true;
 }
 
 /** Remember who holds focus so the dialog can hand it back on close. */

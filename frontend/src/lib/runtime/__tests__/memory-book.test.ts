@@ -281,7 +281,7 @@ describe('MemoryBookController', () => {
     ]);
   });
 
-  it('pause stops the asking and keeps the rows; resume continues from the page it stopped on (MOR-6204)', async () => {
+  it('pause stops the asking and keeps the rows; the reopen reads the rest (MOR-6204)', async () => {
     let release: (() => void) | undefined;
     let blocked = true;
     const fetchPage = vi.fn((request: Request): Promise<MemoryPageDto> => {
@@ -308,10 +308,11 @@ describe('MemoryBookController', () => {
     expect(book.entries).toHaveLength(4); // group 0 kept
     expect(fetchPage).toHaveBeenCalledTimes(2); // nothing new is asked while paused
 
-    book.resume();
+    book.refresh();
     await untilStatus(book, 'ready');
     expect(book.entries).toHaveLength(8);
-    expect(fetchPage).toHaveBeenCalledTimes(3); // the paused page was re-asked
+    // The first read never finished: both groups are asked, the first one again.
+    expect(fetchPage.mock.calls.slice(2).map(([request]) => request.group)).toEqual([undefined, 1]);
     expect(book.readSlots).toBe(8);
   });
 
@@ -399,19 +400,29 @@ describe('MemoryBookController — the background re-read (MOR-6204)', () => {
     expect(book.partial).toBe(false);
   });
 
-  it('a paused mid-refresh continues through resume', async () => {
-    const radio = frontPanel(60, 0);
-    radio.store(0, 0, 'CH0');
+  it('a reopen after a paused re-read asks the pages it had already re-read again (MOR-6318)', async () => {
+    const radio = frontPanel(30, 2);
     const book = new MemoryBookController(radio.fetchPage);
     book.load();
     await untilStatus(book, 'ready');
+
+    radio.fetchPage.mockClear();
     book.refresh();
+    // Group 0 is re-read; the window closes while group 1 is being read.
+    for (let turn = 0; turn < 1_000 && radio.fetchPage.mock.calls.length < 4; turn++) await Promise.resolve();
+    expect(radio.fetchPage.mock.lastCall?.[0]).toEqual({ group: 1, start: 25, count: 25 });
     book.pause();
-    expect(book.status).toBe('paused');
-    const callsAtPause = radio.fetchPage.mock.calls.length;
-    book.refresh(); // a paused re-read continues, never restarts from scratch
+    radio.store(0, 5, 'CH5'); // on a page this pass has already re-read
+    radio.store(1, 3, 'CH3');
+
+    radio.fetchPage.mockClear();
+    book.refresh();
     await untilStatus(book, 'ready');
-    expect(radio.fetchPage.mock.calls.length).toBeGreaterThan(callsAtPause);
+    expect(book.entries.find((entry) => entry.group === 0 && entry.channel === 5)?.name).toBe('CH5');
+    expect(book.entries.find((entry) => entry.group === 1 && entry.channel === 3)?.name).toBe('CH3');
+    // It goes on from the group it stopped on, then wraps around.
+    expect(radio.fetchPage.mock.calls.map(([request]) => request.group)).toEqual([1, 1, 2, 2, 0, 0]);
+    expect(book.entries).toHaveLength(93);
   });
 
   it('a reopen after a paused FIRST read re-asks the pages read before the close (MOR-6204)', async () => {
