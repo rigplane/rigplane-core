@@ -130,6 +130,13 @@ for the operator, and `\get_info` text and the hint alone only order
 candidates. Candidates that need operator confirmation are reported as
 manual or confirm-model next actions instead of being auto-selected.
 
+Validation reports what it saw and decides nothing beyond that. The
+validation JSON carries the model number the endpoint gave (`reportedModel`,
+with the catalog name or `null`) whether or not it agrees with the selected
+model or the catalog can name it, and `answered` says whether any read came
+back. What to do with a number that differs, or with none, is left to the
+setup tool; the fields are listed in the [CLI Reference](cli.md#discover).
+
 ## Two rigctld directions
 
 RigPlane uses the word `rigctld` in two separate places:
