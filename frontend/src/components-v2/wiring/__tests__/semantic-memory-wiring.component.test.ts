@@ -741,7 +741,13 @@ it('a radio drop turns the place view-only with the notice and sends nothing; re
     ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab',
     capabilities: ['memory_read', 'memory_write', 'memory_clear'],
   };
-  useState(liveState(), caps);
+  // The capabilities store keeps the newest provider generation between
+  // cases: state and capabilities must agree or every write is blocked.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
   renderHosted();
   const dialog = openMemory();
   const testid = 'mw-row-radio/0/0';
@@ -750,7 +756,7 @@ it('a radio drop turns the place view-only with the notice and sends nothing; re
   const storeButtonOf = () => dialog.querySelector<HTMLButtonElement>('[data-testid="mw-store"]');
   expect(recallOf()?.disabled).toBe(false);
   expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
-  expect(storeButtonOf()?.disabled).toBe(false);
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBeNull();
 
   // An already open Store dialog must not send once the radio drops.
   press(storeButtonOf()!);
@@ -768,9 +774,9 @@ it('a radio drop turns the place view-only with the notice and sends nothing; re
   expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
   expect(dialog.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
   expect(recallOf()?.disabled).toBe(true);
-  expect(storeButtonOf()?.disabled).toBe(true);
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBe('true');
   expect(storeButtonOf()?.title).toBeTruthy();
-  expect(storeGoOf()?.disabled).toBe(true);
+  expect(storeGoOf()?.getAttribute('aria-disabled')).toBe('true');
   vi.mocked(sendCommand).mockClear();
   press(recallOf()!);
   flushSync();
@@ -787,7 +793,7 @@ it('a radio drop turns the place view-only with the notice and sends nothing; re
 
   expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
   expect(recallOf()?.disabled).toBe(false);
-  expect(storeButtonOf()?.disabled).toBe(false);
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBeNull();
   expect(dialog.querySelector(`[data-testid="${testid}"]`)).not.toBeNull();
   press(recallOf()!);
   flushSync();
