@@ -2,9 +2,10 @@
  * MOR-3649: CSV import into the "In RigPlane" list. Pure planning over the
  * codec's result plus the one write; the window renders what this returns.
  *
- * The rules: nothing is written while any row of the file fails, nothing in
- * the list is ever replaced (a row takes a free number), and every column the
- * list has no place for is named. The radio is never touched.
+ * The rules: nothing is written while any row of the file fails; a row whose
+ * number is in use, by a damaged entry too, is skipped and counted unless the
+ * user ticks it, and then it takes a free number; every column the list has no
+ * place for is named. The radio is never touched.
  */
 import type {
   MemoryCsvColumnMapping,
@@ -13,6 +14,7 @@ import type {
   MemoryCsvRowError,
 } from '../lib/memory-csv';
 import {
+  damagedMemoryChannels,
   loadMemoryChannels,
   MAX_MEMORY_CHANNELS,
   persistMemoryChannels,
@@ -23,8 +25,8 @@ import { formatFrequencyText } from './memory-window-model';
 export interface CsvImportRow {
   /** Line number in the file; the row's identity. */
   line: number;
-  kind: 'new' | 'already-there' | 'error';
-  /** The number the file gives the channel; null on an error row. */
+  kind: 'new' | 'number-in-use' | 'already-there' | 'error';
+  /** The number the file gives the channel; null when it gives none. */
   number: number | null;
   frequencyHz: number | null;
   /** Null when the file has no mode for the row: the user picks one. */
@@ -36,6 +38,8 @@ export interface CsvImportRow {
 export interface CsvImportPlan {
   rows: CsvImportRow[];
   errorCount: number;
+  /** Rows whose number the list already uses. */
+  inUseCount: number;
   /** The file's column names whose values the list cannot keep, in file order. */
   lostColumns: string[];
 }
@@ -47,10 +51,20 @@ function sameEntry(entry: MemoryEntry, row: { frequencyHz: number; mode: string 
   return entry.freq === row.frequencyHz && entry.name === row.name && (row.mode === null || entry.mode === row.mode);
 }
 
+/** The list's numbers in use now, by damaged entries too. */
+export function occupiedNumbers(): Set<number> {
+  return new Set(
+    [...loadMemoryChannels().keys(), ...damagedMemoryChannels()]
+      .filter((number) => Number.isInteger(number) && number >= 1 && number <= MAX_MEMORY_CHANNELS),
+  );
+}
+
 export function planCsvImport(
   result: MemoryCsvImportResult,
   existing: ReadonlyMap<number, MemoryEntry>,
+  occupied: ReadonlySet<number>,
 ): CsvImportPlan {
+  const numbered = result.dialect.fieldColumns.channel !== undefined;
   const lost = new Set<string>();
   const known = [...existing.values()];
   const rows = result.rows.map((row): CsvImportRow => {
@@ -68,10 +82,12 @@ export function planCsvImport(
     // An unnamed channel is named by its frequency, as "Save frequency" does.
     const name = channel.name?.trim() || formatFrequencyText(frequencyHz);
     const there = known.some((entry) => sameEntry(entry, { frequencyHz, mode, name }));
+    const number = numbered ? channel.channel : null;
+    const inUse = number !== null && occupied.has(number);
     return {
       line: row.row,
-      kind: there ? 'already-there' : 'new',
-      number: channel.channel,
+      kind: there ? 'already-there' : inUse ? 'number-in-use' : 'new',
+      number,
       frequencyHz,
       mode,
       name,
@@ -82,6 +98,7 @@ export function planCsvImport(
   return {
     rows,
     errorCount: rows.filter((row) => row.kind === 'error').length,
+    inUseCount: rows.filter((row) => row.kind === 'number-in-use').length,
     lostColumns: [...lost].sort((a, b) => order.indexOf(a) - order.indexOf(b)),
   };
 }
@@ -93,10 +110,12 @@ export function planCsvImport(
 export function assignNumbers(
   plan: CsvImportPlan,
   chosen: ReadonlySet<number>,
-  existing: ReadonlyMap<number, MemoryEntry>,
+  occupied: ReadonlySet<number>,
 ): Map<number, number> {
-  const rows = plan.rows.filter((row) => row.kind === 'new' && chosen.has(row.line));
-  const taken = new Set(existing.keys());
+  const rows = plan.rows.filter(
+    (row) => (row.kind === 'new' || row.kind === 'number-in-use') && chosen.has(row.line),
+  );
+  const taken = new Set(occupied);
   const numbers = new Map<number, number>();
   for (const row of rows) {
     const wanted = row.number;
@@ -116,46 +135,47 @@ export function assignNumbers(
 }
 
 /** The rows chosen when the preview opens: the new ones, as many as fit. */
-export function defaultChoice(plan: CsvImportPlan, existing: ReadonlyMap<number, MemoryEntry>): Set<number> {
-  const room = Math.max(0, MAX_MEMORY_CHANNELS - existing.size);
+export function defaultChoice(plan: CsvImportPlan, occupied: ReadonlySet<number>): Set<number> {
+  const room = MAX_MEMORY_CHANNELS - occupied.size;
   return new Set(plan.rows.filter((row) => row.kind === 'new').slice(0, room).map((row) => row.line));
 }
 
 export type CsvImportOutcome =
-  | { status: 'saved'; count: number; channels: Map<number, MemoryEntry> }
-  /** The list changed meanwhile (another tab) and the rows no longer fit. */
-  | { status: 'no-room' }
-  /** The browser refused to keep the list. */
+  | {
+    status: 'saved';
+    count: number;
+    /** Rows left out because their number is in use. */
+    skipped: number;
+    channels: Map<number, MemoryEntry>;
+  }
+  /** Another tab took one of the shown numbers; nothing was written. */
+  | { status: 'list-changed' }
+  /** Nothing was written: a row is incomplete or the browser refused. */
   | { status: 'not-saved' };
 
-/** Write the chosen rows, all or none, into the list as it is now. */
+/** Write the rows under exactly the numbers the preview showed, all or none. */
 export function applyCsvImport(
   plan: CsvImportPlan,
-  chosen: ReadonlySet<number>,
+  numbers: ReadonlyMap<number, number>,
   modeForRowsWithout: string | null,
 ): CsvImportOutcome {
   if (plan.errorCount > 0) return { status: 'not-saved' };
+  const occupied = occupiedNumbers();
+  if ([...numbers.values()].some((number) => occupied.has(number))) return { status: 'list-changed' };
   const next = loadMemoryChannels();
-  const numbers = assignNumbers(plan, chosen, next);
-  if (numbers.size !== chosen.size) return { status: 'no-room' };
+  let skipped = 0;
   for (const row of plan.rows) {
     const number = numbers.get(row.line);
+    if (number === undefined) {
+      if (row.kind === 'number-in-use') skipped += 1;
+      continue;
+    }
     const mode = row.mode ?? modeForRowsWithout;
-    if (number === undefined) continue;
     if (row.frequencyHz === null || mode === null) return { status: 'not-saved' };
     next.set(number, { freq: row.frequencyHz, mode, name: row.name });
   }
-  persistMemoryChannels(next);
-  // persistMemoryChannels swallows a storage failure: read back, so a full or
-  // blocked browser storage is told to the user, not reported as success.
-  const kept = loadMemoryChannels();
-  for (const [number, entry] of next) {
-    const back = kept.get(number);
-    if (back === undefined || !sameEntry(back, { frequencyHz: entry.freq, mode: entry.mode, name: entry.name })) {
-      return { status: 'not-saved' };
-    }
-  }
-  return { status: 'saved', count: chosen.size, channels: kept };
+  if (!persistMemoryChannels(next)) return { status: 'not-saved' };
+  return { status: 'saved', count: numbers.size, skipped, channels: next };
 }
 
 // ── Column matches made by hand, remembered per layout ──
