@@ -790,8 +790,12 @@ def projected_memory_write_tags(radio: "Radio | None") -> frozenset[str]:
     Store path. ``memory_clear`` additionally passes the profile's write
     layout gate — the same :func:`~rigplane.profiles.admit_memory_write`
     check ``memory_clear`` makes before it queues anything
-    (``web/handlers/control.py: _enqueue_rc_memory``), so the tag and the
-    command cannot disagree. No observed reading enters the answer.
+    (``web/handlers/control.py: _enqueue_rc_memory``) — and the declared
+    clear form is the documented ``"1a00_ff"`` one: the legacy
+    ``"0b_channel"`` payload contradicts its radio's CI-V reference guide
+    (MOR-2055) and has never run on a radio, so the window must not offer
+    it. The decision reads the profile's declared data only, never a model
+    name. No observed reading enters the answer.
     """
     if not isinstance(radio, MemoryCapable):
         return frozenset()
@@ -803,9 +807,14 @@ def projected_memory_write_tags(radio: "Radio | None") -> frozenset[str]:
     tags = {"memory_write"}
     if supports("memory_clear") is not True:
         return frozenset(tags)
+    profile = getattr(radio, "profile", None)
     try:
-        admit_memory_write(getattr(radio, "profile", None))
+        admit_memory_write(profile)
     except Exception:
+        return frozenset(tags)
+    memory = getattr(profile, "memory", None)
+    layout = getattr(memory, "write_layout", None)
+    if getattr(layout, "clear", None) != "1a00_ff":
         return frozenset(tags)
     return frozenset(tags | {"memory_clear"})
 

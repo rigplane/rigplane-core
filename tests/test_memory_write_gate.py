@@ -1848,10 +1848,12 @@ class TestWriteTagMatrix:
 
     The new Memory window offers Store exactly where the old window writes
     (``set_memory_mode`` + ``memory_write``) and Clear where the profile
-    additionally passes the write-layout gate — derived from what the
-    radio admits, never from the model name. The FTX-1 (no channel write
-    at all) and the layout-less Xiegu pair publish nothing; the IC-905
-    (write, no clear) publishes ``memory_write`` only.
+    additionally passes the write-layout gate with the documented
+    ``"1a00_ff"`` clear form — derived from what the radio admits, never
+    from the model name. The FTX-1 (no channel write at all) and the
+    layout-less Xiegu pair publish nothing; the IC-905 (write, no clear)
+    and the IC-7610 (legacy ``"0b_channel"`` clear, MOR-2055) publish
+    ``memory_write`` only.
     """
 
     def _tags(self, model: str) -> frozenset[str]:
@@ -1876,13 +1878,16 @@ class TestWriteTagMatrix:
             radio._connected = False
 
     @pytest.mark.parametrize(
-        "model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-7610", "IC-9700"]
+        "model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-9700"]
     )
     def test_store_and_clear_radios_publish_both_tags(self, model: str) -> None:
         assert self._tags(model) == frozenset({"memory_write", "memory_clear"})
 
     def test_ic905_publishes_store_only(self) -> None:
         assert self._tags("IC-905") == frozenset({"memory_write"})
+
+    def test_legacy_clear_form_publishes_store_only(self) -> None:
+        assert self._tags("IC-7610") == frozenset({"memory_write"})
 
     @pytest.mark.parametrize("model", ["FTX-1", "X6100", "X6200"])
     def test_radios_without_the_write_publish_no_tag(self, model: str) -> None:
