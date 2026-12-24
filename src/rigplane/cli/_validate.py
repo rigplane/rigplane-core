@@ -777,10 +777,7 @@ def _transport_failure_levels(
 # uLaw → PCM16) exactly like the web relay loop.
 # Number of decoded PCM frames to collect (each ~20 ms → ~0.5 s of audio).
 _AUDIO_PROBE_TARGET_FRAMES = 25
-# Hard wall-clock ceiling so a silent/dead RX path can never hang the run. It
-# measures the capture only: the clock starts once the RX leg is running, because
-# opening a local USB audio device alone can take longer than this (4 s on the
-# FTX-1 bench leg), which left no time to receive a single frame.
+# Hard wall-clock ceiling so a silent/dead RX path can never hang the run.
 _AUDIO_PROBE_CAPTURE_TIMEOUT = 3.0
 
 
@@ -838,11 +835,11 @@ async def _capture_rx_audio_probe(radio: Any) -> list[bytes | None] | None:
     frames: list[bytes | None] = []
     codec = getattr(radio, "audio_codec", None)
     loop = asyncio.get_running_loop()
+    deadline = loop.time() + _AUDIO_PROBE_CAPTURE_TIMEOUT
     subscription = None
     try:
         # RX demand through the session arms the radio's negotiated RX leg.
         subscription = await session.subscribe_rx("validate-rx-probe")
-        deadline = loop.time() + _AUDIO_PROBE_CAPTURE_TIMEOUT
         while len(frames) < _AUDIO_PROBE_TARGET_FRAMES:
             remaining = deadline - loop.time()
             if remaining <= 0:
