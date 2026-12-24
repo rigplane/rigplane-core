@@ -80,6 +80,10 @@ const latchedDocument = () => ({
   txObservation: { observedPtt: 'on' as const },
 });
 
+/** The station's answer to a `ptt_off` whose release it already owes to this
+ *  owner (tests/test_web_managed_ptt_rejection.py pins the station's side). */
+const LATE_RELEASE_ANSWER = { ok: true, result: {} };
+
 const posts: unknown[] = [];
 const answered = new Set<string>();
 
@@ -407,6 +411,39 @@ describe('MOR-6111 follow-up: press while the link is down, double-tap drop, mic
     await facade.pttOff();
     await vi.waitFor(() => expect(countFrames(socket, 'ptt_off')).toBe(2));
     expect(notes).toHaveLength(1);
+
+    host.dispose();
+    offNotes();
+    wsClient.disconnect();
+    await settle();
+  });
+
+  it('lets go quietly after the station ended the transmission of a lost radio (MOR-5777)', async () => {
+    const { wsClient, connection, host, facade, socket, notes, offNotes } = await setup();
+    facade.pttOn();
+    await vi.waitFor(() => expect(countFrames(socket, 'ptt_on')).toBe(1));
+    replyOk(socket, 'ptt_on');
+    await settle();
+
+    // The radio fell silent: the station ended the transmission and owes its release.
+    const owed = {
+      ...rxDocument(), managedTransmit: { ...rxDocument().managedTransmit, releaseRequired: true },
+      txObservation: { observedPtt: 'unknown' as const },
+    };
+    h.document = owed;
+    connection.setRadioReady(false);
+    host.refreshAuthority(3);
+    await settle();
+
+    const released = facade.pttOff();
+    await vi.waitFor(() => expect(countFrames(socket, 'ptt_off')).toBe(1));
+    const frame = frames(socket).find((item) => item.name === 'ptt_off')!;
+    h.document = owed;
+    socket.simulateMessage(JSON.stringify({ type: 'response', id: frame.id, ...LATE_RELEASE_ANSWER }));
+    await released;
+    await settle();
+
+    expect(notes).toEqual([]);
 
     host.dispose();
     offNotes();

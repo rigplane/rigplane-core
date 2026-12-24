@@ -737,6 +737,58 @@ async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
         await _release(stack.authority)
 
 
+async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
+    """MOR-5777: the link was lost while A held PTT, then A lets go.
+
+    The station already ended A's transmission and owes its release: A's
+    ``ptt_off`` is taken and writes nothing. It never reaches a newer
+    transmission of somebody else (MOR-5400).
+    """
+    stack = _QueueStack()
+    try:
+        sockets = {
+            name: SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+            for name in "abc"
+        }
+        seats = {name: stack.handler(name, ws=ws) for name, ws in sockets.items()}
+
+        async def send(name: str, cmd_id: str, command: str) -> tuple[bool, str | None]:
+            answer = await _ws_command(
+                stack, seats[name], sockets[name], cmd_id, command
+            )
+            return answer["ok"], answer.get("code")
+
+        async def snapshot() -> tuple[ManagedTxIntent, bool]:
+            state = (await stack.authority.snapshot()).state
+            return state.intent, state.release_required
+
+        assert await send("a", "1", "ptt_on") == (True, None)
+        await stack.authority.provider_unavailable()
+        assert await snapshot() == (ManagedTxIntent.rx(), True)
+        written = list(stack.lane.effects)
+        assert await send("c", "2", "ptt_off") == (False, "other")
+        assert await send("a", "3", "ptt_off") == (True, None)
+        assert await snapshot() == (ManagedTxIntent.rx(), True)
+        assert stack.lane.effects == written
+
+        # The radio returns, the owed release is confirmed, and B keys.
+        await stack.authority.provider_available(8)
+        assert await snapshot() == (ManagedTxIntent.rx(), False)
+        assert await send("b", "4", "ptt_on") == (True, None)
+        written = list(stack.lane.effects)
+        assert await send("a", "5", "ptt_off") == (False, "tx_held_by_other")
+        assert await snapshot() == (ManagedTxIntent.ptt("websocket-b"), True)
+        assert stack.lane.effects == written
+
+        # The link is lost again: the release on the books is B's, not A's.
+        await stack.authority.provider_unavailable()
+        assert await send("a", "6", "ptt_off") == (False, "other")
+        assert await send("b", "7", "ptt_off") == (True, None)
+        assert stack.lane.effects == written
+    finally:
+        await _release(stack.authority)
+
+
 async def test_ws_key_down_during_a_force_release_debt_is_taken() -> None:
     """MOR-6189: a missing confirmation never blocks the next key.
 
