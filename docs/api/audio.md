@@ -53,7 +53,7 @@ print(stats["packet_loss_percent"], stats["reorder_depth_ema_ms"])
 | `duplicates_dropped` | packets | `>= 0` | Duplicate RX packets dropped |
 | `stale_packets_dropped` | packets | `>= 0` | Stale/old RX packets dropped |
 | `out_of_order_packets` | packets | `>= 0` | RX packets observed out of sequence |
-| `late_playout_packets_dropped` | packets | `>= 0` | LAN RX packets buffered in time but discarded because the playout timer ran too late; not part of `packets_lost` or `stale_packets_dropped`. Also in `audioBus.stats` of `GET /api/v1/runtime` |
+| `late_playout_packets_dropped` | packets | `>= 0` | LAN RX packets buffered in time but past the playout latency cap when the timer ran; not part of `packets_lost` or `stale_packets_dropped`. Also in `audioBus.stats` of `GET /api/v1/runtime` |
 
 ## Capture Health And Bridge Metrics
 

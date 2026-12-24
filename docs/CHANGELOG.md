@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - LAN receive audio: sound packets that arrived in time but were discarded because the computer was busy are now counted as `late_playout_packets_dropped` in the audio statistics and in the runtime status. (MOR-6504)
 
+### Fixed
+
+- LAN receive audio: when the computer is busy for a moment, sound that had already arrived is played instead of being cut out, within the existing latency limit. (MOR-6504)
+
 ## [3.6.9] - 2026-12-23
 
 ### Fixed

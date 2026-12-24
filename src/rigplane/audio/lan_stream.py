@@ -115,7 +115,7 @@ class AudioStats:
     out_of_order_packets: int
     playout_delay_ms: float = 0.0
     playout_target_ms: float = 0.0
-    # Buffered in time, discarded because the playout timer ran too late.
+    # Buffered in time, past the latency cap when the playout timer ran.
     late_playout_packets_dropped: int = 0
 
     @classmethod
@@ -766,10 +766,8 @@ class _RxPlayoutBuffer:
                 deadline = arrival
                 timely = True
         # A late event-loop wakeup cannot send a backlog past the hard cap.
-        expired = (
-            now >= deadline + duration
-            or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
-        )
+        past_cap = now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
+        expired = past_cap or now >= deadline + duration
         if datagram is not None and timely and not expired and target > self.delay:
             self.delay = target
             return None  # Re-prime before releasing any more media.
@@ -870,9 +868,11 @@ class _RxPlayoutBuffer:
             if not expired:
                 self._resuming = False
             shrunk = self._shrink(now, datagram, seq + 1)
-            if expired:
+            # MOR-6504: a late wakeup plays the media it already held, in
+            # order, until the cursor is back on its deadlines.
+            if past_cap:
                 self.late_playout_count += 1
-            if shrunk or expired:
+            if shrunk or past_cap:
                 return None
             return datagram.packet
 
@@ -1115,7 +1115,7 @@ class AudioStream:
         - ``playout_delay_ms`` / ``playout_target_ms``: applied and requested
           LAN RX playout delay in ms (0 when adaptive playout is inactive).
         - ``late_playout_packets_dropped``: packets that were buffered in time but
-          discarded because the playout timer ran too late (>= 0). They are not
+          past the playout latency cap when the timer ran (>= 0). They are not
           part of ``packets_lost`` or ``stale_packets_dropped``.
         - ``jitter_buffer_depth_packets`` / ``jitter_buffer_pending_packets``:
           packet counts (>= 0).
