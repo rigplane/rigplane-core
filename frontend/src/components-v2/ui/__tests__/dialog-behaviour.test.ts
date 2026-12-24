@@ -256,12 +256,12 @@ describe('dialog-behaviour — what counts as focusable (MOR-6318)', () => {
 
   it('a folded details block offers its summary, not its content', () => {
     const root = panel(
-      '<button id="a"></button><details><summary id="s">More</summary><button id="in"></button></details><a id="l" href="#x">x</a>',
+      '<button id="a"></button><details><summary id="s">More</summary><summary id="s2"></summary><input id="in"></details><a id="l" href="#x">x</a><button id="z"></button>',
     );
     const ids = () => queryFocusable(root).map((element) => element.id);
-    expect(ids()).toEqual(['a', 's', 'l']);
+    expect(ids()).toEqual(['a', 's', 'l', 'z']);
     root.querySelector('details')!.open = true;
-    expect(ids()).toEqual(['a', 's', 'in', 'l']);
+    expect(ids()).toEqual(['a', 's', 'in', 'l', 'z']);
   });
 
   it('Tab reaches the summary while the force-off UNKEY is shown', () => {

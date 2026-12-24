@@ -1100,7 +1100,7 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     otherTab({ 1: entry('One') }, false);
     const root = render({ radio: null, vfo: VFO });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const refuse = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('full', 'QuotaExceededError');
     });
     try {
