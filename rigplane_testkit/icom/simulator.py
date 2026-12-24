@@ -1039,6 +1039,11 @@ class MockIcomRadio(AudioPortMixin):
         # declared.
         self._fence_login_ip: str | None = None
         self._fence_login_civ_port: int | None = None
+        # Every CI-V address an accepted conninfo declared (port 0 = none
+        # declared, any port of that IP) and the strangers already logged.
+        # See ``_civ_stranger``.
+        self._declared_civ_addrs: set[tuple[str, int]] = set()
+        self._civ_strangers: set[tuple[str, int]] = set()
         # The reboot fence also ignores CI-V-port pings; the drop_session fence
         # does not (recorded: the CI-V port keeps answering pings after a drop).
         self._fence_blocks_pings: bool = False
@@ -2088,6 +2093,10 @@ class MockIcomRadio(AudioPortMixin):
                 struct.unpack_from(">I", data, 0x7C)[0] if own_conninfo else None
             )
             reply = self._conninfo_status(addr, sender_id)
+            if _status_accepted(reply):
+                self._declared_civ_addrs.add(
+                    (addr[0], struct.unpack_from(">I", data, 0x7C)[0])
+                )
             if own_conninfo and declared_port is not None and _status_accepted(reply):
                 # The fresh login's own conninfo was accepted (CI-V port
                 # returned): that client — and only that
@@ -2175,6 +2184,28 @@ class MockIcomRadio(AudioPortMixin):
             return True  # no port declared → fall back to the login's IP
         return addr[1] == self._fence_login_civ_port
 
+    def _civ_stranger(self, addr: tuple[str, int]) -> bool:
+        """True for a CI-V client that no accepted conninfo declared.
+
+        Fakes take their ports from the kernel, so a client of another fake,
+        in this or another test process, can dial a port that now belongs to
+        this one. Serving its OpenClose(open) would take the CI-V stream from
+        the logged-in client, whose scope commands are then refused
+        (MOR-5560). Before any accepted conninfo everyone is served: tests
+        that speak CI-V over a bare socket never log in.
+        """
+        declared = self._declared_civ_addrs
+        if not declared or addr in declared or (addr[0], 0) in declared:
+            return False
+        if addr not in self._civ_strangers:
+            self._civ_strangers.add(addr)
+            logger.warning(
+                "sim CI-V port %d: ignoring %s:%d, which never logged in here",
+                self._actual_civ_port,
+                *addr,
+            )
+        return True
+
     def _handle_civ(
         self,
         data: bytes,
@@ -2185,6 +2216,8 @@ class MockIcomRadio(AudioPortMixin):
         proto: _MockProtocol,
     ) -> None:
         n = len(data)
+        if self._civ_stranger(addr):
+            return
 
         # Are You There → I Am Here — or one radio-originated ping
         # REQUEST in wfview-mode discovery (recorded G7250, MOR-4436: the
