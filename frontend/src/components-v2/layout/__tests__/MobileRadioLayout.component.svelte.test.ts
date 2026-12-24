@@ -286,6 +286,9 @@ import {
 } from '$lib/stores/radio.svelte';
 import { acknowledgeCommand, beginCommand, confirmCommand, failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { getTxPermit } from '$lib/utils/tx-permit';
+import { t as translate } from '$lib/i18n';
+import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+import { pttKeyLabel } from '../../controls/ptt-key-label';
 import {
   getTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY,
 } from '$lib/stores/tx-mic-processing.svelte';
@@ -1935,12 +1938,16 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
   });
 
   // MOR-5457 (review): a stale latched intent must not route a new press
-  // to force-off or hide the landscape PTT — after recovery the press
-  // behaves exactly as on a plain stale snapshot.
+  // to force-off — after recovery the press behaves exactly as on a plain
+  // stale snapshot. MOR-6429: a fresh latch keeps the landscape PTT mounted
+  // (TX LOCK, UNKEY beside it), so the stale check below reads the same key.
   it('landscape keeps PTT after a latched transmission goes stale, and a new press keys instead of forcing off', () => {
     tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
     const t = mountLandscape();
-    expect(t.querySelector('.m-ls-ptt')).toBeNull();
+    const locked = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(locked).not.toBeNull();
+    expect(locked.textContent).toContain('TX LOCK');
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
     tx.emitStale();
     flushSync();
     const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
@@ -2047,25 +2054,108 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
-  it('canonical landscape TRANSMIT exposes exactly one actionable ForceOFF control', () => {
+  // MOR-6429: the ONE text rule both mobile keys read — every mode ×
+  // claim pair names the state the portrait FAB always named.
+  it.each([
+    ['idle', 'none', 'PTT'],
+    ['idle', 'on-air', 'PTT'],
+    ['idle', 'keying', 'PTT'],
+    ['idle', 'unconfirmed', 'PTT'],
+    ['idle', 'owed', 'PTT'],
+    ['idle', 'owed-on-air', 'PTT'],
+    ['held', 'none', 'PTT'],
+    ['held', 'on-air', 'TX'],
+    ['held', 'keying', 'PTT'],
+    ['held', 'unconfirmed', 'TX…'],
+    ['held', 'owed', 'PTT'],
+    ['held', 'owed-on-air', 'PTT'],
+    ['latched', 'none', 'KEYING…'],
+    ['latched', 'on-air', 'TX LOCK'],
+    ['latched', 'keying', 'KEYING…'],
+    ['latched', 'unconfirmed', 'TX… LOCK'],
+    ['latched', 'owed', 'KEYING…'],
+    ['latched', 'owed-on-air', 'KEYING…'],
+  ] as const)('pttKeyLabel(%s, %s) reads %s', (mode, claim, label) => {
+    expect(pttKeyLabel(mode, claim)).toBe(label);
+  });
+
+  // MOR-6429, second step: the landscape key reads the shared rule, so a
+  // locked key names every locked claim like the FAB — TX LOCK, TX… LOCK,
+  // KEYING… — and in each stays an ungated release (the UNKEY title, no
+  // aria-label since the text names the key, no capability gate).
+  it.each([
+    ['TX LOCK', { intent: 'transmit', observedPtt: 'on', releaseRequired: true }],
+    ['TX… LOCK', { intent: 'transmit', observedPtt: 'off', txReadback: 'unsupported', releaseRequired: true }],
+    ['KEYING…', { intent: 'transmit', observedPtt: 'off', releaseRequired: true }],
+  ] as const)('locked landscape key reads %s and stays an ungated release', (label, snapshot) => {
+    tx.emitServerSnapshot(snapshot);
+    const t = mountLandscape();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt.textContent).toContain(label);
+    expect(ptt.type).toBe('button');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
+  });
+
+  it('unlocked landscape PTT keeps the push-to-talk title, no aria-label, and the hold gate', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = mountLandscape();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt.textContent).toContain('PTT');
+    expect(ptt.type).toBe('button');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.pushToTalk'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.getAttribute(CAPABILITY_ATTRIBUTE)).toBe(TRANSMIT_CAPABILITIES.txHold.id);
+  });
+
+  // MOR-6429: a locked landscape transmission keeps BOTH keys — the PTT
+  // reads TX LOCK like the portrait FAB and a tap on it releases through
+  // the shared recognizer, exactly once; UNKEY beside it releases too.
+  // While locked the key only releases: its title names the UNKEY action,
+  // the text names the key (no aria-label), and like the FAB it carries
+  // no capability gate — Unkey is never gated.
+  it('locked landscape TRANSMIT keeps PTT beside UNKEY, and either releases exactly once', () => {
     tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
     const t = mountLandscape();
     const candidates = Array.from(
       t.querySelectorAll<HTMLButtonElement>('.m-ls-unkey, .m-ls-ptt'),
     );
 
-    expect(candidates).toHaveLength(1);
-    const [unkey] = candidates;
-    expect(unkey).toBe(landscapeUnkeyEl(t));
-    expect(unkey.type).toBe('button');
-    expect(unkey.disabled).toBe(false);
-    expect(unkey.tabIndex).toBe(0);
-    unkey.focus();
-    expect(document.activeElement).toBe(unkey);
+    expect(candidates).toHaveLength(2);
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    const unkey = landscapeUnkeyEl(t);
+    expect(ptt.textContent).toContain('TX LOCK');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
+    for (const control of [ptt, unkey]) {
+      expect(control.type).toBe('button');
+      expect(control.disabled).toBe(false);
+      expect(control.tabIndex).toBe(0);
+    }
 
-    for (const candidate of candidates) candidate.click();
+    // A tap on the locked key ends the transmission through the shared
+    // hold/gesture — one force_off, nothing on lift.
+    pointer(ptt, 'pointerdown');
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    pointer(ptt, 'pointerup');
+    vi.advanceTimersByTime(GESTURE_WINDOW_MS);
+    expect(tx.trace()).toHaveLength(1);
+
+    // UNKEY beside it releases through its own path, never keys.
+    unkey.click();
+    expect(tx.trace()).toEqual([
+      { transport: 'http', operation: 'force_off' },
+      { transport: 'http', operation: 'force_off' },
+    ]);
   });
+
+  // MOR-6429, second half: only the 'owed-on-air' claim replaces the
+  // landscape PTT with UNKEY alone — pinned by the existing
+  // 'landscape offers UNKEY in PTT's place only while the readback still
+  // says TX (MOR-6189)' test below, which is unchanged.
 
   it('keeps the landscape-only Unkey control out of portrait presentation', () => {
     const t = mountMobile();
