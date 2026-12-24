@@ -1274,13 +1274,16 @@ class AudioStream:
 
         Can be called while already receiving (full-duplex).
 
+        The packet numbers go on from the previous transmission: the radio's
+        session does, and the Xiegu G7250 plays nothing for a number it has
+        already seen (LIVE 2026-12-24, MOR-6522).
+
         Raises:
             AudioAlreadyStartedError: If already transmitting.
         """
         if self._state == AudioState.TRANSMITTING:
             raise AudioAlreadyStartedError("Already transmitting")
         self._state = AudioState.TRANSMITTING
-        self._tx_seq = 0
         self._tx_packets_sent = 0
         self._last_tx_frame_monotonic = None
         logger.info("Audio TX started")
