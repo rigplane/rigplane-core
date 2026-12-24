@@ -68,6 +68,8 @@ class FakeRigctldState:
     # daemon order (MOR-6232). The legacy two-step shape; per-model realism
     # comes from ``dump_state_raw`` fixtures, never from this default.
     preamp_db_values: tuple[int, ...] = (10, 20)
+    # The attenuator list behind it (MOR-3879).
+    attenuator_db_values: tuple[int, ...] = (6, 12, 18)
     # MOR-6177: the has_get_level / has_set_level mask lines of the
     # generated block. The defaults are the dummy rig's recorded masks
     # (``tests/fixtures/rigctld_dump_state_1_4_7_2.txt``), which list
@@ -353,6 +355,7 @@ class FakeRigctldServer:
                 block = _dump_state_block(
                     model_id if model_id is not None else 1,
                     self.state.preamp_db_values,
+                    self.state.attenuator_db_values,
                     version=self.state.dump_state_version,
                     get_level=self.state.dump_state_get_level,
                     set_level=self.state.dump_state_set_level,
@@ -446,6 +449,7 @@ def _mode_list(modes: tuple[str, ...]) -> bytes:
 def _dump_state_block(
     model_id: int,
     preamp_db_values: tuple[int, ...] = (10, 20),
+    attenuator_db_values: tuple[int, ...] = (6, 12, 18),
     version: str = "1",
     get_level: str = "0xfffffffff7ffffff",
     set_level: str = "0xfffeff7083ffffff",
@@ -457,10 +461,11 @@ def _dump_state_block(
     The sections mirror the real format the client parses: one RX range,
     one TX range, one tuning step, one filter, the four scalar lines,
     then the preamp line carrying *preamp_db_values* (``"0"`` when empty)
-    ahead of the attenuator line, closed by the six mask lines. The probe
+    ahead of the attenuator line (*attenuator_db_values*), closed by the six mask lines. The probe
     still reads only the first two (protocol version, model number).
     """
     preamp_line = " ".join(str(value) for value in preamp_db_values)
+    attenuator_line = " ".join(str(value) for value in attenuator_db_values)
     lines = [
         version,
         str(model_id),
@@ -478,7 +483,7 @@ def _dump_state_block(
         "10000",
         "0",
         f"{preamp_line} " if preamp_line else "0",
-        "6 12 18 ",
+        f"{attenuator_line} ",
         get_func,
         set_func,
         get_level,

@@ -1,132 +1,99 @@
-"""Snapshot tests for rigctld ``dump_state`` (IC-7610 and Yaesu).
+"""Golden ``dump_state`` replies of real radio classes, one file per radio.
 
-Variant A 1/5 of epic #1341 — closes #1342 (part).
-
-These tests pin the **current** truncated dump_state output to a golden
-file. They pass on `main` today (no xfail). Variant A 5/5 (#1346) will
-extend dump_state with the missing ``vfo_list``, ``vfo_ops``,
-``status_flags``, and ``targetable_vfo`` blocks; that PR updates the
-golden files AND adds new positive assertions for the new blocks.
-
-Why snapshots and not value-by-value assertions?
-------------------------------------------------
-The dump_state response is parsed positionally by Hamlib's netrigctl
-client (atol/sscanf — see ``hamlib/src/rigctl_parse.c``). A drift in
-*line count* or *line content* breaks every Hamlib client at once.
-A full byte-equality snapshot is the cheapest way to catch that drift
-in CI before it ships.
-
-What is **not** asserted here
------------------------------
-- The ``hamlib_model_id`` substitution in :class:`YaesuRouting.dump_state`
-  (line index 1) — that's covered by ``test_rigctld_handler.py::
-  test_yaesu_dump_state_honors_toml_model_id``.
-- The wire-format response (this asserts the in-memory list, not the
-  ``\\n``-joined bytes — that's covered by the format_response tests).
-
-Update protocol (when A5 lands)
--------------------------------
-1. A5 extends ``_IC7610_DUMP_STATE`` and ``_YAESU_DUMP_STATE`` with VFO
-   blocks.
-2. Run this test once → it fails with the new lines diffed against the
-   old goldens.
-3. Manually verify the new lines are correct per the Hamlib spec.
-4. Update ``tests/golden/dump_state_ic7610.txt`` and
-   ``tests/golden/dump_state_yaesu.txt`` to match.
-5. Add positive assertions in this file for the new VFO blocks.
-
-References
-----------
-- Hamlib spec — https://hamlib.sourceforge.net/manuals/4.5.5/rigctl.1.html
-- Issue #1319 — original regression.
-- Epic #1341 — five-PR fix plan.
+Hamlib's netrigctl client reads the reply by position, so a drift in line
+count or order breaks every Hamlib client at once. The replies are the full
+wire lines of a handler serving the radio's shipped profile (MOR-3879,
+MOR-6248): the frame is shared, the model number, the mode masks and the
+preamp/attenuator lists are the radio's own.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-# Test-only import of private dump_state constants. See module docstring
-# for why this is acceptable here.
-from rigplane.rigctld.handler import _IC7610_DUMP_STATE  # noqa: TID251
-from rigplane.rigctld.routing import _YAESU_DUMP_STATE  # noqa: TID251
+import pytest
+
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.profiles import resolve_radio_profile
+from rigplane.radio import IcomRadio
+from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
+from rigplane.rigctld.dump_state import dump_state_with_radio_facts
+from rigplane.rigctld.handler import RigctldHandler
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
-
-def _load_golden(name: str) -> list[str]:
-    """Read a dump_state golden file as a list of lines (no trailing \\n)."""
-    text = (GOLDEN_DIR / name).read_text()
-    # Strip the trailing newline-only line (file ends with \n).
-    return text.splitlines()
+_PREAMP_LINE = 17
+_ATTENUATOR_LINE = 18
 
 
-class TestIc7610DumpStateSnapshot:
-    """Pin the current IC-7610 dump_state output."""
-
-    def test_matches_golden(self) -> None:
-        """``_IC7610_DUMP_STATE`` matches ``tests/golden/dump_state_ic7610.txt``.
-
-        If this fails: either the constant changed (intended — update
-        the golden file) or it drifted accidentally (regression — fix
-        the constant).
-        """
-        golden = _load_golden("dump_state_ic7610.txt")
-        assert list(_IC7610_DUMP_STATE) == golden
-
-    def test_line_count_is_25(self) -> None:
-        """Hamlib's dump_state parser reads exactly 25+ positional fields.
-
-        A5 (#1346) will extend this to ~32 with VFO blocks. Until then,
-        any divergence from 25 means an unintended change.
-        """
-        assert len(_IC7610_DUMP_STATE) == 25
-
-    def test_protocol_version_is_zero(self) -> None:
-        """Line 0 — Hamlib protocol version. Must stay ``"0"``."""
-        assert _IC7610_DUMP_STATE[0] == "0"
-
-    def test_rig_model_is_ic7610(self) -> None:
-        """Line 1 — RIG_MODEL_IC7610 = 3078 (Hamlib's rig_id table)."""
-        assert _IC7610_DUMP_STATE[1] == "3078"
-
-    def test_itu_region_is_one(self) -> None:
-        """Line 2 — ITU region. Region 1 (Europe/Africa) by default."""
-        assert _IC7610_DUMP_STATE[2] == "1"
+def _radio(model: str) -> IcomRadio | YaesuCatRadio:
+    if resolve_radio_profile(model=model).protocol_type == "civ":
+        return IcomRadio("127.0.0.1", model=model)
+    return YaesuCatRadio("/dev/null", profile=model)
 
 
-class TestYaesuDumpStateSnapshot:
-    """Pin the current Yaesu dump_state output.
+async def _dump_state(model: str) -> list[str]:
+    handler = RigctldHandler(_radio(model), RigctldConfig())
+    response = await handler.execute(
+        RigctldCommand(short_cmd="", long_cmd="dump_state", args=(), is_set=False)
+    )
+    assert response.ok
+    return response.values
 
-    Note: ``YaesuRouting.dump_state`` substitutes line index 1 with the
-    ``hamlib_model_id`` passed (typed) to its constructor by
-    ``YaesuCatRadio.rigctld_routing``. The raw ``_YAESU_DUMP_STATE``
-    constant carries Hamlib's Dummy model (1) as the placeholder for a
-    radio whose profile declares no model id (MOR-6242); per-radio
-    overrides are tested in ``test_rigctld_handler.py``.
-    """
 
-    def test_matches_golden(self) -> None:
-        """``_YAESU_DUMP_STATE`` matches ``tests/golden/dump_state_yaesu.txt``.
+@pytest.mark.parametrize(
+    ("model", "golden"),
+    [
+        ("IC-7610", "dump_state_ic7610.txt"),
+        ("IC-7300", "dump_state_ic7300.txt"),
+        ("IC-705", "dump_state_ic705.txt"),
+        ("FTX-1", "dump_state_ftx1.txt"),
+    ],
+)
+async def test_reply_matches_golden(model: str, golden: str) -> None:
+    lines = await _dump_state(model)
+    assert lines == (GOLDEN_DIR / golden).read_text().splitlines()
 
-        See module docstring for the update protocol. A5 (#1346) is the
-        expected next change.
-        """
-        golden = _load_golden("dump_state_yaesu.txt")
-        assert list(_YAESU_DUMP_STATE) == golden
 
-    def test_line_count_is_25(self) -> None:
-        """Same Hamlib-positional-parser concern as IC-7610."""
-        assert len(_YAESU_DUMP_STATE) == 25
+@pytest.mark.parametrize(
+    ("model", "number", "preamp", "attenuator"),
+    [
+        # Step 3 (both amplifiers) has no number on this wire.
+        ("IC-9700", "3081", "12 20 0", "10 0"),
+        ("IC-905", "3090", "12 0", "10 0"),
+        # An on/off attenuator lists the number ``L ATT`` takes for "on".
+        ("X6200", "3091", "12 0", "1 0"),
+        # Hamlib has no G7250 entry: Dummy, never another rig's number.
+        ("G7250", "1", "12 20 0", "20 0"),
+        ("FT-991A", "1035", "1 2 0", "1 0"),
+    ],
+)
+async def test_radio_facts_come_from_the_profile(
+    model: str, number: str, preamp: str, attenuator: str
+) -> None:
+    lines = await _dump_state(model)
+    assert len(lines) == 27
+    assert lines[1] == number
+    assert lines[_PREAMP_LINE] == preamp
+    assert lines[_ATTENUATOR_LINE] == attenuator
 
-    def test_default_rig_model_is_hamlib_dummy(self) -> None:
-        """Line 1 — placeholder RIG_MODEL_DUMMY = 1; overridden via TOML.
 
-        A radio with no declared ``hamlib_model_id`` must never announce
-        another rig's number (MOR-6242).
-        """
-        assert _YAESU_DUMP_STATE[1] == "1"
+@pytest.mark.parametrize("count", [7, 8])
+def test_a_list_keeps_the_lowest_seven_steps(count: int) -> None:
+    """Hamlib has 8 slots and the last one is the end marker."""
+    profile = replace(
+        resolve_radio_profile(model="IC-7610"),
+        att_values=tuple(range(0, 3 * count + 1, 3)),
+    )
+    lines = dump_state_with_radio_facts(
+        ["0"] * 25, object(), profile, hamlib_model_id=None
+    )
+    assert lines[_ATTENUATOR_LINE] == "3 6 9 12 15 18 21 0"
 
-    def test_max_rit_is_9999(self) -> None:
-        """Line 13 — Yaesu CAT supports ±9.999 kHz RIT (Icom is 0)."""
-        assert _YAESU_DUMP_STATE[13] == "9999"
+
+def test_a_radio_nobody_describes_lists_nothing() -> None:
+    lines = dump_state_with_radio_facts(
+        ["x"] * 25, object(), None, hamlib_model_id=None
+    )
+    assert (lines[1], lines[_PREAMP_LINE], lines[_ATTENUATOR_LINE]) == ("1", "0", "0")

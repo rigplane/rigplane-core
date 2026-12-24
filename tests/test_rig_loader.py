@@ -4089,6 +4089,31 @@ class TestPreampDomainDeclaredOrCapabilityAbsent:
                 f"expected 0x16 0x02 {level:#04x} wire command"
             )
 
+    def test_hamlib_db_names_numbers_per_step(self, tmp_path):
+        """MOR-3879: loaded per step; a profile without the table has none."""
+        assert load_rig(RIGS_DIR / "ic9700.toml").to_profile().pre_hamlib_db == {
+            1: 12,
+            2: 20,
+        }
+        assert load_rig(RIGS_DIR / "ftx1.toml").to_profile().pre_hamlib_db is None
+
+    @pytest.mark.parametrize(
+        ("table", "message"),
+        [
+            ('{ "3" = 30 }', "not a non-zero step"),
+            ('{ "0" = 5 }', "not a non-zero step"),
+            ('{ "1" = 0 }', "positive integers"),
+            ('{ "1" = true }', "positive integers"),
+            ('{ "1" = 12, "2" = 12 }', "distinct"),
+            ("{}", "non-empty table"),
+            ("[12, 20]", "non-empty table"),
+        ],
+    )
+    def test_malformed_hamlib_db_is_refused(self, tmp_path, table, message):
+        text = _MINIMAL_TOML + f"\n[preamp]\nvalues = [0, 1, 2]\nhamlib_db = {table}\n"
+        with pytest.raises(RigLoadError, match=message):
+            load_rig(_write_toml(tmp_path, text))
+
     def test_ic7300_declares_off_amp1_amp2(self):
         """IC-7300 P.AMP: 0=OFF, 1=P.AMP1, 2=P.AMP2 (CI-V 0x16 0x02, per
         rigs/ic7300.toml's [preamp] comment)."""

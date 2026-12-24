@@ -138,6 +138,20 @@ async def wire_server() -> RigctldServer:  # type: ignore[misc]
 
 
 @pytest.fixture
+async def ic7610_wire_server() -> RigctldServer:  # type: ignore[misc]
+    """A server whose radio names its model, so its profile is resolved."""
+    from rigplane.rigctld.handler import RigctldHandler
+
+    radio = _make_mock_radio()
+    radio.model = "IC-7610"
+    cfg = RigctldConfig(host="127.0.0.1", port=0, client_timeout=2.0)
+    async with RigctldServer(
+        radio, cfg, _handler=RigctldHandler(radio, cfg)
+    ) as srv:
+        yield srv  # type: ignore[misc]
+
+
+@pytest.fixture
 async def ro_wire_server() -> RigctldServer:  # type: ignore[misc]
     """Read-only RigctldServer for testing that setters are rejected."""
     from rigplane.rigctld.handler import RigctldHandler
@@ -322,22 +336,22 @@ class TestDumpStateWire:
         b"0x1ff 1\n0 0\n"
         b"0x1ff 3000\n0x1ff 2400\n0x1ff 1800\n"
         b"0 0\n9999\n9999\n0\n0\n"
-        b"12 20 0\n6 12 18 0\n"
+        b"12 20 0\n3 6 9 12 15 18 21 0\n"
         b"0x00011B3E\n0x00011B3E\n0x5401791B\n0x0001791B\n0\n0\n"
         b"targetable_vfo=0x3\ndone\n"
     )
 
-    async def test_dump_state_wire(self, wire_server: RigctldServer) -> None:
-        r, w = await _connect(wire_server)
+    async def test_dump_state_wire(self, ic7610_wire_server: RigctldServer) -> None:
+        r, w = await _connect(ic7610_wire_server)
         w.write(b"\\dump_state\n")
         await w.drain()
 
         data = await _read(r)
         assert data == self._EXPECTED_DUMP_STATE
 
-    async def test_dump_caps_wire(self, wire_server: RigctldServer) -> None:
+    async def test_dump_caps_wire(self, ic7610_wire_server: RigctldServer) -> None:
         """'1' (dump_caps alias) returns same output as dump_state."""
-        r, w = await _connect(wire_server)
+        r, w = await _connect(ic7610_wire_server)
         w.write(b"1\n")
         await w.drain()
 

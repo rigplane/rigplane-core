@@ -104,6 +104,13 @@ def handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
     return RigctldHandler(mock_radio, config)
 
 
+@pytest.fixture
+def ic7610_handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
+    """The mock names its model, so the handler resolves that profile."""
+    mock_radio.model = "IC-7610"
+    return RigctldHandler(mock_radio, config)
+
+
 def get_cmd(long_cmd: str, *args: str) -> RigctldCommand:
     return RigctldCommand(
         short_cmd="", long_cmd=long_cmd, args=tuple(args), is_set=False
@@ -2036,8 +2043,8 @@ async def test_set_split_vfo(handler: RigctldHandler, mock_radio: AsyncMock) -> 
 
 
 @pytest.mark.asyncio
-async def test_dump_state(handler: RigctldHandler, mock_radio: AsyncMock) -> None:
-    resp = await handler.execute(get_cmd("dump_state"))
+async def test_dump_state(ic7610_handler: RigctldHandler, mock_radio: AsyncMock) -> None:
+    resp = await ic7610_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     lines = resp.values
 
@@ -2072,7 +2079,7 @@ async def test_dump_state(handler: RigctldHandler, mock_radio: AsyncMock) -> Non
     assert lines[16] == "0"  # announces
     # Lines 17-18: preamp/attenuator — space-separated ints, 0-terminated
     assert lines[17] == "12 20 0"
-    assert lines[18] == "6 12 18 0"
+    assert lines[18] == "3 6 9 12 15 18 21 0"
     # Lines 19-24: capability bitmasks — bare hex/int, no label prefix
     assert lines[19] == "0x00011B3E"  # has_get_func
     assert lines[20] == "0x00011B3E"  # has_set_func
@@ -2970,20 +2977,20 @@ async def test_get_level_preamp_off(
 
 @pytest.mark.asyncio
 async def test_get_level_preamp_1(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
     mock_radio.get_preamp = AsyncMock(return_value=1)
-    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    resp = await ic7610_handler.execute(get_cmd("get_level", "PREAMP"))
     assert resp.ok
     assert resp.values[0] == "12"
 
 
 @pytest.mark.asyncio
 async def test_get_level_preamp_2(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
     mock_radio.get_preamp = AsyncMock(return_value=2)
-    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    resp = await ic7610_handler.execute(get_cmd("get_level", "PREAMP"))
     assert resp.ok
     assert resp.values[0] == "20"
 
@@ -3269,18 +3276,18 @@ async def test_set_level_preamp_off(
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_12db(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "12"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "12"))
     assert resp.ok
     mock_radio.set_preamp.assert_awaited_once_with(1)
 
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_20db(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "20"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "20"))
     assert resp.ok
     mock_radio.set_preamp.assert_awaited_once_with(2)
 
@@ -3325,27 +3332,84 @@ async def test_set_level_preamp_pending_native_index_returns_db(
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_out_of_domain_returns_einval_not_a_write(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    """MOR-1523 R1: this legacy Icom fallback path (used whenever
-    ``create_routing()`` returns ``None`` — every Icom radio, since none of
-    them implement ``RigctldRoutable``) snaps ``L PREAMP 20`` to the nearest
-    of the hardcoded ``_PREAMP_IDX_TO_DB = [0, 12, 20]`` table (idx=2), then
-    calls ``radio.set_preamp(2)`` unconditionally — it has no idea whether
-    the connected profile's declared ``[preamp] values`` domain actually
-    includes 2. An X6200 declares only ``[0, 1]`` (no second preamp stage);
-    MOR-1523's new ``IcomRadio.set_preamp()`` validation seat now raises
-    ``ValueError`` for that radio's idx=2, and this test proves the raise
-    reaches the rigctl client as ``RPRT`` ``EINVAL`` (via the handler's
-    top-level ``except ValueError`` mapping) instead of the byte silently
-    reaching the transport, which is what happened before this PR."""
+    """MOR-1523 R1: a level the radio's own validation refuses reaches the
+    rigctl client as ``EINVAL``, not as a byte on the transport."""
     mock_radio.set_preamp = AsyncMock(
         side_effect=ValueError("Preamp level must be one of [0, 1] for X6200, got 2")
     )
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "20"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "20"))
     assert not resp.ok
     assert resp.error == HamlibError.EINVAL
     mock_radio.set_preamp.assert_awaited_once_with(2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "sent", "step", "read_back"),
+    [
+        ("X6200", "20", 1, "12"),  # one stage only: nearest is step 1
+        ("IC-7300", "12", 1, "12"),
+        ("IC-705", "20", 2, "20"),
+    ],
+)
+async def test_preamp_numbers_come_from_the_profile(
+    mock_radio: AsyncMock,
+    config: RigctldConfig,
+    model: str,
+    sent: str,
+    step: int,
+    read_back: str,
+) -> None:
+    """MOR-3879: only the steps the profile declares can be selected."""
+    mock_radio.profile = resolve_radio_profile(model=model)
+    mock_radio.get_preamp = AsyncMock(return_value=step)
+    handler = RigctldHandler(mock_radio, config)
+
+    assert (await handler.execute(set_cmd("set_level", "PREAMP", sent))).ok
+    mock_radio.set_preamp.assert_awaited_once_with(step)
+    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    assert resp.values == [read_back]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["PREAMP", "ATT"])
+async def test_level_on_is_refused_when_the_daemon_names_no_step(level: str) -> None:
+    """MOR-3879: snapping to the only known step, off, would answer success."""
+    state = FakeRigctldState(
+        dump_state_model_id=1, preamp_db_values=(), attenuator_db_values=()
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(set_cmd("set_level", level, "10"))
+            assert resp.error == HamlibError.EINVAL
+            assert not [c for c in server.commands_seen if c.startswith("L ")]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_external_daemon_steps_are_served_unchanged() -> None:
+    """MOR-3879: a daemon's own lists pass through, not a CI-V ladder."""
+    state = FakeRigctldState(
+        dump_state_model_id=2037, preamp_db_values=(10,), attenuator_db_values=(12,)
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            lines = (await handler.execute(get_cmd("dump_state"))).values
+            assert (lines[17], lines[18]) == ("10 0", "12 0")
+            assert (await handler.execute(set_cmd("set_level", "PREAMP", "10"))).ok
+            assert (await handler.execute(set_cmd("set_level", "ATT", "12"))).ok
+            assert (state.preamp_db, state.att_db) == (10, 12)
+        finally:
+            await radio.disconnect()
 
 
 @pytest.mark.asyncio
@@ -5428,9 +5492,9 @@ async def test_icom_get_func_still_works(
 
 @pytest.mark.asyncio
 async def test_icom_dump_state_unchanged(
-    handler: RigctldHandler,
+    ic7610_handler: RigctldHandler,
 ) -> None:
-    resp = await handler.execute(get_cmd("dump_state"))
+    resp = await ic7610_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "3078"  # IC-7610 model
 
