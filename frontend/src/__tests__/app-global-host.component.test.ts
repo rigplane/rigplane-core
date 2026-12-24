@@ -99,7 +99,7 @@ vi.mock('$lib/i18n', async () => {
     // surfaces keep their key-based assertions.
     t: (key: string, params?: Record<string, string | number>) =>
       key.startsWith('core.app.radio')
-        ? (catalogs[h.locale as keyof typeof catalogs] as Record<string, string>)[key]?.replace('{seconds}', String(params?.seconds))
+        ? (catalogs[h.locale as keyof typeof catalogs] as unknown as Record<string, string>)[key]?.replace('{seconds}', String(params?.seconds))
         : params?.detail !== undefined
           ? `${key}: ${params.detail}`
           : key === 'core.rxTx.rf.unconfirmed'

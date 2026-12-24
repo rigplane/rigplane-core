@@ -414,6 +414,8 @@ describe('SystemController radio link actions (MOR-6437)', () => {
   ])('tells the user about %s', async (_name, answer) => {
     link.fetch.mockImplementation(answer);
     await fixture().controller.disconnectRadio();
-    expect(link.notify).toHaveBeenCalledExactlyOnceWith('error', expect.stringContaining('no route'));
+    expect(link.notify).toHaveBeenCalledExactlyOnceWith(
+      'error', 'Command failed: no route', 'commandExecutionFailed', { reason: 'no route' },
+    );
   });
 });
