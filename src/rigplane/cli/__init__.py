@@ -2590,6 +2590,7 @@ async def _shutdown_managed_tx_composition(
                 _unconfirmed_unkey(composition, session),
                 _MANAGED_TX_SHUTDOWN_SETTLE_S,
             )
+            composition.authority.note_unconfirmed_retirement()
             return False
     if result is ShutdownResult.TERMINATED:
         logger.error(
@@ -2598,6 +2599,8 @@ async def _shutdown_managed_tx_composition(
             _MANAGED_TX_SHUTDOWN_DRAIN_S,
             _unconfirmed_unkey(composition, session),
         )
+        # For the open pages and the support report; the server still runs.
+        composition.authority.note_unconfirmed_retirement()
     return result is ShutdownResult.DRAINED
 
 
