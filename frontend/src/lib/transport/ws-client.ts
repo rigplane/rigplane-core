@@ -74,7 +74,9 @@ type TrackedLifecycleCommand = {
 };
 
 const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
+// MOR-6378: after a long outage the next attempt must come within about 5 s
+// (plus jitter), not after up to 36 s — the cap is the whole fix.
+const BACKOFF_MAX_MS = 4_000;
 const HEARTBEAT_TIMEOUT_MS = 30_000;  // server may be idle on control WS
 const KEEPALIVE_INTERVAL_MS = 15_000; // send ping to prevent idle timeout
 const MAX_QUEUE_SIZE = 20;
