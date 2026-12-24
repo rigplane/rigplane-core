@@ -70,7 +70,7 @@
   import EiBiBrowser from './EiBiBrowser.svelte';
   import { t } from '$lib/i18n';
   import {
-    canResizeFromRightEdge, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift,
+    canResizeFromRightEdge, canResizePassbandInMode, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift,
   } from '$lib/radio/passband';
   import { getPassbandGeometry } from './passband-geometry';
   import {
@@ -824,10 +824,6 @@
       return innerHz !== null && outerHz !== null ? { kind: 'twin-pbt', innerHz, outerHz } : null;
     }
     return authority.ifShiftHz === null ? null : { kind: 'if-shift', hz: authority.ifShiftHz };
-  }
-
-  function canResizePassbandInMode(mode: string): boolean {
-    return mode.trim().toUpperCase() !== 'LSB';
   }
 
   let authorityShift = $derived(readPassbandShift(spectrumAuthority));
@@ -1721,7 +1717,8 @@
     const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
     let widthHz: number | null;
     if (unequalPbt && fromRightEdge && modeName !== 'USB' && modeName !== 'DATA-U') {
-      widthHz = authority.filterWidthHz! + pointerDeltaHz;
+      // With no shift the rule turns an edge distance into a width change: twice the distance in centred modes.
+      widthHz = authority.filterWidthHz! + (getFilterWidthFromRightEdgeHz(mode, 0, pointerDeltaHz) ?? 0);
     } else {
       const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
       const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
