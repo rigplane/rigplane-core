@@ -1087,6 +1087,20 @@ describe('stop trying and try again (MOR-6437)', () => {
     unmount(instance);
   });
 
+  it('shows nothing from the loss of the server until the next one is up', () => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop: 'stopped' };
+    const instance = mountAt(AppGlobalHost);
+    expect(text()).toBe(COPY['en-US'].stopped);
+    h.wsConnected = false;
+    h.notifyRuntime();
+    flushSync();
+    expect(text()).toBeUndefined();
+    h.wsConnected = true;
+    serve(null);
+    expect(text()).toBeUndefined();
+    unmount(instance);
+  });
+
   it('shows nothing for a state this page does not know', () => {
     h.session = { busy: false, retryInSeconds: null, operatorStop: 'later-core-state' };
     const instance = mountAt(AppGlobalHost);

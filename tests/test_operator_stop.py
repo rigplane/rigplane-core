@@ -26,6 +26,7 @@ from rigplane.web.state_schema import ConnectionSessionPublic
 from rigplane_testkit.icom import MockIcomRadio
 
 from _perf_helpers import fast_connect
+from test_mor6111_outage_keeps_sockets import _attach, _radio_answers, _spy_revokes
 from test_web_server_coverage import _FakeWriter, _response_json
 
 _RETRY_PERIOD_S = ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
@@ -312,3 +313,81 @@ async def test_try_again_after_a_startup_hold_runs_the_owed_startup_fetches() ->
     assert status == 200
     await asyncio.gather(*server._bg_tasks, return_exceptions=True)
     server.finish_startup_busy_hold.assert_awaited_once_with()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("loop", _LOOPS)
+async def test_stop_and_try_again_on_a_busy_radio_end_no_client_key(
+    loop: str,
+    lan: _LanLogins,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The radio told this generation nothing (MOR-6111), so no key ends."""
+    store = lan.server.command_state_store
+    lan.radio._state_store = store
+    task = lan.start(loop)
+    try:
+        await lan.wait_busy()
+        revokes = _spy_revokes(lan.server, monkeypatch)
+        _, ticket = _attach(lan.server, "page")
+        _open_page(lan.server)
+        before = store.provider_generation
+
+        for action in ("disconnect", "connect", "disconnect"):
+            await _post(lan.server, action)
+            await virtual_clock.elapse(1.0)
+            lan.server._controller.validate(ticket)
+
+        assert store.provider_generation > before
+        assert revokes == []
+
+        _radio_answers(store)
+        await _post(lan.server, "disconnect")
+        assert revokes == ["revoked"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
+async def test_a_radio_switch_reports_no_stop_until_the_new_radio_is_up() -> None:
+    """Pro switches by ending this Core and starting one for the new radio.
+
+    Only ``/api/v1/radio/disconnect`` is a stop; the link closed by a Core that
+    is shutting down is not one, so no page is ever told "stopped".
+    """
+    served: list[dict[str, Any]] = []
+    pushed: list[str | None] = []
+    for _radio in ("old", "new"):
+        sim = MockIcomRadio(single_owner=True, keepalive_hold_s=3600.0)
+        await sim.start()
+        radio = IcomRadio(
+            "127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            model="IC-7610",
+        )
+        server = WebServer(radio, WebConfig(port=0))
+        radio.set_state_change_callback(server._on_radio_state_change)
+        page, session = _open_page(server)
+        served.append(session)
+        try:
+            with fast_connect():
+                login = asyncio.create_task(radio.connect())
+                while not login.done():
+                    served.append(_served_session(server))
+                    await asyncio.sleep(0)
+                await login
+            assert radio.connected
+            served.append(_served_session(server))
+        finally:
+            await radio.disconnect()
+            served.append(_served_session(server))
+            server._broadcast_state_update()
+            pushed += _pushed_stops(page)
+            await server.stop()
+            await sim.stop()
+    assert all(session == _session(None) for session in served)
+    assert set(pushed) <= {None}
