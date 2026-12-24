@@ -76,8 +76,8 @@
 </script>
 
 {#if !hostDeclaration.language}
-<!-- MOR-6325: the card heading already names this row, so the control
-     spans it, like the TX input device card. -->
+<!-- MOR-6325: the card heading already names this row, so the row keeps
+     the workspace-row grid and the control sits in the fixed right column. -->
 <div class="language-selector" data-testid="language-selector">
   <div class="lang-row">
     <div class="lang-control">
@@ -100,12 +100,27 @@
   }
 
   .lang-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
+    align-items: center;
     min-width: 0;
     padding: 13px 18px;
     border-top: 1px solid var(--ui-line);
   }
 
   .lang-control {
+    grid-column: 2;
     min-width: 0;
+  }
+
+  @container settings-page (max-width: 600px) {
+    .lang-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .lang-control {
+      grid-column: auto;
+    }
   }
 </style>
