@@ -560,7 +560,9 @@ class RigctldClientObservationAdapter:
         unanswered read records the declared-command defect that ends
         startup. MOR-6327: the daemon's own silence report counts the
         same way — ``RPRT -5``/``-6`` is the radio never answering, not
-        an answer. A
+        an answer — and so does a frequency of 0 Hz (a SmartSDR radio
+        with no open slice, raised as the same timeout by the
+        frequency decoder before anything is written or published). A
         ``RadioConnectionError`` never counts: link quality — the
         connection a timeout closes, or a plain drop such as rigctld
         restarting — reaches the backend as a transport error and must not

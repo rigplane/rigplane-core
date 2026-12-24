@@ -1755,6 +1755,15 @@ def _decode_frequency(lines: list[str]) -> int:
         raise CommandError(
             f"External rigctld returned invalid negative frequency: {freq}."
         )
+    # MOR-6327: a frequency of 0 Hz is no reading -- a SmartSDR radio
+    # with no open slice answers ``f`` with ``0``. It raises the
+    # transport's own unanswered-read timeout (never ``CommandError``),
+    # so it counts in the existing tally, is never written to state and
+    # is never published; the first real frequency clears the tally.
+    if freq == 0:
+        raise RadioTimeoutError(
+            "External rigctld returned frequency 0: the radio has no open slice."
+        )
     return freq
 
 
