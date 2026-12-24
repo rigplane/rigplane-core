@@ -64,7 +64,6 @@ __all__ = [
     "MemoryWriteUnverifiedError",
     "await_fenced_cw_text",
     "admit_cw_text",
-    "admit_memory_clear",
     "admit_memory_write",
     "ControlLookupPoint",
     "EncodedControlChoice",
@@ -1610,14 +1609,14 @@ def admit_memory_write(profile: RadioProfile | None) -> None:
 
     Called first thing by the shared dispatch arm in the web control
     handler (every WebSocket and HTTP ingress) and by the Icom backend's
-    ``set_memory_contents``, so a direct SDK call refuses the same way; a
-    clear passes it through :func:`admit_memory_clear`. The profile's
-    ``[memory].write_layout`` is the only authority: a structurally valid
-    field table (the same :meth:`MemoryWriteLayout.validation_errors` rules
-    the TOML loader applies) admits the radio, anything else — a missing
-    section, a junk value an SDK caller spliced in with
-    ``dataclasses.replace`` — refuses exactly like a profile that declares
-    none. Nothing is sent to the radio.
+    ``memory_clear``/``set_memory_contents``, so a direct SDK call refuses
+    the same way. The profile's ``[memory].write_layout`` is the only
+    authority: a structurally valid field table (the same
+    :meth:`MemoryWriteLayout.validation_errors` rules the TOML loader
+    applies) admits the radio, anything else — a missing section, a
+    junk value an SDK caller spliced in with ``dataclasses.replace`` —
+    refuses exactly like a profile that declares none. Nothing is sent to
+    the radio.
 
     Raises:
         MemoryWriteUnverifiedError: no verified write layout is declared.
@@ -1638,25 +1637,3 @@ def admit_memory_write(profile: RadioProfile | None) -> None:
         "writes and clears are refused (declare [memory].write_layout in "
         "the profile)"
     )
-
-
-def admit_memory_clear(profile: RadioProfile | None) -> None:
-    """The one admission check every memory channel clear passes.
-
-    :func:`admit_memory_write`, and the profile's clear must be the form the
-    radios' CI-V guides document (``"1a00_ff"``). The ``"0b_channel"`` form
-    contradicts its own radio's guide and has never run on a radio
-    (MOR-2055). The capability tag, the web dispatch arm and the Icom backend
-    all ask here, so a page that hides Clear has a server that refuses it.
-
-    Raises:
-        MemoryWriteUnverifiedError: no verified layout or clear form.
-    """
-    admit_memory_write(profile)
-    assert profile is not None and profile.memory is not None
-    layout = profile.memory.write_layout
-    if layout is None or layout.clear != "1a00_ff":
-        raise MemoryWriteUnverifiedError(
-            f"{profile.model} has no verified memory clear: the form its "
-            "profile declares contradicts the radio's CI-V guide (MOR-2055)"
-        )

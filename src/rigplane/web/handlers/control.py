@@ -50,7 +50,6 @@ from ...profiles import (
     CwTextSendCancelledError,
     MemoryWriteUnverifiedError,
     RadioProfile,
-    admit_memory_clear,
     admit_memory_write,
     cw_text_sender,
     resolve_radio_profile,
@@ -3893,7 +3892,7 @@ class ControlHandler:
                 # and the address it needs is validated strictly here --
                 # before anything is enqueued, an accepted clear never
                 # answers ok and fails later at the radio.
-                admit_memory_clear(getattr(radio, "profile", None))
+                admit_memory_write(getattr(radio, "profile", None))
                 memory = _verified_write_memory(radio)
                 group, channel = _strict_memory_address(params, memory)
                 await self._confirm_memory_command(MemoryClear(channel, group), q)
