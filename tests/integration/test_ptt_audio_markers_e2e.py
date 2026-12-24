@@ -83,6 +83,11 @@ from integration.test_tx_under_fault_matrix import (  # noqa: E402
 )
 from test_web_server import _ws_recv_frame  # noqa: E402
 
+@pytest.fixture(autouse=True, params=range(11))
+def _repeat(request: pytest.FixtureRequest) -> None:
+    """Scratch branch only: run every case 11 times."""
+
+
 # ``sim serve --radio`` ids.
 _RADIOS = ("ic7610", "ic7300", "ftx1")
 
