@@ -375,6 +375,20 @@ async def _stand_up_stack(
         reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
         watchdog_timeout=_WATCHDOG_TIMEOUT_S,
     )
+    return await _serve_radio(sim, radio, config_path, web_max_clients=web_max_clients)
+
+
+async def _serve_radio(
+    sim: Any,
+    radio: Any,
+    config_path: Path,
+    *,
+    web_max_clients: int | None = None,
+) -> _Stack:
+    """Connect ``radio`` and stand the servers up over it, in the CLI's order.
+
+    ``sim`` is the far end; ``_tear_down_stack`` awaits its ``stop()``.
+    """
     composition = ManagedTxComposition(radio, config_path=config_path)
     install_managed_tx_composition(radio, composition)
     with fast_connect():

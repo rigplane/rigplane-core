@@ -1,0 +1,501 @@
+"""MOR-6368: PTT, TX sound and RX sound together, one scenario on three radios.
+
+A client on the real WebSockets hears an RX marker the radio plays, keys the
+radio, and streams a TX marker that must go on air. The same scenario runs on
+an Icom LAN radio, an Icom USB radio and a Yaesu CAT radio; each simulator is
+the one ``python -m rigplane_testkit.sim serve`` builds, and each Core radio
+comes from ``create_radio``. USB audio is ``FakeAudioBackend``: no sound device
+is opened.
+
+"On air" means audio that arrived while the simulated radio itself was
+transmitting. A command reply never counts as evidence.
+
+FAKE RADIOS ONLY: nothing here can key a real radio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import struct
+import sys
+import wave
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import pytest
+
+# Make tests/ importable from tests/integration/.
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+pytestmark = pytest.mark.mock_integration
+
+from rigplane.audio import usb_driver  # noqa: E402
+from rigplane.audio.backend import (  # noqa: E402
+    AudioDeviceId,
+    AudioDeviceInfo,
+    FakeAudioBackend,
+    FakeRxStream,
+    FakeTxStream,
+)
+from rigplane.backends.config import (  # noqa: E402
+    BackendConfig,
+    LanBackendConfig,
+    SerialBackendConfig,
+)
+from rigplane.backends.factory import create_radio  # noqa: E402
+from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore  # noqa: E402
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
+from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
+from rigplane.web.protocol import (  # noqa: E402
+    AUDIO_CODEC_PCM16,
+    AUDIO_HEADER_SIZE,
+    MSG_TYPE_AUDIO_RX,
+    MSG_TYPE_AUDIO_TX,
+    encode_audio_frame,
+)
+
+from rigplane_testkit.audio_markers import (  # noqa: E402
+    MarkerSpec,
+    analyze_marker_pcm16,
+    check_marker,
+    render_marker_pcm16,
+)
+from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.icom.rx_source import WavSource  # noqa: E402
+from rigplane_testkit.serial import CivSerialFake  # noqa: E402
+from rigplane_testkit.sim.__main__ import build_parser  # noqa: E402
+from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake  # noqa: E402
+from rigplane_testkit.sim.serve import RadioBackend, build_stack  # noqa: E402
+
+from integration.test_tx_under_fault_matrix import (  # noqa: E402
+    _GATE_TIMEOUT_S,
+    _LINK_FAULT_TOT_S,
+    _serve_radio,
+    _Stack,
+    _tear_down_stack,
+    _wait_ptt_observed,
+    _WsKeyClient,
+)
+from test_web_server import _ws_recv_frame  # noqa: E402
+
+# ``sim serve --radio`` ids.
+_RADIOS = ("ic7610", "ic7300", "ftx1")
+
+_LOGIN = {"username": "testuser", "password": "testpass"}
+_FRAME_MS = 20
+# How long one leg may wait for its real event before it counts as failed.
+_PATIENCE_S = 8.0
+
+# Different tones, so audio from one direction cannot pass for the other.
+_RX_MARKER = MarkerSpec(freq_hz=700.0, duration_s=0.6, gaps=((0.24, 0.32),))
+_TX_MARKER = MarkerSpec(freq_hz=1300.0, duration_s=0.6, gaps=((0.36, 0.42),))
+
+
+def _frames(pcm: bytes, rate: int) -> list[bytes]:
+    """Mono s16le cut into 20 ms frames."""
+    size = rate * 2 * _FRAME_MS // 1000
+    return [pcm[offset : offset + size] for offset in range(0, len(pcm), size)]
+
+
+# ---------------------------------------------------------------------------
+# The radio's audio side: over LAN, or a USB codec in the computer
+# ---------------------------------------------------------------------------
+
+
+class _RadioAudio(Protocol):
+    def tick(self) -> None:
+        """Let the radio's audio hardware run for one poll of a wait."""
+
+    async def play_rx(self, pcm: bytes, rate: int) -> None:
+        """The receiver hears ``pcm`` (mono s16le)."""
+
+    def on_air(self) -> bytes:
+        """TX audio that reached the radio while it was transmitting."""
+
+
+class _LanAudio:
+    """The Icom LAN simulator's own audio port."""
+
+    def __init__(self, sim: MockIcomRadio, tmp_path: Path) -> None:
+        self._sim = sim
+        self._wav = tmp_path / "rx.wav"
+        self._set_source(b"\x00\x00", 48_000)  # a quiet band, not the byte ramp
+
+    def _set_source(self, pcm: bytes, rate: int) -> None:
+        with wave.open(str(self._wav), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(pcm)
+        self._sim._rx_source = WavSource(self._wav)  # noqa: SLF001
+
+    def tick(self) -> None:
+        """Nothing to do: the simulator streams on the event loop."""
+
+    async def play_rx(self, pcm: bytes, rate: int) -> None:
+        self._set_source(pcm, rate)
+        # The simulator skips RX bursts when the loop stalls for 100 ms; on a
+        # virtual clock a busy host cannot cause that.
+        loop = asyncio.get_running_loop()
+        clock = VirtualClock(start=loop.time())
+        clock.install(loop)
+        try:
+            for _ in range(len(_frames(pcm, rate)) + 10):
+                await clock.elapse(_FRAME_MS / 1000)
+        finally:
+            clock.uninstall(loop)
+
+    def on_air(self) -> bytes:
+        return b"".join(f.payload for f in self._sim.audio_tx_frames if f.ptt)
+
+
+_CODEC_IN = AudioDeviceInfo(AudioDeviceId(1), "USB Audio CODEC In", 2, 0)
+_CODEC_OUT = AudioDeviceInfo(AudioDeviceId(2), "USB Audio CODEC Out", 0, 2)
+_OTHER_IN = AudioDeviceInfo(AudioDeviceId(3), "Built-in Microphone", 1, 0)
+_OTHER_OUT = AudioDeviceInfo(AudioDeviceId(4), "Built-in Speakers", 0, 2)
+
+
+class _ComputerAudio(FakeAudioBackend):
+    """The computer's sound devices; remembers which stream is on which."""
+
+    def __init__(self) -> None:
+        super().__init__([_CODEC_IN, _CODEC_OUT, _OTHER_IN, _OTHER_OUT])
+        self.captures: dict[int, tuple[FakeRxStream, int]] = {}
+        self.playbacks: dict[int, FakeTxStream] = {}
+
+    def open_rx(self, device: AudioDeviceId, **kwargs: Any) -> FakeRxStream:
+        stream = super().open_rx(device, **kwargs)
+        self.captures[device] = (stream, kwargs["deliver_channels"])
+        return stream
+
+    def open_tx(self, device: AudioDeviceId, **kwargs: Any) -> FakeTxStream:
+        stream = super().open_tx(device, **kwargs)
+        self.playbacks[device] = stream
+        return stream
+
+
+class _UsbAudio:
+    """The radio's end of its USB codec: only the two CODEC devices are wired
+    to this simulator, whatever devices Core opened."""
+
+    def __init__(self, backend: RadioBackend, computer: _ComputerAudio) -> None:
+        self._backend = backend
+        self._computer = computer
+        self._rx_queue: deque[bytes] = deque()
+        self._quiet = bytes(48_000 * 2 * _FRAME_MS // 1000)
+        self._on_air = bytearray()
+
+    def tick(self) -> None:
+        capture = self._computer.captures.get(_CODEC_IN.id)
+        if capture is not None and capture[0].running:
+            stream, channels = capture
+            mono = self._rx_queue.popleft() if self._rx_queue else self._quiet
+            samples = np.frombuffer(mono, dtype="<i2")
+            stream.inject_frame(np.repeat(samples, channels).tobytes())
+        playback = self._computer.playbacks.get(_CODEC_OUT.id)
+        if playback is not None:
+            for frame in playback.play():
+                if self._backend.state()["ptt"]:
+                    self._on_air += frame
+
+    async def play_rx(self, pcm: bytes, rate: int) -> None:
+        self._rx_queue.extend(_frames(pcm, rate))
+
+    def on_air(self) -> bytes:
+        return bytes(self._on_air)
+
+
+# ---------------------------------------------------------------------------
+# Faults (negative controls), injected in the simulated radio or its wiring
+# ---------------------------------------------------------------------------
+
+
+def _acknowledge_ptt_without_keying(sim: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The radio accepts the PTT command and stays in receive."""
+    if isinstance(sim, MockIcomRadio):
+        monkeypatch.setattr(sim, "_set_simulated_ptt", lambda on, *, wire_set: None)
+    elif isinstance(sim, CivSerialFake):
+        monkeypatch.setattr(sim, "_schedule_ptt_switch", lambda on: None)
+    else:
+        assert isinstance(sim, YaesuCatSerialFake)
+        monkeypatch.setitem(
+            sim.model._handlers,  # noqa: SLF001
+            "TX",
+            lambda body: "TX0;" if body == "TX" else None,
+        )
+
+
+# ---------------------------------------------------------------------------
+# The rig: simulator + production stack + one client
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Client:
+    """The operator's client: one control and one audio WebSocket."""
+
+    control: _WsKeyClient
+    audio: _WsKeyClient
+    rx_rate: int = 0
+    tx_rate: int = 0
+    rx_pcm: bytearray = field(default_factory=bytearray)  # mono: first channel
+
+    async def open(self) -> None:
+        await self.control.connect()
+        await self.audio.connect()
+        await self.audio.send({"type": "audio_start", "direction": "tx"})
+        tx = await self.audio._until(  # noqa: SLF001
+            lambda message: message.get("type") == "audio_tx_format"
+        )
+        self.tx_rate = tx["sample_rate"]
+        await self.audio.send(
+            {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+        )
+        rx = await self.audio._until(  # noqa: SLF001
+            lambda message: message.get("type") == "audio_format"
+        )
+        self.rx_rate = rx["sample_rate"]
+
+    async def listen(self) -> None:
+        """Collect RX audio until cancelled."""
+        while True:
+            opcode, payload = await _ws_recv_frame(
+                self.audio._reader,  # noqa: SLF001
+                timeout=_GATE_TIMEOUT_S,
+            )
+            if opcode != 0x2 or payload[0] != MSG_TYPE_AUDIO_RX:
+                continue
+            _, codec, _, _, channels, _ = struct.unpack_from("<BBHHBB", payload)
+            assert codec == AUDIO_CODEC_PCM16, codec
+            samples = np.frombuffer(payload[AUDIO_HEADER_SIZE:], dtype="<i2")
+            self.rx_pcm += samples[::channels].tobytes()
+
+    async def send_tx(self, seq: int, pcm: bytes) -> None:
+        await self.audio.send_binary(
+            encode_audio_frame(
+                MSG_TYPE_AUDIO_TX,
+                AUDIO_CODEC_PCM16,
+                seq,
+                self.tx_rate // 100,
+                1,
+                _FRAME_MS,
+                pcm,
+            )
+        )
+
+
+@dataclass
+class _Rig:
+    backend: RadioBackend
+    audio: _RadioAudio
+    stack: _Stack
+    client: _Client
+
+    async def reached(self, condition: Callable[[], bool]) -> bool:
+        """Whether ``condition`` came true, the radio's audio running meanwhile."""
+
+        def poll() -> bool:
+            self.audio.tick()
+            return condition()
+
+        try:
+            return await await_until(poll, timeout=_PATIENCE_S)
+        except AssertionError:
+            return False
+
+    def transmitting(self) -> bool:
+        return bool(self.backend.state()["ptt"])
+
+
+@contextlib.asynccontextmanager
+async def _rig(
+    radio_id: str, fault: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_Rig]:
+    """``radio_id`` simulated, with Core and a client on it."""
+    serve = build_stack(
+        build_parser().parse_args(
+            ["serve", "--radio", radio_id]
+            + [arg for key, value in _LOGIN.items() for arg in (f"--{key}", value)]
+        )
+    )
+    backend = serve.backend
+    if fault == "ptt_ignored":
+        _acknowledge_ptt_without_keying(backend.radio, monkeypatch)
+    config_path = tmp_path / "managed-tx.json"
+    ManagedTxTotConfigStore(config_path).set_timeout_seconds(_LINK_FAULT_TOT_S)
+    computer = _ComputerAudio()
+
+    class _InstalledBackend(_ComputerAudio):
+        """What Core gets when it asks for the computer's sound system."""
+
+        def __new__(cls) -> Any:
+            return computer
+
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", _InstalledBackend)
+
+    await backend.start()
+    try:
+        facts = backend.startup_fields()
+        audio: _RadioAudio
+        config: BackendConfig
+        if facts["transport"] == "lan":
+            audio = _LanAudio(backend.radio, tmp_path)
+            config = LanBackendConfig(
+                host=facts["host"],
+                port=facts["control_port"],
+                model=facts["radio"],
+                **_LOGIN,
+            )
+        else:
+            audio = _UsbAudio(backend, computer)
+            config = SerialBackendConfig(
+                device=facts["device"],
+                model=facts["radio"],
+                rx_device=(_OTHER_IN if fault == "rx_lost" else _CODEC_IN).name,
+                tx_device=(_OTHER_OUT if fault == "tx_lost" else _CODEC_OUT).name,
+            )
+        stack = await _serve_radio(backend, create_radio(config), config_path)
+        port = stack.web.port
+        client = _Client(
+            _WsKeyClient("127.0.0.1", port),
+            _WsKeyClient("127.0.0.1", port, path="/api/v1/audio"),
+        )
+        try:
+            await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+            await client.open()
+            listener = asyncio.create_task(client.listen())
+            try:
+                yield _Rig(backend, audio, stack, client)
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+        finally:
+            await client.audio.close()
+            await client.control.close()
+            await _tear_down_stack(stack)
+    finally:
+        await backend.stop()
+        serve.trace.close()
+
+
+@contextlib.contextmanager
+def _lan_audio_lost(rig: _Rig, lost: bool) -> Any:
+    """The LAN radio's audio port dead for the block (USB loses its audio by
+    being wired to another sound device, see ``_rig``)."""
+    dead = lost and isinstance(rig.backend.radio, MockIcomRadio)
+    if dead:
+        rig.backend.radio.audio_port_silence(at=0.0, for_seconds=3600.0)
+    try:
+        yield
+    finally:
+        if dead:
+            rig.backend.radio.audio_port_silence(at=0.0, for_seconds=0.0)
+
+
+# ---------------------------------------------------------------------------
+# The scenario
+# ---------------------------------------------------------------------------
+
+
+def _marker_problems(pcm: bytes, spec: MarkerSpec) -> list[str]:
+    """``pcm`` against ``spec``, the silence around the marker cut off."""
+    sound = np.flatnonzero(np.frombuffer(pcm, dtype="<i2"))
+    if not len(sound):
+        return ["no sound at all"]
+    marker = pcm[int(sound[0]) * 2 : (int(sound[-1]) + 1) * 2]
+    return check_marker(analyze_marker_pcm16(marker, spec), spec)
+
+
+async def _run_scenario(
+    radio_id: str, fault: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, list[str]]:
+    """RX marker, PTT on, TX marker, PTT off. The problems of each failed leg."""
+    problems: dict[str, list[str]] = {}
+    async with _rig(radio_id, fault, tmp_path, monkeypatch) as rig:
+        client, audio = rig.client, rig.audio
+        rx_spec = MarkerSpec(**{**vars(_RX_MARKER), "sample_rate": client.rx_rate})
+        tx_spec = MarkerSpec(**{**vars(_TX_MARKER), "sample_rate": client.tx_rate})
+
+        # RX: the radio hears the marker, the client must.
+        marker = render_marker_pcm16(rx_spec)
+        loud = np.count_nonzero(np.frombuffer(marker, dtype="<i2"))
+        with _lan_audio_lost(rig, fault == "rx_lost"):
+            await audio.play_rx(marker, client.rx_rate)
+            await rig.reached(
+                lambda: (
+                    np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
+                )
+            )
+        heard = bytes(client.rx_pcm)
+
+        # PTT: the radio itself must transmit, and Core must see it do so.
+        assert not rig.transmitting()
+        reply = await client.control.command("key", "ptt_on")
+        if not await rig.reached(rig.transmitting):
+            problems["ptt"] = [f"the radio never transmitted; Core replied {reply}"]
+        elif not await rig.reached(
+            lambda: (
+                resolve_rf_state(rig.stack.web.command_state_store.snapshot())
+                is RfState.TX
+            )
+        ):
+            problems["ptt"] = ["Core never saw the radio transmit"]
+
+        # TX: each frame must be on air before the next is sent.
+        with _lan_audio_lost(rig, fault == "tx_lost"):
+            sent = 0
+            for seq, frame in enumerate(
+                _frames(render_marker_pcm16(tx_spec), client.tx_rate)
+            ):
+                await client.send_tx(seq, frame)
+                sent += len(frame)
+                if not await rig.reached(lambda: len(audio.on_air()) >= sent):
+                    break
+        aired = audio.on_air()
+
+        # Back to receive.
+        await client.control.command("unkey", "ptt_off")
+        if not await rig.reached(lambda: not rig.transmitting()):
+            problems["release"] = ["the radio kept transmitting after PTT off"]
+
+    # Analysis blocks the loop the simulator shares: only after the teardown.
+    if found := _marker_problems(heard, rx_spec):
+        problems["rx"] = found
+    if found := _marker_problems(aired, tx_spec):
+        problems["tx"] = found
+    return problems
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("radio_id", _RADIOS)
+async def test_ptt_with_marked_audio_both_ways(
+    radio_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert await _run_scenario(radio_id, None, tmp_path, monkeypatch) == {}
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    ("fault", "failed_legs"),
+    [
+        ("tx_lost", {"tx"}),
+        ("rx_lost", {"rx"}),
+        # Audio sent to a radio that is not transmitting is not on air either.
+        ("ptt_ignored", {"ptt", "tx"}),
+    ],
+)
+@pytest.mark.parametrize("radio_id", _RADIOS)
+async def test_the_scenario_fails_on_exactly_the_broken_leg(
+    radio_id: str,
+    fault: str,
+    failed_legs: set[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    problems = await _run_scenario(radio_id, fault, tmp_path, monkeypatch)
+    assert set(problems) == failed_legs, problems
