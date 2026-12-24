@@ -654,7 +654,7 @@
   "core.tooltips.phone.noiseReduction": "Приглушает ровный шум средствами самого радио.",
   "core.tooltips.phone.autoNotch": "Сам находит и убирает мешающий свист.",
   "core.tooltips.phone.meterSignal": "Показывает силу сигнала вверху измерителя.",
-  "core.tooltips.phone.meterSwr": "Показывает согласование антенны (КСВ) вверху измерителя.",
+  "core.tooltips.phone.meterSwr": "Показывает согласование антенны (SWR) вверху измерителя.",
   "core.tooltips.phone.meterPower": "Показывает выходную мощность вверху измерителя.",
   "glossary.callsign": "позывной",
   "glossary.squelch": "шумоподавитель",
