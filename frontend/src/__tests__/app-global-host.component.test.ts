@@ -23,7 +23,9 @@ const h = vi.hoisted(() => ({
   powerOn: vi.fn(),
   radioPowerOn: null as boolean | null,
   radioHealth: null as { radioLink: string; likelyCause?: string; lastError?: string } | null,
-  session: null as { busy: boolean; retryInSeconds: number | null } | null,
+  session: null as { busy: boolean; retryInSeconds: number | null; operatorStop?: string | null } | null,
+  connectRadio: vi.fn(),
+  disconnectRadio: vi.fn(),
   wsConnected: true,
   locale: 'en-US',
   powerOnCommand: true,
@@ -51,7 +53,7 @@ vi.mock('$lib/runtime', async () => {
     get caps() { subscribe(); return { tx: true, capabilities: ['tx'], powerOnCommand: h.powerOnCommand }; },
     get radioPowerOn() { subscribe(); return h.radioPowerOn; },
     get radioHealth() { subscribe(); return h.radioHealth; },
-    get system() { return { powerOn: h.powerOn }; },
+    get system() { return { powerOn: h.powerOn, connectRadio: h.connectRadio, disconnectRadio: h.disconnectRadio }; },
     // MOR-1312 slice 12B (rebase fix): `SemanticRadioSurfaces`'s scope-display
     // snapshot (the FIFTH adapter argument) reads these two directly; this
     // fixture declares no scope capability.
@@ -96,8 +98,8 @@ vi.mock('$lib/i18n', async () => {
     // Resolve the hold notice from the real catalogs; existing unrelated
     // surfaces keep their key-based assertions.
     t: (key: string, params?: Record<string, string | number>) =>
-      key === 'core.app.radioBusyHold'
-        ? catalogs[h.locale as keyof typeof catalogs]['core.app.radioBusyHold'].replace('{seconds}', String(params?.seconds))
+      key.startsWith('core.app.radio')
+        ? (catalogs[h.locale as keyof typeof catalogs] as Record<string, string>)[key]?.replace('{seconds}', String(params?.seconds))
         : params?.detail !== undefined
           ? `${key}: ${params.detail}`
           : key === 'core.rxTx.rf.unconfirmed'
@@ -961,7 +963,7 @@ describe('radio busy hold message (MOR-4884)', () => {
     h.session = { busy: true, retryInSeconds: 12.5 };
     const instance = mountAt(AppGlobalHost);
     const notice = () => document.querySelector('[data-testid="session-hold-status"]');
-    expect(notice()?.textContent?.trim()).toBe(expected);
+    expect(notice()?.querySelector('span')?.textContent).toBe(expected);
     expect(notice()?.getAttribute('role')).toBe('status');
     h.session = { busy: true, retryInSeconds: 4.2 };
     h.notifyRuntime();
@@ -1020,6 +1022,75 @@ describe('radio busy hold message (MOR-4884)', () => {
     h.notifyRuntime();
     flushSync();
     expect(document.querySelector('[data-testid="session-hold-status"]')).toBeNull();
+    unmount(instance);
+  });
+});
+
+describe('stop trying and try again (MOR-6437)', () => {
+  const COPY = {
+    'en-US': {
+      stop: 'Stop trying', again: 'Try again', connecting: 'Connecting to the radio…',
+      stopped: 'RigPlane is not connected to the radio and is no longer trying to connect.',
+      stillBusy: 'The radio is still in use. Another program may be using it, or an earlier connection has not ended yet. RigPlane is no longer trying to connect.',
+    },
+    'ru-RU': {
+      stop: 'Прекратить попытки', again: 'Повторить', connecting: 'Подключаемся к радио…',
+      stopped: 'RigPlane не подключён к радио и больше не пытается подключиться.',
+      stillBusy: 'Радио всё ещё занято. Возможно, с ним работает другая программа или ещё не закрылось прежнее соединение. RigPlane больше не пытается подключиться.',
+    },
+    'ja-JP': {
+      stop: '接続の試行をやめる', again: '再試行', connecting: '無線機に接続しています…',
+      stopped: 'RigPlaneは無線機に接続していません。接続の試行も停止しています。',
+      stillBusy: '無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。接続の試行は停止しています。',
+    },
+  } as const;
+  const text = () => document.querySelector('[data-testid="session-hold-status"] span')?.textContent;
+  const button = () => document.querySelector<HTMLButtonElement>('[data-testid="session-hold-status"] button');
+  const serve = (operatorStop: string | null, busy = false) => {
+    h.session = { busy, retryInSeconds: busy ? 20 : null, operatorStop };
+    h.notifyRuntime();
+    flushSync();
+  };
+
+  it.each(Object.entries(COPY))('follows the served state in %s', (locale, copy) => {
+    h.locale = locale;
+    h.session = { busy: true, retryInSeconds: 20, operatorStop: null };
+    const instance = mountAt(AppGlobalHost);
+    expect(button()?.textContent).toBe(copy.stop);
+    serve('stopped');
+    expect([text(), button()?.textContent]).toEqual([copy.stopped, copy.again]);
+    serve('connecting');
+    expect([text(), button()]).toEqual([copy.connecting, null]);
+    serve('still_busy');
+    expect([text(), button()?.textContent]).toEqual([copy.stillBusy, copy.again]);
+    serve(null);
+    expect(text()).toBeUndefined();
+    unmount(instance);
+  });
+
+  it('sends one stop per press and one connect per press', async () => {
+    let finish!: () => void;
+    h.disconnectRadio.mockReset().mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    h.connectRadio.mockReset().mockResolvedValue(undefined);
+    h.session = { busy: true, retryInSeconds: 20, operatorStop: null };
+    const instance = mountAt(AppGlobalHost);
+    button()!.click();
+    button()!.click();
+    expect(h.disconnectRadio).toHaveBeenCalledTimes(1);
+    expect(h.connectRadio).not.toHaveBeenCalled();
+    finish();
+    await settle();
+    serve('stopped');
+    button()!.click();
+    expect(h.connectRadio).toHaveBeenCalledTimes(1);
+    expect(h.disconnectRadio).toHaveBeenCalledTimes(1);
+    unmount(instance);
+  });
+
+  it('shows nothing for a state this page does not know', () => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop: 'later-core-state' };
+    const instance = mountAt(AppGlobalHost);
+    expect(text()).toBeUndefined();
     unmount(instance);
   });
 });
