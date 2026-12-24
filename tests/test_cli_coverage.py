@@ -2082,6 +2082,60 @@ def test_cmd_discover_hamlib_model_read_alone_is_partial_identity_evidence(
     assert hamlib["candidates"][0]["confidence"] == "medium"
 
 
+def test_cmd_discover_hamlib_catalog_without_tool_reports_null_source_tool(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No local rigctl/rigctld: the catalog block carries a null source tool."""
+    from typing import get_args, get_type_hints
+
+    from rigplane.backends.discovery import (
+        HamlibCatalogPayload,
+        build_hamlib_discovery_payload,
+    )
+    from rigplane.backends.hamlib_models import HamlibModelCatalog
+    from rigplane.cli._discover_hamlib import print_hamlib_human
+
+    catalog = HamlibModelCatalog(
+        models={},
+        degraded_reason="hamlib model list unavailable: tool not found",
+    )
+    assert catalog.source_tool is None
+    payload = build_hamlib_discovery_payload(
+        catalog=catalog,
+        serial_radios=[],
+        serial_scan_enabled=False,
+        candidates_requested=False,
+        validation_results=[],
+    )
+    assert payload["catalog"]["sourceTool"] is None
+    hints = get_type_hints(HamlibCatalogPayload)
+    assert type(None) in get_args(hints["sourceTool"])
+    print_hamlib_human(payload)
+    assert "unavailable" in capsys.readouterr().out
+
+
+def test_cmd_discover_hamlib_model_read_alone_counts_as_answered(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the model read answers: the endpoint still counts as answered."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    behavior = FakeRigctldBehavior(unsupported_commands={r"\get_info", "f", "m"})
+    with _serving_rigctld(
+        FakeRigctldState(info="None", dump_state_model_id=3073), behavior
+    ) as server:
+        hamlib = _discover_hamlib(monkeypatch, capsys, server)
+
+    validation = hamlib["validation"]
+    assert validation["frequencyReadable"] is False
+    assert validation["modeReadable"] is False
+    assert validation["identityEvidence"] == "available"
+    assert validation["answered"] is True
+    assert validation["reportedModel"] == {
+        "modelId": 3073,
+        "name": "Icom IC-7300",
+    }
+
+
 def test_cmd_discover_hamlib_hint_disagreeing_with_reported_number_keeps_both(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

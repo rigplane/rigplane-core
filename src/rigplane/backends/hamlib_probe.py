@@ -198,6 +198,7 @@ async def _probe_one_with_limits(
     async with semaphore:
         lock = _lock_for(target)
         async with lock:
+            partial_audit: list[ProbeAuditRecord] = []
             try:
                 return await asyncio.wait_for(
                     _probe_one(
@@ -206,18 +207,24 @@ async def _probe_one_with_limits(
                         catalog=catalog,
                         target_ref=target_ref,
                         transport_factory=transport_factory,
+                        audit=partial_audit,
                     ),
                     timeout=options.target_timeout,
                 )
             except TimeoutError:
                 audit = [
+                    record
+                    for record in partial_audit
+                    if record.operation != "probe_target"
+                ]
+                audit.append(
                     ProbeAuditRecord(
                         target_ref=target_ref,
                         operation="probe_target",
                         status="timeout",
                         duration_ms=int(options.target_timeout * 1000),
                     )
-                ]
+                )
                 candidates = rank_hamlib_probe(target=target, catalog=catalog)
                 return ProbeResult(
                     target_ref=target_ref,
@@ -233,8 +240,9 @@ async def _probe_one(
     catalog: HamlibModelCatalog,
     target_ref: str,
     transport_factory: Any,
+    audit: list[ProbeAuditRecord] | None = None,
 ) -> ProbeResult:
-    audit: list[ProbeAuditRecord] = []
+    audit_records: list[ProbeAuditRecord] = audit if audit is not None else []
     transport = transport_factory(
         host=target.host,
         port=target.port,
@@ -248,21 +256,21 @@ async def _probe_one(
 
     try:
         await asyncio.wait_for(transport.connect(), timeout=options.command_timeout)
-        info_text = await _query_info(transport, options, target_ref, audit)
+        info_text = await _query_info(transport, options, target_ref, audit_records)
         frequency_readable = await _query_frequency(
             transport,
             options,
             target_ref,
-            audit,
+            audit_records,
         )
-        mode_readable = await _query_mode(transport, options, target_ref, audit)
+        mode_readable = await _query_mode(transport, options, target_ref, audit_records)
         # Last: the reply is a variable-length block and only its first two
         # lines are read, so the unread tail cannot shift a later command.
         dump_state_model_id = await _query_dump_state_model(
-            transport, options, target_ref, audit
+            transport, options, target_ref, audit_records
         )
     except asyncio.CancelledError:
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="probe_target",
@@ -272,7 +280,7 @@ async def _probe_one(
         )
         raise
     except (RadioTimeoutError, TimeoutError):
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="connect",
@@ -282,7 +290,7 @@ async def _probe_one(
             )
         )
     except (CommandError, RadioConnectionError, OSError, RuntimeError):
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="connect",
@@ -304,7 +312,7 @@ async def _probe_one(
     return ProbeResult(
         target_ref=target_ref,
         candidates=candidates,
-        audit=audit,
+        audit=audit_records,
         reported_model_id=dump_state_model_id,
     )
 

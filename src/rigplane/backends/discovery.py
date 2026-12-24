@@ -16,6 +16,7 @@ from rigplane.core.usb_identity import UsbAudioIdentity
 from rigplane.profiles import get_radio_profile, preferred_serial_bauds
 from rigplane.usb_audio_resolve import AudioDeviceMapping, resolve_audio_for_serial_port
 
+from .hamlib_models import HamlibModelCatalog
 from .hamlib_probe import (
     AuditOperation,
     AuditStatus,
@@ -1813,7 +1814,7 @@ def _camelize_discovery_value(value: object) -> object:
     return value
 
 
-def _hamlib_catalog_payload(catalog: Any) -> HamlibCatalogPayload:
+def _hamlib_catalog_payload(catalog: HamlibModelCatalog) -> HamlibCatalogPayload:
     return {
         "available": catalog.degraded_reason is None and bool(catalog.models),
         "sourceTool": catalog.source_tool,
@@ -1856,7 +1857,9 @@ def _hamlib_candidate_payload(
     }
 
 
-def _match_hamlib_catalog_model(serial: dict[str, object], catalog: Any) -> Any | None:
+def _match_hamlib_catalog_model(
+    serial: dict[str, object], catalog: HamlibModelCatalog
+) -> Any | None:
     if catalog.degraded_reason is not None:
         return None
     serial_model = str(serial.get("model") or "").lower()
@@ -1882,7 +1885,7 @@ def _match_hamlib_catalog_model(serial: dict[str, object], catalog: Any) -> Any 
 def _build_hamlib_serial_candidate(
     serial: dict[str, object],
     *,
-    catalog: Any,
+    catalog: HamlibModelCatalog,
     candidate_id: str,
 ) -> HamlibCandidatePayload:
     catalog_match = _match_hamlib_catalog_model(serial, catalog)
@@ -2016,7 +2019,7 @@ class HamlibCatalogPayload(TypedDict):
     """Serialized ``catalog`` block of the Hamlib discovery payload."""
 
     available: bool
-    sourceTool: str
+    sourceTool: str | None
     modelCount: int
     degradedReason: str | None
 
@@ -2091,7 +2094,7 @@ def _hamlib_audit_payload(audit: ProbeAuditRecord) -> HamlibAuditPayload:
 
 def _hamlib_validation_payload(
     results: list[ProbeResult],
-    catalog: Any,
+    catalog: HamlibModelCatalog,
 ) -> HamlibValidationPayload:
     audit_records = [record for result in results for record in result.audit]
 
@@ -2153,7 +2156,7 @@ def _hamlib_validation_payload(
 
 def build_hamlib_discovery_payload(
     *,
-    catalog: Any,
+    catalog: HamlibModelCatalog,
     serial_radios: list[dict[str, object]],
     serial_scan_enabled: bool,
     candidates_requested: bool,

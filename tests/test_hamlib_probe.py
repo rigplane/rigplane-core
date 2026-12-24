@@ -726,3 +726,41 @@ def test_rank_hint_without_reported_number_is_not_high() -> None:
     assert candidates[0].suggested_model == "3073 Icom IC-7300"
     assert candidates[0].confidence == "medium"
     assert candidates[0].safe_next_action == "confirm_model"
+
+
+async def test_target_timeout_keeps_finished_reads() -> None:
+    """An overall target timeout keeps the reads that already finished."""
+    from rigplane.backends.discovery import build_hamlib_discovery_payload
+
+    catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7610"))
+    # The last reply never comes in time; the three reads before it are loopback
+    # round trips, so the target timeout leaves them seconds even on a loaded host.
+    behavior = FakeRigctldBehavior(command_delays={r"\dump_state": 60.0})
+    state = FakeRigctldState(info="Model 3073 Icom IC-7610", dump_state_model_id=3073)
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=60.0, target_timeout=3.0),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    by_operation = {(record.operation, record.status) for record in results[0].audit}
+    assert ("read_info", "ok") in by_operation
+    assert ("read_frequency", "ok") in by_operation
+    assert ("read_mode", "ok") in by_operation
+    assert ("probe_target", "timeout") in by_operation
+
+    payload = build_hamlib_discovery_payload(
+        catalog=catalog,
+        serial_radios=[],
+        serial_scan_enabled=False,
+        candidates_requested=False,
+        validation_results=results,
+    )
+    validation = payload["validation"]
+    assert validation["frequencyReadable"] is True
+    assert validation["modeReadable"] is True
+    assert validation["answered"] is True
+    assert validation["status"] == "partial"
