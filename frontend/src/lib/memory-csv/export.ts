@@ -31,7 +31,7 @@ function drop(row: number, field: string, from: string): MemoryCsvNote {
   return { row, column: null, field, code: 'value-dropped', from, to: null };
 }
 
-/** Sanitise a free-text cell (Name, Comment): strip controls, guard formulas. */
+/** Sanitise a free-text cell (Name, Comment, Mode): strip controls, guard formulas. */
 function textCell(
   row: number,
   column: string,
@@ -161,9 +161,12 @@ function exportRow(
   };
   let offsetCell = '';
   if (channel.split) {
-    // The radio's record keeps the transmit frequency in its second block; an
-    // imported split channel has none and carries the difference in offsetHz.
-    const txHz = channel.txBlock?.frequencyHz ?? (offsetHz ? frequencyHz + offsetHz : null);
+    // A radio record keeps the transmit frequency in its second block (null:
+    // not reported; its offsetHz is the repeater shift, not this). An imported
+    // channel has no such field and carries the difference in offsetHz.
+    const txHz = channel.txBlock === undefined
+      ? (offsetHz === null ? null : frequencyHz + offsetHz)
+      : (channel.txBlock?.frequencyHz ?? null);
     if (txHz === null) {
       unknown('Offset', 'offsetHz');
     } else if (!Number.isInteger(txHz) || txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
@@ -250,31 +253,20 @@ function exportRow(
   const commented = textCell(index, 'Comment', 'comment', commentRaw);
   if (commented.note) notes.push(commented.note);
 
-  let modeCell = '';
-  if (channel.mode !== undefined && channel.mode !== null && channel.mode !== '') {
-    const stripped = stripControlChars(channel.mode);
-    if (stripped.changed) {
-      notes.push({
-        row: index,
-        column: 'Mode',
-        field: 'mode',
-        code: 'value-changed',
-        from: channel.mode,
-        to: stripped.text,
-      });
-    }
-    const spelled = formatCsvMode(stripped.text);
-    modeCell = spelled.text;
-    if (!spelled.known) {
-      notes.push({
-        row: index,
-        column: 'Mode',
-        field: 'mode',
-        code: 'value-changed',
-        from: channel.mode,
-        to: spelled.text,
-      });
-    }
+  const spelled = formatCsvMode(channel.mode ?? '');
+  const moded = textCell(index, 'Mode', 'mode', spelled.text);
+  const modeCell = moded.cell;
+  if (moded.note) {
+    notes.push(moded.note);
+  } else if (modeCell !== '' && !spelled.known) {
+    notes.push({
+      row: index,
+      column: 'Mode',
+      field: 'mode',
+      code: 'value-changed',
+      from: channel.mode ?? null,
+      to: modeCell,
+    });
   }
 
   const cells = [

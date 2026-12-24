@@ -142,7 +142,7 @@ export function stripControlChars(text: string): { text: string; changed: boolea
 /**
  * Make a text cell inert for spreadsheet formula evaluation by prefixing a
  * single quote when it starts with `=`, `+`, `-` or `@`. CHIRP's own `+`/`-`
- * duplex values never pass through here: only Name and Comment do.
+ * duplex values never pass through here: only Name, Comment and Mode do.
  */
 export function guardFormulaCell(text: string): { text: string; changed: boolean } {
   if (/^[=+\-@]/.test(text)) return { text: `'${text}`, changed: true };

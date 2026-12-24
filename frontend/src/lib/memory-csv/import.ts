@@ -296,7 +296,6 @@ function parseRow(
     if (Math.abs(offsetHz) > MAX_MEMORY_CSV_OFFSET_HZ) {
       return fail({ code: 'out-of-range', column: access.display('offsetHz'), value: rawOffset });
     }
-    if (offsetHz === 0) offsetHz = null;
   } else if (rawOffset !== '') {
     const offset = parseMhzToHz(rawOffset, MAX_MEMORY_CSV_OFFSET_HZ);
     if (!offset.ok) {
@@ -429,7 +428,7 @@ function parseRow(
 
   // The documentation enumerates no accepted Mode list, so a mode without a
   // RigPlane spelling of its own passes through; the length is still bounded.
-  const rawMode = access.cell(cells, 'mode').trim();
+  const rawMode = unguardFormulaCell(access.cell(cells, 'mode').trim());
   if (rawMode.length > MAX_MEMORY_CSV_NAME_LENGTH) {
     return fail({ code: 'too-long', column: access.display('mode'), value: rawMode.slice(0, MAX_MEMORY_CSV_NAME_LENGTH) });
   }
