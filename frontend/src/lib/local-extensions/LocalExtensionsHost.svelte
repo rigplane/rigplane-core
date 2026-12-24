@@ -315,8 +315,9 @@
     }
   }
 
-  // The buttons can appear or shift after a panel opened (capabilities load
-  // later), so check again on DOM changes until no panel awaits its place.
+  // The buttons can appear, shift or be scrolled into view after a panel
+  // opened, so check again on DOM changes and scrolls until no panel awaits
+  // its place.
   const awaitingFirstOpen = $derived(renderedExtensions.some(({ id }) => awaitsFirstOpenPlace(id)));
   $effect(() => {
     if (!hostElement || !awaitingFirstOpen) {
@@ -327,8 +328,10 @@
     schedule();
     const observer = new MutationObserver(schedule);
     observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('scroll', schedule, { capture: true, passive: true });
     return () => {
       observer.disconnect();
+      document.removeEventListener('scroll', schedule, { capture: true });
       if (firstOpenCheck !== undefined) cancelAnimationFrame(firstOpenCheck);
       firstOpenCheck = undefined;
     };
