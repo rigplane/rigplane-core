@@ -1101,6 +1101,7 @@ async def _wait_rf(web: WebServer, expected: RfState, deadline_s: float) -> None
 async def _wait_released(
     composition: ManagedTxComposition,
     detail: Callable[[], str] | None = None,
+    grace_s: float = _RELEASE_DEBT_GRACE_S,
 ) -> None:
     """Wait until Core holds and owes no TX (see _RELEASE_DEBT_GRACE_S).
 
@@ -1108,7 +1109,7 @@ async def _wait_released(
     (MOR-5596): the simulator's PTT state, the OFF writes that reached
     the wire, the readback seen and the clients still attached.
     """
-    end = time.monotonic() + _RELEASE_DEBT_GRACE_S
+    end = time.monotonic() + grace_s
     while True:
         state = (await composition.authority.snapshot()).state
         if state.intent.kind is ManagedTxIntentKind.RX and not state.release_required:
