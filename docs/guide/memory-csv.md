@@ -1,0 +1,49 @@
+# Memory channels as CSV
+
+The Memory window saves the channels it shows as a CSV file and reads a CSV file
+into its **In RigPlane** list. The file uses the generic CSV layout that CHIRP
+opens. Import never writes into a radio.
+
+## Export
+
+The file holds the channels shown at that moment: the chosen place, group and
+search apply. The window names everything the file cannot carry before you save.
+
+| Column | From the channel |
+|--------|------------------|
+| `Location` | Channel number |
+| `Name` | Name; one that starts with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula |
+| `Frequency` | Receive frequency, MHz |
+| `Duplex` | Blank, `+`, `-` or `split` |
+| `Offset` | Shift in MHz; with `split`, the transmit frequency itself |
+| `Tone` | Blank, `Tone`, `TSQL` or `DTCS` |
+| `rToneFreq`, `cToneFreq` | Transmit tone and tone squelch, Hz |
+| `DtcsCode`, `DtcsPolarity` | DTCS code; `NN`, `NR`, `RN` or `RR`, transmit first |
+| `Mode` | Mode; `CW-R`, `RTTY-R`, `FM-N`, `AM-N` and `C4FM-DN` are written `CWR`, `RTTYR`, `NFM`, `NAM` and `DN` |
+| `Comment` | The radio's own group and channel, when it has groups |
+
+`RxDtcsCode`, `CrossMode`, `TStep`, `Skip`, `Power`, `URCALL`, `RPT1CALL`,
+`RPT2CALL` and `DVCODE` are always blank.
+
+- The filter, the data mode mark, and the transmit mode and tone of a split
+  channel have no column.
+- When two groups hold the same channel number, the channels are numbered from 1.
+- The FTX-1 does not report the shift size or the tone frequency of a channel.
+  Those cells stay blank.
+
+## Import
+
+1. Open **In RigPlane** and press **Import…**.
+2. Choose a UTF-8 CSV file. The separator may be a comma, a semicolon or a tab.
+   If the layout is not known, choose what each column holds. RigPlane remembers
+   the choice for files with the same column names.
+3. Check the preview and press **Import**.
+
+The list keeps the number, name, frequency and mode. The preview names every
+other column that holds values.
+
+- One line with an error stops the import. The preview lists every such line.
+- An entry already in the list is never replaced. A channel whose number is
+  taken gets the lowest free one.
+- The list holds 99 channels. If the file has more, choose which to import.
+- A file may have up to 1,000 channels and 2 MB. Control characters are refused.
