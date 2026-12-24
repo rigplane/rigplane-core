@@ -103,22 +103,23 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  pttOn(): void {
+  pttOn(): boolean {
     if (this.#hasOwnLatch()) {
       this.#stopPress = true;
       void this.forceOff();
-      return;
+      return true;
     }
     this.#stopPress = false;
     if (this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable()) {
       this.#refuseLocalStart();
-      return;
+      return false;
     }
     const generation = ++this.#generation;
     this.#flow = 'ptt';
     this.#pttAttempted = false;
     this.#onCycle = { pending: true };
     void this.#sendPttOn(generation);
+    return true;
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {

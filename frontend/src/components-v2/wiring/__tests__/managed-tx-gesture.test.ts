@@ -50,6 +50,52 @@ describe('managed PTT gesture remote latch permission', () => {
     expect(f.commands.pttOff).toHaveBeenCalledTimes(2);
     f.gesture.destroy();
   });
+  it('a normal double tap still latches', () => {
+    const f = fixture();
+    f.commands.pttOn.mockReturnValue(true);
+    f.gesture.down(); f.gesture.up(); f.gesture.down(); f.gesture.up(); f.flush();
+    expect(f.commands.transmitOn).toHaveBeenCalledOnce();
+    expect(f.commands.pttOff).not.toHaveBeenCalled();
+    f.gesture.destroy();
+  });
+
+  it('a refused press alone sends no pttOff and opens no window', () => {
+    const f = fixture();
+    f.commands.pttOn.mockReturnValue(false);
+    f.gesture.down(); f.gesture.up();
+    expect(f.deps.schedule).not.toHaveBeenCalled();
+    expect(f.commands.pttOff).not.toHaveBeenCalled();
+    f.gesture.destroy();
+  });
+
+  it('refused tap followed within 300 ms by an accepted tap sends pttOn, pttOn, pttOff and never transmitOn', () => {
+    const order: string[] = [];
+    let pending: (() => void) | null = null;
+    let calls = 0;
+    const commands = {
+      pttOn: vi.fn(() => { order.push('pttOn'); return ++calls > 1; }),
+      pttOff: vi.fn(() => { order.push('pttOff'); }),
+      transmitOn: vi.fn(() => { order.push('transmitOn'); }),
+      forceOff: vi.fn(() => { order.push('forceOff'); }),
+    };
+    const gesture = createManagedTxGesture(
+      { latched: () => false, transmitAvailable: () => true, latchAllowed: () => true },
+      commands,
+      {
+        schedule: vi.fn((callback: () => void) => { pending = callback; return callback; }),
+        cancel: vi.fn(() => { pending = null; }),
+      },
+    );
+    gesture.down(); gesture.up();
+    gesture.down(); gesture.up();
+    expect(order).toEqual(['pttOn', 'pttOn']);
+    const flush = pending as (() => void) | null;
+    pending = null;
+    flush?.();
+    expect(order).toEqual(['pttOn', 'pttOn', 'pttOff']);
+    expect(commands.transmitOn).not.toHaveBeenCalled();
+    gesture.destroy();
+  });
 });
 
 describe('managed PTT gesture release cause (MOR-3753)', () => {

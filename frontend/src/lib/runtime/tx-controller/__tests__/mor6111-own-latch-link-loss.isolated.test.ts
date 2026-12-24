@@ -8,6 +8,7 @@
  * shared `MockWebSocket` fake) and the microphone (`tx-adapter`).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createManagedTxGesture } from '../../../components-v2/wiring/managed-tx-gesture';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 
 const h = vi.hoisted(() => ({
@@ -322,6 +323,49 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     expect(notes).toEqual([]);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle', intent: null });
 
+    host.dispose();
+    offNotes();
+    wsClient.disconnect();
+    await settle();
+  });
+
+  it('6. refused first tap on link loss does not open double-tap window when link returns within 300 ms', async () => {
+    const { wsClient, connection, host, facade, socket, notes, offNotes } = await setup();
+    const release: { run: (() => void) | null } = { run: null };
+    const gesture = createManagedTxGesture(
+      {
+        latched: () => { const s = facade.snapshot(); return s.fresh && s.intent === 'latched'; },
+        transmitAvailable: () => facade.snapshot().fresh,
+      },
+      facade,
+      {
+        schedule: (cb) => { release.run = cb; return cb; },
+        cancel: () => { release.run = null; },
+      },
+    );
+
+    connection.setRadioReady(false);
+    gesture.down();
+    gesture.up();
+    await settle();
+    expect(sentOps).toEqual([]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+
+    connection.setRadioReady(true);
+    await vi.waitFor(() => expect(facade.snapshot().fresh).toBe(true));
+    gesture.down();
+    await vi.waitFor(() => expect(sentOps).toEqual(['ptt_on']));
+    replyOk(socket, 'ptt_on');
+    gesture.up();
+    expect(release.run).not.toBeNull();
+    release.run?.();
+    await vi.waitFor(() => expect(sentOps).toEqual(['ptt_on', 'ptt_off']));
+    replyOk(socket, 'ptt_off');
+    await settle();
+
+    expect(sentOps).toEqual(['ptt_on', 'ptt_off']);
+
+    gesture.destroy();
     host.dispose();
     offNotes();
     wsClient.disconnect();
