@@ -131,8 +131,10 @@ class _LanAudio:
     def __init__(self, sim: MockIcomRadio, tmp_path: Path, *, deaf: bool) -> None:
         self._sim = sim
         self._deaf = deaf  # the radio streams on, without what it should hear
-        # Whether the client holds all RX audio sent so far; set by ``_rig``.
+        # Set by ``_rig``: whether the client holds all RX audio sent so far,
+        # and Core's playout buffer of the running stream.
         self.caught_up: Callable[[], bool] = lambda: True
+        self.playout: Callable[[], Any] = lambda: None
         self._wav = tmp_path / "rx.wav"
         self._set_source(b"\x00\x00", 48_000)  # a quiet band, not the byte ramp
 
@@ -149,12 +151,15 @@ class _LanAudio:
 
     async def play_rx(self, pcm: bytes, rate: int) -> None:
         self._set_source(bytes(len(pcm)) if self._deaf else pcm, rate)
-        # The simulator skips RX bursts and Core's playout drops late ones when
-        # a busy host stalls the loop. On a virtual clock a stall costs no time,
-        # and the clock waits for the real sockets before each next burst.
+        # The simulator skips RX bursts and Core's playout skips frames when a
+        # busy host stalls the loop. On a virtual clock a stall costs no time.
+        # The playout took the loop's real clock when the stream started, so it
+        # is given this one too: its timers and its deadlines must agree.
         loop = asyncio.get_running_loop()
         clock = VirtualClock(start=loop.time())
         clock.install(loop)
+        playout = self.playout()
+        real_clock, playout.clock = playout.clock, clock
         try:
             for _ in range(len(_frames(pcm, rate)) + _PLAYOUT_TAIL_FRAMES):
                 await clock.elapse(_FRAME_MS / 1000)
@@ -164,6 +169,7 @@ class _LanAudio:
                     description="the client to receive the RX audio sent so far",
                 )
         finally:
+            playout.clock = real_clock
             clock.uninstall(loop)
 
     def on_air(self) -> bytes:
@@ -428,6 +434,7 @@ async def _rig(
             await client.open()
             if isinstance(audio, _LanAudio):
                 audio.caught_up = _lan_caught_up(backend.radio, stack, client)
+                audio.playout = lambda: stack.radio._audio_stream._jitter_buffer  # noqa: SLF001
             readers = [
                 asyncio.create_task(client.listen()),
                 asyncio.create_task(client.read_control()),
