@@ -238,7 +238,7 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
 
   it('explains its rows and the reset with tooltips, not paragraphs (MOR-6159)', () => {
     const { target, component } = setup();
-    const catalog = enUS as Record<string, string>;
+    const catalog = enUS as unknown as Record<string, string>;
     for (const [testid, key] of [
       ['workspace-layout-select', 'layoutHint'], ['workspace-language-select', 'designLanguageHint'],
       ['workspace-theme-select', 'themeHint'], ['workspace-reset-button', 'resetHint'],
