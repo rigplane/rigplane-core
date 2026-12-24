@@ -1,5 +1,5 @@
 /**
- * Edit, undo and clear of one "In RigPlane" channel (MOR-6204), answering
+ * Edit and undo of one "In RigPlane" channel (MOR-6204), answering
  * like the radio's `memory_change`, so the same Edit channel dialog serves
  * both places. The list stays with its one owner, `memory-channels.ts`;
  * nothing here is ever sent to the radio.
@@ -38,17 +38,14 @@ export function localChangeSender(onStored: (channels: Map<number, MemoryEntry>)
   const kept = new Map<string, MemoryEntry>();
   const keptKey = (channel: number, revision: string): string => `${channel}|${revision}`;
 
-  function next(request: MemoryChangeRequest, now: MemoryEntry | undefined): MemoryEntry | null | 'refused' {
-    switch (request.action) {
-      case 'clear': return null;
-      case 'edit': {
-        if (now === undefined) return 'refused';
-        const { name, frequencyHz, mode } = request.edit;
-        return { ...now, name: name ?? now.name, freq: frequencyHz ?? now.freq, mode: mode ?? now.mode };
-      }
-      case 'restore': return kept.get(keptKey(request.channel, request.revision)) ?? 'refused';
-      case 'copy': return 'refused'; // the local list has no numbers to arrange
+  /** Null: not possible here. Deleting stays with the window's own Delete. */
+  function next(request: MemoryChangeRequest, now: MemoryEntry): MemoryEntry | null {
+    if (request.action === 'edit') {
+      const { name, frequencyHz, mode } = request.edit;
+      return { ...now, name: name ?? now.name, freq: frequencyHz ?? now.freq, mode: mode ?? now.mode };
     }
+    if (request.action === 'restore') return kept.get(keptKey(request.channel, request.revision)) ?? null;
+    return null;
   }
 
   return async (request) => {
@@ -59,23 +56,24 @@ export function localChangeSender(onStored: (channels: Map<number, MemoryEntry>)
     const now = channels.get(request.channel);
     const before = localRevision(now);
     if (before !== request.expected) return answer({ outcome: 'changed', reason: 'slot_changed', revision: before });
-    const wanted = next(request, now);
-    if (wanted === 'refused') return answer({ outcome: 'refused', reason: 'not_storable', revision: before });
+    // A number without a usable channel is never written: it can hold a damaged
+    // entry, which the list keeps as it is.
+    const wanted = now === undefined ? null : next(request, now);
+    if (now === undefined || wanted === null) return answer({ outcome: 'refused', reason: 'not_storable', revision: before });
 
-    if (wanted === null) channels.delete(request.channel);
-    else channels.set(request.channel, wanted);
+    channels.set(request.channel, wanted);
     persistMemoryChannels(channels);
     const stored = loadMemoryChannels();
     const after = stored.get(request.channel);
-    if (localRevision(after) !== localRevision(wanted ?? undefined)) {
+    if (localRevision(after) !== localRevision(wanted)) {
       return answer({ outcome: 'refused', reason: 'not_saved', revision: localRevision(after) });
     }
-    if (now !== undefined) kept.set(keptKey(request.channel, before), now);
+    kept.set(keptKey(request.channel, before), now);
     onStored(stored);
     return answer({
-      entry: after === undefined ? null : localEntryDto(request.channel, after),
-      revision: localRevision(after),
-      keptRevision: now === undefined ? null : before,
+      entry: localEntryDto(request.channel, wanted),
+      revision: localRevision(wanted),
+      keptRevision: before,
     });
   };
 }
