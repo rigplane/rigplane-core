@@ -23,7 +23,8 @@
 
   let {
     showTxIndication = true,
-  }: { showTxIndication?: boolean } = $props();
+    isMobile = false,
+  }: { showTxIndication?: boolean; isMobile?: boolean } = $props();
 
   // The App-owned TX controller (MOR-1008/MOR-982) is the ONLY legitimate
   // source for this lamp. Radio-state PTT is a command/readback echo that can
@@ -90,8 +91,12 @@
     runtime.radioHealth?.likelyCause === 'radio_not_connected'
       && (runtime.radioPowerOn !== true || serialDiagnostic !== null),
   );
+  // MOR-5777: power and health keep their last values after the user's own
+  // Disconnect, so the overlay has to follow that itself. A dropped link that
+  // the page is still reopening keeps the overlay.
+  let userDisconnected = $derived(!runtime.connectionWs && runtime.system.clientConnected === false);
   let overlayVisible = $derived(
-    runtime.radioPowerOn === false || radioNotAnswering || radioNotConnected,
+    !userDisconnected && (runtime.radioPowerOn === false || radioNotAnswering || radioNotConnected),
   );
   let overlayLabel = $derived(
     radioNotConnected
@@ -238,6 +243,15 @@
           </button>
         {:else if !radioNotConnected}
           <span class="power-off-hint">{t('core.overlay.poweredOff.noRemotePowerOn')}</span>
+        {/if}
+        {#if isMobile && runtime.connectionWs}
+          <!-- The phone has no top bar, so its Disconnect is here. -->
+          <button
+            type="button" class="disconnect-btn" title={t('core.statusbar.connection.toggleActive')}
+            onclick={() => getHostUi()?.disconnect()}
+          >
+            {t('core.statusbar.connection.actionDisconnect')}
+          </button>
         {/if}
       </div>
     </div>
@@ -391,7 +405,8 @@
     color: var(--v2-text-primary, #fff);
   }
 
-  .power-on-btn {
+  .power-on-btn,
+  .disconnect-btn {
     margin-top: 8px;
     padding: 10px 24px;
     font-family: var(--font-mono, 'Roboto Mono', monospace);
@@ -409,6 +424,12 @@
   .power-on-btn:hover {
     background: rgba(40, 160, 40, 0.4);
     border-color: rgba(40, 160, 40, 0.8);
+  }
+
+  .disconnect-btn {
+    color: var(--v2-text-primary, #fff);
+    background: var(--v2-bg-input, #1a1a2e);
+    border-color: var(--v2-border, #2a2a3e);
   }
 
   .power-off-hint {

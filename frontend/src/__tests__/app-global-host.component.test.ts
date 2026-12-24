@@ -25,6 +25,7 @@ const h = vi.hoisted(() => ({
   radioHealth: null as { radioLink: string; likelyCause?: string; lastError?: string } | null,
   session: null as { busy: boolean; retryInSeconds: number | null } | null,
   wsConnected: true,
+  clientConnected: true,
   locale: 'en-US',
   powerOnCommand: true,
   ptt: false,
@@ -51,7 +52,7 @@ vi.mock('$lib/runtime', async () => {
     get caps() { subscribe(); return { tx: true, capabilities: ['tx'], powerOnCommand: h.powerOnCommand }; },
     get radioPowerOn() { subscribe(); return h.radioPowerOn; },
     get radioHealth() { subscribe(); return h.radioHealth; },
-    get system() { return { powerOn: h.powerOn }; },
+    get system() { return { powerOn: h.powerOn, clientConnected: h.clientConnected }; },
     // MOR-1312 slice 12B (rebase fix): `SemanticRadioSurfaces`'s scope-display
     // snapshot (the FIFTH adapter argument) reads these two directly; this
     // fixture declares no scope capability.
@@ -165,12 +166,12 @@ function emitTx(next: ManagedAppTxServerSnapshot): void {
   flushSync();
 }
 
-function mountAt(component: typeof App | typeof AppGlobalHost) {
+function mountAt(component: typeof App | typeof AppGlobalHost, props: { isMobile?: boolean } = {}) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   // App carries an optional remote-teardown prop (MOR-4712 C1); both
   // components mount prop-less here, so the empty props object is explicit.
-  const instance = mount(component, { target, props: {} });
+  const instance = mount(component, { target, props });
   flushSync();
   return instance;
 }
@@ -187,6 +188,7 @@ const powerEl = () => document.querySelector<HTMLElement>('[data-testid="global-
   h.radioHealth = null;
   h.session = null;
   h.wsConnected = true;
+  h.clientConnected = true;
   h.locale = 'en-US';
   h.powerOnCommand = true;
   h.ptt = false;
@@ -368,6 +370,78 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     h.notifyRuntime();
     flushSync();
     expect(powerEl()).toBeNull();
+    unmount(instance);
+  });
+
+  // MOR-5777: the overlay covers the phone's whole page and the phone has no
+  // top bar, so every variant of it offers the existing disconnect action.
+  const SWITCHED_OFF = [
+    ['powered-off', false, null, true],
+    ['not-answering', true, { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' }, true],
+    ['not-connected', null, { radioLink: 'reconnecting', likelyCause: 'radio_not_connected' }, false],
+  ] as const;
+  const disconnectEl = () => powerEl()?.querySelector<HTMLButtonElement>('.disconnect-btn') ?? null;
+
+  it.each(SWITCHED_OFF)('the phone can disconnect from the %s screen', (state, power, health, powerOnShown) => {
+    h.radioPowerOn = power;
+    h.radioHealth = health;
+    const instance = mountAt(AppGlobalHost, { isMobile: true });
+    const disconnect = vi.fn(() => true);
+    const setRadioPower = vi.fn(() => true);
+    const release = bindHostUi({ connect: () => false, disconnect, setRadioPower, openRadioControls: () => false });
+    try {
+      expect(powerEl()?.getAttribute('data-state')).toBe(state);
+      expect(disconnectEl()?.textContent?.trim()).toBe('core.statusbar.connection.actionDisconnect');
+      const powerOn = powerEl()?.querySelector('.power-on-btn') ?? null;
+      expect(powerOn !== null).toBe(powerOnShown);
+      if (powerOn) expect(powerOn.nextElementSibling).toBe(disconnectEl());
+
+      disconnectEl()!.click();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(setRadioPower).not.toHaveBeenCalled();
+      expect(txHarness.trace()).toEqual([]);
+
+      // The page's own link is closed; the last power and health values stay.
+      h.clientConnected = false;
+      h.wsConnected = false;
+      h.notifyRuntime();
+      flushSync();
+      expect(powerEl()).toBeNull();
+    } finally {
+      release();
+      unmount(instance);
+    }
+  });
+
+  it.each(SWITCHED_OFF)('the computer keeps Disconnect in its top bar only: %s', (state, power, health) => {
+    h.radioPowerOn = power;
+    h.radioHealth = health;
+    const instance = mountAt(AppGlobalHost);
+    expect(powerEl()?.getAttribute('data-state')).toBe(state);
+    expect(disconnectEl()).toBeNull();
+    unmount(instance);
+  });
+
+  it('a dropped link keeps the switched-off screen, without a Disconnect that could do nothing', () => {
+    h.radioPowerOn = false;
+    h.wsConnected = false;
+    const instance = mountAt(AppGlobalHost, { isMobile: true });
+    expect(powerEl()).not.toBeNull();
+    expect(disconnectEl()).toBeNull();
+    unmount(instance);
+  });
+
+  it('App gives the switched-off screen its phone/computer switch', async () => {
+    h.radioPowerOn = false;
+    const instance = mountAt(App);
+    await settle();
+    flushSync();
+    expect(powerEl()).not.toBeNull();
+    expect(disconnectEl()).toBeNull();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    window.dispatchEvent(new Event('resize'));
+    flushSync();
+    expect(disconnectEl()).not.toBeNull();
     unmount(instance);
   });
 

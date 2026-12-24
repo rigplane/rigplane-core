@@ -54,12 +54,28 @@ for (const view of VIEWS) {
       if (view.name === 'computer') {
         await expect(page.getByTestId('radio-reason')).toBeVisible();
       }
+      // The top bar stays usable on the computer; the phone has none.
+      const disconnect = overlay.getByRole('button', { name: 'Disconnect' });
+      await expect(disconnect).toHaveCount(view.name === 'computer' ? 0 : 1);
       await snap('2-switched-off');
 
       await rm(seam);
       await expect(overlay).toHaveCount(0);
       await expect(page.getByTestId('radio-reason')).toHaveCount(0);
       await snap('3-on-again');
+
+      if (view.name !== 'computer') {
+        await writeFile(seam, 'refuse');
+        await expect(overlay).toBeVisible();
+        await disconnect.click();
+        await page.getByTestId('confirm-dialog-confirm').click();
+        await expect(overlay).toHaveCount(0);
+        await snap('4-disconnected');
+        // The radio is still switched off: only the page left. Opening the
+        // page again connects it again.
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await expect(overlay).toBeVisible();
+      }
     } finally {
       await server?.kill();
       await rm(dir, { recursive: true, force: true });
