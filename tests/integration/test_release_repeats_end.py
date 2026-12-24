@@ -28,6 +28,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame  # noqa: E402
+from rigplane.runtime.managed_tx_authority import (  # noqa: E402
+    RELEASE_CONFIRM_BOUND_S,
+    RETRY_DELAY_S,
+)
 from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 from test_lost_reply_after_session_drop import (  # noqa: E402, F401
@@ -58,6 +62,12 @@ pytestmark = [
     pytest.mark.mock_integration,
     pytest.mark.realtime(reason="real UDP simulator, real release timing"),
 ]
+
+# A release that no readback can confirm ends by the give-up, which the
+# confirmed-release grace is too short for: one repeat, a whole bound from it,
+# and a repeat that sees a newer reading (about 7 s), one repeat more when the
+# count starts late (MOR-6189).
+_GIVE_UP_GRACE_S = RELEASE_CONFIRM_BOUND_S + 5 * RETRY_DELAY_S
 
 _PTT_GET = b"\x00"
 _PTT_OFF = b"\x00\x00"
@@ -134,7 +144,7 @@ async def test_repeats_end_and_the_operators_transmission_is_not_cut(
         await await_until(lost.is_set, timeout=_GATE_TIMEOUT_S)
         await _unkey(client)
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
-        await _wait_released(stack.composition)
+        await _wait_released(stack.composition, grace_s=_GIVE_UP_GRACE_S)
         state = (await stack.composition.authority.snapshot()).state
         assert state.notice == "release_unconfirmed"
         assert state.last_error is None
