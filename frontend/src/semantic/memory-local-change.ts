@@ -42,7 +42,7 @@ export function localChangeSender(onStored: (channels: Map<number, MemoryEntry>)
   function next(request: MemoryChangeRequest, now: MemoryEntry): MemoryEntry | null {
     if (request.action === 'edit') {
       const { name, frequencyHz, mode } = request.edit;
-      return { ...now, name: name ?? now.name, freq: frequencyHz ?? now.freq, mode: mode ?? now.mode };
+      return { ...now, name: name?.trim() ?? now.name, freq: frequencyHz ?? now.freq, mode: mode ?? now.mode };
     }
     if (request.action === 'restore') return kept.get(keptKey(request.channel, request.revision)) ?? null;
     return null;
@@ -56,6 +56,10 @@ export function localChangeSender(onStored: (channels: Map<number, MemoryEntry>)
     const now = channels.get(request.channel);
     const before = localRevision(now);
     if (before !== request.expected) return answer({ outcome: 'changed', reason: 'slot_changed', revision: before });
+    // The rule the rename dialog had: a local channel is never left unnamed.
+    if (request.action === 'edit' && request.edit.name?.trim() === '') {
+      return answer({ outcome: 'refused', reason: 'name_required', revision: before });
+    }
     // A number without a usable channel is never written: it can hold a damaged
     // entry, which the list keeps as it is.
     const wanted = now === undefined ? null : next(request, now);

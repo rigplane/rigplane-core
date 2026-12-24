@@ -12,6 +12,7 @@ const REASON_KEYS: Readonly<Record<string, string>> = {
   slot_changed: 'core.memory.change.slotChanged',
   unreadable: 'core.memory.change.unreadable',
   not_storable: 'core.memory.change.notStorable',
+  name_required: 'core.memory.change.nameRequired',
   not_saved: 'core.memory.change.notSaved',
   radio_refused: 'core.memory.change.radioRefused',
 };
