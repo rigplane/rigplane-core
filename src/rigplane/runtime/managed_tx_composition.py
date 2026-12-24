@@ -734,7 +734,8 @@ class ManagedTxComposition:
                 await self._retire_once(event)
 
             if not self.startup_settled:
-                await self._submit_automatic_release()
+                # Unknown counts as ours: the shutdown below then releases, once.
+                self._abort_fence.unrecorded_tx = True
             result = await self._authority.shutdown(
                 retire_provider=retire, termination=termination
             )
