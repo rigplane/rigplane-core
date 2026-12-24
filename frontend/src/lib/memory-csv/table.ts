@@ -4,9 +4,12 @@
  * Everything here is pure string work; CHIRP semantics live in the callers.
  */
 
+import { parseDecimal } from '../decimal-input';
+
 export type MemoryCsvDelimiter = ',' | ';' | '\t';
 
-const DELIMITERS: readonly MemoryCsvDelimiter[] = [',', ';', '\t'];
+/** In the order a tie is decided: a decimal comma can equal the real separators in number. */
+const DELIMITERS: readonly MemoryCsvDelimiter[] = [';', '\t', ','];
 
 export interface MemoryCsvParsedRow {
   cells: string[];
@@ -90,7 +93,7 @@ export function parseCsvRows(text: string, delimiter: string): MemoryCsvParse {
 
 /**
  * Pick the delimiter for one line: the candidate with the most occurrences
- * outside double quotes. Ties prefer `,`, then `;`, then tab. Null when the
+ * outside double quotes. Ties prefer `;`, then tab, then `,`. Null when the
  * line holds none of them.
  */
 export function detectDelimiter(line: string): MemoryCsvDelimiter | null {
@@ -158,31 +161,23 @@ export type DecimalParse =
   | { ok: true; value: number }
   | { ok: false; reason: 'bad-format' | 'out-of-range' };
 
+function inRange(value: number | null, min: number, max: number): DecimalParse {
+  if (value === null) return { ok: false, reason: 'bad-format' };
+  return value < min || value > max ? { ok: false, reason: 'out-of-range' } : { ok: true, value };
+}
+
 /**
  * Parse a MHz decimal with up to 6 fraction digits into an exact integer Hz.
- * Floating point is never involved: the fraction is padded to six digits.
+ * Zero is representable; callers decide whether it is valid (a zero offset
+ * normalises to null, a zero frequency is out of range).
  */
-export function parseMhzToHz(raw: string, maxHz: number): DecimalParse {
-  const match = raw.match(/^(\d+)(?:\.(\d{1,6}))?$/);
-  if (!match) return { ok: false, reason: 'bad-format' };
-  const whole = Number(match[1]);
-  const fraction = Number((match[2] ?? '').padEnd(6, '0'));
-  const hz = whole * 1_000_000 + fraction;
-  // Zero is representable here; callers decide whether it is valid (a zero
-  // offset normalises to null, a zero frequency is out of range).
-  if (!Number.isSafeInteger(hz) || hz < 0 || hz > maxHz) return { ok: false, reason: 'out-of-range' };
-  return { ok: true, value: hz };
+export function parseMhzToHz(raw: string, maxHz: number, decimalComma: boolean): DecimalParse {
+  return inRange(parseDecimal(raw, 6, decimalComma), 0, maxHz);
 }
 
 /** Parse a tone decimal with up to 2 fraction digits into exact centi-Hz. */
-export function parseToneToCentiHz(raw: string, min: number, max: number): DecimalParse {
-  const match = raw.match(/^(\d+)(?:\.(\d{1,2}))?$/);
-  if (!match) return { ok: false, reason: 'bad-format' };
-  const centiHz = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
-  if (!Number.isSafeInteger(centiHz) || centiHz < min || centiHz > max) {
-    return { ok: false, reason: 'out-of-range' };
-  }
-  return { ok: true, value: centiHz };
+export function parseToneToCentiHz(raw: string, min: number, max: number, decimalComma: boolean): DecimalParse {
+  return inRange(parseDecimal(raw, 2, decimalComma), min, max);
 }
 
 /** Format integer Hz as MHz with exactly 6 decimals, without float error. */

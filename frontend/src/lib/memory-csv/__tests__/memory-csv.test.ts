@@ -298,6 +298,32 @@ describe('importMemoryCsv', () => {
     expect(importMemoryCsv(text).fileError).toEqual({ code: 'unknown-layout', value: 'Location' });
   });
 
+  it('reads a decimal comma in frequency, offset and tone when the comma is not the separator', () => {
+    const text = [
+      'Location;Name;Frequency;Duplex;Offset;Tone;rToneFreq;cToneFreq;Mode',
+      '1;Alpha;145,500;-;0,600;Tone;88,5;91,5;FM',
+      '2;Beta;145.600;split;146,2;;;;FM',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.rows.map((row) => row.error)).toEqual([null, null]);
+    expect(result.channels[0]).toMatchObject({
+      frequencyHz: 145_500_000, offsetHz: 600_000, toneCentiHz: 8_850, tsqlCentiHz: 9_150,
+    });
+    expect(result.channels[1]).toMatchObject({ frequencyHz: 145_600_000, split: true, offsetHz: 600_000 });
+    expect(importMemoryCsv('Location\tFrequency\n1\t7,1').channels[0]?.frequencyHz).toBe(7_100_000);
+  });
+
+  it('refuses more than one decimal separator, and a comma where the comma is the separator', () => {
+    const errors = (text: string) => importMemoryCsv(text).rows.map((row) => row.error?.code);
+    expect(errors('Location;Frequency\n1;1.145,5\n2;145,5,0')).toEqual(['bad-format', 'bad-format']);
+    expect(errors('Location,Frequency\n1,"145,5"')).toEqual(['bad-format']);
+  });
+
+  it('splits a semicolon file without a header when a decimal comma ties with the separator', () => {
+    const result = importMemoryCsv('Alpha;145,500', { mapping: { 0: 'name', 1: 'frequencyHz' }, hasHeader: false });
+    expect(result.channels[0]).toMatchObject({ name: 'Alpha', frequencyHz: 145_500_000 });
+  });
+
   it('reads an unknown layout through an explicit column mapping', () => {
     const text = 'Nr;Bezeichnung;QRG\n2;Testville RPT;145.600000\n';
     const result = importMemoryCsv(text, { mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz' } });
