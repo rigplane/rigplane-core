@@ -71,6 +71,12 @@
   let entryUnavailableReason = $derived(frequencyEntryUnavailableReason ?? (!boundsKnown
     ? t('core.band.entry.reason.boundsUnknown')
     : !receiverKnown ? t('core.band.entry.reason.receiverUnconfirmed') : undefined));
+  // MOR-6382: a rejected draft stays in the field (only a commit or Cancel
+  // clears it), so the reason it parses to nothing renders next to it —
+  // a grey Set never stands unexplained. 'rejected' implies known bounds,
+  // so the range text it names is never empty here.
+  let entryRejectedReason = $derived(entryValidation === 'rejected'
+    ? t('core.band.entry.reason.rejected', { range: entryRangeText }) : undefined);
 
   $effect(() => {
     const present = band !== undefined;
@@ -134,6 +140,7 @@
       submitAvailable: entryReady,
       hint: entryHint, rangeText: entryRangeText,
       ...(entryUnavailableReason === undefined ? {} : { unavailableReason: entryUnavailableReason }),
+      ...(entryRejectedReason === undefined ? {} : { rejectedReason: entryRejectedReason }),
     },
     setDraft: (raw) => { if (entryIsAvailable()) entryText = raw; },
     submit: commitFrequency,
@@ -156,7 +163,12 @@
     const currentBand = view?.band;
     if (!entryIsAvailable() || currentBand?.tuneMinHz == null || currentBand.tuneMaxHz == null) return;
     const currentHz = interpretFrequencyEntry(entryText, currentBand.tuneMinHz, currentBand.tuneMaxHz);
-    if (currentHz !== null) onEnterFrequency?.(currentHz);
+    if (currentHz === null) return;
+    onEnterFrequency?.(currentHz);
+    // MOR-6382: a committed draft clears like Cancel, so the next open
+    // starts empty instead of appending to the old number. A rejected
+    // draft is kept — now with its reason — so it can be corrected.
+    entryText = '';
   }
 
   function cancelEntry(): void {
