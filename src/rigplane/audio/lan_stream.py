@@ -355,6 +355,8 @@ _RX_HEADROOM = 0.040
 # How long past its deadline a number the radio has not sent yet is covered
 # with silence before it is given up as lost (MOR-5193).
 _RX_LATE_GRACE = 0.040
+# The radio sends 20 ms blocks: a later fragment is early by its place in one.
+_RX_BLOCK = 0.020
 _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
@@ -525,7 +527,7 @@ class _RxPlayoutBuffer:
         """The delay that covers every excursion inside the calm window."""
         for arrived, ms in self._peaks.copy():
             if arrived > now - _RX_CALM_WINDOW:
-                return (ms + round(_RX_HEADROOM * 1000)) / 1000
+                return max(_RX_MIN_DELAY, (ms + round(_RX_HEADROOM * 1000)) / 1000)
         return _RX_MIN_DELAY
 
     def target(self, now: float) -> float:
@@ -543,6 +545,26 @@ class _RxPlayoutBuffer:
         # During a loss burst, stop extrapolating beyond the next window.
         elapsed = min(media_at - anchor, 2 * _RX_CADENCE_WINDOW)
         return media_at + phase + elapsed * self._source_rate_deficit
+
+    def _source_offset(self) -> float:
+        """How late even the quickest recent packet is; negative means early."""
+        samples = self._cadence_samples
+        if self._paced_source or len(samples) < _RX_CADENCE_MAX_SAMPLES:
+            return 0.0
+        return min(phase for _, phase in samples) - self._lag
+
+    def _absorb_source_offset(self) -> None:
+        """Move lateness shared by all recent packets from the delay to the clock.
+
+        The playout deadlines stay where they are (MOR-6520).
+        """
+        ms = round(min(self.delay - _RX_MIN_DELAY, self._source_offset()) * 1000)
+        if ms <= 0:
+            return
+        self.delay -= ms / 1000
+        self._media_at += ms / 1000
+        self._lag += ms / 1000
+        self._peaks = deque((at, peak - ms) for at, peak in self._peaks)
 
     def _track_cadence(self, now: float, arrival: float) -> None:
         media_at = self._media_at - self._lag
@@ -752,6 +774,7 @@ class _RxPlayoutBuffer:
             # Its old deadlines can expire media, but cannot measure cadence.
             if not (self._paced_source and self._resuming):
                 self._track_cadence(now, arrival)
+                self._absorb_source_offset()
                 source_at = self._source_time()
                 self._observe(
                     now,
@@ -914,9 +937,9 @@ class _RxPlayoutBuffer:
         if self._paced_source and self._source_rate_deficit > _CLOCK_EPSILON:
             return False  # The source deficit provides silence slots for decay.
         duration = datagram.duration
-        # Paced lag tracks the source clock. Only unpaced waits can be undone
-        # by consuming buffered media during calm playout.
-        repayable_lag = 0.0 if self._paced_source else self._lag
+        # Media that waits longer than the delay even in the latest packets can
+        # be consumed during calm playout.
+        repayable_lag = max(0.0, -self._source_offset() - _RX_BLOCK)
         needed = min(self.delay, self._needed(now))
         reduction = self.delay - needed + repayable_lag
         if reduction <= _CLOCK_EPSILON:
