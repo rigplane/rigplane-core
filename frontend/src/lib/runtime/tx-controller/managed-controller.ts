@@ -45,6 +45,9 @@ export class ManagedTxController {
   #generation = 0;
   #flow: 'idle' | 'ptt' | 'transmit' = 'idle';
   #pttAttempted = false;
+  #stopPress = false;
+  #latchStopUnconfirmed = false;
+  #latchGeneration: number | null = null;
   #onCycle: OnCycle = null;
   #onCycleSerial = 0;
   #audioPreparation: Promise<boolean> | null = null;
@@ -75,13 +78,18 @@ export class ManagedTxController {
     const revision = this.dependencies.snapshotRevision?.() ?? null;
     try { await this.dependencies.refresh(); } catch { this.dependencies.invalidate(); }
     this.#publish();
+    if (this.#state.fresh && this.#state.intent !== 'latched') this.#latchStopUnconfirmed = false;
     if (
       onCycle !== null && 'cycle' in onCycle && onCycle === this.#onCycle
       && this.#flow !== 'idle'
       && (revision === null || (this.dependencies.snapshotRevision?.() ?? revision) > revision)
     ) {
       const state = this.dependencies.snapshot();
-      if (state.fresh && state.intent === null) this.#cleanupSupersededOn();
+      if (state.fresh && state.intent === null) {
+        this.#cleanupSupersededOn();
+      } else if (state.fresh && this.#flow === 'transmit' && state.intent === 'momentary') {
+        this.#latchGeneration = null;
+      }
     }
   }
 
@@ -96,6 +104,12 @@ export class ManagedTxController {
   }
 
   pttOn(): void {
+    if (this.#hasOwnLatch()) {
+      this.#stopPress = true;
+      void this.forceOff();
+      return;
+    }
+    this.#stopPress = false;
     if (this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable()) {
       this.#refuseLocalStart();
       return;
@@ -108,8 +122,11 @@ export class ManagedTxController {
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
+    // The release of a stop press repeats a stop that is not confirmed yet.
+    if (this.#stopPress && this.#latchStopUnconfirmed) void this.forceOff();
     ++this.#generation;
     this.#flow = 'idle';
+    this.#stopPress = false;
     const attempted = this.#pttAttempted;
     this.#pttAttempted = false;
     this.#onCycle = null;
@@ -124,6 +141,11 @@ export class ManagedTxController {
   }
 
   transmitOn(): void {
+    if (this.#stopPress) {
+      this.#stopPress = false;
+      if (this.#hasOwnLatch()) void this.forceOff();
+      return;
+    }
     if ((this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable())
       || !this.dependencies.snapshot().fresh) {
       this.#refuseLocalStart();
@@ -136,14 +158,15 @@ export class ManagedTxController {
   }
 
   async forceOff(options: { automatic?: boolean } = {}): Promise<void> {
-    if (this.#forceOffInFlight !== null) {
+    if (this.#forceOffInFlight !== null && this.#flow === 'idle' && !this.#hasOwnLatch()) {
       await this.#forceOffInFlight;
       if (!options.automatic) setTxError(false);
       return;
     }
-    this.#forceOffInFlight = this.#forceOff(options);
-    try { await this.#forceOffInFlight; }
-    finally { this.#forceOffInFlight = null; }
+    const inFlight = this.#forceOff(options);
+    this.#forceOffInFlight = inFlight;
+    try { await inFlight; }
+    finally { if (this.#forceOffInFlight === inFlight) this.#forceOffInFlight = null; }
   }
 
   async setTot(configuredSeconds: number | null): Promise<void> {
@@ -161,20 +184,28 @@ export class ManagedTxController {
   }
 
   async #forceOff(options: { automatic?: boolean }): Promise<void> {
-    ++this.#generation;
+    if (this.#hasOwnLatch() && !options.automatic) this.#latchStopUnconfirmed = true;
+    const generation = ++this.#generation;
+    const latch = this.#latchGeneration;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
-    try { await this.dependencies.submit('force_off'); }
+    try {
+      if (await this.dependencies.submit('force_off') === 'accepted' && latch === this.#latchGeneration) {
+        this.#latchStopUnconfirmed = false;
+      }
+    }
     catch { this.dependencies.invalidate(); }
     finally {
       if (!options.automatic) setTxError(false);
-      this.#stopAudio({ automatic: options.automatic === true });
+      if (generation === this.#generation) this.#stopAudio({ automatic: options.automatic === true });
       this.#publish();
     }
   }
 
   async releaseSession(): Promise<void> {
+    this.#stopPress = false;
+    this.#latchStopUnconfirmed = false;
     if (this.#flow === 'ptt' || this.#pttAttempted) await Promise.race([
       // Automatic safety cleanup: preserve a latched failure for the
       // operator instead of acknowledging it (MOR-3753).
@@ -186,6 +217,8 @@ export class ManagedTxController {
   abandonSession(): void {
     ++this.#generation;
     this.#flow = 'idle';
+    this.#stopPress = false;
+    this.#latchStopUnconfirmed = false;
     this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
@@ -231,6 +264,8 @@ export class ManagedTxController {
     this.#offPresentationTick();
     this.#listeners.clear();
     this.#flow = 'idle';
+    this.#stopPress = false;
+    this.#latchStopUnconfirmed = false;
     this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
@@ -275,11 +310,14 @@ export class ManagedTxController {
     let outcome: Outcome;
     let failure: unknown;
     this.#submitInFlight = true;
+    this.#latchGeneration = generation;
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
     finally { this.#submitInFlight = false; }
+    // A transmit_on that reaches the station after the stop can still latch (MOR-5766).
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {
+      this.#latchStopUnconfirmed = false;
       this.#completeOnCycle();
     } else {
       this.#onCycle = null;
@@ -289,6 +327,10 @@ export class ManagedTxController {
       this.dependencies.onLatchRefusal?.(failure);
     }
     this.#publish();
+  }
+
+  #hasOwnLatch(): boolean {
+    return this.#latchStopUnconfirmed || (this.#flow === 'transmit' && this.#latchGeneration === this.#generation);
   }
 
   #completeOnCycle(): void {

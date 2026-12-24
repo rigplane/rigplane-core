@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  RX_AF_LEVEL_MAX, RX_MAKEUP_GAIN_MAX, RxPlayer, afLevelToRxGain, softLimitCurve,
+  RX_AF_LEVEL_MAX, RX_MAKEUP_GAIN_MAX, RxPlayer, WEBKITGTK_RENEWAL_INTERVAL_MS, afLevelToRxGain, softLimitCurve,
 } from '../rx-player';
 import { AUDIO_HEADER_SIZE, MSG_TYPE_RX, CODEC_OPUS, CODEC_PCM16, SAMPLE_RATE, FRAME_DURATION_MS } from '../constants';
 
@@ -1150,5 +1150,244 @@ describe('RxPlayer mono routing (MOR-239)', () => {
     // only on the silenced SUB (channel 1) of the splitter.
     expect(mainGain.gain.value).toBeGreaterThan(0);
     p.stop();
+  });
+});
+
+// WebKitGTK AudioContext renewal (MOR-6243): one suspend()+resume() soon
+// after playback starts, then every 300 s; only on WebKitGTK, only while
+// playing, never after stop(). The engine is stubbed via navigator.userAgent
+// (own property; delete restores the prototype getter).
+describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
+  const WEBKITGTK_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+  const MACOS_WKWEBVIEW_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+  const CHROME_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+  function stubUserAgent(ua: string): void {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => ua });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return Promise.resolve();
+    });
+    ctx.resume = vi.fn().mockImplementation(() => {
+      ctx.state = 'running';
+      return Promise.resolve();
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (navigator as any).userAgent;
+  });
+
+  it('renews soon after playback starts and then every 300 s', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    expect(p.stats().playback.resumeOutcome).toBe('resolved');
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(2);
+    expect(ctx.resume).toHaveBeenCalledTimes(2);
+    p.stop();
+  });
+
+  it('reports a rejected renewal resume through the existing resume diagnostics', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    ctx.resume = vi.fn().mockRejectedValue(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'suspended', resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
+    });
+    p.stop();
+  });
+
+  it('does not renew on a non-WebKitGTK engine', async () => {
+    stubUserAgent(MACOS_WKWEBVIEW_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    p.stop();
+  });
+
+  it('does not renew after stop()', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    p.stop();
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+  });
+
+  it('does not renew when nothing is playing', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start();
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    p.stop();
+  });
+
+  // Point: the delay must not accumulate. While the context is suspended
+  // its clock stands still, but decoded chunks keep landing on the frozen
+  // timeline (the WebCodecs output callback schedules without a state
+  // check), so every renewal would add its gap to the scheduled queue.
+  // The renewal therefore runs the backlog trim (the hidden-window path)
+  // afterwards and pulls the queue back to the priming floor.
+  it('brings the scheduled queue back to its target after a renewal; 10 renewals do not add up', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const FLOOR_MS = 50;   // default jitter floor (setJitterBounds untouched)
+    // Suspend holds the renewal in its gap until the test releases it; the
+    // audio clock stands still while suspended.
+    const gapResolvers: Array<() => void> = [];
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return new Promise<void>((resolve) => { gapResolvers.push(resolve); });
+    });
+    const p = new RxPlayer(); p.start();
+    ctx.currentTime = 0;
+    // Steady state: feed 6 x 10 ms chunks with the clock advancing normally.
+    const feedChunk = () => { ctx.currentTime += 0.01; p.feed(pcm16(480)); };
+    for (let i = 0; i < 6; i++) feedChunk();
+    for (let renewal = 1; renewal <= 10; renewal++) {
+      const gapClock = ctx.currentTime;
+      await vi.advanceTimersByTimeAsync(renewal === 1 ? 3_000 : WEBKITGTK_RENEWAL_INTERVAL_MS);
+      expect(ctx.suspend).toHaveBeenCalledTimes(renewal);
+      expect(ctx.state).toBe('suspended');   // the renewal is in its gap
+      // Chunks arriving during the gap: the decode output path schedules
+      // them on the frozen clock, deepening the queue by the gap.
+      for (let i = 0; i < 5; i++) {
+        (p as any).schedule(ctx.createBuffer(1, 480, SAMPLE_RATE));
+      }
+      expect(ctx.currentTime).toBe(gapClock);   // still suspended
+      // The suspend completes; the renewal continuation resumes, trims the
+      // gap back out of the queue and re-arms.
+      gapResolvers.shift()!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.state).toBe('running');
+      // The queue is back at its priming target — the gap was not added,
+      // and after 10 renewals it still has not accumulated.
+      expect(p.stats().bufferDepthMs).toBeLessThanOrEqual(FLOOR_MS + 10);
+      // Playback keeps running: feed the chunks that follow the gap.
+      for (let i = 0; i < 5; i++) feedChunk();
+    }
+    expect(ctx.resume).toHaveBeenCalledTimes(10);
+    p.stop();
+  });
+
+  it('never turns the sound back on when LIVE is switched off during a renewal', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const gapResolvers: Array<() => void> = [];
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return new Promise<void>((resolve) => { gapResolvers.push(resolve); });
+    });
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);   // renewal in its gap
+    p.stop();                                       // LIVE off mid-renewal
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+    // LIVE back on a FRESH context before the killed renewal's suspend
+    // completes: its late continuation must not touch the fresh context —
+    // above all it must not replace the fresh chain's renewal timer.
+    const ctx2: any = {
+      ...ctx,
+      state: 'suspended',
+      resume: vi.fn(() => { ctx2.state = 'running'; return Promise.resolve(); }),
+      suspend: vi.fn(() => {
+        ctx2.state = 'suspended';
+        return new Promise<void>((resolve) => { gapResolvers.push(resolve); });
+      }),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    (globalThis as any).AudioContext = function () { return ctx2; } as any;
+    p.start(); p.feed(pcm16(480));
+    expect(ctx2.resume).toHaveBeenCalledTimes(1);   // the gesture resume only
+    gapResolvers.shift()!();                        // the killed suspend completes late
+    await vi.advanceTimersByTimeAsync(0);
+    // No resume on the closed context, and the fresh chain's first renewal
+    // still fires on schedule.
+    expect(ctx.resume).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx2.suspend).toHaveBeenCalledTimes(1);
+    gapResolvers.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx2.state).toBe('running');
+    // The only live timer fires 300 s later — no early extra renewal armed
+    // by the late continuation of the chain killed by stop().
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
+    expect(ctx2.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx2.suspend).toHaveBeenCalledTimes(2);
+    gapResolvers.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+    p.stop();
+  });
+
+  it('keeps the renewal chain alive when suspend() never settles', async () => {
+    // A suspend() whose promise never resolves must not end the renewal
+    // chain: the next timer is armed before the await, so the following
+    // renewal still runs on the interval.
+    stubUserAgent(WEBKITGTK_UA);
+    ctx.suspend = vi.fn().mockImplementation(() => new Promise<void>(() => {}));   // never settles
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS);
+    expect(ctx.suspend).toHaveBeenCalledTimes(3);
+    p.stop();
+  });
+
+  it('re-invokes resume() from start() even while an earlier resume() is still pending (Chrome)', () => {
+    // MOR-6243 P1 regression: in Chrome a resume() without a user gesture can
+    // stay pending for good; the LIVE press re-invokes start() inside a
+    // gesture and MUST issue a fresh resume() — coalescing the second call
+    // into the pending one leaves the context silent.
+    stubUserAgent(CHROME_UA);
+    ctx.state = 'suspended';
+    ctx.resume = vi.fn().mockImplementation(() => new Promise<void>(() => {}));   // never settles
+    const p = new RxPlayer();
+    p.start();
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    p.start();   // the gesture nudge: a second resume() must go out
+    expect(ctx.resume).toHaveBeenCalledTimes(2);
+    p.stop();
+  });
+
+  // Hidden window: the renewal still runs (playback continues in the
+  // background, so the margin keeps draining), but it does NOT trim the
+  // background backlog — the wide background bounds of MOR-3965 are
+  // deliberate; the foreground trim on the way back handles the rest.
+  it('renews while hidden but leaves the background backlog alone', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    setHidden(true);
+    try {
+      const p = new RxPlayer(); p.start();
+      ctx.currentTime = 0;
+      for (let i = 0; i < 100; i++) p.feed(pcm16(480));   // ~1 s backlog at the background floor
+      const depthBefore = p.stats().bufferDepthMs;
+      expect(depthBefore).toBeGreaterThan(300);   // beyond the foreground ceiling
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctx.suspend).toHaveBeenCalledTimes(1);
+      expect(ctx.resume).toHaveBeenCalledTimes(1);
+      expect(p.stats().bufferDepthMs).toBe(depthBefore);   // untouched
+      p.stop();
+    } finally {
+      delete (document as any).hidden;
+    }
   });
 });

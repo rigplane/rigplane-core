@@ -2435,6 +2435,8 @@ class AudioBroadcaster:
             reason = audio_start_failure_reason(exc)
         if holder is None:
             holder = audio_start_failure_holder(exc)
+        detail_reason = classify_audio_start_failure(exc).detail_reason
+        known_cause = reason == "device_in_use" and detail_reason != "device_in_use"
         payload = encode_json(
             {
                 "type": "error",
@@ -2447,6 +2449,9 @@ class AudioBroadcaster:
                 "reason": reason,
                 # The holding program's file name for the in-use category only.
                 **({"holder": holder} if holder else {}),
+                # MOR-6256: the cause behind the in-use category when it says
+                # more than "in use"; a plain in-use frame stays as before.
+                **({"detailReason": detail_reason} if known_cause else {}),
             }
         )
         for ws in [client] if client is not None else list(self._client_ws.values()):
