@@ -14,7 +14,8 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -465,6 +466,36 @@ _REFUSED = (False, "radio_refused")
 _TAKEN = (True, None)
 
 
+@asynccontextmanager
+async def _station(
+    model: str,
+    control: str,
+    clock: VirtualClock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[_Radio, WebServer, _Operator]]:
+    """A running station with managed transmit, ten seconds after its start."""
+    wire, radio = _rig(model, clock, monkeypatch)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    server = _server(radio, read_only=False)
+    prepare_managed_tx_observation_generation(server)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    try:
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
+        await clock.elapse(10.0)
+        yield wire, server, _Operator(clock, server, radio, control)
+    finally:
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
+
+
+def _key_and_unkey(model: str) -> tuple[bytes, bytes]:
+    return (b"TX1", b"TX0") if model == "ftx1" else (_PTT_ON, _PTT_OFF)
+
+
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize("model", ["ic7300", "ftx1"])
@@ -489,21 +520,11 @@ async def test_transmit_pressed_while_the_radio_is_switched_off(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The key goes out, the page hears the answer, nothing starts on return."""
-    wire, radio = _rig(model, clock, monkeypatch)
-    key, unkey = (b"TX1", b"TX0") if model == "ftx1" else (_PTT_ON, _PTT_OFF)
-    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
-    install_managed_tx_composition(radio, composition)
-    server = _server(radio, read_only=False)
-    prepare_managed_tx_observation_generation(server)
-    await composition.bind_state_store(server.command_state_store)
-    attach_managed_tx_composition(server, composition)
-    sent = wire.requests.count
-    try:
-        await _finish(clock, radio.connect())
-        await _finish(clock, server.start())
-        await clock.elapse(10.0)
-        operator = _Operator(clock, server, radio, control)
+    """The page hears the answer, and nothing starts by itself on return."""
+    key, unkey = _key_and_unkey(model)
+    async with _station(model, control, clock, tmp_path, monkeypatch) as station:
+        wire, server, operator = station
+        sent = wire.requests.count
         assert sent(key) == 0
 
         wire.switch_off(behaviour)
@@ -552,6 +573,74 @@ async def test_transmit_pressed_while_the_radio_is_switched_off(
                 "ons later": ons + 1,
             },
         ), f"while off {while_off}; on again {on_again}"
-    finally:
-        await _finish(clock, server.stop())
-        await _finish(clock, radio.disconnect())
+
+
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
+@pytest.mark.parametrize("model", ["ic7300", "ftx1"])
+@pytest.mark.parametrize("control", ["PTT", "TX LOCK"])
+@pytest.mark.parametrize(
+    ("behaviour", "off_for_s", "offs_while_off"),
+    [
+        ("refuses", 0.5, 5),
+        ("refuses", 12.0, 5),
+        ("silent", 0.5, 2),
+        ("silent", 12.0, 0),
+    ],
+)
+async def test_release_goes_out_when_the_radio_is_switched_off_while_transmitting(
+    clock: VirtualClock,
+    behaviour: str,
+    off_for_s: float,
+    offs_while_off: int,
+    control: str,
+    model: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A release is taken, written or owed, and ends the transmission on return."""
+    key, unkey = _key_and_unkey(model)
+    async with _station(model, control, clock, tmp_path, monkeypatch) as station:
+        wire, _, operator = station
+        sent = wire.requests.count
+        assert await operator.press() == _TAKEN
+        await clock.elapse(1.0)
+        assert sent(key) == 1
+        assert await operator.transmit() == (
+            "ptt" if control == "PTT" else "transmit",
+            True,
+        )
+        before = sent(unkey)
+
+        wire.switch_off(behaviour)
+        await clock.elapse(off_for_s)
+        seen: dict[str, Any] = {"offs before letting go": sent(unkey) - before}
+        offs = sent(unkey)
+        seen["release"] = await operator.release()
+        await clock.elapse(5.0)
+        seen["offs while off"] = sent(unkey) - offs
+        seen["transmit while off"] = await operator.transmit()
+
+        returned_at = len(wire.requests)
+        offs = sent(unkey)
+        wire.switch_on()
+        took = await _elapse_until(clock, lambda: sent(unkey) > offs, 15.0)
+        first = wire.requests[returned_at:]
+        seen["requests before the first off"] = (
+            first.index(unkey) if unkey in first else None
+        )
+        seen["first off after"] = round(took, 1)
+        await clock.elapse(20.0)
+        seen["offs on return"] = sent(unkey) - offs
+        seen["transmit on return"] = await operator.transmit()
+        seen["ons"] = sent(key)
+
+        facts = f"{model} {behaviour} {off_for_s} s {control}: {seen}"
+        held, owed = seen["transmit while off"]
+        assert held == "rx", facts
+        assert seen["offs while off"] or owed, f"release lost: {facts}"
+        assert seen["offs on return"] or not owed, f"release lost: {facts}"
+        assert seen["release"] == _TAKEN, f"release refused: {facts}"
+        assert seen["transmit on return"] == ("rx", False), facts
+        assert seen["ons"] == 1, facts
+        assert seen["offs while off"] == offs_while_off, facts
