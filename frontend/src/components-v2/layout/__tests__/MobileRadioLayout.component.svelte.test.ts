@@ -288,7 +288,7 @@ import {
 import { acknowledgeCommand, beginCommand, confirmCommand, failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { getTxPermit } from '$lib/utils/tx-permit';
 import { t as translate } from '$lib/i18n';
-import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR } from '$lib/transmit-capabilities';
 import { pttKeyLabel } from '../../controls/ptt-key-label';
 import {
   getTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY,
@@ -2131,6 +2131,8 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
     expect(ptt.hasAttribute('aria-label')).toBe(false);
     expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
+    // MOR-6412: a floating window keeps clear of every release button.
+    expect(ptt.matches(TRANSMIT_KEY_CONTROLS_SELECTOR)).toBe(true);
     for (const control of [ptt, unkey]) {
       expect(control.type).toBe('button');
       expect(control.disabled).toBe(false);

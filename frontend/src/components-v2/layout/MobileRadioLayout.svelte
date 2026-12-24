@@ -878,6 +878,7 @@
             type="button"
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
             class:m-ptt-held={owned}
             class:m-ptt-latched={latched}
             use:pttButton
