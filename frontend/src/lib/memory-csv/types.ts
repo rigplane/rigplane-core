@@ -30,8 +30,13 @@ export type MemoryCsvChannel = Pick<
 
 /** Untrusted-input caps: a file bigger than this is refused before parsing. */
 export const MAX_MEMORY_CSV_BYTES = 2_000_000;
-/** Untrusted-input caps: more data rows than this is refused. */
-export const MAX_MEMORY_CSV_ROWS = 10_000;
+/**
+ * Untrusted-input caps: more data rows than this is refused. The preview shows
+ * every row, and the only import target holds 99 channels.
+ */
+export const MAX_MEMORY_CSV_ROWS = 1_000;
+/** Untrusted-input caps: a longer channel name fails its row. */
+export const MAX_MEMORY_CSV_NAME_LENGTH = 64;
 
 /**
  * Range guards. None of these bounds come from the CHIRP documentation (it
@@ -75,6 +80,8 @@ export type MemoryCsvColumnMapping = Record<number, MemoryCsvColumnTarget>;
  */
 export type MemoryCsvNoteCode =
   | 'skipped-empty'
+  /** The radio reports a shift or a tone but not its value; the cell is blank. */
+  | 'value-unknown'
   | 'value-dropped'
   | 'value-changed'
   | 'default-applied';
@@ -97,7 +104,11 @@ export type MemoryCsvRowErrorCode =
   | 'empty-value'
   | 'bad-format'
   | 'out-of-range'
-  | 'unsupported-value';
+  | 'unsupported-value'
+  | 'control-character'
+  | 'too-long'
+  /** Non-blank cells beyond the header's last column. */
+  | 'extra-cells';
 
 export interface MemoryCsvRowError {
   code: MemoryCsvRowErrorCode;
@@ -122,7 +133,10 @@ export type MemoryCsvFileErrorCode =
   | 'too-many-rows'
   | 'unknown-layout'
   | 'mapping-incomplete'
-  | 'mapping-invalid';
+  | 'mapping-invalid'
+  /** An unclosed or misplaced double quote; `value` is the line number. */
+  | 'bad-quotes'
+  | 'control-character';
 
 export interface MemoryCsvFileError {
   code: MemoryCsvFileErrorCode;
@@ -141,6 +155,8 @@ export interface MemoryCsvImportResult {
     columns: string[];
     /** True when the caller supplied an explicit column mapping. */
     mapped: boolean;
+    /** The file's own column name for every channel field it carries. */
+    fieldColumns: Partial<Record<MemoryCsvField, string>>;
   };
 }
 
