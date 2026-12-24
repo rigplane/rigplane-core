@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.transport import CatCommandRejected, CatTimeoutError
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
@@ -242,12 +243,22 @@ class _Ftx1:
         self.lose_confirmation = False
         self.poll_before_recall = False
         self.comes_back_to: dict[str, str] | None = None
+        self.press_before = ""  # the query the V/M key on the radio beats
         self.writes: list[str] = []
         self.radio = _ftx1_answers_radio({})
         self.radio._transport.query.side_effect = self._query
         self.radio._transport.write = self._write  # type: ignore[method-assign]
 
+    async def poll(self) -> None:
+        """One slow cycle as the server runs it: CT0, CN00, OS0, then IF."""
+        await YaesuObservationAdapter.from_radio(self.radio).poll_slow_controls()
+
     async def _query(self, command: str, **_: object) -> str:
+        if command == self.press_before:
+            self.press_before = ""
+            self.vfo, self.memory = dict(self.stored), "1"
+        if command == "MC0;":
+            return "MC000019"
         if command == "IF;":
             return f"IF00001{self.vfo['FA']}+000000{self.vfo['MD0']}{self.memory}2000"
         if command == "VM0;":
@@ -349,6 +360,67 @@ async def test_ftx1_return_says_so_when_the_earlier_vfo_is_not_known(case: str) 
     with pytest.raises(VfoNotRestoredError):
         await sim.radio.select_tuning_source(TuningSource.VFO)
     assert (sim.writes, sim.memory) == (["VM000"], "0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("press_before", ["CT0;", "CN00;", "OS0;", "IF;"])
+async def test_ftx1_return_restores_the_vfo_seen_before_a_press_on_the_radio(
+    press_before: str,
+) -> None:
+    """The order of a real FTX-1, 2026-12-24 14:49.
+
+    Settings of the channel are read before IF first says memory; none of
+    them may pass for the VFO's.
+    """
+    sim = _Ftx1()
+    before = dict(sim.vfo)
+    await sim.poll()
+    await sim.poll()
+    sim.press_before = press_before
+    await sim.poll()
+    await sim.poll()
+    assert (sim.memory, sim.vfo) == ("1", sim.stored)
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert (sim.memory, sim.vfo) == ("0", before)
+
+    # What the restored VFO holds is what the next press is measured against.
+    await sim.poll()
+    sim.vfo["FA"] = "146550000"
+    await sim.poll()
+    sim.vfo, sim.memory = dict(sim.stored), "1"
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert sim.vfo == {**before, "FA": "146550000"}
+
+
+@pytest.mark.asyncio
+async def test_ftx1_return_says_which_observed_setting_it_never_read() -> None:
+    sim = _Ftx1()
+    before = dict(sim.vfo)
+    await sim.poll()  # one IF: nothing yet says the tones were the VFO's
+    sim.vfo, sim.memory = dict(sim.stored), "1"
+    with pytest.raises(
+        VfoNotRestoredError, match="repeater shift, tone, tone squelch$"
+    ):
+        await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert (sim.vfo["FA"], sim.vfo["MD0"]) == (before["FA"], before["MD0"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reconnected", "source unknown since"])
+async def test_ftx1_return_does_not_use_an_outdated_observation(case: str) -> None:
+    sim = _Ftx1()
+    await sim.poll()
+    await sim.poll()
+    if case == "reconnected":
+        sim.radio._advance_identity_generation()
+    else:  # Split on: IF answers "P", which says neither VFO nor memory
+        sim.memory = "P"
+        await sim.poll()
+    sim.vfo, sim.memory = dict(sim.stored), "1"
+    sim.writes.clear()
+    with pytest.raises(VfoNotRestoredError):
+        await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert sim.writes == ["VM000"]
 
 
 @pytest.mark.asyncio
