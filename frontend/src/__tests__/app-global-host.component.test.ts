@@ -535,6 +535,7 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
       const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]')!;
       expect(unkey).not.toBeNull();
+      expect(unkey.hasAttribute('data-rp-unkey')).toBe(true);
       unkey.click();
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     } finally {
