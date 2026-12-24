@@ -17,7 +17,11 @@ from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.transport import CatCommandRejected, CatTimeoutError
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import VfoNotRestoredError
-from rigplane.core.radio_protocol import TuningSource
+from rigplane.core.radio_protocol import (
+    RadioIdentity,
+    RadioIdentityStatus,
+    TuningSource,
+)
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -202,16 +206,20 @@ async def test_the_return_leaves_the_choice_of_vfo_to_the_radio(
     radio._send_civ_expect = expect  # type: ignore[method-assign]
     store = radio.state_store
     poller = RadioPoller(radio, CommandQueue(), state_store=store)
-    if slot is not None:
-        store.apply_current(
-            Observation(
-                path=FieldPath.active_slot("0"),
-                value=slot,
-                source=SourceMetadata(source="test", provider="tests"),
-                timestamp_monotonic=store._freshness_clock.now(),
-                max_age=60,
+    for path, value in (
+        (FieldPath.global_("tx_state", "ptt"), False),  # else nothing is sent
+        (FieldPath.active_slot("0"), slot),
+    ):
+        if value is not None:
+            store.apply_current(
+                Observation(
+                    path=path,
+                    value=value,
+                    source=SourceMetadata(source="test", provider="tests"),
+                    timestamp_monotonic=store._freshness_clock.now(),
+                    max_age=60,
+                )
             )
-        )
     try:
         await poller._execute(SetMemoryMode(TuningSource.VFO))
     finally:
@@ -248,6 +256,10 @@ class _Ftx1:
         self.radio = _ftx1_answers_radio({})
         self.radio._transport.query.side_effect = self._query
         self.radio._transport.write = self._write  # type: ignore[method-assign]
+
+    def reconnect(self) -> None:
+        self.radio._advance_identity_generation()
+        self.radio._connection_identity = RadioIdentity(RadioIdentityStatus.VERIFIED)
 
     async def poll(self) -> None:
         """One slow cycle as the server runs it: CT0, CN00, OS0, then IF."""
@@ -351,7 +363,7 @@ async def test_ftx1_return_says_so_when_the_earlier_vfo_is_not_known(case: str) 
     sim = _Ftx1()
     if case == "reconnected":
         await sim.radio.set_memory_mode(1, group=0)
-        sim.radio._advance_identity_generation()
+        sim.reconnect()
     else:
         sim.vfo, sim.memory = dict(sim.stored), "1"
         if case == "next recall":
@@ -412,7 +424,7 @@ async def test_ftx1_return_does_not_use_an_outdated_observation(case: str) -> No
     await sim.poll()
     await sim.poll()
     if case == "reconnected":
-        sim.radio._advance_identity_generation()
+        sim.reconnect()
     else:  # Split on: IF answers "P", which says neither VFO nor memory
         sim.memory = "P"
         await sim.poll()
