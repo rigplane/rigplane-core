@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { exportMemoryCsv } from '../export';
 import { importMemoryCsv } from '../import';
 import { suggestMemoryCsvMapping } from '../mapping';
-import type { MemoryCsvChannel } from '../types';
+import { MAX_MEMORY_CSV_BYTES, MAX_MEMORY_CSV_ROWS, type MemoryCsvChannel } from '../types';
 
 /**
  * Fixtures are invented (MOR-3647): generic test channels, no real-world
@@ -116,6 +116,27 @@ describe('exportMemoryCsv', () => {
     const line = result.csv.split('\n')[1];
     expect(line?.split(',')[3]).toBe('split');
     expect(line?.split(',')[4]).toBe('144.900000');
+  });
+
+  it('takes the split transmit frequency from the second block of the radio record', () => {
+    const txBlock = {
+      frequencyHz: 147_000_000, mode: 'FM', filter: 1, dataMode: false, duplex: null, offsetHz: 0,
+      toneMode: null, toneCentiHz: 8_850, tsqlCentiHz: 8_850, dtcsCode: 23, dtcsPolarity: 0,
+    };
+    const split = exportMemoryCsv([{ ...simplex(), split: true, offsetHz: 600_000, txBlock }]);
+    expect(split.csv.split('\n')[1]?.split(',').slice(3, 5)).toEqual(['split', '147.000000']);
+    expect(split.rows[0]?.notes.map((note) => note.field)).toEqual(['txBlock']);
+    // Icom records always carry the block; without split it means nothing.
+    expect(exportMemoryCsv([{ ...simplex(), txBlock }]).rows[0]?.notes).toEqual([]);
+  });
+
+  it('leaves a shift or tone the radio does not report blank and says so (FTX-1)', () => {
+    const result = exportMemoryCsv([{ ...repeater(), offsetHz: null, toneCentiHz: null }]);
+    expect(result.csv.split('\n')[1]?.split(',').slice(3, 7)).toEqual(['-', '', 'Tone', '']);
+    expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([
+      ['value-unknown', 'Offset'],
+      ['value-unknown', 'rToneFreq'],
+    ]);
   });
 
   it('blanks an unrepresentable tone mode and reports it', () => {
@@ -362,13 +383,73 @@ describe('importMemoryCsv', () => {
     expect(dropped.map((note) => note.column).sort()).toEqual(['Comment', 'Power', 'Skip']);
   });
 
-  it('strips control characters from text and notes the change', () => {
-    const dirty = 'AB\x01CD';
-    const result = importMemoryCsv([HEADER, `1,${dirty},145.500000,,,,,,,,,,,,,,,,`].join('\n'));
-    expect(result.channels[0]?.name).toBe('ABCD');
-    expect(result.rows[0]?.notes).toEqual([
-      { row: 2, column: 'Name', field: 'name', code: 'value-changed', from: dirty, to: 'ABCD' },
-    ]);
+  it.each([
+    ['name', 'AB\x01CD', '', 'Name'],
+    ['quoted line break', '"AB\nCD"', '', 'Name'],
+    ['unused column', 'Fine', 'bell\x07', 'Comment'],
+  ])('refuses a row with a control character: %s', (_, name, comment, column) => {
+    const text = [HEADER, `1,${name},145.500000,,,,,,,,,,FM,,,,${comment},,,,`].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.channels).toEqual([]);
+    expect(result.rows[0]?.error).toEqual({ code: 'control-character', column, value: null });
+  });
+
+  it.each([
+    ['unclosed', '1,"Open,145.500000\n2,Next,145.600000'],
+    ['in the middle of a cell', '1,Six" mast,145.500000\n2,Next,145.600000'],
+    ['followed by text', '1,"Mast"x,145.500000'],
+  ])('refuses the file on a misplaced quote (%s) instead of swallowing the rows after it', (_, rows) => {
+    const result = importMemoryCsv(`Location,Name,Frequency\n${rows}`);
+    expect(result.fileError).toEqual({ code: 'bad-quotes', value: '2' });
+    expect(result.rows).toEqual([]);
+  });
+
+  it('refuses more rows than the cap and a file over the size cap', () => {
+    const rows = Array.from({ length: MAX_MEMORY_CSV_ROWS + 1 }, (_, i) => `${i},N,145.500000`);
+    expect(importMemoryCsv(['Location,Name,Frequency', ...rows].join('\n')).fileError)
+      .toEqual({ code: 'too-many-rows', value: String(MAX_MEMORY_CSV_ROWS + 1) });
+    expect(importMemoryCsv(['Location,Name,Frequency', ...rows.slice(1)].join('\n')).rows)
+      .toHaveLength(MAX_MEMORY_CSV_ROWS);
+    expect(importMemoryCsv('x'.repeat(MAX_MEMORY_CSV_BYTES + 1)).fileError?.code).toBe('file-too-large');
+  });
+
+  it('refuses cells beyond the header and a name that is too long; blank extra cells pass', () => {
+    const text = [
+      'Location,Name,Frequency',
+      '1,Two,145.500000,surplus',
+      `2,${'x'.repeat(65)},145.500000`,
+      '3,Fine,145.500000,,',
+    ].join('\n');
+    expect(importMemoryCsv(text).rows.map((row) => row.error?.code ?? null))
+      .toEqual(['extra-cells', 'too-long', null]);
+  });
+
+  it('numbers the rows of a hand-matched file that has no number column', () => {
+    const result = importMemoryCsv('Name,MHz\nA,145.5\nB,146.5', { mapping: { 0: 'name', 1: 'frequencyHz' } });
+    expect(result.channels.map((channel) => channel.channel)).toEqual([1, 2]);
+    expect(result.dialect.fieldColumns).toEqual({ name: 'Name', frequencyHz: 'MHz' });
+  });
+
+  it('refuses a mapping that gives two columns the same field', () => {
+    const result = importMemoryCsv('A,B\n145.5,146.5', { mapping: { 0: 'frequencyHz', 1: 'frequencyHz' } });
+    expect(result.fileError?.code).toBe('mapping-invalid');
+  });
+
+  it.each([['CWR', 'CW-R'], ['RTTYR', 'RTTY-R'], ['nfm', 'FM-N'], ['NAM', 'AM-N'], ['DN', 'C4FM-DN'], ['USB', 'USB']])(
+    'reads mode %s as %s and writes it back',
+    (csv, mode) => {
+      const channel = importMemoryCsv(`Location,Frequency,Mode\n1,7.1,${csv}`).channels[0];
+      expect(channel?.mode).toBe(mode);
+      const back = exportMemoryCsv([channel as MemoryCsvChannel]);
+      expect(back.csv.split('\n')[1]?.split(',')[12]).toBe(csv.toUpperCase());
+      expect(back.rows[0]?.notes).toEqual([]);
+    },
+  );
+
+  it('reads back its own guarded names unchanged', () => {
+    const names = ['=2+2', '+5 net', '-20 m', '@home'];
+    const csv = exportMemoryCsv(names.map((name, index) => ({ ...simplex(), channel: index + 1, name }))).csv;
+    expect(importMemoryCsv(csv).channels.map((channel) => channel.name)).toEqual(names);
   });
 
   it('normalises a zero offset to null so the round trip is exact', () => {
