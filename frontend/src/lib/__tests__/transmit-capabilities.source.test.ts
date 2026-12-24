@@ -236,7 +236,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../components-v2/controls/StatusBadge.svelte": notTx("Generic renderer; operation markers belong to its callers.", 1),
   "../../components-v2/controls/ThemePicker.svelte": notTx("Selects the local UI theme.", 4),
   "../../components-v2/controls/ValueControlLab.svelte": notTx("Local scalar demonstration; no live radio command.", 6),
-  "../../components-v2/controls/WorkspaceImportExport.svelte": notTx("Imports/exports local workspace preferences.", 4),
+  "../../components-v2/controls/WorkspaceImportExport.svelte": notTx("Imports/exports local workspace preferences.", 3),
   "../../components-v2/controls/WorkspaceSettingsPanel.svelte": notTx("Edits local workspace preferences.", 4),
   "../../components-v2/controls/value-control/BipolarRenderer.svelte": notTx("Generic scalar renderer; the operation marker belongs to its caller.", 1),
   "../../components-v2/controls/value-control/DiscreteRenderer.svelte": notTx("Generic scalar renderer; the operation marker belongs to its caller.", 1),
