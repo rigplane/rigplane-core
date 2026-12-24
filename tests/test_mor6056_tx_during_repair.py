@@ -39,6 +39,7 @@ from test_mor6056_real_power_cycle import (
     _inject_newest,
     _newest_rx_capture,
     _newest_tx_stream,
+    _open_gates,
     _power_cycle_rig,
     _power_off,
     _power_on,
@@ -164,6 +165,34 @@ async def _close(rig) -> None:
         await rig.pump.finish(
             rig.composition.shutdown(termination), "composition shutdown"
         )
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_teardown_with_a_held_gate_ends_and_frees_the_lock(
+    clock, monkeypatch, personality
+):
+    """Repair 2: a teardown with a gate still closed ends normally.
+
+    The holder parks the product on its gate and the body never opens
+    it: the teardown opens every gate the rig owns first, so it ends
+    within seconds and leaves the session lock free — instead of
+    ``server.stop()`` waiting for the lock until the watchdog, with
+    the next test then reporting a leaked radio.
+    """
+    rig = await _listening(clock, monkeypatch, personality)
+    session, pump = rig.session, rig.pump
+    holder, entered, gate = _lock_holder(session, rig=rig)
+    try:
+        await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
+        assert session._lock.locked()
+        await _close(rig)
+        await asyncio.gather(holder, return_exceptions=True)
+        assert gate.is_set(), "teardown left a rig gate closed"
+        assert not session._lock.locked(), "teardown left the session lock held"
+    finally:
+        gate.set()
+        await asyncio.gather(holder, return_exceptions=True)
 
 
 async def _dead_capture(rig, rounds: str) -> None:
@@ -340,8 +369,15 @@ def radio_writer(rig):
     return rig.radio._transport._writer
 
 
-def _gated(monkeypatch, target, name) -> tuple[asyncio.Event, asyncio.Event]:
-    """Hold ``target.name`` until the gate opens; ``(entered, gate)``."""
+def _gated(
+    monkeypatch, target, name, *, rig=None
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold ``target.name`` until the gate opens; ``(entered, gate)``.
+
+    With ``rig`` the gate belongs to the rig: the teardown opens it
+    first, so a body that failed before opening it still ends with its
+    own AssertionError instead of hanging the teardown (MOR-6056).
+    """
     entered, gate = asyncio.Event(), asyncio.Event()
     original = getattr(target, name)
 
@@ -352,13 +388,17 @@ def _gated(monkeypatch, target, name) -> tuple[asyncio.Event, asyncio.Event]:
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(target, name, held)
+    if rig is not None:
+        rig.gates.append(gate)
     return entered, gate
 
 
-def _lock_holder(session):
+def _lock_holder(session, *, rig=None):
     """A task holding the session lock until its gate opens.
 
-    Returns ``(task, entered, gate)``."""
+    Returns ``(task, entered, gate)``. With ``rig`` the gate belongs
+    to the rig (see ``_gated``)."""
+
     entered, gate = asyncio.Event(), asyncio.Event()
 
     async def hold():
@@ -366,6 +406,8 @@ def _lock_holder(session):
             entered.set()
             await gate.wait()
 
+    if rig is not None:
+        rig.gates.append(gate)
     return asyncio.create_task(hold()), entered, gate
 
 
@@ -555,6 +597,7 @@ async def test_d1_the_bridge_keeps_its_own_output(clock, monkeypatch, personalit
         await _wait_tone(rig, _TONE_AFTER, "the tone on the new stream")
         assert bridge._tx_enabled
     finally:
+        _open_gates(rig)
         rig.pump.slow = False
         try:
             await pump.finish(bridge.stop(), "bridge stop")
@@ -754,8 +797,10 @@ async def test_a_second_press_of_the_episode_has_sound_after_the_round(
         if round == "succeeds":
             rig.refused.clear()
         # Round 2 is held inside its re-establish — AFTER the state it
-        # builds was computed — and press 2 comes in beside it.
+        # builds was computed — and press 2 comes in beside it. The
+        # gate belongs to the rig, so the teardown opens it first.
         entered, gate = asyncio.Event(), asyncio.Event()
+        rig.gates.append(gate)
         original = session._rearm_rx
 
         async def gated_rearm():
@@ -858,7 +903,7 @@ async def test_browser_stop_and_next_press_beside_a_queued_round(
         _long_backoff(monkeypatch, session._rx_repair, 3.0)
         await _dead_capture(rig, "one")
         await _no_lock(rig)
-        entered, gate = _gated(monkeypatch, rig.driver, "start_tx")
+        entered, gate = _gated(monkeypatch, rig.driver, "start_tx", rig=rig)
         await _ws_send_text(rig.writer, _TX_START)
         await pump.wait_for(lambda: entered.is_set() or None, "leg opening")
         await pump.wait_for(
@@ -1318,7 +1363,7 @@ async def test_an_edge_beside_a_listener_is_applied(
         if edge == "release":
             lease = await pump.finish(session.acquire_tx("web"), "the press")
         rig.refused.clear()
-        entered, gate = _gated(monkeypatch, session._radio, "start_rx")
+        entered, gate = _gated(monkeypatch, session._radio, "start_rx", rig=rig)
         late = asyncio.create_task(session.subscribe_rx("late"))
         await pump.wait_for(lambda: entered.is_set() or None, "the listener's open")
         assert session._lock.locked()
@@ -1353,10 +1398,10 @@ async def test_a_press_beside_a_round_ends_while_its_leg_opens(
     _long_backoff(monkeypatch, session._rx_repair, 60.0)
     try:
         rig.refused.add("open_rx")
-        in_round, end_round = _gated(monkeypatch, session, "_rearm_rx")
+        in_round, end_round = _gated(monkeypatch, session, "_rearm_rx", rig=rig)
         await pump.wait_for(lambda: in_round.is_set() or None, "the round", 120.0)
         lease = await pump.finish(session.acquire_tx("web"), "the press")
-        entered, gate = _gated(monkeypatch, session._radio, "start_tx")
+        entered, gate = _gated(monkeypatch, session._radio, "start_tx", rig=rig)
         end_round.set()
         await pump.wait_for(lambda: entered.is_set() or None, "the leg opening")
         assert session._lock.locked()

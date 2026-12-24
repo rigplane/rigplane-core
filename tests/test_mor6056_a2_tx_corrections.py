@@ -64,7 +64,7 @@ async def _browser_lease_beside_a_holder(clock, monkeypatch, personality):
     lease.never_waits = True
     assert rig.driver.tx_running
     opens = _count_output_opens(rig, monkeypatch)
-    holder, entered, gate = _lock_holder(session)
+    holder, entered, gate = _lock_holder(session, rig=rig)
     await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
     await pump.finish(session._radio.stop_tx(), "the round closing the leg")
     assert not rig.driver.tx_running
@@ -168,7 +168,7 @@ async def test_release_beside_holder_failed_receive_leaves_no_leg_real(
             raise RuntimeError("receive gone")
 
         monkeypatch.setattr(session.bus, "restart_rx", fail_restart)
-        holder, entered, gate = _lock_holder(session)
+        holder, entered, gate = _lock_holder(session, rig=rig)
         await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
         await pump.finish(lease.release(), "the release beside the holder")
         assert rig.driver.tx_running, "the leg was not up at the release"
