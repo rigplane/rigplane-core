@@ -17,6 +17,8 @@
     /** Key of the row the radio's observed state reports; the only RX mark. */
     rxKey: string | null;
     groupLabel: (group: number) => string;
+    /** The group column's name: groups, or the bands of a band-addressed radio. */
+    groupHeading: string;
     onSort: (column: MemoryColumnId) => void;
     onTune: (row: MemoryRow) => void;
     tuneDisabledReason?: string;
@@ -45,7 +47,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, tuneDisabledReason, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, groupHeading, onSort, onTune, tuneDisabledReason, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -57,15 +59,17 @@
     group: '6.5rem',
   };
 
-  const COL_LABEL: Record<MemoryColumnId, string> = {
+  const COL_LABEL: Record<Exclude<MemoryColumnId, 'group'>, string> = {
     number: 'core.memory.window.column.number',
     name: 'core.memory.window.column.name',
     frequency: 'core.memory.window.column.frequency',
     mode: 'core.memory.window.column.mode',
     tone: 'core.memory.window.column.tone',
     shift: 'core.memory.window.column.shift',
-    group: 'core.memory.window.column.group',
   };
+
+  const heading = (column: MemoryColumnId): string =>
+    column === 'group' ? groupHeading : t(COL_LABEL[column]);
 
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
   let hasActions = $derived((onRename !== undefined && onDelete !== undefined) || onClear !== undefined);
@@ -95,10 +99,10 @@
         role="columnheader"
         aria-sort={sort === column ? (dir === 1 ? 'ascending' : 'descending') : undefined}
         data-testid="mw-sort-{column}"
-        title={t('core.memory.window.sortBy', { column: t(COL_LABEL[column]) })}
+        title={t('core.memory.window.sortBy', { column: heading(column) })}
         onclick={() => onSort(column)}
       >
-        {t(COL_LABEL[column])}
+        {heading(column)}
         {#if sort === column}
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d={dir === 1 ? 'M6 14l6-6 6 6' : 'M6 10l6 6 6-6'} />

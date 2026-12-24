@@ -4,6 +4,7 @@
   import UiButton from './UiButton.svelte';
   import {
     fieldClaimsEscape,
+    handleForceOffKey,
     isBackdropClick,
     pushModalDialog,
     queryFocusable,
@@ -120,22 +121,7 @@
     // layout shortcuts either. Only Enter/Space (the button's own
     // activation — never cancelled) and Tab (the step back into the cycle)
     // live; every other key is cancelled right here.
-    if (event.target instanceof HTMLElement && event.target.closest('[data-tx-force-off]')) {
-      if (event.key === 'Tab') {
-        event.preventDefault();
-        event.stopPropagation();
-        const nodes = queryFocusable(panel);
-        (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
-      } else if (event.key === 'Enter' || event.key === ' ') {
-        // Stop the leak to the shortcuts only: the default button
-        // activation (UNKEY fires) must survive.
-        event.stopPropagation();
-      } else {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-      return;
-    }
+    if (handleForceOffKey(event, queryFocusable(panel))) return;
     if (event.key === 'Escape') {
       // A popup or menu on top owns this keypress — Escape closes only
       // the topmost thing (MOR-6205).

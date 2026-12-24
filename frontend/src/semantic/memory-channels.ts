@@ -38,14 +38,19 @@ export function loadMemoryChannels(): Map<number, MemoryEntry> {
   }
 }
 
-/** Writes the whole catalog back to `localStorage`. Swallows a write failure
- *  (quota, private-browsing) the same way the pre-extraction inline code did. */
-export function persistMemoryChannels(channels: ReadonlyMap<number, MemoryEntry>): void {
+/** Writes the whole catalog back to `localStorage`. Returns false when the
+ *  browser refused the write (quota, private browsing): nothing was saved,
+ *  and the caller must say so (MOR-6318). */
+export function persistMemoryChannels(channels: ReadonlyMap<number, MemoryEntry>): boolean {
   try {
     const obj: Record<string, MemoryEntry> = {};
     for (const [k, v] of channels) {
       obj[String(k)] = v;
     }
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(obj));
-  } catch { /* ignore */ }
+    return true;
+  } catch (error) {
+    console.warn('[memory] the browser refused to save the channel list:', error);
+    return false;
+  }
 }
