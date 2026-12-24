@@ -115,6 +115,8 @@ class AudioStats:
     out_of_order_packets: int
     playout_delay_ms: float = 0.0
     playout_target_ms: float = 0.0
+    # Buffered in time, discarded because the playout timer ran too late.
+    late_playout_packets_dropped: int = 0
 
     @classmethod
     def inactive(cls) -> "AudioStats":
@@ -161,6 +163,7 @@ class AudioStats:
             "out_of_order_packets": self.out_of_order_packets,
             "playout_delay_ms": self.playout_delay_ms,
             "playout_target_ms": self.playout_target_ms,
+            "late_playout_packets_dropped": self.late_playout_packets_dropped,
         }
 
 
@@ -476,6 +479,7 @@ class _RxPlayoutBuffer:
         self.gap_count = 0
         self.underrun_count = 0
         self.overrun_count = 0
+        self.late_playout_count = 0
 
     @property
     def depth(self) -> int:
@@ -865,7 +869,10 @@ class _RxPlayoutBuffer:
             self._silence_elapsed = 0.0
             if not expired:
                 self._resuming = False
-            if self._shrink(now, datagram, seq + 1) or expired:
+            shrunk = self._shrink(now, datagram, seq + 1)
+            if expired:
+                self.late_playout_count += 1
+            if shrunk or expired:
                 return None
             return datagram.packet
 
@@ -984,6 +991,7 @@ class AudioStream:
         self._rx_overruns = 0
         self._rx_duplicates_dropped = 0
         self._rx_stale_packets_dropped = 0
+        self._rx_late_playout_dropped = 0
         self._rx_out_of_order_packets = 0
         self._rx_last_seq: int | None = None
 
@@ -997,6 +1005,7 @@ class AudioStream:
         self._rx_overruns = 0
         self._rx_duplicates_dropped = 0
         self._rx_stale_packets_dropped = 0
+        self._rx_late_playout_dropped = 0
         self._rx_out_of_order_packets = 0
         self._rx_last_seq = None
 
@@ -1045,6 +1054,8 @@ class AudioStream:
         self._rx_overruns = self._jitter_buffer.overrun_count
         self._rx_duplicates_dropped = self._jitter_buffer.duplicate_count
         self._rx_stale_packets_dropped = self._jitter_buffer.stale_count
+        if isinstance(self._jitter_buffer, _RxPlayoutBuffer):
+            self._rx_late_playout_dropped = self._jitter_buffer.late_playout_count
 
     def _build_audio_stats(self) -> AudioStats:
         self._sync_jitter_stats()
@@ -1084,6 +1095,7 @@ class AudioStream:
             out_of_order_packets=self._rx_out_of_order_packets,
             playout_delay_ms=playout_delay_ms,
             playout_target_ms=playout_target_ms,
+            late_playout_packets_dropped=self._rx_late_playout_dropped,
         )
 
     def get_audio_stats(self) -> dict[str, AudioStatsValue]:
@@ -1102,6 +1114,9 @@ class AudioStream:
         - ``estimated_latency_ms``: current buffering latency estimate in ms (>= 0.0).
         - ``playout_delay_ms`` / ``playout_target_ms``: applied and requested
           LAN RX playout delay in ms (0 when adaptive playout is inactive).
+        - ``late_playout_packets_dropped``: packets that were buffered in time but
+          discarded because the playout timer ran too late (>= 0). They are not
+          part of ``packets_lost`` or ``stale_packets_dropped``.
         - ``jitter_buffer_depth_packets`` / ``jitter_buffer_pending_packets``:
           packet counts (>= 0).
         """

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- LAN receive audio: sound packets that arrived in time but were discarded because the computer was busy are now counted as `late_playout_packets_dropped` in the audio statistics and in the runtime status. (MOR-6504)
+
 ## [3.6.9] - 2026-12-23
 
 ### Fixed
