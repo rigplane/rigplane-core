@@ -1683,12 +1683,14 @@ const LANDSCAPE_VIEWPORTS = [
   { width: 667, height: 375 },
 ] as const;
 
-// The message's content box (text + Resume) at the DEFAULT divider, as
-// 3f1fcc29e8 draws it in landscape — the present place, identical with
-// and without a line. Measured with this suite's stub.
-const DEFAULT_DIVIDER_MESSAGE_BOX: Record<string, Box> = {
-  '844x390': { x: 313, y: 101, width: 262, height: 24 },
-  '667x375': { x: 224.5, y: 96.5, width: 262, height: 24 },
+// The place of the message's content box (text + Resume) at the DEFAULT
+// divider, as 3f1fcc29e8 draws it in landscape: its horizontal centre, top
+// and height, measured with this suite's stub. Its width, and with it its
+// left edge, follow the host's text font (262 px on Linux, about 268 px on
+// macOS), so they are compared between the states instead of pinned.
+const DEFAULT_DIVIDER_MESSAGE_PLACE: Record<string, { centreX: number; y: number; height: number }> = {
+  '844x390': { centreX: 444, y: 101, height: 24 },
+  '667x375': { centreX: 355.5, y: 96.5, height: 24 },
 };
 
 /** The content box of the panorama's hidden message: a Range over the overlay's children (the text and its button). */
@@ -1768,7 +1770,8 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
       const column = page.locator('.m-ls-overlay');
       const resume = page.getByTestId('scope-turn-on');
       const restoring = page.getByTestId('rx-audio-restoring');
-      const expectedBox = DEFAULT_DIVIDER_MESSAGE_BOX[size];
+      const expectedPlace = DEFAULT_DIVIDER_MESSAGE_PLACE[size];
+      let firstStateBox: Box | null = null;
 
       const states = [
         { name: 'no-line', lineTestId: null as string | null,
@@ -1813,9 +1816,17 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
           // unchanged to the pixel.
           expect(Math.abs(box.y + box.height - (rowBox.y + rowBox.height - 6)),
             `${label}: the message is not 6 px above the divider`).toBeLessThanOrEqual(0.5);
+          const place = { centreX: box.x + box.width / 2, y: box.y, height: box.height };
+          for (const edge of ['centreX', 'y', 'height'] as const) {
+            expect(Math.abs(place[edge] - expectedPlace[edge]),
+              `${label}: the message's ${edge} moved from the present place (${place[edge].toFixed(2)} vs ${expectedPlace[edge].toFixed(2)})`)
+              .toBeLessThanOrEqual(0.5);
+          }
+          // Identical with and without a line: the first state has none.
+          firstStateBox ??= box;
           for (const edge of ['x', 'y', 'width', 'height'] as const) {
-            expect(Math.abs(box[edge] - expectedBox[edge]),
-              `${label}: the message's ${edge} moved from the present place (${box[edge].toFixed(2)} vs ${expectedBox[edge].toFixed(2)})`)
+            expect(Math.abs(box[edge] - firstStateBox[edge]),
+              `${label}: the line changed the message's ${edge} (${box[edge].toFixed(2)} vs ${firstStateBox[edge].toFixed(2)})`)
               .toBeLessThanOrEqual(0.5);
           }
         }
