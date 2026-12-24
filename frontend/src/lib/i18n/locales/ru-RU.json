@@ -549,6 +549,8 @@
   "core.memory.csv.loss.unreadable": "Нечитаемых каналов пропущено: {count}",
   "core.memory.csv.matchAsk": "RigPlane не знает такой файл. Укажите, что в каждом столбце.",
   "core.memory.csv.matchFrequency": "Укажите столбец с частотой.",
+  "core.memory.csv.matchOpen": "Указать столбцы…",
+  "core.memory.csv.matchOpenTooltip": "Указать, что в каждом столбце, например если Location это город",
   "core.memory.csv.matchTwice": "Два столбца отмечены одинаково.",
   "core.memory.csv.modeChoose": "Выберите…",
   "core.memory.csv.modeMissing": "Режим для каналов, где он не указан",

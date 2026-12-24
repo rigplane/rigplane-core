@@ -40,7 +40,8 @@ export interface MemoryCsvImportOptions {
   /**
    * Explicit column mapping for an unknown layout (column index to channel
    * field, or `'not-used'`). Bypasses header recognition entirely, including
-   * the Location-first rule. Without it the header must be CHIRP's layout.
+   * the Location-first rule. Without it the header must be CHIRP's layout:
+   * Location first and a Frequency column.
    */
   mapping?: MemoryCsvColumnMapping;
   /** False when the file has no header row and starts with data. Default true. */
@@ -520,7 +521,10 @@ export function importMemoryCsv(
   if (options.mapping) {
     access = explicitAccess(options.mapping, hasHeader ? headers : null);
   } else {
-    if (headers.length === 0 || headers[0]?.toLowerCase() !== 'location') {
+    // "Location" alone proves nothing: in a list of one's own it can be a town.
+    const isChirp = headers[0]?.toLowerCase() === 'location'
+      && headers.some((header) => header.toLowerCase() === 'frequency');
+    if (!isChirp) {
       return refuse('unknown-layout', headers[0] ?? null, delimiter, headers);
     }
     access = ruleAccess(headers);

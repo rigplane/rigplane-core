@@ -576,6 +576,8 @@
   "core.memory.csv.loss.unreadable": "読み取れないため除外: {count}",
   "core.memory.csv.matchAsk": "RigPlane はこの形式を認識できません。各列の内容を選択してください。",
   "core.memory.csv.matchFrequency": "周波数の列を選択してください。",
+  "core.memory.csv.matchOpen": "列を指定…",
+  "core.memory.csv.matchOpenTooltip": "各列の内容を指定します。たとえば Location が地名の場合",
   "core.memory.csv.matchTwice": "2 つの列に同じ項目が選択されています。",
   "core.memory.csv.modeChoose": "選択…",
   "core.memory.csv.modeMissing": "モードのないチャンネルに使うモード",
