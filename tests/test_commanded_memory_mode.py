@@ -13,7 +13,7 @@ from collections.abc import Sequence
 import pytest
 
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
-from rigplane.backends.yaesu_cat.transport import CatCommandRejected
+from rigplane.backends.yaesu_cat.transport import CatCommandRejected, CatTimeoutError
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import VfoNotRestoredError
 from rigplane.core.radio_protocol import TuningSource
@@ -245,6 +245,9 @@ class _Ftx1:
         }
         self.memory = "0"
         self.refuse = refuse
+        self.lose_confirmation = False
+        self.poll_before_recall = False
+        self.comes_back_to: dict[str, str] | None = None
         self.writes: list[str] = []
         self.radio = _ftx1_answers_radio({})
         self.radio._transport.query.side_effect = self._query
@@ -254,6 +257,9 @@ class _Ftx1:
         if command == "IF;":
             return f"IF00001{self.vfo['FA']}+000000{self.vfo['MD0']}{self.memory}2000"
         if command == "VM0;":
+            if self.lose_confirmation:
+                self.lose_confirmation = False
+                raise CatTimeoutError("no answer", command=command)
             return "VM011" if self.memory == "1" else "VM000"
         key = command.rstrip(";")
         if key not in self.vfo:
@@ -266,9 +272,13 @@ class _Ftx1:
         if self.refuse and body.startswith(self.refuse):
             raise CatCommandRejected("?;", command=command)
         if body.startswith("MC0"):
+            if self.poll_before_recall:
+                await self.radio.read_tuning_state()
             self.vfo, self.memory = dict(self.stored), "1"
         elif body == "VM000":
             self.memory = "0"
+            if self.comes_back_to is not None:
+                self.vfo = dict(self.comes_back_to)
         else:
             key = next(key for key in self.vfo if body.startswith(key))
             self.vfo[key] = body[len(key) :]
@@ -306,6 +316,57 @@ async def test_ftx1_return_names_what_the_radio_did_not_take_back() -> None:
         await sim.radio.select_tuning_source(TuningSource.VFO)
     assert error.value.reason_code == "vfo_not_restored"
     assert (sim.vfo["FA"], sim.vfo["MD0"], sim.vfo["CT0"]) == ("444450000", "4", "1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_before_recall", [False, True])
+async def test_ftx1_return_restores_after_a_recall_nobody_confirmed(
+    poll_before_recall: bool,
+) -> None:
+    """The radio took the recall; only its confirmation was lost.
+
+    A state poll that still sees the VFO just before the switch must not
+    throw the saved settings away either.
+    """
+    sim = _Ftx1()
+    before = dict(sim.vfo)
+    sim.lose_confirmation = True
+    sim.poll_before_recall = poll_before_recall
+    with pytest.raises(CatTimeoutError):
+        await sim.radio.set_memory_mode(1, group=0)
+    assert sim.memory == "1"
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert sim.vfo == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["entered at the radio", "reconnected", "next recall"])
+async def test_ftx1_return_says_so_when_the_earlier_vfo_is_not_known(case: str) -> None:
+    """Seen on a real FTX-1 (2026-12-24 14:35): the VFO stays on the channel."""
+    sim = _Ftx1()
+    if case == "reconnected":
+        await sim.radio.set_memory_mode(1, group=0)
+        sim.radio._advance_identity_generation()
+    else:
+        sim.vfo, sim.memory = dict(sim.stored), "1"
+        if case == "next recall":
+            await sim.radio.set_memory_mode(2, group=0)
+    sim.writes.clear()
+    with pytest.raises(VfoNotRestoredError):
+        await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert (sim.writes, sim.memory) == (["VM000"], "0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["FA", "MD0", "CN00"])
+async def test_ftx1_return_is_silent_when_the_operators_vfo_came_back(
+    setting: str,
+) -> None:
+    sim = _Ftx1()
+    sim.comes_back_to = {**sim.stored, setting: sim.vfo[setting]}
+    sim.vfo, sim.memory = dict(sim.stored), "1"
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert (sim.writes, sim.vfo) == (["VM000"], sim.comes_back_to)
 
 
 @pytest.mark.asyncio

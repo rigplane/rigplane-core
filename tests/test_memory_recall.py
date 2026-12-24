@@ -353,8 +353,9 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
 @pytest.mark.parametrize(
     ("source", "reply", "target", "written"),
     [
-        # VFO: VM000; then the VM0; readback confirms VM000;.
-        ("vfo", b"VM000;", TuningSource.VFO, [b"VM000;", b"VM0;"]),
+        # VFO: VM000; then the VM0; readback confirms VM000;. IF; first asks
+        # whether a memory is being left at all (MOR-6430).
+        ("vfo", b"VM000;", TuningSource.VFO, [b"IF;", b"VM000;", b"VM0;"]),
         # Memory (MOR-5759, real FTX-1 2026-12-15): VM011; is rejected by
         # the radio, so memory mode is entered by re-selecting the radio's
         # current memory channel — MC0; read, MC write, VM0; confirm.
@@ -460,7 +461,7 @@ async def test_ftx1_web_channel_and_group_recalls_the_channel_the_arrows_send(
         # The channel write is refused: the mode switch never runs.
         ({"channel": 25, "recall": True}, [b"IF;", b"MC000025;"]),
         # The VFO write itself is refused.
-        ({"source": "vfo"}, [b"VM000;"]),
+        ({"source": "vfo"}, [b"IF;", b"VM000;"]),
         # The current-channel read is refused: no MC write follows.
         ({"source": "memory"}, [b"IF;", b"MC0;"]),
     ],
@@ -486,10 +487,10 @@ async def test_ftx1_web_rejected_switch_reports_radio_nak(
 
 @pytest.mark.asyncio
 async def test_ftx1_switch_reports_a_nak() -> None:
-    radio, wire = _serial_radio([b"?;"])
+    radio, wire = _serial_radio([b"?;"] * 2)
     with pytest.raises(CommandRejectedError):
         await radio.select_tuning_source(TuningSource.VFO)
-    assert wire.written == [b"VM000;"]
+    assert wire.written == [b"IF;", b"VM000;"]
 
 
 @pytest.mark.asyncio
@@ -1053,7 +1054,7 @@ async def test_ftx1_web_serves_the_tag_and_the_switch_reaches_the_wire(
     assert status == (200 if protocol == "http" else None)
     assert result["ok"] is True
     assert [entry.command for entry in entries] == [SetMemoryMode(TuningSource.VFO)]
-    assert wire.written == [b"VM000;", b"VM0;"]
+    assert wire.written == [b"IF;", b"VM000;", b"VM0;"]
 
 
 @pytest.mark.asyncio
