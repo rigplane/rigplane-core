@@ -290,7 +290,7 @@
   --v2-vfo-main-freq-inactive: var(--v2-text-muted);
   --v2-vfo-main-freq-hover: var(--v2-text-white);
   --v2-vfo-main-freq-selected-bg: var(--v2-accent-cyan);
-  --v2-vfo-main-freq-selected-text: var(--v2-text-white);
+  --v2-vfo-main-freq-selected-text: var(--btn-on-accent-text, var(--v2-text-white));
   
   --v2-vfo-sub-freq-active: var(--v2-text-white);
   --v2-vfo-sub-freq-inactive: var(--v2-text-muted);

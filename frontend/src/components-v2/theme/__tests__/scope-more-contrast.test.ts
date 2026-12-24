@@ -153,6 +153,8 @@ const ACCENTS = ['cyan', 'green'].flatMap((name) => ['app', 'card', 'panel', 'da
 const ON_ACCENT: Array<[string, string]> = [
   ['confirm dialog', rule(confirm, '.btn-primary')], ['report dialog', rule(report, '.btn-primary')],
   ['receiver switch', rule(receiver, '.segment.is-active')], ['theme picker', rule(picker, '.vfo-theme-btn.active')],
+  ['selected MAIN frequency digit',
+    'color: var(--v2-vfo-main-freq-selected-text); background: var(--v2-vfo-main-freq-selected-bg);'],
 ];
 
 function weakest(pairs: Array<[string, string, string[]]>, tokens: Tokens): string[] {
@@ -231,6 +233,7 @@ describe('MOR-6436: dark themes keep the colours they had', () => {
       expect(now(toolbar, '.gear-label')).toEqual([139, 148, 158, 1]);
       expect(now(confirm, '.btn-primary')).toEqual([10, 10, 15, 1]);
       expect(own).not.toHaveProperty('--btn-on-accent-text');
+      expect(base['--v2-vfo-main-freq-selected-text']).toBe('var(--btn-on-accent-text, var(--v2-text-white))');
       expect(own).not.toHaveProperty('--btn-disabled-text');
       expect(literal(declared(disabledKey, 'opacity'), tokens)).toBe('0.45');
       expect(literal(declared(disabledSection, 'opacity'), tokens)).toBe('0.45');
