@@ -20,6 +20,7 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
     TURN_ALLOCATION_LOST,
     TURN_CREDENTIALS_EXPIRED,
     TURN_RECOVERY_TIMEOUT_S,
+    TurnAllocationError,
     IceServer,
     TurnFailureReason,
     _TurnPeerRefused,
@@ -864,6 +865,22 @@ async def test_channel_bind_403_is_not_retried(
     assert len(double.binds()) == 1
     assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
         "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=403"
+    ]
+
+
+async def test_channel_bind_437_loses_the_allocation_for_any_peer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Allocation Mismatch is about the allocation, not about the peer bound."""
+    install_ice_gathering_policy()
+    double = await _double_with([437])
+    async with _allocated(double) as client:
+        with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+            async with asyncio.timeout(_OP_TIMEOUT_S):
+                await client.channel_bind(0x4000, _PEER)
+        await await_until(lambda: double.deletions == 1)
+    assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+        "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=437"
     ]
 
 

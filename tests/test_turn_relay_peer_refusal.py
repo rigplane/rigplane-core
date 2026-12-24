@@ -55,6 +55,9 @@ class _TurnResponder(asyncio.DatagramProtocol):
         self.available: list[_RelaySocket] = []
         self.allocations: dict[_Address, _RelaySocket] = {}
         self.private_attempts: Counter[tuple[_Address, _Address]] = Counter()
+        self.allocated = 0
+        self.live_allocations = 0
+        self.selected: list[str] = []
         self.accepted: set[_Address] = set()
         self.private_request_seen = asyncio.Event()
         self.refusal_sent = asyncio.Event()
@@ -95,6 +98,7 @@ class _TurnResponder(asyncio.DatagramProtocol):
                     relay = self.available.pop()
                     relay.client = addr
                     self.allocations[addr] = relay
+                    self.allocated += 1
                 response_attrs = {
                     "XOR-MAPPED-ADDRESS": addr,
                     "XOR-RELAYED-ADDRESS": relay.transport.get_extra_info("sockname"),
@@ -179,7 +183,7 @@ async def _dial(
     private_count: int = 1,
     private_bind_delay: float | None = 0,
     connected: asyncio.Event | None = None,
-) -> tuple[Counter[tuple[_Address, _Address]], list[Any]]:
+) -> tuple[_TurnResponder, list[Any]]:
     """Connect two relay-only peers; ``refused`` names who sees the private one."""
     install_ice_gathering_policy()
     loop = asyncio.get_running_loop()
@@ -281,6 +285,11 @@ async def _dial(
                 await answerer.send(b"and back")
                 assert await offerer.recv() == b"and back"
                 assert not server.deleted.is_set()
+                server.live_allocations = len(server.allocations)
+                server.selected = [
+                    peer._nominated[1].local_candidate.type  # noqa: SLF001
+                    for peer in peers
+                ]
                 deletion.cancel()
 
             expected = {
@@ -297,13 +306,16 @@ async def _dial(
         gc.collect()
     finally:
         loop.set_exception_handler(previous_handler)
-    return server.private_attempts, unhandled
+    return server, unhandled
 
 
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("refused", ["answerer", "offerer", "both"])
 async def test_relay_connects_after_private_peer_refusal(refused: str) -> None:
-    await _dial(refused)
+    server, _ = await _dial(refused)
+    assert server.selected == ["relay", "relay"]
+    # One allocation for each peer, and both still the ones made while gathering.
+    assert (server.allocated, server.live_allocations) == (2, 2)
 
 
 @pytest.mark.timeout(15)
@@ -341,7 +353,8 @@ async def test_relay_connects_after_slow_private_binds(
 
 @pytest.mark.timeout(15)
 async def test_relay_connects_after_private_peer_refusal_on_nonce_retry() -> None:
-    attempts, unhandled = await _dial("offerer", challenge_private=True)
+    server, unhandled = await _dial("offerer", challenge_private=True)
+    attempts = server.private_attempts
     assert [(peer, count) for (_, peer), count in attempts.items()] == [
         (_PRIVATE_PEER, 2)
     ]
@@ -353,7 +366,8 @@ async def test_relay_connects_after_private_peer_refusal_on_nonce_retry() -> Non
 async def test_refused_peer_is_not_looped_and_leaves_no_task_error(
     refused: str,
 ) -> None:
-    attempts, unhandled = await _dial(refused)
+    server, unhandled = await _dial(refused)
+    attempts = server.private_attempts
     assert all(
         peer == _PRIVATE_PEER and count <= 2 for (_, peer), count in attempts.items()
     ), attempts
