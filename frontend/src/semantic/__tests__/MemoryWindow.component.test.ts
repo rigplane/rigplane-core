@@ -770,6 +770,17 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     flushSync();
   }
 
+  /** Type a name into the open "Edit channel" dialog and save it. */
+  async function editName(root: HTMLElement, name: string): Promise<void> {
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (root.querySelector('[data-testid="me-save"]') as HTMLElement).click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+  }
+
   it('saves the current frequency and mode at the lowest free number', () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
@@ -886,7 +897,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="mw-row-local/3"]')?.textContent).toContain('Other Tab');
   });
 
-  it('rename, delete and undo merge onto the list as it is NOW (MOR-6204)', () => {
+  it('edit, delete and undo merge onto the list as it is NOW (MOR-6204)', async () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
     }));
@@ -898,12 +909,10 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
       2: { freq: 433_500_000, mode: 'FM', name: 'Other Tab' },
     }));
 
-    // Rename keeps the other tab's channel.
-    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    // Edit keeps the other tab's channel.
+    (root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement).click();
     flushSync();
-    typeName(root, 'Tuesday Net');
-    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
-    flushSync();
+    await editName(root, 'Tuesday Net');
     expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
     expect(storedChannels()['2']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
 
@@ -980,28 +989,37 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('.mw-head')?.classList.contains('has-actions')).toBe(true);
   });
 
-  it('renames an entry through the dialog — name field only, Enter saves', () => {
+  it('edits a channel in the "Edit channel" dialog and takes the edit back with one click', async () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
     }));
-    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
-
-    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    const root = render({
+      radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' },
+      local: { onTune: vi.fn(() => true), modes: ['FM', 'USB'] },
+    });
+    const edit = root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement;
+    expect(edit.getAttribute('aria-label')).toBe('Edit');
+    edit.click();
     flushSync();
-    const dialog = root.querySelector('[data-testid="ui-dialog-panel"]');
-    expect(dialog?.querySelector('h1')?.textContent).toBe('Rename channel');
-    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
-    expect(input.value).toBe('River Club'); // the current name, editable
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    expect(input.value).toBe('River Club');
+    const mode = root.querySelector('[data-testid="me-mode"]') as HTMLSelectElement;
+    expect([...mode.options].map((option) => option.value)).toEqual(['FM', 'USB']);
+    mode.value = 'USB';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+    await editName(root, 'Tuesday Net');
 
-    input.value = 'Tuesday Net';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    flushSync();
-
-    // The frequency and mode are untouched; only the name changed.
-    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'USB', name: 'Tuesday Net' });
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Tuesday Net');
+    expect(root.querySelector('[data-testid="mw-edited"]')?.textContent).toContain('Changed: 01.');
+
+    (root.querySelector('[data-testid="mw-undo-edit"]') as HTMLElement).click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'River Club' });
+    expect(root.querySelector('[data-testid="mw-edited"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toBe('The old channel is back: 01.');
   });
 
   it('deletes with no confirmation and takes it back with one click', () => {
@@ -1053,7 +1071,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     const radio = radioOf();
     const root = render({ radio });
     await ready(radio.book);
-    expect(root.querySelector('[data-testid^="mw-rename-"]')).toBeNull();
+    expect(root.querySelector('[data-testid^="mw-edit-"]')).toBeNull();
     expect(root.querySelector('[data-testid^="mw-delete-"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
   });
@@ -1087,7 +1105,7 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     expect(root.querySelector('[data-testid="mw-save"]')?.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('never deletes or renames a different channel that took the number', () => {
+  it('never deletes or edits a different channel that took the number', async () => {
     otherTab({ 1: entry('One') }, false);
     const root = render({ radio: null, vfo: VFO });
     otherTab({ 1: entry('Other', 3_573_000) }, false);
@@ -1096,11 +1114,26 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     expect(notice(root)).toContain('changed in another tab');
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Other');
 
-    click(root, 'mw-rename-local/1');
+    click(root, 'mw-edit-local/1');
     otherTab({ 1: entry('Third', 1_840_000) });
-    click(root, 'mw-name-save');
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    input.value = 'Mine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    click(root, 'me-save');
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
     expect(stored()[1].name).toBe('Third');
-    expect(notice(root)).toContain('changed in another tab');
+    expect(root.querySelector('[data-testid="me-message"]')?.textContent).toContain('Nothing was changed');
+  });
+
+  it('says so when another tab filled the list while the name was typed', () => {
+    otherTab({ 1: entry('One') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    click(root, 'mw-save');
+    otherTab(full());
+    click(root, 'mw-name-save');
+    expect(root.querySelector('[data-testid="mw-name-error"]')?.textContent)
+      .toBe('The list is full — delete a channel first.');
   });
 
   it('says so when the browser refuses to save, and changes nothing', () => {
