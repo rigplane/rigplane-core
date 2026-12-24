@@ -1177,16 +1177,17 @@ async def test_discovery_timeout_before_any_busy_stays_fatal(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """MOR-3391 part 1b(c) (bench first run): silent first discoveries
-    retry twice, then stay fatal with today's message.
+    retry, then stay fatal with today's message.
 
-    Three unanswered first-connect discoveries — before any busy reject —
-    raise the discovery error (never the busy reason) after exactly three
-    attempts, one log line per attempt, about two cooldowns apart.  A radio
-    that is off looks the same and fails here, only slower.
+    Nine unanswered first-connect discoveries — before any busy reject —
+    raise the discovery error (never the busy reason), one log line per
+    attempt.  No busy cooldown runs between them (MOR-6463): each discovery
+    listens for ten seconds, so nine of them keep the 90 s of patience.  A
+    radio that is off looks the same and fails here.
     """
     clock = _VirtualClock()
     lc, mech, _events = _busy_lifecycle(clock, monkeypatch)
-    for _ in range(3):
+    for _ in range(9):
         mech.queue_discovery_timeout()
 
     with pytest.raises(TimeoutError, match="did not respond to discovery"):
@@ -1197,12 +1198,12 @@ async def test_discovery_timeout_before_any_busy_stays_fatal(
         for rec in caplog.records
         if rec.name == "rigplane.runtime.session_lifecycle"
     ]
-    assert mech.connect_calls == 3
-    assert [f"discovery attempt {n}/3 got no answer" for n in (1, 2, 3)] == [
+    assert mech.connect_calls == 9
+    assert [f"discovery attempt {n}/9 got no answer" for n in range(1, 10)] == [
         line for line in message_lines if line.startswith("discovery attempt")
     ]
     assert not any("busy" in line.lower() for line in message_lines)
-    assert clock.now - 1_000.0 == pytest.approx(2 * 30.0)
+    assert clock.now == 1_000.0
     assert lc.state is LifecycleState.DISCONNECTED
 
 
@@ -1249,7 +1250,7 @@ async def test_discovery_timeout_after_a_clean_connect_stays_fatal(
 
 
 # ---------------------------------------------------------------------------
-# MOR-3391 part 1b(c) — a silent first discovery retries twice, then gives up
+# MOR-3391 part 1b(c) — a silent first discovery retries, then gives up
 # ---------------------------------------------------------------------------
 
 
@@ -1259,9 +1260,9 @@ async def test_silent_first_discovery_then_grant_connects(
     """MOR-3391 part 1b(c) (bench second run): a silent first discovery
     retries once and connects.
 
-    The unanswered first attempt logs exactly one ``discovery attempt 1/3
-    got no answer`` line and waits out one busy-cadence cooldown; the
-    granted retry connects as today.
+    The unanswered first attempt logs exactly one ``discovery attempt 1/9
+    got no answer`` line; the next discovery starts at once (MOR-6463: no
+    login was refused, so no busy cooldown) and the granted retry connects.
     """
     clock = _VirtualClock()
     lc, mech, _events = _busy_lifecycle(clock, monkeypatch)
@@ -1278,14 +1279,14 @@ async def test_silent_first_discovery_then_grant_connects(
         for rec in caplog.records
         if rec.name == "rigplane.runtime.session_lifecycle"
     ]
-    assert lines.count("discovery attempt 1/3 got no answer") == 1
+    assert lines.count("discovery attempt 1/9 got no answer") == 1
     assert not any(
         line.startswith("discovery attempt")
-        and line != "discovery attempt 1/3 got no answer"
+        and line != "discovery attempt 1/9 got no answer"
         for line in lines
     )
     assert not any("busy" in line.lower() for line in lines)
-    assert clock.now - 1_000.0 == pytest.approx(30.0)
+    assert clock.now == 1_000.0
 
 
 async def test_silent_first_discovery_then_busy_uses_busy_rules(
@@ -1311,36 +1312,43 @@ async def test_silent_first_discovery_then_busy_uses_busy_rules(
     message = str(excinfo.value)
     assert "another client holds the session" in message
     assert "did not respond to discovery" not in message
-    # Silent attempt at +0, busy passes at +30/+60/+90, stop at +120.
+    # Silent attempt and first busy pass at +0, then +30/+60, stop at +90.
     assert mech.connect_calls == 5
     lines = [
         rec.getMessage()
         for rec in caplog.records
         if rec.name == "rigplane.runtime.session_lifecycle"
     ]
-    assert lines.count("discovery attempt 1/3 got no answer") == 1
+    assert lines.count("discovery attempt 1/9 got no answer") == 1
     assert lc.state is LifecycleState.DISCONNECTED
 
 
 @pytest.mark.timeout(20)
 @pytest.mark.parametrize("finish", ["connect", "cancel", "exhaust"])
-async def test_silent_discovery_publishes_hold_countdown(
-    virtual_clock,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_silent_discovery_serves_not_ready_without_a_countdown(
     finish: str,
 ) -> None:
-    from types import SimpleNamespace
-    from rigplane.runtime import session_lifecycle
+    """The hold signal is up from the first silent discovery to the end.
 
-    # Replace the module's clock view, never the process-wide time module.
-    monkeypatch.setattr(
-        session_lifecycle, "time", SimpleNamespace(monotonic=virtual_clock)
-    )
+    Start-up serves not-ready on that signal while the connect keeps
+    trying. No cooldown runs, so no retry countdown is published.
+    """
     mech = FakeMechanism()
     mech.queue_discovery_timeout()
+    retrying = asyncio.Event()
+    answer = asyncio.Event()
+    scripted_attempt = mech.connect_attempt
+
+    async def _attempt() -> AttemptResult:
+        if mech.connect_calls == 1:
+            retrying.set()
+            await answer.wait()
+        return await scripted_attempt()
+
+    mech.connect_attempt = _attempt  # type: ignore[method-assign]
     if finish == "exhaust":
-        mech.queue_discovery_timeout()
-        mech.queue_discovery_timeout()
+        for _ in range(8):
+            mech.queue_discovery_timeout()
     else:
         mech.queue_ok()
     lc = CoreRadioSessionLifecycle(
@@ -1348,36 +1356,28 @@ async def test_silent_discovery_publishes_hold_countdown(
         first_connect_busy_budget_s=600.0,
         first_connect_busy_cooldown_s=30.0,
     )
-    events: list[LifecycleEvent] = []
-    lc.add_event_listener(events.append)
     task = asyncio.create_task(lc.connect())
     try:
-        await virtual_clock.elapse(0)
+        await asyncio.wait_for(retrying.wait(), timeout=10.0)
         assert lc.startup_busy_hold_event.is_set()
-        assert lc.state is LifecycleState.COOLDOWN
-        assert events[-1].to_state is LifecycleState.COOLDOWN
-        assert events[-1].cooldown_remaining_s == pytest.approx(30.0)
-        assert lc.startup_busy_hold_retry_in_seconds == pytest.approx(30.0)
-        assert lc.status.cooldown_remaining_s == pytest.approx(30.0)
-        await virtual_clock.elapse(12.0)
-        assert lc.startup_busy_hold_retry_in_seconds == pytest.approx(18.0)
-        assert lc.status.cooldown_remaining_s == pytest.approx(18.0)
+        assert lc.state is LifecycleState.CONNECTING
+        assert lc.startup_busy_hold_retry_in_seconds is None
+        assert lc.status.cooldown_remaining_s is None
         if finish == "cancel":
             await lc.disconnect()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        elif finish == "exhaust":
-            await virtual_clock.elapse(48.0)
-            with pytest.raises(DiscoveryTimeout):
-                await task
-            assert mech.connect_calls == 3
         else:
-            await virtual_clock.elapse(18.0)
-            await task
-            assert mech.connect_calls == 2
+            answer.set()
+            if finish == "exhaust":
+                with pytest.raises(DiscoveryTimeout):
+                    await task
+                assert mech.connect_calls == 9
+            else:
+                await task
+                assert mech.connect_calls == 2
         assert not lc.startup_busy_hold_event.is_set()
         assert lc.startup_busy_hold_retry_in_seconds is None
-        assert lc.status.cooldown_remaining_s is None
     finally:
         if not task.done():
             task.cancel()
