@@ -39,6 +39,7 @@ from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
+    MeterCalibrationPoint,
     ScopeFixedEdgeRange,
     MemoryProfile,
     MemoryWriteLayout,
@@ -201,14 +202,6 @@ ControlDomainSpec = (
     | LookupControlDomainSpec
     | EncodedControlDomainSpec
 )
-
-
-class MeterCalibrationPoint(TypedDict):
-    """One calibration point for a meter (from TOML ``[[meters.*.calibration]]``)."""
-
-    raw: int
-    actual: float
-    label: str
 
 
 class RuleSpec(TypedDict, total=False):
