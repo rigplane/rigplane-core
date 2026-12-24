@@ -16,6 +16,8 @@ The OS file lock is the authority: it is released by the OS when the holder
 exits, including SIGKILL, so a restart after a crash is never blocked. The
 pid written into the lock file is only a hint for the refusal message — a
 stale pid is never treated as authority, and no lock file is ever deleted.
+A clean shutdown clears the hint (MOR-6200): the next start then knows that
+the last process left no transmission of its own behind.
 """
 
 from __future__ import annotations
@@ -162,10 +164,16 @@ class ResidentLock:
         self.pid = os.getpid()
         self._handle = handle
         self._closed = False
+        #: Whether the last holder left through :meth:`mark_clean_exit`.
+        self.previous_exit_clean = _exchange_hint(handle, str(self.pid))
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def mark_clean_exit(self) -> None:
+        """Clear the pid hint; the last step of a shutdown that owes nothing."""
+        _exchange_hint(self._handle, "")
 
     def close(self) -> None:
         if not self._closed:
@@ -187,6 +195,29 @@ class ResidentLock:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+def _exchange_hint(handle: BinaryIO, hint: str) -> bool:
+    """Write *hint* after the locked byte; whether a cleared one was there.
+
+    Cleared is a file of exactly the locked byte: a new file is empty, and a
+    process that did not end cleanly leaves its pid.
+    """
+    try:
+        cleared = handle.seek(0, os.SEEK_END) == _PID_OFFSET
+        # Emptied first: a write that then fails does not read as cleared.
+        handle.truncate(0)
+        handle.seek(0)
+        handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    except OSError as exc:
+        # The lock itself is already held, so keep it and start with a warning.
+        logger.warning(
+            "single-instance guard pid hint unwritable (%s); holding the lock", exc
+        )
+        return False
+    return cleared
 
 
 _HELD: dict[str, ResidentLock] = {}
@@ -211,6 +242,7 @@ def acquire_resident_lock(
     path = lock_file_for_identity(identity, cache_dir=cache_dir)
     held = _HELD.get(str(path))
     if held is not None and not held.closed:
+        held.previous_exit_clean = _exchange_hint(held._handle, str(held.pid))
         return held
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -248,20 +280,6 @@ def acquire_resident_lock(
             "single-instance guard unavailable (%s); starting without it", exc
         )
         return None
-    try:
-        # The pid hint lives outside the locked byte so a refused process
-        # can still read it.
-        handle.seek(_PID_OFFSET)
-        handle.truncate()
-        handle.write(str(os.getpid()).encode("ascii"))
-        handle.flush()
-    except OSError as exc:
-        # The pid is only a hint for the refusal message; the lock itself
-        # is already held, so keep it and start with a warning.
-        logger.warning(
-            "single-instance guard pid hint unwritable (%s); holding the lock",
-            exc,
-        )
     lock = ResidentLock(identity, path, handle)
     _HELD[str(path)] = lock
     return lock

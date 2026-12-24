@@ -4560,7 +4560,8 @@ class YaesuCatRadio:
         async def write(is_current: Callable[[], bool]) -> None:
             await self._write("set_tuner", is_current=is_current, **params)
 
-        await self._local_tx_work.run(write)
+        # The internal tuner's ON keys nothing; any other type or state may.
+        await self._local_tx_work.run(write, keys_radio=(typ, state) != (0, 1))
 
     # -- Contour / S-DX (CO) -----------------------------------------------
 
@@ -4835,7 +4836,8 @@ class YaesuCatRadio:
         if value == 0 or self._local_tx_work is None:
             await write(lambda: True)
         else:
-            await self._local_tx_work.run(write)
+            # Only tune transmits; ON stays under the fence but keys nothing.
+            await self._local_tx_work.run(write, keys_radio=value != 1)
 
     async def send_cw_text(self, text: str) -> None:
         """Send CW text by writing a keyer memory and playing it (MOR-3678).

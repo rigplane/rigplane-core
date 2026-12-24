@@ -824,13 +824,13 @@ async def test_provider_and_primary_loss_fence_before_cleanup_and_no_old_replay(
     with pytest.raises(ControllerError):
         server._controller.validate(local)
     key, primary = await remote(server)
-    force_off = AsyncMock(wraps=managed.force_off)
-    monkeypatch.setattr(managed, "force_off", force_off)
+    release = AsyncMock(wraps=managed.release_ours)
+    monkeypatch.setattr(managed, "release_ours", release)
     server._controller.disconnect_control("native")
     with pytest.raises(ControllerError):
         server._controller.validate(primary)
     await server._controller.settle()
-    force_off.assert_awaited_once_with()
+    release.assert_awaited_once_with()
     fresh, current = await remote(server)
     source = object()
     audio = server._controller.attach(fresh, "auxiliary", "fresh-audio")
