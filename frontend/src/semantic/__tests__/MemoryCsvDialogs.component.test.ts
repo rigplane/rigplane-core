@@ -31,6 +31,15 @@ async function choose(content: BlobPart, until: string): Promise<void> {
   await vi.waitFor(() => { flushSync(); expect(at(until)).not.toBeNull(); }, { timeout: 20_000 });
 }
 
+function pick(testid: string, value: string): void {
+  const select = at(testid) as HTMLSelectElement;
+  select.value = value;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+}
+const options = (testid: string): string[] =>
+  [...(at(testid) as HTMLSelectElement).options].map((option) => option.value);
+
 beforeEach(() => { localStorage.clear(); onImported.mockReset(); });
 afterEach(() => { while (cleanups.length) cleanups.pop()?.(); });
 
@@ -107,6 +116,94 @@ describe('CSV import dialog', () => {
     flushSync();
     click('mc-import-go');
     expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Alpha' });
+  });
+});
+
+describe('CSV import dialog: a file that only looks like CHIRP', () => {
+  it('asks for the columns when Location has no Frequency beside it', async () => {
+    render('import');
+    await choose('Location,Name,Freq,Mode\n1,Alpha,145.5,FM', 'mc-match-0');
+    click('mc-match-next');
+    click('mc-import-go');
+    expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Alpha' });
+  });
+
+  it('offers to match the columns when Location is a town on every row', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\nTestville,Alpha,145.5,FM\nNorth Ridge,Beta,145.6,FM', 'mc-errors');
+    click('mc-match-open');
+    expect((at('mc-match-0') as HTMLSelectElement).value).toBe('not-used');
+    click('mc-match-next');
+    expect(at('mc-errors')).toBeNull();
+    click('mc-import-go');
+    expect([...loadMemoryChannels().values()].map((entry) => entry.name)).toEqual(['Alpha', 'Beta']);
+  });
+
+  it('does not offer it when only some rows fail', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,FM\nx,Beta,145.6,FM', 'mc-errors');
+    expect(at('mc-match-open')).toBeNull();
+  });
+});
+
+describe('CSV import dialog: modes the connected radio does not have', () => {
+  const ICOM = ['USB', 'LSB', 'CW', 'CW-R', 'AM', 'FM', 'RTTY', 'RTTY-R'];
+  const FTX1 = ['LSB', 'USB', 'CW-U', 'CW-L', 'FM', 'AM', 'FM-N', 'AM-N', 'RTTY-L', 'RTTY-U'];
+
+  it('narrow FM becomes FM on a radio without it, named and counted in the preview', async () => {
+    render('import', { modes: ICOM });
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,NFM\n2,Beta,145.6,NFM\n3,Gamma,7.1,LSB', 'mc-rows');
+    const label = at('mc-mode-NFM')?.closest('.ui-select')?.querySelector('label')?.textContent;
+    expect(label).toContain('NFM');
+    expect(label).toContain('2');
+    expect((at('mc-mode-NFM') as HTMLSelectElement).value).toBe('FM');
+    expect(at('mc-row-2')?.textContent).toContain('NFM → FM');
+    expect(at('mc-row-4')?.textContent).not.toContain('→');
+    click('mc-import-go');
+    expect([...loadMemoryChannels().values()].map((entry) => entry.mode)).toEqual(['FM', 'FM', 'LSB']);
+  });
+
+  it('keeps narrow FM on a radio that has it, and asks once per missing mode', async () => {
+    render('import', { modes: FTX1 });
+    await choose('Location,Name,Frequency,Mode\n1,A,145.5,NFM\n2,B,7.03,CW\n3,C,14.08,RTTY\n4,D,14.1,CW', 'mc-rows');
+    expect(at('mc-mode-NFM')).toBeNull();
+    expect(options('mc-mode-CW')).toEqual(['', ...FTX1]);
+    expect(disabled('mc-import-go')).toBe(true);
+    pick('mc-mode-CW', 'CW-U');
+    expect(disabled('mc-import-go')).toBe(true);
+    pick('mc-mode-RTTY', 'RTTY-L');
+    click('mc-import-go');
+    expect([...loadMemoryChannels().values()].map((entry) => entry.mode)).toEqual(['FM-N', 'CW-U', 'RTTY-L', 'CW-U']);
+  });
+
+  it('a mode of rows that are not chosen does not hold the import', async () => {
+    render('import', { modes: ICOM });
+    await choose('Location,Name,Frequency,Mode\n1,A,145.5,FM\n2,B,446.1,DMR', 'mc-rows');
+    expect(disabled('mc-import-go')).toBe(true);
+    (at('mc-row-3')?.querySelector('input') as HTMLInputElement).click();
+    flushSync();
+    expect(disabled('mc-import-go')).toBe(false);
+  });
+
+  it('offers the radio\'s own modes for a row without a mode', async () => {
+    render('import', { modes: FTX1 });
+    await choose('Location,Name,Frequency\n1,Alpha,7.03', 'mc-mode');
+    expect(options('mc-mode')).toEqual(['', ...FTX1]);
+  });
+
+  it('without a connected radio every mode is imported as it is', async () => {
+    render('import', { modes: [] });
+    await choose('Location,Name,Frequency,Mode\n1,A,145.5,NFM\n2,B,446.1,DMR', 'mc-rows');
+    expect(at('mc-mode-NFM')).toBeNull();
+    click('mc-import-go');
+    expect([...loadMemoryChannels().values()].map((entry) => entry.mode)).toEqual(['FM-N', 'DMR']);
+  });
+
+  it('recognises a channel it imported before with the replaced mode', async () => {
+    persistMemoryChannels(new Map([[1, { freq: 145_500_000, mode: 'FM', name: 'Alpha' }]]));
+    render('import', { modes: ICOM });
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,NFM', 'mc-rows');
+    expect(at('mc-row-2')?.textContent).toContain('Already in the list');
   });
 });
 
