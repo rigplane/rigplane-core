@@ -1534,6 +1534,7 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
 
 
 @pytest.mark.asyncio
+@virtual_clock
 async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
     """``set_rf_power`` is refused at admission when the set level is unlisted.
 
