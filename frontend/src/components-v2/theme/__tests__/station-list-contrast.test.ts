@@ -178,9 +178,9 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
     expect(npLiveColor).toBe('var(--v2-meter-source-swr-text)');
     // Surfaces: the modal and its header on the card, the status bar on the
     // darkest surface; tints stay the composited cyan/green/violet values.
-    expect(modalBg).toContain('var(--v2-bg-card)');
-    expect(theadBg).toContain('var(--v2-bg-card)');
-    expect(statusBarBg).toContain('var(--v2-bg-darkest)');
+    expect(modalBg).toMatch(/var\(--v2-bg-card[,)]/);
+    expect(theadBg).toMatch(/var\(--v2-bg-card[,)]/);
+    expect(statusBarBg).toMatch(/var\(--v2-bg-darkest[,)]/);
     expect(expandedBg).toEqual([0, 212, 255, 0.03]);
     expect(detailRowBg).toEqual([0, 212, 255, 0.03]);
     expect(fetchBtnBg).toEqual([0, 212, 255, 0.1]);
