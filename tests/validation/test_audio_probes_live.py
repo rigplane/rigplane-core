@@ -421,6 +421,31 @@ async def test_capture_does_not_block_on_short_stream() -> None:
     assert radio.rx_stopped
 
 
+async def test_capture_window_starts_when_the_rx_leg_is_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device that opens slower than the window still gets its whole window.
+
+    The bench leg of 2026-12-24 took 4 s to open the USB capture against a 3 s
+    window counted from before the open: zero frames, reported as dead audio.
+    """
+    loop = asyncio.get_running_loop()
+    skipped = 0.0
+    real_time = loop.time
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped)
+
+    class _SlowOpenRadio(_SessionProbeRadio):
+        async def start_rx(self, callback) -> None:
+            nonlocal skipped
+            skipped += _validate._AUDIO_PROBE_CAPTURE_TIMEOUT + 1.0
+            await super().start_rx(callback)
+
+    frames = [_TONE] * _AUDIO_PROBE_TARGET_FRAMES
+    radio = _SlowOpenRadio(frames)
+    assert await _capture_rx_audio_probe(radio) == frames
+    assert radio.rx_stopped
+
+
 # ---------------------------------------------------------------------------
 # Pure measurement on captured frames
 # ---------------------------------------------------------------------------
