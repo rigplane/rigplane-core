@@ -80,7 +80,7 @@ async def test_first_key_after_an_outage_is_carried_out_and_no_earlier_one(
         )
         assert not await client.key(), "a key was accepted while the radio was away"
         await await_until(
-            lambda: probes[-1] - probes[-2] > 1.5 * _KEY_TIMEOUT_S,
+            lambda: len(probes) > 1 and probes[-1] - probes[-2] > 1.5 * _KEY_TIMEOUT_S,
             timeout=40.0,
             description="the pause between probes to outgrow the key's timeout",
         )
