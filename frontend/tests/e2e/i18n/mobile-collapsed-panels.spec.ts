@@ -386,3 +386,25 @@ test('an expanded panel starts below the landscape PTT bar (MOR-6398)', async ({
     .toBeLessThanOrEqual(measured.viewportHeight);
   expect(measured.contentScrolls, 'the tall extension content must scroll inside the panel').toBe(true);
 });
+
+test('a panel the user moved over the landscape PTT bar is held below it; the pills stay short (MOR-6398)', async ({ page }) => {
+  await prepare(page, {
+    version: 2,
+    extensions: {
+      assistant: { mode: 'floating', position: { x: 420, y: 0 } },
+      'cw-console': { mode: 'collapsed' },
+    },
+  });
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.goto('/');
+  await settled(page, 1, '.m-landscape');
+
+  const panel = page.locator('.local-extension-panel--free');
+  await expect(panel).toBeVisible();
+  const panelBox = (await panel.boundingBox())!;
+  const barBox = (await page.locator('.m-ls-bar').boundingBox())!;
+  expect(panelBox.y, 'the moved panel starts over the bar').toBeGreaterThanOrEqual(barBox.y + barBox.height - 1);
+  expect(panelBox.y + panelBox.height, 'the moved panel ends past the viewport').toBeLessThanOrEqual(390);
+  const pillBox = (await page.locator('.local-extension-panel--collapsed').boundingBox())!;
+  expect(pillBox.height, 'the collapsed pill is stretched').toBeLessThan(60);
+});

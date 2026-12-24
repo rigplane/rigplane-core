@@ -962,53 +962,46 @@
     }
   }
 
-  /* MOR-6398: on the phone PORTRAIT layout (.m-tuning-strip is its bottom
-     bar and holds the PTT button) an expanded panel — floating or docked —
-     ends above the bar instead of opening over it and over PTT, and the
-     stack's height leaves room for the bar so the panel stays inside the
-     viewport and its own content scrolls. Desktop never has the strip, so
-     nothing changes there. */
-  :global(:root:has(.m-tuning-strip)) .local-extension-stack--floating,
-  :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-right,
-  :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-left,
-  :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-bottom {
-    bottom: calc(var(--rp-bottom-bar-height, 0px) + 8px);
-    max-height: calc(100dvh - var(--rp-chrome-top, 0px) - var(--rp-bottom-bar-height, 0px) - 16px);
+  /* MOR-6398: an EXPANDED panel never covers the phone layout's PTT.
+     Portrait (.m-tuning-strip) holds it in the bottom bar; landscape
+     (.m-landscape) in the top overlay bar, whose lower edge the layout
+     publishes as --m-ls-overlay-bottom (56px covers only the frames before
+     it does). These two name the taken edges; without a phone layout
+     nothing below applies. */
+  :global(:root:has(.m-tuning-strip)) .local-extension-host {
+    --lx-top-edge: var(--rp-chrome-top, 0px);
+    --lx-bottom-edge: var(--rp-bottom-bar-height, 0px);
   }
 
-  @media (max-width: 760px) {
-    /* MOR-6398: the narrow layout keeps its sheet-like caps, now with the
-       bar's height subtracted as well. */
-    :global(:root:has(.m-tuning-strip)) .local-extension-stack--floating,
-    :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-right,
-    :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-left,
-    :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-bottom {
-      max-height: min(52dvh, 420px, calc(100dvh - var(--rp-chrome-top, 0px) - var(--rp-bottom-bar-height, 0px) - 16px));
+  :global(:root:has(.m-landscape)) .local-extension-host {
+    --lx-top-edge: var(--m-ls-overlay-bottom, 56px);
+    --lx-bottom-edge: 0px;
+  }
+
+  :global(:root:has(.m-tuning-strip)) .local-extension-stack:not(.local-extension-stack--collapsed) {
+    bottom: calc(var(--lx-bottom-edge) + 8px);
+  }
+
+  /* Up to 760px the sheet caps above already end below the landscape bar. */
+  @media (min-width: 761px) {
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-right,
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-left {
+      top: calc(var(--lx-top-edge) + 6px);
     }
 
-    :global(:root:has(.m-tuning-strip)) .local-extension-panel,
-    :global(:root:has(.m-tuning-strip)) .local-extension-stack--dock-bottom .local-extension-panel {
-      max-height: min(52dvh, 420px, calc(100dvh - var(--rp-chrome-top, 0px) - var(--rp-bottom-bar-height, 0px) - 16px));
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating,
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating .local-extension-panel {
+      min-height: 0;
+      max-height: calc(100dvh - var(--lx-top-edge) - var(--lx-bottom-edge) - 18px);
     }
-  }
 
-  /* MOR-6398: on the phone LANDSCAPE layout (.m-landscape) there is no
-     bottom bar; the PTT button lives in the top overlay bar (.m-ls-bar),
-     whose lower edge the layout publishes as --m-ls-overlay-bottom (in
-     viewport px, on the document root for this host). Expanded panels
-     start below that edge and end inside the viewport, so the bar — and
-     PTT — stays reachable. The 56px fallback only covers the first frames
-     before the layout publishes its measured edge. */
-  :global(:root:has(.m-landscape)) .local-extension-stack--floating,
-  :global(:root:has(.m-landscape)) .local-extension-stack--dock-right,
-  :global(:root:has(.m-landscape)) .local-extension-stack--dock-left,
-  :global(:root:has(.m-landscape)) .local-extension-stack--dock-bottom {
-    top: calc(var(--m-ls-overlay-bottom, 56px) + 6px);
-    max-height: calc(100dvh - var(--m-ls-overlay-bottom, 56px) - 18px);
-  }
-
-  :global(:root:has(.m-landscape)) .local-extension-panel {
-    min-height: min(180px, calc(100dvh - var(--m-ls-overlay-bottom, 56px) - 18px));
-    max-height: calc(100dvh - var(--m-ls-overlay-bottom, 56px) - 18px);
+    /* A panel the user moved keeps its place between the same two edges. */
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating .local-extension-panel--free {
+      top: clamp(
+        var(--lx-top-edge) + 6px,
+        var(--rp-chrome-top, 0px) + var(--lx-y, 0px),
+        100dvh - var(--lx-bottom-edge) - 12px - var(--lx-h, 0px)
+      );
+    }
   }
 </style>
