@@ -31,7 +31,9 @@ vi.mock('$lib/transport/ws-client', () => ({
     return true;
   },
 }));
-vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {} }));
+vi.mock('$lib/runtime/frontend-runtime', () => ({
+  runtime: { controlSession: { state: 'connected', epoch: 7 } },
+}));
 vi.mock('$lib/audio/audio-manager', () => ({ audioManager: {} }));
 vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));

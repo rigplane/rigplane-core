@@ -27,10 +27,8 @@
  *       recalls with. The frame comes from `tests/fixtures/memory-recall-
  *       click-wire.json`, which `tests/test_memory_recall.py` sends through
  *       the real WebServer to the radio and checks against the bytes on the
- *       wire — the same row, read by both sides of that seam. Store, Clear
- *       and the catalogue recall have no UI in this release (list, names,
- *       search and Recall only), so only the radio-list clicks run here;
- *       the handler-level frames stay pinned in the panel-commands tests.
+ *       wire — the same row, read by both sides of that seam.
+ *   (h) a new provider generation closes open Store and Clear dialogs.
  *
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
@@ -48,7 +46,6 @@ import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 
 const h = vi.hoisted(() => ({
   state: null as unknown,
-  caps: null as unknown,
   authoritySubscribers: new Set<(next: {
     state: unknown; caps: unknown; session: ControlSessionTransition;
     rxAudioTarget: RxAudioTargetSnapshot;
@@ -87,7 +84,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => ({
     fetchMemoryPage: (await import('$lib/transport/http-client')).fetchMemoryPage,
     onTxAudioDied: () => () => {},
     get state() { return h.state; },
-    get caps() { return h.caps; },
+    get caps() { return getCapabilities(); },
     get controlSession() { return h.session; },
     subscribeControlSession(handler: (event: ControlSessionTransition) => void) {
       h.sessionSubscriber = handler;
@@ -96,7 +93,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => ({
     subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
       h.authoritySubscribers.add(handler);
       handler({
-        state: h.state, caps: h.caps, session: h.session,
+        state: h.state, caps: getCapabilities(), session: h.session,
         rxAudioTarget: Object.freeze({ muted: h.audio.muted, rxEnabled: h.audio.rxEnabled }),
       });
       return () => { h.authoritySubscribers.delete(handler); };
@@ -131,7 +128,7 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 import { sendCommand } from '$lib/transport/ws-client';
 import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
-import { setCapabilities } from '$lib/stores/capabilities.svelte';
+import { getCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/declarations';
@@ -191,7 +188,6 @@ let txHarness: ManagedAppTxHarness;
 
 function useState(state: ServerState, caps: Capabilities): void {
   h.state = state;
-  h.caps = caps;
   resetRadioState();
   setRadioState(state);
   setCapabilities(caps);
@@ -630,6 +626,34 @@ describe('the Memory button opens the window in the shared dialog', () => {
     );
     expect(document.activeElement).toBe(focusables[0]);
   });
+});
+
+it.each([
+  { action: 'Store', opener: 'mw-store', pending: 'mw-store-channel' },
+  { action: 'Clear', opener: 'mw-clear-open', pending: 'mw-clear-ask' },
+])('closes an open $action dialog when the provider generation changes', ({ opener, pending }) => {
+  const caps: Capabilities = {
+    ...liveCaps(), capabilities: ['dual_rx', 'memory_write', 'memory_clear'],
+  };
+  useState(liveState(), caps);
+  renderHosted();
+  const dialog = openMemory();
+  const button = dialog.querySelector<HTMLButtonElement>(`[data-testid="${opener}"]`);
+  expect(button?.disabled).toBe(false);
+  press(button!);
+  flushSync();
+
+  const pendingDialog = () => q(`[data-testid="${pending}"]`);
+  expect(pendingDialog()).not.toBeNull();
+
+  // Keep the radio model, layout and control session fixed.
+  useState({ ...liveState(), providerGeneration: 1 }, { ...caps, providerGeneration: 1 });
+  flushSync();
+
+  expect(pendingDialog()).toBeNull();
+  expect(dialog.contains(q('[data-testid="memory-window"]'))).toBe(true);
+  expect(button?.getAttribute('aria-expanded')).toBe('false');
+  expect(commands()).toEqual([]);
 });
 
 it('a reconnect to another radio of the same layout starts a fresh read; rows of the lost connection are view-only (MOR-6204)', async () => {

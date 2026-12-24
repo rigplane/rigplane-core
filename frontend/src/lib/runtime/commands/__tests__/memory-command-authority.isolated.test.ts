@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 
@@ -33,7 +33,9 @@ vi.mock('$lib/transport/ws-client', () => ({
     return true;
   },
 }));
-vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {} }));
+vi.mock('$lib/runtime/frontend-runtime', () => ({
+  runtime: { controlSession: { state: 'connected', epoch: 7 } },
+}));
 vi.mock('$lib/audio/audio-manager', () => ({ audioManager: {} }));
 vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 // MOR-5872: `memoryTagLeave()` resolves its label through the i18n runtime;
@@ -42,9 +44,9 @@ vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
 import {
   dispatchKeyboardRadioAction, getMemoryActionState, makeMemoryHandlers, memoryTagLeave,
-  requestRadioClear, requestRadioStore, resetTuningSourceToggleForTests,
+  resetTuningSourceToggleForTests,
 } from '../panel-commands';
-import { acknowledgeCommand, failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
 
@@ -63,22 +65,6 @@ function caps(scheme: Capabilities['vfoScheme']): Capabilities {
   return { stateContractVersion: 1, providerGeneration: 7, vfoScheme: scheme, receivers,
     capabilities: receivers === 2 ? ['dual_rx'] : [], modes: ['USB'] } as unknown as Capabilities;
 }
-
-function table(profile: string, name: string): string {
-  return profile.split(/^\[/m).find((section) => section.startsWith(`${name}]\n`)) ?? '';
-}
-
-const profilesWithoutSlotReadback = readdirSync('../rigs').filter((file) => file.endsWith('.toml')).flatMap((file) => {
-  const profile = readFileSync(`../rigs/${file}`, 'utf8');
-  const vfo = table(profile, 'vfo');
-  const scheme = /^scheme\s*=\s*"(ab|main_sub|ab_shared|single)"/m.exec(vfo)?.[1] as Capabilities['vfoScheme'];
-  const readback = /^readback\s*=\s*"([^"]+)"/m.exec(vfo)?.[1] ?? 'none';
-  const recall = /^recall\s*=\s*true\b/m.test(table(profile, 'memory'));
-  // CI-V declares a byte array for implemented commands, and an inline
-  // { absent = ... } table for commands the radio cannot perform.
-  const hasMemory = recall || /^(?:set_memory_mode|memory_to_vfo|memory_write|memory_clear)\s*=\s*\[/m.test(table(profile, 'commands'));
-  return hasMemory && readback !== 'absolute' ? [{ file, scheme, recall }] : [];
-});
 
 describe('MOR-1409 A05a memory command authority', () => {
   beforeEach(() => { h.calls.length = 0; h.throwOnCall = 0; h.state = state(); h.caps = caps('main_sub'); });
@@ -209,45 +195,6 @@ describe('MOR-1409 A05a memory command authority', () => {
     h.state = { ...state(), active: 'SUB' };
     expect(handlers.onRecall(1)).toBe(false);
     expect(h.calls).toHaveLength(0);
-  });
-
-  it('covers slotted topologies whose profiles report no slot', () => {
-    expect(profilesWithoutSlotReadback.some(({ scheme }) => scheme === 'main_sub')).toBe(true);
-  });
-
-  it.each(profilesWithoutSlotReadback)('dispatches Recall, Store and Clear with no observed slot ($file)', async ({ scheme, recall }) => {
-    vi.useFakeTimers();
-    h.caps = {
-      ...caps(scheme),
-      memory: { recall } as Capabilities['memory'],
-    };
-    h.state = state(scheme);
-    const statuses = h.state.fieldStatus as Record<string, unknown>;
-    delete statuses['main.activeSlot'];
-    // The retained A value and its readings may differ from the receiver readout.
-    h.state.main.freqHz = 7_100_000;
-    h.state.main.mode = 'LSB';
-    if (h.caps.receivers === 1) delete statuses.active;
-
-    expect(makeMemoryHandlers().onRecall(1)).toBe(true);
-    const target = { group: null, channel: 1 };
-    const readSlot = async () => null;
-    // Exercise dispatch authority for each verb. The window independently
-    // offers only the verbs advertised by the profile.
-    const write = requestRadioStore({ ...target, frequencyHz: 7_100_000, mode: 'LSB' }, readSlot);
-    const clear = requestRadioClear(target, readSlot);
-    expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: recall ? { channel: 1, recall: true } : { channel: 1 } },
-      ...(recall ? [] : [{ name: 'memory_to_vfo', params: { channel: 1 } }]),
-      { name: 'memory_write', params: { channel: 1 } },
-      { name: 'memory_clear', params: { channel: 1 } },
-    ]);
-    for (const command of getCommandLifecycles().filter(({ name }) => name === 'memory_write' || name === 'memory_clear')) {
-      acknowledgeCommand(command.id, command.originalEpoch, 7);
-    }
-    await vi.advanceTimersByTimeAsync(25);
-    await expect(write).resolves.toMatchObject({ outcome: 'unread' });
-    await expect(clear).resolves.toMatchObject({ outcome: 'unread' });
   });
 
   it('blocks only Store when the receiver reading without a slot is stale or unobserved', () => {

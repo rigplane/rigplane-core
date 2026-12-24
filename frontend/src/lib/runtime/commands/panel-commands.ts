@@ -21,7 +21,6 @@ import {
   getCapabilities,
 } from '$lib/stores/capabilities.svelte';
 import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
-import { getControlSession } from '$lib/transport/ws-client';
 import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
@@ -232,7 +231,7 @@ function observedAvailableField(
 /** MOR-4853: channel commands need a receiver, but no A/B slot. Only Store
  * needs a reading. Without a reported slot it uses the receiver readout. */
 export function getMemoryActionState(): MemoryActionState {
-  if (getControlSession().state !== 'connected') {
+  if (runtime.controlSession.state !== 'connected') {
     return { blockedReason: 'core.memory.window.connectionLost', reading: null };
   }
   const context = currentA03cContext();
