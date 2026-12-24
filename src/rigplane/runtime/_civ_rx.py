@@ -4819,6 +4819,10 @@ class CivRuntime:
     async def _await_fast_soft_reconnect(self, deadline: float) -> None:
         """Run one fast soft_reconnect bounded by ``deadline`` (MOR-2083).
 
+        Returns as soon as CI-V is usable again: the shared recovery goes on
+        with its tail (state fetch, audio re-arm, up to 10 s for a silent audio
+        port), which a waiting command does not need (MOR-6378).
+
         The poller's own wait must never cancel the recovery:
         ``host.soft_reconnect()`` coalesces onto the lifecycle's shared
         ``_recover_task`` (also awaited by the watchdog's detached
@@ -4836,9 +4840,15 @@ class CivRuntime:
         if remaining <= 0:
             raise TimeoutError("CI-V transport recovery timed out")
         task = self._get_or_start_fast_reconnect_task()
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if not done:
-            raise TimeoutError("CI-V transport recovery timed out")
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=min(0.2, remaining))
+            if done:
+                break
+            if self._host._civ_transport is not None and self._host._connected:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CI-V transport recovery timed out")
         try:
             task.result()
         except (ConnectionError, TimeoutError, OSError) as exc:
