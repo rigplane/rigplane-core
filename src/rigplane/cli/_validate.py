@@ -479,6 +479,23 @@ def _registry_capabilities() -> frozenset[str]:
     return frozenset(spec.capability for spec in REGISTRY if spec.capability)
 
 
+def _hamlib_model_missing(profile: Any, provider: str) -> bool:
+    """Report on stderr when *provider* needs a Hamlib number *profile* lacks.
+
+    MOR-6242: checked before any dump_caps lookup or rigctld launch — a radio
+    Hamlib does not know gets no invented model number.
+    """
+    if provider not in ("hamlib", "both") or profile.hamlib_model_id is not None:
+        return False
+    print(
+        f"Error: {profile.model} has no Hamlib model (its profile "
+        f"declares no [radio].hamlib_model_id); "
+        f"--provider {provider} cannot run for it",
+        file=sys.stderr,
+    )
+    return True
+
+
 def run(args: argparse.Namespace) -> int:
     provider = getattr(args, "provider", "native")
 
@@ -489,6 +506,18 @@ def run(args: argparse.Namespace) -> int:
             print(f"Error: cannot load template: {exc}", file=sys.stderr)
             return 2
         profile = None
+        if provider in ("hamlib", "both"):
+            from rigplane.profiles import get_radio_profile
+
+            # The run drives --model; the template names the radio without it.
+            radio_name = getattr(args, "model", None) or template.radio.profile_id
+            try:
+                profile = get_radio_profile(radio_name)
+            except KeyError as exc:
+                print(f"Error: {exc.args[0]}", file=sys.stderr)
+                return 2
+            if _hamlib_model_missing(profile, provider):
+                return 2
     elif provider == "hamlib-external":
         # Arbitrary external rig: no RigPlane profile required. Build a
         # profile-free upfront template from the full registry capability set
@@ -515,15 +544,7 @@ def run(args: argparse.Namespace) -> int:
         except KeyError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        if provider in ("hamlib", "both") and profile.hamlib_model_id is None:
-            # MOR-6242: refuse before any dump_caps lookup or rigctld launch
-            # — a radio Hamlib does not know gets no invented model number.
-            print(
-                f"Error: {profile.model} has no Hamlib model (its profile "
-                f"declares no [radio].hamlib_model_id); "
-                f"--provider {provider} cannot run for it",
-                file=sys.stderr,
-            )
+        if _hamlib_model_missing(profile, provider):
             return 2
         if provider in ("hamlib", "native"):
             template = _generate_template(args, profile, provider)
@@ -558,7 +579,8 @@ def run(args: argparse.Namespace) -> int:
             return 3
 
         if provider == "both":
-            return asyncio.run(_run_hardware_both(args, profile, safety))
+            supplied = template if args.template else None
+            return asyncio.run(_run_hardware_both(args, profile, safety, supplied))
 
         if provider == "hamlib-external":
             rc, artifact = asyncio.run(_run_hardware_hamlib_external(args, safety))
@@ -599,21 +621,26 @@ async def _run_hardware_both(
     args: argparse.Namespace,
     profile: Any,
     safety: OperatorSafetyBlock,
+    supplied: MatrixTemplate | None = None,
 ) -> int:
-    """Run native then hamlib sequentially, attach comparison dims to native artifact."""
+    """Run native then hamlib sequentially, attach comparison dims to native artifact.
+
+    A *supplied* ``--template`` is the matrix of both runs, as it is for a
+    single provider; otherwise each provider's matrix comes from *profile*.
+    """
     if getattr(args, "compare", None):
         print(
             "Warning: --compare is ignored under --provider both",
             file=sys.stderr,
         )
 
-    tmpl_native = _generate_template(args, profile, "native")
-    tmpl_hamlib = _generate_template(args, profile, "hamlib")
+    tmpl_native = supplied or _generate_template(args, profile, "native")
+    tmpl_hamlib = supplied or _generate_template(args, profile, "hamlib")
 
     # Auto-apply the per-profile override file to BOTH provider templates so
     # the merged matrices execute and the (native) audit reaches the artifact.
     overrides_audit: dict[str, Any] | None = None
-    if not getattr(args, "no_overrides", False):
+    if supplied is None and not getattr(args, "no_overrides", False):
         tmpl_native, overrides_audit = _apply_overrides(tmpl_native, profile.id)
         tmpl_hamlib, _ = _apply_overrides(tmpl_hamlib, profile.id)
 
@@ -644,7 +671,7 @@ async def _run_hardware_both(
     }
     metadata: dict[str, Any] = {
         **art_n.metadata,
-        "generated_from": "profile",
+        "generated_from": "profile" if supplied is None else "template",
         "comparison": comparison,
     }
     if overrides_audit is not None:
