@@ -2726,6 +2726,8 @@ class CivRuntime:
             if record_response is not None:
                 record_response()
             self._stamp_liveness(notify=not observations)
+            # The frame that confirms a new session belongs to it.
+            store_provider_generation = self._host._state_store.provider_generation
         observations = tuple(
             _replace_dataclass(
                 observation,

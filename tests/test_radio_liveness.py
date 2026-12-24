@@ -1813,7 +1813,7 @@ async def test_query_queued_across_real_reconnect_credits_new_connection(
         await asyncio.wait_for(entered.wait(), 1)
         await poller._try_reconnect()
         assert transport.stats.reconnects == 1
-        assert store.provider_generation == 1
+        assert store.provider_generation == 2  # the loss, the reopened port
     try:
         assert await task == 14_074_000
         assert radio.last_valid_frame_monotonic is not None
