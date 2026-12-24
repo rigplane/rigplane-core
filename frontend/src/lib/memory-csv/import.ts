@@ -3,6 +3,7 @@ import {
   MAX_MEMORY_CSV_FREQUENCY_HZ,
   MAX_MEMORY_CSV_GROUP,
   MAX_MEMORY_CSV_LOCATION,
+  MAX_MEMORY_CSV_NAME_LENGTH,
   MAX_MEMORY_CSV_OFFSET_HZ,
   MAX_MEMORY_CSV_ROWS,
   MAX_MEMORY_CSV_TONE_CENTIHZ,
@@ -10,6 +11,7 @@ import {
   type MemoryCsvChannel,
   type MemoryCsvColumnMapping,
   type MemoryCsvField,
+  type MemoryCsvFileErrorCode,
   type MemoryCsvImportResult,
   type MemoryCsvNote,
   type MemoryCsvRowError,
@@ -17,16 +19,18 @@ import {
 } from './types';
 import {
   detectDelimiter,
+  hasControlChars,
   isBlankRow,
   parseCsvRows,
   parseMhzToHz,
   parseToneToCentiHz,
-  stripControlChars,
+  unguardFormulaCell,
   type MemoryCsvDelimiter,
 } from './table';
 import {
   MEMORY_CSV_COLUMNS,
   MEMORY_CSV_FIELD_COLUMNS,
+  parseCsvMode,
   parseDtcsPolarity,
   validateMappingKeys,
   type MemoryCsvCanonicalColumn,
@@ -79,6 +83,8 @@ const KNOWN_HEADER = new Map<string, MemoryCsvCanonicalColumn>(
  * are the file's own header names (rule mode only).
  */
 interface RowAccess {
+  /** The file's own column name for every channel field it carries. */
+  fieldColumns: Partial<Record<MemoryCsvField, string>>;
   cell: (cells: string[], field: MemoryCsvField) => string;
   display: (field: MemoryCsvField) => string;
   raw: (cells: string[], column: MemoryCsvCanonicalColumn) => string;
@@ -105,6 +111,7 @@ function ruleAccess(headers: string[]): RowAccess {
     if (canonical && !canonicalIndex.has(canonical)) canonicalIndex.set(canonical, at);
   });
   return {
+    fieldColumns: Object.fromEntries([...fieldIndex].map(([field, at]) => [field, headers[at]])),
     cell: (cells, field) => {
       const at = fieldIndex.get(field);
       return at === undefined ? '' : (cells[at] ?? '');
@@ -143,9 +150,10 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
   for (const [key, target] of Object.entries(mapping)) {
     if (target !== 'not-used' && !byField.has(target)) byField.set(target, Number(key));
   }
-  const label = (at: number): string => headers?.[at] ?? `#${at}`;
+  const label = (at: number): string => headers?.[at] || `#${at + 1}`;
   const empty: RowAccess['raw'] = () => '';
   return {
+    fieldColumns: Object.fromEntries([...byField].map(([field, at]) => [field, label(at)])),
     cell: (cells, field) => {
       const at = byField.get(field);
       return at === undefined ? '' : (cells[at] ?? '');
@@ -185,7 +193,13 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
 }
 
 /** Parse one data row into a channel. The first failure wins; notes kept so far are returned too. */
-function parseRow(line: number, cells: string[], access: RowAccess): MemoryCsvRowResult {
+function parseRow(
+  line: number,
+  ordinal: number,
+  cells: string[],
+  headers: string[],
+  access: RowAccess,
+): MemoryCsvRowResult {
   const notes: MemoryCsvNote[] = [];
   const fail = (error: MemoryCsvRowError): MemoryCsvRowResult => ({
     row: line,
@@ -195,7 +209,19 @@ function parseRow(line: number, cells: string[], access: RowAccess): MemoryCsvRo
     notes,
   });
 
-  const rawLocation = access.cell(cells, 'channel').trim();
+  const dirty = cells.findIndex((cell) => hasControlChars(cell));
+  if (dirty !== -1) {
+    return fail({ code: 'control-character', column: headers[dirty] || `#${dirty + 1}`, value: null });
+  }
+  if (headers.length > 0) {
+    const extra = cells.slice(headers.length).find((cell) => cell.trim() !== '');
+    if (extra !== undefined) return fail({ code: 'extra-cells', column: null, value: extra.trim() });
+  }
+
+  // A file mapped by hand may have no number column: its rows are numbered in
+  // file order. A CHIRP file always has Location.
+  const numbered = access.fieldColumns.channel !== undefined;
+  const rawLocation = numbered ? access.cell(cells, 'channel').trim() : String(ordinal);
   if (rawLocation === '') {
     return fail({ code: 'empty-value', column: access.display('channel'), value: null });
   }
@@ -254,8 +280,7 @@ function parseRow(line: number, cells: string[], access: RowAccess): MemoryCsvRo
   let offsetHz: number | null = null;
   if (split) {
     // Under split duplex the Offset cell holds the absolute TX frequency, not
-    // a shift. This reading is NOT verified against the CHIRP documentation
-    // (see the delivery report); it round-trips exactly either way.
+    // a shift (CHIRP's `MemoryEditorColumns` page).
     if (rawOffset === '') {
       return fail({ code: 'empty-value', column: access.display('offsetHz'), value: null });
     }
@@ -395,62 +420,20 @@ function parseRow(line: number, cells: string[], access: RowAccess): MemoryCsvRo
     dtcsPolarity,
   };
 
-  const rawName = access.cell(cells, 'name');
-  if (rawName.trim() !== '') {
-    const stripped = stripControlChars(rawName);
-    if (stripped.text.trim() === '') {
-      notes.push({
-        row: line,
-        column: access.display('name'),
-        field: 'name',
-        code: 'value-changed',
-        from: rawName,
-        to: null,
-      });
-    } else {
-      if (stripped.changed) {
-        notes.push({
-          row: line,
-          column: access.display('name'),
-          field: 'name',
-          code: 'value-changed',
-          from: rawName,
-          to: stripped.text,
-        });
-      }
-      // Preserve inner spacing; only the edges decide blankness.
-      channel.name = stripped.text;
-    }
+  // Preserve inner spacing; only the edges decide blankness.
+  const name = unguardFormulaCell(access.cell(cells, 'name'));
+  if (name.length > MAX_MEMORY_CSV_NAME_LENGTH) {
+    return fail({ code: 'too-long', column: access.display('name'), value: name.slice(0, MAX_MEMORY_CSV_NAME_LENGTH) });
   }
+  if (name.trim() !== '') channel.name = name;
 
-  const rawMode = access.cell(cells, 'mode');
-  if (rawMode.trim() !== '') {
-    const stripped = stripControlChars(rawMode);
-    if (stripped.text.trim() === '') {
-      notes.push({
-        row: line,
-        column: access.display('mode'),
-        field: 'mode',
-        code: 'value-changed',
-        from: rawMode,
-        to: null,
-      });
-    } else {
-      if (stripped.changed) {
-        notes.push({
-          row: line,
-          column: access.display('mode'),
-          field: 'mode',
-          code: 'value-changed',
-          from: rawMode,
-          to: stripped.text,
-        });
-      }
-      // The documentation enumerates no accepted Mode list, so any non-blank
-      // mode passes through untouched.
-      channel.mode = stripped.text;
-    }
+  // The documentation enumerates no accepted Mode list, so a mode without a
+  // RigPlane spelling of its own passes through; the length is still bounded.
+  const rawMode = access.cell(cells, 'mode').trim();
+  if (rawMode.length > MAX_MEMORY_CSV_NAME_LENGTH) {
+    return fail({ code: 'too-long', column: access.display('mode'), value: rawMode.slice(0, MAX_MEMORY_CSV_NAME_LENGTH) });
   }
+  if (rawMode !== '') channel.mode = parseCsvMode(rawMode);
 
   const grouped = access.group(cells);
   if ('error' in grouped) return fail(grouped.error);
@@ -478,85 +461,59 @@ export function importMemoryCsv(
   options: MemoryCsvImportOptions = {},
 ): MemoryCsvImportResult {
   const mapped = options.mapping !== undefined;
+  const refuse = (
+    code: MemoryCsvFileErrorCode,
+    value: string | null = null,
+    delimiter: MemoryCsvDelimiter = ',',
+    columns: string[] = [],
+  ): MemoryCsvImportResult => ({
+    channels: [],
+    rows: [],
+    fileError: { code, value },
+    fileNotes: [],
+    dialect: { delimiter, columns, mapped, fieldColumns: {} },
+  });
   if (text.length > MAX_MEMORY_CSV_BYTES) {
-    return {
-      channels: [],
-      rows: [],
-      fileError: { code: 'file-too-large', value: String(text.length) },
-      fileNotes: [],
-      dialect: { delimiter: ',', columns: [], mapped },
-    };
+    return refuse('file-too-large', String(text.length));
   }
   const withoutBom = text.startsWith('﻿') ? text.slice(1) : text;
 
   if (options.mapping) {
     if (validateMappingKeys(options.mapping as Record<number, string>) === 'mapping-invalid') {
-      return {
-        channels: [],
-        rows: [],
-        fileError: { code: 'mapping-invalid', value: null },
-        fileNotes: [],
-        dialect: { delimiter: ',', columns: [], mapped: true },
-      };
+      return refuse('mapping-invalid');
     }
     const targets = new Set(Object.values(options.mapping));
-    if (!targets.has('channel') || !targets.has('frequencyHz')) {
-      return {
-        channels: [],
-        rows: [],
-        fileError: { code: 'mapping-incomplete', value: null },
-        fileNotes: [],
-        dialect: { delimiter: ',', columns: [], mapped: true },
-      };
+    if (!targets.has('frequencyHz')) {
+      return refuse('mapping-incomplete');
     }
   }
 
   const probe = withoutBom.split(/\r\n|\r|\n/).find((line) => line.trim() !== '');
   if (probe === undefined) {
-    return {
-      channels: [],
-      rows: [],
-      fileError: { code: 'empty-file', value: null },
-      fileNotes: [],
-      dialect: { delimiter: ',', columns: [], mapped },
-    };
+    return refuse('empty-file');
   }
   const delimiter: MemoryCsvDelimiter = detectDelimiter(probe) ?? ',';
 
   const parsed = parseCsvRows(withoutBom, delimiter);
-  const nonBlank = parsed.filter((row) => !isBlankRow(row.cells));
+  if (!parsed.ok) return refuse('bad-quotes', String(parsed.line), delimiter);
+  const nonBlank = parsed.rows.filter((row) => !isBlankRow(row.cells));
   if (nonBlank.length === 0) {
-    return {
-      channels: [],
-      rows: [],
-      fileError: { code: 'empty-file', value: null },
-      fileNotes: [],
-      dialect: { delimiter, columns: [], mapped },
-    };
+    return refuse('empty-file', null, delimiter);
   }
 
   const hasHeader = options.hasHeader ?? true;
   if (!hasHeader && !options.mapping) {
-    return {
-      channels: [],
-      rows: [],
-      fileError: { code: 'unknown-layout', value: null },
-      fileNotes: [],
-      dialect: { delimiter, columns: [], mapped },
-    };
+    return refuse('unknown-layout', null, delimiter);
   }
 
   const headers: string[] = hasHeader ? (nonBlank[0]?.cells.map((cell) => cell.trim()) ?? []) : [];
   const body = hasHeader ? nonBlank.slice(1) : nonBlank;
 
+  if (headers.some((header) => hasControlChars(header))) {
+    return refuse('control-character', null, delimiter);
+  }
   if (body.length > MAX_MEMORY_CSV_ROWS) {
-    return {
-      channels: [],
-      rows: [],
-      fileError: { code: 'too-many-rows', value: String(body.length) },
-      fileNotes: [],
-      dialect: { delimiter, columns: headers, mapped },
-    };
+    return refuse('too-many-rows', String(body.length), delimiter, headers);
   }
 
   const fileNotes: MemoryCsvNote[] = [];
@@ -565,13 +522,7 @@ export function importMemoryCsv(
     access = explicitAccess(options.mapping, hasHeader ? headers : null);
   } else {
     if (headers.length === 0 || headers[0]?.toLowerCase() !== 'location') {
-      return {
-        channels: [],
-        rows: [],
-        fileError: { code: 'unknown-layout', value: headers[0] ?? null },
-        fileNotes: [],
-        dialect: { delimiter, columns: headers, mapped },
-      };
+      return refuse('unknown-layout', headers[0] ?? null, delimiter, headers);
     }
     access = ruleAccess(headers);
     const seen = new Set(headers.map((header) => header.toLowerCase()));
@@ -589,12 +540,23 @@ export function importMemoryCsv(
     }
   }
 
-  const rows: MemoryCsvRowResult[] = body.map((row) => parseRow(row.line, row.cells, access));
+  const rows: MemoryCsvRowResult[] = body.map((row, index) =>
+    parseRow(row.line, index + 1, row.cells, headers, access),
+  );
   return {
     channels: rows.flatMap((row) => (row.channel ? [row.channel] : [])),
     rows,
     fileError: null,
     fileNotes,
-    dialect: { delimiter, columns: headers, mapped },
+    dialect: { delimiter, columns: headers, mapped, fieldColumns: access.fieldColumns },
   };
+}
+
+/** The first rows of a file as plain cells, for matching columns by hand. */
+export function sampleMemoryCsv(text: string, count: number): string[][] {
+  const withoutBom = text.startsWith('\ufeff') ? text.slice(1) : text;
+  const probe = withoutBom.split(/\r\n|\r|\n/).find((line) => line.trim() !== '') ?? '';
+  const parsed = parseCsvRows(withoutBom, detectDelimiter(probe) ?? ',');
+  if (!parsed.ok) return [];
+  return parsed.rows.filter((row) => !isBlankRow(row.cells)).slice(0, count).map((row) => row.cells);
 }

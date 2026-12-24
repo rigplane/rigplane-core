@@ -7,9 +7,8 @@
  *
  * Documentation used (never CHIRP source code): the `CSV_HowTo` wiki page,
  * the `MemoryEditorColumns` wiki page, and one program-written example file
- * (the `US Calling Frequencies.csv` attachment). Points those sources do not
- * settle are marked NOT VERIFIED in the delivery report; the codec picks a
- * self-consistent, round-tripping rule for each and says so in code comments.
+ * (the `US Calling Frequencies.csv` attachment). The column mapping for users
+ * is `docs/guide/memory-csv.md`.
  *
  * Rules that come straight from the documentation:
  *
@@ -26,6 +25,7 @@
  *   never becomes a default.
  * - Columns with no channel field (`Skip`, `Power`, `Comment`, …) are
  *   reported per row when non-blank, ignored when blank.
+ * - Under `split` the Offset cell is the transmit frequency itself.
  *
  * Rules that come from elsewhere:
  *
@@ -56,12 +56,13 @@ export {
   MAX_MEMORY_CSV_FREQUENCY_HZ,
   MAX_MEMORY_CSV_GROUP,
   MAX_MEMORY_CSV_LOCATION,
+  MAX_MEMORY_CSV_NAME_LENGTH,
   MAX_MEMORY_CSV_OFFSET_HZ,
   MAX_MEMORY_CSV_ROWS,
   MAX_MEMORY_CSV_TONE_CENTIHZ,
   MIN_MEMORY_CSV_TONE_CENTIHZ,
 } from './types';
-export { importMemoryCsv, type MemoryCsvImportOptions } from './import';
+export { importMemoryCsv, sampleMemoryCsv, type MemoryCsvImportOptions } from './import';
 export { exportMemoryCsv, type MemoryCsvExportOptions } from './export';
 export {
   MEMORY_CSV_COLUMNS,

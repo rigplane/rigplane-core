@@ -14,22 +14,30 @@ export interface MemoryCsvParsedRow {
   line: number;
 }
 
+export type MemoryCsvParse =
+  | { ok: true; rows: MemoryCsvParsedRow[] }
+  | { ok: false; line: number };
+
 /**
  * Split CSV text into rows of cells with their starting line numbers. Handles
  * quotes, escaped quotes and CR/LF/CRLF (a quoted line break stays in the
- * field and does not start a new row).
+ * field and does not start a new row). Strict about quotes: a quote opens only
+ * at the start of a field and must close at its end, otherwise one stray quote
+ * would silently swallow the rows after it.
  */
-export function parseCsvRows(text: string, delimiter: string): MemoryCsvParsedRow[] {
+export function parseCsvRows(text: string, delimiter: string): MemoryCsvParse {
   const rows: MemoryCsvParsedRow[] = [];
   let row: string[] = [];
   let field = '';
   let quoted = false;
+  let closed = false; // a quoted field just ended: only a delimiter or a line end may follow
   let line = 1;
   let rowLine = 1;
   let i = 0;
   const pushField = (): void => {
     row.push(field);
     field = '';
+    closed = false;
   };
   while (i < text.length) {
     const char = text[i];
@@ -40,6 +48,7 @@ export function parseCsvRows(text: string, delimiter: string): MemoryCsvParsedRo
           i += 2;
         } else {
           quoted = false;
+          closed = true;
           i += 1;
         }
       } else if (char === '\r' && text[i + 1] === '\n') {
@@ -54,6 +63,7 @@ export function parseCsvRows(text: string, delimiter: string): MemoryCsvParsedRo
       continue;
     }
     if (char === '"') {
+      if (closed || field !== '') return { ok: false, line };
       quoted = true;
       i += 1;
     } else if (char === delimiter) {
@@ -67,13 +77,15 @@ export function parseCsvRows(text: string, delimiter: string): MemoryCsvParsedRo
       line += 1;
       rowLine = line;
     } else {
+      if (closed) return { ok: false, line };
       field += char;
       i += 1;
     }
   }
+  if (quoted) return { ok: false, line: rowLine };
   pushField();
   rows.push({ cells: row, line: rowLine });
-  return rows;
+  return { ok: true, rows };
 }
 
 /**
@@ -116,7 +128,12 @@ export function quoteField(text: string, delimiter: string): string {
   return needsQuotes ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-/** Remove ASCII control characters (including tab/CR/LF) from display text. */
+/** True when the text holds a control character (including tab/CR/LF). */
+export function hasControlChars(text: string): boolean {
+  return /[\x00-\x1f\x7f-\x9f]/.test(text);
+}
+
+/** Remove control characters (including tab/CR/LF) from display text. */
 export function stripControlChars(text: string): { text: string; changed: boolean } {
   const stripped = text.replaceAll(/[\x00-\x1f\x7f-\x9f]/g, '');
   return { text: stripped, changed: stripped !== text };
@@ -130,6 +147,11 @@ export function stripControlChars(text: string): { text: string; changed: boolea
 export function guardFormulaCell(text: string): { text: string; changed: boolean } {
   if (/^[=+\-@]/.test(text)) return { text: `'${text}`, changed: true };
   return { text, changed: false };
+}
+
+/** Undo {@link guardFormulaCell}, so our own export reads back unchanged. */
+export function unguardFormulaCell(text: string): string {
+  return /^'[=+\-@]/.test(text) ? text.slice(1) : text;
 }
 
 export type DecimalParse =

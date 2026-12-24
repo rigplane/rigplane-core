@@ -75,7 +75,47 @@ const HEADER_ALIASES: Readonly<Record<string, MemoryCsvColumnTarget>> = {
   dtcspolarity: 'dtcsPolarity',
   dtcspol: 'dtcsPolarity',
   group: 'group',
+  channel: 'channel',
+  channelnumber: 'channel',
+  number: 'channel',
+  channelname: 'name',
+  receivefrequency: 'frequencyHz',
+  rxfrequency: 'frequencyHz',
+  rxfreq: 'frequencyHz',
+  operatingmode: 'mode',
 };
+
+/**
+ * Mode names that differ between RigPlane and the generic CSV. NFM (narrow FM)
+ * and DN (System Fusion voice) are defined on CHIRP's `MemoryEditorColumns`
+ * page; CWR, RTTYR and NAM are in the mode list of the public generic-CSV page
+ * at webchirp.org. Every other mode is written and read as it is.
+ *
+ * One table for both directions: import and export cannot disagree.
+ */
+const CSV_MODES: ReadonlyArray<readonly [rigplane: string, csv: string]> = [
+  ['CW-R', 'CWR'],
+  ['RTTY-R', 'RTTYR'],
+  ['FM-N', 'NFM'],
+  ['AM-N', 'NAM'],
+  ['C4FM-DN', 'DN'],
+];
+
+/** Modes both sides spell the same way. */
+const COMMON_MODES: ReadonlySet<string> = new Set(['FM', 'WFM', 'AM', 'USB', 'LSB', 'CW', 'RTTY', 'DV']);
+
+/** The CSV spelling of a RigPlane mode; `known` is false when CHIRP lists no such mode. */
+export function formatCsvMode(mode: string): { text: string; known: boolean } {
+  const csv = CSV_MODES.find(([rigplane]) => rigplane === mode)?.[1];
+  if (csv !== undefined) return { text: csv, known: true };
+  return { text: mode, known: COMMON_MODES.has(mode) };
+}
+
+/** The RigPlane name of a CSV mode; an unknown one passes through in upper case. */
+export function parseCsvMode(raw: string): string {
+  const key = raw.trim().toUpperCase();
+  return CSV_MODES.find(([, csv]) => csv === key)?.[0] ?? key;
+}
 
 /**
  * Propose a column mapping from header names by fixed rules: the canonical
@@ -144,6 +184,8 @@ export function formatDtcsPolarity(byte: number): string | null {
 
 /** Runtime validation for a caller-supplied mapping (untrusted across the model boundary). */
 export function validateMappingKeys(mapping: Record<number, string>): 'ok' | 'mapping-invalid' {
+  const used = Object.values(mapping).filter((target) => target !== 'not-used');
+  if (new Set(used).size !== used.length) return 'mapping-invalid';
   for (const [key, target] of Object.entries(mapping)) {
     if (!/^\d+$/.test(key)) return 'mapping-invalid';
     if (target !== 'not-used' && !MEMORY_CSV_MAPPABLE_FIELDS.has(target)) return 'mapping-invalid';
