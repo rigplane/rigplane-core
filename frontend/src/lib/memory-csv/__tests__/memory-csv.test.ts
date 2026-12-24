@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { exportMemoryCsv } from '../export';
 import { importMemoryCsv } from '../import';
 import { suggestMemoryCsvMapping } from '../mapping';
+import { parseCsvRows } from '../table';
 import { MAX_MEMORY_CSV_BYTES, MAX_MEMORY_CSV_ROWS, type MemoryCsvChannel } from '../types';
 
 /**
@@ -128,6 +129,28 @@ describe('exportMemoryCsv', () => {
     expect(split.rows[0]?.notes.map((note) => note.field)).toEqual(['txBlock']);
     // Icom records always carry the block; without split it means nothing.
     expect(exportMemoryCsv([{ ...simplex(), txBlock }]).rows[0]?.notes).toEqual([]);
+  });
+
+  it.each(['=HYPERLINK("http://x")', '+1', '-1', '@SUM(A1)'])('makes a formula-looking mode inert: %s', (mode) => {
+    const imported = importMemoryCsv(`Location,Frequency,Mode\n1,145.5,"${mode.replaceAll('"', '""')}"`).channels[0];
+    const result = exportMemoryCsv([imported as MemoryCsvChannel]);
+    const cell = parseCsvRows(result.csv, ',');
+    expect(cell.ok && cell.rows[1].cells[12]).toBe(`'${mode.toUpperCase()}`);
+    expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([['value-changed', 'Mode']]);
+    expect(importMemoryCsv(result.csv).channels[0]?.mode).toBe(mode.toUpperCase());
+  });
+
+  it('keeps a split channel that transmits on its receive frequency through export and back', () => {
+    const imported = importMemoryCsv('Location,Frequency,Duplex,Offset\n1,145.5,split,145.5').channels;
+    const csv = exportMemoryCsv(imported).csv;
+    expect(csv.split('\n')[1]?.split(',').slice(3, 5)).toEqual(['split', '145.500000']);
+    expect(importMemoryCsv(csv).channels).toEqual(imported);
+  });
+
+  it('never takes the repeater shift of a radio record for its split transmit frequency', () => {
+    const result = exportMemoryCsv([{ ...simplex(), split: true, offsetHz: 600_000, txBlock: null }]);
+    expect(result.csv.split('\n')[1]?.split(',').slice(3, 5)).toEqual(['split', '']);
+    expect(result.rows[0]?.notes.map((note) => note.code)).toEqual(['value-unknown']);
   });
 
   it('leaves a shift or tone the radio does not report blank and says so (FTX-1)', () => {
