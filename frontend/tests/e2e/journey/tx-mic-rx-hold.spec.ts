@@ -34,6 +34,11 @@ import { expectControlLink, simNowMs, simState, simUnkeyLatencyMs, STATION_ORIGI
  *     that is still opening already holds playback, and one that then
  *     cannot start gives playback back.
  *
+ *  3. A start that waits says for what (MOR-6408): the microphone never
+ *     answers, so the page names the permission or the transmit sound after a
+ *     second, clear of the frequency and the transmit keys, and the release
+ *     takes the text away with nothing keyed. Each row attaches a picture.
+ *
  * The rows fail on the 3.2.2 build: its encoder rejects the 44.1 kHz stereo
  * and 16 kHz microphones (PTT never keys), and it keeps playing receive
  * audio while transmitting.
@@ -406,6 +411,80 @@ for (const layout of LAYOUTS) {
       await expectPlaying(page);
       expect((await simState()).ptt_on).toBe(false);
       await layout.unkey(page).catch(() => undefined);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 3. A start that waits says for what (MOR-6408).
+
+const WAIT_LAYOUTS: ReadonlyArray<Layout & { frequency: string | null; keys: string[] }> = [
+  { ...LAYOUTS[0], frequency: null, keys: ['[data-testid="rx-tx-key"]', '[data-testid="rx-tx-unkey"]'] },
+  { ...LAYOUTS[1], name: 'phone portrait', viewport: { width: 390, height: 844 }, frequency: '.m-vfo-freq', keys: ['.ptt-fab'] },
+  {
+    ...LAYOUTS[1],
+    name: 'phone landscape',
+    viewport: { width: 844, height: 390 },
+    async key(page) {
+      const ptt = page.locator('.m-ls-ptt');
+      await expect(ptt).toBeVisible();
+      await ptt.hover();
+      const pressedAtMs = await simNowMs();
+      await page.mouse.down();
+      return pressedAtMs;
+    },
+    frequency: '.m-ls-vfo',
+    keys: ['.m-ls-ptt'],
+  },
+];
+
+const WAITS = [
+  {
+    wait: 'permission', permission: 'prompt', text: {
+      'en-US': 'Waiting for permission to use the microphone.', 'ru-RU': 'Ждём разрешения на использование микрофона.',
+    },
+  },
+  {
+    wait: 'sound', permission: 'granted', text: {
+      'en-US': 'Waiting for the transmit sound…', 'ru-RU': 'Ждём, когда включится звук для передачи…',
+    },
+  },
+] as const;
+
+for (const layout of WAIT_LAYOUTS) for (const { wait, permission, text } of WAITS) for (const locale of ['en-US', 'ru-RU'] as const) {
+  rxTest.describe(`waiting for the ${wait}, ${layout.name} layout, ${locale}`, () => {
+    rxTest.use({ permissions: ['microphone'], viewport: layout.viewport });
+
+    rxTest('says so while the press waits, covers no key, and goes with the release', async ({ page }, testInfo) => {
+      await pendingMicrophone(page);
+      await page.addInitScript(([state, language]) => {
+        localStorage.setItem('rigplane.i18n.locale', language);
+        navigator.permissions.query = async () => ({ state }) as PermissionStatus;
+      }, [permission, locale] as const);
+      await openUi(page);
+      const notice = page.getByTestId('tx-audio-wait');
+      await expect(notice).toHaveCount(0);
+
+      await layout.key(page);
+      await expect(notice).toBeVisible();
+      await expect(notice).toContainText(text[locale]);
+      const box = (await notice.boundingBox())!;
+      for (const selector of [...layout.keys, ...(layout.frequency === null ? [] : [layout.frequency])]) {
+        const other = page.locator(selector).first();
+        await expect(other, `${selector} is not on the page — the row proves nothing`).toBeVisible();
+        const rect = (await other.boundingBox())!;
+        expect(box.x + box.width <= rect.x + 0.5 || box.x >= rect.x + rect.width - 0.5
+          || box.y + box.height <= rect.y + 0.5 || box.y >= rect.y + rect.height - 0.5,
+        `the text covers ${selector}`).toBe(true);
+      }
+      await testInfo.attach(`tx-wait-${layout.name}-${wait}-${locale}`.replaceAll(' ', '-'), {
+        body: await page.screenshot(), contentType: 'image/png',
+      });
+      expect((await simState()).ptt_on).toBe(false);
+
+      await layout.unkey(page);
+      await expect(notice).toHaveCount(0);
+      expect((await simState()).ptt_on).toBe(false);
     });
   });
 }
