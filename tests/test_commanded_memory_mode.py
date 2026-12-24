@@ -27,6 +27,8 @@ from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_memory_recall import _ack_each, _radio
 from test_radio import MockTransport
 
+pytestmark = pytest.mark.timeout(30)
+
 _ICOM = [("IC-705", 0xA4, 3), ("IC-7300", 0x94, 2)]
 _CHANNEL_HZ = 145_250_000
 _PANEL_HZ = 7_100_000
@@ -60,9 +62,11 @@ def _receive(
     )
 
 
-async def _recalled(model: str, addr: int, frames: int) -> IcomRadio:
+async def _recalled(
+    model: str, addr: int, frames: int, *, later_acks: int = 0
+) -> IcomRadio:
     transport = MockTransport()
-    _ack_each(transport, frames + 1, addr)
+    _ack_each(transport, frames + later_acks, addr)
     radio = _radio(model, transport)
     group = 12 if model == "IC-705" else 0
     await radio.set_memory_mode(4, group=group)
@@ -157,7 +161,7 @@ async def test_the_other_vfo_is_not_shown_where_its_read_is_wrong(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
 async def test_choosing_a_vfo_ends_the_claim(model: str, addr: int, frames: int) -> None:
-    radio = await _recalled(model, addr, frames)
+    radio = await _recalled(model, addr, frames, later_acks=1)
     try:
         await radio._set_vfo_slot_confirmed("B")
         assert _claim(radio) == ("vfo", None, None)
