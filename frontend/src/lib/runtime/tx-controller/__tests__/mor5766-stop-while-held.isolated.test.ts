@@ -195,7 +195,7 @@ function createRig() {
       return 'accepted';
     },
     // A start dropped because the radio link went away (MOR-6111) has its own notice.
-    onRadioLinkRefusal: (operation) => {
+    onRadioLinkRefusal: (operation: 'ptt_on' | 'transmit_on') => {
       linkRefusals.push(operation);
     },
     onLatchRefusal: () => {
