@@ -407,9 +407,10 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
     // the shared stylesheet — a guard against the CSS being dropped, not a
     // check of how strong the veil looks. The AD judges the rendering.
     const selectors = await veilSelectors();
-    // Desktop children, the skipped wrappers' children, and the phone's
-    // portrait body (MOR-6322) — one rule, three ways to reach a box.
-    expect(selectors.length).toBe(3);
+    // Desktop children, the skipped wrappers' children, the phone's portrait
+    // body and its page background (MOR-6322) — one rule, one strength.
+    expect(selectors.length).toBe(4);
+    expect(selectors.map((s) => s.trim())).toContain('.m-layout[data-link-fault]::before');
     for (const selector of selectors) {
       expect(selector).toContain('[data-link-fault]');
     }
@@ -418,7 +419,8 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
   });
 
   it('exempts the status-bar chrome from both veil selectors', async () => {
-    const selectors = await veilSelectors();
+    // A pseudo-element is no element: `matches` has nothing to say about it.
+    const selectors = (await veilSelectors()).filter((s) => !s.includes('::'));
     const root = document.createElement('div');
     root.className = 'radio-layout desktop-control-face semantic-deck standard-face';
     root.setAttribute('data-link-fault', 'ws-down');

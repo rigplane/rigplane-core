@@ -210,7 +210,7 @@ test.use({ hasTouch: true, isMobile: true });
 
 async function prepare(
   page: Page,
-  options: { locale?: string; holdRetry?: boolean; capabilities?: Capabilities } = {},
+  options: { locale?: string; holdRetry?: boolean; capabilities?: Capabilities; theme?: string } = {},
 ): Promise<Prepared> {
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
@@ -249,7 +249,10 @@ async function prepare(
         });
       }, true);
     }
-  }, { workspace, locale: options.locale ?? 'en-US' });
+  }, {
+    workspace: { ...workspace, theme: options.theme ?? workspace.theme },
+    locale: options.locale ?? 'en-US',
+  });
 
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -2413,6 +2416,31 @@ async function effectiveFilters(locator: Locator): Promise<string[]> {
   });
 }
 
+/** The colour actually painted at a viewport point. */
+async function paintedAt(page: Page, x: number, y: number): Promise<number[]> {
+  const shot = await page.screenshot({ clip: { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 } });
+  return page.evaluate(async (base64) => {
+    const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const context = new OffscreenCanvas(1, 1).getContext('2d')!;
+    context.drawImage(bitmap, 0, 0);
+    return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+  }, shot.toString('base64'));
+}
+
+/** The page background in the gap between the first two keys of the portrait panel. */
+async function backgroundBetweenKeys(page: Page): Promise<number[]> {
+  const keys = page.locator('#m-chip-panel-essentials button');
+  const left = (await keys.nth(0).boundingBox())!;
+  const right = (await keys.nth(1).boundingBox())!;
+  expect(right.x - (left.x + left.width), 'no gap between the first two keys').toBeGreaterThanOrEqual(2);
+  return paintedAt(page, (left.x + left.width + right.x) / 2, left.y + left.height / 2);
+}
+
+/** The veil maps every colour into 40…119 (0.62 × (0.25…0.75) × 255), light
+ *  or dark; the page backgrounds used here lie outside that range. */
+const looksVeiled = (rgb: number[]) => rgb.every((channel) => channel >= 38 && channel <= 121);
+
 /** Opens the page with the radio link lost and waits for the veil. */
 async function openVeiled(page: Page, prepared: Prepared, root: string): Promise<void> {
   prepared.setState(mockDisconnectedState);
@@ -2422,23 +2450,41 @@ async function openVeiled(page: Page, prepared: Prepared, root: string): Promise
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
 }
 
-for (const { orientation, viewport, root } of [
-  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout' },
-  { orientation: 'landscape', viewport: { width: 844, height: 390 }, root: '.m-landscape' },
+for (const { orientation, viewport, root, theme } of [
+  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout', theme: undefined },
+  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout', theme: 'ayu-dark' },
+  { orientation: 'landscape', viewport: { width: 844, height: 390 }, root: '.m-landscape', theme: undefined },
 ] as const) {
   for (const panorama of [true, false]) {
-    const name = `${orientation} ${panorama ? 'with' : 'without'} a panorama`;
+    const name = `${orientation} ${panorama ? 'with' : 'without'} a panorama${theme ? `, ${theme}` : ''}`;
     test(`MOR-6322: ${name}: a lost link veils the stale parts once and never the line`, async ({ page }, testInfo) => {
-      const prepared = await prepare(page, panorama ? {} : { capabilities: noPanoramaCapabilities });
+      const prepared = await prepare(page, {
+        theme, ...(panorama ? {} : { capabilities: noPanoramaCapabilities }),
+      });
       await page.setViewportSize(viewport);
+      if (orientation === 'portrait') {
+        await page.goto('/');
+        await settled(page);
+        const live = await backgroundBetweenKeys(page);
+        expect(looksVeiled(live), `${name}: the background is dimmed without a fault (${live})`).toBe(false);
+      }
       await openVeiled(page, prepared, root);
 
       const line = page.getByTestId('radio-link-line');
       await expect(line).toBeVisible();
       // Before the checks: a run on the old rule must leave its picture too.
       await page.screenshot({
-        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}.png`),
+        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}${theme ? `-${theme}` : ''}.png`),
       });
+      // Nothing is painted over the line either: its own dark red shows.
+      const lineBox = (await line.boundingBox())!;
+      expect(await paintedAt(page, lineBox.x + 3, lineBox.y + 3), `${name}: the line lost its colour`)
+        .toEqual([127, 29, 29]);
+      if (orientation === 'portrait') {
+        const between = await backgroundBetweenKeys(page);
+        expect(looksVeiled(between), `${name}: the background between two keys is not dimmed (${between})`)
+          .toBe(true);
+      }
       expect(await effectiveFilters(line), `${name}: the connection-loss line is veiled`).toEqual([]);
 
       const stale = orientation === 'landscape'

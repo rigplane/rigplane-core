@@ -102,11 +102,33 @@ body {
  * there — in `.m-line-host`, which sits in `.m-content` over a panorama and
  * beside it without one — and a child cannot undo an ancestor's filter. So
  * the third selector descends through those three wrappers and filters what
- * stands in them, never a wrapper and never the line. */
+ * stands in them, never a wrapper and never the line. The page background
+ * those wrappers let through is the root's own, and the root cannot be
+ * filtered either: the last selector takes a copy of it (see below). */
 [data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line, .m-ls-overlay, .semantic-surfaces.hosted),
 [data-link-fault] > :is(.receiver-deck, .m-ls-overlay) > *:not(.m-radio-link-line),
-.m-layout[data-link-fault] :is(.semantic-surfaces.hosted, .m-content, .m-line-host) > *:not(.m-content, .m-line-host, .m-radio-link-line) {
+.m-layout[data-link-fault] :is(.semantic-surfaces.hosted, .m-content, .m-line-host) > *:not(.m-content, .m-line-host, .m-radio-link-line),
+.m-layout[data-link-fault]::before {
   filter: saturate(0.08) contrast(0.5) brightness(0.62);
+}
+
+/* MOR-6322: the portrait page background, veiled. The copy stands behind the
+ * whole face and exists only during a fault. No negative z-index: that would
+ * need a stacking context on the root, which would trap the dialogs' z-index
+ * in it. So it paints at level 0, under every veiled box (they come later),
+ * and the two unveiled in-flow parts — the line's host here, an exempted
+ * host below — are positioned to stay above it. */
+.m-layout[data-link-fault]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: inherit;
+  pointer-events: none;
+}
+
+.m-layout[data-link-fault],
+.m-layout[data-link-fault] > .semantic-surfaces.hosted > .m-line-host {
+  position: relative;
 }
 
 /* MOR-6322: the panorama and the chip panels mount their `position: fixed`
@@ -116,4 +138,5 @@ body {
  * must lose this exemption only, not the veil. */
 .m-layout[data-link-fault] > .semantic-surfaces.hosted > .m-content > :has([role='dialog'], .popover) {
   filter: none;
+  position: relative;
 }
