@@ -472,7 +472,7 @@
   }
 
   .eibi-fetch-btn:disabled {
-    opacity: 0.5;
+    opacity: var(--btn-disabled-opacity, 0.5);
     cursor: not-allowed;
   }
 
@@ -722,7 +722,7 @@
   }
 
   .page-btn:disabled {
-    opacity: 0.3;
+    opacity: var(--btn-disabled-opacity, 0.3);
     cursor: not-allowed;
   }
 

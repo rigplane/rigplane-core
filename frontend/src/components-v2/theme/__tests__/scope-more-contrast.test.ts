@@ -103,6 +103,17 @@ const disabledKey = rule(family.slice(family.indexOf('.v2-control-button:disable
 const disabledHover = rule(family.slice(family.indexOf('.v2-control-button:disabled:hover')), `${disabledTail}:hover`);
 const disabledSection = rule(skin, 'section :is(button, input, select):disabled');
 const disabledArrow = rule(capsule, '.scope-step-key:disabled');
+const status = css('components-v2/layout/StatusBar.svelte');
+const eibi = css('components/spectrum/EiBiBrowser.svelte');
+const toolbar = css('components/spectrum/SpectrumToolbar.svelte');
+const settings = css('components/spectrum/ScopeSettingsPopover.svelte');
+const lcd = css('components-v2/panels/lcd/LcdContrastControl.svelte');
+const report = css('components-v2/dialogs/SendReportDialog.svelte');
+const confirm = css('components-v2/dialogs/ConfirmDialog.svelte');
+const tot = css('components-v2/controls/ManagedTotControl.svelte');
+const txInput = css('components-v2/controls/TxInputDeviceControl.svelte');
+const receiver = css('components-v2/vfo/ActiveReceiverToggle.svelte');
+const picker = css('components-v2/controls/ThemePicker.svelte');
 const keySurfaces = ['--hw-gradient-top-1', '--hw-gradient-top-2', '--hw-gradient-mid', '--hw-gradient-bottom'];
 
 /** Text that is always read at full strength: label, foreground, background layers from the bottom up. */
@@ -110,7 +121,47 @@ const TEXT: Array<[string, string, string[]]> = [
   ['More panel reason line', declared(rule(more, '.more-reason'), 'color'), [panelBg]],
   ['More panel note', declared(rule(more, '.more-note'), 'color'), [panelBg]],
   ['More panel label', declared(rule(more, '.scope-sheet-label'), 'color'), [panelBg]],
+  ['now-playing heading', declared(rule(status, '.np-detail-header'), 'color'), [declared(rule(status, '.np-detail'), 'background')]],
+  ['now-playing close, hovered', declared(rule(status, '.np-close:hover'), 'color'), [declared(rule(status, '.np-detail'), 'background')]],
+  ['station list close, hovered', declared(rule(eibi, '.eibi-close-btn:hover'), 'color'), [declared(rule(eibi, '.eibi-modal'), 'background')]],
+  ['station list key', declared(rule(toolbar, '.eibi-browser-btn'), 'color'),
+    [declared(rule(toolbar, '.layer-dropdown'), 'background'), declared(rule(toolbar, '.eibi-browser-btn'), 'background')]],
+  ['scope settings label', declared(rule(settings, '.setting-label'), 'color'), [declared(rule(settings, '.scope-settings-popover'), 'background')]],
+  ['scope settings close, hovered', declared(rule(settings, '.close-btn:hover'), 'color'), [declared(rule(settings, '.scope-settings-popover'), 'background')]],
+  ['display settings label', declared(rule(toolbar, '.gear-label'), 'color'), [declared(rule(toolbar, '.display-gear-popover'), 'background')]],
+  ...['.lcd-contrast-btn:hover', '.lcd-contrast-btn.active'].flatMap((key) => ['top', 'bottom'].map((end): [string, string, string[]] =>
+    [`LCD ${key}`, declared(rule(lcd, key), 'color'), ['var(--v2-bg-app)', `var(--v2-panel-bg-gradient-${end})`]])),
 ];
+
+/** Explanations and labels that only solarized-light had too pale (2.2:1); other themes are not changed here. */
+const SOLARIZED: Array<[string, string, string[]]> = [
+  ['report dialog help', declared(rule(report, '.help-text'), 'color'), [declared(rule(report, '.modal'), 'background')]],
+  ['report dialog label', declared(rule(report, '.field-label'), 'color'), [declared(rule(report, '.modal'), 'background')]],
+  ['report dialog file size', declared(rule(report, '.file-size'), 'color'), [declared(rule(report, '.file-list'), 'background')]],
+  ['station list close', declared(rule(eibi, '.eibi-close-btn'), 'color'), [declared(rule(eibi, '.eibi-modal'), 'background')]],
+  ['phone sheet help', declared(rule(txInput, '.tx-input-device-help'), 'color'), ['var(--v2-bg-card)']],
+  ['time-out popover help', declared(rule(tot, '.managed-tot-help'), 'color'), ['var(--v2-bg-card)']],
+  ['muted text', 'var(--v2-text-muted)', ['var(--v2-bg-card)']],
+  ['idle key', 'var(--v2-text-subdued)', ['var(--v2-bg-card)']],
+];
+
+/** Accent colours written as text, on every surface of the theme. */
+const ACCENTS = ['cyan', 'green'].flatMap((name) => ['app', 'card', 'panel', 'darkest'].map((bg): [string, string, string[]] =>
+  [`accent ${name} on ${bg}`, `var(--v2-accent-${name})`, [`var(--v2-bg-${bg})`]]));
+
+/** Words on a key filled with the accent colour. */
+const ON_ACCENT: Array<[string, string]> = [
+  ['confirm dialog', rule(confirm, '.btn-primary')], ['report dialog', rule(report, '.btn-primary')],
+  ['receiver switch', rule(receiver, '.segment.is-active')], ['theme picker', rule(picker, '.vfo-theme-btn.active')],
+];
+
+function weakest(pairs: Array<[string, string, string[]]>, tokens: Tokens): string[] {
+  return pairs.flatMap(([label, color, layers]) => {
+    const under = opaque(layers, tokens);
+    const ratio = contrast(over(rgba(color, tokens), under), under);
+    return ratio < 4.5 ? [`${label} ${ratio.toFixed(2)}:1`] : [];
+  });
+}
 
 function opaque(layers: string[], tokens: Tokens): Rgb {
   return layers.slice(1).reduce<Rgb>((under, layer) => over(rgba(layer, tokens), under),
@@ -126,16 +177,16 @@ describe('MOR-6436: words stay readable in every theme', () => {
 
   for (const { id, tokens } of all) {
     it(`${id}: text is at least 4.5:1`, () => {
-      const weak = TEXT.flatMap(([label, color, layers]) => {
-        const under = opaque(layers, tokens);
-        const ratio = contrast(over(rgba(color, tokens), under), under);
-        return ratio < 4.5 ? [`${label} ${ratio.toFixed(2)}:1`] : [];
-      });
-      expect(weak).toEqual([]);
+      expect(weakest(TEXT, tokens)).toEqual([]);
     });
   }
 
   for (const { id, tokens } of light) {
+    it(`${id}: words on an accent-coloured key are at least 4.5:1`, () => {
+      expect(weakest(ON_ACCENT.map(([label, body]) =>
+        [label, declared(body, 'color'), [declared(body, 'background')]]), tokens)).toEqual([]);
+    });
+
     it(`${id}: disabled keys and arrows of the More panel are at least 3:1`, () => {
       const panel = opaque([panelBg], tokens);
       const weak: string[] = [];
@@ -155,10 +206,31 @@ describe('MOR-6436: words stay readable in every theme', () => {
   }
 });
 
+describe('MOR-6436: pale palettes', () => {
+  for (const { id, tokens } of light.filter((t) => ['nord-light', 'solarized-light'].includes(t.id))) {
+    it(`${id}: accent text is at least 4.5:1`, () => expect(weakest(ACCENTS, tokens)).toEqual([]));
+  }
+  it('solarized-light: explanations and labels are at least 4.5:1', () => {
+    expect(weakest(SOLARIZED, light.find((t) => t.id === 'solarized-light')!.tokens)).toEqual([]);
+  });
+});
+
 describe('MOR-6436: dark themes keep the colours they had', () => {
   for (const { id, own, tokens } of dark) {
-    it(`${id}: amber and disabled keys are unchanged`, () => {
+    it(`${id}: the changed places are painted as before`, () => {
       expect(literal(declared(rule(more, '.more-reason'), 'color'), tokens)).toBe('#c9a14a');
+      const now = (source: string, selector: string) => rgba(declared(rule(source, selector), 'color'), tokens);
+      expect(now(status, '.np-detail-header')).toEqual([192, 132, 252, 1]);
+      expect(now(toolbar, '.eibi-browser-btn')).toEqual([192, 132, 252, 1]);
+      expect(now(status, '.np-close:hover')).toEqual([255, 68, 68, 1]);
+      expect(now(eibi, '.eibi-close-btn:hover')).toEqual([255, 68, 68, 1]);
+      expect(now(lcd, '.lcd-contrast-btn:hover')).toEqual([200, 160, 48, 0.9]);
+      expect(now(lcd, '.lcd-contrast-btn.active')).toEqual([200, 160, 48, 1]);
+      expect(now(settings, '.setting-label')).toEqual([139, 148, 158, 1]);
+      expect(now(settings, '.close-btn:hover')).toEqual([230, 237, 243, 1]);
+      expect(now(toolbar, '.gear-label')).toEqual([139, 148, 158, 1]);
+      expect(now(confirm, '.btn-primary')).toEqual([10, 10, 15, 1]);
+      expect(own).not.toHaveProperty('--btn-on-accent-text');
       expect(own).not.toHaveProperty('--btn-disabled-text');
       expect(literal(declared(disabledKey, 'opacity'), tokens)).toBe('0.45');
       expect(literal(declared(disabledSection, 'opacity'), tokens)).toBe('0.45');

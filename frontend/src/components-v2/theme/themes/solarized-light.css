@@ -38,14 +38,14 @@
 
   /* ── Colors: Text ────────────────────────────────────── */
   --v2-text-primary: #43575e;
-  --v2-text-secondary: #4c6067;
-  --v2-text-muted: #566a70;
+  --v2-text-secondary: #475b62;
+  --v2-text-muted: #4c6067;
   --v2-text-header: #268bd2;
   --v2-text-bright: #073642;
   --v2-text-white: #000000;
-  --v2-text-light: #4c6067;
+  --v2-text-light: #475b62;
   --v2-text-lighter: #4a6068;
-  --v2-text-dim: #566a70;
+  --v2-text-dim: #4c6067;
   --v2-text-dimmer: #a0acac;
   --v2-text-disabled: #c9c0ab;
   --v2-text-subdued: #54666c;
