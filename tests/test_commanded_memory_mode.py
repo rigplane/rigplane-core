@@ -1,0 +1,286 @@
+"""A memory recall and the way back on radios that report less than they do.
+
+MOR-5861: Icom CI-V has no read of the VFO/memory mode, so Core keeps what it
+commanded and withdraws it on a change made at the radio. MOR-6430: the FTX-1
+stays on the memory's settings when a command returns it to the VFO. Simulated
+radios only.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from rigplane.backends.yaesu_cat.transport import CatCommandRejected
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
+from rigplane.core.exceptions import VfoNotRestoredError
+from rigplane.core.radio_protocol import TuningSource
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
+from rigplane.core.types import CivFrame, bcd_encode
+from rigplane.profiles import get_radio_profile
+from rigplane.runtime.radio import IcomRadio
+from rigplane.types import parse_civ_frame
+from rigplane.web.radio_poller import CommandQueue, RadioPoller, SetMemoryMode
+from test_ftx1_memory_read import _radio as _ftx1_answers_radio
+from test_memory_recall import _ack_each, _radio
+from test_radio import MockTransport
+
+_ICOM = [("IC-705", 0xA4, 3), ("IC-7300", 0x94, 2)]
+_CHANNEL_HZ = 145_250_000
+_PANEL_HZ = 7_100_000
+_FM = b"\x05\x01"
+_LSB = b"\x00\x01"
+
+
+def _claim(radio: IcomRadio) -> tuple[object, object, object]:
+    fields = {field.path: field.value for field in radio.state_store.snapshot().fields}
+    return tuple(  # type: ignore[return-value]
+        fields.get(FieldPath.global_("vfo", name))
+        for name in (
+            "last_commanded_source",
+            "last_recalled_group",
+            "last_recalled_channel",
+        )
+    )
+
+
+def _value(radio: IcomRadio, path: FieldPath) -> object:
+    fields = {field.path: field.value for field in radio.state_store.snapshot().fields}
+    return fields.get(path)
+
+
+def _receive(
+    radio: IcomRadio, addr: int, command: int, data: bytes, *, broadcast: bool = False
+) -> None:
+    to_addr = 0x00 if broadcast else CONTROLLER_ADDR
+    radio._civ_runtime._apply_state_store_observations(
+        parse_civ_frame(build_civ_frame(to_addr, addr, command, data=data))
+    )
+
+
+async def _recalled(model: str, addr: int, frames: int) -> IcomRadio:
+    transport = MockTransport()
+    _ack_each(transport, frames + 1, addr)
+    radio = _radio(model, transport)
+    group = 12 if model == "IC-705" else 0
+    await radio.set_memory_mode(4, group=group)
+    assert _claim(radio) == ("memory", group, 4)
+    return radio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
+@pytest.mark.parametrize(
+    ("command", "data"), [(0x00, bcd_encode(_PANEL_HZ)), (0x01, _LSB)]
+)
+async def test_a_change_made_at_the_radio_withdraws_the_claim(
+    model: str, addr: int, frames: int, command: int, data: bytes
+) -> None:
+    radio = await _recalled(model, addr, frames)
+    try:
+        _receive(radio, addr, 0x25, b"\x00" + bcd_encode(_CHANNEL_HZ))
+        _receive(radio, addr, 0x26, b"\x00" + _FM[:1] + b"\x00\x01")
+        # The radio announcing the channel itself is no change.
+        _receive(radio, addr, 0x00, bcd_encode(_CHANNEL_HZ), broadcast=True)
+        _receive(radio, addr, 0x01, _FM, broadcast=True)
+        assert _claim(radio)[0] == "memory"
+
+        _receive(radio, addr, command, data, broadcast=True)
+        assert _claim(radio) == (None, None, None)
+    finally:
+        radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
+async def test_tuning_from_rigplane_keeps_the_claim(
+    model: str, addr: int, frames: int
+) -> None:
+    radio = await _recalled(model, addr, frames)
+    try:
+        _receive(radio, addr, 0x25, b"\x00" + bcd_encode(_CHANNEL_HZ))
+        await radio._send_civ_raw(
+            build_civ_frame(addr, CONTROLLER_ADDR, 0x05, data=bcd_encode(_PANEL_HZ)),
+            wait_response=False,
+        )
+        _receive(radio, addr, 0x00, bcd_encode(_PANEL_HZ), broadcast=True)
+        assert _claim(radio)[0] == "memory"
+    finally:
+        radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
+async def test_a_new_provider_generation_starts_without_a_claim(
+    model: str, addr: int, frames: int
+) -> None:
+    radio = await _recalled(model, addr, frames)
+    try:
+        radio._civ_runtime.advance_generation("test")
+        assert _claim(radio) == (None, None, None)
+        assert not radio._commanded_memory.active
+    finally:
+        radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "addr", "frames", "readable"),
+    [("IC-705", 0xA4, 3, False), ("IC-7300", 0x94, 2, False), ("IC-7300MK2", 0xB6, 2, True)],
+)
+async def test_the_other_vfo_is_not_shown_where_its_read_is_wrong(
+    model: str, addr: int, frames: int, readable: bool
+) -> None:
+    """The fact is profile data: a radio nobody measured keeps its reading."""
+    memory = get_radio_profile(model).memory
+    assert memory is not None and memory.other_vfo_readable is readable
+    other = FieldPath.unselected("0", "freq_mode", "freq_hz")
+    transport = MockTransport()
+    _ack_each(transport, frames + 1, addr)
+    radio = _radio(model, transport)
+    try:
+        _receive(radio, addr, 0x25, b"\x01" + bcd_encode(7_050_000))
+        assert _value(radio, other) == 7_050_000
+        await radio.set_memory_mode(4, group=0)
+        _receive(radio, addr, 0x25, b"\x01" + bcd_encode(_CHANNEL_HZ))
+        assert _value(radio, other) == (_CHANNEL_HZ if readable else None)
+
+        await radio.select_tuning_source(TuningSource.VFO)
+        _receive(radio, addr, 0x25, b"\x01" + bcd_encode(7_050_000))
+        assert _value(radio, other) == 7_050_000
+    finally:
+        radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr", "frames"), _ICOM)
+async def test_choosing_a_vfo_ends_the_claim(model: str, addr: int, frames: int) -> None:
+    radio = await _recalled(model, addr, frames)
+    try:
+        await radio._set_vfo_slot_confirmed("B")
+        assert _claim(radio) == ("vfo", None, None)
+    finally:
+        radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr", "_frames"), _ICOM)
+@pytest.mark.parametrize(("slot", "data"), [("A", "00"), ("B", "01"), (None, "")])
+async def test_the_return_selects_the_vfo_that_was_active(
+    model: str, addr: int, _frames: int, slot: str | None, data: str
+) -> None:
+    """Without an observed slot the profile's bare VFO select is sent."""
+    radio = _radio(model, MockTransport())
+    sent: list[bytes] = []
+
+    async def expect(civ: bytes, **_: object) -> CivFrame:
+        sent.append(civ)
+        return CivFrame(CONTROLLER_ADDR, addr, 0xFB, None, b"", None)
+
+    radio._send_civ_expect = expect  # type: ignore[method-assign]
+    store = radio.state_store
+    poller = RadioPoller(radio, CommandQueue(), state_store=store)
+    for path, value in (
+        (FieldPath.global_("tx_state", "ptt"), False),
+        (FieldPath.active_slot("0"), slot),
+    ):
+        if value is not None:
+            store.apply_current(
+                Observation(
+                    path=path,
+                    value=value,
+                    source=SourceMetadata(source="test", provider="tests"),
+                    timestamp_monotonic=store._freshness_clock.now(),
+                    max_age=60,
+                )
+            )
+
+    async def read(*, selected: bool) -> object:
+        raise AssertionError("readback is not under test")
+
+    radio.read_relative_vfo = read  # type: ignore[method-assign]
+    try:
+        try:
+            await poller._execute(SetMemoryMode(TuningSource.VFO))
+        except AssertionError:
+            assert slot is not None
+    finally:
+        radio._connected = False
+    assert sent[0].hex() == f"fefe{addr:02x}e007{data}fd"
+    assert _claim(radio)[0] == "vfo"
+
+
+class _Ftx1:
+    """An FTX-1 that keeps the memory's settings when VM000; leaves it."""
+
+    def __init__(self, *, refuse: str = "") -> None:
+        self.vfo = {"FA": "444450000", "MD0": "4", "CT0": "1", "CN00": "003", "OS0": "3"}
+        self.stored = {
+            "FA": "007000000", "MD0": "1", "CT0": "0", "CN00": "012", "OS0": "0",
+        }
+        self.memory = "0"
+        self.refuse = refuse
+        self.writes: list[str] = []
+        self.radio = _ftx1_answers_radio({})
+        self.radio._transport.query.side_effect = self._query
+        self.radio._transport.write = self._write  # type: ignore[method-assign]
+
+    async def _query(self, command: str, **_: object) -> str:
+        if command == "IF;":
+            return f"IF00001{self.vfo['FA']}+000000{self.vfo['MD0']}{self.memory}2000"
+        if command == "VM0;":
+            return "VM011" if self.memory == "1" else "VM000"
+        key = command.rstrip(";")
+        if key not in self.vfo:
+            raise CatCommandRejected("?;", command=command)
+        return key + self.vfo[key]
+
+    async def _write(self, command: str, **_: object) -> None:
+        body = command.rstrip(";")
+        self.writes.append(body)
+        if self.refuse and body.startswith(self.refuse):
+            raise CatCommandRejected("?;", command=command)
+        if body.startswith("MC0"):
+            self.vfo, self.memory = dict(self.stored), "1"
+        elif body == "VM000":
+            self.memory = "0"
+        else:
+            key = next(key for key in self.vfo if body.startswith(key))
+            self.vfo[key] = body[len(key) :]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_return_puts_back_what_the_vfo_held_before_the_recall() -> None:
+    sim = _Ftx1()
+    before = dict(sim.vfo)
+    await sim.radio.set_memory_mode(1, group=0)
+    await sim.radio.set_memory_mode(2, group=0)  # memory to memory keeps the VFO
+    assert sim.vfo == sim.stored
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert sim.memory == "0"
+    assert sim.vfo == before
+
+
+@pytest.mark.asyncio
+async def test_ftx1_return_writes_nothing_after_the_operator_left_at_the_radio() -> None:
+    sim = _Ftx1()
+    await sim.radio.set_memory_mode(1, group=0)
+    sim.memory = "0"
+    sim.vfo["FA"] = "014200000"
+    sim.writes.clear()
+    await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert sim.writes == ["VM000"]
+    assert sim.vfo["FA"] == "014200000"
+
+
+@pytest.mark.asyncio
+async def test_ftx1_return_names_what_the_radio_did_not_take_back() -> None:
+    sim = _Ftx1(refuse="CN00")
+    await sim.radio.set_memory_mode(1, group=0)
+    with pytest.raises(VfoNotRestoredError, match="not restored: tone$") as error:
+        await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert error.value.reason_code == "vfo_not_restored"
+    assert (sim.vfo["FA"], sim.vfo["MD0"], sim.vfo["CT0"]) == ("444450000", "4", "1")

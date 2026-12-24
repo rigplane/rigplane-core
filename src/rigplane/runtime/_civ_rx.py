@@ -112,6 +112,7 @@ from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
 )
+from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -834,6 +835,9 @@ class CivRuntime:
         write_guard: Callable[[], bool] | None = None,
     ) -> None:
         entry = self._note_ptt_dispatch(frame, is_current)
+        watch = self._commanded_memory()
+        if watch is not None:
+            watch.note_sent(frame)
         try:
             guard = {"is_current": write_guard} if write_guard is not None else {}
             await transport.send_tracked(pkt, **guard)
@@ -1270,6 +1274,9 @@ class CivRuntime:
         fallback = self._selected_read_fallback()
         if fallback is not None:
             fallback.reset()
+        watch = self._commanded_memory()
+        if watch is not None:
+            watch.stop()
         for token in self._managed_tx_ports.values():
             if token.civ_source_generation == source_generation:
                 self._poison_managed_tx_port(token)
@@ -2716,6 +2723,13 @@ class CivRuntime:
             if record_response is not None:
                 record_response()
             self._stamp_liveness(notify=not observations)
+        watch = self._commanded_memory()
+        if (
+            watch is not None
+            and store_provider_generation == self._host._state_store.provider_generation
+            and watch.left_the_channel(frame)
+        ):
+            self._host._forget_commanded_tuning_state()
         observations = tuple(
             _replace_dataclass(
                 observation,
@@ -3140,6 +3154,13 @@ class CivRuntime:
             # transaction-bound readback is published by RadioPoller; dropping
             # ambient responses here prevents pre-ACK tuples being bound to the
             # newly selected absolute slot.
+            return ()
+
+        if (
+            frame.command in (0x25, 0x26)
+            and frame.data[:1] == b"\x01"
+            and self._other_vfo_unreadable()
+        ):
             return ()
 
         if frame.command in (0x00, 0x03):
@@ -3798,6 +3819,21 @@ class CivRuntime:
 
         fallback = getattr(self._host, "_selected_read_fallback", None)
         return fallback if isinstance(fallback, SelectedReadFallback) else None
+
+    def _commanded_memory(self) -> CommandedMemoryWatch | None:
+        """The radio's MOR-5861 watch (``None`` on a host without one)."""
+
+        watch = getattr(self._host, "_commanded_memory", None)
+        return watch if isinstance(watch, CommandedMemoryWatch) else None
+
+    def _other_vfo_unreadable(self) -> bool:
+        """Whether a selector 01 answer is wrong right now (MOR-5861)."""
+
+        watch = self._commanded_memory()
+        if watch is None or not watch.active:
+            return False
+        memory = self._host._profile.memory
+        return memory is not None and not memory.other_vfo_readable
 
     def _vfo_readback(self) -> str:
         """Effective 0x25/0x26 semantics for this connection (MOR-5463)."""

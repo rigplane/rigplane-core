@@ -33,6 +33,7 @@ from ...core.exceptions import (
     CommandRejectedError,
     MemoryStoreRejectedError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
 from ...core.radio_protocol import TuningSource
@@ -1875,6 +1876,7 @@ class ControlHandler:
                 MemoryStoreRejectedError,
                 MemoryWriteUnverifiedError,
                 ReceiverNotSelectedError,
+                VfoNotRestoredError,
             ),
         ):
             error = exc.reason_code

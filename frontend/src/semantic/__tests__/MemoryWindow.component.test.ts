@@ -123,6 +123,13 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-progress"]')).toBeNull();
   });
 
+  it('the header shows the memory channel the radio is on, and nothing outside memory mode (MOR-5861)', () => {
+    const tag = { channel: 25, name: null, text: 'MEM 25', forms: ['MEM 25', 'M25'] };
+    const root = render({ memoryTag: tag });
+    expect(root.querySelector('.mw-header [data-testid="memory-return"]')?.textContent).toContain('MEM 25');
+    expect(render().querySelector('[data-testid="memory-return"]')).toBeNull();
+  });
+
   it('a click tunes a stored channel; the unreadable row never tunes', async () => {
     const radio = radioOf();
     const root = render({ radio });
@@ -763,6 +770,17 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     flushSync();
   }
 
+  /** Type a name into the open "Edit channel" dialog and save it. */
+  async function editName(root: HTMLElement, name: string): Promise<void> {
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (root.querySelector('[data-testid="me-save"]') as HTMLElement).click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+  }
+
   it('saves the current frequency and mode at the lowest free number', () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
@@ -879,7 +897,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="mw-row-local/3"]')?.textContent).toContain('Other Tab');
   });
 
-  it('rename, delete and undo merge onto the list as it is NOW (MOR-6204)', () => {
+  it('edit, delete and undo merge onto the list as it is NOW (MOR-6204)', async () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
     }));
@@ -891,12 +909,10 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
       2: { freq: 433_500_000, mode: 'FM', name: 'Other Tab' },
     }));
 
-    // Rename keeps the other tab's channel.
-    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    // Edit keeps the other tab's channel.
+    (root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement).click();
     flushSync();
-    typeName(root, 'Tuesday Net');
-    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
-    flushSync();
+    await editName(root, 'Tuesday Net');
     expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
     expect(storedChannels()['2']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
 
@@ -973,28 +989,37 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('.mw-head')?.classList.contains('has-actions')).toBe(true);
   });
 
-  it('renames an entry through the dialog — name field only, Enter saves', () => {
+  it('edits a channel in the "Edit channel" dialog and takes the edit back with one click', async () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
     }));
-    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
-
-    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    const root = render({
+      radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' },
+      local: { onTune: vi.fn(() => true), modes: ['FM', 'USB'] },
+    });
+    const edit = root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement;
+    expect(edit.getAttribute('aria-label')).toBe('Edit');
+    edit.click();
     flushSync();
-    const dialog = root.querySelector('[data-testid="ui-dialog-panel"]');
-    expect(dialog?.querySelector('h1')?.textContent).toBe('Rename channel');
-    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
-    expect(input.value).toBe('River Club'); // the current name, editable
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    expect(input.value).toBe('River Club');
+    const mode = root.querySelector('[data-testid="me-mode"]') as HTMLSelectElement;
+    expect([...mode.options].map((option) => option.value)).toEqual(['FM', 'USB']);
+    mode.value = 'USB';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+    await editName(root, 'Tuesday Net');
 
-    input.value = 'Tuesday Net';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    flushSync();
-
-    // The frequency and mode are untouched; only the name changed.
-    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'USB', name: 'Tuesday Net' });
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Tuesday Net');
+    expect(root.querySelector('[data-testid="mw-edited"]')?.textContent).toContain('Changed: 01.');
+
+    (root.querySelector('[data-testid="mw-undo-edit"]') as HTMLElement).click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'River Club' });
+    expect(root.querySelector('[data-testid="mw-edited"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toBe('The old channel is back: 01.');
   });
 
   it('deletes with no confirmation and takes it back with one click', () => {
@@ -1046,7 +1071,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     const radio = radioOf();
     const root = render({ radio });
     await ready(radio.book);
-    expect(root.querySelector('[data-testid^="mw-rename-"]')).toBeNull();
+    expect(root.querySelector('[data-testid^="mw-edit-"]')).toBeNull();
     expect(root.querySelector('[data-testid^="mw-delete-"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
   });
@@ -1080,7 +1105,7 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     expect(root.querySelector('[data-testid="mw-save"]')?.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('never deletes or renames a different channel that took the number', () => {
+  it('never deletes or edits a different channel that took the number', async () => {
     otherTab({ 1: entry('One') }, false);
     const root = render({ radio: null, vfo: VFO });
     otherTab({ 1: entry('Other', 3_573_000) }, false);
@@ -1089,18 +1114,33 @@ describe('MemoryWindow — the RigPlane list shared by browser tabs (MOR-6318)',
     expect(notice(root)).toContain('changed in another tab');
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Other');
 
-    click(root, 'mw-rename-local/1');
+    click(root, 'mw-edit-local/1');
     otherTab({ 1: entry('Third', 1_840_000) });
-    click(root, 'mw-name-save');
+    const input = root.querySelector('[data-testid="memory-edit"] input') as HTMLInputElement;
+    input.value = 'Mine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    click(root, 'me-save');
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
     expect(stored()[1].name).toBe('Third');
-    expect(notice(root)).toContain('changed in another tab');
+    expect(root.querySelector('[data-testid="me-message"]')?.textContent).toContain('Nothing was changed');
+  });
+
+  it('says so when another tab filled the list while the name was typed', () => {
+    otherTab({ 1: entry('One') }, false);
+    const root = render({ radio: null, vfo: VFO });
+    click(root, 'mw-save');
+    otherTab(full());
+    click(root, 'mw-name-save');
+    expect(root.querySelector('[data-testid="mw-name-error"]')?.textContent)
+      .toBe('The list is full — delete a channel first.');
   });
 
   it('says so when the browser refuses to save, and changes nothing', () => {
     otherTab({ 1: entry('One') }, false);
     const root = render({ radio: null, vfo: VFO });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const refuse = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('full', 'QuotaExceededError');
     });
     try {
@@ -1944,6 +1984,42 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(claimed('radio_nak')).toBe(false);
   });
 
+  it('after a refused Store the next dialog opens on the same group and channel (MOR-6205)', async () => {
+    const outcomes = ['refused', 'stored'] as const;
+    let attempt = 0;
+    const onStore = vi.fn(async ({ group, channel }: { group: number | null; channel: number }) => ({
+      ...storeResult(channel, group ?? 0), outcome: outcomes[attempt++], entry: null, errorCode: 'radio_nak',
+    }));
+    const radio = writeRadio({ onStore });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+    const press = async (testid: string) => {
+      (root.querySelector(`[data-testid="${testid}"]`) as HTMLElement).click();
+      flushSync();
+      await settle();
+    };
+    const chosen = () => [
+      channelSelect(root, 'mw-store-group').value, channelSelect(root, 'mw-store-channel').value,
+    ];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await press('mw-store');
+    choose(channelSelect(root, 'mw-store-group'), '1');
+    choose(channelSelect(root, 'mw-store-channel'), '2'); // unreadable: asks once
+    await press('mw-store-go');
+    await press('mw-store-go');
+    expect(onStore).toHaveBeenLastCalledWith(expect.objectContaining({ group: 1, channel: 2 }));
+
+    await press('mw-store');
+    expect(chosen()).toEqual(['1', '2']);
+    await press('mw-store-go');
+    await press('mw-store-go');
+    warn.mockRestore();
+    // It landed this time: the dialog suggests a free channel again.
+    await press('mw-store');
+    expect(chosen()).toEqual(['0', '1']);
+  });
+
   it('a refused write is shown, not silent', async () => {
     const onStore = vi.fn(async () => ({
       outcome: 'refused' as const, group: 0, channel: 1,
@@ -2169,5 +2245,37 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     flushSync();
     await Promise.resolve();
     expect(target.querySelector('[data-testid="mw-clear-ask"]')).toBeNull();
+  });
+});
+
+describe('MOR-6388 a tune request never disappears', () => {
+  const seedLocal = () => localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({ 5: { freq: 14_074_000, mode: 'USB', name: 'x' } }));
+  const notice = (root: HTMLElement) => root.querySelector('[data-testid="mw-tune-notice"]')?.textContent ?? null;
+  it('a RigPlane row is off with the reason in its tooltip, and works once the reason is gone', () => {
+    seedLocal();
+    const local = proxy({ onTune: vi.fn(() => true), tuneBlockedReason: 'core.memory.window.receiverUnknown' as string | null });
+    const root = render({ radio: null, local });
+    const row = root.querySelector<HTMLButtonElement>('[data-testid="mw-row-local/5"] button')!;
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    expect(row.title).toBe('Waiting for the radio to report which receiver is active.');
+    row.click(); flushSync();
+    expect(local.onTune).not.toHaveBeenCalled();
+    const field = root.querySelector<HTMLInputElement>('.mw-find input')!;
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); flushSync();
+    expect(notice(root)).toBe('Waiting for the radio to report which receiver is active.');
+    local.tuneBlockedReason = null; flushSync();
+    expect(notice(root)).toBeNull();
+    row.click();
+    expect(local.onTune).toHaveBeenCalledWith(14_074_000, 'USB');
+  });
+  it('a number the handler declines is reported, and the notice goes with the next sent tune', () => {
+    const onTuneNumber = vi.fn(() => false);
+    const root = render({ radio: radioOf({ readable: false, numberSelect: { first: 1, last: 99 }, onTuneNumber }) });
+    const slot = root.querySelector<HTMLElement>('[data-testid="mw-slot-5"]')!;
+    slot.click(); flushSync();
+    expect(notice(root)).not.toBeNull();
+    onTuneNumber.mockReturnValue(true);
+    slot.click(); flushSync();
+    expect(notice(root)).toBeNull();
   });
 });

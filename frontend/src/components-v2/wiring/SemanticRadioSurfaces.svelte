@@ -79,7 +79,8 @@
     deriveMemoryPanelProps, getMemoryHandlers,
     getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
+  import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
+  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
@@ -786,12 +787,16 @@
     // and the book stays to go live again on return.
     const radioAvailable = isLiveRadioAvailable();
     const live = session.state === 'connected' && radioAvailable;
+    // The effect both reads and writes `memoryRadio`/`memoryRadioKey` —
+    // read them untracked so the writes below never re-trigger it.
+    const prev = untrack(() => memoryRadio);
+    const prevKey = untrack(() => memoryRadioKey);
     if (!caps) {
-      if (memoryRadio !== null && memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
+      if (prev !== null && prev.live) memoryRadio = { ...prev, live: false };
       return;
     }
-    if (!live && memoryRadio !== null) {
-      if (memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
+    if (session.state !== 'connected') {
+      if (prev !== null && prev.live) memoryRadio = { ...prev, live: false };
       return;
     }
     const memory = caps.memory;
@@ -814,7 +819,7 @@
       numberSelect = { first: 1, last: 99 };
     }
     if (!readable && numberSelect === null) {
-      if (memoryRadioKey !== null) {
+      if (prevKey !== null) {
         memoryBook.reset();
         memoryRadioKey = null;
       }
@@ -834,7 +839,18 @@
       memory?.firstChannel ?? '',
       memory?.lastChannel ?? '',
     ].join('|');
-    if (key !== memoryRadioKey) {
+    if (!live) {
+      // Session connected but the radio unavailable: an unchanged radio
+      // keeps the place and the book, only marked not live. A changed
+      // radio (or no place yet) falls through to the normal path with
+      // `live: false`, so the old book is reset and nothing of the old
+      // radio stays; a radio with no memory features clears the place.
+      if (prev !== null && key === prevKey) {
+        if (prev.live) memoryRadio = { ...prev, live: false };
+        return;
+      }
+    }
+    if (key !== prevKey) {
       memoryBook.reset(); // a radio or connection change drops the book
       memoryRadioKey = key;
     }
@@ -870,6 +886,8 @@
       onClear: (request) => requestRadioClear(request, readSlot),
     };
   });
+  // MOR-5861: the memory tag names a recalled channel from the list it came from.
+  $effect(() => publishMemoryNames(memoryBook.entries));
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
     const state = runtime.state;
@@ -2171,7 +2189,7 @@
       tuner: view.radioWideIndicators?.atu,
       vox: view.txAux?.vox,
       dialLock: view.radioWideIndicators?.dialLock,
-      vfoMemory: hasTuningSource ? vfoMemoryField(runtime.state?.tuningSource) : undefined,
+      vfoMemory: hasTuningSource ? vfoMemoryField(tuningSourceView(runtime.state)?.source) : undefined,
       onToggleTuner: txAuxIntents.onAtuToggle,
       onToggleVox: txAuxIntents.onVoxToggle,
       onToggleDialLock: toggleDialLock,

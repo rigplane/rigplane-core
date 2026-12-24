@@ -1962,8 +1962,10 @@ function validateDualActionBlock(value: unknown, path: string): DualActionBlockV
  *  starting with `text`. */
 function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTag {
   const v = record(value, path);
-  exactKeys(v, ['channel', 'name', 'text', 'forms'], path);
-  const channel = num(v.channel, `${path}.channel`);
+  const marked = v.selectedByRigPlane !== undefined;
+  exactKeys(v, ['channel', 'name', 'text', 'forms', ...(marked ? ['selectedByRigPlane'] : [])], path);
+  if (marked && v.selectedByRigPlane !== true) invalid(`${path}.selectedByRigPlane`, 'true or absent');
+  const channel = v.channel === null ? null : num(v.channel, `${path}.channel`);
   const name = nullableString(v.name, `${path}.name`);
   const text = str(v.text, `${path}.text`);
   if (!Array.isArray(v.forms) || v.forms.length === 0) invalid(`${path}.forms`, 'a non-empty array');
@@ -1972,7 +1974,7 @@ function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTa
   if (forms[0] !== text || forms.some((form, i) => i > 0 && form.length > forms[i - 1].length)) {
     invalid(`${path}.forms`, 'the longest form first, starting with text');
   }
-  return { channel, name, text, forms };
+  return { channel, name, text, forms, ...(marked ? { selectedByRigPlane: true as const } : {}) };
 }
 
 function validateRadioWideIndicators(value: unknown, path: string): RadioWideIndicatorsViewModel {
