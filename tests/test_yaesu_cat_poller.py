@@ -279,7 +279,8 @@ async def test_managed_reconnect_restores_current_provider_without_replaying_on(
             assert composition.transport_ready.await_count == generation
             composition.validate_state_store(store)
             snapshot = await authority.snapshot()
-            assert store.provider_generation == generation
+            # The loss and the reopened port (MOR-6296).
+            assert store.provider_generation == 2 * generation
             assert snapshot.provider_generation == generation + 1
             assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
             assert not snapshot.state.release_required

@@ -7095,13 +7095,12 @@ async def test_powerstat_ack_records_last_commanded_and_answers_clear_it(
     )
 
 
-def test_one_outage_begins_two_provider_generations(radio: IcomRadio) -> None:
+def test_lan_outage_begins_two_provider_generations(radio: IcomRadio) -> None:
     """MOR-6296: every provider generation ends all clients' controller keys, so
     an outage begins one at the loss and one at the new session, and its
-    attempts begin none."""
+    attempts begin none. (Serial: ``tests/testkit/test_serial_loss_generations``.)"""
     store = radio._state_store  # noqa: SLF001
     ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
-    heard = radio._civ_runtime._stamp_liveness  # noqa: SLF001
 
     def begun(*reasons: str) -> int:
         before = store.provider_generation
@@ -7117,22 +7116,12 @@ def test_one_outage_begins_two_provider_generations(radio: IcomRadio) -> None:
         assert radio._civ_epoch == epoch + len(reasons)  # noqa: SLF001
         return store.provider_generation - before
 
-    def begun_by_frames() -> int:
-        before = store.provider_generation
-        heard()
-        heard()
-        return store.provider_generation - before
-
-    # LAN: the connect is the new session; the frames after it begin nothing.
-    assert (begun("connect"), begun_by_frames()) == (1, 0)
+    assert begun("connect") == 1
     assert begun("watchdog-timeout") == 1
     assert begun(*("reconnect-attempt", "release") * 3) == 0
-    assert (begun("connect"), begun_by_frames()) == (1, 0)
-    # Serial: no connect follows, the first frame heard is the new session.
-    assert begun(*("serial-soft-reconnect",) * 4) == 1
-    assert begun_by_frames() == 1
+    assert begun("connect") == 1
     # The next loss is its own outage.
-    assert begun("serial-soft-reconnect") == 1
+    assert begun("watchdog-timeout") == 1
     # The operator's own disconnect is never taken for another attempt.
     assert begun("disconnect") == 1
 

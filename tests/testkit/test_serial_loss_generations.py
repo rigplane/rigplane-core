@@ -29,6 +29,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.testing.timing import await_until
+from rigplane.web.runtime_helpers import store_has_radio_observation
 from rigplane.web.server import WebConfig, WebServer
 
 from rigplane_testkit.serial import CivSerialFake
@@ -181,6 +182,12 @@ async def test_one_serial_loss_voids_client_keys_twice(
             description="the link never recovered",
         )
         assert sessions_with_debt and not any(sessions_with_debt)
+        # The frames after the one that began the generation belong to it too.
+        assert await await_until(
+            lambda: store_has_radio_observation(store),
+            timeout=5.0,
+            description="nothing the recovered radio reports is accepted",
+        )
         # The key claimed in the outage ended with it; the next one holds.
         answers.append(await _open_control_channel(server, keys[0]))
         answers.append(await _open_control_channel(server, keys[-1]))

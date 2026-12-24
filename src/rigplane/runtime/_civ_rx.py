@@ -1266,7 +1266,7 @@ class CivRuntime:
             )
         # MOR-6296: a provider generation ends every client's controller key.
         # An outage begins one at the loss and one when the radio is heard
-        # again (``_stamp_liveness``), none for the attempts in between.
+        # again (``_civ_rx_loop``), none for the attempts in between.
         if not further_attempt:
             self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
@@ -2261,6 +2261,18 @@ class CivRuntime:
                     for frame_bytes, frame in frames:
                         self._remember_raw_received_frame_bytes(frame, frame_bytes)
                         self.deliver_raw_civ(frame_bytes)
+                        if (
+                            self._outage_unconfirmed
+                            and source_generation == self._host._civ_epoch
+                            and frame.from_addr == self._host._radio_addr
+                        ):
+                            # MOR-6296: the radio is heard in the new session.
+                            # What clients sent during the outage was not meant
+                            # for it; this frame and the next ones belong to it.
+                            self._outage_unconfirmed = False
+                            store = self._host._state_store
+                            store.begin_provider_generation()
+                            store_provider_generation = store.provider_generation
                         try:
                             response_kwargs: dict[str, Any] = {}
                             if isinstance(pkt, SerialResponse):
@@ -2726,8 +2738,6 @@ class CivRuntime:
             if record_response is not None:
                 record_response()
             self._stamp_liveness(notify=not observations)
-            # The frame that confirms a new session belongs to it.
-            store_provider_generation = self._host._state_store.provider_generation
         observations = tuple(
             _replace_dataclass(
                 observation,
@@ -4574,11 +4584,6 @@ class CivRuntime:
     }
 
     def _stamp_liveness(self, *, notify: bool = False) -> None:
-        if self._outage_unconfirmed:
-            # The new session is confirmed: what clients sent during the
-            # outage was not meant for it (MOR-6296).
-            self._outage_unconfirmed = False
-            self._host._state_store.begin_provider_generation()
         now = time.monotonic()
         previous = self._host.last_valid_frame_monotonic
         self._host.last_valid_frame_monotonic = now
