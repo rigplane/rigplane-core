@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.9rc2] - 2026-12-23
+
+### Fixed
+
+- Remote access: connections that need the TURN relay failed when the relay refused one of the other side's addresses or was slow to answer for it. (MOR-6281)
+- After the radio was off or the network was interrupted for more than about half a minute, RigPlane could start two logins to the radio at the same time and lose the connection again. It no longer does. After a network interruption, reconnecting can still take over a minute and a half. (MOR-5652)
+- Phone: after you lock transmit with a double tap, one more tap on PTT now ends it, also when the connection is slow. (MOR-6372)
+- With a radio on another computer, sound no longer stops every few seconds when a digital-mode program is connected and the sound in the window is on. Update RigPlane Pro on the computer at the radio. (MOR-6375)
+- Phone view: the collapsed panel buttons no longer cover the PTT button. (MOR-6379)
+
 ## [3.6.9rc1] - 2026-12-23
 
 ### Added
