@@ -66,7 +66,7 @@
     justify-content: space-between;
     height: 44px;
     padding: 0 12px;
-    background: var(--v2-surface, #1a1a2e);
+    background: var(--v2-bg-panel);
     border-bottom: 1px solid var(--v2-border, #333);
     font-family: 'Roboto Mono', monospace;
     font-size: 13px;
@@ -82,8 +82,8 @@
   }
 
   .install-btn {
-    background: var(--v2-accent, #00bcd4);
-    color: var(--v2-surface, #1a1a2e);
+    background: var(--v2-accent-cyan);
+    color: var(--v2-bg-panel);
     border: none;
     border-radius: 4px;
     padding: 4px 14px;
@@ -112,7 +112,7 @@
 
   .dismiss-btn:hover {
     color: var(--v2-text-primary, #eee);
-    background: var(--v2-surface-hover, rgba(255, 255, 255, 0.06));
+    background: var(--v2-bg-input);
   }
 
   @keyframes slide-down {

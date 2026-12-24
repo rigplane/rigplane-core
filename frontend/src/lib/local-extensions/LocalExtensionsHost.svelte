@@ -744,9 +744,9 @@
     flex: 1 1 auto;
     flex-direction: column;
     overflow: hidden;
-    border: 1px solid var(--v2-border-panel, var(--panel-border));
+    border: 1px solid var(--v2-border-panel);
     border-radius: 4px;
-    background: var(--v2-bg-card, var(--panel));
+    background: var(--v2-bg-card);
     box-shadow: var(--v2-shadow-md, 0 12px 30px rgba(0, 0, 0, 0.35));
     pointer-events: auto;
   }
@@ -805,7 +805,7 @@
   .local-extension-panel--collapsed {
     min-height: 0;
     border-radius: 999px;
-    background: var(--v2-bg-elevated, var(--panel));
+    background: var(--v2-bg-card);
   }
 
   .local-extension-header {
@@ -813,7 +813,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    border-bottom: 1px solid var(--v2-border-panel, var(--panel-border));
+    border-bottom: 1px solid var(--v2-border-panel);
   }
 
   .local-extension-header--draggable {
@@ -830,7 +830,7 @@
     min-width: 0;
     padding: 6px 8px;
     overflow: hidden;
-    color: var(--v2-text-secondary, var(--text-muted));
+    color: var(--v2-text-secondary);
     font: 600 11px/1.2 var(--v2-font-mono, var(--font-mono));
     text-overflow: ellipsis;
     text-transform: uppercase;
@@ -851,7 +851,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid transparent;
-    color: var(--v2-text-secondary, var(--text-muted));
+    color: var(--v2-text-secondary);
     background: transparent;
     cursor: pointer;
   }
@@ -864,9 +864,9 @@
 
   .local-extension-tools button:hover,
   .local-extension-tools button[aria-pressed='true'] {
-    border-color: var(--v2-border-control, var(--panel-border));
-    color: var(--v2-text-primary, var(--text));
-    background: var(--v2-bg-control, rgba(255, 255, 255, 0.08));
+    border-color: var(--v2-border);
+    color: var(--v2-text-primary);
+    background: var(--v2-bg-input);
   }
 
   .local-extension-pill {
@@ -874,7 +874,7 @@
     gap: 6px;
     padding: 0 10px;
     border-radius: 999px;
-    border-color: var(--v2-border-panel, var(--panel-border));
+    border-color: var(--v2-border-panel);
     box-shadow: var(--v2-shadow-sm, 0 8px 18px rgba(0, 0, 0, 0.28));
     font: 600 11px/1.2 var(--v2-font-mono, var(--font-mono));
     text-transform: uppercase;

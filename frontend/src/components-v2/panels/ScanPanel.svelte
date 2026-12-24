@@ -158,7 +158,7 @@
   }
 
   .scan-active {
-    color: var(--v2-color-red, #ff4444);
+    color: var(--v2-accent-red);
     animation: pulse 1.2s ease-in-out infinite;
   }
 

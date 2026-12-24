@@ -223,7 +223,7 @@
     max-width: calc(100% - 24px);
     padding: 8px 12px;
     border-radius: 0 0 6px 6px;
-    background: var(--v2-bg, #171717);
+    background: var(--v2-bg-app);
     color: var(--warning, #f59e0b);
     font-size: 14px;
     text-align: center;

@@ -476,7 +476,7 @@
   }
 
   .modal {
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 6px;
     box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65);

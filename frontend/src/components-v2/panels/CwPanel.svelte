@@ -425,7 +425,7 @@
   .break-in-delay-control {
     display: grid;
     gap: 4px;
-    color: var(--v2-text-label, var(--v2-text-dim));
+    color: var(--v2-text-dim);
     font: 700 10px/1.4 'Roboto Mono', monospace;
   }
 

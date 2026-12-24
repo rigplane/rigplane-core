@@ -915,7 +915,7 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
     padding: 0;

@@ -207,7 +207,7 @@
     left: 0;
     right: 0;
     max-height: 80vh;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border-top: 1px solid var(--v2-border-panel, #333);
     border-radius: 16px 16px 0 0;
     overflow-y: auto;

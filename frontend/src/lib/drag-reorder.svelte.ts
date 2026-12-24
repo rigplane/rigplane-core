@@ -151,9 +151,9 @@ export function createDragReorder(options: DragReorderOptions): DragInstance {
     const idx = `order:${orderOf(panelId)};`;
     if (dragPanelId === panelId) return idx + 'opacity:0.5;transform:scale(0.98);';
     if (dragPanelId && orderOf(panelId) === dropTargetIndex)
-      return idx + 'border-top:2px solid var(--v2-accent, #4af);';
+      return idx + 'border-top:2px solid var(--v2-accent-cyan);';
     if (_incomingDragId && orderOf(panelId) === _incomingDropIdx)
-      return idx + 'border-top:2px solid var(--v2-accent, #4af);';
+      return idx + 'border-top:2px solid var(--v2-accent-cyan);';
     return idx;
   }
 

@@ -412,7 +412,7 @@
   }
 
   .eibi-modal {
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 8px;
     width: 90vw;
@@ -570,7 +570,7 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
   }
 
   .eibi-table th {

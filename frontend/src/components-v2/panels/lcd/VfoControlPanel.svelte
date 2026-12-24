@@ -131,13 +131,13 @@
     user-select: none;
   }
   .lcd-btn:hover {
-    color: var(--v2-text);
+    color: inherit;
     border-color: var(--v2-border);
   }
   .lcd-btn:active,
   .lcd-btn.active {
-    color: var(--v2-text);
-    border-color: var(--v2-accent, var(--v2-border));
+    color: inherit;
+    border-color: var(--v2-accent-cyan);
   }
   /* MOR-2729: the BK key's width comes from the hidden sizer above —
      every possible text stacked in one grid cell, so the layout never

@@ -1236,7 +1236,7 @@
   .standard-bottom-dock { min-height: 48px; }
   .standard-panel-owner.cross-drop-target,
   .standard-bottom-dock.cross-drop-target {
-    outline: 2px solid var(--v2-accent, #4af);
+    outline: 2px solid var(--v2-accent-cyan);
     outline-offset: -2px;
   }
   .standard-panel-owner :global(.semantic-control-panel),
@@ -1266,7 +1266,7 @@
     min-width: 0; min-height: 30px;
     border: 1px solid var(--v2-border-subtle, rgba(255,255,255,.18));
     border-radius: 3px; color: var(--v2-text-primary, #e7eef7);
-    background: var(--v2-bg-raised, #202932); font: inherit; font-weight: 700;
+    background: var(--v2-bg-panel); font: inherit; font-weight: 700;
     cursor: pointer;
   }
   .standard-tx-settings-trigger {
@@ -1277,13 +1277,13 @@
   .standard-tx-disclosure:hover,
   .standard-tx-settings-trigger[aria-expanded='true'],
   .standard-tx-disclosure[aria-expanded='true'] {
-    border-color: var(--v2-accent, #4af); color: var(--v2-accent, #4af);
+    border-color: var(--v2-accent-cyan); color: var(--v2-accent-cyan);
   }
   .standard-tx-settings-popover {
     position: fixed; z-index: 1200; box-sizing: border-box;
     display: flex; flex-direction: column; gap: 8px;
     width: min(360px, calc(100vw - 16px)); padding: 10px; overflow: auto;
-    border: 1px solid var(--v2-accent, #4af); border-radius: 4px;
+    border: 1px solid var(--v2-accent-cyan); border-radius: 4px;
     background: var(--v2-bg-panel, #111820); box-shadow: 0 10px 28px rgba(0,0,0,.55);
   }
   .standard-tx-scalar-seat { min-width: 0; }
@@ -1546,7 +1546,7 @@
     width: 90%;
     max-width: 700px;
     max-height: 85vh;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border-panel, #333);
     border-radius: 8px;
     overflow: hidden;
