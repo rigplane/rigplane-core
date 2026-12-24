@@ -91,24 +91,23 @@ describe('exportMemoryCsv', () => {
 
   // CHIRP refuses a row with a blank cell in a tone or DTCS column that is
   // present, and does not show the value where Tone is blank.
-  it('fills every tone and DTCS cell of a mixed list: the channel value, else the neutral one', () => {
-    const toned = { ...repeater(), toneCentiHz: 10_000, tsqlCentiHz: 12_300 };
-    const { csv, rows } = exportMemoryCsv([simplex(), toned, { ...dtcsSimplex(), dtcsCode: 754, dtcsPolarity: 0x10 }]);
-    const values = (row: number): string[] => {
-      const cell = written(csv, row);
-      return [cell.Tone, cell.rToneFreq, cell.cToneFreq, cell.DtcsCode, cell.DtcsPolarity];
-    };
-    expect(values(1)).toEqual(['', '88.5', '88.5', '023', 'NN']);
-    expect(values(2)).toEqual(['Tone', '100.0', '123.0', '023', 'NN']);
-    expect(values(3)).toEqual(['DTCS', '88.5', '88.5', '754', 'RN']);
-    expect(rows.flatMap((row) => row.notes)).toEqual([]);
-  });
-
-  it('gives a channel whose tone is unknown neutral values too, with Tone blank', () => {
-    const { csv } = exportMemoryCsv([{ ...repeater(), toneCentiHz: null }, repeater()]);
-    expect(written(csv, 1)).toMatchObject({
-      Tone: '', rToneFreq: '88.5', Comment: 'tone on; values not reported by the radio',
-    });
+  it('writes no blank value cell in a mixed list of simplex, tone, DTCS and unknown', () => {
+    const { csv, rows } = exportMemoryCsv([
+      simplex(),
+      { ...repeater(), toneCentiHz: 10_000, tsqlCentiHz: 12_300 },
+      { ...dtcsSimplex(), dtcsCode: 754, dtcsPolarity: 0x10 },
+      { ...repeater(), channel: 4, name: 'Unknown', offsetHz: null, toneCentiHz: null },
+    ]);
+    expect(csv.split('\n')).toEqual([
+      'Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,cToneFreq,DtcsCode,DtcsPolarity,'
+      + 'Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE',
+      '1,Testville Call,145.500000,,0.000000,,88.5,88.5,023,NN,FM,,,,,,',
+      '2,Testville RPT,145.600000,-,0.600000,Tone,100.0,123.0,023,NN,FM,,,,,,',
+      '3,North Ridge,433.200000,,0.000000,DTCS,88.5,88.5,754,RN,FM,,,,,,',
+      '4,Unknown,145.600000,,0.000000,,88.5,88.5,023,NN,FM,,'
+      + '"shift -, tone on; values not reported by the radio",,,,',
+    ]);
+    expect(rows.map((row) => row.notes.map((note) => note.code))).toEqual([[], [], [], ['value-unknown', 'value-unknown']]);
   });
 
   it('writes one exact row under its header', () => {
@@ -179,13 +178,23 @@ describe('exportMemoryCsv', () => {
     expect(exportMemoryCsv([{ ...simplex(), txBlock }]).rows[0]?.notes).toEqual([]);
   });
 
-  it.each(['=HYPERLINK("http://x")', '+1', '-1', '@SUM(A1)'])('makes a formula-looking mode inert: %s', (mode) => {
-    const imported = importMemoryCsv(`Location,Frequency,Mode\n1,145.5,"${mode.replaceAll('"', '""')}"`).channels[0];
-    const result = exportMemoryCsv([imported as MemoryCsvChannel]);
-    const cell = written(result.csv);
-    expect(cell.Mode).toBe(`'${mode.toUpperCase()}`);
-    expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([['value-changed', 'Mode']]);
-    expect(importMemoryCsv(result.csv).channels[0]?.mode).toBe(mode.toUpperCase());
+  it.each([
+    ['CW-U', 'CW'], ['CW-L', 'CWR'], ['RTTY-L', 'RTTY'], ['RTTY-U', 'RTTYR'],
+    ['DATA-U', 'USB'], ['DATA-L', 'LSB'], ['DATA-FM', 'FM'], ['DATA-FM-N', 'NFM'],
+    ['PSK', 'USB'], ['PSK-R', 'LSB'], ['DIG', 'USB'], ['DIGI', 'USB'], ['C4FM', 'DN'], ['C4FM-VW', 'DN'],
+    ['SOMETHING', 'FM'], ['=HYPERLINK("http://x")', 'FM'], ['+1', 'FM'], ['@SUM(A1)', 'FM'],
+  ])('writes mode %s, which CHIRP does not know, as %s and names it in Comment', (mode, csvMode) => {
+    const result = exportMemoryCsv([{ ...simplex(), mode }]);
+    expect(written(result.csv)).toMatchObject({ Mode: csvMode, Comment: `mode ${mode}` });
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 0, column: 'Mode', field: 'mode', code: 'value-changed', from: mode, to: csvMode },
+    ]);
+  });
+
+  it('never writes a blank mode', () => {
+    const { csv } = exportMemoryCsv([{ ...simplex(), mode: undefined }, { ...simplex(), mode: '' }]);
+    expect([1, 2].map((row) => [written(csv, row).Mode, written(csv, row).Comment]))
+      .toEqual([['FM', 'mode not known'], ['FM', 'mode not known']]);
   });
 
   it('keeps a split channel that transmits on its receive frequency through export and back', () => {
@@ -198,7 +207,7 @@ describe('exportMemoryCsv', () => {
   it('never takes the repeater shift of a radio record for its split transmit frequency', () => {
     const result = exportMemoryCsv([{ ...simplex(), split: true, offsetHz: 600_000, txBlock: null }]);
     expect(written(result.csv)).toMatchObject({
-      Duplex: '', Offset: '', Comment: 'split on; values not reported by the radio',
+      Duplex: '', Offset: '0.000000', Comment: 'split on; values not reported by the radio',
     });
     expect(result.rows[0]?.notes.map((note) => note.code)).toEqual(['value-unknown']);
   });
@@ -208,7 +217,7 @@ describe('exportMemoryCsv', () => {
   it('writes no shift and no tone type whose value the radio does not report (FTX-1)', () => {
     const result = exportMemoryCsv([{ ...repeater(), offsetHz: null, toneCentiHz: null }]);
     expect(written(result.csv)).toMatchObject({
-      Duplex: '', Offset: '', Tone: '', Comment: 'shift -, tone on; values not reported by the radio',
+      Duplex: '', Offset: '0.000000', Tone: '', Comment: 'shift -, tone on; values not reported by the radio',
     });
     expect(written(result.csv)).not.toHaveProperty('rToneFreq');
     expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([
@@ -234,7 +243,7 @@ describe('exportMemoryCsv', () => {
       { commentFor: (_, index) => `Group 1, channel ${index}` },
     );
     expect(written(result.csv, 1)).toMatchObject({
-      Duplex: '', Tone: 'Tone', rToneFreq: '88.5',
+      Duplex: '', Offset: '0.000000', Tone: 'Tone', rToneFreq: '88.5',
       Comment: 'Group 1, channel 0; shift +; values not reported by the radio',
     });
     expect(written(result.csv, 2)).toMatchObject({
@@ -323,7 +332,9 @@ describe('importMemoryCsv', () => {
   it('reads the same channels from its own export and from a file with all 21 columns', () => {
     const channels = importMemoryCsv(canonical).channels;
     expect(channels).toHaveLength(3);
-    expect(importMemoryCsv(exportMemoryCsv(channels).csv).channels).toEqual(channels);
+    // Unused value cells come back as the neutral ones, with a blank Tone.
+    expect(importMemoryCsv(exportMemoryCsv(channels).csv).channels)
+      .toEqual(channels.map((channel) => ({ ...channel, toneCentiHz: 8_850, dtcsCode: 23, dtcsPolarity: 0 })));
   });
 
   it('reads canonical CHIRP rows into channels', () => {

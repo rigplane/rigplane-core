@@ -62,6 +62,23 @@ describe('CSV export plan', () => {
     ]);
   });
 
+  it('counts the channels with an unknown shift, tone or mode, each once', () => {
+    const entries = [
+      entry(0, 1, { duplex: 'plus', offsetHz: null, toneMode: 'tone', toneCentiHz: null }),
+      entry(0, 2, { toneMode: 'dtcs', dtcsCode: null, dtcsPolarity: null }),
+      entry(0, 3, { toneMode: 'dtcs', dtcsCode: 23, dtcsPolarity: 5 }),
+      entry(0, 4, { mode: 'DATA-U' }),
+      // An odd polarity byte on a channel that uses no DTCS loses nothing.
+      entry(0, 5, { toneMode: 'off', dtcsCode: 23, dtcsPolarity: 5 }),
+    ];
+    const { channels, unreadable } = csvChannels(rowsOf(entries), entries);
+    expect(planCsvExport(channels, unreadable).losses).toEqual([
+      { kind: 'shiftUnknown', count: 1 },
+      { kind: 'toneUnknown', count: 3 },
+      { kind: 'mode', count: 1 },
+    ]);
+  });
+
   it('exports the local list and reads it back unchanged', () => {
     const list = fill(3);
     const { channels } = csvChannels([...list].map(([number, item]) => localRow(number, item)), null);
