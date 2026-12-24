@@ -64,7 +64,7 @@ from .tx_safety import TxOwner, TxReleaseReason, TxTransition
 from .types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 
 if TYPE_CHECKING:
-    from ..profiles import MeterCalibrationPoint
+    from .types import MeterCalibrationPoint
     from ._state_cache import StateCache
     from .acquisition_scheduler import AcquisitionPriority, EnsureFreshResult
     from .state_acquisition_policy import RadioAcquisitionProfile
@@ -1617,7 +1617,7 @@ class MeterCalibrationCapable(Protocol):
     (dB re S9 for STRENGTH, a true ratio for SWR), keyed the way the
     ``meterCalibrations`` document keys them. A level the daemon never
     listed has no table. The tuple of points per key follows
-    :class:`rigplane.profiles.MeterCalibrationPoint`.
+    :class:`rigplane.core.types.MeterCalibrationPoint`.
     """
 
     @property
