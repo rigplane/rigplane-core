@@ -1516,6 +1516,12 @@ function deriveBand(
     currentBandTx,
     tuneMinHz: starts.length > 0 ? Math.min(...starts) : null,
     tuneMaxHz: ends.length > 0 ? Math.max(...ends) : null,
+    // MOR-6382: the SAME ranges un-summarized — the entry validates a typed
+    // frequency against these pairs, so a value in a gap between ranges is
+    // rejected up front instead of silently refused at dispatch.
+    tuneRanges: freqRanges
+      .filter((range) => Number.isFinite(range.start) && Number.isFinite(range.end))
+      .map((range) => ({ startHz: range.start, endHz: range.end })),
   };
 }
 

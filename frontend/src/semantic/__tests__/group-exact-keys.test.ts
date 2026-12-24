@@ -51,6 +51,7 @@ const FROZEN: Record<string, readonly string[]> = {
   ],
   validateBand: [
     'currentBand', 'receiverBands', 'bandChoices', 'currentBandTx', 'tuneMinHz', 'tuneMaxHz',
+    'tuneRanges',
   ],
   validateRepeater: ['main', 'sub', 'shiftChoices'],
   validateRitXit: ['ritActive', 'ritOffset', 'xitActive', 'xitOffset'],
