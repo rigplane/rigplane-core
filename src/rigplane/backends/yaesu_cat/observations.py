@@ -371,7 +371,9 @@ class YaesuObservationRadio(Protocol):
 
     async def read_vfo_select(self) -> int: ...
 
-    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]: ...
+    async def read_clarifier(
+        self, receiver: int | None = None
+    ) -> tuple[bool, bool]: ...
 
     async def read_clarifier_freq(self, receiver: int | None = None) -> int: ...
 
@@ -1895,11 +1897,7 @@ class YaesuObservationAdapter:
                             native_id="read_clarifier",
                         )
                     )
-                if (
-                    has_xit
-                    and self._can_poll(_RIT_TX)
-                    and self._available(_RIT_TX)
-                ):
+                if has_xit and self._can_poll(_RIT_TX) and self._available(_RIT_TX):
                     observations.append(
                         adapter.observation(
                             _RIT_TX,
