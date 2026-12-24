@@ -302,6 +302,16 @@ describe('MOR-1409 A05a memory command authority', () => {
       expect(frames()).toEqual([{ name: 'set_memory_mode', params: { source: 'vfo' } }]);
     });
 
+    it.each([
+      ['memory', 'vfo'],
+      ['vfo', 'memory'],
+    ] as const)('the V/M key on an Icom, which reports no source, switches from the last selected %s to %s', (last, next) => {
+      h.caps = { ...caps('main_sub'), capabilities: ['dual_rx', TAG] } as Capabilities;
+      h.state = { ...state(), tuningSource: null, lastCommandedSource: last, lastRecalledChannel: 5 } as ServerState;
+      expect(dispatchKeyboardRadioAction({ action: 'toggle_tuning_source' })).toBe(true);
+      expect(frames()).toEqual([{ name: 'set_memory_mode', params: { source: next } }]);
+    });
+
     it("toggles to the source opposite the one the radio reports, and sends nothing while it reports none", () => {
       h.caps = { ...caps('main_sub'), capabilities: [TAG] } as Capabilities;
       const handlers = makeMemoryHandlers();
