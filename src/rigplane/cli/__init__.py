@@ -3029,8 +3029,9 @@ async def _run_with_startup_output(
                 config_path=(
                     Path(platformdirs.user_config_path("rigplane")) / "managed-tx.json"
                 ),
-                # rigctld has no lock, so no record: it starts as after a
-                # crash. A radio left keyed is worse than one cut over.
+                # rigctld has no lock, so no record of the last exit. Its
+                # PTT reading proves no fresh read either, so a start that
+                # finds it transmitting only warns.
                 previous_exit_clean=lock is not None and lock.previous_exit_clean,
             )
             install_managed_tx_composition(radio, candidate_composition)
