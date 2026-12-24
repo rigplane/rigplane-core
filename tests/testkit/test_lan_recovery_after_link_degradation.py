@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from rigplane.core import transport
-from rigplane.core.exceptions import RigplaneError
+from rigplane.core.exceptions import DiscoveryTimeout, RigplaneError
 from rigplane.core.types import PacketType
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime import (
@@ -360,6 +360,248 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
     assert any(row[1] == "reconnecting" for row in degraded), run.diagnostic()
     await run.assert_ready_after_link_restored()
     assert run.sim.login_count > initial_logins, run.diagnostic()
+
+
+@pytest.mark.parametrize("radio_model", ["IC-705"])
+async def test_waiting_get_freq_leaves_login_to_resident_reconnect_loop(
+    running_radio: _RunningRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = running_radio
+    radio = run.radio
+    runtime = radio._civ_runtime
+    phase = radio._control_phase
+    release_started = asyncio.Event()
+    command_waiting = asyncio.Event()
+    resume_command = asyncio.Event()
+    discovery_started = asyncio.Event()
+    radio_returned = asyncio.Event()
+    reconnect_discoveries = 0
+    initial_logins = run.sim.login_count
+    release = phase.release
+    wait_for_recovery = runtime._wait_for_civ_transport_recovery
+    discover = transport.IcomTransport._discover
+
+    async def release_with_waiting_command() -> None:
+        if asyncio.current_task() is runtime._reconnect_task:
+            release_started.set()
+            await command_waiting.wait()
+        await release()
+
+    async def read_during_release() -> int:
+        await release_started.wait()
+        return await radio.get_freq(bypass_cache=True)
+
+    async def wait_during_handoff(timeout: float | None = None) -> None:
+        if asyncio.current_task() is command:
+            command_waiting.set()
+            await resume_command.wait()
+        await wait_for_recovery(timeout=timeout)
+
+    async def observe_discovery(ctrl: transport.IcomTransport) -> None:
+        nonlocal reconnect_discoveries
+        loop_task = radio._reconnect_task
+        if (
+            ctrl is radio._ctrl_transport
+            and loop_task is not None
+            and not loop_task.done()
+        ):
+            reconnect_discoveries += 1
+            if reconnect_discoveries == 1:
+                discovery_started.set()
+                await radio_returned.wait()
+        await discover(ctrl)
+
+    monkeypatch.setattr(phase, "release", release_with_waiting_command)
+    monkeypatch.setattr(
+        runtime, "_wait_for_civ_transport_recovery", wait_during_handoff
+    )
+    monkeypatch.setattr(transport.IcomTransport, "_discover", observe_discovery)
+    command = asyncio.create_task(read_during_release())
+    try:
+        run.sim.fault_plan = FaultPlan(
+            control_to_client=FaultRule(drop_probability=1.0),
+            civ_to_client=FaultRule(drop_probability=1.0),
+        )
+        assert runtime.request_recovery_now("LAN session lost")
+        await run.clock.elapse_until(
+            discovery_started.is_set,
+            limit=90.0,
+            description="lifecycle exhaustion and resident control discovery",
+        )
+        assert any(
+            reason == session_lifecycle.LifecycleErrorReason.RECOVERY_EXHAUSTED.value
+            for _, _, reason, _ in run.lifecycle
+        ), run.diagnostic()
+        assert command_waiting.is_set() and not command.done()
+        loop_task = radio._reconnect_task
+        assert loop_task is not None and not loop_task.done()
+
+        # The command sees an open control socket while the loop owns login.
+        resume_command.set()
+        await run.clock.elapse(0)
+        assert runtime._fast_reconnect_task is None, "get_freq started a second login"
+        assert not command.done()
+
+        restored_hz = run.frequency + 1_000
+        run.sim.set_frequency(restored_hz)
+        run.sim.fault_plan = None
+        radio_returned.set()
+        await run.clock.elapse_until(
+            lambda: loop_task.done() and command.done(),
+            limit=12.0,
+            description="resident reconnect and waiting frequency read",
+        )
+        loop_task.result()
+        assert command.result() == restored_hz
+        assert radio.connected and radio.radio_ready
+        assert reconnect_discoveries == 1
+        assert run.sim.login_count == initial_logins + 1
+    finally:
+        command.cancel()
+        command_waiting.set()
+        radio_returned.set()
+        await asyncio.gather(command, return_exceptions=True)
+
+
+async def _poll_frequency(radio: IcomRadio, interval: float) -> None:
+    """Keep reading the frequency, like one more client of the same radio."""
+    while True:
+        await asyncio.sleep(interval)
+        with contextlib.suppress(RigplaneError, OSError):
+            await radio.get_freq(bypass_cache=True)
+
+
+@pytest.mark.parametrize("radio_model", ["IC-705"])
+async def test_waiting_get_freq_recovers_during_resident_reconnect_audio_tail(
+    running_radio: _RunningRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    run = running_radio
+    radio = run.radio
+    runtime = radio._civ_runtime
+    lifecycle = radio._session_lifecycle
+    audio_started = asyncio.Event()
+    finish_audio = asyncio.Event()
+
+    async def hold_audio(snapshot: object, owner_stop_epoch: int) -> None:
+        audio_started.set()
+        await finish_audio.wait()
+
+    monkeypatch.setattr(radio, "_recover_audio_after_connect", hold_audio)
+    # The blackhole also drops logout packets. Let the simulated radio's
+    # keepalive lease expire during the outage so it can accept the next login.
+    run.sim.keepalive_hold_s = 15.0
+    loop_task = asyncio.create_task(radio._reconnect_loop())
+    radio._reconnect_task = loop_task
+    pollers: list[asyncio.Task[None]] = []
+    try:
+        with run.failure_diagnostics():
+            await run.clock.elapse_until(
+                audio_started.is_set, limit=20.0, description="resident audio recovery"
+            )
+            assert radio.connected
+            assert not lifecycle.connect_in_flight()
+            assert radio._reconnect_task is loop_task and not loop_task.done()
+
+            logins = run.sim.login_count
+            run.sim.fault_plan = FaultPlan(
+                control_to_client=FaultRule(drop_probability=1.0),
+                control_from_client=FaultRule(drop_probability=1.0),
+                civ_to_client=FaultRule(drop_probability=1.0),
+                civ_from_client=FaultRule(drop_probability=1.0),
+            )
+            # Stagger the additional reads so their recovery wait deadlines
+            # are spread across the watchdog's final attempt. The fixture's
+            # original poll keeps running and supplies the final readback.
+            pollers = [
+                asyncio.create_task(_poll_frequency(radio, interval))
+                for interval in (0.11, 0.23, 0.37, 0.47)
+            ]
+            watchdog_recovery = await run.clock.elapse_until(
+                lambda: runtime._reconnect_task,
+                limit=30.0,
+                description="data watchdog starting recovery after the second outage",
+            )
+            assert watchdog_recovery is not None
+            await run.clock.elapse_until(
+                watchdog_recovery.done,
+                limit=90.0,
+                description="data watchdog exhausting its recovery attempts",
+            )
+            watchdog_recovery.result()
+            assert not radio.connected
+            assert not run.sim.session_held
+            assert radio._reconnect_task is loop_task and not loop_task.done()
+
+            restored_hz = run.frequency + 1_000
+            run.sim.set_frequency(restored_hz)
+            run.sim.fault_plan = None
+            await run.clock.elapse_until(
+                lambda: radio.radio_ready and run.last_read_hz == restored_hz,
+                limit=20.0,
+                description="fresh frequency read during the held audio recovery",
+            )
+            assert radio.connected and all(not poller.done() for poller in pollers)
+            assert run.sim.login_count == logins + 1
+            assert radio._reconnect_task is loop_task and not loop_task.done()
+            assert not finish_audio.is_set()
+    finally:
+        run.sim.fault_plan = None
+        for poller in pollers:
+            poller.cancel()
+        finish_audio.set()
+        loop_task.cancel()
+        await asyncio.gather(loop_task, *pollers, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "raises"])
+async def test_lifecycle_connect_failure_clears_handoff_guard(
+    running_radio: _RunningRadio, outcome: str
+) -> None:
+    run = running_radio
+    radio = run.radio
+    lifecycle = radio._session_lifecycle
+    runtime = radio._civ_runtime
+
+    disconnect = asyncio.create_task(radio.disconnect())
+    await run.clock.elapse_until(
+        disconnect.done, limit=10.0, description="disconnect before failed connect"
+    )
+    disconnect.result()
+
+    drop_replies = FaultRule(drop_probability=1.0)
+    run.sim.fault_plan = FaultPlan(control_to_client=drop_replies)
+    connect = asyncio.create_task(lifecycle.connect())
+    try:
+        await run.clock.elapse_until(
+            lambda: drop_replies.dropped > 0,
+            limit=2.0,
+            description="lifecycle connect waiting for control discovery",
+        )
+        assert lifecycle.connect_in_flight()
+        assert runtime._handoff_in_progress()
+
+        expected_error: type[BaseException] = DiscoveryTimeout
+        if outcome == "cancelled":
+            connect.cancel()
+            expected_error = asyncio.CancelledError
+        await run.clock.elapse_until(
+            connect.done, limit=20.0, description=f"connect outcome {outcome}"
+        )
+        with pytest.raises(expected_error):
+            connect.result()
+
+        assert not lifecycle.connect_in_flight()
+        assert not runtime._handoff_in_progress()
+    finally:
+        run.sim.fault_plan = None
+        if not connect.done():
+            connect.cancel()
+            await run.clock.elapse_until(
+                connect.done, limit=10.0, description="cancelled connect cleanup"
+            )
+        await asyncio.gather(connect, return_exceptions=True)
 
 
 @dataclass

@@ -118,9 +118,14 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
 // MOR-617: TxPanel mounts ModInputTxWarning, whose real adapter pulls in the
 // real transport/stores. Mock it so this fast-pool test never pins those
 // modules in the shared (isolate: false) cache — see vite.config.ts / #771.
+// MOR-617: the guard mock stays mutable so the MOR-6283 tests can show the
+// warning on demand; the handlers stay stable fakes.
+const mockGuardProps = vi.hoisted(() => ({ visible: false, sourceLabel: null as string | null }));
+const mockGuardHandlers = vi.hoisted(() => ({ onSetLan: vi.fn(), onDismiss: vi.fn() }));
+
 vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
-  deriveModInputTxGuardProps: () => ({ visible: false, sourceLabel: null }),
-  getModInputTxGuardHandlers: () => ({ onSetLan: vi.fn(), onDismiss: vi.fn() }),
+  deriveModInputTxGuardProps: () => ({ ...mockGuardProps }),
+  getModInputTxGuardHandlers: () => mockGuardHandlers,
 }));
 
 // MOR-618: same #771 rationale for the auto LAN MOD-input toggle adapter.
@@ -188,6 +193,10 @@ beforeEach(() => {
   mockAutoLanProps.available = false;
   mockAutoLanProps.enabled = false;
   mockSetAutoLan.mockReset();
+  mockGuardProps.visible = false;
+  mockGuardProps.sourceLabel = null;
+  mockGuardHandlers.onSetLan.mockReset();
+  mockGuardHandlers.onDismiss.mockReset();
   feedbackAccess.mockClear();
 });
 
@@ -393,30 +402,31 @@ describe('MON slider visibility', () => {
   });
 });
 
-describe('auto LAN MOD-input toggle (MOR-618)', () => {
+describe('auto LAN MOD-input toggle (MOR-618, hidden by MOR-6283)', () => {
   it('is hidden when the adapter reports unavailable', () => {
     const t = mountPanel();
     openTxSettings(t);
     expect(t.querySelector('[data-testid="auto-lan-toggle"]')).toBeNull();
   });
 
-  it('renders unchecked (opt-in default OFF) when available', () => {
+  it('stays hidden even when the adapter reports available', () => {
     mockAutoLanProps.available = true;
+    mockAutoLanProps.enabled = true;
     const t = mountPanel();
     openTxSettings(t);
-    const toggle = t.querySelector<HTMLInputElement>('[data-testid="auto-lan-toggle"]');
-    expect(toggle).not.toBeNull();
-    expect(toggle!.checked).toBe(false);
+    expect(t.querySelector('[data-testid="auto-lan-toggle"]')).toBeNull();
+    expect(mockSetAutoLan).not.toHaveBeenCalled();
   });
 
-  it('calls setAutoLanModInputEnabled when toggled', () => {
+  it('keeps the MOD-input warning with its Set LAN button (MOR-617)', () => {
     mockAutoLanProps.available = true;
+    mockGuardProps.visible = true;
+    mockGuardProps.sourceLabel = 'USB';
     const t = mountPanel();
     openTxSettings(t);
-    const toggle = t.querySelector<HTMLInputElement>('[data-testid="auto-lan-toggle"]')!;
-    toggle.click();
-    flushSync();
-    expect(mockSetAutoLan).toHaveBeenCalledWith(true);
+    expect(t.querySelector('[data-testid="mod-input-tx-warning"]')).not.toBeNull();
+    expect(t.querySelector('[data-testid="mod-input-set-lan"]')).not.toBeNull();
+    expect(t.querySelector('[data-testid="auto-lan-toggle"]')).toBeNull();
   });
 });
 
