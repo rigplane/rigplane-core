@@ -2359,7 +2359,8 @@ async def test_finite_command_turn_composes_with_acquisition_error_backoff(
     radio.set_freq.assert_awaited_once_with(14_074_000)
     assert first.result() is None
     assert executor.execute.await_count == 2
-    assert clock.sleeps.count(0.5) == 1
+    # The pause is slept in steps, so that it can end when the link returns.
+    assert 0.5 <= sum(clock.sleeps) < 0.6
     assert "radio disconnected, backing off 0.5s" in caplog.text
     reported = [
         event.details
