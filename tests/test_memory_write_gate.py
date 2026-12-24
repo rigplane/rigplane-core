@@ -347,6 +347,7 @@ class TestHandlerWriteGate:
         assert queue.drain() == [SetMemoryContents(mem)]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("source", ["http", "websocket"])
     async def test_a_contradicted_clear_form_is_refused_and_not_enqueued(
         self, source: str, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
