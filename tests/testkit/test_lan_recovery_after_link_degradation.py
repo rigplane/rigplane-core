@@ -454,11 +454,8 @@ def _cut_link() -> FaultPlan:
 async def _usable_after_return(
     run: _RunningRadio, limit: float
 ) -> tuple[float, dict[str, float]]:
-    """Restore the link; virtual seconds until a new read gets the frequency.
+    """Restore the link; virtual seconds until a frequency is read over it.
 
-    The read is sent once the radio reports itself connected. The fixture's
-    own poll does not count: a read that was already waiting when the link
-    returned waits for the whole recovery, its tail included, for up to 12 s.
     Also returns when each stage was first seen, for the failure message.
     """
     restored_hz = run.frequency + 1_000
@@ -468,17 +465,6 @@ async def _usable_after_return(
     old_data = run.radio._last_civ_data_received
     stages: dict[str, float] = {}
 
-    async def new_read() -> None:
-        while True:
-            if run.radio.connected:
-                with contextlib.suppress(RigplaneError, OSError, TimeoutError):
-                    read = run.radio.get_freq(bypass_cache=True)
-                    if await asyncio.wait_for(read, 2.0) == restored_hz:
-                        return
-            await asyncio.sleep(0.2)
-
-    reader = asyncio.create_task(new_read())
-
     def usable() -> bool:
         radio = run.radio
         gaps = [len(gap.missing) for gap in run.sim._civ_gap.values()]
@@ -487,20 +473,16 @@ async def _usable_after_return(
             "CI-V data": radio._last_civ_data_received != old_data,
             f"radio waits for {sum(gaps)} lost packets": True,
             "ready": radio.radio_ready,
-            "frequency read": reader.done(),
+            "frequency read": run.last_read_hz == restored_hz,
         }.items():
             if reached:
                 stages.setdefault(stage, round(run.clock() - returned_at, 2))
-        return radio.radio_ready and reader.done()
+        return radio.radio_ready and run.last_read_hz == restored_hz
 
-    try:
-        with run.failure_diagnostics():
-            await run.clock.elapse_until(
-                usable, limit=limit, description="usable radio after the link returned"
-            )
-        reader.result()
-    finally:
-        reader.cancel()
+    with run.failure_diagnostics():
+        await run.clock.elapse_until(
+            usable, limit=limit, description="usable radio after the link returned"
+        )
     return run.clock() - returned_at, stages
 
 
