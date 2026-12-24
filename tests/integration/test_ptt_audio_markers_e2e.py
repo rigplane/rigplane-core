@@ -27,6 +27,7 @@ import contextlib
 import json
 import struct
 import sys
+import time
 import wave
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -189,20 +190,23 @@ class _LanAudio:
 
     async def _playout_in_step(self) -> None:
         """Quiet RX audio until Core's playout has discarded nothing for as long
-        as it can hold a frame (what this leaves uncovered: module docstring)."""
-        playout = self.playout()
-        assert playout is not None, "Core has no RX stream"
-        assert playout.clock is self.clock, "the RX stream started on another clock"
+        as it can hold a frame (what this leaves uncovered: module docstring).
 
-        def discards() -> tuple[int, ...]:
-            return playout.stale_count, playout.gap_count, playout.overrun_count
-
-        for _ in range(10):
-            before = discards()
+        The clock must have caught up with real time too: Core's watchdogs read
+        real time, and to them a clock that lags looks like a silent radio."""
+        for _ in range(20):
+            playout = self.playout()
+            assert playout is not None, "Core has no RX stream"
+            assert playout.clock is self.clock, "RX started on another clock"
+            before = playout.stale_count, playout.gap_count, playout.overrun_count
             await self._stream(_PLAYOUT_FRAMES)
-            if discards() == before:
+            after = playout.stale_count, playout.gap_count, playout.overrun_count
+            lag = time.monotonic() - self.clock()  # real-time: Core's watchdogs use it
+            if after == before and self.playout() is playout and lag <= 0:
                 return
-        raise AssertionError(f"Core's playout keeps discarding RX: {discards()}")
+        raise AssertionError(
+            f"Core's playout is not in step: discarded {after}, clock lag {lag:.3f} s"
+        )
 
     async def play_rx(self, pcm: bytes, rate: int) -> None:
         await self._playout_in_step()
@@ -409,9 +413,8 @@ class _Rig:
         clock = self.audio.clock
         try:
             if clock is not None:
-                # Slower than real time: no timeout runs out before its real reply.
                 return await await_until_released(
-                    poll, clock, timeout=_GATE_TIMEOUT_S, step=0.005
+                    poll, clock, timeout=_GATE_TIMEOUT_S, step=_FRAME_MS / 1000
                 )
             return await await_until(poll, timeout=_PATIENCE_S)
         except AssertionError:
@@ -551,12 +554,10 @@ async def _run_scenario(
             marker = render_marker_pcm16(rx_spec)
             loud = np.count_nonzero(np.frombuffer(marker, dtype="<i2"))
             await audio.play_rx(marker, client.rx_rate)
-            await rig.reached(
-                lambda: (
-                    np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
-                )
-            )
-            heard = bytes(client.rx_pcm)
+        await rig.reached(
+            lambda: np.count_nonzero(np.frombuffer(client.rx_pcm, dtype="<i2")) >= loud
+        )
+        heard = bytes(client.rx_pcm)
 
         # PTT: the radio itself must transmit, and Core must see it do so.
         assert not rig.transmitting()
