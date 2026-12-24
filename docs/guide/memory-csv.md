@@ -35,8 +35,10 @@ search apply. The window names everything the file cannot carry before you save.
 
 1. Open **In RigPlane** and press **Import…**.
 2. Choose a UTF-8 CSV file. The separator may be a comma, a semicolon or a tab.
-   If the layout is not known, choose what each column holds. RigPlane remembers
-   the choice for files with the same column names.
+   CHIRP's layout is recognised by `Location` as the first column and a
+   `Frequency` column. For any other file, choose what each column holds.
+   RigPlane remembers the choice for files with the same column names. If
+   `Location` is not a channel number on any line, press **Match columns…**.
 3. Check the preview and press **Import**.
 
 The list keeps the number, name, frequency and mode. The preview names every

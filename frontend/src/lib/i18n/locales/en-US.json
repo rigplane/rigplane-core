@@ -549,6 +549,8 @@
   "core.memory.csv.loss.unreadable": "Unreadable channels left out: {count}",
   "core.memory.csv.matchAsk": "RigPlane does not know this layout. Choose what each column holds.",
   "core.memory.csv.matchFrequency": "Choose the column with the frequency.",
+  "core.memory.csv.matchOpen": "Match columns…",
+  "core.memory.csv.matchOpenTooltip": "Say what each column holds, for example when Location is a town",
   "core.memory.csv.matchTwice": "Two columns have the same meaning.",
   "core.memory.csv.modeChoose": "Choose…",
   "core.memory.csv.modeMissing": "Mode for channels without one",

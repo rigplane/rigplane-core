@@ -110,6 +110,33 @@ describe('CSV import dialog', () => {
   });
 });
 
+describe('CSV import dialog: a file that only looks like CHIRP', () => {
+  it('asks for the columns when Location has no Frequency beside it', async () => {
+    render('import');
+    await choose('Location,Name,Freq,Mode\n1,Alpha,145.5,FM', 'mc-match-0');
+    click('mc-match-next');
+    click('mc-import-go');
+    expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Alpha' });
+  });
+
+  it('offers to match the columns when Location is a town on every row', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\nTestville,Alpha,145.5,FM\nNorth Ridge,Beta,145.6,FM', 'mc-errors');
+    click('mc-match-open');
+    expect((at('mc-match-0') as HTMLSelectElement).value).toBe('not-used');
+    click('mc-match-next');
+    expect(at('mc-errors')).toBeNull();
+    click('mc-import-go');
+    expect([...loadMemoryChannels().values()].map((entry) => entry.name)).toEqual(['Alpha', 'Beta']);
+  });
+
+  it('does not offer it when only some rows fail', async () => {
+    render('import');
+    await choose('Location,Name,Frequency,Mode\n1,Alpha,145.5,FM\nx,Beta,145.6,FM', 'mc-errors');
+    expect(at('mc-match-open')).toBeNull();
+  });
+});
+
 describe('CSV export dialog', () => {
   it('names the losses before saving and copies the same text', async () => {
     const writeText = vi.fn(async (_: string) => undefined);

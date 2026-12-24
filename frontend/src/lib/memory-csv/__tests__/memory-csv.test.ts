@@ -291,6 +291,13 @@ describe('importMemoryCsv', () => {
     expect(result.channels).toEqual([]);
   });
 
+  it.each([
+    'Location,Name,Freq,Mode\n1,Alpha,145.5,FM',
+    'Location,Name\nTestville,Alpha',
+  ])('does not take a file for CHIRP on the word Location alone: no Frequency column', (text) => {
+    expect(importMemoryCsv(text).fileError).toEqual({ code: 'unknown-layout', value: 'Location' });
+  });
+
   it('reads an unknown layout through an explicit column mapping', () => {
     const text = 'Nr;Bezeichnung;QRG\n2;Testville RPT;145.600000\n';
     const result = importMemoryCsv(text, { mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz' } });

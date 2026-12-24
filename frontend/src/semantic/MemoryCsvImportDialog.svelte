@@ -61,6 +61,8 @@
   let match = $state<ColumnMatch | null>(null);
   let plan = $state.raw<CsvImportPlan | null>(null);
   let result: MemoryCsvImportResult | null = null;
+  /** The file's own name of the column read as the channel number. */
+  let numberColumn = $state<string | null>(null);
   let occupied = $state.raw<ReadonlySet<number>>(new Set<number>());
   let chosen = $state.raw<ReadonlySet<number>>(new Set<number>());
   let fallbackMode = $state('');
@@ -137,18 +139,25 @@
     else showResult(read);
   }
 
+  /** No row has a usable channel number, so that column holds something else. */
+  let numbersUnusable = $derived(
+    plan !== null && plan.rows.every((row) => row.error !== null && row.error.column === numberColumn),
+  );
+
   /** An unknown layout: the user says what each column holds, once. */
-  function openMatch(): void {
+  function openMatch(withoutNumbers = false): void {
     sample = sampleMemoryCsv(text, 3);
     const header = (sample[0] ?? []).map((cell) => cell.trim());
     const seen = new Set<string>();
     const targets = suggestMemoryCsvMapping(header).map((target): MatchTarget => {
       const offered = MATCH_TARGETS.find((candidate) => candidate === target) ?? 'not-used';
       if (offered === 'not-used' || seen.has(offered)) return 'not-used';
+      if (withoutNumbers && offered === 'channel') return 'not-used';
       seen.add(offered);
       return offered;
     });
     match = recallMatch(header) ?? { targets, hasHeader: true };
+    plan = null;
   }
 
   function confirmMatch(): void {
@@ -172,6 +181,7 @@
       return;
     }
     result = read;
+    numberColumn = read.dialect.fieldColumns.channel ?? null;
     preview(read);
   }
 
@@ -293,7 +303,14 @@
         </ul>
       {/if}
       {#if match === null && imported === null}
-        <div>
+        <div class="mc-actions">
+          {#if numbersUnusable}
+            <UiButton
+              testid="mc-match-open"
+              title={t('core.memory.csv.matchOpenTooltip')}
+              onclick={() => openMatch(true)}
+            >{#snippet children()}{t('core.memory.csv.matchOpen')}{/snippet}</UiButton>
+          {/if}
           <UiButton testid="mc-choose" onclick={() => fileInput?.click()}>
             {#snippet children()}{fileName === '' ? t('core.memory.csv.chooseFile') : t('core.memory.csv.chooseAnother')}{/snippet}
           </UiButton>
@@ -330,6 +347,12 @@
 
   .mc-body p {
     margin: 0;
+  }
+
+  .mc-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ui-gap);
   }
 
   .mc-result {
