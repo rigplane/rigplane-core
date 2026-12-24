@@ -56,6 +56,7 @@ vi.mock('$lib/runtime/adapters/panel-adapters', async () => {
 
 vi.mock('$lib/runtime', async () => {
   const { SystemController } = await import('$lib/runtime/system-controller');
+  const { scopeLines } = await import('./support/scope-lines');
   return {
     runtime: {
       defaultScopeStatus: {
@@ -68,12 +69,14 @@ vi.mock('$lib/runtime', async () => {
         frameSeen: false,
       },
       system: new SystemController(),
+      scope: { stream: () => scopeLines },
     },
   };
 });
 
 import { resetBandPlanRegionForTests, selectBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
 import StatusBar from '../StatusBar.svelte';
+import { scopeLines } from './support/scope-lines';
 import { activeFrequencyProbe } from './support/active-frequency-probe.svelte';
 
 const STATION_A_HZ = 14_074_000;
@@ -262,7 +265,7 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       flushSync();
     }
 
-    it.each(['LSB', 'USB', 'CW', 'FM', null])('shows no station in %s', async (mode) => {
+    it.each(['LSB', 'USB', 'CW', 'FM', null])('without a panorama shows no station in %s', async (mode) => {
       await tuned(STATION_B_HZ, mode);
       expect(shownStation()).toBeNull();
     });
@@ -287,6 +290,30 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       setMode('AM');
       expect(shownStation()).toBe('Station B');
       expect(target!.querySelector('.np-detail')).toBeNull();
+    });
+
+    it('in LSB names a probable station while its carrier is in the panorama', async () => {
+      await tuned(STATION_B_HZ, 'LSB');
+      const lines = async (carrierHz: number | null) => {
+        for (let i = 0; i < 25; i += 1) {
+          scopeLines.send(STATION_B_HZ, carrierHz);
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        flushSync();
+      };
+      await lines(null);
+      expect(shownStation()).toBeNull();
+      await lines(STATION_B_HZ);
+      expect(shownStation()).toBe('Probably: Station B');
+      expect(target!.querySelector('.now-playing')?.textContent).toContain('By schedule');
+      setMode('AM');
+      expect(shownStation()).toBe('Station B');
+      setMode('LSB');
+      expect(shownStation()).toBeNull();
+      await lines(STATION_B_HZ);
+      expect(shownStation()).toBe('Probably: Station B');
+      await lines(null);
+      expect(shownStation()).toBeNull();
     });
 
     it('asks again when the band-plan region changes', async () => {

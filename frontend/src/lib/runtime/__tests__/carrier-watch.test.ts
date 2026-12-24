@@ -1,0 +1,155 @@
+/**
+ * MOR-6492 — a broadcast carrier in the panorama lines.
+ *
+ * Lines from real radios (IC-705, live antenna), as the server sent them:
+ * - `ic705_air_20m_ref±10.frames`, `ic705_bench_antenna_20s.frames`: 20-30 s
+ *   of the 20 m band with SSB stations, 100 kHz span;
+ * - `ic705-native-475-7074.frames`: three separate lines, 200 kHz span. Only
+ *   the first has a narrow signal at 7.0454 MHz.
+ *
+ * No recording of a broadcast carrier over time exists in the repository. The
+ * steady carrier below is that one recorded line REPEATED, and the CW signal
+ * is SYNTHETIC: the recorded lines with and without the signal, switched in
+ * Morse rhythm.
+ */
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseCurrentScopeFrame, type ScopeFrame } from '../scope-frame';
+import { CARRIER_LOST_MS, CARRIER_WINDOW_MS, watchCarrier } from '../carrier-watch';
+
+const LINE_MS = 242; // tests/fixtures/ic705/scope_cadence.json, USB median
+
+function recording(path: string): ScopeFrame[] {
+  const bytes = readFileSync(path);
+  const frames: ScopeFrame[] = [];
+  for (let offset = 0; offset < bytes.length;) {
+    const length = bytes.readUInt32LE(offset);
+    offset += 4;
+    const wire = Uint8Array.from(bytes.subarray(offset, offset + length)).buffer;
+    offset += length;
+    const parsed = parseCurrentScopeFrame(wire, { source: 'radio', sourceId: 'recording', epoch: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    frames.push(parsed.frame);
+  }
+  return frames;
+}
+
+const air = (name: string) => recording(`../tests/fixtures/scope-wire/${name}.frames`);
+const [withSignal, withoutSignal] = recording('src/lib/renderers/__tests__/fixtures/ic705-native-475-7074.frames');
+/** Centre of points 168-170 of the first line. */
+const CHANNEL_HZ = 7_045_368;
+
+describe('watchCarrier (MOR-6492)', () => {
+  let sink: ((frame: ScopeFrame) => void) | null = null;
+  let transmitting = false;
+  const changes: boolean[] = [];
+  let stop = () => {};
+
+  function watch(channelHz: number): void {
+    stop();
+    changes.length = 0;
+    stop = watchCarrier(
+      { subscribe: (next) => { sink = next as typeof sink; return () => { sink = null; }; } },
+      channelHz,
+      { transmitting: () => transmitting, onChange: (present) => changes.push(present) },
+    );
+  }
+
+  function play(frames: readonly ScopeFrame[], lineMs = LINE_MS): void {
+    for (const frame of frames) {
+      sink!(frame);
+      vi.advanceTimersByTime(lineMs);
+    }
+  }
+
+  const steady = (seconds: number) => Array<ScopeFrame>(Math.ceil(seconds * 1000 / LINE_MS)).fill(withSignal);
+
+  beforeEach(() => { vi.useFakeTimers(); transmitting = false; });
+  afterEach(() => { stop(); stop = () => {}; vi.useRealTimers(); });
+
+  it('reports a steady carrier on the channel, only after the whole window', () => {
+    watch(CHANNEL_HZ);
+    play(steady((CARRIER_WINDOW_MS - 2 * LINE_MS) / 1000));
+    expect(changes).toEqual([]);
+    play(steady(1));
+    expect(changes).toEqual([true]);
+  });
+
+  it.each([-1_000, -500, 500, 1_000])('ignores a carrier %d Hz off the channel', (offsetHz) => {
+    watch(CHANNEL_HZ + offsetHz);
+    play(steady(10));
+    expect(changes).toEqual([]);
+  });
+
+  it('ignores a CW signal on the channel (synthetic keying of recorded lines)', () => {
+    // "CQ CQ DE" as 1 = key down, 0 = key up, one digit per Morse unit.
+    const cq = '1110101110100011101110101110000000';
+    const keyed = (cq.repeat(2) + '1110101000100000000').repeat(6);
+    for (const unitMs of [48, 60, 100]) {
+      for (const lineMs of [27, LINE_MS]) {
+        const count = Math.floor(keyed.length * unitMs / lineMs);
+        watch(CHANNEL_HZ);
+        play(Array.from({ length: count }, (_, i) =>
+          (keyed[Math.floor(i * lineMs / unitMs)] === '1' ? withSignal! : withoutSignal!)), lineMs);
+        expect(changes, `${unitMs} ms units, a line every ${lineMs} ms`).toEqual([]);
+      }
+    }
+  });
+
+  it('ignores an SSB station whose suppressed carrier is on 7.270 MHz LSB', () => {
+    // The recorded USB station at 14.3641 MHz, mirrored and moved to 7.270 LSB.
+    const dialHz = 14_364_100;
+    const moved = (hz: number) => 7_270_000 - (hz - dialHz);
+    const lines = air('ic705_air_20m_ref-10').map((frame) => ({
+      ...frame,
+      viewStartHz: moved(frame.viewEndHz), viewEndHz: moved(frame.viewStartHz),
+      coverageStartHz: moved(frame.coverageEndHz), coverageEndHz: moved(frame.coverageStartHz),
+      pixels: Uint8Array.from(frame.pixels!).reverse(),
+    }));
+    for (let channelHz = 7_265_000; channelHz <= 7_272_000; channelHz += 100) {
+      watch(channelHz);
+      play(lines);
+      expect(changes, `${channelHz} Hz`).toEqual([]);
+    }
+  });
+
+  it.each(['ic705_air_20m_ref-10', 'ic705_air_20m_ref+10', 'ic705_bench_antenna_20s'])(
+    'finds no carrier anywhere in %s', (name) => {
+      const lines = air(name);
+      for (let hz = lines[0]!.viewStartHz + 2_000; hz < lines[0]!.viewEndHz - 2_000; hz += 500) {
+        watch(hz);
+        play(lines);
+        expect(changes, `${hz} Hz`).toEqual([]);
+      }
+    },
+  );
+
+  it('says the carrier is gone when it leaves, and when the panorama stops', () => {
+    watch(CHANNEL_HZ);
+    play(steady(6));
+    play(Array<ScopeFrame>(12).fill(withoutSignal!));
+    expect(changes).toEqual([true, false]);
+    play(steady(6));
+    expect(changes).toEqual([true, false, true]);
+    vi.advanceTimersByTime(CARRIER_LOST_MS);
+    expect(changes).toEqual([true, false, true, false]);
+  });
+
+  it('does not count our own transmission', () => {
+    watch(CHANNEL_HZ);
+    transmitting = true;
+    play(steady(10));
+    expect(changes).toEqual([]);
+  });
+
+  it('needs lines fine enough to place a carrier, with the channel inside them', () => {
+    const wide = { ...withSignal!, viewStartHz: CHANNEL_HZ - 169.5 * 2_105, viewEndHz: CHANNEL_HZ + 305.5 * 2_105 };
+    const elsewhere = { ...withSignal!, viewStartHz: 14_000_000, viewEndHz: 14_200_000 };
+    const audio = { ...withSignal!, source: 'audio_fft' as const };
+    for (const frame of [wide, elsewhere, audio, { ...withSignal!, pixels: null }]) {
+      watch(CHANNEL_HZ);
+      play(Array<ScopeFrame>(40).fill(frame));
+      expect(changes).toEqual([]);
+    }
+  });
+});

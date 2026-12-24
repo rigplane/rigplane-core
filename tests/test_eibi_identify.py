@@ -128,3 +128,28 @@ def test_amateur_segments_follow_the_band_plan_region(
     registry = BandPlanRegistry(tmp_path)
     registry.load()
     assert registry.in_amateur_segment(freq_hz) is amateur
+
+
+@pytest.mark.parametrize(
+    ("region", "order"),
+    [
+        ("US", ["To N America", "To Europe", "To China"]),
+        ("IARU-R1", ["To Europe", "To China", "To N America"]),
+        ("IARU-R3", ["To China", "To Europe", "To N America"]),
+        # An unknown region ranks nothing.
+        ("IARU-R9", ["To Europe", "To China", "To N America"]),
+    ],
+)
+async def test_stations_of_one_channel_rank_by_target_area(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, region: str, order: list[str]
+) -> None:
+    _set_utc(monkeypatch, _NOON)
+    rows = b"""\
+9420;0000-2400;;GRC;To Europe;G;WEu;a;1;;
+9420;0000-2400;;CHN;To China;M;CHN;a;1;;
+9420;0000-2400;;CUB;To N America;E;ENA;a;1;;
+9421;0000-2400;;XXX;Next channel;E;Glo;a;1;;
+"""
+    provider = await _provider(tmp_path, rows)
+    entries = provider.identify(9_420_000, region=region)
+    assert [entry["station"] for entry in entries] == [*order, "Next channel"]
