@@ -209,6 +209,7 @@
   --v2-meter-source-swr-text: #8ef7a8;
   --v2-meter-source-power-bg: rgba(95, 60, 8, 0.48);
   --v2-meter-source-power-border: rgba(195, 146, 48, 0.82);
+  /* Also the amber text colour outside the meters (LCD contrast buttons, scope "More" reasons) — do not retune for the meter alone. */
   --v2-meter-source-power-text: #ffdca0;
   --v2-meter-tx-bg: rgba(93, 20, 12, 0.5);
   --v2-meter-tx-border: rgba(189, 59, 29, 0.78);

@@ -83,10 +83,10 @@
   }
   .lcd-contrast-btn:hover {
     border-color: var(--v2-border-darker, rgba(200, 160, 48, 0.55));
-    color: var(--v2-text-primary);
+    color: var(--v2-meter-source-power-text);
   }
   .lcd-contrast-btn.active {
-    color: var(--v2-text-primary);
+    color: var(--v2-meter-source-power-text);
     border-color: var(--v2-border-darker, rgba(200, 160, 48, 0.7));
   }
 </style>
