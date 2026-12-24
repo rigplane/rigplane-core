@@ -1674,6 +1674,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         async with self._connect_lock:
             if self.connected:
                 return
+            if self._session_lifecycle.recovery_in_flight():
+                # MOR-6378: the data-path recovery owns the link's login
+                # loop; it does not take this lock.
+                raise ConnectionError("backend is already managing radio recovery")
             # A new connect starts a fresh audio-silence episode (MOR-3401):
             # a repair budget exhausted on the old connection is forgotten.
             session = getattr(self, "_audio_session", None)

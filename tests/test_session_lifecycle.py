@@ -1616,3 +1616,77 @@ async def test_recovery_busy_refusals_wait_the_busy_cooldown(
     assert third_at - second_at == pytest.approx(30.0)
     assert lc.startup_busy_hold_event.is_set() is False
     assert lc.startup_busy_hold_retry_in_seconds is None
+
+
+async def _parked_busy_wait(
+    lc: CoreRadioSessionLifecycle, monkeypatch: pytest.MonkeyPatch
+) -> asyncio.Event:
+    """Hold the lifecycle in its busy wait until the caller cancels it."""
+    parked = asyncio.Event()
+
+    async def _park(_cooldown: float) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(lc, "_busy_cooldown_wait", _park)
+    return parked
+
+
+async def test_connect_during_recovery_busy_wait_sends_no_second_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Power-on or Retry during the data-path wait must not start a second loop."""
+    from rigplane.radio import IcomRadio
+    from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
+
+    radio = IcomRadio("127.0.0.1")
+    lc, mech, _events = _mor6378_lifecycle(
+        _VirtualClock(), monkeypatch, max_recovery_attempts=3
+    )
+    radio._session_lifecycle = lc
+    parked = await _parked_busy_wait(lc, monkeypatch)
+
+    async def _busy_soft_reconnect() -> None:
+        raise _RecoveryBusyReject("busy")
+
+    mech.soft_reconnect_once = _busy_soft_reconnect  # type: ignore[method-assign]
+    recovery = asyncio.ensure_future(lc.soft_reconnect())
+    await asyncio.wait_for(parked.wait(), timeout=10.0)
+
+    with pytest.raises(ConnectionError, match="already managing radio recovery"):
+        await asyncio.wait_for(radio.connect(), timeout=10.0)
+    assert mech.connect_calls == 0
+
+    recovery.cancel()
+    await asyncio.wait({recovery})
+
+
+async def test_second_connect_during_reconnect_task_wait_sends_no_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second ``connect()`` waits behind the reconnect task's own loop."""
+    from rigplane.radio import IcomRadio
+
+    radio = IcomRadio("127.0.0.1")
+    lc, mech, _events = _mor6378_lifecycle(_VirtualClock(), monkeypatch)
+    radio._session_lifecycle = lc
+    lc._connected_once = True
+    parked = await _parked_busy_wait(lc, monkeypatch)
+    mech.queue_busy_reject()
+
+    async def _automatic() -> None:
+        radio._reconnect_task = asyncio.current_task()
+        await radio.connect()
+
+    first = asyncio.ensure_future(_automatic())
+    await asyncio.wait_for(parked.wait(), timeout=10.0)
+    second = asyncio.ensure_future(radio.connect())
+    done, _pending = await asyncio.wait({second}, timeout=0.05)
+
+    assert not done
+    assert mech.connect_calls == 1
+    assert lc._reconnect_loop_caller is True
+
+    second.cancel()
+    first.cancel()
+    await asyncio.wait({first, second})
