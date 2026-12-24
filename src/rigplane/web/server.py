@@ -4969,6 +4969,14 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts. A recognized model whose
+            # daemon gives no preamp list must not advertise the
+            # profile's steps while the backend refuses every level
+            # above 0.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
             # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
             # configured model that resolved to this profile lends its
             # catalogs here too, never the shape of a provider-owned state.
@@ -5922,6 +5930,12 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts -- the same override as the
+            # state payload above.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                payload["preValues"] = [0, *range(1, len(preamp) + 1)]
         else:
             payload.update(_provider_owned_capability_facts(self._radio, caps))
         topology = _provider_owned_topology(self._radio, caps)

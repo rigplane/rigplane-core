@@ -21,6 +21,7 @@ from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.backends.rigctld_client import RigctldClientRadio, RigctldTransport
 from rigplane.backends.rigctld_client.radio import (
+    RigctldClientObservationPoller,
     _float_to_level_255,
     _level_255_to_float,
     _preamp_db_to_level,
@@ -42,6 +43,10 @@ from rigplane.exceptions import CommandError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_fence import TxAbortFence
@@ -1881,20 +1886,21 @@ async def test_dump_state_block_parses_recorded_preamp_values(
 
 
 def test_dump_state_preamp_values_empty_and_malformed_lines() -> None:
-    """MOR-6232: a bare ``0`` line is an empty list; a blank line or any
-    non-integer token (or a missing line) is not a list."""
+    """MOR-6232: a bare ``0`` line and a blank line are both an empty
+    list (Hamlib prints an empty dB list as nothing before the newline);
+    any non-integer token (or a missing line) is not a list."""
     empty = DumpStateBlock(lines=("1", "1", "0", "0", "0"), preamp_index=3)
     assert parse_dump_state_preamp_values(empty) == ()
+    assert (
+        parse_dump_state_preamp_values(
+            DumpStateBlock(lines=("1", "1", "0", "", "12 "), preamp_index=3)
+        )
+        == ()
+    )
 
     assert (
         parse_dump_state_preamp_values(
             DumpStateBlock(lines=("1", "1", "0", "xx", "12 "), preamp_index=3)
-        )
-        is None
-    )
-    assert (
-        parse_dump_state_preamp_values(
-            DumpStateBlock(lines=("1", "1", "0", "", "12 "), preamp_index=3)
         )
         is None
     )
@@ -1999,9 +2005,9 @@ async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> No
     ``unsupported`` refuses the command outright; ``silent`` never
     answers it. Either way there is no list to take at its word, so
     only level 0 is allowed. The refusal keeps the main connection; a
-    truncated (silent) block retires it like any other failed read and
-    the ordinary reconnect heals it -- control works after the poll
-    cycle below either way.
+    silent block retires it like any other failed read, so
+    ``connect()`` itself reopens the link -- control works without
+    waiting for a poll cycle.
     """
     if refusal == "unsupported":
         behavior = FakeRigctldBehavior(unsupported_commands={r"+\dump_state"})
@@ -2009,23 +2015,19 @@ async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> No
     else:
         # True silence: the peer takes the command and never answers,
         # but keeps reading the connection (like a silent ``t``). The
-        # read times out and retires the link; the poll cycle below
-        # reconnects it.
+        # read times out and retires the link; ``connect()`` reopens it
+        # before returning.
         behavior = FakeRigctldBehavior(silent_commands={r"+\dump_state"})
         timeout = 0.5
     async with FakeRigctldServer(behavior=behavior) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port, timeout=timeout)
         await radio.connect()
         try:
+            assert radio.connected
             assert radio.provider_modes != ()
             assert radio.provider_preamp_values == ()
 
-            batch: list[Any] = []
-            poller = radio.create_observation_poller(callback=batch.extend)
-            await poller._reconnect_transport()  # noqa: SLF001
-            await poller._poll_medium()  # noqa: SLF001
-            assert radio.connected
-
+            assert await radio.get_freq() == 14_074_000
             assert await radio.get_preamp() == 0
             await radio.set_preamp(0)
 
@@ -2033,6 +2035,169 @@ async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> No
             with pytest.raises(ValueError, match=r"preamp level must be one of"):
                 await radio.set_preamp(1)
             assert not [cmd for cmd in server.commands_seen if "PREAMP" in cmd]
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_silent_dump_state_reopens_inside_connect(
+    tmp_path: Path,
+) -> None:
+    """MOR-6232 review: a silent ``+\\dump_state`` retires the link inside
+    ``connect()``, so ``connect()`` reopens it once -- without asking the
+    capability block again -- and the managed-TX command path is published
+    for the live connection.
+    """
+    behavior = FakeRigctldBehavior(silent_commands={r"+\dump_state"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, timeout=0.5)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        published: list[object] = []
+        publish = composition.transport_ready
+
+        async def _spy(identity: object) -> None:
+            published.append(identity)
+            await publish(identity)
+
+        composition.transport_ready = _spy  # type: ignore[method-assign]
+        await radio.connect()
+        try:
+            assert radio.connected
+            assert server.commands_seen.count(r"+\dump_state") == 1
+            assert published, "the managed-TX command path is published on connect"
+            assert published[-1] is radio._transport._writer  # noqa: SLF001
+            assert await radio.get_freq() == 14_074_000
+        finally:
+            await composition.shutdown(asyncio.Event())
+            await radio.disconnect()
+
+
+async def test_rigctld_explicit_reconnect_forgets_daemon_statement() -> None:
+    """MOR-6232 review: the daemon's statement is forgotten on every new
+    connection and read again.
+
+    The first daemon serves a two-value preamp list; after an explicit
+    reconnect the same address refuses the capability block. The
+    reconnected client offers only off instead of keeping the previous
+    radio's levels, and the mode list is re-read too. (A bare-``0``
+    preamp line already parses as an empty list; that parsing is pinned
+    by ``test_dump_state_preamp_values_empty_and_malformed_lines``.)
+    """
+    state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        assert radio.provider_preamp_values == (1, 2)
+        assert radio.provider_modes != ()
+
+        await radio.disconnect()
+        server.state.modes = ("AM", "FM")
+        server.behavior.unsupported_commands.add(r"+\dump_state")
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == ()
+            assert radio.provider_modes == ("AM", "FM")
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(1)
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_silent_dump_state_survives_poll_reconnects() -> None:
+    """MOR-6232 review: a silent ``+\\dump_state`` asks once per connection.
+
+    ``connect()`` alone connects and reopens once without asking the
+    capability block again; when a later poll cycle finds the link down,
+    the poller's own reconnect re-reads the statement once and reopens
+    once more -- the block is never re-asked per cycle and the reopened
+    socket is never asked. The drop below is a server-side close on the
+    next ``f``; the test only touches the radio through ``connect()``
+    and the poller's public ``start()``/``stop()``.
+    """
+    behavior = FakeRigctldBehavior(silent_commands={r"+\dump_state"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, timeout=0.5)
+        await radio.connect()
+        try:
+            assert radio.connected
+            assert server.commands_seen.count(r"+\dump_state") == 1
+            assert radio.provider_modes != ()
+            assert radio.provider_preamp_values == ()
+
+            poller = RigctldClientObservationPoller(
+                radio, callback=lambda _: None, medium_interval=0.02, slow_interval=3600.0
+            )
+            await poller.start()
+            try:
+                await await_until(
+                    lambda: server.commands_seen.count("f") >= 3,
+                    timeout=5.0,
+                    description="medium poll cycles answering f",
+                )
+                assert radio.connected
+                assert server.commands_seen.count(r"+\dump_state") == 1
+
+                server.behavior.disconnect_commands.add("f")
+                await await_until(
+                    lambda: server.commands_seen.count(r"+\dump_state") == 2,
+                    timeout=5.0,
+                    description="reconnect re-reading the daemon statement",
+                )
+                server.behavior.disconnect_commands.discard("f")
+                await await_until(
+                    lambda: server.commands_seen.count("f") >= 6,
+                    timeout=5.0,
+                    description="medium poll cycles flowing again",
+                )
+                assert radio.connected
+                # One ask per connection: the reconnect's read, never the
+                # reopen it retired and never the cycles behind it.
+                assert server.commands_seen.count(r"+\dump_state") == 2
+                assert radio.provider_modes != ()
+                assert radio.provider_preamp_values == ()
+                assert await radio.get_freq() == 14_074_000
+            finally:
+                await poller.stop()
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_poll_reconnect_reads_the_new_daemon() -> None:
+    """MOR-6232 review: after a reconnect the new daemon is read again.
+
+    The same address serves another radio (empty preamp list, new mode
+    list) while the link is down; the poller's own reconnect forgets the
+    previous radio's statement and offers only off. The drop below is a
+    server-side close on the next ``f``; the test only touches the radio
+    through ``connect()`` and the poller's public ``start()``/``stop()``.
+    """
+    state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == (1, 2)
+
+            server.state.preamp_db_values = ()
+            server.state.modes = ("AM", "FM")
+            poller = RigctldClientObservationPoller(
+                radio, callback=lambda _: None, medium_interval=0.02, slow_interval=3600.0
+            )
+            await poller.start()
+            try:
+                server.behavior.disconnect_commands.add("f")
+                await await_until(
+                    lambda: radio.provider_modes == ("AM", "FM"),
+                    timeout=5.0,
+                    description="reconnect reading the new daemon statement",
+                )
+                server.behavior.disconnect_commands.discard("f")
+                assert radio.connected
+                assert radio.provider_preamp_values == ()
+                with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                    await radio.set_preamp(1)
+            finally:
+                await poller.stop()
         finally:
             await radio.disconnect()
 
@@ -2100,6 +2265,44 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
             )
             assert status == 200, capabilities
             assert capabilities["preValues"] == [0]
+        finally:
+            await web.stop()
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize("preamp_db", [(), (1, 2)])
+async def test_web_capabilities_follow_provider_preamp_for_resolved_profile(
+    preamp_db: tuple[int, ...],
+) -> None:
+    """MOR-6232 review: for this provider the advertised steps are exactly
+    what the backend accepts, even when the model resolves to a profile.
+
+    An IC-7300 whose daemon lists no preamp values offers only off on
+    both capability documents -- not the profile's steps -- while the
+    backend refuses every level above 0. A daemon that lists ``1 2``
+    offers ``[0, 1, 2]``.
+    """
+    state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=preamp_db)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model="IC-7300")
+        await radio.connect()
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            expected = [0, *range(1, len(preamp_db) + 1)]
+            status, capabilities = await _request(
+                web.port, "GET", "/api/v1/capabilities"
+            )
+            assert status == 200, capabilities
+            assert capabilities["preValues"] == expected
+            status, info = await _request(web.port, "GET", "/api/v1/info")
+            assert status == 200, info
+            assert info["capabilities"]["preValues"] == expected
+            for level in range(1, len(preamp_db) + 1):
+                await radio.set_preamp(level)
+            await radio.set_preamp(0)
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(len(preamp_db) + 1)
         finally:
             await web.stop()
             await radio.disconnect()
@@ -2529,5 +2732,43 @@ async def test_ptt_off_reaches_daemon_while_radio_not_ready(model: str) -> None:
             )
             assert result is ActuationResult.ACCEPTED
             assert "T 0" in server.commands_seen
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_reconnect_forgets_control_support() -> None:
+    """MOR-181: the control masks are forgotten on every new connection.
+
+    A FLEX-6500-shaped daemon declares preamp only; after an explicit
+    reconnect the same address refuses the capability block, so support
+    is unknown again and all six tags stay declared instead of keeping
+    the previous radio's statement.
+    """
+    raw = _dump_state_with_replacement_masks(
+        "rigctld_dump_state_1_4_7_2.txt", _FLEX_6500_MASKS
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(dump_state_raw=raw)) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        assert radio.capabilities == {
+            "tx",
+            "vfo",
+            "preamp",
+            "filter_width_readback",
+        }
+
+        await radio.disconnect()
+        server.behavior.unsupported_commands.add(r"+\dump_state")
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == ()
+            assert {
+                "rf_gain",
+                "af_level",
+                "preamp",
+                "attenuator",
+                "nb",
+                "nr",
+            } <= radio.capabilities
         finally:
             await radio.disconnect()
