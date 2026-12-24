@@ -15,6 +15,7 @@ from rigplane.backends.yaesu_cat import (
     CatTransportError,
     YaesuCatTransport,
 )
+from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.transport import (
     CatCommandRejected,
     CatGarbledFrameError,
@@ -630,6 +631,30 @@ class TestYaesuCatTransport:
         assert transport.stats.errors == 1 + errors
         assert transport.stats.consecutive_errors == 1 + errors
         assert transport.stats.timeouts == timeouts
+
+    @pytest.mark.parametrize(
+        ("response", "error", "reopens"),
+        [
+            pytest.param(b"?;", CatCommandRejected, False, id="refused"),
+            pytest.param(b"\xff;", CatGarbledFrameError, True, id="garbled"),
+        ],
+    )
+    async def test_only_link_errors_ask_for_a_reopened_port(
+        self, response: bytes, error: type[CatTransportError], reopens: bool
+    ) -> None:
+        """A radio that refuses every read keeps its port (MOR-5777)."""
+        repeats = 2 * cat_transport._RECONNECT_AFTER_ERRORS
+        transport = YaesuCatTransport(device="/dev/test")
+        transport._reader = FakeStreamReader([response] * repeats)  # type: ignore[assignment]
+        transport._writer = FakeStreamWriter()  # type: ignore[assignment]
+        transport._connected = True
+
+        for _ in range(repeats):
+            with pytest.raises(error):
+                await transport.query("FA;")
+
+        assert transport.stats.consecutive_errors == repeats
+        assert transport._maybe_reconnect_needed() is reopens
 
     async def test_query_sends_and_reads(self, mock_serial_connection: Any) -> None:
         """query() sends command and returns response."""
