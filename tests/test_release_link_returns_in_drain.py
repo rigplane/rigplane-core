@@ -34,6 +34,7 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.diagnostics.contributors.radio import RadioContributor
+from rigplane.radio import IcomRadio
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -44,6 +45,7 @@ from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
+from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.yaesu import FakeCatRadio
 from test_yaesu_audio import FakeAudioDriver
@@ -55,7 +57,6 @@ pytestmark = [
     ),
 ]
 
-_LINK_BACK_S = 2.0  # into the 3 s drain
 _WIDEN_LIMIT_S = 30.0
 _UNCONFIRMED = "unkey unconfirmed; the radio may still be transmitting"
 
@@ -76,6 +77,8 @@ class _Rig:
     #: long after the second one, so the next own try misses the link.
     widened_s: float
     stop_after_try_s: float
+    #: When the link returns, into the 3 s drain.
+    link_back_s: float = 2.0
     #: Loop time and outcome of every try to open the link.
     opens: list[tuple[float, bool]] = field(default_factory=list)
     radio: Any = None
@@ -106,7 +109,7 @@ class _Rig:
         self.opens.clear()
         await await_until(
             lambda: any(not ok for _, ok in self.opens),
-            timeout=20,
+            timeout=60,
             description="SETUP: a failed try to reopen the link",
         )
 
@@ -231,6 +234,57 @@ async def _yaesu_rig() -> _Rig:
     return rig
 
 
+async def _icom_lan_rig() -> _Rig:
+    sim = MockIcomRadio(
+        single_owner=True,
+        stateful_ptt=True,
+        ptt_on_session_loss="hold",
+        unsolicited_civ=False,
+        keepalive_hold_s=2.0,
+    )
+    await sim.start()
+
+    def new_radio() -> IcomRadio:
+        radio = IcomRadio(
+            host="127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            model="IC-7610",
+            auto_reconnect=True,
+            watchdog_timeout=1.5,
+        )
+        mechanism = radio._session_mechanism
+        mechanism.soft_reconnect_once = rig.record(mechanism.soft_reconnect_once)
+        radio.connect = rig.record(radio.connect)
+        return radio
+
+    async def drop() -> None:
+        sim._down_until = float("inf")  # answers nothing, on any port
+
+    async def restore() -> None:
+        sim._down_until = 0.0
+
+    def writes(on: bool) -> int:
+        return sum(state is on for _, state in sim.ptt_set_writes)
+
+    rig = _Rig(
+        new_radio,
+        lambda: sim.ptt_on,
+        lambda: sim._set_simulated_ptt(True, wire_set=False),
+        lambda: writes(False),
+        lambda: writes(True),
+        drop,
+        restore,
+        sim.stop,
+        widened_s=0.0,
+        stop_after_try_s=0.0,
+        # A returned LAN radio needs a new login first.
+        link_back_s=0.5,
+    )
+    return rig
+
+
 _RIGS: dict[str, Callable[[], Awaitable[_Rig]]] = {
     "rigctld": _rigctld_rig,
     "ic7300-serial": lambda: _icom_serial_rig(
@@ -281,7 +335,8 @@ async def _end(rig: _Rig) -> None:
 
 @pytest.fixture(params=list(_RIGS))
 async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_Rig]:
-    built = await _RIGS[request.param]()
+    build = _icom_lan_rig if request.param == "ic7610-lan" else _RIGS[request.param]
+    built = await build()
     try:
         await _start(built, tmp_path / "tx.json", previous_exit_clean=True)
         yield built
@@ -300,24 +355,9 @@ async def _key(rig: _Rig) -> None:
     await await_until(rig.keyed, timeout=10, description="SETUP: the radio keyed")
 
 
-#: These backends do not offer their link to the shutdown yet (step 2).
-_STEP_2 = pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="MOR-6465 step 2: own reconnect wait"
-)
-
-
-@pytest.mark.parametrize(
-    "rig",
-    [
-        "rigctld",
-        pytest.param("ic7300-serial", marks=_STEP_2),
-        pytest.param("ic705-serial", marks=_STEP_2),
-        pytest.param("yaesu-cat", marks=_STEP_2),
-    ],
-    indirect=True,
-)
+@pytest.mark.parametrize("rig", [*_RIGS, "ic7610-lan"], indirect=True)
 async def test_link_returning_inside_the_drain_carries_the_owed_release(
-    rig: _Rig,
+    rig: _Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
     loop = asyncio.get_running_loop()
     await _key(rig)
@@ -332,13 +372,15 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
 
     stopped = loop.time()
     draining = asyncio.create_task(_quit(rig))
-    await asyncio.sleep(_LINK_BACK_S)
+    await asyncio.sleep(rig.link_back_s)
     assert not draining.done(), "SETUP: the drain ended before the link was back"
     assert rig.composition.release_required, "SETUP: no release is owed"
     assert rig.keyed(), "SETUP: the radio is not keyed any more"
     back = loop.time() - stopped
     await rig.restore()
     clean = await draining
+    with capsys.disabled():
+        print(f"\nlink back at {back:.2f} s, drain over at {loop.time() - stopped:.2f} s")
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
     assert not rig.keyed(), (

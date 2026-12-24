@@ -62,6 +62,7 @@ from rigplane.core.exceptions import (
     DiscoveryTimeout,
     RadioSessionHeldError,
 )
+from rigplane.runtime.reconnect_pause import ReconnectPause
 
 __all__ = [
     "LifecycleErrorReason",
@@ -744,6 +745,8 @@ class CoreRadioSessionLifecycle:
         # Resident connect runner + coalescing.
         self._connect_task: asyncio.Task[None] | None = None
         self._recover_task: asyncio.Task[None] | None = None
+        #: Every wait between reconnect tries of this session, whoever loops.
+        self.reconnect_pause = ReconnectPause()
         self._recovery_waiters: dict[asyncio.Task[None], asyncio.Task[None]] = {}
         # Recovery runs a preempting replacement cancelled on purpose
         # (:meth:`supersede_recovery`); lets every coalesced caller tell that
@@ -1354,7 +1357,7 @@ class CoreRadioSessionLifecycle:
                 backoff = self._recovery_backoff_s[
                     min(attempt - 2, len(self._recovery_backoff_s) - 1)
                 ]
-                await asyncio.sleep(backoff)
+                await self.reconnect_pause.wait(backoff)
             try:
                 await self._mech.soft_reconnect_once()
             except Exception as exc:  # noqa: BLE001 — count + retry/exhaust

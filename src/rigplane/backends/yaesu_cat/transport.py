@@ -426,12 +426,16 @@ class YaesuCatTransport:
             self._stats.consecutive_errors,
         )
 
-        await self.close()
-        await asyncio.sleep(0.5)  # Let OS release the port
+        if self._connected:
+            await self.close()
+            await asyncio.sleep(0.5)  # Let OS release the port
         await self.connect()
         if self._link_health.no_reply:
             # Keep polling this open stream until a reply or a new I/O fault.
             self._silent_reopen_generation = self._link_health.generation
+
+    def end_reconnect_cooldown(self) -> None:
+        self._last_reconnect = float("-inf")
 
     def _reconnect_on_cooldown(self, now: float) -> bool:
         return now - self._last_reconnect < _RECONNECT_COOLDOWN
