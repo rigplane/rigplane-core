@@ -93,17 +93,12 @@
     runtime.radioHealth?.likelyCause === 'radio_not_connected'
       && (runtime.radioPowerOn !== true || serialDiagnostic !== null),
   );
-  // MOR-5777: power and health keep their last values after the user's own
-  // Disconnect, so the overlay has to follow that itself. A dropped link that
-  // the page is still reopening keeps the overlay.
-  let userDisconnected = $derived(!runtime.connectionWs && runtime.system.clientConnected === false);
   const OVERLAYS = {
     not_connected: { state: 'not-connected', label: 'core.overlay.poweredOff.notConnectedLabel' },
     switched_off: { state: 'not-answering', label: 'core.overlay.poweredOff.notAnsweringLabel' },
     powered_off: { state: 'powered-off', label: 'core.overlay.poweredOff.label' },
   } as const satisfies Partial<Record<RadioLinkNotice, { state: string; label: string }>>;
   let overlayNotice = $derived.by((): keyof typeof OVERLAYS | null => {
-    if (userDisconnected) return null;
     if (radioNotConnected) return 'not_connected';
     if (radioNotAnswering) return 'switched_off';
     return runtime.radioPowerOn === false ? 'powered_off' : null;
@@ -180,15 +175,18 @@
   let sessionNotice = $derived.by(() => {
     if (sessionRetrySeconds !== null) {
       return {
+        notice: 'radio_busy' as const,
         text: t('core.app.radioBusyHold', { seconds: sessionRetrySeconds }),
         action: { label: t('core.app.radioStopTrying'), run: () => runtime.system.disconnectRadio() },
       };
     }
     const tryAgain = () => ({ label: t('core.app.radioTryAgain'), run: () => runtime.system.connectRadio() });
+    const stopped = (text: string, action: ReturnType<typeof tryAgain> | null) =>
+      ({ notice: 'operator_stop' as const, text, action });
     switch (heldSession?.operatorStop) {
-      case 'stopped': return { text: t('core.app.radioStopped'), action: tryAgain() };
-      case 'connecting': return { text: t('core.app.radioConnecting'), action: null };
-      case 'still_busy': return { text: t('core.app.radioStillBusy'), action: tryAgain() };
+      case 'stopped': return stopped(t('core.app.radioStopped'), tryAgain());
+      case 'connecting': return stopped(t('core.app.radioConnecting'), null);
+      case 'still_busy': return stopped(t('core.app.radioStillBusy'), tryAgain());
       default: return null;
     }
   });
@@ -201,7 +199,7 @@
 
   // The extension host learns which of the messages below is on the page, from
   // the values that render them. The overlay covers the page, so it wins.
-  $effect(() => publishRadioLinkNotice(overlayNotice ?? (sessionRetrySeconds !== null ? 'radio_busy' : null)));
+  $effect(() => publishRadioLinkNotice(overlayNotice ?? sessionNotice?.notice ?? null));
   onDestroy(() => publishRadioLinkNotice(null));
 
   function handlePowerOn(): void {
@@ -280,10 +278,10 @@
           <span class="power-off-hint">{t('core.overlay.poweredOff.noRemotePowerOn')}</span>
         {/if}
         {#if isMobile && runtime.connectionWs}
-          <!-- The phone has no top bar, so its Disconnect is here. -->
+          <!-- The phone has no top bar, so its way out is here: it stops the
+               server's radio connection, and this page stays to try again. -->
           <button
-            type="button" class="disconnect-btn" title={t('core.statusbar.connection.toggleActive')}
-            onclick={() => getHostUi()?.disconnect()}
+            type="button" class="disconnect-btn" onclick={() => getHostUi()?.disconnectRadio()}
           >
             {t('core.statusbar.connection.actionDisconnect')}
           </button>

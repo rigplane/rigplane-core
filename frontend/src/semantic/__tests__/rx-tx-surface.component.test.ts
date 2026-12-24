@@ -327,6 +327,30 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
       .toBe(t('core.rxTx.fault.code', { code: 'rejected' }));
   });
 
+  it.each([
+    ['en-US', 'The radio has not confirmed that it stopped transmitting. RigPlane keeps sending the command.'],
+    ['ru-RU', 'Радио не подтвердило, что передача закончилась. RigPlane повторяет команду.'],
+    ['ja-JP', '無線機が送信の終了をまだ確認していません。RigPlaneがコマンドを送り直しています。'],
+  ] as const)('an unconfirmed stop that is being repeated reads as its sentence in %s', (locale, message) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      withSurface(topologyFixtures['1/single'], snap({ ...refusedStop, fault: 'uncertain' }), () => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.dataset.fault).toBe('uncertain');
+      });
+    } finally { setLocale(previous); }
+  });
+
+  it.each([
+    ['no release owed', { releaseRequired: false }],
+    ['an unconfirmed start', { lastOperation: 'ptt_on' }],
+  ] as const)('uncertain with %s stays the raw code', (_name, change) => {
+    expect(faultMessage(snap({ ...refusedStop, fault: 'uncertain', ...change })))
+      .toBe(t('core.rxTx.fault.code', { code: 'uncertain' }));
+  });
+
   it('the server document of a refused stop carries what the sentence needs', () => {
     const tx = new ManagedAppTxHarness();
     tx.emitServerSnapshot({

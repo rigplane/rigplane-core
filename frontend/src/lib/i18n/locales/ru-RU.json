@@ -563,6 +563,7 @@
   "core.rxTx.target.reason.contradiction": "радио сообщило противоречивые данные",
   "core.rxTx.fault.code": "Ошибка TX: {code}",
   "core.rxTx.fault.releaseRefused": "Радио не приняло команду закончить передачу. RigPlane повторяет её.",
+  "core.rxTx.fault.releaseUncertain": "Радио не подтвердило, что передача закончилась. RigPlane повторяет команду.",
   "core.rxTx.fault.causes": "TX не готов: {reasons}",
   "core.rxTx.fault.reason.catPttUnavailable": "это радио не умеет управлять PTT по CAT",
   "core.rxTx.fault.reason.browserTxAudioUnavailable": "TX-аудио в браузере недоступно",

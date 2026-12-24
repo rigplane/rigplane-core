@@ -283,8 +283,8 @@ right now, so that an extension does not repeat it. `null` means none is
 visible. `switched_off`: the radio looks switched off; `powered_off`: the radio
 reports that it is off; `not_connected`: its port did not open; `radio_busy`:
 the radio is in use and the page counts down to the next attempt;
-`operator_stop`: the operator stopped the attempts (reserved, not published
-yet). Treat an unknown value as a visible message, and a missing field as an
+`operator_stop`: the operator stopped the attempts (also while "Try again" is
+under way). Treat an unknown value as a visible message, and a missing field as an
 older version.
 
 Listening snapshots expose `mode` (`local`, `live`, `mute`), `level` (normalized

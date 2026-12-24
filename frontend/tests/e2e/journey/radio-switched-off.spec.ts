@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
+import ru from '../../../src/lib/i18n/locales/ru-RU.json' with { type: 'json' };
 import {
   expectControlLink, simState, STATION_ORIGIN, STATION_PORT, stationManagedTransmit,
 } from '../remote/station';
@@ -29,6 +30,9 @@ const VIEWS = [
   { name: 'phone-landscape', width: 932, height: 430 },
 ] as const;
 
+// The page follows the browser's language; the texts are expected by their keys.
+test.use({ locale: 'ru-RU' });
+
 for (const view of VIEWS) {
   test(`radio switched off by its button: ${view.name}`, async ({ page }, testInfo) => {
     test.setTimeout(90_000);
@@ -50,12 +54,14 @@ for (const view of VIEWS) {
 
       await writeFile(seam, 'refuse');
       await expect(overlay).toBeVisible();
-      await expect(overlay).toContainText('The radio looks switched off.');
+      await expect(overlay).toContainText(ru['core.overlay.poweredOff.notAnsweringLabel']);
       if (view.name === 'computer') {
         await expect(page.getByTestId('radio-reason')).toBeVisible();
       }
       // The top bar stays usable on the computer; the phone has none.
-      const disconnect = overlay.getByRole('button', { name: 'Disconnect' });
+      const disconnect = overlay.getByRole(
+        'button', { name: ru['core.statusbar.connection.actionDisconnect'] },
+      );
       await expect(disconnect).toHaveCount(view.name === 'computer' ? 0 : 1);
       await snap('2-switched-off');
 
@@ -69,12 +75,28 @@ for (const view of VIEWS) {
         await expect(overlay).toBeVisible();
         await disconnect.click();
         await page.getByTestId('confirm-dialog-confirm').click();
+        // No dead end: the server stops its radio connection, the page stays
+        // connected to the server and says so, with the way back.
+        const banner = page.getByTestId('session-hold-status');
+        const state = async () => (await (await page.request.get(`${URL}/api/v1/state`)).json());
+        await expect(banner).toContainText(ru['core.app.radioStopped']);
         await expect(overlay).toHaveCount(0);
+        await expect.poll(state).toMatchObject({
+          connection: { rigConnected: false }, wsClients: { control: 1 },
+        });
         await snap('4-disconnected');
-        // The radio is still switched off: only the page left. Opening the
-        // page again connects it again.
-        await page.reload({ waitUntil: 'domcontentloaded' });
-        await expect(overlay).toBeVisible();
+
+        await rm(seam);
+        await banner.getByRole('button', { name: ru['core.app.radioTryAgain'] }).click();
+        await expect.poll(state).toMatchObject({ connection: { radioReady: true } });
+        await expect(banner).toHaveCount(0);
+        await expect(overlay).toHaveCount(0);
+        const readout = page.locator('.m-vfo-freq, .m-ls-vfo').first();
+        const shown = await readout.innerText();
+        const tuned = (await state()).main.freqHz as number;
+        await page.locator('button.m-tune-btn:not(.m-tune-fast), button.m-ls-tune-btn').last().click();
+        await expect.poll(async () => (await state()).main.freqHz).toBeGreaterThan(tuned);
+        await expect(readout).not.toHaveText(shown, { useInnerText: true });
       }
     } finally {
       await server?.kill();

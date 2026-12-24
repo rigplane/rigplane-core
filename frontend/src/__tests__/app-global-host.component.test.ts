@@ -27,7 +27,6 @@ const h = vi.hoisted(() => ({
   connectRadio: vi.fn(),
   disconnectRadio: vi.fn(),
   wsConnected: true,
-  clientConnected: true,
   locale: 'en-US',
   powerOnCommand: true,
   ptt: false,
@@ -54,7 +53,7 @@ vi.mock('$lib/runtime', async () => {
     get caps() { subscribe(); return { tx: true, capabilities: ['tx'], powerOnCommand: h.powerOnCommand }; },
     get radioPowerOn() { subscribe(); return h.radioPowerOn; },
     get radioHealth() { subscribe(); return h.radioHealth; },
-    get system() { return { powerOn: h.powerOn, connectRadio: h.connectRadio, disconnectRadio: h.disconnectRadio, clientConnected: h.clientConnected }; },
+    get system() { return { powerOn: h.powerOn, connectRadio: h.connectRadio, disconnectRadio: h.disconnectRadio }; },
     // MOR-1312 slice 12B (rebase fix): `SemanticRadioSurfaces`'s scope-display
     // snapshot (the FIFTH adapter argument) reads these two directly; this
     // fixture declares no scope capability.
@@ -190,7 +189,6 @@ const powerEl = () => document.querySelector<HTMLElement>('[data-testid="global-
   h.radioHealth = null;
   h.session = null;
   h.wsConnected = true;
-  h.clientConnected = true;
   h.locale = 'en-US';
   h.powerOnCommand = true;
   h.ptt = false;
@@ -258,7 +256,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     h.powerOn.mockResolvedValue(undefined);
     const instance = mountAt(AppGlobalHost);
     const request = vi.fn(() => true);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -277,7 +275,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     vi.stubGlobal('alert', alertSpy);
     const instance = mountAt(AppGlobalHost);
     const request = vi.fn(() => false);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -376,7 +374,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
   });
 
   // MOR-5777: the overlay covers the phone's whole page and the phone has no
-  // top bar, so every variant of it offers the existing disconnect action.
+  // top bar, so every variant of it offers a way to stop the radio connection.
   const SWITCHED_OFF = [
     ['powered-off', false, null, true],
     ['not-answering', true, { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' }, true],
@@ -389,8 +387,9 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     h.radioHealth = health;
     const instance = mountAt(AppGlobalHost, { isMobile: true });
     const disconnect = vi.fn(() => true);
+    const disconnectRadio = vi.fn(() => true);
     const setRadioPower = vi.fn(() => true);
-    const release = bindHostUi({ connect: () => false, disconnect, setRadioPower, openRadioControls: () => false });
+    const release = bindHostUi({ connect: () => false, disconnect, disconnectRadio, setRadioPower, openRadioControls: () => false });
     try {
       expect(powerEl()?.getAttribute('data-state')).toBe(state);
       expect(disconnectEl()?.textContent?.trim()).toBe('core.statusbar.connection.actionDisconnect');
@@ -399,16 +398,21 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
       if (powerOn) expect(powerOn.nextElementSibling).toBe(disconnectEl());
 
       disconnectEl()!.click();
-      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(disconnectRadio).toHaveBeenCalledTimes(1);
+      // The page's own channels stay open: closing them would leave dead controls.
+      expect(disconnect).not.toHaveBeenCalled();
       expect(setRadioPower).not.toHaveBeenCalled();
       expect(txHarness.trace()).toEqual([]);
 
-      // The page's own link is closed; the last power and health values stay.
-      h.clientConnected = false;
-      h.wsConnected = false;
+      // What the server then serves: no health verdict about the radio, the stop.
+      h.radioPowerOn = null;
+      h.radioHealth = { radioLink: 'disconnected', likelyCause: 'operator_disconnected' };
+      h.session = { busy: false, retryInSeconds: null, operatorStop: 'stopped' };
       h.notifyRuntime();
       flushSync();
       expect(powerEl()).toBeNull();
+      expect(document.querySelector('[data-testid="session-hold-status"] button')?.textContent)
+        .toBe('core.app.radioTryAgain');
     } finally {
       release();
       unmount(instance);
@@ -881,7 +885,7 @@ describe('MOR-1240 — the powered-off overlay leaves the desktop status bar usa
     h.powerOn.mockResolvedValue(undefined);
     const instance = mountHost();
     const request = vi.fn(() => true);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -1046,11 +1050,11 @@ describe('the extension host learns which radio-link message is shown (MOR-5777)
       h.radioPowerOn = null;
       h.radioHealth = { radioLink: 'reconnecting', likelyCause: 'radio_not_connected' };
     }],
-  ] as const)('%s while its screen shows, null once the radio is back or the user disconnected', (value, state, off) => {
+  ] as const)('%s while its screen shows, null once the radio is back', (value, state, off) => {
     const instance = mountAt(AppGlobalHost);
     const seen: unknown[] = [];
     const stop = subscribeHostSnapshot((snapshot) => { seen.push(snapshot.radioLinkNotice); });
-    const back = () => { h.radioPowerOn = true; h.radioHealth = null; h.wsConnected = true; h.clientConnected = true; };
+    const back = () => { h.radioPowerOn = true; h.radioHealth = null; };
     try {
       expect(notice()).toBeNull();
       change(off);
@@ -1061,13 +1065,31 @@ describe('the extension host learns which radio-link message is shown (MOR-5777)
       expect(powerEl()).toBeNull();
       expect(notice()).toBeNull();
 
-      change(off);
-      change(() => { h.clientConnected = false; h.wsConnected = false; });
-      expect(powerEl()).toBeNull();
-      expect(notice()).toBeNull();
-      expect(seen).toEqual([null, value, null, value, null]);
+      expect(seen).toEqual([null, value, null]);
     } finally {
       stop();
+      unmount(instance);
+    }
+  });
+
+  it.each([
+    ['stopped', 'operator_stop'],
+    ['connecting', 'operator_stop'],
+    ['still_busy', 'operator_stop'],
+    ['later-core-state', null],
+  ] as const)('a served stop of %s publishes %s; a screen over the page wins', (operatorStop, value) => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop };
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="session-hold-status"]') !== null).toBe(value !== null);
+      expect(notice()).toBe(value);
+      change(() => { h.radioPowerOn = false; });
+      expect(notice()).toBe('powered_off');
+      change(() => { h.radioPowerOn = null; });
+      expect(notice()).toBe(value);
+      change(() => { h.session = { busy: false, retryInSeconds: null, operatorStop: null }; });
+      expect(notice()).toBeNull();
+    } finally {
       unmount(instance);
     }
   });

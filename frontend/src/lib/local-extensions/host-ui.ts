@@ -48,7 +48,7 @@ export function readHostDeclaration(doc: Document | undefined = globalThis.docum
  * `switched_off` the radio looks switched off, `powered_off` it reports that
  * it is off, `not_connected` its port did not open, `radio_busy` it is in use
  * and the page counts down to the next attempt, `operator_stop` the operator
- * stopped the attempts (MOR-6437; not published yet). More values may follow:
+ * stopped the attempts (also while "Try again" is under way). More values may follow:
  * a reader treats an unknown one as "the page shows a message".
  */
 export type RadioLinkNotice =
@@ -77,6 +77,8 @@ export interface HostUi {
   /** true means the UI accepted the request, not that an action completed. */
   connect(): boolean;
   disconnect(): boolean;
+  /** Asks, then stops the server's radio connection; this page stays connected. */
+  disconnectRadio(): boolean;
   setRadioPower(on: boolean, origin?: 'powered-off-overlay'): boolean;
   openRadioControls(): boolean;
 }

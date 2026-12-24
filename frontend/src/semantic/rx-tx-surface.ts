@@ -200,10 +200,12 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === 'radio_refused') {
     return t('core.toast.txRadioRefused');
   }
-  // MOR-5777: the radio refused the stop and the release is still owed, so the
-  // server keeps sending it. `rejected` in any other case stays a raw code.
-  if (tx.fault === 'rejected' && tx.lastOperation === 'force_receive' && tx.releaseRequired) {
-    return t('core.rxTx.fault.releaseRefused');
+  // MOR-5777: the radio refused the stop, or has not confirmed it, and the
+  // release is still owed, so the server keeps sending it. Both codes in any
+  // other case stay raw codes.
+  if (tx.lastOperation === 'force_receive' && tx.releaseRequired) {
+    if (tx.fault === 'rejected') return t('core.rxTx.fault.releaseRefused');
+    if (tx.fault === 'uncertain') return t('core.rxTx.fault.releaseUncertain');
   }
   if (tx.fault === NOT_TRANSMITTING_FAULT) {
     return t('core.toast.txRadioNotTransmitting');
