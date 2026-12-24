@@ -1419,9 +1419,7 @@ class TestGroupedRecallAndConfirmedWrite:
 
         handler, queue = self._handler("IC-705")
         task = asyncio.create_task(
-            handler._enqueue_command(
-                "memory_write", {"channel": 5, "group": 7}
-            )
+            handler._enqueue_command("memory_write", {"channel": 5, "group": 7})
         )
         try:
             entry = await self._drain_one(queue)
@@ -1501,9 +1499,7 @@ class TestGroupedRecallAndConfirmedWrite:
             if not task.done():
                 task.cancel()
         with pytest.raises(ValueError, match="no groups"):
-            await handler._enqueue_command(
-                "memory_write", {"channel": 5, "group": 0}
-            )
+            await handler._enqueue_command("memory_write", {"channel": 5, "group": 0})
         assert queue.drain() == []
 
     @pytest.mark.asyncio
@@ -1601,9 +1597,7 @@ def _store_radio(
     return radio
 
 
-def _store_clock(
-    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
-) -> None:
+def _store_clock(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
     from test_memory_write_layouts import _scope_clock
 
     _scope_clock(monkeypatch, clock)
@@ -1733,7 +1727,9 @@ class TestStoreSelectAndWrite:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
-    @pytest.mark.parametrize("ack_count", [1, 2], ids=["channel-silent", "write-silent"])
+    @pytest.mark.parametrize(
+        "ack_count", [1, 2], ids=["channel-silent", "write-silent"]
+    )
     async def test_silent_write_sends_no_later_frame(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -1779,9 +1775,7 @@ class TestBandChannelGuard:
         radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
         task = asyncio.create_task(radio.memory_write(7, group))
         try:
-            with pytest.raises(
-                ValueError, match="switch the radio to that band first"
-            ):
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
                 await _drive_store(task, virtual_clock, "the foreign-band Store")
         finally:
             radio._connected = False
@@ -1797,9 +1791,7 @@ class TestBandChannelGuard:
         radio = _store_radio("IC-9700", transport, virtual_clock)
         task = asyncio.create_task(radio.memory_write(7, 2))
         try:
-            with pytest.raises(
-                ValueError, match="switch the radio to that band first"
-            ):
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
                 await _drive_store(task, virtual_clock, "the unknown-frequency Store")
         finally:
             radio._connected = False
@@ -1815,9 +1807,7 @@ class TestBandChannelGuard:
         radio = _store_radio("IC-9700", transport, virtual_clock, 100_000_000)
         task = asyncio.create_task(radio.memory_write(7, 1))
         try:
-            with pytest.raises(
-                ValueError, match="switch the radio to that band first"
-            ):
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
                 await _drive_store(task, virtual_clock, "the out-of-range Store")
         finally:
             radio._connected = False

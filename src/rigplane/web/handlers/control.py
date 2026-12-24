@@ -1777,9 +1777,10 @@ class ControlHandler:
         # ACK, and a ``ptt_off`` arriving on the same socket must not wait
         # behind it. Like the recall above, the reply is produced by a
         # background task, so this receive loop keeps reading.
-        if (name == "set_memory_mode" and (
-            params.get("recall") is True or "source" in params
-        )) or name in ("memory_write", "memory_clear"):
+        if (
+            name == "set_memory_mode"
+            and (params.get("recall") is True or "source" in params)
+        ) or name in ("memory_write", "memory_clear"):
             queued = asyncio.Event()
             task = asyncio.create_task(
                 self._respond_to_command(cmd_id, name, params, recall_queued=queued)
@@ -3853,14 +3854,10 @@ class ControlHandler:
                     channel = _int_param(params["channel"], "channel")
                     if not 1 <= channel <= 101:
                         raise ValueError(f"channel must be 1-101, got {channel}")
-                    await self._confirm_memory_command(
-                        MemoryWrite(channel, None), q
-                    )
+                    await self._confirm_memory_command(MemoryWrite(channel, None), q)
                     return {"channel": channel}
                 group, channel = _strict_memory_address(params, memory)
-                await self._confirm_memory_command(
-                    MemoryWrite(channel, group), q
-                )
+                await self._confirm_memory_command(MemoryWrite(channel, group), q)
                 return {"channel": channel}
             case "memory_to_vfo":
                 if not isinstance(radio, MemoryCapable):

@@ -58,7 +58,10 @@ def test_read_expects_data_reply_echoing_the_address(model: str) -> None:
     assert profile.memory is not None
     radio_addr, group, channel = _CASES[model]
     frame = build_memory_entry_read(
-        profile.memory, group, channel, to_addr=radio_addr,
+        profile.memory,
+        group,
+        channel,
+        to_addr=radio_addr,
         cmd_map=profile.command_map,
     )
     parsed = parse_civ_frame(frame)
@@ -78,7 +81,10 @@ def test_clear_expects_ack(model: str) -> None:
     assert profile.memory is not None
     radio_addr, group, channel = _CASES[model]
     frame = build_memory_clear(
-        profile.memory, group, channel, to_addr=radio_addr,
+        profile.memory,
+        group,
+        channel,
+        to_addr=radio_addr,
         cmd_map=profile.command_map,
     )
     parsed = parse_civ_frame(frame)
@@ -137,9 +143,7 @@ async def test_single_channel_read_ic7300_settles_on_the_measured_reply() -> Non
     transport = MockTransport()
     radio._civ_transport = radio._ctrl_transport = transport
     radio._connected = True
-    transport.queue_response_on_send(
-        1, wrap_civ_in_udp(_MEASURED_IC7300_EMPTY_99)
-    )
+    transport.queue_response_on_send(1, wrap_civ_in_udp(_MEASURED_IC7300_EMPTY_99))
     try:
         entries = await radio.read_memory_entries(0, [99])
     finally:
@@ -148,6 +152,9 @@ async def test_single_channel_read_ic7300_settles_on_the_measured_reply() -> Non
     assert entries == [MemoryEntry(group=0, channel=99, empty=True)]
     sent = transport.sent_packets[0][CIV_HEADER_SIZE:]
     assert sent == build_memory_entry_read(
-        profile.memory, 0, 99, to_addr=radio._radio_addr,
+        profile.memory,
+        0,
+        99,
+        to_addr=radio._radio_addr,
         cmd_map=profile.command_map,
     )

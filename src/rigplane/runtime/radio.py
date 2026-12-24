@@ -6307,9 +6307,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 return band
         return None
 
-    def _refuse_band_channel_mismatch(
-        self, memory: MemoryProfile, group: int
-    ) -> None:
+    def _refuse_band_channel_mismatch(self, memory: MemoryProfile, group: int) -> None:
         """Refuse a Store whose band is not the radio's current band.
 
         On ``band_channel`` addressing there is no CI-V band select: the
@@ -6319,9 +6317,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         frame is sent.
         """
         freq_hz = int(self._radio_state.receiver(self._radio_state.active).freq or 0)
-        band = (
-            self._memory_band_for_frequency(memory, freq_hz) if freq_hz > 0 else None
-        )
+        band = self._memory_band_for_frequency(memory, freq_hz) if freq_hz > 0 else None
         if band is None:
             raise ValueError(
                 f"the radio's current frequency ({freq_hz} Hz) is in no "
@@ -6363,15 +6359,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         memory = self._profile.memory
         if memory is None:
             if group is not None:
-                raise CommandError(
-                    f"{self._profile.model} declares no memory groups"
-                )
+                raise CommandError(f"{self._profile.model} declares no memory groups")
             if not 1 <= channel <= 101:
                 raise ValueError(f"Channel must be 1-101, got {channel}")
             frames = [
-                self._commands.build_memory_mode_set(
-                    channel, to_addr=self._radio_addr
-                ),
+                self._commands.build_memory_mode_set(channel, to_addr=self._radio_addr),
                 self._commands.build_memory_write(to_addr=self._radio_addr),
             ]
             async with memory_slot_operation(self):
@@ -6398,9 +6390,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             )
         elif memory.addressing == "channel" and group != memory.first_group:
-            raise ValueError(
-                f"memory group must be {memory.first_group}, got {group}"
-            )
+            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         frames.append(
             self._commands.build_memory_mode_set(
                 channel, to_addr=self._radio_addr, memory=memory

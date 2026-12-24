@@ -1329,9 +1329,7 @@ class CivRuntime:
             raise ValueError("timeout must be positive")
 
         parsed_frame = parse_civ_frame(civ_frame)
-        request_key = _response_key(
-            parsed_frame, self._profile_memory_address_len()
-        )
+        request_key = _response_key(parsed_frame, self._profile_memory_address_len())
         # Bounds the *radio's* answer, so it is spent from the send onward
         # rather than from here: the ``_civ_min_interval`` gap inside
         # ``_send_civ_frame_now`` and the ACK-sink drain below are this
@@ -5239,9 +5237,7 @@ class CivRuntime:
         guard = {"is_current": write_is_current} if is_current is not None else {}
 
         parsed_frame = parse_civ_frame(civ_frame)
-        request_key = _response_key(
-            parsed_frame, self._profile_memory_address_len()
-        )
+        request_key = _response_key(parsed_frame, self._profile_memory_address_len())
         expects_response = self._civ_expects_response(parsed_frame)
         if deferred_read is not None and (not wait_response or not expects_response):
             raise ValueError("deferred CI-V response requires a read")

@@ -144,9 +144,7 @@ class MemoryJourneyRadio(JourneyRadio):
             return False
         return command in self._MEMORY_WRITE_COMMANDS
 
-    async def set_memory_mode(
-        self, channel: int, group: int | None = None
-    ) -> None:
+    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
         if isinstance(channel, TuningSource):
             self._tuning_source = channel
             return
