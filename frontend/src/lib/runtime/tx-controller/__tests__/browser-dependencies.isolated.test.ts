@@ -261,6 +261,36 @@ describe('managed browser TX dependencies', () => {
     expect(signals.length).toBe(2);
   });
 
+  it('reports a failed stop through the txStopFailed toast code', () => {
+    const browser = createManagedBrowserDependencies();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      browser.dependencies.onStopFailed?.();
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+        'error',
+        'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.',
+        'txStopFailed',
+      );
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Stop request failed: tx_request_rejected');
+    } finally {
+      browser.dispose();
+      warn.mockRestore();
+    }
+  });
+
+  it('traces a failed stop with the refusal code (MOR-6352)', () => {
+    const browser = createManagedBrowserDependencies();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      browser.dependencies.onStopFailed?.(new ManagedTransmitError('tx_held_by_other', 409));
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txStopFailed');
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Stop request failed: tx_held_by_other');
+    } finally {
+      browser.dispose();
+      warn.mockRestore();
+    }
+  });
+
   it('releases the authority signal subscription on dispose', () => {
     const browser = createManagedBrowserDependencies();
     browser.dependencies.onAuthorityChanged?.(() => {});
