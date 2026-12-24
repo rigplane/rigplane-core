@@ -528,14 +528,32 @@ async def test_eibi_refresh_writes_catalogue_cache_for_current_controller(
 async def test_eibi_identify_route_matches_the_channel_only(station, eibi_catalogue):
     server, _ = station
     await request(server, "POST", "/api/v1/eibi/fetch", {"force": False})
-    path = "/api/v1/eibi/identify?freq="
-    beside = await request(server, "GET", f"{path}6074000")
-    assert beside.payload["stations"] == []
-    on_channel = await request(server, "GET", f"{path}6070000")
-    assert [s["station"] for s in on_channel.payload["stations"]] == ["Test Station"]
+    server._band_plan.load()
+
+    async def identify(**query):
+        writer = Writer()
+        await server._handle_http(
+            writer,
+            "GET",
+            "/api/v1/eibi/identify",
+            {},
+            None,
+            {name: [str(value)] for name, value in query.items()},
+        )
+        reply = writer.payload
+        reply["stations"] = [entry["station"] for entry in reply["stations"]]
+        return reply
+
+    assert await identify(freq=6_070_000) == {
+        "stations": ["Test Station"],
+        "freq_hz": 6_070_000,
+        "amateur": False,
+    }
+    assert (await identify(freq=6_074_000))["stations"] == []
     # A caller that names its own tolerance keeps it.
-    wide = await request(server, "GET", f"{path}6074000&tolerance=5000")
-    assert [s["station"] for s in wide.payload["stations"]] == ["Test Station"]
+    wide = await identify(freq=6_074_000, tolerance=5_000)
+    assert wide["stations"] == ["Test Station"]
+    assert (await identify(freq=7_074_000))["amateur"] is True
 
 
 async def test_eibi_refresh_exception_is_typed_and_logged(

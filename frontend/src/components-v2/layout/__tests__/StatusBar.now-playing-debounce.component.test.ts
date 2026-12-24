@@ -10,8 +10,7 @@
  *
  * The lookup goes through the REAL `SystemController` and its HTTP request;
  * only the network is faked. Its replies are the producer's own documents:
- * Core's `EiBiProvider.identify()` wrapped the way the `/api/v1/eibi/identify`
- * route wraps them (`web_routing.py`), committed as a fixture (regenerate
+ * the `/api/v1/eibi/identify` route's own replies, committed as a fixture (regenerate
  * with `uv run python scripts/gen_frontend_producer_fixtures.py`; currency
  * pinned by `tests/web/test_frontend_producer_fixtures.py`). The suite must
  * not spawn `uv run python` at test time: on a saturated 4-CPU slot the
@@ -49,7 +48,10 @@ vi.mock('$lib/stores/layout.svelte', () => ({
 
 vi.mock('$lib/runtime/adapters/panel-adapters', async () => {
   const { activeFrequencyProbe } = await import('./support/active-frequency-probe.svelte');
-  return { getActiveFrequencyHz: () => activeFrequencyProbe.read() };
+  return {
+    getActiveFrequencyHz: () => activeFrequencyProbe.read(),
+    getActiveMode: () => activeFrequencyProbe.readMode(),
+  };
 });
 
 vi.mock('$lib/runtime', async () => {
@@ -70,13 +72,16 @@ vi.mock('$lib/runtime', async () => {
   };
 });
 
+import { resetBandPlanRegionForTests, selectBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
 import StatusBar from '../StatusBar.svelte';
 import { activeFrequencyProbe } from './support/active-frequency-probe.svelte';
 
 const STATION_A_HZ = 14_074_000;
 const STATION_B_HZ = 7_074_000;
+/** Outside the amateur segments; the other two are inside. */
+const STATION_C_HZ = 9_420_000;
 
-/** `{"stations": [...], "freq_hz": f}` per frequency, built by Core itself. */
+/** One reply per frequency, built by Core itself. */
 const identifyReplies = eibiIdentifyReplies as unknown as Record<number, EibiResult>;
 
 const fetchMock = vi.fn(async (input: string | URL | Request): Promise<Response> => {
@@ -102,6 +107,8 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
     fetchMock.mockClear();
     vi.stubGlobal('fetch', fetchMock);
     activeFrequencyProbe.frequencyHz = STATION_A_HZ;
+    activeFrequencyProbe.mode = 'AM';
+    resetBandPlanRegionForTests();
   });
 
   afterEach(() => {
@@ -234,6 +241,61 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       flushSync();
       expect(identifyRequests()).toEqual([ask, ask]);
       expect(target!.querySelector('.now-playing')).toBeNull();
+    });
+  });
+
+  describe('amateur segments (MOR-6492)', () => {
+    const shownStation = () => target!.querySelector('.np-station')?.textContent ?? null;
+
+    async function tuned(frequencyHz: number, mode: string | null): Promise<void> {
+      activeFrequencyProbe.frequencyHz = frequencyHz;
+      activeFrequencyProbe.mode = mode;
+      mountBar();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(identifyRequests()).toHaveLength(1);
+    }
+
+    function setMode(mode: string): void {
+      activeFrequencyProbe.mode = mode;
+      activeFrequencyProbe.deliver();
+      flushSync();
+    }
+
+    it.each(['LSB', 'USB', 'CW', 'FM', null])('shows no station in %s', async (mode) => {
+      await tuned(STATION_B_HZ, mode);
+      expect(shownStation()).toBeNull();
+    });
+
+    it.each(['AM', 'AM-N', 'SAM'])('shows the station in %s', async (mode) => {
+      await tuned(STATION_B_HZ, mode);
+      expect(shownStation()).toBe('Station B');
+    });
+
+    it.each(['LSB', 'AM', null])('outside them shows the station in %s', async (mode) => {
+      await tuned(STATION_C_HZ, mode);
+      expect(shownStation()).toBe('Station C');
+    });
+
+    it('follows a mode change and is not left frozen by an open popup', async () => {
+      await tuned(STATION_B_HZ, 'AM');
+      target!.querySelector<HTMLButtonElement>('button.now-playing')!.click();
+      flushSync();
+      expect(target!.querySelector('.np-detail')).not.toBeNull();
+      setMode('LSB');
+      expect(shownStation()).toBeNull();
+      setMode('AM');
+      expect(shownStation()).toBe('Station B');
+      expect(target!.querySelector('.np-detail')).toBeNull();
+    });
+
+    it('asks again when the band-plan region changes', async () => {
+      await tuned(STATION_B_HZ, 'LSB');
+      fetchMock.mockImplementationOnce(async () => new Response('{}', { status: 200 }));
+      expect(await selectBandPlanRegion('IARU-R1')).toBe(true);
+      flushSync();
+      await vi.advanceTimersByTimeAsync(800);
+      expect(identifyRequests()).toHaveLength(2);
     });
   });
 });

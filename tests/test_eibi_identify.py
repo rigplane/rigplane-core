@@ -1,7 +1,8 @@
-"""EiBi identification: channel match and the end of the shown entry (MOR-6492)."""
+"""Station hint: channel match, end of the entry, amateur segments (MOR-6492)."""
 
 from __future__ import annotations
 
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock
@@ -9,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from rigplane.web import eibi
+from rigplane.web.band_plan import DEFAULT_BAND_PLANS_DIR, BandPlanRegistry
 from rigplane.web.eibi import EiBiProvider
 
 # 2026-12-24 is a Thursday.
@@ -102,3 +104,27 @@ async def test_identify_says_how_long_the_entry_stays_on_the_schedule(
     provider = await _provider(tmp_path, f"{row}\n".encode())
     (entry,) = provider.identify(9_420_000)
     assert entry["on_air_for_s"] == seconds
+
+
+@pytest.mark.parametrize(
+    ("region", "freq_hz", "amateur"),
+    [
+        ("US", 7_270_000, True),
+        ("US", 7_299_999, True),
+        ("US", 7_300_000, False),
+        ("IARU-R1", 7_270_000, False),
+        ("IARU-R1", 7_100_000, True),
+        ("IARU-R3", 7_270_000, False),
+        # A broadcast segment is not an amateur one.
+        ("US", 9_420_000, False),
+    ],
+)
+def test_amateur_segments_follow_the_band_plan_region(
+    tmp_path: Path, region: str, freq_hz: int, amateur: bool
+) -> None:
+    for plan in DEFAULT_BAND_PLANS_DIR.glob("[!_]*.toml"):
+        shutil.copy(plan, tmp_path)
+    (tmp_path / "_config.toml").write_text(f'[settings]\nregion = "{region}"\n')
+    registry = BandPlanRegistry(tmp_path)
+    registry.load()
+    assert registry.in_amateur_segment(freq_hz) is amateur

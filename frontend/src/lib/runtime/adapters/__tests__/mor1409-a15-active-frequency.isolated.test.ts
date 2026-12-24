@@ -27,7 +27,7 @@ vi.mock('$lib/runtime/adapters/radio-view-model-adapter', () => ({
   toRadioViewModel: () => state.view,
 }));
 
-import { getActiveFrequencyHz } from '../panel-adapters';
+import { getActiveFrequencyHz, getActiveMode } from '../panel-adapters';
 
 const vfo = (over: Record<string, unknown>) => ({
   receiver: 'main', slot: { kind: 'unslotted' }, label: 'VFO',
@@ -59,6 +59,13 @@ describe('panel-adapters active-frequency accessor (MOR-1409 A15)', () => {
   it('returns null when no VFO is the active one', () => {
     state.view = { vfos: [vfo({ frequencyHz: 7100000 }), vfo({ frequencyHz: 14074000 })] };
     expect(getActiveFrequencyHz()).toBeNull();
+  });
+
+  it('reads the mode of the active VFO, or null when unobserved (MOR-6492)', () => {
+    state.view = { vfos: [vfo({ mode: 'USB' }), vfo({ isActive: true, mode: 'AM' })] };
+    expect(getActiveMode()).toBe('AM');
+    state.view = { vfos: [vfo({ isActive: true, mode: null })] };
+    expect(getActiveMode()).toBeNull();
   });
 
   // Kills: dereferencing a null view model. `toRadioViewModel` returns null

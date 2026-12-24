@@ -12,8 +12,8 @@ ETIMEDOUT``):
   wall/monotonic-derived fields are pinned to sentinels; the suite asserts
   only the patched-clock liveness ages).
 * ``frontend/src/components-v2/layout/__tests__/fixtures/eibi-identify-replies.json``
-  — ``EiBiProvider.identify()`` wrapped as the ``/api/v1/eibi/identify``
-  route wraps it (``on_air_for_s`` is pinned to a sentinel).
+  — the ``/api/v1/eibi/identify`` route's own replies (``on_air_for_s`` is
+  pinned to a sentinel).
 * ``frontend/src/lib/local-extensions/__tests__/fixtures/host-api-v3-documents.json``
   — the station reply plus the web server's ``build_public_state``
   ``main.freqHz`` field status.
