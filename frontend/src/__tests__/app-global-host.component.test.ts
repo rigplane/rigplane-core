@@ -1030,18 +1030,21 @@ describe('stop trying and try again (MOR-6437)', () => {
   const COPY = {
     'en-US': {
       stop: 'Stop trying', again: 'Try again', connecting: 'Connecting to the radio…',
+      stopTip: 'Stop the attempts to connect to the radio.', againTip: 'Try to connect to the radio again now.',
       stopped: 'RigPlane is not connected to the radio and is no longer trying to connect.',
       stillBusy: 'The radio is still in use. Another program may be using it, or an earlier connection has not ended yet. RigPlane is no longer trying to connect.',
     },
     'ru-RU': {
       stop: 'Прекратить попытки', again: 'Повторить', connecting: 'Подключаемся к радио…',
+      stopTip: 'Прекратить попытки подключиться к радио.', againTip: 'Снова попробовать подключиться к радио сейчас.',
       stopped: 'RigPlane не подключён к радио и больше не пытается подключиться.',
       stillBusy: 'Радио всё ещё занято. Возможно, с ним работает другая программа или ещё не закрылось прежнее соединение. RigPlane больше не пытается подключиться.',
     },
     'ja-JP': {
       stop: '接続の試行をやめる', again: '再試行', connecting: '無線機に接続しています…',
+      stopTip: '無線機への接続の試行を停止します。', againTip: '無線機への接続を今すぐもう一度試します。',
       stopped: 'RigPlaneは無線機に接続していません。接続の試行も停止しています。',
-      stillBusy: '無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。接続の試行は停止しています。',
+      stillBusy: '無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。RigPlaneは接続の試行を停止しています。',
     },
   } as const;
   const text = () => document.querySelector('[data-testid="session-hold-status"] span')?.textContent;
@@ -1057,12 +1060,15 @@ describe('stop trying and try again (MOR-6437)', () => {
     h.session = { busy: true, retryInSeconds: 20, operatorStop: null };
     const instance = mountAt(AppGlobalHost);
     expect(button()?.textContent).toBe(copy.stop);
+    expect(button()?.title).toBe(copy.stopTip);
     serve('stopped');
     expect([text(), button()?.textContent]).toEqual([copy.stopped, copy.again]);
+    expect(button()?.title).toBe(copy.againTip);
     serve('connecting');
     expect([text(), button()]).toEqual([copy.connecting, null]);
     serve('still_busy');
     expect([text(), button()?.textContent]).toEqual([copy.stillBusy, copy.again]);
+    expect(button()?.title).toBe(copy.againTip);
     serve(null);
     expect(text()).toBeUndefined();
     unmount(instance);

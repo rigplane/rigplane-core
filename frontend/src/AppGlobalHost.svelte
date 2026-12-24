@@ -159,10 +159,10 @@
     if (sessionRetrySeconds !== null) {
       return {
         text: t('core.app.radioBusyHold', { seconds: sessionRetrySeconds }),
-        action: { label: t('core.app.radioStopTrying'), run: () => runtime.system.disconnectRadio() },
+        action: { label: t('core.app.radioStopTrying'), title: t('core.app.radioStopTryingTooltip'), run: () => runtime.system.disconnectRadio() },
       };
     }
-    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), run: () => runtime.system.connectRadio() });
+    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), title: t('core.app.radioTryAgainTooltip'), run: () => runtime.system.connectRadio() });
     switch (heldSession?.operatorStop) {
       case 'stopped': return { text: t('core.app.radioStopped'), action: tryAgain() };
       case 'connecting': return { text: t('core.app.radioConnecting'), action: null };
@@ -188,7 +188,7 @@
   {#if sessionNotice}
     {@const action = sessionNotice.action}
     <div class="session-hold-status" data-testid="session-hold-status" role="status">
-      <span>{sessionNotice.text}</span>{#if action}<button type="button" onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
+      <span>{sessionNotice.text}</span>{#if action}<button type="button" title={action.title} onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
     </div>
   {/if}
 
