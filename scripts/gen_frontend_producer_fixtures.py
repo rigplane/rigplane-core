@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -39,13 +40,13 @@ _FIXTURES = {
     / "frontend/src/lib/local-extensions/__tests__/fixtures/host-api-v3-documents.json",
 }
 
-# Fields the liveness trace derives from the real wall/monotonic clock; the
-# test only asserts the patched-clock liveness ages, so they are pinned to
-# stable sentinels to keep the committed fixture byte-stable.
+# Fields derived from the real wall/monotonic clock, pinned to stable sentinels
+# to keep the committed fixtures byte-stable.
 _VOLATILE_SENTINELS: dict[str, Any] = {
     "updatedAt": "2000-01-01T00:00:00+00:00",
     "sinceMs": 0,
     "lastObservedMonotonic": 0.0,
+    "on_air_for_s": 3600,
 }
 
 
@@ -80,16 +81,22 @@ def _eibi_station(khz: float, name: str) -> dict:
     ).to_dict()
 
 
+def _eibi_identify_reply(khz: int, name: str) -> dict:
+    from rigplane.web.eibi import EiBiProvider
+
+    with tempfile.TemporaryDirectory() as cache:
+        row = f"{khz};0000-2400;;USA;{name};E;NAm;;1;;\n"
+        (Path(cache) / "eibi.csv").write_text(row, encoding="latin-1")
+        provider = EiBiProvider(cache_dir=cache)
+        asyncio.run(provider.load_cache())
+        stations = provider.identify(khz * 1000)
+    return {"stations": _mask_volatile(stations), "freq_hz": khz * 1000}
+
+
 def _render_eibi_identify_replies() -> Any:
     return {
-        14_074_000: {
-            "stations": [_eibi_station(14_074.0, "Station A")],
-            "freq_hz": 14_074_000,
-        },
-        7_074_000: {
-            "stations": [_eibi_station(7_074.0, "Station B")],
-            "freq_hz": 7_074_000,
-        },
+        14_074_000: _eibi_identify_reply(14_074, "Station A"),
+        7_074_000: _eibi_identify_reply(7_074, "Station B"),
     }
 
 

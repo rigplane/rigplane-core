@@ -2826,7 +2826,10 @@ class RigctldHandler:
             routed_projection = self._project_routed_level(level, receiver=receiver)
             if routed_projection is not None:
                 return routed_projection
-            return await self._routing.get_level(level, vfo=cmd.vfo_arg)
+            # Live reads get the RESOLVED receiver's label — "VFOB" once
+            # the handler resolved receiver 1, the raw label otherwise.
+            routed_vfo = "VFOB" if receiver == 1 else cmd.vfo_arg
+            return await self._routing.get_level(level, vfo=routed_vfo)
 
         all_levels = (
             {
@@ -2989,9 +2992,10 @@ class RigctldHandler:
         # Simple 0-255 → 0.0-1.0 float levels
         if level in _GET_LEVEL_FLOAT:
             method = getattr(self._radio, _GET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms — pass receiver=
-            # when targeting SUB. Other levels are radio-global.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes) — pass receiver= when targeting SUB.
+            # COMP / MICGAIN / MONITOR_GAIN stay radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 raw = await method(receiver=receiver)
             else:
                 raw = await method()
@@ -3014,9 +3018,13 @@ class RigctldHandler:
             )
             return RigctldResponse(values=[str(val)])
 
-        # PREAMP — returns dB (0, 12, 20)
+        # PREAMP — returns dB (0, 12, 20). Per-receiver on dual-RX Icoms
+        # (command 29 route), like NB / NR above (MOR-6307).
         if level == "PREAMP":
-            idx = await self._radio.get_preamp()
+            if receiver == 1:
+                idx = await self._radio.get_preamp(receiver=receiver)
+            else:
+                idx = await self._radio.get_preamp()
             db = _preamp_index_to_db(idx)
             if db is None:
                 return _err(HamlibError.ENAVAIL)
@@ -3121,8 +3129,10 @@ class RigctldHandler:
         power_native: int | None = None,
     ) -> HamlibError:
         if self._routing is not None:
+            # Write and read agree on the resolved receiver (MOR-6307).
+            routed_vfo = "VFOB" if receiver == 1 else vfo_arg
             return HamlibError(
-                (await self._routing.set_level(level, value, vfo=vfo_arg)).error
+                (await self._routing.set_level(level, value, vfo=routed_vfo)).error
             )
 
         if level == "RFPOWER":
@@ -3154,8 +3164,10 @@ class RigctldHandler:
         if level in _SET_LEVEL_FLOAT:
             raw = max(0, min(255, round(value * 255)))
             method = getattr(self._radio, _SET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes). COMP / MICGAIN / MONITOR_GAIN stay
+            # radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 await method(raw, receiver=receiver)
             else:
                 await method(raw)
@@ -3170,7 +3182,12 @@ class RigctldHandler:
             return HamlibError.OK
 
         if level == "PREAMP":
-            await self._radio.set_preamp(_preamp_db_to_index(value))
+            index = _preamp_db_to_index(value)
+            if receiver == 1:
+                # Per-receiver on dual-RX (command 29 route), like NB / NR.
+                await self._radio.set_preamp(index, receiver=receiver)
+            else:
+                await self._radio.set_preamp(index)
             return HamlibError.OK
 
         if level == "ATT":

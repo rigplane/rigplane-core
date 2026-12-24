@@ -4,12 +4,14 @@ import {
   managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
+import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
 import {
-  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage, sendCommand,
+  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage,
+  reportRadioLinkRefusal, sendCommand,
   type CommandDeliveryEvent, type ControlSessionTransition,
 } from '$lib/transport/ws-client';
 import { LocalTxRefusal, type ManagedTxDependencies, type PttOperation } from './managed-controller';
@@ -142,6 +144,9 @@ export function createManagedBrowserDependencies() {
       );
     },
     clearClaim: () => { retainedClaim = false; claimSuppressed = true; },
+    // MOR-6111: the same liveness `sendCommand` gates a hold on, inert while
+    // the control session is down (then the transport's own policy owns it).
+    isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(),
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
@@ -165,6 +170,13 @@ export function createManagedBrowserDependencies() {
       const toastCode = managedTxRefusalToastCode(code);
       emitLocalNotification('error', messageFromReasonCode(toastCode), toastCode);
     },
+    onStopFailed: (error) => {
+      const code = error instanceof ManagedTransmitError || error instanceof LocalTxRefusal ? error.code
+        : error === undefined ? 'tx_request_rejected' : 'tx_request_failed';
+      console.warn(`[tx] Stop request failed: ${code}`);
+      emitLocalNotification('error', messageFromReasonCode('txStopFailed'), 'txStopFailed');
+    },
+    onRadioLinkRefusal: (operation) => reportRadioLinkRefusal(operation),
     setTot: setManagedTransmitTot,
     onPresentationTick,
     onAuthorityChanged: (handler) => disposed

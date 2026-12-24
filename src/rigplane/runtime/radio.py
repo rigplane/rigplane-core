@@ -4618,7 +4618,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 is_current=is_current,
             )
 
-        await self._local_tx_work.run(send)
+        # Only tune transmits; ON stays under the fence but keys nothing.
+        await self._local_tx_work.run(send, keys_radio=value != 1)
 
     async def get_xfc_status(self) -> bool:
         """Read XFC (transmit frequency correction) status."""

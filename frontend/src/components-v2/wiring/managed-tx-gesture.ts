@@ -1,5 +1,5 @@
 export interface ManagedTxGestureCommands {
-  pttOn(): void;
+  pttOn(): boolean | void;
   /** User release by default; { automatic: true } for teardown-owned cleanup. */
   pttOff(options?: { automatic?: boolean }): void;
   transmitOn(): void;
@@ -57,8 +57,8 @@ export function createManagedTxGesture(
       commands.forceOff();
       return;
     }
-    pressed = true;
-    commands.pttOn();
+    const started = commands.pttOn();
+    pressed = started !== false;
   };
 
   const up = () => {

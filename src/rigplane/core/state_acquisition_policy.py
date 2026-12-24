@@ -512,6 +512,8 @@ class AvailabilityOperator(StrEnum):
     MIN = "min"
     MAX = "max"
     EQUALS = "equals"
+    #: The source and the operand are fields that each name a receiver.
+    SAME_RECEIVER_AS = "same_receiver_as"
 
 
 _SEQUENCE_AVAILABILITY_OPERATORS = frozenset(
@@ -524,11 +526,16 @@ _NUMERIC_AVAILABILITY_OPERATORS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class AvailabilityClause:
-    """One condition on another field's current value."""
+    """One condition on another field's current value.
+
+    ``only_while`` names a boolean field: the clause counts only while that
+    field reads true, and holds otherwise.
+    """
 
     field: FieldPath
     operator: AvailabilityOperator | str
     value: Any
+    only_while: FieldPath | None = None
 
     def __post_init__(self) -> None:
         operator = AvailabilityOperator(str(self.operator))
@@ -539,32 +546,50 @@ class AvailabilityClause:
             value = tuple(value)
         elif operator in _NUMERIC_AVAILABILITY_OPERATORS:
             value = _strict_float(value, label=operator.value)
+        elif operator is AvailabilityOperator.SAME_RECEIVER_AS:
+            if not isinstance(value, FieldPath):
+                raise ValueError(f"{operator.value} must be a field path")
         object.__setattr__(self, "operator", operator)
         object.__setattr__(self, "value", value)
 
+    @property
+    def sources(self) -> tuple[FieldPath, ...]:
+        """Every field whose value decides this clause."""
+        operand = (self.value,) if isinstance(self.value, FieldPath) else ()
+        guard = () if self.only_while is None else (self.only_while,)
+        return (self.field, *operand, *guard)
+
     def to_dict(self) -> dict[str, Any]:
         operator = AvailabilityOperator(str(self.operator))
+        value = self.value
+        if operator in _SEQUENCE_AVAILABILITY_OPERATORS:
+            value = list(value)
+        elif isinstance(value, FieldPath):
+            value = str(value)
         return {
             "field": str(self.field),
             "operator": operator.value,
-            "value": (
-                list(self.value)
-                if operator in _SEQUENCE_AVAILABILITY_OPERATORS
-                else self.value
-            ),
+            "value": value,
+            **({} if self.only_while is None else {"onlyWhile": str(self.only_while)}),
         }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> AvailabilityClause:
         _reject_unknown_keys(
             value,
-            allowed=frozenset({"field", "operator", "value"}),
+            allowed=frozenset({"field", "operator", "value", "onlyWhile"}),
             label="availability clause",
         )
+        operator = AvailabilityOperator(str(value["operator"]))
+        operand = value["value"]
+        if operator is AvailabilityOperator.SAME_RECEIVER_AS:
+            operand = FieldPath.parse(str(operand))
+        only_while = value.get("onlyWhile")
         return cls(
             field=FieldPath.parse(str(value["field"])),
-            operator=AvailabilityOperator(str(value["operator"])),
-            value=value["value"],
+            operator=operator,
+            value=operand,
+            only_while=None if only_while is None else FieldPath.parse(str(only_while)),
         )
 
 
