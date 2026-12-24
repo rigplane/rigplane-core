@@ -107,6 +107,8 @@
     type MemoryEntry,
   } from './memory-channels';
   import MemoryChannelTable from './MemoryChannelTable.svelte';
+  import MemoryCsvButtons from './MemoryCsvButtons.svelte';
+  import MemoryCsvDialogs from './MemoryCsvDialogs.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
   import {
     columnsFor,
@@ -180,6 +182,8 @@
   // storage. Reactive state: save/rename/delete re-render the rows. NOTHING
   // here is ever sent to the radio — no command, no store, no clear.
   let localChannels = $state(loadMemoryChannels());
+  // MOR-3647 / MOR-3649: CSV export of the shown rows, import into this list.
+  let csvDialog = $state<'import' | 'export' | null>(null);
 
   // MOR-6204: the local place's actions. "Save frequency" stores the radio's
   // CURRENT frequency and mode (also while the radio is in memory mode — the
@@ -1027,6 +1031,9 @@
         />
       </div>
     {/if}
+    {#if !numberGrid}
+      <MemoryCsvButtons canImport={place === 'local'} canExport={shownStored > 0} bind:open={csvDialog} />
+    {/if}
     {#if place === 'radio' && showStore}
       <!-- MOR-6205: the current frequency and mode into the radio's chosen
            channel. Unavailable it says WHY in a floating tooltip (unknown
@@ -1303,6 +1310,17 @@
     >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
+</div>
+
+<div class="mw-dialog-host">
+  <MemoryCsvDialogs
+    bind:open={csvDialog}
+    shown={visible}
+    entries={place === 'radio' ? (radio?.book.entries ?? []) : null}
+    radioName={place === 'radio' ? (radio?.name ?? null) : null}
+    partial={place === 'radio' && (book?.status !== 'ready' || book.partial)}
+    onImported={(channels) => { localChannels = channels; }}
+  />
 </div>
 
 <!-- MOR-6205: Store into the radio — the group and channel the write goes
