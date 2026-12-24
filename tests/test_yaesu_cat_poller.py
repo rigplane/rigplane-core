@@ -1024,7 +1024,7 @@ async def test_failed_reconnects_add_no_provider_generation(
     transport = radio._transport  # noqa: SLF001
     transport._maybe_reconnect_needed = lambda: True  # noqa: SLF001
     transport.last_valid_frame_monotonic = 1.0
-    transport.connected = False
+    transport._connected = False  # noqa: SLF001
     before = store.provider_generation
 
     transport.reconnect = AsyncMock(side_effect=OSError("port gone"))
@@ -1033,7 +1033,7 @@ async def test_failed_reconnects_add_no_provider_generation(
     assert store.provider_generation == before + 1
 
     async def reopened() -> None:
-        transport.connected = True
+        transport._connected = True  # noqa: SLF001
 
     transport.reconnect = AsyncMock(side_effect=reopened)
     await poller._try_reconnect()  # noqa: SLF001
