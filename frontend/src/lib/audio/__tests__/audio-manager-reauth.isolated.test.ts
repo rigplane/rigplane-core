@@ -96,6 +96,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   let posts: number;
   let invalid: boolean;
   let refuseClaim: boolean;
+  let firstClaimLost: boolean;
   let cleanup: (() => Promise<void>) | undefined;
   let reads: string[];
   let mode: 'local' | 'remote';
@@ -106,7 +107,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   beforeEach(() => {
     vi.resetModules(); vi.clearAllMocks(); vi.useFakeTimers();
     mode = 'remote'; ControllerSocket.generations.clear();
-    instances.length = 0; posts = 0; invalid = false; refuseClaim = false; cleanup = undefined; reads = [];
+    instances.length = 0; posts = 0; invalid = false; refuseClaim = false; firstClaimLost = false; cleanup = undefined; reads = [];
     probes = 0; gateway = null;
     vi.stubGlobal('WebSocket', ControllerSocket);
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
@@ -118,6 +119,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
         }
         if (init?.method === 'POST') {
           posts += 1;
+          if (firstClaimLost && posts === 1) throw new TypeError('Failed to fetch');
           if (refuseClaim) return reply(hostWire.controllerBusyRefusal, 409);
           invalid = false;
           const document = mode === 'remote' ? hostWire.controllerGrantRemote : hostWire.controllerGrant;
@@ -381,6 +383,24 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     socket('audio').simulateClose(); await vi.advanceTimersByTimeAsync(1250);
     invalid = true; socket('audio').simulateClose(); await settle();
     expect(posts).toBe(3); expect(env.notices).toEqual([]);
+  });
+
+  it('a session that comes late reaches the audio opened without one (MOR-4646)', async () => {
+    mode = 'local'; firstClaimLost = true;
+    const env = await rig();
+    env.runtime.setRxLive(true);
+    await settle();
+    const keyless = socket('audio');
+    keyless.simulateOpen(); await settle();
+    expect(keyless.protocol).toBe('');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(posts).toBe(2);
+    expect(socket('ws').protocol).toBe(token(KEY2));
+    socket('ws').simulateOpen(); env.publish(); await settle();
+    expect(keyless.readyState).toBe(MockWebSocket.CLOSED);
+    expect(socket('audio').protocol).toBe(token(KEY2));
+    expect(env.runtime.rxEnabled).toBe(true);
+    expect(env.notices).toEqual([]);
   });
 
   // MOR-5837: an inconclusive probe is no licence to resend the retained key.

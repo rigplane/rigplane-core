@@ -1,6 +1,7 @@
 import { getContext, setContext } from 'svelte';
 import { createManagedBrowserDependencies } from './browser-dependencies';
 import { ManagedTxController } from './managed-controller';
+import { controllerClient } from '$lib/transport/controller-client';
 import type { ManagedTxState } from './managed-state';
 
 type Listener = (state: Readonly<ManagedTxState>) => void;
@@ -40,6 +41,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   }
   const browser = createManagedBrowserDependencies();
   const controller = new ManagedTxController(browser.dependencies);
+  const offProbe = controllerClient.setTransmissionProbe(() => controller.transmissionInPlay());
   let disposed = false;
   let controlSessionEpoch: number | null = null;
   let providerGeneration: number | null = null;
@@ -103,6 +105,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     disposed = true;
     for (const cleanup of [offBarrier, offSession, offLifecycle]) cleanup();
     void controller.releaseSession().finally(() => {
+      offProbe();
       controller.dispose();
       browser.dispose();
     });
