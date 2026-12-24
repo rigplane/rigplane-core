@@ -37,19 +37,20 @@
   --v2-accent-cyan-alt: #228a82;
 
   /* ── Colors: Text ────────────────────────────────────── */
-  --v2-text-primary: #657b83;
-  --v2-text-secondary: #586e75;
-  --v2-text-muted: #93a1a1;
+  --v2-text-primary: #43575e;
+  --v2-text-secondary: #4c6067;
+  --v2-text-muted: #566a70;
   --v2-text-header: #268bd2;
   --v2-text-bright: #073642;
   --v2-text-white: #000000;
-  --v2-text-light: #586e75;
+  --v2-text-light: #4c6067;
   --v2-text-lighter: #4a6068;
-  --v2-text-dim: #93a1a1;
+  --v2-text-dim: #566a70;
   --v2-text-dimmer: #a0acac;
   --v2-text-disabled: #c9c0ab;
-  --v2-text-subdued: #7d8e94;
+  --v2-text-subdued: #54666c;
   --v2-text-subtle: #8a9a9e;
+  --v2-text-amber: var(--v2-meter-source-power-text);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -202,6 +203,10 @@
   --v2-control-button-gradient-top: rgba(245, 239, 217, 0.98);
   --v2-control-button-gradient-bottom: rgba(238, 232, 213, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.40);
+  /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
+   * Dark themes leave both unset and keep the defaults of control-button.css. */
+  --btn-disabled-text: var(--v2-text-bright);
+  --btn-disabled-opacity: 0.6;
   --v2-bipolar-gradient-edge: rgba(101, 123, 131, 0.06);
   --v2-bipolar-gradient-center: rgba(101, 123, 131, 0.03);
   --v2-bipolar-border: rgba(101, 123, 131, 0.10);

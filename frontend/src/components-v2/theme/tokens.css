@@ -62,6 +62,9 @@
   --v2-text-disabled: #4D6074;
   --v2-text-subdued: #8ca0b8;
   --v2-text-subtle: #7b8da1;
+  /* Amber text (MOR-6436): the reason lines of the scope "More" panel. Light
+   * themes override it with their own dark amber. */
+  --v2-text-amber: #c9a14a;
 
   /* ── Typography ──────────────────────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;

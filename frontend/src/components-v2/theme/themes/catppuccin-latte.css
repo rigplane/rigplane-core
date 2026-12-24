@@ -33,7 +33,7 @@
 
   /* ── Colors: Text ────────────────────────────────────── */
   --v2-text-primary: #4c4f69;
-  --v2-text-secondary: #5c5f77;
+  --v2-text-secondary: #54576e;
   --v2-text-muted: #8c8fa1;
   --v2-text-header: #1e66f5;
   --v2-text-bright: #2c2d3f;
@@ -45,6 +45,7 @@
   --v2-text-disabled: #bcc0cc;
   --v2-text-subdued: #6c6f85;
   --v2-text-subtle: #7c7f93;
+  --v2-text-amber: var(--v2-meter-source-power-text);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -197,6 +198,10 @@
   --v2-control-button-gradient-top: rgba(230, 233, 239, 0.98);
   --v2-control-button-gradient-bottom: rgba(220, 224, 232, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.50);
+  /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
+   * Dark themes leave both unset and keep the defaults of control-button.css. */
+  --btn-disabled-text: var(--v2-text-primary);
+  --btn-disabled-opacity: 0.75;
   --v2-bipolar-gradient-edge: rgba(76, 79, 105, 0.06);
   --v2-bipolar-gradient-center: rgba(76, 79, 105, 0.03);
   --v2-bipolar-border: rgba(76, 79, 105, 0.08);

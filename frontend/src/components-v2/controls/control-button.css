@@ -129,9 +129,9 @@
   .spectrum-toolbar .toolbar-btn
 ):not(.panel-header, .drag-handle, .passband-resize-zone, .band-segment, .scope-flat-key:not(.spectrum-toolbar.hosted *), .scope-step-key):is(:disabled, [aria-disabled='true']):not(.active, [data-active='true'], [aria-pressed='true'], [aria-checked='true']),
 .desktop-control-face.standard-face .band-tab:is(:disabled, [aria-disabled='true']):not(.active, [data-active='true'], [aria-pressed='true'], [aria-checked='true']) {
-  opacity: 0.45;
+  opacity: var(--btn-disabled-opacity, 0.45);
   cursor: not-allowed;
-  color: var(--v2-text-dim);
+  color: var(--btn-disabled-text, var(--v2-text-dim));
 }
 
 .v2-control-button:disabled:hover,
@@ -150,7 +150,7 @@
 ):not(.panel-header, .drag-handle, .passband-resize-zone, .band-segment, .scope-flat-key:not(.spectrum-toolbar.hosted *), .scope-step-key):is(:disabled, [aria-disabled='true']):not(.active, [data-active='true'], [aria-pressed='true'], [aria-checked='true']):hover,
 .desktop-control-face.standard-face .band-tab:is(:disabled, [aria-disabled='true']):not(.active, [data-active='true'], [aria-pressed='true'], [aria-checked='true']):hover {
   background: var(--btn-bg-idle);
-  color: var(--v2-text-dim);
+  color: var(--btn-disabled-text, var(--v2-text-dim));
 }
 
 /* Muted accent variant (momentary ops like COPY/SWAP).
