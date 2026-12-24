@@ -877,6 +877,15 @@ get_filter_width          = [0x1A, 0x03]
 
 # PTT / status. LIVE G7250 2026-11-09: 0x1C 0x00 read answered 00 (idle);
 # the PTT SET bytes are inherited from X6200, not probed (read-only audit).
+# Maker's facts, Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-9 /
+# page 9, checked by the maker over direct serial only; LAN and firmware
+# later than V1.0.1 are not verified (MOR-6459):
+#   - a 1C 00 read returns the actual TX/RX state, not the CI-V request;
+#     FB proves neither the start nor the end of a transmission.
+#   - the radio drops a CI-V PTT 10 s after the last supported command. Any
+#     supported command, reads included, restarts the 10 s, so our own polls
+#     keep a CI-V PTT alive.
+#   - 1C 00 00 clears the CI-V request only, not the mic PTT or a tune.
 ptt_on           = [0x1C, 0x00, 0x01]
 ptt_off          = [0x1C, 0x00, 0x00]
 get_transceiver_status = [0x1C, 0x00]
