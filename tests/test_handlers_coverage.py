@@ -1533,10 +1533,8 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
     assert queue2.items[-1].unit == "raw_255"
 
 
-@virtual_clock
-async def test_enqueue_set_rf_power_refused_without_daemon_set_listing(
-    clock: VirtualClock,
-) -> None:
+@pytest.mark.asyncio
+async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
     """``set_rf_power`` is refused at admission when the set level is unlisted.
 
     MOR-6177: the ``PowerControlCapable`` structural check passes for an
@@ -1550,7 +1548,15 @@ async def test_enqueue_set_rf_power_refused_without_daemon_set_listing(
     radio.supports_command = MagicMock(
         side_effect=lambda command, **kwargs: command != "set_rf_power"
     )
-    handler = _control_handler(radio=radio, server=SimpleNamespace(command_queue=queue))
+    # Built directly: ``_control_handler`` reads the real clock on its
+    # ``ptt`` branch, which the realtime guard counts against its callers.
+    handler = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue, command_state_store=StateStore()),
+    )
 
     with pytest.raises(ValueError, match="not supported"):
         await handler._enqueue_command("set_rf_power", {"level": 0.5})
