@@ -16,7 +16,7 @@
   import '../components-v2/controls/control-button.css';
   import { t } from '$lib/i18n';
   import { renderSlot } from './design-language-renderers';
-  import { createPttHold } from '../components-v2/wiring/managed-tx-gesture';
+  import { createPttHold, createUnkeyPress } from '../components-v2/wiring/managed-tx-gesture';
   import type { RadioViewModel } from './radio-view-model';
   import {
     RF_LABEL, RF_MARK, SESSION_LABEL, blockedLabel, faultMessage, keyBlockedReasons,
@@ -115,7 +115,12 @@
     press: beginHold, release: () => endHold(), abort: () => endHold({ automatic: true }),
   });
   const pttButton = pttHold.attach;
-  onDestroy(() => { alive = false; pttHold.destroy(); });
+  // MOR-5766: the stop leaves on the pointer's way down, not on
+  // the click — the element may be gone by release. The press rule lives in
+  // the one shared `createUnkeyPress`, next to `createPttHold`.
+  const unkeyPress = createUnkeyPress({ stop: () => onRequestUnkey() });
+  const unkeyButton = unkeyPress.attach;
+  onDestroy(() => { alive = false; pttHold.destroy(); unkeyPress.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
   let showTxState = $derived(
     tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
@@ -236,7 +241,7 @@
       type="button" class="rx-tx-unkey v2-control-button v2-control-button--pill" data-testid="rx-tx-unkey"
       data-surface="hardware"
       aria-label="Unkey transmitter"
-      onclick={onRequestUnkey}
+      use:unkeyButton
     >{standard ? 'UNKEY' : 'Unkey transmitter'}</button>
   </div>
 
