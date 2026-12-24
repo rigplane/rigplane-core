@@ -132,6 +132,16 @@ async def test_repeats_end_and_the_operators_transmission_is_not_cut(
             wait_response=False,
         )
         await await_until(lost.is_set, timeout=_GATE_TIMEOUT_S)
+        inner = stack.composition.authority._release_bound_spent_locked
+        calls: list[float] = []
+
+        def late(now: float) -> bool:  # the count starts one repeat late
+            calls.append(now)
+            return False if len(calls) == 1 else inner(now)
+
+        monkeypatch.setattr(
+            stack.composition.authority, "_release_bound_spent_locked", late
+        )
         await _unkey(client)
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
         await _wait_released(stack.composition)
