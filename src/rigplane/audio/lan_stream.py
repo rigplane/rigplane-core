@@ -988,7 +988,11 @@ class _RxPlayoutBuffer:
         width = self._sample_width or 1
         data = successor.packet.data
         rate = self._bytes_per_second // self._frame_bytes
-        frames = min(round(rate * 0.003), len(dropped), len(data)) // self._frame_bytes
+        frames = min(
+            round(rate * 0.003),
+            len(dropped) // self._frame_bytes,
+            len(data) // self._frame_bytes,
+        )
         if frames <= 0:
             return
         channels = self._frame_bytes // width
@@ -1003,11 +1007,9 @@ class _RxPlayoutBuffer:
                     head += round(old + (new - old) * weight).to_bytes(2, "little", signed=True)
                 else:
                     head.append(round(dropped[offset] + (data[offset] - dropped[offset]) * weight))
-        self._buffer[next_seq] = _RxDatagram(
-            replace(successor.packet, data=bytes(head) + data[len(head) :]),
-            successor.duration,
-            successor.opus_plc,
-            successor.reordered,
+        self._buffer[next_seq] = replace(
+            successor,
+            packet=replace(successor.packet, data=bytes(head) + data[len(head) :]),
         )
 
 
