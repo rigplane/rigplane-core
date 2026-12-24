@@ -13,7 +13,7 @@ export const TX_WAIT_NOTICES: Readonly<Record<TxWait, { text: string; code: stri
     text: 'Waiting for permission to use the microphone. Allow it in the window that asks, then you can transmit.',
     code: 'txAudioWaitingPermission',
   },
-  sound: { text: 'Waiting for the transmit sound to open…', code: 'txAudioWaitingSound' },
+  sound: { text: 'Waiting for the transmit sound…', code: 'txAudioWaitingSound' },
 };
 
 let txWait = $state<TxWait | null>(null);

@@ -44,6 +44,7 @@ vi.mock('$lib/runtime/frontend-runtime', () => ({
   runtime: {
     startTx: vi.fn(async () => null),
     stopTx: vi.fn(),
+    noteTxStartPending: vi.fn(),
   },
 }));
 
