@@ -24,7 +24,11 @@ from rigplane.commands._memory_layout import (
     record_built_from_reads,
     record_field_offset,
 )
-from rigplane.core.exceptions import CommandRejectedError, MemoryStoreRejectedError
+from rigplane.core.exceptions import (
+    CommandRejectedError,
+    ConnectionError,
+    MemoryStoreRejectedError,
+)
 from rigplane.commands._codec import bcd_encode_value
 from rigplane.core.types import bcd_encode
 from rigplane.profiles import get_radio_profile
