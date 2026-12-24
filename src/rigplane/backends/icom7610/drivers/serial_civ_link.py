@@ -523,6 +523,8 @@ class SerialCivLink:
                     raise
                 continue
             except asyncio.TimeoutError:
+                # The deadline cancels this coroutine through the awaited
+                # read_task, so read_task is finished here: cancelled, or done.
                 if read_task.cancelled():
                     if self._codec.expire_partial():
                         self._healthy = False
