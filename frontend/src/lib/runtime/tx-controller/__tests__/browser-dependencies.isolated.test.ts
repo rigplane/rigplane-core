@@ -261,6 +261,17 @@ describe('managed browser TX dependencies', () => {
     expect(signals.length).toBe(2);
   });
 
+  it('reports a failed stop through the txStopFailed toast code', () => {
+    const browser = createManagedBrowserDependencies();
+    browser.dependencies.onStopFailed?.();
+    expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+      'error',
+      'The command to stop transmitting did not go through. If the radio is still transmitting, try again or stop it on the radio.',
+      'txStopFailed',
+    );
+    browser.dispose();
+  });
+
   it('releases the authority signal subscription on dispose', () => {
     const browser = createManagedBrowserDependencies();
     browser.dependencies.onAuthorityChanged?.(() => {});

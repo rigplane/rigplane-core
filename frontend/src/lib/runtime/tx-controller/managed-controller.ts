@@ -18,6 +18,8 @@ export interface ManagedTxDependencies {
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
+  /** A stop the page asked for did not go through; the page shows one notice. */
+  onStopFailed?(): void;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
   /** Browser-only presentation clock; never a TX or transport authority. */
@@ -49,6 +51,7 @@ export class ManagedTxController {
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
+  #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
   #offAuthorityChanged: () => void;
@@ -175,22 +178,29 @@ export class ManagedTxController {
   }
 
   async #forceOff(options: { automatic?: boolean }): Promise<void> {
-    if (this.#hasOwnLatch() && !options.automatic) this.#latchStopUnconfirmed = true;
+    const automatic = options.automatic === true;
+    const ownTxActive = this.#flow !== 'idle' || this.#hasOwnLatch();
+    if (this.#hasOwnLatch() && !automatic) this.#latchStopUnconfirmed = true;
     const generation = ++this.#generation;
     const latch = this.#latchGeneration;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
+    let stopped = false;
     try {
-      if (await this.dependencies.submit('force_off') === 'accepted' && latch === this.#latchGeneration) {
-        this.#latchStopUnconfirmed = false;
+      if (await this.dependencies.submit('force_off') === 'accepted') {
+        stopped = true;
+        if (latch === this.#latchGeneration) this.#latchStopUnconfirmed = false;
       }
     }
     catch { this.dependencies.invalidate(); }
     finally {
-      if (!options.automatic) setTxError(false);
-      if (generation === this.#generation) this.#stopAudio({ automatic: options.automatic === true });
+      if (!automatic) setTxError(false);
+      if (generation === this.#generation) this.#stopAudio({ automatic });
       this.#publish();
+    }
+    if (!stopped && !this.#disposed && (!automatic || ownTxActive)) {
+      this.dependencies.onStopFailed?.();
     }
   }
 
@@ -217,6 +227,7 @@ export class ManagedTxController {
   }
 
   dispose(): void {
+    this.#disposed = true;
     ++this.#generation;
     this.#offAuthorityChanged();
     this.#offAudioDied();

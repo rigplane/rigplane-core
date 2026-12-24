@@ -174,6 +174,21 @@
     pointer-events: none;
   }
 
+  /* MOR-6352: only where the right-anchored stack can reach the
+     centred lamp/UNKEY/badge does it start below the lower edge the host
+     publishes as `--rp-global-tx-bottom` (absent when nothing is shown, so
+     the fallback keeps today's position). 800px is where a 360px toast at
+     right 16px starts overlapping the ~52px centred badge. Wide screens,
+     the lamp, UNKEY and the badge are untouched; UNKEY keeps its z-index lead. */
+  @media (max-width: 800px) {
+    .toast-container {
+      top: max(
+        calc(var(--rp-chrome-top, 0px) + var(--space-4)),
+        calc(var(--rp-global-tx-bottom, 0px) + 8px)
+      );
+    }
+  }
+
   .toast {
     /* button reset */
     appearance: none;

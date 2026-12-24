@@ -165,6 +165,9 @@ export function createManagedBrowserDependencies() {
       const toastCode = managedTxRefusalToastCode(code);
       emitLocalNotification('error', messageFromReasonCode(toastCode), toastCode);
     },
+    onStopFailed: () => {
+      emitLocalNotification('error', messageFromReasonCode('txStopFailed'), 'txStopFailed');
+    },
     setTot: setManagedTransmitTot,
     onPresentationTick,
     onAuthorityChanged: (handler) => disposed
