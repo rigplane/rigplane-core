@@ -1071,8 +1071,26 @@ class RigctldClientRadio:
         return self._transport.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        """Whether a safety-critical read went unanswered past the attempt limit.
+
+        MOR-6327: the shared serial-family marker the web health branch
+        reads — any critical path (frequency, mode) whose consecutive
+        unanswered tally reached ``_CRITICAL_READ_TIMEOUT_ATTEMPTS``
+        (transport timeouts or the daemon's own ``RPRT -5``/``-6``). The first
+        real answer on that path clears it.
+        """
+
+        from .observations import _CRITICAL_READ_TIMEOUT_ATTEMPTS
+
+        return any(
+            count >= _CRITICAL_READ_TIMEOUT_ATTEMPTS
+            for count in self._critical_read_timeouts.values()
+        )
+
+    @property
     def radio_ready(self) -> bool:
-        return self.connected
+        return self.connected and not self.serial_no_reply
 
     @property
     def radio_state(self) -> RadioState:
@@ -1748,6 +1766,15 @@ def _decode_frequency(lines: list[str]) -> int:
     if freq < 0:
         raise CommandError(
             f"External rigctld returned invalid negative frequency: {freq}."
+        )
+    # MOR-6327: a frequency of 0 Hz is no reading -- a SmartSDR radio
+    # with no open slice answers ``f`` with ``0``. It raises the
+    # transport's own unanswered-read timeout (never ``CommandError``),
+    # so it counts in the existing tally, is never written to state and
+    # is never published; the first real frequency clears the tally.
+    if freq == 0:
+        raise RadioTimeoutError(
+            "External rigctld returned frequency 0: the radio has no open slice."
         )
     return freq
 

@@ -47,6 +47,12 @@ _T = TypeVar("_T")
 #: this cross-reference.
 _CRITICAL_READ_TIMEOUT_ATTEMPTS = 3
 
+#: MOR-6327: ``RPRT`` codes that mean the radio never answered (``-5``:
+#: timeout waiting for the radio, what rigctld 4.7.2 answers for a silent
+#: serial FT-991; ``-6``: I/O error talking to it). They count as unanswered
+#: reads of the path in the existing tally; every other code is an answer.
+_UNANSWERED_RPRT_CODES = frozenset({-5, -6})
+
 __all__ = [
     "RigctldClientObservationAdapter",
     "build_external_rigctld_acquisition_profile",
@@ -563,7 +569,11 @@ class RigctldClientObservationAdapter:
         query rigctld never answered — counts toward that path's
         consecutive-unread tally (any answer resets it), so the 3rd
         unanswered read records the declared-command defect that ends
-        startup. A
+        startup. MOR-6327: the daemon's own silence report counts the
+        same way — ``RPRT -5``/``-6`` is the radio never answering, not
+        an answer — and so does a frequency of 0 Hz (a SmartSDR radio
+        with no open slice, raised as the same timeout by the
+        frequency decoder before anything is written or published). A
         ``RadioConnectionError`` never counts: link quality — the
         connection a timeout closes, or a plain drop such as rigctld
         restarting — reaches the backend as a transport error and must not
@@ -580,6 +590,9 @@ class RigctldClientObservationAdapter:
         try:
             value = await read()
         except RigctldCommandError as exc:
+            if exc.code in _UNANSWERED_RPRT_CODES:
+                self._count_unanswered_critical_reads(label, exc, path, command=command)
+                raise
             self._note_critical_read_answers(path)
             if isinstance(scheduler, AcquisitionScheduler) and startup_critical_path(
                 path
