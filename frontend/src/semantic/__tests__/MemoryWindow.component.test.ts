@@ -2369,6 +2369,16 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect((view.target.querySelector('[data-testid="mw-store-channel"]') as HTMLSelectElement).value).toBe('1');
   });
 
+  it('a reconnect drops a reason that was only true for the lost connection', async () => {
+    const message = 'Waiting for the radio to report the current frequency and mode.';
+    const view = await sentThen('store', {
+      onStore: async ({ group, channel }) => ({ ...notReady, group, channel, message }),
+    });
+    expect(view.notice()).toBe(message);
+    view.reconnect('epoch-2');
+    expect(view.notice()).toBeNull();
+  });
+
   it('a reconnect drops the notice of a Store that worked', async () => {
     const view = await sentThen('store', {});
     expect(view.notice()).toContain('Stored in');
