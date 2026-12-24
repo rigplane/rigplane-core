@@ -28,6 +28,7 @@ from ._memory_layout import (
 from .memory import (
     _DUPLEX_BY_NIBBLE,
     _TONE_MODE_BY_NIBBLE,
+    _check_record_frequency,
     _decode_record_mode,
     _encode_memory_address,
     _encode_record_dtcs,
@@ -39,7 +40,12 @@ from .memory import (
     parse_memory_layout_entry,
 )
 
-__all__ = ["edit_memory_record", "editable_memory_fields", "decode_memory_record"]
+__all__ = [
+    "check_record_fits",
+    "decode_memory_record",
+    "edit_memory_record",
+    "editable_memory_fields",
+]
 
 _DUPLEX_NIBBLE = {value: nibble for nibble, value in _DUPLEX_BY_NIBBLE.items()}
 _TONE_NIBBLE = {value: nibble for nibble, value in _TONE_MODE_BY_NIBBLE.items()}
@@ -89,6 +95,27 @@ def decode_memory_record(
     if memory.addressing == "channel":
         return parse_memory_layout_entry(data, memory, data_mode_count=data_mode_count)
     return parse_memory_entry(data, memory)
+
+
+def check_record_fits(
+    record: bytes,
+    memory: MemoryProfile,
+    group: int,
+    channel: int,
+    *,
+    data_mode_count: int,
+) -> None:
+    """Refuse a record that this slot cannot hold (``ValueError``).
+
+    A record copied to another slot of the same radio can break a rule of
+    the destination: on a band-addressed radio each group is one band.
+    """
+    entry = decode_memory_record(
+        record, memory, group, channel, data_mode_count=data_mode_count
+    )
+    for block in (entry, entry.tx_block):
+        if block is not None and block.frequency_hz is not None:
+            _check_record_frequency(block.frequency_hz, memory, None, group)
 
 
 def _edited_bytes(
