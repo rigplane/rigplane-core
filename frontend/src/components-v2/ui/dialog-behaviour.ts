@@ -12,7 +12,7 @@
 /** Default focusable selector for a dialog panel. */
 export const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
-  'textarea:not([disabled]), a[href], details > summary:first-of-type, ' +
+  'textarea:not([disabled]), a[href], summary, ' +
   '[tabindex]:not([tabindex="-1"])';
 
 /**
@@ -26,6 +26,9 @@ export const FOCUSABLE_SELECTOR =
  * `<details>` cannot take focus, its `summary` can.
  */
 function canTakeFocus(element: HTMLElement): boolean {
+  // Only the summary that opens a `<details>` is a control.
+  if (element.tagName === 'SUMMARY' && !element.hasAttribute('tabindex')
+    && element.parentElement?.querySelector(':scope > summary') !== element) return false;
   if (typeof element.checkVisibility === 'function') {
     return element.checkVisibility({ checkVisibilityCSS: true });
   }
