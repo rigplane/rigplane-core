@@ -5013,9 +5013,19 @@ class CivRuntime:
                     ]
                 )
             )
-            if cw_start or (
-                classify_raw_civ_frame_tx_family(civ_frame) is not False
-                and not is_exact_raw_dekey_frame(civ_frame)
+            tx_family = classify_raw_civ_frame_tx_family(civ_frame) is not False
+            frame = parse_civ_frame(civ_frame)
+            # MOR-6296: a setting sent while the link is down must not land on
+            # the session after it. Reads, stops and a power switch still wait.
+            setting = (
+                not tx_family
+                and frame.command not in (0x17, 0x18)
+                and not self._civ_expects_response(frame)
+            )
+            if (
+                cw_start
+                or setting
+                or (tx_family and not is_exact_raw_dekey_frame(civ_frame))
             ):
                 raise StaleBeforeWireError("CI-V transport unavailable before dispatch")
             try:

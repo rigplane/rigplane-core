@@ -1380,6 +1380,10 @@ class CommandQueue:
             )
         self._capture_connection_generation = None
 
+    def _current_connection_generation(self) -> object | None:
+        capture = self._capture_connection_generation
+        return None if capture is None else capture()
+
     def capture_connection_generation(self) -> object:
         """Capture one required dispatch identity for a managed enqueue."""
         capture = self._capture_connection_generation
@@ -1425,6 +1429,10 @@ class CommandQueue:
         connection_generation: object | None = None,
     ) -> None:
         controller_ticket = self._controller_ticket(cmd)
+        if controller_ticket is not None and connection_generation is None:
+            # MOR-6296: the ticket outlives a reconnect attempt; the link the
+            # command was meant for does not.
+            connection_generation = self._current_connection_generation()
         entry = CommandQueueEntry(
             cmd,
             command_id=command_id,
@@ -1494,6 +1502,10 @@ class CommandQueue:
         positive_tx_submission: asyncio.Task[Any] | None = None,
     ) -> CommandQueueEntry:
         controller_ticket = self._controller_ticket(cmd)
+        if controller_ticket is not None and connection_generation is None:
+            # MOR-6296: the ticket outlives a reconnect attempt; the link the
+            # command was meant for does not.
+            connection_generation = self._current_connection_generation()
         entry = CommandQueueEntry(
             cmd,
             future=future,

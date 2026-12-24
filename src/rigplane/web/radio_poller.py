@@ -571,9 +571,7 @@ class RadioPoller:
         # reads then use the wider answer window. Cleared when it closes.
         self._startup_gate_open = False
         self._queue = queue
-        self._connection_generation_capture: Callable[[], int | None] = lambda: getattr(
-            self._radio, "_civ_epoch", None
-        )
+        self._connection_generation_capture = self._current_connection_generation
         self._connection_generation_bound = False
         self._bind_connection_generation()
         self._on_state_event = on_state_event
@@ -847,7 +845,7 @@ class RadioPoller:
                 entry,
                 now=self._clock(),
                 provider_generation=self._provider_generation(),
-                connection_generation=getattr(self._radio, "_civ_epoch", None),
+                connection_generation=self._current_connection_generation(),
                 session_is_live=self._queue.session_is_live,
                 require_connection_generation=(
                     self._managed_tx_authority is not None
@@ -995,6 +993,18 @@ class RadioPoller:
             self._run(), name="radio-poller"
         )
         logger.info("radio-poller: started")
+
+    def _current_connection_generation(self) -> object | None:
+        """The CI-V session a command is meant for; a lost link is never one.
+
+        A serial reopen counts the session before the radio answers, so what
+        is admitted until then must not match the session it becomes
+        (MOR-6296).
+        """
+        epoch = getattr(self._radio, "_civ_epoch", None)
+        if epoch is not None and getattr(self._radio, "connected", None) is False:
+            return ("link down", epoch)
+        return epoch
 
     def _bind_connection_generation(self) -> None:
         if self._connection_generation_bound:

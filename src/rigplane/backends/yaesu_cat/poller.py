@@ -114,7 +114,7 @@ class YaesuCatPoller:
         self._callback = callback
         self._observation_callback = observation_callback
         self._command_queue = command_queue
-        self._connection_generation_capture = self._current_tx_target_generation
+        self._connection_generation_capture = self._current_connection_generation
         self._connection_generation_bound = False
         self._bind_connection_generation()
         self._managed_tx_authority: ManagedWriteAdmission | None = None
@@ -264,6 +264,18 @@ class YaesuCatPoller:
             )
             self._connection_generation_bound = False
         logger.info("YaesuCatPoller: stopped")
+
+    def _current_connection_generation(self) -> object:
+        """The CAT link a command is meant for; a lost link is never one.
+
+        A reconnect counts the link before the port opens, so what is admitted
+        until then must not match the link it becomes (MOR-6296).
+        """
+        generation = self._current_tx_target_generation()
+        transport = getattr(self._radio, "_transport", None)
+        if getattr(transport, "connected", None) is False:
+            return ("link down", generation)
+        return generation
 
     def _bind_connection_generation(self) -> None:
         if self._command_queue is None or self._connection_generation_bound:
@@ -961,7 +973,7 @@ class YaesuCatPoller:
                 entry,
                 now=time.monotonic(),
                 provider_generation=self._captured_provider_generation(),
-                connection_generation=self._current_tx_target_generation(),
+                connection_generation=self._current_connection_generation(),
                 session_is_live=self._command_queue.session_is_live,
                 require_connection_generation=(
                     self._managed_tx_authority is not None
