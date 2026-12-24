@@ -90,6 +90,12 @@
      * the new one.
      */
     radioKey?: string | null;
+    /**
+     * MOR-6318: the tuning source Core itself commanded last
+     * (`state.lastCommandedSource`). `vfo` means a refused Store is not
+     * proven to come from memory mode, so the notice does not claim it.
+     */
+    lastCommandedSource?: string | null;
     onClose: () => void;
   }
 </script>
@@ -101,9 +107,11 @@
   import UiDialog from '../components-v2/ui/UiDialog.svelte';
   import UiSelect, { type UiSelectOption } from '../components-v2/ui/UiSelect.svelte';
   import UiTextField from '../components-v2/ui/UiTextField.svelte';
+  import { claimCommandFailure } from '$lib/stores/command-failure-claim';
   import { fieldClaimsEscape } from '../components-v2/ui/dialog-behaviour';
   import {
     loadMemoryChannels,
+    MEMORY_STORAGE_KEY,
     persistMemoryChannels,
     type MemoryEntry,
   } from './memory-channels';
@@ -126,7 +134,7 @@
   } from './memory-window-model';
   import { slotStatus } from './memory-list-format';
 
-  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, onClose }: MemoryWindowProps = $props();
+  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, lastCommandedSource = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
   let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
@@ -187,8 +195,11 @@
   // wiring's `vfo` prop follows the active receiver, not the tuning source).
   // The name dialog serves both save (a new channel) and rename (an existing
   // one); the deleted channel waits in the footer for one click to take back.
-  type NameDialog = { kind: 'save' } | { kind: 'rename'; channel: number };
+  // `entry` is the channel as the operator saw it when Rename was pressed.
+  type NameDialog = { kind: 'save' } | { kind: 'rename'; channel: number; entry: MemoryEntry };
   let nameDialog = $state<NameDialog | null>(null);
+  /** Why the name dialog's Save did not go through; the dialog stays open. */
+  let nameError = $state<string | null>(null);
   let nameDraft = $state('');
   let lastDeleted = $state<{ channel: number; entry: MemoryEntry } | null>(null);
 
@@ -209,12 +220,41 @@
   function openSaveDialog(): void {
     if (!canSave || vfo === null) return;
     nameDraft = '';
+    nameError = null;
     nameDialog = { kind: 'save' };
   }
 
   function openRenameDialog(row: MemoryRow): void {
+    const entry = localChannels.get(row.channel);
+    if (entry === undefined) return;
     nameDraft = row.name;
-    nameDialog = { kind: 'rename', channel: row.channel };
+    nameError = null;
+    nameDialog = { kind: 'rename', channel: row.channel, entry };
+  }
+
+  // MOR-6318: another tab changed the shared list — show it as it is now, so
+  // the rows, the free number and the Save button never act on an old copy.
+  function handleStorage(event: StorageEvent): void {
+    if (event.key === MEMORY_STORAGE_KEY || event.key === null) localChannels = loadMemoryChannels();
+  }
+
+  /** Saves the list; false (and the shown list unchanged) when the browser refused. */
+  function saveLocal(next: Map<number, MemoryEntry>): boolean {
+    if (!persistMemoryChannels(next)) return false;
+    localChannels = next;
+    writeNotice = null;
+    return true;
+  }
+
+  /** The freshly loaded channel is still the one the operator was shown. */
+  function sameEntry(shown: MemoryEntry | undefined, fresh: MemoryEntry | undefined): boolean {
+    return shown !== undefined && fresh !== undefined && shown.freq === fresh.freq
+      && shown.mode === fresh.mode && shown.name === fresh.name;
+  }
+
+  function reportLocalChanged(fresh: Map<number, MemoryEntry>): void {
+    localChannels = fresh;
+    writeNotice = t('core.memory.window.localChanged');
   }
 
   function closeNameDialog(): void {
@@ -233,22 +273,34 @@
       if (!canSave || vfo === null) return;
       const next = loadMemoryChannels();
       const channel = lowestFreeChannel(next);
-      if (channel === null) return;
+      if (channel === null) {
+        nameError = t('core.memory.window.saveDisabledFull');
+        return;
+      }
       // An unnamed channel is named by its frequency — never stored blank.
       next.set(channel, {
         freq: vfo.frequencyHz,
         mode: vfo.mode,
         name: name || formatFrequencyText(vfo.frequencyHz),
       });
-      persistMemoryChannels(next);
-      localChannels = next;
+      if (!saveLocal(next)) {
+        nameError = t('core.memory.window.localSaveFailed');
+        return;
+      }
     } else {
+      if (name === '') return;
       const next = loadMemoryChannels();
       const entry = next.get(dialog.channel);
-      if (entry === undefined || name === '') return;
+      if (entry === undefined || !sameEntry(dialog.entry, entry)) {
+        nameDialog = null;
+        reportLocalChanged(next);
+        return;
+      }
       next.set(dialog.channel, { ...entry, name });
-      persistMemoryChannels(next);
-      localChannels = next;
+      if (!saveLocal(next)) {
+        nameError = t('core.memory.window.localSaveFailed');
+        return;
+      }
     }
     nameDialog = null;
   }
@@ -257,10 +309,15 @@
     // Fresh load, same reason as confirmNameDialog (MOR-6204).
     const next = loadMemoryChannels();
     const entry = next.get(row.channel);
-    if (entry === undefined) return;
+    if (entry === undefined || !sameEntry(localChannels.get(row.channel), entry)) {
+      reportLocalChanged(next);
+      return;
+    }
     next.delete(row.channel);
-    persistMemoryChannels(next);
-    localChannels = next;
+    if (!saveLocal(next)) {
+      writeNotice = t('core.memory.window.localSaveFailed');
+      return;
+    }
     // No confirmation window — one click in the footer takes it back. A new
     // delete replaces the previous undo (only the last one is offered).
     lastDeleted = { channel: row.channel, entry };
@@ -273,10 +330,15 @@
     const next = loadMemoryChannels();
     // The old number wins; a channel saved since took it → the first gap.
     const channel = next.has(deleted.channel) ? lowestFreeChannel(next) : deleted.channel;
-    if (channel === null) return;
+    if (channel === null) {
+      writeNotice = t('core.memory.window.saveDisabledFull');
+      return;
+    }
     next.set(channel, deleted.entry);
-    persistMemoryChannels(next);
-    localChannels = next;
+    if (!saveLocal(next)) {
+      writeNotice = t('core.memory.window.localSaveFailed');
+      return;
+    }
     lastDeleted = null;
   }
 
@@ -306,7 +368,10 @@
     }
     mountRefreshPending = false;
   });
-  onDestroy(() => radio?.book.pause());
+  onDestroy(() => {
+    radio?.book.pause();
+    releaseFailureClaim?.();
+  });
 
   let radioRows = $derived(
     radio?.readable
@@ -387,8 +452,17 @@
       || (radio !== null && radioDisabledReason === undefined && (book === undefined || book.status !== 'ready' || book.recall)),
   );
 
+  // MOR-6318: on a band-addressed radio (IC-9700) the groups ARE its bands.
+  let groupsAreBands = $derived(place === 'radio' && radio?.book.addressing === 'band_channel');
+  let groupHeading = $derived(
+    groupsAreBands ? t('core.memory.window.column.band') : t('core.memory.window.column.group'),
+  );
+  let groupsHeading = $derived(groupsAreBands ? t('core.memory.window.bands') : t('core.memory.window.groups'));
+
   function groupLabel(group: number): string {
-    return t('core.memory.window.groupLabel', { number: group });
+    return groupsAreBands
+      ? t('core.memory.window.bandLabel', { number: group })
+      : t('core.memory.window.groupLabel', { number: group });
   }
 
   function switchPlace(next: Place): void {
@@ -718,7 +792,7 @@
       channel: dialog.channel,
       frequencyHz: dialog.snapshot.frequencyHz,
       mode: dialog.snapshot.mode,
-    }), slot, 'store');
+    }), slot, 'store', dialog);
   }
 
   function openClearRow(row: MemoryRow): void {
@@ -766,22 +840,91 @@
     const slot = slotLabel(dialog.group, dialog.channel);
     clearDialog = null;
     writeNotice = t('core.memory.window.writeWorkingClear', { slot });
-    await showWriteResult(send({ group: dialog.group, channel: dialog.channel }), slot, 'clear');
+    await showWriteResult(send({ group: dialog.group, channel: dialog.channel }), slot, 'clear', dialog);
   }
+
+  /**
+   * MOR-6318: while this window waits for its own write it shows the
+   * failure itself, so the general error notice stays away. A closed window
+   * (or a newer write) gives the claim back and the general notice appears.
+   */
+  let releaseFailureClaim: (() => void) | null = null;
 
   async function showWriteResult(
     pending: Promise<RadioMemoryResult>, slot: string, action: 'store' | 'clear',
+    target: { group: number | null; channel: number },
   ): Promise<void> {
+    const { group, channel } = target;
+    const command = action === 'store' ? 'memory_write' : 'memory_clear';
+    // Once this window has said "no answer in time", only the server's own
+    // timeout says nothing new; a definite refusal must still be seen.
+    let timedOut = false;
+    releaseFailureClaim?.();
+    const release = claimCommandFailure((failure) =>
+      failure.name === command && failure.params.channel === channel
+        && (failure.params.group ?? null) === group
+        && (!timedOut || failure.code === 'command_timeout'));
+    releaseFailureClaim = release;
     const sequence = ++writeSequence;
     const key = radioKey;
     const identity = radioIdentity;
     const current = () => sequence === writeSequence && key === radioKey && identity === radioIdentity;
-    const result = await pending;
-    if (!current()) return;
-    applyWriteResult(result, slot, action);
-    if (result.confirmation) {
-      const confirmed = await result.confirmation;
-      if (confirmed && current()) applyWriteResult(confirmed, slot, action);
+    try {
+      const result = await pending;
+      timedOut = result.outcome === 'timed-out';
+      if (!current()) return;
+      applyWriteResult(result, slot, action);
+      if (result.confirmation) {
+        const confirmed = await result.confirmation;
+        if (confirmed && current()) applyWriteResult(confirmed, slot, action);
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** The refusals the command layer already words from the catalogue. */
+  const LOCAL_REFUSALS = [
+    'core.memory.window.connectionLost',
+    'core.memory.window.receiverUnknown',
+    'core.memory.window.storeReadingUnknown',
+    'core.memory.window.writeStale',
+  ] as const;
+
+  /**
+   * MOR-6318: a refusal in the user's language. The server's and the
+   * transport's own text is English and technical: it goes to the log, the
+   * window words the stable error code.
+   */
+  function refusalText(result: RadioMemoryResult, slot: string, action: 'store' | 'clear'): string {
+    const { errorCode, message } = result;
+    if (errorCode === undefined && LOCAL_REFUSALS.some((key) => t(key) === message)) return message!;
+    console.warn(`[memory] ${action} ${slot} refused (${errorCode ?? 'no code'}): ${message ?? ''}`);
+    switch (errorCode) {
+      case 'memory_store_refused_restored':
+      case 'memory_store_refused':
+      case 'memory_store_refused_left_on_target': {
+        // Memory mode is the measured cause, but not after Core itself
+        // switched the radio to the VFO.
+        const refused = lastCommandedSource === 'vfo'
+          ? t('core.memory.window.storeRefused') : t('core.memory.window.storeRefusedMemoryMode');
+        return errorCode === 'memory_store_refused_left_on_target'
+          ? `${refused} ${t('core.memory.window.storeLeftOnTarget', { slot })}` : refused;
+      }
+      case 'radio_nak':
+        return action === 'store'
+          ? t('core.memory.window.storeRefused') : t('core.memory.window.clearRefused', { slot });
+      case 'unsupported_command':
+      case 'memory_write_unverified':
+        return t('core.memory.window.writeUnsupported');
+      case undefined:
+        return t('core.memory.window.writeNotReady', { slot });
+      default: {
+        if (action === 'clear') return t('core.memory.window.clearFailed', { slot });
+        const failed = t('core.memory.window.storeFailed', { slot });
+        // A band-addressed radio stores only into the band it is on.
+        return groupsAreBands ? `${failed} ${t('core.memory.window.storeOtherBand')}` : failed;
+      }
     }
   }
 
@@ -815,17 +958,7 @@
       case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
       case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
       case 'refused':
-        if (
-          action === 'store' &&
-          (result.errorCode === 'memory_store_refused_restored' ||
-            result.errorCode === 'memory_store_refused')
-        ) {
-          writeNotice = t('core.memory.window.storeRefusedMemoryMode');
-        } else if (action === 'store' && result.errorCode === 'memory_store_refused_left_on_target') {
-          writeNotice = `${t('core.memory.window.storeRefusedMemoryMode')} ${t('core.memory.window.storeLeftOnTarget', { slot })}`;
-        } else {
-          writeNotice = result.message ?? t('core.memory.window.writeFailed');
-        }
+        writeNotice = refusalText(result, slot, action);
         break;
       case 'timed-out':
         writeNotice = t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot });
@@ -966,7 +1099,7 @@
   const SORT_ARROWS: Record<string, string> = { up: '↑', down: '↓' };
   let sortOptions = $derived<UiSelectOption[]>(
     columns.flatMap((column) => {
-      const label = t(`core.memory.window.column.${column}`);
+      const label = column === 'group' ? groupHeading : t(`core.memory.window.column.${column}`);
       return [
         { value: `+${column}`, label: `${label} ${SORT_ARROWS.up}` },
         { value: `-${column}`, label: `${label} ${SORT_ARROWS.down}` },
@@ -980,6 +1113,8 @@
     sort = value.slice(1) as MemoryColumnId;
   }
 </script>
+
+<svelte:window onstorage={handleStorage} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
 <section
@@ -1076,7 +1211,7 @@
   {#if !numberGrid && hasGroups}
     <div class="mw-filters">
       <UiSelect
-        ariaLabel={t('core.memory.window.column.group')}
+        ariaLabel={groupHeading}
         options={groupOptions}
         value={groupFilter === 'all' ? 'all' : String(groupFilter)}
         onchange={handleGroupSelect}
@@ -1096,7 +1231,8 @@
 
   {#if writeNotice !== null}
     <!-- MOR-6205: the last Store/Clear's plain-words outcome — working,
-         then the read-back verdict. Never silence, success or failure. -->
+         then the read-back verdict. Never silence, success or failure. The
+         local list's failed changes are said here too (MOR-6318). -->
     <p class="mw-write-notice" role="status" data-testid="mw-write-notice">{writeNotice}</p>
   {/if}
 
@@ -1111,27 +1247,27 @@
   {:else}
     <div class="mw-layout">
       {#if hasGroups || place === 'radio'}
-        <nav class="mw-rail" aria-label={t('core.memory.window.groups')}>
+        <nav class="mw-rail" aria-label={groupsHeading}>
           <button
             type="button"
             class="ui-focus-ring"
             class:is-chosen={groupFilter === 'all'}
             data-testid="mw-group-all"
-            title={t('core.memory.window.showAllTooltip')}
+            title={groupsAreBands ? t('core.memory.window.showAllBandsTooltip') : t('core.memory.window.showAllTooltip')}
             onclick={() => handleGroupSelect('all')}
           >
             {t('core.memory.window.allChannels')}
             <small>{storedTotal}</small>
           </button>
           {#if groupList.length > 0}
-            <h2>{t('core.memory.window.groups')}</h2>
+            <h2>{groupsHeading}</h2>
             {#each groupList as group (group)}
               <button
                 type="button"
                 class="ui-focus-ring"
                 class:is-chosen={groupFilter === group}
                 data-testid="mw-group-{group}"
-                title={t('core.memory.window.showGroupTooltip', { number: group })}
+                title={groupsAreBands ? t('core.memory.window.showBandTooltip', { number: group }) : t('core.memory.window.showGroupTooltip', { number: group })}
                 onclick={() => handleGroupSelect(String(group))}
               >
                 {groupLabel(group)}
@@ -1202,6 +1338,7 @@
               {dir}
               {rxKey}
               {groupLabel}
+              {groupHeading}
               onSort={handleSort}
               onTune={tune}
               tuneDisabledReason={place === 'radio' ? radioDisabledReason : undefined}
@@ -1303,6 +1440,9 @@
         clearable
         label={t('core.memory.window.column.name')}
       />
+      {#if nameError !== null}
+        <p class="mw-ask" role="alert" data-testid="mw-name-error">{nameError}</p>
+      {/if}
     </div>
   {/snippet}
   {#snippet footer()}
@@ -1344,7 +1484,7 @@
         <div class="mw-pick">
           {#if storeDialog.group !== null && storeGroupOptions.length > 1}
             <UiSelect
-              label={t('core.memory.window.column.group')}
+              label={groupHeading}
               options={storeGroupOptions}
               value={String(storeDialog.group)}
               testid="mw-store-group"

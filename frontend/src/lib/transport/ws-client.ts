@@ -11,6 +11,7 @@ import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metada
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
 import { setCommandNotSentSink } from '../stores/command-not-sent';
+import { isCommandFailureClaimed } from '../stores/command-failure-claim';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
 import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from './controller-client';
@@ -457,15 +458,16 @@ export class WsChannel {
             this._emitCommandLifecycle(raw, socketEpoch);
             return;
           }
-          const memoryWindowError = raw.error === 'command_timeout'
-            || raw.error === 'memory_store_refused_restored'
-            || raw.error === 'memory_store_refused_left_on_target'
-            || raw.error === 'memory_store_refused';
-          const tracked = typeof raw.id === 'string' && memoryWindowError
+          // Asked before the result is emitted: that drops the tracked command.
+          const failed = raw.ok === false || raw.type === 'error' || raw.status === 'error';
+          const tracked = failed && typeof raw.id === 'string'
             ? this.trackedNonPttCommands.get(raw.id) : undefined;
-          const handledByMemoryWindow = tracked?.eventEpoch === socketEpoch
-            && (tracked.command.name === 'memory_write' || tracked.command.name === 'memory_clear')
-            && typeof tracked.command.params.channel === 'number';
+          const claimed = tracked !== undefined && tracked.eventEpoch === socketEpoch
+            && isCommandFailureClaimed({
+              name: tracked.command.name,
+              params: tracked.command.params ?? {},
+              code: typeof raw.error === 'string' ? raw.error : undefined,
+            });
           this._emitCommandResult(raw, socketEpoch);
           const refusalCode = typeof raw.code === 'string' ? raw.code : null;
           const refusalToast = refusalCode === null ? null : managedTxRefusalToastCode(refusalCode);
@@ -473,6 +475,14 @@ export class WsChannel {
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);
           if (refusalCode !== null && (raw.ok === false || raw.type === 'error' || raw.status === 'error')) {
             console.warn('[tx] Managed transmit refused:', refusalCode);
+          }
+          if (claimed) {
+            // The claiming surface shows the outcome; the raw text stays in the log.
+            console.warn(`[ws] command ${raw.id} failed (${raw.error ?? 'no code'}): ${raw.message ?? ''}`);
+            if (raw['status'] !== 'error') {
+              this.messageHandlers.forEach((h) => h(raw as unknown as WsIncoming));
+            }
+            return;
           }
           // Handle status-based error responses ({"status":"error", ...})
           if (raw['status'] === 'error') {
@@ -489,7 +499,6 @@ export class WsChannel {
             if (refusalMessage !== null) this.emitLocalNotification('error', refusalMessage, refusalToast!);
           } else if (msg.type === 'response') {
             if (msg.ok === false) {
-              if (handledByMemoryWindow) return;
               const errorMsg = refusalMessage ?? (msg.message || msg.error || 'Command failed');
               console.error(`[ws] command ${msg.id} failed (${msg.error ?? "command_failed"}): ${errorMsg}`);
               for (const h of this.messageHandlers) {
