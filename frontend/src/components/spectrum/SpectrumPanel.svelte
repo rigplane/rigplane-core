@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { heldScopeFacts } from '$lib/stores/scope-hold.svelte';
   import { onDestroy, untrack, type Snippet } from 'svelte';
@@ -2203,7 +2204,7 @@
     {:else if scopeStatusOverlay === 'hidden'}
       <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
         <span>{scopeHiddenMessage}</span>
-        <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
+        <button type="button" data-testid="scope-turn-on" title={controlTooltip('scopeTurnOn')} onpointerdown={(event) => event.stopPropagation()}
           onclick={() => runtime.scope.requestPanoramaEnable()}>{t(
             scopeHiddenCause === 'scope_paused' ? 'core.overlay.scopeResume' : 'core.overlay.scopeTurnOn',
           )}</button>
@@ -2348,6 +2349,7 @@
     role="separator"
     data-owns-arrows="vertical"
     aria-label="Resize spectrum and waterfall"
+    title={controlTooltip('scopeSplit')}
     aria-orientation="horizontal"
     aria-valuemin={Math.round(splitBounds.min * 100)}
     aria-valuemax={Math.round(splitBounds.max * 100)}

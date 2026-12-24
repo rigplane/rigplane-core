@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import { ValueControl } from '../controls/value-control';
@@ -120,13 +121,13 @@
     <div class="panel-body" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }}>
       {#if hasRit}
         <div class="row">
-          <HardwareButton indicator="dot" active={ritActive} pressed={ritKnown ? ritActive : undefined} disabled={!ritKnown} color="cyan" onclick={onRitToggle} shortcutHint={ritShortcut} title={ritShortcut}>RIT</HardwareButton>
+          <HardwareButton indicator="dot" active={ritActive} pressed={ritKnown ? ritActive : undefined} disabled={!ritKnown} color="cyan" onclick={onRitToggle} shortcutHint={ritShortcut} title={controlTooltip('ritToggle', null, ritShortcut)}>RIT</HardwareButton>
           <span class="offset" class:active={ritActive}>{formatOffsetDisplay(ritOffset)}</span>
         </div>
       {/if}
       {#if hasXit}
         <div class="row">
-          <HardwareButton indicator="dot" active={xitActive} pressed={xitKnown ? xitActive : undefined} disabled={!xitKnown} color="orange" onclick={onXitToggle} shortcutHint={xitShortcut} title={xitShortcut}>XIT</HardwareButton>
+          <HardwareButton indicator="dot" active={xitActive} pressed={xitKnown ? xitActive : undefined} disabled={!xitKnown} color="orange" onclick={onXitToggle} shortcutHint={xitShortcut} title={controlTooltip('xitToggle', null, xitShortcut)}>XIT</HardwareButton>
           <span class="offset" class:active={xitActive}>{formatOffsetDisplay(xitOffset)}</span>
         </div>
       {/if}
@@ -135,6 +136,7 @@
           {...feedbackIntegratedRange}
           binding={offsetBinding}
           label="Offset"
+          title={controlTooltip('ritXitOffset')}
           unit="kHz"
           displayFn={formatOffsetDisplay}
           renderer="bipolar"
@@ -144,7 +146,7 @@
       {/if}
       <div class="clear-row">
         <!-- action-button: momentary command, no sustained state -->
-        <HardwarePlainButton onclick={onClear} title={clearShortcut} shortcutHint={clearShortcut}>CLEAR</HardwarePlainButton>
+        <HardwarePlainButton onclick={onClear} title={controlTooltip('ritXitClear', null, clearShortcut)} shortcutHint={clearShortcut}>CLEAR</HardwarePlainButton>
       </div>
     </div>
 {/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { flushSync, onDestroy, onMount, setContext, tick, untrack, type Snippet } from 'svelte';
   import '../theme/index';
@@ -608,7 +609,7 @@
       <div class="standard-tx-compound" data-field="vox">
         <div class="standard-tx-seat">{@render finite.vox()}</div>
         {#if available.voxGain || available.antiVoxGain || available.voxDelay}
-          <button type="button" class="standard-tx-settings-trigger" aria-label="VOX settings"
+          <button type="button" class="standard-tx-settings-trigger" aria-label="VOX settings" title={controlTooltip('voxSettings')}
             aria-haspopup="dialog" aria-expanded={txSettingsOpen === 'vox'}
             aria-controls="standard-tx-settings" onclick={(event) => toggleTxSettings('vox', event)}>▾</button>
         {/if}
@@ -616,7 +617,7 @@
       <div class="standard-tx-compound" data-field="compressor">
         <div class="standard-tx-seat">{@render finite.compressor()}</div>
         {#if available.compressorLevel}
-          <button type="button" class="standard-tx-settings-trigger" aria-label="COMP settings"
+          <button type="button" class="standard-tx-settings-trigger" aria-label="COMP settings" title={controlTooltip('compressorSettings')}
             aria-haspopup="dialog" aria-expanded={txSettingsOpen === 'compressor'}
             aria-controls="standard-tx-settings" onclick={(event) => toggleTxSettings('compressor', event)}>▾</button>
         {/if}
@@ -624,18 +625,18 @@
       <div class="standard-tx-compound" data-field="monitor">
         <div class="standard-tx-seat">{@render finite.monitor()}</div>
         {#if available.monitorLevel}
-          <button type="button" class="standard-tx-settings-trigger" aria-label="MON settings"
+          <button type="button" class="standard-tx-settings-trigger" aria-label="MON settings" title={controlTooltip('monitorSettings')}
             aria-haspopup="dialog" aria-expanded={txSettingsOpen === 'monitor'}
             aria-controls="standard-tx-settings" onclick={(event) => toggleTxSettings('monitor', event)}>▾</button>
         {/if}
       </div>
       {#if available.rfPower || available.driveGain}
-        <button type="button" class="standard-tx-disclosure" aria-label="RF POWER settings"
+        <button type="button" class="standard-tx-disclosure" aria-label="RF POWER settings" title={controlTooltip('rfPowerSettings')}
           aria-haspopup="dialog" aria-expanded={txSettingsOpen === 'rfPower'}
           aria-controls="standard-tx-settings" onclick={(event) => toggleTxSettings('rfPower', event)}>RF POWER ▾</button>
       {/if}
       {#if available.micGain}
-        <button type="button" class="standard-tx-disclosure" aria-label="MIC GAIN settings"
+        <button type="button" class="standard-tx-disclosure" aria-label="MIC GAIN settings" title={controlTooltip('micGainSettings')}
           aria-haspopup="dialog" aria-expanded={txSettingsOpen === 'micGain'}
           aria-controls="standard-tx-settings" onclick={(event) => toggleTxSettings('micGain', event)}>MIC GAIN ▾</button>
       {/if}

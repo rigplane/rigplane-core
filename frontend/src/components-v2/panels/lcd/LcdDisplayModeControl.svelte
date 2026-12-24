@@ -9,6 +9,7 @@
   `.lcd-frame` in LcdLayout.
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import {
     LCD_DISPLAY_MODES,
     getLcdDisplayMode,
@@ -43,6 +44,7 @@
       role="radio"
       aria-checked={mode === m}
       aria-label="Display mode {labelFor(m)}"
+      title={controlTooltip('lcdEffect')}
       onclick={() => selectMode(m)}
     >{labelFor(m)}</button>
   {/each}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { HardwareButton } from '$lib/Button';
   import { deriveAntennaProps, getAntennaHandlers } from '$lib/runtime/adapters/panel-adapters';
@@ -30,6 +31,7 @@
           disabled={!txKnown}
           indicator="edge-left"
           color="cyan"
+          title={controlTooltip('txAntenna')}
           onclick={onSelectAnt1}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txAntenna.id }}
         >
@@ -41,6 +43,7 @@
           disabled={!txKnown}
           indicator="edge-left"
           color="cyan"
+          title={controlTooltip('txAntenna')}
           onclick={onSelectAnt2}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txAntenna.id }}
         >
@@ -59,6 +62,7 @@
             disabled={!rxKnown}
             indicator="edge-left"
             color="green"
+            title={controlTooltip('rxAntenna')}
             onclick={onToggleRxAnt}
           >
             RX ANT

@@ -149,6 +149,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { t } from '$lib/i18n';
   import { bindChoiceInstrument } from '../primitives/control-instruments/control-instrument-behavior';
@@ -326,7 +327,7 @@
       {/if}
       {#if dsp.agcTimeConstant.availability.structural}
         <div class="dsp-agc-time" data-expanded={settingsPanel === 'agc'}>
-          <HardwareButton indicator="edge-left" color="gray" title="AGC Time — click for settings"
+          <HardwareButton indicator="edge-left" color="gray" title={controlTooltip('agcTime')}
             disabled={!usable(dsp.agcTimeConstant)}
             ariaLabel="AGC time settings" ariaExpanded={settingsPanel === 'agc'}
             ariaControls="dsp-agc-settings"

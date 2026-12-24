@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip, type ControlTooltipName } from '$lib/i18n/control-tooltip';
   import { onDestroy, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import type { ScalarAppearance } from '../../component-kit-api/src/index';
@@ -44,6 +45,10 @@
   const pendingId = $props.id();
   let dsp = $derived(view?.dsp);
 
+  const TOOLTIPS = {
+    nbLevel: 'nbLevel', nbDepth: 'nbDepth', nbWidth: 'nbWidth', nrLevel: 'nrLevel',
+    notchFreq: 'notchPosition', manualNotchWidth: 'notchWidth', agcTimeConstant: 'agcTimeLevel',
+  } as const satisfies Record<DspScalarField, ControlTooltipName>;
   const LABELS = {
     nbLevel: 'NB level', nbDepth: 'NB depth', nbWidth: 'NB width', nrLevel: 'NR level',
     notchFreq: 'Notch position', manualNotchWidth: 'Notch width', agcTimeConstant: 'AGC time',
@@ -227,7 +232,7 @@
       aria-describedby={pendingNotchWidth !== null ? widthPendingId : undefined}
       data-feedback-control={current.scope.control} data-feedback-receiver={current.scope.receiver}
       data-disabled-reason={reason === undefined ? undefined : 'field-not-observed'}
-      aria-busy={current.busy} title={reason}>
+      aria-busy={current.busy} title={controlTooltip('notchWidth', reason)}>
       <span class="dsp-scalar-name" class:sr-only={explicit}
         aria-hidden={explicit ? 'true' : undefined}>{label}</span>
       {#each notchWidthChoices ?? [] as choice (choice.value)}
@@ -238,7 +243,7 @@
             ? undefined : widthChoiceBehavior.isSelected(choice.value)}
           data-pending={pendingNotchWidth === choice.value}
           disabled={!widthChoiceBehavior.available}
-          title={reason}
+          title={controlTooltip('notchWidth', reason)}
           onclick={() => widthChoiceBehavior.invoke(choice.value)}>{choice.label}</button>
       {/each}
       {#if pendingNotchWidth !== null}<span id={widthPendingId} class="sr-only">{t('core.dsp.notch.pendingAnnouncement')}</span>{/if}
@@ -258,6 +263,7 @@
     {@const current = feedback[field]}
     {@const currentStatus = status(field)}
     {@const reason = disabledReason(field)}
+    {@const tooltip = controlTooltip(TOOLTIPS[field], reason)}
     {@const accessibility = {
       description: reason ?? null,
       valueText: `${label}: ${formatValue(field, canonical(field))}${currentStatus === '' ? '' : `; ${currentStatus}`}`,
@@ -266,7 +272,7 @@
       data-testid={`dsp-${field}`} data-scalar-field={field} data-scalar-form={form}
       data-feedback-control={current.scope.control} data-feedback-receiver={current.scope.receiver}
       data-disabled-reason={reason === undefined ? undefined : 'field-not-observed'}
-      aria-busy={current.busy} title={reason} use:retireHBarStatus={{ field, form }}>
+      aria-busy={current.busy} title={tooltip} use:retireHBarStatus={{ field, form }}>
       <span class="dsp-scalar-name" class:sr-only={explicit}
         aria-hidden={explicit ? 'true' : undefined}>{label}</span>
       <ValueControl {...feedbackIntegratedControl} binding={bindingFor(field)} {label} renderer={form}
@@ -275,7 +281,7 @@
         showValue={explicit ? presentation?.showValue ?? true : false}
         compact={explicit ? presentation?.compact ?? false : true}
         variant={presentation?.variant ?? 'modern'}
-        title={reason} {accessibility}
+        title={tooltip} {accessibility}
         skin={scalarAppearance} {presentationIsCurrent}
         issuedStatusPresentation={form === 'hbar' ? statusPresentations[field] : undefined} />
       <output data-canonical-value class:sr-only={explicit}

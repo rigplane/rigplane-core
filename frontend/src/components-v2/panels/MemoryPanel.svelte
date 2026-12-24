@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   /**
    * MemoryPanel — Memory channel manager for IC-7610.
    *
@@ -92,7 +93,7 @@
 
 <div class="memory-panel">
   <div class="memory-toolbar">
-    <label class="show-empty">
+    <label class="show-empty" title={controlTooltip('memoryShowEmpty')}>
       <input type="checkbox" bind:checked={showEmpty} />
       <span>All</span>
     </label>
@@ -102,7 +103,7 @@
       class="store-btn"
       disabled={!p.vfoIdentityKnown}
       data-disabled-reason={!p.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
-      title={!p.vfoIdentityKnown ? 'VFO identity is unknown' : undefined}
+      title={controlTooltip('memoryStore', !p.vfoIdentityKnown ? 'VFO identity is unknown' : null)}
       onclick={() => { storeTarget = storeTarget === null ? findNextEmpty() : null; }}
     >
       VFO {'->'} M

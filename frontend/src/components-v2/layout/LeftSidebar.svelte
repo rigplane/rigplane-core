@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { untrack, type Snippet } from 'svelte';
   import { runtime } from '$lib/runtime';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
@@ -171,7 +172,7 @@
 
   {#if showReset}
     <div class="sidebar-footer" style="order:99">
-      <button type="button" class="reset-order-btn" onclick={drag.resetAll}>
+      <button type="button" class="reset-order-btn" title={controlTooltip('panelOrderReset')} onclick={drag.resetAll}>
         Reset panel order
       </button>
     </div>

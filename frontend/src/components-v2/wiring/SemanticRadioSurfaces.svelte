@@ -30,6 +30,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { getReceiveBandPlanSegments } from '$lib/stores/band-plan-region.svelte';
   import type {
@@ -2801,7 +2802,7 @@
          the dialog, so the radio's list loads exactly as before. -->
     <MemoryListHost controller={radioMemoryList} readable={memoryReadable}>
       <button
-        type="button" class="memory-open" data-testid="memory-open"
+        type="button" class="memory-open" data-testid="memory-open" title={controlTooltip('memoryOpen')}
         aria-haspopup="dialog" aria-expanded={memoryDialogOpen}
         onclick={() => { memoryDialogOpen = true; }}
       >

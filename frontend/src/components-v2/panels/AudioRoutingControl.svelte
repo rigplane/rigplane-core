@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { getAudioRoutingHandlers, deriveAudioRoutingConfig } from '$lib/runtime/adapters/panel-adapters';
   import { getReceiverLabel } from '$lib/runtime/adapters/capabilities-adapter';
 
@@ -39,6 +40,7 @@
         role="radio"
         aria-checked={focus === opt.value}
         class:active={focus === opt.value}
+        title={controlTooltip('audioFocus')}
         onclick={() => setFocus(opt.value)}
       >
         {opt.label}
@@ -52,12 +54,12 @@
     class:active={splitStereo}
     aria-pressed={splitStereo}
     onclick={toggleSplit}
-    title="Route MAIN to left channel, SUB to right channel"
+    title={controlTooltip('stereoSplit')}
   >
     Stereo split
   </button>
 
-  <label class="gain-row">
+  <label class="gain-row" title={controlTooltip('channelGain')}>
     <span class="gain-label">{getReceiverLabel('MAIN')}</span>
     <input
       type="range"
@@ -71,7 +73,7 @@
     <span class="gain-value">{routing?.main_gain_db === undefined ? '' : `${mainGainDb} dB`}</span>
   </label>
 
-  <label class="gain-row">
+  <label class="gain-row" title={controlTooltip('channelGain')}>
     <span class="gain-label">{getReceiverLabel('SUB')}</span>
     <input
       type="range"

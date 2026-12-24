@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
   import { audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
@@ -530,7 +531,7 @@
       <div class="lcd-meter-row">
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <button class="lcd-meter-src-btn" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <button class="lcd-meter-src-btn" title={controlTooltip('meterSource')} onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 

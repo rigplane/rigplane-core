@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import RnnControl from '../components-v2/panels/RnnControl.svelte';
   import { onDestroy, type Snippet } from 'svelte';
   import { ControlButton, HardwareButton } from '$lib/Button';
@@ -195,7 +196,7 @@
       <button
         type="button" class="dsp-toggle" data-testid={`dsp-${field}`} data-field={field}
         data-disabled-reason={usable(field) ? undefined : 'field-not-observed'}
-        title={disabledFieldReasonText(current)}
+        title={controlTooltip(field === 'nrActive' ? 'noiseReduction' : 'noiseBlanker', disabledFieldReasonText(current))}
         aria-pressed={behavior.confirmed}
         data-pending-status={pending !== null ? 'pending' : 'confirmed'}
         aria-describedby={[pending !== null ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
@@ -237,13 +238,13 @@
           aria-pressed={pressed} disabled={!available}
           data-pending-status={pending ? 'pending' : 'confirmed'}
           aria-describedby={pending ? id : undefined}
-          title={disabledFieldReasonText(current) ?? `${label} — click to toggle; hold for settings`}
+          title={controlTooltip(kind === 'nb' ? 'noiseBlanker' : kind === 'nr' ? 'noiseReduction' : 'manualNotch', disabledFieldReasonText(current) ?? controlTooltip('holdForSettings'))}
           onclick={() => kind === 'notch' ? compactNotch('manual') : compactToggle(field)}>{label}</button>
         {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
       {/if}
       <span class="dsp-settings-chevron">
         <HardwareButton compact={true} indicator="edge-left" active={settingsPanel === kind}
-          color="cyan" title={`${settingsPanel === kind ? 'Close' : 'Open'} ${label} settings`}
+          color="cyan" title={controlTooltip('dspSettings')}
           ariaLabel={`${label} settings`} ariaExpanded={settingsPanel === kind}
           ariaControls={`dsp-${kind}-settings`}
           onclick={() => toggleSettings(kind)}>{settingsPanel === kind ? '▴' : '▾'}</HardwareButton>
@@ -265,7 +266,7 @@
       />{/key}{/key}
     {:else}
       <button type="button" class="dsp-toggle" data-testid="dsp-compact-autoNotch"
-        title={disabledFieldReasonText(dsp.notchMode)}
+        title={controlTooltip('autoNotch', disabledFieldReasonText(dsp.notchMode))}
         aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected('auto')}
         disabled={!notchBehavior.available}
         data-pending-status={pending ? 'pending' : 'confirmed'}
@@ -284,7 +285,7 @@
       />{/key}{/key}
     {:else}
       <button type="button" class="dsp-toggle" data-testid={`dsp-${mode}Notch`}
-        title={disabledFieldReasonText(dsp.notchMode)}
+        title={controlTooltip(mode === 'manual' ? 'manualNotch' : 'autoNotch', disabledFieldReasonText(dsp.notchMode))}
         aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected(mode)}
         disabled={!notchBehavior.available}
         onclick={() => notchBehavior.invoke(notchBehavior.isSelected(mode) ? 'off' : mode)}>{label}</button>
@@ -310,7 +311,7 @@
         aria-describedby={pendingNotch !== null ? notchPendingId : undefined}>
         {#each DSP_NOTCH_MODES as mode (mode)}
           <button type="button" class="dsp-choice" data-testid={`dsp-notchMode-${mode}`}
-            title={disabledFieldReasonText(dsp.notchMode)}
+            title={controlTooltip('notchMode', disabledFieldReasonText(dsp.notchMode))}
             aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected(mode)}
             data-pending={pendingNotch === mode}
             disabled={!notchBehavior.available} onclick={() => notchBehavior.invoke(mode)}>{mode}</button>
@@ -331,7 +332,7 @@
     <div class="agc-key">
       <ControlButton surface="hardware" indicatorStyle="edge-left" indicatorColor="cyan"
         active={agcBehavior.isSelected(option.value)} disabled={!agcBehavior.available}
-        title={disabledFieldReasonText(dsp?.agcMode)}
+        title={controlTooltip('agcMode', disabledFieldReasonText(dsp?.agcMode))}
         data={{ testid: `dsp-agcMode-${option.value}` }}
         role="radio" ariaChecked={agcBehavior.isSelected(option.value)}
         armed={isArmed} describedBy={isArmed ? armedId : undefined}

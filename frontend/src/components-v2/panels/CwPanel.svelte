@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, untrack } from 'svelte';
   import '../controls/control-button.css';
@@ -263,6 +264,7 @@
       <ValueControl
         {...feedbackIntegratedControl}
         label="CW Pitch"
+        title={controlTooltip('cwPitch')}
         binding={cwPitchBinding}
         unit="Hz"
         renderer="hbar"
@@ -277,6 +279,7 @@
       <ValueControl
         {...feedbackIntegratedControl}
         label="Key Speed"
+        title={controlTooltip('keyerSpeed')}
         binding={keySpeedBinding}
         unit="WPM"
         renderer="discrete"
@@ -301,6 +304,7 @@
           <HardwareButton
             indicator="edge-left" active={breakIn === choice.value}
             color={choice.value === 0 ? 'cyan' : 'orange'}
+            title={controlTooltip('breakIn')}
             onclick={() => onBreakInModeChange(choice.value)}
             data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.cwBreakIn.id }}
           >
@@ -309,19 +313,19 @@
         {/each}
       {/if}
       {#if showApf}
-        <HardwareButton indicator="edge-left" active={apfActive} disabled={apfDisabled} title={apfDisabled ? 'APF only works in CW/CW-R' : null} color="cyan" onclick={() => onApfChange(apfMode > 0 ? 0 : 1)}>
+        <HardwareButton indicator="edge-left" active={apfActive} disabled={apfDisabled} title={controlTooltip('apf', apfDisabled ? 'APF only works in CW/CW-R' : null)} color="cyan" onclick={() => onApfChange(apfMode > 0 ? 0 : 1)}>
           APF
         </HardwareButton>
       {/if}
       {#if showTwinPeak}
-        <HardwareButton indicator="edge-left" active={twinPeak} disabled={tpfDisabled} title={tpfDisabled ? 'Twin Peak Filter only works in RTTY/RTTY-R' : null} color="cyan" onclick={() => onTwinPeakToggle()}>
+        <HardwareButton indicator="edge-left" active={twinPeak} disabled={tpfDisabled} title={controlTooltip('twinPeak', tpfDisabled ? 'Twin Peak Filter only works in RTTY/RTTY-R' : null)} color="cyan" onclick={() => onTwinPeakToggle()}>
           TPF
         </HardwareButton>
       {/if}
     </div>
 
     {#if showBreakIn && breakIn === 1}
-      <label class="break-in-delay-control" data-testid="cw-break-in-delay-control">
+      <label class="break-in-delay-control" title={controlTooltip('breakInDelay')} data-testid="cw-break-in-delay-control">
         <span class="break-in-delay-header">
           <span>{delayLabel()}</span>
           <!-- MOR-2658: an unread delay renders EMPTY in the reserved output
@@ -364,7 +368,7 @@
 
     {#if showAutoTune}
       <div class="toggle-row">
-        <HardwareButton indicator="edge-left" color="green" onclick={() => onAutoTune()}>
+        <HardwareButton indicator="edge-left" color="green" title={controlTooltip('cwAutoTune')} onclick={() => onAutoTune()}>
           AUTO TUNE
         </HardwareButton>
       </div>
