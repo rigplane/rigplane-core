@@ -423,6 +423,7 @@ export function withBand(
     currentBandTx,
     tuneMinHz: 30000,
     tuneMaxHz: 60000000,
+    tuneRanges: [{ startHz: 30000, endHz: 60000000 }],
   };
   return { ...fixture, band };
 }

@@ -429,9 +429,17 @@ rigplane --model IC-7610 --host 192.168.1.100 --user USER --pass-file .rigplane-
 The direction matters:
 
 - `--bridge "RigPlane Virtual Cable Output"` is the RX playback end of the cable:
-  **radio RX → rigplane → RigPlane Virtual Cable Output → WSJT-X Input**.
+  radio RX → rigplane plays into Cable Output → **WSJT-X records from Cable Input**.
 - `--bridge-tx-device "RigPlane Virtual Cable Input"` is the TX capture end of the cable:
-  **WSJT-X Output → RigPlane Virtual Cable Input → rigplane → radio TX**.
+  **WSJT-X plays into Cable Output** → rigplane records from Cable Input → radio TX.
+
+WSJT-X, like any other program, plays into `RigPlane Virtual Cable Output` and
+records from `RigPlane Virtual Cable Input`. A program never plays into the
+Input end. These are the names of the cable that ships with RigPlane Pro on
+macOS and Windows; with your own virtual cable (for example VB-Cable on
+Windows) use its two ends the same way. On Linux, RigPlane Pro creates two
+separate devices, and WSJT-X records from `Monitor of RigPlane RX` and plays
+into `RigPlane TX`.
 
 The RigPlane cable is a single loopback: audio played into the Output end
 appears on the Input end. In the web server, captured audio reaches the

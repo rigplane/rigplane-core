@@ -29,11 +29,27 @@
     '.content input:not([disabled]), .content select:not([disabled]), .content textarea:not([disabled]), .content button:not([disabled])',
   ) ?? focusable()[0] ?? panel;
 
+  // MOR-6382: the field keeps the previous draft, so opening selects
+  // its text — the next keystroke replaces it instead of appending
+  // (`7.1` after `14.305` gave `14.3057.1` with Set grey and no
+  // reason). Focus pull-backs below stay focus-only: selecting there
+  // would wipe in-progress typing after MOR-4220's focus loss.
+  function selectEntryText(node: HTMLElement): void {
+    if (node instanceof HTMLTextAreaElement) { node.select(); return; }
+    if (!(node instanceof HTMLInputElement)) return;
+    if (!['text', 'search', 'url', 'tel', 'password'].includes(node.type)) return;
+    node.select();
+  }
+
   $effect(() => {
     if (open && !wasOpen) {
       restoreTarget = returnFocus ?? (document.activeElement instanceof HTMLElement
         ? document.activeElement : null);
-      queueMicrotask(() => initialFocus()?.focus());
+      queueMicrotask(() => {
+        const first = initialFocus();
+        first?.focus();
+        if (first !== undefined) selectEntryText(first);
+      });
     } else if (!open && wasOpen) {
       const target = restoreTarget;
       queueMicrotask(() => target?.focus());

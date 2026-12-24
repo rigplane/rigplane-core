@@ -747,10 +747,13 @@ alone only order candidates and never confirm. Validation JSON includes:
 | `status` | `confirmed`, `partial`, or `unconfirmed` |
 | `readOnly` | Always `true` |
 | `safeOperations` | Semantic operations attempted: `read_info`, `read_frequency`, `read_mode`, `read_model` |
+| `targetRefs` | Redacted `rigctld:<hash>` reference of each probed endpoint |
 | `frequencyReadable` | Whether the current frequency was read successfully |
 | `modeReadable` | Whether the current mode was read successfully |
 | `identityEvidence` | `available` when `\get_info` answered or a model number was read, else `unconfirmed` |
 | `audit` | Redacted per-operation status and duration |
+| `reportedModel` | The model number the endpoint gave in `\dump_state`, as `{"modelId": <number>, "name": <catalog name or null>}`, or `null` when it gave no usable number. Reported as given: also when it differs from `--hamlib-model-id`, is not in the catalog, or no catalog is loaded |
+| `answered` | `true` when at least one read (info, frequency, mode, or model) succeeded; `false` when nothing is listening or nothing answered |
 
 The JSON payload also reports current platform limitations:
 
