@@ -283,7 +283,6 @@ def build_memory_contents_set(
     modes: tuple[str, ...],
     ctcss_tones_centihz: tuple[int, ...] | None = None,
     data_mode_count: int = 1,
-    stored_record: bytes | None = None,
 ) -> bytes:
     """Build the ``1A 00`` SET frame from the profile's declared layout.
 
@@ -308,10 +307,6 @@ def build_memory_contents_set(
     A grouped memory (IC-705 groups, IC-9700 band codes) requires an
     explicit ``group``: ``MemoryChannel.group`` left at ``None`` refuses
     rather than silently writing group 0.
-
-    ``stored_record`` is what the slot holds now (the bytes after the
-    address, MOR-6402): its name and select-memory mark are carried over
-    byte for byte instead of ``mem.name`` and an unset mark.
     """
     from ..types import MemoryChannel as MC
 
@@ -332,8 +327,6 @@ def build_memory_contents_set(
     _check_tone_representation(mem, layout, ctcss_tones_centihz)
     _check_field_storage(mem, layout)
     record = _write_record(mem, memory, layout, ctcss_tones_centihz, data_mode_count)
-    if stored_record is not None:
-        record = _keep_name_and_mark(record, stored_record, layout)
     return _build_from_map(
         cmd_map,
         "set_memory_contents",
@@ -341,25 +334,6 @@ def build_memory_contents_set(
         from_addr=from_addr,
         data=address + record,
     )
-
-
-def _keep_name_and_mark(
-    record: bytes, stored: bytes, layout: MemoryWriteLayout
-) -> bytes:
-    """``record`` with the stored slot's own name and select-memory mark."""
-    if len(stored) != len(record):
-        raise ValueError(
-            f"stored memory record is {len(stored)} bytes, expected {len(record)}"
-        )
-    merged = bytearray(record)
-    for field in layout.fields:
-        start = record_field_offset(layout, field)
-        end = start + field.length
-        if field.encoding in ("name", "name_nul"):
-            merged[start:end] = stored[start:end]
-        elif field.encoding == "select":  # split (high nibble) | mark (low)
-            merged[start] = (merged[start] & 0xF0) | (stored[start] & 0x0F)
-    return bytes(merged)
 
 
 def _required_memory_group(group: int | None, memory: MemoryProfile, verb: str) -> int:
