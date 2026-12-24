@@ -169,6 +169,29 @@ for (const { orientation, viewport, transmitKeys } of [
   });
 }
 
+// The TX settings sheet has its own PTT and shows no notice of its own
+// (MOR-1245): the layout's one must be seen above the sheet.
+test.describe('portrait 390x844, TX settings sheet open', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('a press on PTT in the sheet shows the one readable MOD-input notice', async ({ page }) => {
+    await open(page, 'ru-RU');
+    await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
+    await page.locator('.m-tx-settings-btn').click();
+    const ptt = page.locator('.m-sheet .ptt-button');
+    await expect(ptt).toBeVisible();
+    const notice = page.getByTestId('mod-input-tx-warning');
+    await pressPtt(page, ptt, notice);
+    await expect(notice).toHaveCount(1);
+    const seen = await inspect(page);
+    expect(seen.opaque, 'the sheet shows through the notice').toBe(true);
+    expect(seen.textVisible, 'the text is not fully visible').toBe(true);
+    for (const control of [ptt, page.getByTestId('mod-input-set-lan'), page.getByTestId('mod-input-dismiss')]) {
+      expect(await hittable(control)).toBe(true);
+    }
+  });
+});
+
 // The desktop app adds its own collapsed panels to the page: small buttons
 // that float above the phone's bottom bar (MOR-6379), so above the notice too.
 test.describe('portrait 390x844 with collapsed panels', () => {
