@@ -4038,8 +4038,99 @@ async def test_yaesu_preamp_read_after_write_preserves_native_index(
 
     assert resp.ok
     assert resp.values == [str(index)]
-    yaesu_radio.set_preamp.assert_awaited_once_with(index)
+    # MOR-6307: the write names its receiver explicitly (MAIN here).
+    yaesu_radio.set_preamp.assert_awaited_once_with(index, receiver=0)
     yaesu_radio.get_preamp.assert_not_awaited()
+
+
+def _real_ftx1_preamp_radio(replies: dict[str, str]) -> YaesuCatRadio:
+    """The production FTX-1 radio over a scripted transport."""
+    from pathlib import Path
+
+    from rigplane.profiles.rig_loader import load_rig
+
+    rig = load_rig(Path(__file__).resolve().parents[1] / "rigs" / "ftx1.toml")
+    radio = YaesuCatRadio("/dev/null", profile=rig)
+    radio._transport._connected = True  # noqa: SLF001
+    radio._transport.query = AsyncMock(  # noqa: SLF001
+        side_effect=lambda command, *args, **kwargs: replies[command]
+    )
+    radio._transport.write = AsyncMock()  # noqa: SLF001
+    return radio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active", "vfo_arg", "receiver", "reading", "frame"),
+    [
+        ("MAIN", None, "main", "2", "PA01;"),
+        ("SUB", None, "sub", "0", "PA21;"),
+        ("SUB", "currVFO", "sub", "0", "PA21;"),
+        ("MAIN", "VFOB", "sub", "0", "PA21;"),
+        ("SUB", "VFOA", "main", "2", "PA01;"),
+    ],
+)
+async def test_ftx1_preamp_follows_the_selected_or_named_receiver(
+    active: str, vfo_arg: str | None, receiver: str, reading: str, frame: str
+) -> None:
+    """MOR-6307: MAIN on 20 m, SUB on 70 cm. ``l PREAMP`` answers, and
+    ``L PREAMP`` writes, the band group of the receiver the request is for,
+    and the live sample lands on that receiver's path only."""
+    replies = {
+        "FA;": "FA014074000",
+        "FB;": "FB444000000",
+        "PA0;": "PA02",
+        "PA2;": "PA20",
+    }
+    radio = _real_ftx1_preamp_radio(replies)
+    store = StateStore()
+    _apply_store_value(store, "global.slow_state.active", active)
+    handler = RigctldHandler(radio, RigctldConfig(), state_store=store)
+
+    resp = await handler.execute(_vfo_get_cmd("get_level", vfo_arg, "PREAMP"))
+    assert resp.ok
+    assert resp.values == [reading]
+    recorded = {
+        str(field.path)
+        for field in store.snapshot().fields
+        if field.path.name == "preamp"
+    }
+    assert recorded == {f"receiver.{receiver}.operator_controls.preamp"}
+
+    resp = await handler.execute(_vfo_set_cmd("set_level", vfo_arg, "PREAMP", "1"))
+    assert resp.ok
+    radio._transport.write.assert_awaited_once_with(frame)  # noqa: SLF001
+    # The read after the write answers the pending value of that receiver.
+    resp = await handler.execute(_vfo_get_cmd("get_level", vfo_arg, "PREAMP"))
+    assert resp.values == ["1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vfo_arg", "kwargs"), [("VFOA", {}), ("VFOB", {"receiver": 1})]
+)
+async def test_dual_rx_preamp_names_the_sub_receiver(
+    dual_rx_handler: RigctldHandler,
+    dual_rx_radio: AsyncMock,
+    vfo_arg: str,
+    kwargs: dict[str, int],
+) -> None:
+    """MOR-6307: on a dual-receiver radio without a routing strategy (IC-7610
+    style) SUB's preamp is read and written with ``receiver=1``; MAIN's call
+    is unchanged."""
+    dual_rx_radio.get_preamp = AsyncMock(spec=IcomRadio.get_preamp, return_value=2)
+    dual_rx_radio.set_preamp = AsyncMock(spec=IcomRadio.set_preamp)
+
+    resp = await dual_rx_handler.execute(_vfo_get_cmd("get_level", vfo_arg, "PREAMP"))
+    assert resp.ok
+    assert resp.values == ["20"]
+    dual_rx_radio.get_preamp.assert_awaited_once_with(**kwargs)
+
+    resp = await dual_rx_handler.execute(
+        _vfo_set_cmd("set_level", vfo_arg, "PREAMP", "12")
+    )
+    assert resp.ok
+    dual_rx_radio.set_preamp.assert_awaited_once_with(1, **kwargs)
 
 
 # -- Yaesu get_level ----------------------------------------------------------

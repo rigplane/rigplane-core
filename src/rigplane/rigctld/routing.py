@@ -198,14 +198,14 @@ class RigctldRouting(Protocol):
 
 
 def _receiver_for_vfo(vfo: str | None) -> int:
-    """Backend receiver index for a TONE/TSQL request, from the VFO label.
+    """Backend receiver index for a receiver-routed request, from the VFO label.
 
     The public :class:`~rigplane.core.radio_protocol.RigctldRoutingStrategy`
     carries only ``vfo`` for per-receiver routing, and the rigctld parser
     forwards only the labels it validates (``VFOA`` / ``VFOB`` /
     ``currVFO``, :data:`~rigplane.rigctld.protocol.VFO_LABELS`) or ``None``.
     ``VFOB`` maps to receiver 1 on the dual-RX FTX-1; everything else stays
-    on receiver 0 (MAIN) — the same routing NB/NR/levels already use.
+    on receiver 0 (MAIN). TONE/TSQL and PREAMP route through it.
     """
 
     if vfo is None:
@@ -300,6 +300,12 @@ class YaesuRouting:
     ) -> FieldPath | None:
         """Return the StateStore path that can satisfy a Yaesu rigctl level."""
 
+        if level == "PREAMP":
+            # Per-receiver like TONE/TSQL: on the FTX-1 the preamp command
+            # addresses the band group of a receiver's tuned frequency
+            # (MOR-6247), so SUB's preamp lives on SUB's path (MOR-6307).
+            receiver_id = "sub" if receiver == 1 else "main"
+            return FieldPath.receiver(receiver_id, "operator_controls", "preamp")
         del receiver
         return self._LEVEL_PATHS.get(level)
 
@@ -375,9 +381,9 @@ class YaesuRouting:
     # -- levels --------------------------------------------------------------
 
     async def get_level(self, level: str, *, vfo: str | None = None) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345). Yaesu CAT
-        # is single-receiver; routing per VFO is not meaningful, ignore.
-        del vfo
+        # ``vfo`` accepted for protocol conformance (issue #1345). Every
+        # level but PREAMP is radio-global on Yaesu CAT and ignores it;
+        # PREAMP routes per receiver like TONE/TSQL (MOR-6307).
         radio = self._radio
 
         if level in ("STRENGTH", "RAWSTR"):
@@ -458,8 +464,9 @@ class YaesuRouting:
             return RigctldResponse(values=[f"{float(await getattr(radio, m)()):.6f}"])
 
         if level == "PREAMP":
-            value = await radio.get_preamp()
-            self._observe(self.state_path_for_level(level), value)
+            receiver = _receiver_for_vfo(vfo)
+            value = await radio.get_preamp(receiver=receiver)
+            self._observe(self.state_path_for_level(level, receiver=receiver), value)
             return RigctldResponse(values=[str(value)])
         if level == "ATT":
             value = await radio.get_attenuator()
@@ -471,8 +478,9 @@ class YaesuRouting:
     async def set_level(
         self, level: str, value: float, *, vfo: str | None = None
     ) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345); ignored.
-        del vfo
+        # ``vfo`` accepted for protocol conformance (issue #1345). Every
+        # level but PREAMP is radio-global on Yaesu CAT and ignores it;
+        # PREAMP routes per receiver like TONE/TSQL (MOR-6307).
         radio = self._radio
 
         if level == "RFPOWER":
@@ -554,7 +562,7 @@ class YaesuRouting:
             await radio.set_key_speed(round(value))
             return _ok()
         if level == "PREAMP":
-            await radio.set_preamp(round(value))
+            await radio.set_preamp(round(value), receiver=_receiver_for_vfo(vfo))
             return _ok()
         if level == "ATT":
             await radio.set_attenuator(round(value))

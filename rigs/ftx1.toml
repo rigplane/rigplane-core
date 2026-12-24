@@ -172,6 +172,7 @@ polling_only = [
     "receiver.main.operator_controls.att",
     "receiver.main.operator_controls.preamp",
     "receiver.main.operator_controls.agc",
+    "receiver.sub.operator_controls.preamp",
     "receiver.sub.operator_controls.agc",
     "receiver.main.operator_controls.if_shift",
     "receiver.main.operator_toggles.narrow",
@@ -534,6 +535,14 @@ available_when = [
 unavailable_reason = { code = "aboveFrequency", limit_hz = 75000000 }
 
 [state_acquisition.field_policies."receiver.main.operator_controls.preamp"]
+cadence_seconds = 1.0
+freshness_ttl_seconds = 2.0
+
+# SUB twin of the preamp policy above (MOR-6307): `PA` carries no receiver
+# digit — it addresses the band group of a receiver's tuned frequency
+# (MOR-6247), so SUB's preamp is the group of SUB's frequency, read with
+# `PA<group>;` after a fresh `FB;` inside `read_preamp(1)`.
+[state_acquisition.field_policies."receiver.sub.operator_controls.preamp"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 

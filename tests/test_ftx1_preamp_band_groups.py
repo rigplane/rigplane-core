@@ -36,6 +36,7 @@ _FT991A_RIG = _ROOT / "rigs" / "ft991a.toml"
 _FTX1_SIM = _ROOT / "rigplane_testkit" / "sim" / "profiles" / "ftx1.toml"
 
 _PREAMP_PATH = "receiver.main.operator_controls.preamp"
+_SUB_PREAMP_PATH = "receiver.sub.operator_controls.preamp"
 
 _HF = 14_074_000
 _VHF = 144_500_000
@@ -522,6 +523,47 @@ async def test_http_preamp_tracks_tuned_band_and_preserves_hf(
         assert status == 200 and json.loads(body)["main"]["preamp"] == 1
         assert fake.model.handle("PA0;") == "PA02;"
         assert "PA01;" not in wire and "PA00;" not in wire
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
+async def test_http_sub_preamp_is_the_group_of_subs_frequency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6307: MAIN on HF, SUB on 70 cm. The web state carries each
+    receiver's own preamp, and ``set_preamp`` with ``receiver: 1`` writes
+    SUB's band group and leaves MAIN's alone."""
+    radio, fake, wire = _radio_on_sim(monkeypatch)
+    assert fake.model.handle("PA02;") is None
+    fake.frequency_hz = _HF
+    assert fake.model.handle(f"FB{_UHF:09d};") is None
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    try:
+        await radio.connect()
+        await web.start()
+        await await_until(
+            lambda: (
+                _published(web, _PREAMP_PATH) == 2
+                and _published(web, _SUB_PREAMP_PATH) == 0
+            ),
+            timeout=20,
+        )
+        status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/capabilities")
+        assert status == 200 and "preamp_sub" in json.loads(body)["capabilities"]
+
+        wire.clear()
+        status, result = await _request(
+            web, "http", "set_preamp", {"level": 1, "receiver": 1}
+        )
+        assert status == 200 and result["ok"] is True
+        await await_until(lambda: _published(web, _SUB_PREAMP_PATH) == 1, timeout=20)
+        status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/state")
+        state = json.loads(body)
+        assert state["sub"]["preamp"] == 1
+        assert state["main"]["preamp"] == 2
+        writes = [line for line in wire if line.startswith("PA") and len(line) == 5]
+        assert writes == ["PA21;"]
     finally:
         await web.stop()
         await radio.disconnect()

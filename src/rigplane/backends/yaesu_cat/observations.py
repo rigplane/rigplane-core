@@ -82,13 +82,17 @@ _MAIN_DCD = FieldPath.receiver("main", "operator_toggles", "dcd")
 _SUB_AF = FieldPath.receiver("sub", "operator_controls", "af_level")
 _SUB_RF = FieldPath.receiver("sub", "operator_controls", "rf_gain")
 _SUB_SQL = FieldPath.receiver("sub", "operator_controls", "squelch")
-# RF front-end controls (MOR-443). ATT/preamp stay MAIN-only: the FTX-1 has
-# no per-receiver CAT command for them (no RA1/PA1), so emitting them for
+# RF front-end controls (MOR-443). ATT stays MAIN-only: the FTX-1 has
+# no per-receiver CAT command for it (no RA1), so emitting it for
 # the sub receiver would mislabel the shared front-end read. This mirrors the
-# legacy poller, which only writes ``main.{att,preamp,agc}``. AGC has the
-# SUB form ``GT1`` (bench 2026-09-18, MOR-2511 comment, 01:22Z).
+# legacy poller, which only writes ``main.{att,preamp,agc}``. The preamp is
+# different: ``PA`` carries no receiver digit but addresses the band group of
+# a receiver's tuned frequency (MOR-6247), so SUB has its own preamp — the
+# group of SUB's frequency — read through ``read_preamp(1)`` (MOR-6307).
+# AGC has the SUB form ``GT1`` (bench 2026-09-18, MOR-2511 comment, 01:22Z).
 _MAIN_ATT = FieldPath.receiver("main", "operator_controls", "att")
 _MAIN_PREAMP = FieldPath.receiver("main", "operator_controls", "preamp")
+_SUB_PREAMP = FieldPath.receiver("sub", "operator_controls", "preamp")
 _MAIN_AGC = FieldPath.receiver("main", "operator_controls", "agc")
 _SUB_AGC = FieldPath.receiver("sub", "operator_controls", "agc")
 _MAIN_S_METER = FieldPath.receiver("main", "meters", "s_meter")
@@ -1204,6 +1208,30 @@ class YaesuObservationAdapter:
             if ok:
                 observations.append(
                     adapter.observation(_MAIN_PREAMP, value, native_id="read_preamp")
+                )
+        # SUB twin of the MAIN preamp read above (MOR-6307): ``PA`` has no
+        # receiver digit, so SUB's preamp is the band group of SUB's tuned
+        # frequency — ``read_preamp(1)`` resolves it from a fresh FB read
+        # (MOR-6247). Same gates as the other SUB reads plus the MAIN lane's
+        # band-group deferral, here against the withheld SUB frequency.
+        if (
+            self._has_runtime_capability("dual_rx")
+            and self._has_runtime_capability("preamp")
+            and self._can_poll(_SUB_PREAMP)
+            and self._available(_SUB_PREAMP)
+            and (
+                not self.radio.profile.pre_band_groups
+                or not self._declared_read_deferred((_SUB_FREQ,))
+            )
+        ):
+            ok, value = await self._safe_read(
+                "sub.preamp",
+                lambda: self.radio.read_preamp(1),
+                paths=(_SUB_PREAMP,),
+            )
+            if ok:
+                observations.append(
+                    adapter.observation(_SUB_PREAMP, value, native_id="read_preamp")
                 )
         if self._can_poll(_MAIN_AGC):
             ok, value = await self._safe_read(
