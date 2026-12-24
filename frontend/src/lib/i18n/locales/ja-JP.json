@@ -473,8 +473,6 @@
   "core.memory.window.readBackFailed": "{slot}を読み戻せませんでした。",
   "core.memory.window.readOnly": "読み取り専用",
   "core.memory.window.reading": "読み込み…",
-  "core.memory.window.rename": "名前を変更",
-  "core.memory.window.renameTitle": "チャネル名を変更",
   "core.memory.window.saveDisabledFull": "リストがいっぱいです — 先にチャネルを削除してください。",
   "core.memory.window.saveDisabledUnknown": "無線機がまだ周波数を報告していません。",
   "core.memory.window.saveFrequency": "周波数を保存",

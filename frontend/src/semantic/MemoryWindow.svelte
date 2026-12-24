@@ -19,6 +19,7 @@
     RadioMemoryResult,
     RadioStoreRequest,
   } from '../lib/runtime/commands/panel-commands';
+  import type { MemoryChangeDto, SendMemoryChange } from '../lib/types/memory-change';
   import type { MemoryEntryDto } from '../lib/types/memory-list';
   import type { MemoryChannelTag } from '$lib/types/state';
 
@@ -71,6 +72,8 @@
   export interface MemoryWindowLocal {
     /** Tune the VFO to a local channel (the existing frequency/mode intents). */
     onTune: (frequencyHz: number, mode: string) => boolean;
+    /** The radio's modes, offered when a local channel is edited (MOR-6204). */
+    modes?: readonly string[];
   }
 
   export interface MemoryWindowProps {
@@ -121,8 +124,11 @@
   import MemoryChannelTable from './MemoryChannelTable.svelte';
   import MemoryCsvButtons from './MemoryCsvButtons.svelte';
   import MemoryCsvDialogs from './MemoryCsvDialogs.svelte';
+  import MemoryEditDialog from './MemoryEditDialog.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
   import MemoryReturn from './MemoryReturn.svelte';
+  import { changeMessage } from './memory-change-text';
+  import { LOCAL_EDITABLE, localChangeSender, localEntryDto, localRevision } from './memory-local-change';
   import {
     columnsFor,
     formatFrequencyText,
@@ -194,7 +200,7 @@
 
   // The local catalogue lives in the browser under the shared storage key;
   // the window reads and writes it through the one owner module, no second
-  // storage. Reactive state: save/rename/delete re-render the rows. NOTHING
+  // storage. Reactive state: save/edit/delete re-render the rows. NOTHING
   // here is ever sent to the radio — no command, no store, no clear.
   let localChannels = $state(loadMemoryChannels());
   // MOR-3647 / MOR-3649: CSV export of the shown rows, import into this list.
@@ -203,11 +209,8 @@
   // MOR-6204: the local place's actions. "Save frequency" stores the radio's
   // CURRENT frequency and mode (also while the radio is in memory mode — the
   // wiring's `vfo` prop follows the active receiver, not the tuning source).
-  // The name dialog serves both save (a new channel) and rename (an existing
-  // one); the deleted channel waits in the footer for one click to take back.
-  // `entry` is the channel as the operator saw it when Rename was pressed.
-  type NameDialog = { kind: 'save' } | { kind: 'rename'; channel: number; entry: MemoryEntry };
-  let nameDialog = $state<NameDialog | null>(null);
+  // The deleted channel waits in the footer for one click to take back.
+  let nameDialogOpen = $state(false);
   /** Why the name dialog's Save did not go through; the dialog stays open. */
   let nameError = $state<string | null>(null);
   let nameDraft = $state('');
@@ -231,15 +234,50 @@
     if (!canSave || vfo === null) return;
     nameDraft = '';
     nameError = null;
-    nameDialog = { kind: 'save' };
+    nameDialogOpen = true;
   }
 
-  function openRenameDialog(row: MemoryRow): void {
+  // MOR-6204: Edit on a row changes its name, frequency and mode in the same
+  // "Edit channel" dialog the radio's own channels use. The last change waits
+  // in the footer for one click to take it back.
+  const changeLocal = localChangeSender((channels) => {
+    localChannels = channels;
+    writeNotice = null;
+  });
+  const sendLocal: SendMemoryChange = async (request) => {
+    const answer = await changeLocal(request);
+    // The list moved on in another tab: show it as it is now.
+    if (answer.outcome === 'changed') localChannels = loadMemoryChannels();
+    return answer;
+  };
+  let localEdit = $state.raw<{ channel: number; entry: MemoryEntry } | null>(null);
+  let localUndo = $state.raw<{ channel: number; answer: MemoryChangeDto } | null>(null);
+
+  function openLocalEdit(row: MemoryRow): void {
     const entry = localChannels.get(row.channel);
-    if (entry === undefined) return;
-    nameDraft = row.name;
-    nameError = null;
-    nameDialog = { kind: 'rename', channel: row.channel, entry };
+    if (entry !== undefined) localEdit = { channel: row.channel, entry: { ...entry } };
+  }
+
+  function finishLocalEdit(channel: number, answer: MemoryChangeDto): void {
+    localEdit = null;
+    localUndo = { channel, answer };
+    lastDeleted = null; // only the newest change is offered back
+  }
+
+  async function undoLocalEdit(): Promise<void> {
+    const undo = localUndo;
+    if (undo === null || undo.answer.revision === null || undo.answer.keptRevision === null) return;
+    localUndo = null;
+    const answer = await sendLocal({
+      group: 0, channel: undo.channel, expected: undo.answer.revision,
+      action: 'restore', revision: undo.answer.keptRevision,
+    });
+    writeNotice = changeMessage(answer)
+      ?? t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+  }
+
+  function localSlot(channel: number): string {
+    return String(channel).padStart(2, '0');
   }
 
   // MOR-6318: another tab changed the shared list — show it as it is now, so
@@ -268,51 +306,34 @@
   }
 
   function closeNameDialog(): void {
-    nameDialog = null;
+    nameDialogOpen = false;
   }
 
   function confirmNameDialog(): void {
-    const dialog = nameDialog;
-    if (dialog === null) return;
+    if (!nameDialogOpen) return;
     const name = nameDraft.trim();
     // MOR-6204: every write applies to the list as it is NOW, freshly
     // loaded through the owner module — a second browser tab may have
     // written the shared key since this window mounted, and writing the
     // mount-time list back whole would erase its entries.
-    if (dialog.kind === 'save') {
-      if (!canSave || vfo === null) return;
-      const next = loadMemoryChannels();
-      const channel = lowestFreeChannel(next, damagedMemoryChannels());
-      if (channel === null) {
-        nameError = t('core.memory.window.saveDisabledFull');
-        return;
-      }
-      // An unnamed channel is named by its frequency — never stored blank.
-      next.set(channel, {
-        freq: vfo.frequencyHz,
-        mode: vfo.mode,
-        name: name || formatFrequencyText(vfo.frequencyHz),
-      });
-      if (!saveLocal(next)) {
-        nameError = t('core.memory.window.localSaveFailed');
-        return;
-      }
-    } else {
-      if (name === '') return;
-      const next = loadMemoryChannels();
-      const entry = next.get(dialog.channel);
-      if (entry === undefined || !sameEntry(dialog.entry, entry)) {
-        nameDialog = null;
-        reportLocalChanged(next);
-        return;
-      }
-      next.set(dialog.channel, { ...entry, name });
-      if (!saveLocal(next)) {
-        nameError = t('core.memory.window.localSaveFailed');
-        return;
-      }
+    if (!saveFrequencyKnown || vfo === null) return;
+    const next = loadMemoryChannels();
+    const channel = lowestFreeChannel(next, damagedMemoryChannels());
+    if (channel === null) {
+      nameError = t('core.memory.window.saveDisabledFull');
+      return;
     }
-    nameDialog = null;
+    // An unnamed channel is named by its frequency — never stored blank.
+    next.set(channel, {
+      freq: vfo.frequencyHz,
+      mode: vfo.mode,
+      name: name || formatFrequencyText(vfo.frequencyHz),
+    });
+    if (!saveLocal(next)) {
+      nameError = t('core.memory.window.localSaveFailed');
+      return;
+    }
+    nameDialogOpen = false;
   }
 
   function deleteLocal(row: MemoryRow): void {
@@ -331,6 +352,7 @@
     // No confirmation window — one click in the footer takes it back. A new
     // delete replaces the previous undo (only the last one is offered).
     lastDeleted = { channel: row.channel, entry };
+    localUndo = null;
   }
 
   function undoDelete(): void {
@@ -1182,7 +1204,7 @@
           disabled={!canSave}
           title={saveDisabledReason}
           haspopupDialog
-          expanded={nameDialog?.kind === 'save'}
+          expanded={nameDialogOpen}
           onclick={openSaveDialog}
         >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
       </div>
@@ -1347,7 +1369,7 @@
                     disabled={!canSave}
                     title={saveDisabledReason}
                     haspopupDialog
-                    expanded={nameDialog?.kind === 'save'}
+                    expanded={nameDialogOpen}
                     onclick={openSaveDialog}
                   >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
                 {/if}
@@ -1367,7 +1389,7 @@
               onSort={handleSort}
               onTune={tune}
               tuneDisabledReason={place === 'radio' ? radioDisabledReason : undefined}
-              onRename={place === 'local' ? openRenameDialog : undefined}
+              onEdit={place === 'local' ? openLocalEdit : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
               onClear={showClearRow ? openClearRow : undefined}
               clearDisabledReason={showClearRow ? radioDisabledReason : undefined}
@@ -1403,6 +1425,14 @@
         </UiButton>
       </span>
     {/if}
+    {#if localUndo}
+      <span class="mw-undo" role="status" data-testid="mw-edited">
+        {t('core.memory.edit.done', { slot: localSlot(localUndo.channel) })}
+        <UiButton testid="mw-undo-edit" onclick={() => void undoLocalEdit()}>
+          {#snippet children()}{t('core.memory.window.undo')}{/snippet}
+        </UiButton>
+      </span>
+    {/if}
     {#if tuneHints}
       <span class="mw-hint mw-hint-click">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
@@ -1432,9 +1462,8 @@
   </footer>
 </section>
 
-<!-- MOR-6204: the name dialog of the local place — "Save frequency" and
-     rename share it (name field, Cancel, Save; Esc and the cross close). It
-     lives OUTSIDE the window section: the window's own keyboard map (Enter
+<!-- MOR-6204: the name dialog of the local place — "Save frequency"
+     (name field, Cancel, Save; Esc and the cross close). It lives OUTSIDE the window section: the window's own keyboard map (Enter
      tunes, typing searches) must never see the field's keys, and the global
      radio shortcuts already ignore a focused input. The frequency/mode it
      stores sits beside the title — the entry itself carries no number or
@@ -1443,18 +1472,13 @@
      from wherever the window is mounted otherwise). -->
 <div class="mw-dialog-host">
 <UiDialog
-  open={nameDialog !== null}
-  title={nameDialog?.kind === 'rename'
-    ? t('core.memory.window.renameTitle')
-    : t('core.memory.window.saveFrequency')}
+  open={nameDialogOpen}
+  title={t('core.memory.window.saveFrequency')}
   onClose={closeNameDialog}
 >
   {#snippet meta()}
-    {#if nameDialog?.kind === 'save' && vfo !== null && Number.isFinite(vfo.frequencyHz)}
+    {#if vfo !== null && Number.isFinite(vfo.frequencyHz)}
       {formatFrequencyText(vfo.frequencyHz)} {vfo.mode}
-    {:else if nameDialog?.kind === 'rename'}
-      {@const entry = localChannels.get(nameDialog.channel)}
-      {#if entry}{formatFrequencyText(entry.freq)} {entry.mode}{/if}
     {/if}
   {/snippet}
   {#snippet children()}
@@ -1477,12 +1501,26 @@
     <UiButton
       variant="primary"
       testid="mw-name-save"
-      disabled={nameDialog?.kind === 'rename' && nameDraft.trim() === ''}
       onclick={confirmNameDialog}
     >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
 </div>
+
+{#if localEdit !== null}
+  {@const edit = localEdit}
+  <MemoryEditDialog
+    entry={localEntryDto(edit.channel, edit.entry)}
+    revision={localRevision(edit.entry)}
+    editable={LOCAL_EDITABLE}
+    modes={local.modes ?? []}
+    slotText={localSlot(edit.channel)}
+    saveLabel={t('common.action.save')}
+    send={sendLocal}
+    onDone={(answer) => finishLocalEdit(edit.channel, answer)}
+    onClose={() => { localEdit = null; }}
+  />
+{/if}
 
 <div class="mw-dialog-host">
   <MemoryCsvDialogs

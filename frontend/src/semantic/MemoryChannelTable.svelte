@@ -23,16 +23,16 @@
     onTune: (row: MemoryRow) => void;
     tuneDisabledReason?: string;
     /**
-     * MOR-6204: row actions of the local catalogue (rename / delete). Both
+     * MOR-6204: row actions of the local catalogue (edit / delete). Both
      * or neither — a place without them renders no action cell at all. The
      * radio place never passes them: its channels are the radio's own.
      */
-    onRename?: (row: MemoryRow) => void;
+    onEdit?: (row: MemoryRow) => void;
     onDelete?: (row: MemoryRow) => void;
     /**
      * MOR-6205: Clear a radio channel (the radio place only) — stored and
      * unreadable rows alike get the same trash button. Never combined with
-     * rename/delete — those belong to the local catalogue.
+     * edit/delete — those belong to the local catalogue.
      */
     onClear?: (row: MemoryRow) => void;
     /**
@@ -47,7 +47,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, groupHeading, onSort, onTune, tuneDisabledReason, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, groupHeading, onSort, onTune, tuneDisabledReason, onEdit, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -72,7 +72,7 @@
     column === 'group' ? groupHeading : t(COL_LABEL[column]);
 
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
-  let hasActions = $derived((onRename !== undefined && onDelete !== undefined) || onClear !== undefined);
+  let hasActions = $derived((onEdit !== undefined && onDelete !== undefined) || onClear !== undefined);
   let clearDisabled = $derived(clearDisabledReason !== undefined);
 
   function label(row: MemoryRow): string {
@@ -204,9 +204,9 @@
             <span class="mw-actions">
               <UiButton
                 icon
-                label={t('core.memory.window.rename')}
-                testid="mw-rename-{row.key}"
-                onclick={() => onRename?.(row)}
+                label={t('core.memory.edit.open')}
+                testid="mw-edit-{row.key}"
+                onclick={() => onEdit?.(row)}
               >
                 {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 20h4l11-11-4-4L4 16v4zM13.5 6.5l4 4" /></svg>{/snippet}
               </UiButton>
