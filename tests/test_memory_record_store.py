@@ -12,6 +12,7 @@ is involved.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -52,6 +53,7 @@ class _StoreRadio(_MemoryStoreTransport):
         self.refuse_record = False
         self.silent: bytes | None = None
         self.refused_read: bytes | None = None
+        self.on_split_read: Callable[[], object] | None = None
         self.state: dict[bytes, bytes] = {
             b"\x03": bcd_encode(_FREQ_HZ),
             b"\x04": b"\x01\x02",  # USB, FIL2
@@ -93,6 +95,8 @@ class _StoreRadio(_MemoryStoreTransport):
             await super().send_tracked(data)
             return
         self.sent_packets.append(data)
+        if body == b"\x0f" and self.on_split_read is not None:
+            self.on_split_read()
         if body in self.state:
             self._reply(body[0], body[1] if len(body) > 1 else None, self.state[body])
         elif body == b"\x08":
@@ -301,3 +305,19 @@ async def test_an_unanswered_read_writes_nothing(
     with pytest.raises(Exception, match="timed out|No response"):
         await _run(radio, virtual_clock, radio.memory_write(7))
     assert not [f for f in peer.sent if f[0] in (0x08, 0x09) or len(f) > 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("split", [b"\x00", b"\x01"], ids=["record", "select + 09"])
+async def test_a_reconnect_during_the_reads_writes_nothing(
+    store, virtual_clock: VirtualClock, split: bytes
+) -> None:
+    radio, peer = store("IC-7300")
+    peer.state[b"\x0f"] = split  # split on ends in the select + 09 Store
+    peer.on_split_read = radio.state_store.begin_provider_generation
+    with pytest.raises(ConnectionError, match="Connection changed"):
+        await _run(radio, virtual_clock, radio.memory_write(7))
+    assert b"\x0f" in peer.sent
+    assert not [f for f in peer.sent if f[0] in (0x08, 0x09)]
+    assert not [f for f in peer.sent if f[:2] == b"\x1a\x00" and len(f) > 4]
