@@ -153,7 +153,8 @@ _SCOPE_BACKLOG_KEEP_LATEST = 64
 _RAW_RECEIVED_FRAME_BYTES_LIMIT = 256
 _POWER_ON_PATH = FieldPath.global_("tx_state", "power_on")
 # ``advance_generation`` reasons of a lost link and of the attempts to get it
-# back, as opposed to a connect, a disconnect or a retired TX port (MOR-6296).
+# back (MOR-6296). "connect" and "soft_reconnect" are not among them: they are
+# the new session, commands reach the radio from there on.
 _OUTAGE_REASONS = frozenset(
     {"watchdog-timeout", "reconnect-attempt", "release", "serial-soft-reconnect"}
 )
@@ -1246,7 +1247,12 @@ class CivRuntime:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
         further_attempt = self._outage_unconfirmed and reason in _OUTAGE_REASONS
-        self._outage_unconfirmed = reason in _OUTAGE_REASONS
+        if reason == "disconnect":
+            # The LAN retry loop clearing up an attempt that connected and then
+            # failed; the loop ends with the outage.
+            retry = getattr(self._host, "_reconnect_task", None)
+            further_attempt = retry is not None and not retry.done()
+        self._outage_unconfirmed = further_attempt or reason in _OUTAGE_REASONS
         self._host.last_valid_frame_monotonic = None
         self.reply_health.last_reply_monotonic = None
         self._host._scope_assembler.shed_incomplete()

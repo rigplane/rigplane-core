@@ -7127,6 +7127,56 @@ def test_lan_outage_begins_two_provider_generations(radio: IcomRadio) -> None:
 
 
 @pytest.mark.asyncio
+async def test_lan_attempt_that_connects_and_fails_ends_client_keys_once(
+    radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6296: the retry loop connects, the radio is not ready, the attempt
+    clears up and the next one succeeds. Each connect ends the keys once; the
+    failure and the next attempt do not end them again."""
+    store = radio._state_store  # noqa: SLF001
+    began: list[tuple[str, int]] = []
+    advance = radio._civ_runtime.advance_generation  # noqa: SLF001
+
+    def recording(reason: str) -> None:
+        before = store.provider_generation
+        advance(reason)
+        began.append((reason, store.provider_generation - before))
+
+    monkeypatch.setattr(radio._civ_runtime, "advance_generation", recording)  # noqa: SLF001
+    outcomes = iter([ConnectionError("radio startup is not ready"), None])
+
+    async def lifecycle_disconnect() -> None:
+        recording("release")
+
+    async def connect() -> None:
+        recording("connect")
+        if (failure := next(outcomes)) is not None:
+            recording("disconnect")
+            raise failure
+
+    monkeypatch.setattr(radio._session_lifecycle, "disconnect", lifecycle_disconnect)  # noqa: SLF001
+    monkeypatch.setattr(radio, "connect", connect)
+    monkeypatch.setattr(radio, "_recover_audio_after_connect", AsyncMock())
+    radio._reconnect_delay = 0.0  # noqa: SLF001
+    recording("watchdog-timeout")
+    radio._conn_state = RadioConnectionState.RECONNECTING  # noqa: SLF001
+    radio._reconnect_task = asyncio.create_task(radio._reconnect_loop())  # noqa: SLF001
+    await asyncio.wait_for(radio._reconnect_task, 5.0)  # noqa: SLF001
+    assert began == [
+        ("watchdog-timeout", 1),
+        ("reconnect-attempt", 0),
+        ("release", 0),
+        ("connect", 1),
+        ("disconnect", 0),
+        ("reconnect-attempt", 0),
+        ("release", 0),
+        ("connect", 1),
+    ]
+    recording("disconnect")  # the operator, the loop being over
+    assert began[-1] == ("disconnect", 1)
+
+
+@pytest.mark.asyncio
 async def test_fire_and_forget_power_on_writes_no_power_on_observation(
     radio: IcomRadio,
 ) -> None:
