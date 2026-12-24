@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
-from rigplane.core.types import bcd_decode, bcd_encode
+from rigplane.core.types import Mode, bcd_decode, bcd_encode
 from rigplane.commands import parse_civ_frame
 from rigplane.scope import ScopeAssembler
 from rigplane_testkit.icom.faults import Direction, FaultPlan, Port
@@ -44,6 +44,7 @@ from rigplane_testkit.icom.simulator_audio import (
     RxAudioFormat,
     TxAudioFormat,
 )
+from rigplane_testkit.transmit_side import TransmitRule, TransmitSide, VfoRecord
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,7 @@ _SUB_PREAMP_STATUS = 0x02
 _SUB_DIGISEL_STATUS = 0x4E
 _SUB_PTT = 0x00
 _SUB_TUNER = 0x01
+_SUB_TX_FREQ = 0x03  # read transmit frequency
 
 # CI-V 0x1A 05 menu items modelled by the simulator, as
 # ``(item, (default, bcd_bytes))``. The four MOD-input sources (0x0091-
@@ -563,6 +565,18 @@ class MockIcomRadio(AudioPortMixin):
             selected VFO; requires ``vfo_ab``. LIVE G7250 over LAN
             (2026-12-07, MOR-5458/MOR-5463). Default False keeps the Icom
             selected/unselected meaning.
+        main_sub_selectors: give the ``25``/``26`` selector byte a fixed
+            meaning (``00`` = MAIN, ``01`` = SUB) whichever receiver is
+            selected; requires ``dual_receiver`` and excludes
+            ``absolute_vfo_selectors``. Documented in the IC-7610 CI-V
+            Reference Guide (2021), p.13; the answers with SUB selected are
+            not recorded. Default False keeps the selected/unselected meaning.
+        transmit_rule: which receiver a key-down uses with Split off and on
+            (:class:`~rigplane_testkit.transmit_side.TransmitRule`); requires
+            ``stateful_ptt``. Each off-to-on PTT change is then recorded in
+            :attr:`key_downs`, and ``1C 03`` answers that receiver's
+            frequency. Default None records nothing and leaves ``1C 03`` to
+            ``recorded_answers``.
         scope_stream: opt-in replay of recorded ``27 00`` scope waves at
             the measured MAIN/SUB cadence. Off by default. Only complete
             frames from the committed ``scope`` window are emitted.
@@ -699,6 +713,8 @@ class MockIcomRadio(AudioPortMixin):
         dual_receiver: bool = False,
         vfo_ab: bool = False,
         absolute_vfo_selectors: bool = False,
+        main_sub_selectors: bool = False,
+        transmit_rule: TransmitRule | None = None,
         scope_stream: bool = False,
         scope_blank_waves: bool = False,
         rx_source: RxSource | None = None,
@@ -795,6 +811,12 @@ class MockIcomRadio(AudioPortMixin):
         if absolute_vfo_selectors and not vfo_ab:
             raise ValueError("absolute_vfo_selectors requires vfo_ab")
         self._absolute_vfo_selectors = absolute_vfo_selectors
+        if main_sub_selectors and (not dual_receiver or absolute_vfo_selectors):
+            raise ValueError(
+                "main_sub_selectors requires dual_receiver and excludes "
+                "absolute_vfo_selectors"
+            )
+        self._main_sub_selectors = main_sub_selectors
         # MOR-4036: the set of CI-V mode bytes that can carry the DATA flag
         # (None = every mode, today's behaviour — unchanged for all existing
         # tests). When set, a 0x26 SET whose data byte is non-zero for a mode
@@ -908,6 +930,14 @@ class MockIcomRadio(AudioPortMixin):
         # (monotonic time, on).
         self.ptt_transitions: list[tuple[float, bool]] = []
         self.ptt_set_writes: list[tuple[float, bool]] = []
+        # The receiver each off-to-on change transmitted on (``transmit_rule``).
+        self.key_downs: list[VfoRecord] = []
+        self._transmit_rule = transmit_rule
+        if transmit_rule is not None:
+            if not stateful_ptt:
+                raise ValueError("transmit_rule requires stateful_ptt")
+            for split in (False, True):  # refuse a receiver this radio lacks
+                self.vfo(transmit_rule.side(split))
 
         # Fault injection
         self.drop_rate: float = drop_rate  # probability [0,1] of dropping a reply
@@ -1246,7 +1276,29 @@ class MockIcomRadio(AudioPortMixin):
             self.ptt_set_writes.append((time.monotonic(), on))
         if on != self._ptt_state:
             self.ptt_transitions.append((time.monotonic(), on))
+            if on and self._transmit_rule is not None:
+                self.key_downs.append(self.vfo(self._transmit_rule.side(self.split_on)))
         self._ptt_state = on
+
+    @property
+    def split_on(self) -> bool:
+        """The simulator's own Split state (``0F``)."""
+        return self._split_on
+
+    @property
+    def selected_receiver(self) -> TransmitSide:
+        """The receiver the simulator itself has selected (``07 D0``/``D1``)."""
+        return "SUB" if self._selected_receiver else "MAIN"
+
+    def vfo(self, receiver: TransmitSide) -> VfoRecord:
+        """The simulator's own values for *receiver*, whichever is selected."""
+        if receiver == "SUB" and not self._dual_receiver:
+            raise ValueError("this simulated radio has no SUB receiver")
+        if receiver == self.selected_receiver:
+            frequency, mode = self._frequency, self._mode
+        else:
+            frequency, mode = self._unselected_frequency, self._unselected_mode
+        return VfoRecord(receiver, frequency, Mode(mode).name)
 
     # ------------------------------------------------------------------
     # Session-lifecycle test knobs
@@ -2829,6 +2881,8 @@ class MockIcomRadio(AudioPortMixin):
 
     def _selector_is_selected(self, selector: int) -> bool:
         """Whether a ``25``/``26`` selector byte addresses the selected VFO."""
+        if self._main_sub_selectors:
+            return selector == self._selected_receiver
         if self._absolute_vfo_selectors:
             return ("A" if selector == 0x00 else "B") == self._selected_vfo_letter
         return selector == 0x00
@@ -3173,6 +3227,15 @@ class MockIcomRadio(AudioPortMixin):
                 state = 0x01 if self._ptt_state else 0x00
                 return self._civ_frame(
                     to, frm, _CMD_PTT, sub=_SUB_PTT, data=bytes([state])
+                )
+            if sub == _SUB_TX_FREQ and not rest and self._transmit_rule is not None:
+                keyed = self.vfo(self._transmit_rule.side(self.split_on))
+                return self._civ_frame(
+                    to,
+                    frm,
+                    _CMD_PTT,
+                    sub=_SUB_TX_FREQ,
+                    data=bcd_encode(keyed.frequency_hz),
                 )
             if (
                 sub == _SUB_TUNER
