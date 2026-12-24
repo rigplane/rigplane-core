@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import struct
 import sys
 import wave
@@ -90,6 +91,8 @@ _LOGIN = {"username": "testuser", "password": "testpass"}
 _FRAME_MS = 20
 # How long one leg may wait for its real event before it counts as failed.
 _PATIENCE_S = 8.0
+# A socket reader ends with the rig, not on a quiet channel.
+_READER_TIMEOUT_S = 120.0
 
 # Different tones, so audio from one direction cannot pass for the other.
 _RX_MARKER = MarkerSpec(freq_hz=700.0, duration_s=0.6, gaps=((0.24, 0.32),))
@@ -245,6 +248,7 @@ class _Client:
     rx_rate: int = 0
     tx_rate: int = 0
     rx_pcm: bytearray = field(default_factory=bytearray)  # mono: first channel
+    replies: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     async def open(self) -> None:
         await self.control.connect()
@@ -262,12 +266,35 @@ class _Client:
         )
         self.rx_rate = rx["sample_rate"]
 
+    async def read_control(self) -> None:
+        """Read the control channel until cancelled: the server drops a client
+        that lets its state updates pile up."""
+        while True:
+            opcode, payload = await _ws_recv_frame(
+                self.control._reader,  # noqa: SLF001
+                timeout=_READER_TIMEOUT_S,
+            )
+            if opcode != 0x1:
+                continue
+            message = json.loads(payload)
+            if message.get("type") == "response":
+                self.replies[message["id"]] = message
+
+    async def command(self, name: str) -> dict[str, Any]:
+        """Send one command; its reply."""
+        await self.control.send({"type": "cmd", "id": name, "name": name, "params": {}})
+        return await await_until(
+            lambda: self.replies.get(name),
+            timeout=_GATE_TIMEOUT_S,
+            description=f"the reply to {name}",
+        )
+
     async def listen(self) -> None:
         """Collect RX audio until cancelled."""
         while True:
             opcode, payload = await _ws_recv_frame(
                 self.audio._reader,  # noqa: SLF001
-                timeout=_GATE_TIMEOUT_S,
+                timeout=_READER_TIMEOUT_S,
             )
             if opcode != 0x2 or payload[0] != MSG_TYPE_AUDIO_RX:
                 continue
@@ -369,12 +396,16 @@ async def _rig(
         try:
             await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
             await client.open()
-            listener = asyncio.create_task(client.listen())
+            readers = [
+                asyncio.create_task(client.listen()),
+                asyncio.create_task(client.read_control()),
+            ]
             try:
                 yield _Rig(backend, audio, stack, client)
             finally:
-                listener.cancel()
-                await asyncio.gather(listener, return_exceptions=True)
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
         finally:
             await client.audio.close()
             await client.control.close()
@@ -434,7 +465,7 @@ async def _run_scenario(
 
         # PTT: the radio itself must transmit, and Core must see it do so.
         assert not rig.transmitting()
-        reply = await client.control.command("key", "ptt_on")
+        reply = await client.command("ptt_on")
         if not await rig.reached(rig.transmitting):
             problems["ptt"] = [f"the radio never transmitted; Core replied {reply}"]
         elif not await rig.reached(
@@ -458,7 +489,7 @@ async def _run_scenario(
         aired = audio.on_air()
 
         # Back to receive.
-        await client.control.command("unkey", "ptt_off")
+        await client.command("ptt_off")
         if not await rig.reached(lambda: not rig.transmitting()):
             problems["release"] = ["the radio kept transmitting after PTT off"]
 
