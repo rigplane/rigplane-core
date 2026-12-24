@@ -167,6 +167,10 @@ function exportRow(
   const unknown = (column: string, field: string): void => {
     notes.push({ row: index, column, field, code: 'value-unknown', from: null, to: null });
   };
+  // CHIRP opens a blank Offset as 0 and a tone type without its value as 88.5
+  // or 023 NN, without a warning, and those could then go into a radio. A
+  // setting whose value is unknown is therefore left blank and named in Comment.
+  const unreported: string[] = [];
   let offsetCell = '';
   if (channel.split) {
     // A radio record keeps the transmit frequency in its second block (null:
@@ -177,15 +181,18 @@ function exportRow(
       : (channel.txBlock?.frequencyHz ?? null);
     if (txHz === null) {
       unknown('Offset', 'offsetHz');
+      unreported.push('split on');
+      duplexCell = '';
     } else if (!Number.isInteger(txHz) || txHz <= 0 || txHz > MAX_MEMORY_CSV_FREQUENCY_HZ) {
       return fail({ code: 'out-of-range', column: 'Offset', value: String(txHz) });
     } else {
       offsetCell = formatMhz(txHz);
     }
   } else if (duplexCell !== '' && offsetHz === null) {
-    // FTX-1: the shift size is a band menu value. Writing 0 would turn the
-    // repeater into a simplex channel without a word.
+    // FTX-1: the shift size is a band menu value.
     unknown('Offset', 'offsetHz');
+    unreported.push(`shift ${duplexCell}`);
+    duplexCell = '';
   } else {
     offsetCell = formatMhz(offsetHz ?? 0);
   }
@@ -215,9 +222,16 @@ function exportRow(
   const cTone = checkTone(index, 'cToneFreq', channel.tsqlCentiHz);
   if (cTone.error) return fail(cTone.error);
 
-  if (toneMode === 'tone' && rTone.cell === '') unknown('rToneFreq', 'toneCentiHz');
-  if (toneMode === 'tsql' && cTone.cell === '') unknown('cToneFreq', 'tsqlCentiHz');
-  if (toneMode === 'dtcs' && channel.dtcsCode == null) unknown('DtcsCode', 'dtcsCode');
+  if (toneMode === 'tone' && rTone.cell === '') {
+    unknown('rToneFreq', 'toneCentiHz');
+    unreported.push('tone on');
+    toneCell = '';
+  }
+  if (toneMode === 'tsql' && cTone.cell === '') {
+    unknown('cToneFreq', 'tsqlCentiHz');
+    unreported.push('tone squelch on');
+    toneCell = '';
+  }
 
   let dtcsCell = '';
   if (channel.dtcsCode !== undefined && channel.dtcsCode !== null) {
@@ -254,10 +268,21 @@ function exportRow(
     }
   }
 
+  if (toneMode === 'dtcs' && (dtcsCell === '' || polarityCell === '')) {
+    if (dtcsCell === '') unknown('DtcsCode', 'dtcsCode');
+    // A polarity byte outside the four has its own note above.
+    else if (channel.dtcsPolarity == null) unknown('DtcsPolarity', 'dtcsPolarity');
+    unreported.push('DTCS on');
+    toneCell = '';
+  }
+
   const named = textCell(index, 'Name', 'name', channel.name ?? '');
   if (named.note) notes.push(named.note);
 
-  const commentRaw = commentFor?.(channel, index) ?? '';
+  const commentRaw = [
+    commentFor?.(channel, index),
+    ...(unreported.length > 0 ? [unreported.join(', '), 'values not reported by the radio'] : []),
+  ].filter(Boolean).join('; ');
   const commented = textCell(index, 'Comment', 'comment', commentRaw);
   if (commented.note) notes.push(commented.note);
 

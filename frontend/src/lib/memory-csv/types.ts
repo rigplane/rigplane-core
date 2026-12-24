@@ -80,7 +80,7 @@ export type MemoryCsvColumnMapping = Record<number, MemoryCsvColumnTarget>;
  */
 export type MemoryCsvNoteCode =
   | 'skipped-empty'
-  /** The radio reports a shift or a tone but not its value; the cell is blank. */
+  /** The radio reports a shift or a tone but not its value; neither is written, Comment names it. */
   | 'value-unknown'
   | 'value-dropped'
   | 'value-changed'
