@@ -163,19 +163,17 @@ async def test_ic7610_set_memory_contents_still_writes_the_record() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ic7610_memory_clear_still_writes() -> None:
+async def test_a_clear_form_the_guide_contradicts_is_refused() -> None:
+    """The IC-7610 profile declares the 0x0B clear (MOR-2055): an SDK call
+    is refused like the page's button, and nothing is sent."""
     transport = MockTransport()
     radio = _radio("IC-7610", transport)
     try:
-        await radio.memory_clear(10)
+        with pytest.raises(MemoryWriteUnverifiedError, match="memory clear"):
+            await radio.memory_clear(10)
     finally:
         radio._connected = False
-    assert len(transport.sent_packets) == 1
-    # Complete-frame golden; the 2-byte channel payload itself is the
-    # open MOR-2055 question, unchanged by this fix on purpose.
-    assert transport.sent_packets[0][CIV_HEADER_SIZE:] == bytes.fromhex(
-        "fefe98e00b0010fd"
-    )
+    assert transport.sent_packets == []
 
 
 @pytest.mark.asyncio
@@ -343,18 +341,16 @@ class TestHandlerWriteGate:
         assert queue.drain() == [SetMemoryContents(mem)]
 
     @pytest.mark.asyncio
-    async def test_ic7610_memory_clear_still_enqueues(self) -> None:
+    @pytest.mark.parametrize("source", ["http", "websocket"])
+    async def test_a_contradicted_clear_form_is_refused_and_not_enqueued(
+        self, source: str
+    ) -> None:
         handler, queue = self._handler("IC-7610")
-        # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
-        # ok-after-drain is pinned below.
-        result = await handler._enqueue_command(
-            "memory_clear", {"channel": 10}, source="http"
-        )
-        assert result == {"channel": 10}
-        from rigplane.web.radio_poller import MemoryClear
-
-        # A channel-list radio normalizes the omitted group to 0.
-        assert queue.drain() == [MemoryClear(10, 0)]
+        with pytest.raises(MemoryWriteUnverifiedError):
+            await handler._enqueue_command(
+                "memory_clear", {"channel": 10}, source=source
+            )
+        assert queue.drain() == []
 
     @pytest.mark.asyncio
     async def test_ws_response_carries_the_stable_error_code(self) -> None:
@@ -1016,15 +1012,15 @@ async def test_http_batch_refuses_layoutless_memory_writes_and_skips_the_rest() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "params", "wire"),
+    ("model", "name", "params", "wire"),
     [
-        ("memory_clear", {"channel": 5}, b"\x0b"),
-        ("set_memory_contents", _mem().__dict__, b"\x1a\x00"),
+        ("IC-7300", "memory_clear", {"channel": 5}, b"\x1a\x00\x00\x05\xff"),
+        ("IC-7610", "set_memory_contents", _mem().__dict__, b"\x1a\x00"),
     ],
     ids=["memory_clear", "set_memory_contents"],
 )
 async def test_memory_writes_from_the_http_api_defer_until_quiet_rx(
-    name: str, params: dict[str, Any], wire: bytes
+    model: str, name: str, params: dict[str, Any], wire: bytes
 ) -> None:
     """API to drain while keyed, through the production poller loop: the
     posted request enqueues, the loop's own staging holds it (no wire
@@ -1037,7 +1033,7 @@ async def test_memory_writes_from_the_http_api_defer_until_quiet_rx(
     )
 
     transport = MockTransport()
-    radio = _radio("IC-7610", transport)
+    radio = _radio(model, transport)
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
     # Keep the loop off the radio's poll surfaces: this test's wire

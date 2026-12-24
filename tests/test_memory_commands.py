@@ -335,13 +335,11 @@ class TestIcomRadioMemoryMethods:
     assertion.
     """
 
-    def _make_radio(self) -> MagicMock:
-        rig = load_rig(RIG_DIR / "ic7610.toml")
+    def _make_radio(self, rig_file: str = "ic7610.toml") -> MagicMock:
+        rig = load_rig(RIG_DIR / rig_file)
         radio = MagicMock()
         radio._radio_addr = RADIO_ADDR
-        # MOR-3644: the write gate reads the loaded profile; this mock
-        # radio stands for the IC-7610, whose profile declares the
-        # verified 26-byte write layout.
+        # MOR-3644: the write gate reads the loaded profile.
         radio._profile = rig.to_profile()
         radio._send_fire_and_forget = AsyncMock()
         radio._send_civ_expect = AsyncMock(
@@ -388,12 +386,12 @@ class TestIcomRadioMemoryMethods:
     async def test_memory_clear_calls_builder(self) -> None:
         from rigplane.radio import IcomRadio
 
-        radio = self._make_radio()
+        radio = self._make_radio("ic7300.toml")
         bound = IcomRadio.memory_clear.__get__(radio, type(radio))
         await bound(7)
         radio._send_civ_expect.assert_called_once()
         frame_arg = radio._send_civ_expect.call_args[0][0]
-        assert frame_arg[4] == 0x0B
+        assert frame_arg[4:-1] == b"\x1a\x00\x00\x07\xff"
 
     @pytest.mark.asyncio
     async def test_set_memory_mode_rejects_invalid_channel(self) -> None:
@@ -705,6 +703,8 @@ class TestHandlerMemoryDispatch:
     @pytest.mark.asyncio
     async def test_memory_clear_dispatch(self) -> None:
         handler, q = self._make_handler()
+        # IC-7610's own clear form is refused (MOR-2055).
+        handler._radio.profile = load_rig(RIG_DIR / "ic7300.toml").to_profile()
         # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
         # ok-after-drain is pinned in test_memory_write_gate.py.
         result = await handler._enqueue_command(
