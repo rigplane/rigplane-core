@@ -294,8 +294,8 @@ export class ManagedTxController {
         }
         // While this page's own key is still unanswered the acceptance
         // confirms nothing — the key may arrive after the stop (MOR-5766):
-        // the debt stays until the last key settles, whose re-read then
-        // ends it when the station is in receive.
+        // the debt stays for a later stop's answer, the lifting finger,
+        // or the next ordinary read.
         if (generation === this.#generation && this.#keysInFlight === 0) this.#holdStopUnconfirmed = false;
       }
     }
@@ -482,16 +482,12 @@ export class ManagedTxController {
     if (this.#overtakenTransmits.delete(generation)) {
       if (!refused) {
         // The late stop is this latch's own: mark it owed so the stop is
-        // a new request that reports once, and a later press stops it.
-        // Arm BEFORE settling: the last key's settle re-reads while a debt
-        // is set, and that read must see this debt — its generation capture
-        // then predates the automatic stop below, so the stop's own
-        // increment keeps the read from clearing what it just armed.
-        // Settling first would start the read before the debt exists, and
-        // the unchanged generation would let it clear the new debt.
+        // a new request that reports once, and a later press stops it. The
+        // last key's settle re-reads nothing while it may have keyed, so
+        // settling first changes nothing else.
+        this.#settleKeyClaim(true);
         this.#latchStopUnconfirmed = true;
         if (this.#flow !== 'idle') this.#latchStopGeneration = this.#generation;
-        this.#settleKeyClaim(true);
         if (this.#flow === 'idle') void this.forceOff({ automatic: true });
       } else {
         this.#settleKeyClaim(false);
@@ -547,7 +543,9 @@ export class ManagedTxController {
     // A refused last key leaves a stop debt with no later answer to clear
     // it: the next press would stop instead of keying. Re-read once — with
     // no key unanswered a receive now truthfully ends the debt (MOR-5766).
-    if (!this.#disposed
+    // A key that may have keyed keeps its claim and ends no debt: the read
+    // would only repeat the pre-key receive while the key may still land.
+    if (!uncertain && !this.#disposed
       && (this.#latchStopUnconfirmed || this.#holdStopUnconfirmed)) {
       void this.refresh();
     }

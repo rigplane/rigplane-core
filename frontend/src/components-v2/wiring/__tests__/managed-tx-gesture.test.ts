@@ -794,6 +794,7 @@ describe('slow second tap through the real createPttHold (MOR-5766)', () => {
     vi.advanceTimersByTime(50);
     pointerAt(document.body, 'pointerup', 1400);
     pointerAt(node, 'pointerdown', 1700);
+    vi.advanceTimersByTime(50);
     expect(order).toEqual(['pttOn', 'pttOff', 'pttOn']);
   });
 

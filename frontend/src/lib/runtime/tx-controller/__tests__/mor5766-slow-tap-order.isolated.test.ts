@@ -135,38 +135,30 @@ function createRig() {
     isRefusal: (error: unknown) => error instanceof ManagedTransmitError,
     sendPtt: async (operation: PttOperation): Promise<Outcome> => {
       pttCalls.push(operation);
+      // The command takes effect on arrival, in send order; only its
+      // answer is late. A late answer never keys or un-keys on its own.
+      applyKey(operation);
       const queued = takeQueued(operation);
-      if (queued !== undefined) {
-        const outcome = await queued;
-        if (outcome === 'accepted') applyKey(operation);
-        return outcome;
-      }
+      if (queued !== undefined) return queued;
       const heldAnswer = held.get(operation);
       if (heldAnswer !== undefined) {
         held.delete(operation);
-        const outcome = await heldAnswer;
-        if (outcome === 'accepted') applyKey(operation);
-        return outcome;
+        return heldAnswer;
       }
-      applyKey(operation);
       return 'accepted';
     },
     submit: async (operation: ManagedOperation): Promise<Outcome> => {
       submitCalls.push(operation);
+      // Same arrival-order rule as sendPtt above: the effect lands when
+      // the command is sent, only the answer waits.
+      applyKey(operation);
       const queued = takeQueued(operation);
-      if (queued !== undefined) {
-        const outcome = await queued;
-        if (outcome === 'accepted') applyKey(operation);
-        return outcome;
-      }
+      if (queued !== undefined) return queued;
       const heldAnswer = held.get(operation);
       if (heldAnswer !== undefined) {
         held.delete(operation);
-        const outcome = await heldAnswer;
-        if (outcome === 'accepted') applyKey(operation);
-        return outcome;
+        return heldAnswer;
       }
-      applyKey(operation);
       return 'accepted';
     },
     onLatchRefusal: () => {},

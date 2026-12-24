@@ -862,6 +862,48 @@ describe('MOR-5766.4 a key with no readable answer reads uncertain while stale',
     await rig.controller.refresh();
     expect(txClaim(rig.controller.snapshot())).toBe('none');
   });
+
+  it('fault: ptt_on lost without a readable answer after an accepted stop, reads fail or are stale: still uncertain', async () => {
+    const rig = createRig();
+    const key = deferred<Outcome>();
+    rig.hold('ptt_on', key.promise);
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+
+    // The hold's stop is answered first, so a debt is set while the key
+    // is still unanswered.
+    const stop = deferred<Outcome>();
+    rig.hold('force_off', stop.promise);
+    void rig.controller.forceOff();
+    await flush();
+    stop.resolve('accepted');
+    await flush();
+
+    // The key is lost without a readable answer: it may still have keyed,
+    // so the last key's settle must not re-read the stop's receive away.
+    // A hold sends no late stop; the claim just stays.
+    key.reject(new Error('network'));
+    await flush();
+    expect(rig.isKeyClaimed()).toBe(true);
+    expect(rig.submitCalls).toEqual(['force_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+
+    // Failing reads, then stale data, keep the uncertain claim.
+    rig.failReads(true);
+    await rig.controller.refresh();
+    expect(rig.isKeyClaimed()).toBe(true);
+    const state = rig.controller.snapshot();
+    expect(state.fresh).toBe(false);
+    expect(state.txRisk).toBe('uncertain');
+    expect(txClaim(state)).toBe('owed');
+
+    // The next ordinary receive applied after the answer ends it.
+    rig.failReads(false);
+    rig.showFresh();
+    await rig.controller.refresh();
+    expect(rig.isKeyClaimed()).toBe(false);
+  });
 });
 
 describe('MOR-5766.5 an unanswered stop still feeds the failed line, once', () => {
