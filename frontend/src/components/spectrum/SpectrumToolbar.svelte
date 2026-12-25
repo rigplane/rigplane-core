@@ -1201,7 +1201,9 @@
   }
 
   .region-btn.active {
-    color: #00d4ff;
+    /* MOR-6436 follow-up: the fixed cyan is 1.1-1.5:1 on the light popover
+     * surfaces; the themed selected colour keeps dark themes on cyan. */
+    color: var(--v2-text-selected, #00d4ff);
     border-color: rgba(0, 212, 255, 0.4);
     background: rgba(0, 212, 255, 0.1);
   }
@@ -1325,12 +1327,15 @@
   .gear-btn:active {
     background: rgba(0, 212, 255, 0.1);
     border-color: rgba(0, 212, 255, 0.4);
-    color: #00d4ff;
+    /* MOR-6436 follow-up: the fixed cyan is 1.1-1.5:1 on the light popover
+     * surfaces; the themed selected colour keeps dark themes on cyan. */
+    color: var(--v2-text-selected, #00d4ff);
   }
 
   /* MOR-4605: the latched AUTO state mirrors the toolbar's active key. */
   .gear-btn.active {
-    color: #00d4ff;
+    /* MOR-6436 follow-up: same themed selected colour as above. */
+    color: var(--v2-text-selected, #00d4ff);
     border-color: rgba(0, 212, 255, 0.3);
     background: rgba(0, 212, 255, 0.1);
   }

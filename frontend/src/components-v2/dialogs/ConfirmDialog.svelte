@@ -273,6 +273,17 @@
     color: var(--btn-on-accent-text, #0a0a0f);
   }
 
+  /* MOR-6436 follow-up: the faded white-on-accent composites to 2.8-2.9:1 in
+   * nord-light, github-light and solarized-light. Light themes repaint the
+   * disabled primary key as an opaque quiet key through the tokens below
+   * (dark themes leave them unset, so this rule changes nothing there). */
+  .btn-primary:disabled {
+    background: var(--btn-primary-disabled-bg, var(--v2-accent-cyan, #06b6d4));
+    border-color: var(--btn-primary-disabled-bg, var(--v2-accent-cyan, #06b6d4));
+    color: var(--btn-disabled-text, var(--btn-on-accent-text, #0a0a0f));
+    opacity: var(--btn-primary-disabled-opacity, var(--btn-disabled-opacity, 0.4));
+  }
+
   .btn-primary:hover:not(:disabled) {
     background: #22c5e3;
     border-color: #22c5e3;

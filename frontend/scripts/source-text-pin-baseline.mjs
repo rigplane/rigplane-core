@@ -143,6 +143,8 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/components-v2/panels/lcd/__tests__/AmberTelemetryStrip.isolated.test.ts::AmberTelemetryStrip > unread meters (MOR-2659) > reserves the tile-value box for the widest text it can show",
   "src/components-v2/panels/lcd/__tests__/VfoControlPanel.authority.isolated.test.ts::VfoControlPanel authority boundary > has only reviewed adapter bindings and the shared pure TUNE gate",
   "src/components-v2/panels/lcd/__tests__/audio-fft-demand.isolated.test.ts::LCD audio-FFT demand ownership > contains no direct transport or hardware-scope fallback",
+  "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436 follow-up: disabled primary words in the dialogs > `${id}: disabled primary words are at least 3:1`",
+  "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436 follow-up: selected words on the scope popovers > `${id}: selected words are at least 4.5:1`",
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: by-schedule mark > `${id}: mark is at least 4.5:1 on its chip`",
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: dark themes keep the colours they had > `${id}: the changed places are painted as before`",
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: pale palettes > solarized-light: explanations and labels are at least 4.5:1",

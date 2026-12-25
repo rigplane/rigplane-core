@@ -78,6 +78,14 @@ function rgba(value: string, tokens: Tokens): [...Rgb, number] {
 
 const ref = (name: string) => `var(${name})`;
 
+/** Like rule(), but returns '' when the selector has no rule (the :disabled
+ * wins over the base key, so the override may not exist on old code). */
+function findRule(source: string, selector: string): string {
+  const name = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const blocks = [...source.matchAll(new RegExp(`(?<=^|[{},])\\s*${name}\\s*(?:,[^{}]*)?\\{([^{}]*)\\}`, 'g'))];
+  return blocks.map((block) => block[1]).join('\n');
+}
+
 const over = (top: number[], under: Rgb, opacity = 1): Rgb =>
   under.map((c, i) => top[i] * (top[3] ?? 1) * opacity + c * (1 - (top[3] ?? 1) * opacity)) as Rgb;
 
@@ -175,6 +183,24 @@ const ON_ACCENT: Array<[string, string]> = [
     'color: var(--v2-vfo-main-freq-selected-text); background: var(--v2-vfo-main-freq-selected-bg);'],
 ];
 
+/** Selected option words on the scope popovers (MOR-6436 follow-up). The
+ * fixed cyan they used to read is 1.1-1.5:1 on the light popover surfaces;
+ * the selection wash is part of the stack. */
+const SELECTED: Array<[string, string, string[]]> = [
+  ['settings selected option', declared(rule(settings, '.setting-btn.active'), 'color'),
+    [declared(rule(settings, '.scope-settings-popover'), 'background'),
+      declared(rule(settings, '.setting-btn.active'), 'background')]],
+  ['display gear hovered key', declared(rule(toolbar, '.gear-btn:hover'), 'color'),
+    [declared(rule(toolbar, '.display-gear-popover'), 'background'),
+      declared(rule(toolbar, '.gear-btn:hover'), 'background')]],
+  ['display gear selected key', declared(rule(toolbar, '.gear-btn.active'), 'color'),
+    [declared(rule(toolbar, '.display-gear-popover'), 'background'),
+      declared(rule(toolbar, '.gear-btn.active'), 'background')]],
+  ['layer selected region', declared(rule(toolbar, '.region-btn.active'), 'color'),
+    [declared(rule(toolbar, '.layer-dropdown'), 'background'),
+      declared(rule(toolbar, '.region-btn.active'), 'background')]],
+];
+
 function weakest(pairs: Array<[string, string, string[]]>, tokens: Tokens, minimum = 4.5): string[] {
   return pairs.flatMap(([label, color, layers]) => {
     const under = opaque(layers, tokens);
@@ -246,6 +272,36 @@ describe('MOR-6436: by-schedule mark', () => {
   }
 });
 
+describe('MOR-6436 follow-up: selected words on the scope popovers', () => {
+  for (const { id, tokens } of light) {
+    it(`${id}: selected words are at least 4.5:1`, () => {
+      expect(weakest(SELECTED, tokens)).toEqual([]);
+    });
+  }
+});
+
+describe('MOR-6436 follow-up: disabled primary words in the dialogs', () => {
+  for (const { id, tokens } of light) {
+    it(`${id}: disabled primary words are at least 3:1`, () => {
+      const weak: string[] = [];
+      for (const [label, source] of [['report dialog', report], ['confirm dialog', confirm]] as Array<[string, string]>) {
+        // The :disabled rule wins over the base key rule, as in the cascade
+        // (it does not exist on old code, where the faded accent shows).
+        const body = [findRule(source, '.btn-primary'), findRule(source, '.btn:disabled'),
+          findRule(source, '.btn-primary:disabled')].join('\n');
+        const modal = opaque([declared(rule(source, '.modal'), 'background')], tokens);
+        const opacity = Number(literal(declared(body, 'opacity'), tokens));
+        const key = over(rgba(declared(body, 'background'), tokens), modal);
+        // Same faded-key model as the More panel above: the whole key (words
+        // and face) is faded over the modal backdrop.
+        const ratio = contrast(over(rgba(declared(body, 'color'), tokens), modal, opacity), over(key, modal, opacity));
+        if (ratio < 3) weak.push(`${label} ${ratio.toFixed(2)}:1`);
+      }
+      expect(weak).toEqual([]);
+    });
+  }
+});
+
 describe('MOR-6436: dark themes keep the colours they had', () => {
   for (const { id, own, tokens } of dark) {
     it(`${id}: the changed places are painted as before`, () => {
@@ -267,6 +323,12 @@ describe('MOR-6436: dark themes keep the colours they had', () => {
       expect(own).not.toHaveProperty('--btn-on-accent-text');
       expect(base['--v2-vfo-main-freq-selected-text']).toBe('var(--btn-on-accent-text, var(--v2-text-white))');
       expect(own).not.toHaveProperty('--btn-disabled-text');
+      expect(own).not.toHaveProperty('--v2-text-selected');
+      expect(literal(declared(rule(settings, '.setting-btn.active'), 'color'), tokens)).toBe('#00d4ff');
+      expect(literal(declared(rule(toolbar, '.gear-btn.active'), 'color'), tokens)).toBe('#00d4ff');
+      expect(literal(declared(rule(toolbar, '.region-btn.active'), 'color'), tokens)).toBe('#00d4ff');
+      expect(own).not.toHaveProperty('--btn-primary-disabled-bg');
+      expect(own).not.toHaveProperty('--btn-primary-disabled-opacity');
       expect(literal(declared(disabledKey, 'opacity'), tokens)).toBe('0.45');
       expect(literal(declared(disabledSection, 'opacity'), tokens)).toBe('0.45');
       expect(literal(declared(disabledKey, 'color'), tokens)).toBe(literal('var(--v2-text-dim)', tokens));

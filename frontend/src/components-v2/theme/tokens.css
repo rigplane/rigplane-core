@@ -74,6 +74,11 @@
   /* Amber text (MOR-6436): the reason lines of the scope "More" panel. Light
    * themes override it with their own dark amber. */
   --v2-text-amber: #c9a14a;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): the
+   * fixed cyan below is 1.1-1.5:1 on the light popover surfaces. Light
+   * themes override it with their own dark selected colour (at least 4.5:1
+   * on --v2-bg-darkest with the selection wash); the dark default stays cyan. */
+  --v2-text-selected: #00d4ff;
   /* "By schedule" mark in the status bar (MOR-6436): dim text on an input
    * surface. Light themes that fall below 4.5:1 override it with their own
    * secondary text; the dark default stays the dim colour. */

@@ -210,6 +210,14 @@
    * Dark themes leave both unset and keep the defaults of control-button.css. */
   --btn-disabled-text: var(--v2-text-primary);
   --btn-disabled-opacity: 0.65;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): a
+   * darkened teal, 5.1:1 on --v2-bg-darkest with the selection wash. */
+  --v2-text-selected: #045159;
+  /* Disabled primary keys (MOR-6436 follow-up): the disabled key reads as
+   * an opaque quiet key (8.5:1) instead of a faded accent one. Dark themes
+   * leave both unset and keep the faded accent look. */
+  --btn-primary-disabled-bg: var(--v2-bg-input);
+  --btn-primary-disabled-opacity: 1;
   --v2-bipolar-gradient-edge: rgba(60, 56, 54, 0.06);
   --v2-bipolar-gradient-center: rgba(60, 56, 54, 0.03);
   --v2-bipolar-border: rgba(60, 56, 54, 0.10);

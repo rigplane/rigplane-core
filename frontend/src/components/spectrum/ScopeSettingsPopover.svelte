@@ -206,7 +206,9 @@
   }
 
   .setting-btn.active {
-    color: #00d4ff;
+    /* MOR-6436 follow-up: the fixed cyan is 1.1-1.5:1 on the light popover
+     * surfaces; the themed selected colour keeps dark themes on cyan. */
+    color: var(--v2-text-selected, #00d4ff);
     border-color: rgba(0, 212, 255, 0.3);
     background: rgba(0, 212, 255, 0.1);
   }
