@@ -264,6 +264,8 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    attenuator_steps,
+    provider_meter_calibrations,
     provider_mode_catalog,
     provider_preamp_values,
     provider_state_vfo_scheme,
@@ -1053,10 +1055,18 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     rated maximum (``raw_255``, Icom) from one that is a fraction of the flat
     maximum (``watts``, Yaesu CAT). Absent when the radio does not declare it:
     nothing is guessed.
+
+    MOR-6177: a radio whose state is provider-owned (an external rigctld)
+    never states a ``powerUnit``. Hamlib reports RFPOWER only as a fraction
+    0..1 and does not say what 1.0 is in watts on a band, so a watts label
+    would be a guess; the configured model only lends its catalogs to the
+    document, and ``powerUnit`` is not a catalog. ``maxPowerW`` stays.
     """
     if profile.max_watts is None:
         return {}
     payload: dict[str, object] = {"maxPowerW": profile.max_watts}
+    if isinstance(radio, ProviderOwnedStateCapable):
+        return payload
     unit = getattr(radio, "native_power_unit", None)
     if unit in ("raw_255", "watts"):
         payload["powerUnit"] = unit
@@ -1089,6 +1099,7 @@ def _provider_owned_capability_facts(
     """
     modes = provider_mode_catalog(radio)
     preamp = provider_preamp_values(radio)
+    attenuator = attenuator_steps(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
@@ -1100,6 +1111,9 @@ def _provider_owned_capability_facts(
         # (off) is always valid, levels 1..N select its N values in order.
         # Unknown (not a provider-owned radio) claims nothing.
         "preValues": [] if preamp is None else [0, *range(1, len(preamp) + 1)],
+        # MOR-3879: the dB values the daemon lists, behind 0 (off). Left out,
+        # the panel offers a ladder of its own that the radio may refuse.
+        "attValues": [] if attenuator is None else list(attenuator),
     }
 
 
@@ -5052,6 +5066,10 @@ class WebServer:
             preamp = provider_preamp_values(self._radio)
             if preamp is not None:
                 capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
+        if isinstance(self._radio, ProviderOwnedStateCapable):
+            attenuator = attenuator_steps(self._radio)
+            if attenuator is not None:
+                capabilities["attValues"] = list(attenuator)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5723,6 +5741,13 @@ class WebServer:
                 result["meterRedlines"] = mr
             if result:
                 return result
+        # MOR-6177: a provider-owned backend may publish its protocol's
+        # scale geometry through the typed contract (MOR-6232's preamp
+        # twin); anything else falls through to the profile below.
+        provider_mc = provider_meter_calibrations(self._radio) if self._radio else None
+        if provider_mc:
+            result["meterCalibrations"] = provider_mc
+            return result
         # Fallback to profile. A provider-owned backend (external rigctld,
         # MOR-2901) has none: no calibration keys are fabricated.
         profile = self._get_profile_unless_provider_owned()
@@ -5990,6 +6015,10 @@ class WebServer:
             preamp = provider_preamp_values(self._radio)
             if preamp is not None:
                 payload["preValues"] = [0, *range(1, len(preamp) + 1)]
+            if isinstance(self._radio, ProviderOwnedStateCapable):
+                attenuator = attenuator_steps(self._radio)
+                if attenuator is not None:
+                    payload["attValues"] = list(attenuator)
         else:
             payload.update(_provider_owned_capability_facts(self._radio, caps))
         topology = _provider_owned_topology(self._radio, caps)
