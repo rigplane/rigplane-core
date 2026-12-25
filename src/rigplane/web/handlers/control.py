@@ -1265,8 +1265,11 @@ class ControlHandler:
                 receive_task.result()
             if unregister_error is not None:
                 raise unregister_error
-        if not event_task.cancelled() and (exc := event_task.exception()) is not None:
-            raise exc
+        if (
+            not event_task.cancelled()
+            and (sender_error := event_task.exception()) is not None
+        ):
+            raise sender_error
 
     async def _receive_commands(
         self,
