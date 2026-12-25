@@ -3023,6 +3023,13 @@ async def _run_with_startup_output(
     managed_tx_composition: ManagedTxCompositionPort | None = None
     candidate_composition: ManagedTxComposition | None = None
     rigctld_exit_record: ResidentLock | None = None
+
+    async def record_session_start(_event: object) -> None:
+        # The live command path is ready for its first PTT read. Until now,
+        # even an interrupted startup must leave the previous hint intact.
+        if rigctld_exit_record is not None:
+            rigctld_exit_record.mark_session_started()
+
     if args.command in ("web", "station"):
         try:
             import platformdirs
@@ -3031,12 +3038,13 @@ async def _run_with_startup_output(
 
             migrate_legacy_platformdirs()
             if isinstance(config, RigctldBackendConfig):
-                rigctld_exit_record = open_rigctld_exit_record(config)
+                rigctld_exit_record = open_rigctld_exit_record(config, defer_start=True)
             candidate_composition = ManagedTxComposition(
                 cast(ManagedTxActuator, radio),
                 config_path=(
                     Path(platformdirs.user_config_path("rigplane")) / "managed-tx.json"
                 ),
+                prepare_provider=record_session_start,
                 # The rigctld record is used only for startup release. Its
                 # later automatic releases still use the existing settlement.
                 previous_exit_clean=lock is not None and lock.previous_exit_clean,
@@ -3048,19 +3056,15 @@ async def _run_with_startup_output(
             install_managed_tx_composition(radio, candidate_composition)
             managed_tx_composition = candidate_composition
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            try:
-                if candidate_composition is not None:
-                    await _shutdown_managed_tx_composition(candidate_composition)
-            finally:
-                if rigctld_exit_record is not None:
-                    rigctld_exit_record.close()
+            if candidate_composition is not None:
+                await _shutdown_managed_tx_composition(candidate_composition)
             print(f"Error: managed TX composition unavailable: {exc}", file=sys.stderr)
             return 1
+        finally:
+            if managed_tx_composition is None and rigctld_exit_record is not None:
+                rigctld_exit_record.close()
 
     backstop: _ShutdownBackstop | None = None
-    shutdown_task = asyncio.current_task()
-    if args.command in ("web", "station") and shutdown_task is not None:
-        backstop = _ShutdownBackstop(shutdown_task, _first_signal_shutdown_bound_s())
 
     def mark_clean_exit() -> None:
         if (
@@ -3070,14 +3074,17 @@ async def _run_with_startup_output(
         ):
             lock.mark_clean_exit()
 
-    session = (
-        radio
-        if managed_tx_composition is None
-        else _ManagedTxRadioSession(
-            radio, managed_tx_composition, backstop, mark_clean_exit
-        )
-    )
+    session: Radio | _ManagedTxRadioSession = radio
     try:
+        shutdown_task = asyncio.current_task()
+        if args.command in ("web", "station") and shutdown_task is not None:
+            backstop = _ShutdownBackstop(
+                shutdown_task, _first_signal_shutdown_bound_s()
+            )
+        if managed_tx_composition is not None:
+            session = _ManagedTxRadioSession(
+                radio, managed_tx_composition, backstop, mark_clean_exit
+            )
         if args.command in ("web", "station") and (
             _startup_busy_hold_event_of(session) is not None
         ):
@@ -3276,7 +3283,6 @@ async def _run_with_startup_output(
         try:
             if isinstance(session, _ManagedTxRadioSession):
                 drained = await session.shutdown()
-                # A failed rigctld connect skips the session exit callback.
                 if (
                     drained
                     and rigctld_exit_record is not None
@@ -3288,6 +3294,8 @@ async def _run_with_startup_output(
                     )
                 ):
                     rigctld_exit_record.mark_clean_exit()
+            elif managed_tx_composition is not None:
+                await _shutdown_managed_tx_composition(managed_tx_composition)
         finally:
             if rigctld_exit_record is not None:
                 rigctld_exit_record.close()

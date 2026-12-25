@@ -161,13 +161,18 @@ def _read_holder_pid(path: Path) -> int | None:
 class ResidentLock:
     """A locked per-radio exit record, held until closed or exit."""
 
-    def __init__(self, identity: str, path: Path, handle: BinaryIO) -> None:
+    def __init__(
+        self, identity: str, path: Path, handle: BinaryIO, *, defer_start: bool = False
+    ) -> None:
         self.identity = identity
         self.path = path
         self.pid = os.getpid()
         self._handle = handle
         self._closed = False
-        self._previous_exit_clean = _exchange_hint(handle, str(self.pid))
+        self._started = not defer_start
+        self._previous_exit_clean = _exchange_hint(
+            handle, None if defer_start else str(self.pid)
+        )
 
     @property
     def previous_exit_clean(self) -> bool:
@@ -183,9 +188,16 @@ class ResidentLock:
     def closed(self) -> bool:
         return self._closed
 
+    def mark_session_started(self) -> None:
+        """Replace the previous hint once the deferred session can use TX."""
+        if not self._started:
+            _exchange_hint(self._handle, str(self.pid))
+            self._started = True
+
     def mark_clean_exit(self) -> None:
         """Clear the pid hint; the last step of a shutdown that owes nothing."""
-        _exchange_hint(self._handle, "")
+        if self._started:
+            _exchange_hint(self._handle, "")
 
     def close(self) -> None:
         if not self._closed:
@@ -209,8 +221,8 @@ class ResidentLock:
         self.close()
 
 
-def _exchange_hint(handle: BinaryIO, hint: str) -> bool | None:
-    """Write *hint* after the locked byte and return the previous exit state.
+def _exchange_hint(handle: BinaryIO, hint: str | None) -> bool | None:
+    """Read the previous exit state and replace the hint if supplied.
 
     Cleared is a file of exactly the locked byte: a new file is empty, and a
     process that did not end cleanly leaves its pid.
@@ -219,12 +231,13 @@ def _exchange_hint(handle: BinaryIO, hint: str) -> bool | None:
         handle.seek(0)
         # A PID is decimal and fits well within this bound.
         previous = handle.read(32)
-        # Empty first so a failed write cannot leave the previous clean hint.
-        handle.truncate(0)
-        handle.seek(0)
-        handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
-        handle.flush()
-        os.fsync(handle.fileno())
+        if hint is not None:
+            # Empty first so a failed write cannot leave the previous clean hint.
+            handle.truncate(0)
+            handle.seek(0)
+            handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
     except OSError as exc:
         logger.warning("radio exit record unavailable (%s)", exc)
         return None
@@ -274,12 +287,16 @@ def acquire_resident_lock(
 
 
 def open_rigctld_exit_record(
-    config: RigctldBackendConfig, *, cache_dir: str | Path | None = None
+    config: RigctldBackendConfig,
+    *,
+    cache_dir: str | Path | None = None,
+    defer_start: bool = False,
 ) -> ResidentLock | None:
     """Begin recording a managed session on an external rigctld endpoint.
 
     A concurrent client can use the radio immediately. It skips the record
     so it neither mistakes a live holder for a crash nor overwrites its hint.
+    With ``defer_start`` the old hint stays until ``mark_session_started``.
     """
     host, separator, zone = config.host.strip().partition("%")
     identity = f"rigctld:{host.lower()}{separator}{zone}:{config.port}"
@@ -292,7 +309,7 @@ def open_rigctld_exit_record(
     except OSError as exc:
         logger.warning("rigctld exit record unavailable (%s); starting without it", exc)
         return None
-    return ResidentLock(identity, path, handle)
+    return ResidentLock(identity, path, handle, defer_start=defer_start)
 
 
 def _open_locked_file(path: Path) -> BinaryIO:

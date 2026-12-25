@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Generic, TypeVar
 
+import platformdirs
 import pytest
 
 # Make tests/integration/ importable.
@@ -284,8 +285,12 @@ async def test_rigctld_start_releases_tx_left_by_a_crash(
 
 
 @pytest.mark.parametrize("previous_exit", ["absent", "clean", "crash"])
+@pytest.mark.parametrize("failure", ["config", "vfo_probe"])
 async def test_rigctld_start_without_a_ptt_read_preserves_the_previous_verdict(
-    rigctld_station: _Station[FakeRigctldServer], previous_exit: str
+    rigctld_station: _Station[FakeRigctldServer],
+    previous_exit: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     station = rigctld_station
     if previous_exit != "absent":
@@ -300,15 +305,29 @@ async def test_rigctld_start_without_a_ptt_read_preserves_the_previous_verdict(
         station.sim.state.ptt = 1
     before = station.offs()
     first_command = len(station.sim.commands_seen)
-    # Drop the startup connection at the VFO probe, before the PTT read.
-    station.sim.behavior.disconnect_commands.add("v")
-    try:
+    with contextlib.ExitStack() as cleanup:
+        if failure == "config":
+            with monkeypatch.context() as paths:
+                paths.setenv("HOME", str(station.home))
+                paths.setenv("XDG_CONFIG_HOME", str(station.home / "config"))
+                config = platformdirs.user_config_path("rigplane") / "managed-tx.json"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("{", encoding="utf-8")
+            cleanup.callback(config.unlink)
+        else:
+            # Drop the startup connection at the VFO probe, before the PTT read.
+            disconnects = station.sim.behavior.disconnect_commands
+            disconnects.add("v")
+            cleanup.callback(disconnects.remove, "v")
         child = await station.spawn()
         assert await asyncio.wait_for(child.wait(), _EXIT_BUDGET_S) == 1, station.log()
-    finally:
-        station.sim.behavior.disconnect_commands.remove("v")
+
     commands = station.sim.commands_seen[first_command:]
-    assert "v" in commands and "t" not in commands, station.log()
+    if failure == "config":
+        assert "managed TX TOT config is invalid" in station.log()
+        assert not commands, station.log()
+    else:
+        assert "v" in commands and "t" not in commands, station.log()
     assert station.offs() == before, station.log()
 
     await station.start()
@@ -318,6 +337,35 @@ async def test_rigctld_start_without_a_ptt_read_preserves_the_previous_verdict(
     else:
         assert station.ptt_on(), station.log()
         assert station.offs() == before, station.log()
+
+
+async def test_rigctld_disconnect_settles_the_unreadable_startup_ptt(
+    rigctld_station: _Station[FakeRigctldServer],
+) -> None:
+    station = rigctld_station
+    await station.start()
+    await station.key()
+    await station.kill()
+    assert station.ptt_on(), station.log()
+    before = station.offs()
+    first_command = len(station.sim.commands_seen)
+
+    station.sim.behavior.unsupported_commands.add("t")
+    try:
+        await station.start()
+        assert "t" in station.sim.commands_seen[first_command:], station.log()
+        assert station.offs() == before and station.ptt_on(), station.log()
+        status, body = await _http_json(station.port, "POST", "/api/v1/radio/disconnect")
+        assert status == 200 and body["status"] == "disconnected", body
+        assert station.offs() > before and not station.ptt_on(), station.log()
+        await station.quit()
+    finally:
+        station.sim.behavior.unsupported_commands.remove("t")
+
+    station.sim.state.ptt = 1  # A foreign TX started after the clean quit.
+    before = station.offs()
+    await station.start()
+    assert station.offs() == before and station.ptt_on(), station.log()
 
 
 async def test_rigctld_start_releases_tx_left_by_an_unconfirmed_quit(

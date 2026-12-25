@@ -35,7 +35,7 @@ from rigplane.runtime.managed_tx_effect_lane import (
     ReleaseLinkReopenable,
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
-from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.runtime.managed_tx_state import ActuationResult, ManagedTxIntentKind
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
@@ -204,7 +204,7 @@ class ManagedTxComposition:
         #: previous process that ended cleanly left none.
         self.startup_settled = previous_exit_clean
         self._release_unverified_startup_tx = release_unverified_startup_tx
-        #: A drain settled an unresolved start by completing its release.
+        #: A disconnect or drain settled an unresolved startup release.
         self.shutdown_settled_startup = False
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
@@ -353,16 +353,21 @@ class ManagedTxComposition:
                 return
             await self._release_transport_locked(identity)
 
-    async def _release_transport_locked(self, identity: object) -> None:
+    async def _release_transport_locked(self, identity: object) -> bool:
         if self._live_transport_identity is not identity:
-            return
+            return False
+        confirmed = False
         if self._active_provider is not None:
             submission = await self._submit_automatic_release()
-            await submission.wait_settlement()
+            settlement = await submission.wait_settlement()
+            confirmed = (
+                settlement is not None and settlement.result is ActuationResult.ACCEPTED
+            )
         self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
         self._poison_active()
         await self._join_transition_locked()
+        return confirmed
 
     async def _submit_automatic_release(self) -> ManagedTxSubmission:
         """Release our own transmission; any one until the start is settled."""
@@ -391,7 +396,11 @@ class ManagedTxComposition:
             async with self._transition_lock:
                 shutdown = self._shutdown_task
                 if shutdown is None:
-                    await self._release_transport_locked(identity)
+                    if (
+                        await self._release_transport_locked(identity)
+                        and not self.startup_settled
+                    ):
+                        self.shutdown_settled_startup = True
                     return
             await asyncio.shield(shutdown)
 
