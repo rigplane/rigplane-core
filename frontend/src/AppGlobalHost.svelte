@@ -74,15 +74,17 @@
   // 3px border + the 13px line box; fault ~50px: 28px top + 6px padding +
   // the 11px line box — all rounded up). Nothing shown publishes nothing,
   // so the toast fallback keeps today's position.
+  // MOR-6431: the edges count from `--global-tx-top`, the stack's one origin
+  // (the styles below), so they follow it under the landscape phone bar.
   let hasUnkey = $derived(showLamp && retainedClaim && (claim === 'owed' || claim === 'owed-on-air'));
   let hasFault = $derived(!!(txState.fault || txState.notice));
   let txBottomEdge = $derived(
     hasUnkey
-      ? 'calc(var(--rp-chrome-top, 0px) + 64px)'
+      ? 'calc(var(--global-tx-top) + 64px)'
       : hasFault
-        ? 'calc(var(--rp-chrome-top, 0px) + 50px)'
+        ? 'calc(var(--global-tx-top) + 50px)'
         : showLamp
-          ? 'calc(var(--rp-chrome-top, 0px) + 24px)'
+          ? 'calc(var(--global-tx-top) + 24px)'
           : undefined,
   );
 
@@ -160,6 +162,30 @@
     return () => window.clearInterval(timer);
   });
 
+  // MOR-6437: the stop is the server's fact; this page only shows it. A value
+  // this page does not know shows nothing.
+  let sessionNotice = $derived.by(() => {
+    if (sessionRetrySeconds !== null) {
+      return {
+        text: t('core.app.radioBusyHold', { seconds: sessionRetrySeconds }),
+        action: { label: t('core.app.radioStopTrying'), title: t('core.app.radioStopTryingTooltip'), run: () => runtime.system.disconnectRadio() },
+      };
+    }
+    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), title: t('core.app.radioTryAgainTooltip'), run: () => runtime.system.connectRadio() });
+    switch (heldSession?.operatorStop) {
+      case 'stopped': return { text: t('core.app.radioStopped'), action: tryAgain() };
+      case 'connecting': return { text: t('core.app.radioConnecting'), action: null };
+      case 'still_busy': return { text: t('core.app.radioStillBusy'), action: tryAgain() };
+      default: return null;
+    }
+  });
+  let sessionActionPending = $state(false);
+  async function runSessionAction(run: () => Promise<void>): Promise<void> {
+    if (sessionActionPending) return;
+    sessionActionPending = true;
+    try { await run(); } finally { sessionActionPending = false; }
+  }
+
   function handlePowerOn(): void {
     getHostUi()?.setRadioPower(true, 'powered-off-overlay');
   }
@@ -168,9 +194,10 @@
 <div class="app-global-host" data-testid="app-global-host" style:--rp-global-tx-bottom={txBottomEdge}>
   <Toast />
 
-  {#if sessionRetrySeconds !== null}
+  {#if sessionNotice}
+    {@const action = sessionNotice.action}
     <div class="session-hold-status" data-testid="session-hold-status" role="status">
-      {t('core.app.previousSessionHold', { seconds: sessionRetrySeconds })}
+      <span>{sessionNotice.text}</span>{#if action}<button type="button" title={action.title} onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
     </div>
   {/if}
 
@@ -244,6 +271,23 @@
      break `position: fixed` on its children. */
   .app-global-host {
     display: contents;
+    /* Where the TX stack (lamp, UNKEY, fault badge) starts. */
+    --global-tx-top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+  }
+
+  /* MOR-6431: on a phone held sideways the top centre belongs to the bar's
+     keys, and the scope's "transmitting" sentence is centred right below
+     it. The stack goes under the bar — and under a status line, which the
+     bar's published edge includes — at the left, below the frequency. */
+  :global(:root:has(.m-landscape)) .app-global-host {
+    --global-tx-top: max(var(--rp-chrome-top, 0px), var(--m-header-bottom, 0px));
+  }
+
+  :global(:root:has(.m-landscape)) .global-tx,
+  :global(:root:has(.m-landscape)) .global-tx-unkey,
+  :global(:root:has(.m-landscape)) .global-tx-fault {
+    left: calc(env(safe-area-inset-left, 0px) + 8px);
+    transform: none;
   }
 
   .session-hold-status {
@@ -263,6 +307,19 @@
     pointer-events: none;
   }
 
+  .session-hold-status button {
+    margin-left: 10px;
+    padding: 2px 8px;
+    border: 1px solid currentColor;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
   .global-tx,
   .global-tx-fault {
     position: fixed;
@@ -276,7 +333,7 @@
   }
 
   .global-tx {
-    top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+    top: var(--global-tx-top);
     display: flex;
     align-items: center;
     gap: 6px;
@@ -318,7 +375,7 @@
 
   .global-tx-unkey {
     position: fixed;
-    top: calc(var(--rp-chrome-top, 0px) + 30px);
+    top: calc(var(--global-tx-top) + 30px);
     left: 50%;
     transform: translateX(-50%);
     z-index: 10001;
@@ -335,7 +392,7 @@
   }
 
   .global-tx-fault {
-    top: calc(var(--rp-chrome-top, 0px) + 28px); /* MOR-3845 */
+    top: calc(var(--global-tx-top) + 28px);
     padding: 3px 12px;
     border-radius: 4px;
     font-size: 11px;

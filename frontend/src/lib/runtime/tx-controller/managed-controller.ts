@@ -108,6 +108,11 @@ export class ManagedTxController {
 
   snapshot(): ManagedTxState { return this.#state; }
 
+  /** From the press on, before any key is sent, until nothing is keyed or owed. */
+  transmissionInPlay(): boolean {
+    return this.#flow !== 'idle' || this.dependencies.snapshot().txRisk !== 'none';
+  }
+
   subscribe(listener: (state: ManagedTxState) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
