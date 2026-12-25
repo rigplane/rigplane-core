@@ -39,7 +39,7 @@ from rigplane.audio.lan_stream import (
     AudioStream,
     parse_audio_packet,
 )
-from rigplane.audio.usb_driver import _is_silent_frame
+from rigplane.audio.usb_driver import AudioStartFailureReason, _is_silent_frame
 from rigplane.core.transport import IcomTransport
 from rigplane.scope import ScopeFrame
 from rigplane.validation.registry import CheckSpec, get_spec
@@ -342,10 +342,33 @@ async def run_rx_rms_check(
     )
 
 
+def _capture_not_started(
+    check_id: str, reason: AudioStartFailureReason, *, started_at: str
+) -> CheckResult:
+    """FAIL for a live window that never began: the RX leg did not start.
+
+    Nothing was measured, so the result must not read as a silent radio
+    (MOR-6423).
+    """
+    what = (
+        "the audio device did not open in time"
+        if reason == "open_timeout"
+        else "RX audio did not start"
+    )
+    return _probe_result(
+        check_id,
+        passed=False,
+        evidence={"live": True, "capture_start_failure": reason},
+        error=f"live RX capture never started: {what} ({reason}); nothing was measured",
+        started_at=started_at,
+    )
+
+
 async def run_rx_rms_check_on_frames(
     frames: Sequence[bytes | None],
     *,
     min_rms: float = LIVE_RX_RMS_MIN,
+    start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run the RX-RMS probe against LIVE captured RX PCM (MOR-668).
@@ -365,10 +388,17 @@ async def run_rx_rms_check_on_frames(
     :func:`_is_unpermitted_capture` for what else that requires; every other
     window, including an empty one, keeps the verdict measured here.
 
+    *start_failure* says the RX leg never started (MOR-6423): the result is a
+    FAIL that names it, and *frames* is not measured.
+
     The caller (the CLI hardware path) owns opening/closing the live session;
     this function is pure measurement over the captured bytes.
     """
     started_at = _utcnow_iso()
+    if start_failure is not None:
+        return _capture_not_started(
+            "audio.rx.rms", start_failure, started_at=started_at
+        )
     delivered = b"".join(frame for frame in frames if frame)
     frames_received = len(frames)
     gaps = sum(1 for frame in frames if not frame)
@@ -392,7 +422,7 @@ async def run_rx_rms_check_on_frames(
         else (
             f"live RX RMS {rms:.3f} below floor {min_rms:.3f} "
             f"({len(delivered)} bytes delivered, {gaps} gap frame(s)): "
-            "RX audio path appears silent or dead"
+            "the capture started, but the RX audio path appears silent or dead"
         )
     )
     return _probe_result(
@@ -671,6 +701,7 @@ async def run_scope_presence_check(
 async def run_scope_presence_check_on_frames(
     frames: Sequence[bytes | None],
     *,
+    start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run the scope-presence probe against LIVE captured RX PCM (MOR-668).
@@ -690,10 +721,17 @@ async def run_scope_presence_check_on_frames(
     captured frames, so a window the host filled with zeros measures nothing
     in either. The zeros are not fed to the scope.
 
+    *start_failure* has the same meaning as in
+    :func:`run_rx_rms_check_on_frames`.
+
     The caller (the CLI hardware path) owns the live session lifecycle; this
     function only feeds the already-captured bytes through the scope.
     """
     started_at = _utcnow_iso()
+    if start_failure is not None:
+        return _capture_not_started(
+            "scope.fft.presence", start_failure, started_at=started_at
+        )
     if _is_unpermitted_capture(frames, unpermitted_local_capture):
         return _probe_skip(
             "scope.fft.presence",

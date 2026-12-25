@@ -31,7 +31,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from decimal import Decimal
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from rigplane.core.exceptions import (
     AuthenticationError,
@@ -74,6 +74,9 @@ from rigplane.validation.schema import (
     RmvrOutcome,
     ValidationLevel,
 )
+
+if TYPE_CHECKING:
+    from rigplane.audio.usb_driver import AudioStartFailureReason
 
 __all__ = ["execute_hardware_checks", "DEFAULT_PER_CHECK_TIMEOUT"]
 
@@ -220,6 +223,7 @@ async def execute_hardware_checks(
     prompter: InteractivePrompter | None = None,
     tx_actuate: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    audio_probe_start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> list[LevelResult]:
     """Run a template's checks against an already-connected ``radio``.
@@ -247,6 +251,11 @@ async def execute_hardware_checks(
     it (dry-run/CI, or a non-AudioCapable radio) those probes keep their
     MANUAL_REQUIRED behaviour. ``audio.tx.byte_perfect`` is out of scope here
     and is never run against live hardware (it needs TX loopback).
+
+    *audio_probe_start_failure* (MOR-6423) states that the RX leg never
+    started, with the audio start-failure reason: the two probes then FAIL
+    saying so instead of calling the (empty) window silent. It means nothing
+    without *audio_probe_frames*.
 
     *unpermitted_local_capture* (MOR-5507) qualifies that window: the caller
     states that this process has no OS microphone permission and that the
@@ -285,6 +294,7 @@ async def execute_hardware_checks(
                 prompter=prompter,
                 tx_actuate_confirmed=tx_actuate_confirmed,
                 audio_probe_frames=audio_probe_frames,
+                audio_probe_start_failure=audio_probe_start_failure,
                 unpermitted_local_capture=unpermitted_local_capture,
             )
         except Exception as exc:
@@ -372,6 +382,7 @@ async def _run_one_check(
     prompter: InteractivePrompter | None = None,
     tx_actuate_confirmed: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    audio_probe_start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Execute a single template entry, applying universal pre-gates first."""
@@ -404,6 +415,7 @@ async def _run_one_check(
         return await _run_live_audio_probe(
             entry,
             audio_probe_frames,
+            start_failure=audio_probe_start_failure,
             unpermitted_local_capture=unpermitted_local_capture,
         )
 
@@ -533,6 +545,7 @@ async def _run_live_audio_probe(
     entry: CapabilityDeclarationEntry,
     frames: Sequence[bytes | None],
     *,
+    start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run a live RX-audio probe against ``frames`` (MOR-668).
@@ -552,10 +565,14 @@ async def _run_live_audio_probe(
 
     if entry.check_id == "audio.rx.rms":
         return await run_rx_rms_check_on_frames(
-            frames, unpermitted_local_capture=unpermitted_local_capture
+            frames,
+            start_failure=start_failure,
+            unpermitted_local_capture=unpermitted_local_capture,
         )
     return await run_scope_presence_check_on_frames(
-        frames, unpermitted_local_capture=unpermitted_local_capture
+        frames,
+        start_failure=start_failure,
+        unpermitted_local_capture=unpermitted_local_capture,
     )
 
 
