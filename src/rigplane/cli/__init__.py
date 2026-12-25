@@ -134,13 +134,13 @@ from rigplane.cli._models import (  # noqa: E402
     supported_models_text as _supported_models_text,
 )
 from rigplane.core.exceptions import (  # noqa: E402
+    CommandError,
     ConnectionError as RigplaneConnectionError,
     RadioSessionHeldError,
 )
 from rigplane.core.radio_protocol import (  # noqa: E402
     ManagedTxApi,
     PrivilegedTxApi,
-    ProviderOwnedStateCapable,
     Radio,
     RadioIdentityStatus,
     radio_audio_ready,
@@ -3343,41 +3343,40 @@ def _print_audio_stats(stats: dict[str, bool | int | float | str]) -> None:
     print(f"  out_of_order_packets: {stats['out_of_order_packets']}")
 
 
-def _supports_meter_read(radio: Radio, command: str) -> bool:
-    return CAP_METERS in radio.capabilities and (
-        not isinstance(radio, ProviderOwnedStateCapable)
-        or radio.supports_command(command)
-    )
-
-
 async def _cmd_status(radio: Radio, args: argparse.Namespace) -> int:
     freq = await radio.get_freq()
     mode_name, _filt = await radio.get_mode()
-    s_meter: int | str = "n/a"
-    power: int | None = None
-    if _supports_meter_read(radio, "get_s_meter"):
+    s_meter: int | str = 0
+    power: int | str = 0
+    if CAP_METERS in radio.capabilities:
         s_meter = await radio.get_s_meter()
-    if _supports_meter_read(radio, "get_rf_power"):
-        power = await radio.get_rf_power()
+        try:
+            power = await radio.get_rf_power()
+        except CommandError:
+            power = "n/a"
+    else:
+        s_meter = "n/a"
+        power = "n/a"
 
     if args.json:
         import json
 
-        payload: dict[str, int | float | str] = {
-            "frequency_hz": freq,
-            "frequency_mhz": round(freq / 1e6, 6),
-            "mode": mode_name,
-            "s_meter": s_meter,
-        }
-        if power is not None:
-            payload["power"] = power
-        print(json.dumps(payload))
+        print(
+            json.dumps(
+                {
+                    "frequency_hz": freq,
+                    "frequency_mhz": round(freq / 1e6, 6),
+                    "mode": mode_name,
+                    "s_meter": s_meter,
+                    "power": power,
+                }
+            )
+        )
     else:
         print(f"Frequency: {freq:>12,} Hz  ({freq / 1e6:.6f} MHz)")
         print(f"Mode:      {mode_name}")
         print(f"S-meter:   {s_meter}")
-        if power is not None:
-            print(f"Power:     {power}")
+        print(f"Power:     {power}")
     return 0
 
 
@@ -3986,13 +3985,20 @@ async def _cmd_power(radio: Radio, args: argparse.Namespace) -> int:
         await radio.set_rf_power(args.value)
         print(f"Set: {args.value}")
     else:
-        if not _supports_meter_read(radio, "get_rf_power"):
+        if CAP_METERS not in radio.capabilities:
             print(
                 "Error: this radio does not support reading power level.",
                 file=sys.stderr,
             )
             return 1
-        power = await radio.get_rf_power()
+        try:
+            power = await radio.get_rf_power()
+        except CommandError:
+            print(
+                "Error: this radio does not support reading power level.",
+                file=sys.stderr,
+            )
+            return 1
         if args.json:
             import json
 
@@ -4012,18 +4018,22 @@ async def _cmd_meter(radio: Radio, args: argparse.Namespace) -> int:
         )
         return 1
     results: dict[str, int | float | str] = {}
-    for name, command in (
-        ("s_meter", "get_s_meter"),
-        ("power", "get_rf_power"),
-        ("swr", "get_swr"),
-        ("alc", "get_alc_meter"),
-    ):
-        if not _supports_meter_read(radio, command):
-            continue
+    meter_getters: list[tuple[str, Any]] = [
+        ("s_meter", radio.get_s_meter),
+        ("power", radio.get_rf_power),
+        ("swr", radio.get_swr),
+    ]
+    if CAP_METERS in radio.capabilities:
+        meter_getters.append(("alc", radio.get_alc_meter))
+    for name, getter in meter_getters:
         try:
-            results[name] = await getattr(radio, command)()
+            results[name] = await getter()
         except IcomTimeout:
             results[name] = "n/a"  # Not available (e.g. SWR/ALC in RX mode)
+        except CommandError:
+            if name != "power":
+                raise
+            results[name] = "n/a"
 
     if args.json:
         import json
