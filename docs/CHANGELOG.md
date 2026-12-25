@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a lost link, the automatic reconnect logs in afresh instead of repeating a refused connection request, and the window says when the radio reports it is in use. The banner now has "Stop trying" and, after a stop, "Try again". (MOR-6437, MOR-6378)
 - Xiegu G7250 and Icom IC-9700 over the network: RigPlane warns when the radio is not set to take sound from the network, and can set it. On the IC-9700, TCI DIGU/DIGL and rigctld with `--wsjtx-compat` now set the radio to take DATA sound from the network (from the Icom guide; not checked on a radio). (MOR-6459)
 - Xiegu G7250: the antenna tuner (ATU, TUNE) can be controlled, and DATA mode over USB. Over the network, digital programs work in plain USB/LSB. (MOR-6499)
-- Radios connected through external rigctld now have S, power and SWR meters and an output power control where Hamlib offers them; RigPlane's own rigctld server reports the served radio's model number, preamp and attenuator steps. (MOR-3879, MOR-6177)
+- Radios connected through external rigctld now have S, power and SWR meters where Hamlib offers them; RigPlane's own rigctld server reports the served radio's model number, preamp and attenuator steps. (MOR-3879, MOR-6177)
 - `rigplane discover --hamlib-validate` reports the model number the endpoint gave and whether it answered at all. (MOR-6228)
 - The support report now records how the last transmit release ended, as the radio reported it. (MOR-6459)
 
