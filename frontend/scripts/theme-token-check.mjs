@@ -26,6 +26,14 @@
  *    declarations read from the component style blocks. Translucent tints
  *    are composited over the opaque surface. Rows dimmed with opacity for
  *    off-air stations are out of scope: dimming is deliberate de-emphasis.
+ * 4. State-coloured words that read badly on light surfaces take a readable
+ *    theme colour in light themes through light-dark() (StatusBar reason /
+ *    bad-link / codec-fallback words on the light status bar, the Now
+ *    Playing station name on its card, and the power-off overlay words and
+ *    icon on its always-dark backdrop). Each covered rule must declare its
+ *    colour as light-dark(), and the light branch must reach at least 4.5:1
+ *    on the real background in every light theme. Dots and icons keep the
+ *    state colour, so dark themes are untouched by construction.
  *
  * Design constraints
  * ------------------
@@ -53,6 +61,8 @@ const TOKENS_CSS = join(THEME_DIR, 'tokens.css');
 const THEMES_DIR = join(THEME_DIR, 'themes');
 const SWITCHER_PATH = join(THEME_DIR, 'theme-switcher.ts');
 const EIBI_PATH = join(SRC, 'components', 'spectrum', 'EiBiBrowser.svelte');
+const STATUSBAR_PATH = join(SRC, 'components-v2', 'layout', 'StatusBar.svelte');
+const APP_HOST_PATH = join(SRC, 'AppGlobalHost.svelte');
 
 const failures = [];
 
@@ -195,16 +205,21 @@ function checkNoUndefinedReads(sources, defined) {
   }
 }
 
-// ── Check 2: light themes define every used --v2-bg-* / --v2-text-* ────────
-function checkLightThemes(sources) {
+// Light-theme ids from the switcher catalogue (shared by checks 2 and 4).
+function lightThemeIds() {
   const switcherSource = readFileSync(SWITCHER_PATH, 'utf8');
-  const lightThemeIds = [
+  return [
     ...switcherSource.matchAll(
       /\{\s*id:\s*'([\w-]+)',[^}]*?category:\s*'light'/g,
     ),
   ].map((m) => m[1]);
+}
 
-  if (lightThemeIds.length === 0) {
+// ── Check 2: light themes define every used --v2-bg-* / --v2-text-* ────────
+function checkLightThemes(sources) {
+  const ids = lightThemeIds();
+
+  if (ids.length === 0) {
     fail('no light themes found in theme-switcher.ts');
     return;
   }
@@ -224,7 +239,7 @@ function checkLightThemes(sources) {
     }
   }
 
-  for (const id of lightThemeIds) {
+  for (const id of ids) {
     let themeSource;
     try {
       themeSource = readFileSync(join(THEMES_DIR, `${id}.css`), 'utf8');
@@ -445,6 +460,162 @@ function checkStationListContrast() {
   }
 }
 
+// ── Check 4: light-theme word contrast on state-coloured surfaces ──────────
+
+function ruleIn(style, file, pattern, what) {
+  const m = style.match(pattern);
+  if (!m) {
+    fail(`${rel(file)}: missing rule matching ${pattern} (${what})`);
+    return null;
+  }
+  return m[1];
+}
+
+function colorDeclaration(body, file, what) {
+  if (body === null) return null;
+  const m = body.match(/(?:^|[;\s{])color:\s*([^;]+);/);
+  if (!m) {
+    fail(`${rel(file)}: no color declaration in ${what}`);
+    return null;
+  }
+  return m[1].trim();
+}
+
+/** Split `light-dark(A, B)` into [A, B] at the top-level comma. */
+function lightDarkArgs(expr) {
+  const m = expr.match(/^light-dark\(([\s\S]*)\)$/);
+  if (!m) return null;
+  const inner = m[1];
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (c === ',' && depth === 0) {
+      return [inner.slice(0, i).trim(), inner.slice(i + 1).trim()];
+    }
+  }
+  return null;
+}
+
+/** Resolve a light-branch expression (a hex literal or a var()) to sRGB. */
+function lightBranchRgb(lightExpr, tokens, base, where) {
+  let value = lightExpr;
+  const vm = lightExpr.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*([\s\S]+?))?\)$/);
+  if (vm) {
+    value = resolve(vm[1], tokens, base) ?? vm[2]?.trim() ?? null;
+  }
+  if (!value) {
+    fail(`${where}: no resolvable colour in: ${lightExpr}`);
+    return null;
+  }
+  if (!/^#[0-9a-fA-F]{3,6}$/.test(value)) {
+    fail(`${where}: not a hex literal: ${value}`);
+    return null;
+  }
+  return rgbOf(value);
+}
+
+function surfaceVarRgb(body, file, what, tokens, base, where) {
+  if (body === null) return null;
+  const m = body.match(/background:\s*var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)/);
+  if (!m) {
+    fail(`${rel(file)}: no var() background in ${what}`);
+    return null;
+  }
+  const value = resolve(m[1], tokens, base) ?? m[2]?.trim() ?? null;
+  if (!value || !/^#[0-9a-fA-F]{3,6}$/.test(value)) {
+    fail(`${where}: no resolvable ${m[1]} (got: ${value})`);
+    return null;
+  }
+  return rgbOf(value);
+}
+
+function checkLightWordContrast() {
+  const statusStyle = styleOf(STATUSBAR_PATH);
+  const hostStyle = styleOf(APP_HOST_PATH);
+  const base = parseTokens(readFileSync(join(THEME_DIR, 'tokens.css'), 'utf-8'));
+  const ids = lightThemeIds();
+  if (ids.length === 0) {
+    fail('no light themes found in theme-switcher.ts');
+    return;
+  }
+  const themes = ids.map((id) => {
+    let source;
+    try {
+      source = readFileSync(join(THEMES_DIR, `${id}.css`), 'utf8');
+    } catch {
+      fail(`light theme '${id}' has no ${id}.css in themes/`);
+      return null;
+    }
+    return { id, tokens: parseTokens(source) };
+  }).filter((t) => t !== null);
+
+  const barBody = ruleIn(statusStyle, STATUSBAR_PATH, /\.status-bar\s*\{([^}]*)\}/, 'status bar');
+  const cardBody = ruleIn(statusStyle, STATUSBAR_PATH, /\.np-detail\s*\{([^}]*)\}/, 'Now Playing card');
+  const overlayBody = ruleIn(hostStyle, APP_HOST_PATH, /\.power-off-overlay\s*\{([^}]*)\}/, 'power-off overlay');
+  const overlayTint = (() => {
+    if (overlayBody === null) return null;
+    const m = overlayBody.match(/background:\s*rgba?\(([^)]*)\)/);
+    if (!m) {
+      fail(`${rel(APP_HOST_PATH)}: no rgba() background in power-off overlay`);
+      return null;
+    }
+    const nums = m[1].split(',').map((s) => parseFloat(s.trim()));
+    return [nums[0], nums[1], nums[2], nums[3] ?? 1];
+  })();
+  if (barBody === null || cardBody === null || overlayTint === null) return;
+
+  const bgOf = (surface, theme, where) => {
+    if (surface === 'status bar') {
+      return surfaceVarRgb(barBody, STATUSBAR_PATH, 'status bar', theme.tokens, base, where);
+    }
+    if (surface === 'Now Playing card') {
+      return surfaceVarRgb(cardBody, STATUSBAR_PATH, 'Now Playing card', theme.tokens, base, where);
+    }
+    const appValue = resolve('--v2-bg-app', theme.tokens, base);
+    if (!appValue || !/^#[0-9a-fA-F]{3,6}$/.test(appValue)) {
+      fail(`${where}: no resolvable --v2-bg-app (got: ${appValue})`);
+      return null;
+    }
+    return composite(rgbOf(appValue), overlayTint);
+  };
+
+  const rules = [
+    { file: STATUSBAR_PATH, style: statusStyle, pattern: /\.radio-reason-label\s*\{([^}]*)\}/, label: 'radio reason words', surface: 'status bar' },
+    { file: STATUSBAR_PATH, style: statusStyle, pattern: /\.bad-link-label\s*\{([^}]*)\}/, label: 'bad-link words', surface: 'status bar' },
+    { file: STATUSBAR_PATH, style: statusStyle, pattern: /\.codec-fallback-label\s*\{([^}]*)\}/, label: 'codec fallback words', surface: 'status bar' },
+    { file: STATUSBAR_PATH, style: statusStyle, pattern: /\.np-detail-header\s*\{([^}]*)\}/, label: 'Now Playing station name', surface: 'Now Playing card' },
+    { file: APP_HOST_PATH, style: hostStyle, pattern: /\.power-off-label\s*\{([^}]*)\}/, label: 'power-off label', surface: 'power-off backdrop' },
+    { file: APP_HOST_PATH, style: hostStyle, pattern: /\.power-off-content\s*\{([^}]*)\}/, label: 'power-off words and icon', surface: 'power-off backdrop' },
+    { file: APP_HOST_PATH, style: hostStyle, pattern: /\.power-off-hint\s*\{([^}]*)\}/, label: 'power-off hint', surface: 'power-off backdrop' },
+  ];
+
+  for (const rule of rules) {
+    const body = ruleIn(rule.style, rule.file, rule.pattern, rule.label);
+    const decl = colorDeclaration(body, rule.file, rule.label);
+    if (decl === null) continue;
+    const args = lightDarkArgs(decl);
+    if (!args) {
+      fail(
+        `${rel(rule.file)}: ${rule.label} does not declare its colour as ` +
+          `light-dark() (got: ${decl}) — unreadable in light themes`,
+      );
+      continue;
+    }
+    for (const theme of themes) {
+      const where = `${theme.id}: ${rule.label}`;
+      const fg = lightBranchRgb(args[0], theme.tokens, base, where);
+      const bg = bgOf(rule.surface, theme, where);
+      if (fg === null || bg === null) continue;
+      const ratio = contrastRgb(fg, bg);
+      if (!(ratio >= MIN_RATIO)) { // also fails on NaN
+        fail(`${where} = ${ratio.toFixed(2)}:1 on the ${rule.surface} (minimum is ${MIN_RATIO}:1)`);
+      }
+    }
+  }
+}
+
 // ── Driver ─────────────────────────────────────────────────────────────────
 
 function main() {
@@ -454,6 +625,7 @@ function main() {
   checkNoUndefinedReads(sources, buildDefinitionSet(sources));
   checkLightThemes(sources);
   checkStationListContrast();
+  checkLightWordContrast();
 
   if (failures.length > 0) {
     for (const finding of failures) console.error(`theme-token-check: ${finding}`);
