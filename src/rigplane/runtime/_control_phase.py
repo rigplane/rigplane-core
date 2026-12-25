@@ -1097,7 +1097,6 @@ class ControlPhaseRuntime:
             h._start_civ_rx_pump()
         h._conn_state = RadioConnectionState.CONNECTED
         setattr(h._civ_transport, "_udp_error_count", 0)
-        h._last_civ_data_received = time.monotonic()
         self._start_token_renewal()
         if h._auto_reconnect:
             self._start_watchdog()
@@ -1107,6 +1106,35 @@ class ControlPhaseRuntime:
         else:
             h._start_civ_worker()
             h._start_civ_data_watchdog()
+        # MOR-6378: a rebuilt stream is not a recovered radio until real
+        # CI-V data has arrived on it. Start the identity read that wakes
+        # the stream, then take the same bounded readiness wait the full
+        # login uses, ahead of the tail that publishes TX admission.
+        # Silence within the bound fails this attempt, so the lifecycle
+        # counts it and ends in the full login, instead of reporting
+        # success on a session the radio may already have forgotten.
+        # Hosts without a readiness signal keep the old unconditional
+        # tail (the seam style of ``_after_reconnect_parts``).
+        start_identity_read = getattr(h, "_start_identity_read", None)
+        if start_identity_read is not None:
+            start_identity_read()
+        if getattr(h, "radio_ready", None) is not None:
+            try:
+                await wait_for_radio_startup_ready(
+                    h,  # type: ignore[arg-type]
+                    timeout=getattr(h, "_timeout", 5.0),
+                    component="soft reconnect",
+                )
+            except RuntimeError as exc:
+                ctrl_alive = getattr(h, "control_connected", False)
+                h._conn_state = (
+                    RadioConnectionState.RECONNECTING
+                    if ctrl_alive
+                    else RadioConnectionState.DISCONNECTED
+                )
+                h._civ_stream_ready = False
+                h._civ_recovering = ctrl_alive
+                raise ConnectionError(str(exc)) from exc
         logger.info("Soft reconnect to %s (civ=%d)", h._host, h._civ_port)
         await self._after_reconnect_parts(audio_runtime, audio_snapshot)
 

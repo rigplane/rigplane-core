@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import random
 import struct
 import traceback
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,15 +22,26 @@ from rigplane.runtime import (
     _civ_rx,
     _control_phase,
     _dual_rx_runtime,
+    managed_tx_authority,
+    managed_tx_effect_lane,
     radio as radio_module,
     radio_reconnect,
     session_lifecycle,
     startup_checks,
 )
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
 from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web import server as web_server_module
 from rigplane.web.runtime_helpers import classify_radio_health
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.web_startup import (
+    attach_managed_tx_composition,
+    prepare_managed_tx_observation_generation,
+)
 from rigplane.web.state_schema import RadioHealthPublic
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio, simulator
 from testkit.ic705_fakes import ic705_lan_fake
@@ -1123,3 +1136,319 @@ async def test_lan_connected_udp_continues_after_wsaeconnreset(
         f"ctrl_udp_errors={errors_before + 1}" in message for message in caplog.messages
     )
     assert run.radio._ctrl_transport is ctrl and run.radio.radio_ready, run.diagnostic()
+
+
+# ---------------------------------------------------------------------------
+# MOR-6378: a transmit press right after a cut link returns.
+#
+# The radio either refuses the press visibly or keys; an accepted press
+# that no radio ever hears is the defect. The LAN station below is the
+# ``running_radio`` fixture's shape plus a stateful-PTT simulator, the
+# production managed-TX composition and a started web server, so the
+# press goes through the real managed-transmit web handler.
+# ---------------------------------------------------------------------------
+
+_PTT_ON_PAYLOAD = b"\x1c\x00\x01"
+_OPENCLOSE_OPEN_OPERATION = 0x04
+
+
+@dataclass
+class _TxStation:
+    run: _RunningRadio
+    server: WebServer
+    composition: ManagedTxComposition
+
+    def provider_generation(self) -> int | None:
+        return self.composition.authority.snapshot_nowait().provider_generation
+
+    def press_snapshot(self) -> dict[str, Any]:
+        """Client session identity/generation as the press is made."""
+        radio = self.run.radio
+        return {
+            "civ_epoch": radio._civ_epoch,
+            "provider_generation": self.provider_generation(),
+            "sim_owner": self.run.sim.owner,
+            "connection_identity": radio.connection_identity,
+        }
+
+    def diagnostic(self, status: int, body: Any, at_press: dict[str, Any]) -> str:
+        radio = self.run.radio
+        sim = self.run.sim
+        return (
+            f"http_status={status}, http_body={body!r}, "
+            f"radio_ready={radio.radio_ready}, "
+            f"conn_state={radio.conn_state.value}, "
+            f"logins={sim.login_count}, "
+            f"ptt_on_frame_received={_ptt_on_frame_received(sim)}, "
+            f"last_open_decision={_last_open_decision(sim)}, "
+            f"at_press={at_press!r}; {self.run.diagnostic()}"
+        )
+
+
+def _ptt_on_frame_received(sim: MockIcomRadio) -> bool:
+    return any(_PTT_ON_PAYLOAD in frame for frame in sim.civ_frames_received)
+
+
+def _last_open_decision(sim: MockIcomRadio) -> str | None:
+    opens = [
+        event
+        for event in sim.civ_openclose_history
+        if event.get("operation") == _OPENCLOSE_OPEN_OPERATION
+    ]
+    return str(opens[-1].get("decision")) if opens else None
+
+
+async def _await_provider(station: _TxStation, *, present: bool) -> None:
+    await station.run.clock.elapse_until(
+        lambda: (station.provider_generation() is not None) is present,
+        limit=600.0,
+        description=("TX admission published" if present else "TX admission revoked"),
+    )
+
+
+async def _press_transmit(station: _TxStation, operation: str) -> tuple[int, Any]:
+    """One press through the real managed-transmit web handler."""
+    body = json.dumps({"operation": operation}).encode()
+    reader = asyncio.StreamReader()
+    reader.feed_data(body)
+    reader.feed_eof()
+    writer = _FakeWriter()
+    request = asyncio.create_task(
+        station.server._handle_http_managed_tx(
+            "/api/v1/managed-transmit/command",
+            writer,  # type: ignore[arg-type]
+            {"content-length": str(len(body))},
+            reader,
+        )
+    )
+    await station.run.clock.elapse_until(
+        request.done, limit=30.0, description=f"{operation} answer"
+    )
+    request.result()
+    return _response_json(writer)
+
+
+async def _press_and_keyed(station: _TxStation) -> tuple[int, Any, bool]:
+    """Press transmit_on; when accepted, give the radio 5 s to key."""
+    status, body = await _press_transmit(station, "transmit_on")
+    if status != 202:
+        return status, body, False
+    try:
+        await station.run.clock.elapse_until(
+            lambda: station.run.sim.ptt_on,
+            limit=5.0,
+            description="simulated radio keyed",
+        )
+    except AssertionError:
+        return status, body, False
+    return status, body, True
+
+
+async def _release_if_keyed(station: _TxStation) -> None:
+    if not station.run.sim.ptt_on:
+        return
+    await _press_transmit(station, "force_off")
+    with contextlib.suppress(AssertionError):
+        await station.run.clock.elapse_until(
+            lambda: not station.run.sim.ptt_on,
+            limit=5.0,
+            description="simulated radio unkeyed",
+        )
+
+
+@pytest.fixture
+async def tx_station(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    loopback_delivery: list[str],
+    initial_sim_civ_seq: int,
+    radio_model: str,
+    tmp_path: Path,
+) -> AsyncIterator[_TxStation]:
+    assert asyncio.get_running_loop().time is virtual_clock
+    for module in (
+        _civ_rx,
+        _control_phase,
+        _dual_rx_runtime,
+        radio_module,
+        radio_reconnect,
+        session_lifecycle,
+        simulator,
+        startup_checks,
+        transport,
+        managed_tx_authority,
+        managed_tx_effect_lane,
+        web_server_module,
+    ):
+        virtual_clock.scope_to(monkeypatch, module)
+        monkeypatch.setattr(module, "asyncio", asyncio)
+
+    sim = _LAN_FAKES[radio_model](
+        single_owner=True,
+        keepalive_hold_s=90.0,
+        stateful_ptt=True,
+        capture_civ_frames=True,
+    )
+    frequency = _FREQUENCY_HZ
+    sim.set_frequency(frequency)
+    sim._civ_seq = initial_sim_civ_seq
+    await sim.start()
+    radio = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        profile=resolve_radio_profile(model=radio_model),
+        auto_reconnect=True,
+    )
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    running = _RunningRadio(sim, radio, virtual_clock, frequency, virtual_clock())
+    running.openclose_close_sends = loopback_delivery
+    radio._session_lifecycle.add_event_listener(running.record_lifecycle)
+    connect = asyncio.create_task(radio.connect())
+    poll = None
+    server: WebServer | None = None
+    try:
+        await virtual_clock.elapse(20.0)
+        assert connect.done(), "initial LAN connection did not complete"
+        connect.result()
+        poll = asyncio.create_task(running.poll())
+        await running.observe(30.0)
+        healthy = await running.observe(2.0, civ_flow=True)
+        assert all(row[1:3] == ("connected", "ready") for row in healthy), (
+            running.diagnostic()
+        )
+        assert running.last_read_hz == frequency, running.diagnostic()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+        prepare_managed_tx_observation_generation(server)
+        bind = asyncio.create_task(
+            composition.bind_state_store(server.command_state_store)
+        )
+        await virtual_clock.elapse_until(
+            bind.done, limit=30.0, description="TX state bind"
+        )
+        bind.result()
+        attach_managed_tx_composition(server, composition)
+        start = asyncio.create_task(server.start())
+        # Start and stop can wait on worker threads: a real deadline (MOR-6378).
+        await await_until(start.done, timeout=30.0, description="web server start")
+        start.result()
+        station = _TxStation(running, server, composition)
+        await _await_provider(station, present=True)
+        yield station
+    finally:
+        sim.fault_plan = None
+        try:
+            if server is not None:
+                stop = asyncio.create_task(server.stop())
+                # Start and stop can wait on worker threads: a real deadline (MOR-6378).
+                await await_until(
+                    stop.done, timeout=30.0, description="web server stop"
+                )
+                stop.result()
+            if poll is not None:
+                poll.cancel()
+                await virtual_clock.elapse(0)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await poll
+        finally:
+            try:
+                if not connect.done():
+                    connect.cancel()
+                    await virtual_clock.elapse(10.0)
+                disconnect = asyncio.create_task(radio.disconnect())
+                await virtual_clock.elapse(10.0)
+                if disconnect.done():
+                    disconnect.result()
+                else:
+                    disconnect.cancel()
+                    await virtual_clock.elapse(10.0)
+                    pytest.fail("LAN TX test teardown did not complete")
+            finally:
+                await sim.stop()
+
+
+async def _cut_with_reboot(station: _TxStation) -> None:
+    """Cut the link while the radio forgets the session (``sim.reboot``)."""
+    station.run.sim.reboot(at=0.0, down_for=3600.0, busy_for=0.0)
+    await station.run.observe(10.0)
+    await _await_provider(station, present=False)
+
+
+def _restore_rebooted(station: _TxStation) -> None:
+    station.run.sim._down_until = 0.0
+    station.run.sim._busy_until = 0.0
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_tx_press_right_after_reboot_restore_is_refused_or_keys(
+    tx_station: _TxStation,
+) -> None:
+    """MOR-6378: after a reboot cut, the first press is refused or keys.
+
+    On the broken code the soft reconnect reports success with no data
+    from the radio, TX admission is published while ``radio_ready`` is
+    false, and this press is answered 202 while the simulator's fence
+    drops the PTT-on frame: neither refusal nor keying.
+    """
+    station = tx_station
+    await _cut_with_reboot(station)
+    _restore_rebooted(station)
+    await _await_provider(station, present=True)
+
+    at_press = station.press_snapshot()
+    status, body, keyed = await _press_and_keyed(station)
+    assert status != 202 or keyed, station.diagnostic(status, body, at_press)
+    await _release_if_keyed(station)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_tx_press_right_after_held_session_restore_keys(
+    tx_station: _TxStation,
+) -> None:
+    """MOR-6378: a plain cut the radio holds the session through still keys.
+
+    The press goes out as soon as TX admission returns after the link,
+    with no new login: the hold case the soft reconnect exists for.
+    """
+    station = tx_station
+    run = station.run
+    logins = run.sim.login_count
+    run.sim.fault_plan = _cut_link()
+    await run.observe(10.0)
+    await _await_provider(station, present=False)
+    run.sim.fault_plan = None
+    await _await_provider(station, present=True)
+    assert run.sim.login_count == logins, run.diagnostic()
+
+    at_press = station.press_snapshot()
+    status, body, keyed = await _press_and_keyed(station)
+    assert status == 202 and keyed, station.diagnostic(status, body, at_press)
+    await _release_if_keyed(station)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_tx_press_ten_seconds_after_reboot_recovery_keys(
+    tx_station: _TxStation,
+) -> None:
+    """Control for the reboot cut: a press after recovery has settled keys.
+
+    Same cut and restore as the immediate-press row, but the press waits
+    until TX admission is back and the link has had ~10 s to settle, so
+    only the timing differs.
+    """
+    station = tx_station
+    await _cut_with_reboot(station)
+    _restore_rebooted(station)
+    await _await_provider(station, present=True)
+    await station.run.observe(10.0)
+    assert station.run.radio.radio_ready, station.run.diagnostic()
+
+    at_press = station.press_snapshot()
+    status, body, keyed = await _press_and_keyed(station)
+    assert status == 202 and keyed, station.diagnostic(status, body, at_press)
+    await _release_if_keyed(station)
