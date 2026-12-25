@@ -55,6 +55,7 @@ from rigplane.backends.config import (  # noqa: E402
     SerialBackendConfig,
 )
 from rigplane.backends.factory import create_radio  # noqa: E402
+from rigplane.cli import _shutdown_managed_tx_composition  # noqa: E402
 from rigplane.core.types import AudioCodec, PacketType  # noqa: E402
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
@@ -560,15 +561,14 @@ async def _rig(
             )
         stack = await _serve_radio(backend, create_radio(config), config_path)
         cleanup.push_async_callback(stack.cleanup.aclose)
-        # The CLI's quit order (``_ManagedTxRadioSession.__aexit__``): managed
-        # TX first, while the radio is connected. The stack's own cleanup
-        # disconnects the radio before it gets to managed TX.
-        cleanup.push_async_callback(
-            lambda: asyncio.wait_for(
-                stack.composition.shutdown(termination=asyncio.Event()),
-                _GATE_TIMEOUT_S,
+
+        async def shutdown_managed_tx() -> None:
+            assert await _shutdown_managed_tx_composition(stack.composition), (
+                "managed TX shutdown left a release unconfirmed"
             )
-        )
+
+        # Shut down managed TX before closing the stack.
+        cleanup.push_async_callback(shutdown_managed_tx)
         port = stack.web.port
         client = _Client(
             _WsKeyClient("127.0.0.1", port),
