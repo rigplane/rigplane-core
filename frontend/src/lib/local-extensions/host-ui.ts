@@ -153,8 +153,14 @@ const skinOptions: Array<{ value: CanonicalLayoutMode; label: string }> = [
  * disabled and it sends no command), so the owner ordered it hidden from
  * the menu with the SAME development filter — no second list, no second
  * hard-coded check elsewhere.
+ * MOR-6575 — the three display-only segmentline layouts join the same set:
+ * on a two-receiver radio they show no PTT button, no frequency entry and
+ * no VFO choice, so a saved one falls back to its declared manifest
+ * fallback (`lcd-cockpit`, in `getLayoutMode`) instead of opening AUTO.
  */
-const HIDDEN_LAYOUT_VALUES: ReadonlySet<CanonicalLayoutMode> = new Set(['sdr-test', 'dual-sdr-face']);
+const HIDDEN_LAYOUT_VALUES: ReadonlySet<CanonicalLayoutMode> = new Set([
+  'sdr-test', 'dual-sdr-face', 'peer-split', 'unified-instrument', 'panadapter-first',
+]);
 
 /**
  * MOR-6565 — the one explicit opt-in that re-offers hidden layouts in a

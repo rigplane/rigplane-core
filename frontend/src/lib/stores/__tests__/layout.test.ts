@@ -151,4 +151,36 @@ describe('layout preference normalization', () => {
     expect(getLayoutMode(true)).toBe('dual-sdr-face');
     expect(getLayoutMode()).toBe('dual-sdr-face');
   });
+
+  // MOR-6575: the three display-only segmentline layouts are hidden in the
+  // shipped build like the dev layouts — but a saved one must NOT read as
+  // 'auto': it opens its declared manifest fallback ('lcd-cockpit'), on a
+  // one- and a two-receiver radio alike (`getLayoutMode` takes no
+  // capabilities). The stored value is untouched.
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'opens the declared fallback for a saved hidden layout %s in the shipped build but keeps it stored',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+      const workspace = await import('../../../presentation/workspace/store.svelte');
+
+      expect(getLayoutMode(false)).toBe('lcd-cockpit');
+      expect(workspace.getWorkspace().layout).toBe(layout);
+    },
+  );
+
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'keeps mounting a saved hidden segmentline layout %s in development',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+
+      expect(getLayoutMode(true)).toBe(layout);
+      expect(getLayoutMode()).toBe(layout);
+    },
+  );
 });

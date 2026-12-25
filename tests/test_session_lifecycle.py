@@ -1618,6 +1618,31 @@ async def test_recovery_busy_refusals_wait_the_busy_cooldown(
     assert lc.startup_busy_hold_retry_in_seconds is None
 
 
+async def test_recovery_busy_wait_is_cut_for_a_release_owed_at_quit() -> None:
+    """MOR-6465: the quit drain does not wait out a busy refusal's cooldown."""
+    from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
+
+    mech = FakeMechanism()
+    lc = CoreRadioSessionLifecycle(mech, max_recovery_attempts=2)
+    logins = 0
+
+    async def _busy_once() -> None:
+        nonlocal logins
+        logins += 1
+        if logins == 1:
+            raise _RecoveryBusyReject("busy")
+
+    mech.soft_reconnect_once = _busy_once  # type: ignore[method-assign]
+    recovery = asyncio.ensure_future(lc.soft_reconnect())
+    await asyncio.wait_for(lc.startup_busy_hold_event.wait(), timeout=10.0)
+
+    lc.reconnect_pause.cut()  # what ``reopen_release_link`` does
+    await asyncio.wait_for(recovery, timeout=10.0)
+
+    assert logins == 2
+    assert lc.state is LifecycleState.CONNECTED
+
+
 async def _parked_busy_wait(
     lc: CoreRadioSessionLifecycle, monkeypatch: pytest.MonkeyPatch
 ) -> asyncio.Event:

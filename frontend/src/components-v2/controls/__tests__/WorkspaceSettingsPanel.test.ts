@@ -68,6 +68,18 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     expect(getWorkspace().layout).toBe('dual-sdr-face');
     unmount(component);
   });
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'MOR-6575: a saved display-only segmentline layout %s shows its fallback and stays stored',
+    (layout) => {
+      vi.stubEnv('DEV', false);
+      setLayout(layout);
+      const { target, component } = setup();
+      const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
+      expect(sel.value).toBe('lcd-cockpit');
+      expect(getWorkspace().layout).toBe(layout);
+      unmount(component);
+    },
+  );
   it('enumerates exactly the registered layout ids, in order', () => {
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
