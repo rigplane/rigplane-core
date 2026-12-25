@@ -321,13 +321,16 @@ export interface ConnectionIdentityPublic {
  * ``GET /api/v1/info`` and pushed on the control WS inside the state
  * payload's ``connection`` object (MOR-4279).
  *
- * Always ``{"busy": false, "retryInSeconds": null}`` outside a hold;
- * produced by the one producer ``_startup_busy_session_payload``.
- * Optional here: only the web server injects it.
+ * ``busy`` is false and ``retryInSeconds`` null outside a hold;
+ * ``operatorStop`` is null while no operator stop is in force (MOR-6437,
+ * ``api_contract.OperatorStop``). Produced by the one producer
+ * ``_startup_busy_session_payload``. Optional here: only the web server
+ * injects it.
  */
 export interface ConnectionSessionPublic {
   busy: boolean;
   retryInSeconds: number | null;
+  operatorStop: ("stopped" | "connecting" | "still_busy") | null;
 }
 /**
  * Radio connection detail. Carries ONLY ``status`` in the state payload.

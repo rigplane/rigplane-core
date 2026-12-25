@@ -100,13 +100,18 @@ export class ManagedTxController {
 
   constructor(private readonly dependencies: ManagedTxDependencies) {
     this.#state = dependencies.snapshot();
-    this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true }); });
+    this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true, ownOnly: true }); });
     this.#offPresentationTick = dependencies.onPresentationTick?.(() => this.#publish()) ?? (() => {});
     this.#offAuthorityChanged = dependencies.onAuthorityChanged?.(() => { void this.refresh(); })
       ?? (() => {});
   }
 
   snapshot(): ManagedTxState { return this.#state; }
+
+  /** From the press on, before any key is sent, until nothing is keyed or owed. */
+  transmissionInPlay(): boolean {
+    return this.#flow !== 'idle' || this.dependencies.snapshot().txRisk !== 'none';
+  }
 
   subscribe(listener: (state: ManagedTxState) => void): () => void {
     this.#listeners.add(listener);
@@ -218,7 +223,7 @@ export class ManagedTxController {
     void this.#sendTransmitOn(generation);
   }
 
-  async forceOff(options: { automatic?: boolean; repeat?: boolean } = {}): Promise<void> {
+  async forceOff(options: { automatic?: boolean; repeat?: boolean; ownOnly?: boolean } = {}): Promise<void> {
     // MOR-5766: every UNKEY press by the user sends its own `force_off`.
     // Only an automatic stop — or the silent repeat of the press already
     // reported — may join a request already on its way.
@@ -248,12 +253,17 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  async #forceOff(options: { automatic?: boolean; repeat?: boolean }): Promise<void> {
+  async #forceOff(options: { automatic?: boolean; repeat?: boolean; ownOnly?: boolean }): Promise<void> {
     const automatic = options.automatic === true;
     const repeat = options.repeat === true;
     // Read before the increment below: the latch check compares generations.
     const ownLatch = this.#hasOwnLatch();
     const ownTxActive = this.#flow !== 'idle' || ownLatch;
+    // MOR-6458: `force_off` ends anybody's transmission, so a stop nobody
+    // pressed (`ownOnly`) sends it for this page's own lock only: its hold
+    // gets the owner-checked `ptt_off`, and with neither nothing is sent.
+    const operation = options.ownOnly !== true || ownLatch ? 'force_off'
+      : this.#pttAttempted || this.#holdStopUnconfirmed ? 'ptt_off' : null;
     // Every hold end counts: a stop of this page's own hold arms the debt.
     if (this.#flow === 'ptt' || this.#pttAttempted) this.#holdStopUnconfirmed = true;
     const generation = ++this.#generation;
@@ -286,7 +296,8 @@ export class ManagedTxController {
     }, STOP_SETTLE_MS);
     this.#stopTimers.add(timer);
     try {
-      if (await this.dependencies.submit('force_off') === 'accepted') {
+      if (operation === null || await (operation === 'ptt_off'
+        ? this.dependencies.sendPtt(operation) : this.dependencies.submit(operation)) === 'accepted') {
         stopped = true;
         // An old answer clears only the debt its own generation armed.
         if (latch === this.#latchGeneration

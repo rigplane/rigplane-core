@@ -323,6 +323,9 @@ class YaesuCatRadio:
         self._tuner_provider_generation: Callable[[], int] | None = None
         self._device = device
         self._serial_open_lock = asyncio.Lock()
+        # Set by ``disconnect()``: the poller must not reopen the port
+        # (MOR-6437; the ``RigctldClientRadio`` idiom).
+        self._intentional_disconnect = False
         self._waiting_for_serial_port = False
         self.last_error: str | None = None
         # MOR-4207: the baud the caller passed (``--serial-baud``, a saved
@@ -536,6 +539,7 @@ class YaesuCatRadio:
                 await self._transport.close()
                 return
             self._waiting_for_serial_port = False
+            self._intentional_disconnect = False
             self.last_error = None
         self._connection_identity = RadioIdentity(
             status=RadioIdentityStatus.CHECKING,
@@ -599,6 +603,7 @@ class YaesuCatRadio:
         async with release_managed_tx_before_retirement(
             self, eligible=self._transport.io_available
         ):
+            self._intentional_disconnect = True
             self._waiting_for_serial_port = False
             self.last_error = None
             self._transport.last_valid_frame_monotonic = None

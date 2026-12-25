@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -266,20 +267,44 @@ async def test_key_split_mismatch_refused() -> None:
     await authority.close()
 
 
-async def test_ic9700_digu_selects_its_lan_input_and_the_key_is_admitted() -> None:
+def _ic9700_radio() -> StubIcomRadio:
     radio = StubIcomRadio(model="IC-9700", profile=get_radio_profile("IC-9700"))
     radio.mod_inputs = {1: 0}  # MIC
     # The route asks for the command; the stub alone knows only DATA mode.
     radio.supports_command = radio.profile.command_map.has
+    return radio
+
+
+async def test_ic9700_digu_selects_its_lan_input_and_the_key_is_admitted() -> None:
+    radio = _ic9700_radio()
     handler, authority, lane, _queue = _seam(radio=radio)
     await _program_digu(handler)
     assert radio.mod_inputs == {1: 5}
+    read_back = AsyncMock(wraps=radio.get_data1_mod_input)
+    radio.get_data1_mod_input = read_back
     outcome = await handler.on_command("trx", ("0", "true"))
     assert outcome.to_sender == ("trx:0,true;",)
     assert [e.operation.name for e in lane.effects] == ["PTT_ON"]
+    read_back.assert_awaited()
     assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
         "trx:0,false;",
     )
+    await authority.close()
+
+
+async def test_ic9700_digu_key_is_refused_when_its_input_reads_back_mic() -> None:
+    radio = _ic9700_radio()
+    handler, authority, lane, _queue = _seam(radio=radio)
+    await _program_digu(handler)
+    radio.mod_inputs[1] = 0  # the front panel moved back to MIC
+    outcome = await handler.on_command("trx", ("0", "true"))
+    assert outcome.to_sender == ("trx:0,false;",)
+    assert [e for e in lane.effects if e.operation.name == "PTT_ON"] == []
+    # The refusal leaves release debt: unkey, then force_off before close.
+    assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
+        "trx:0,false;",
+    )
+    await authority.force_off()
     await authority.close()
 
 

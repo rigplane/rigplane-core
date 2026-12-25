@@ -7,7 +7,7 @@ import asyncio
 import logging
 import struct
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import combinations, pairwise
 from statistics import median
@@ -381,6 +381,14 @@ _PCM_FRAME_BYTES = {
     AudioCodec.PCM_2CH_16BIT: 4,
 }
 
+#: Sample width for the PCM codecs that crossfade (u-law/Opus keep the hard cut).
+_PCM_SAMPLE_WIDTH = {
+    AudioCodec.PCM_1CH_8BIT: 1,
+    AudioCodec.PCM_2CH_8BIT: 1,
+    AudioCodec.PCM_1CH_16BIT: 2,
+    AudioCodec.PCM_2CH_16BIT: 2,
+}
+
 
 def _cadence_slope(samples: list[tuple[float, float]]) -> float:
     """Estimate phase growth using the Theil–Sen slope of the window minima."""
@@ -428,6 +436,7 @@ class _RxPlayoutBuffer:
         self.clock = clock
         self._frame_bytes = _PCM_FRAME_BYTES.get(codec, 0)
         self._bytes_per_second = self._frame_bytes * sample_rate
+        self._sample_width = _PCM_SAMPLE_WIDTH.get(codec)
         self._silence_byte = (
             b"\xff"
             if codec in (AudioCodec.ULAW_1CH, AudioCodec.ULAW_2CH)
@@ -963,12 +972,55 @@ class _RxPlayoutBuffer:
                 self._silence_byte
             ) != len(data):
                 return False
+        self._crossfade_successor(datagram.packet.data, next_seq)
         repaid = min(duration, repayable_lag)
         self._media_at -= repaid
         self._lag -= repaid
         self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
+
+    def _crossfade_successor(self, dropped: bytes, next_seq: int) -> None:
+        """Fade the successor head from the dropped head (~3 ms, PCM only)."""
+        successor = self._buffer.get(next_seq) if self._sample_width else None
+        if successor is None:
+            return  # u-law and Opus keep the hard cut
+        width = self._sample_width or 1
+        data = successor.packet.data
+        rate = self._bytes_per_second // self._frame_bytes
+        frames = min(
+            round(rate * 0.003),
+            len(dropped) // self._frame_bytes,
+            len(data) // self._frame_bytes,
+        )
+        if frames <= 0:
+            return
+        channels = self._frame_bytes // width
+        head = bytearray()
+        for frame in range(frames):
+            weight = frame / max(1, frames - 1)
+            for channel in range(channels):
+                offset = (frame * channels + channel) * width
+                if width == 2:
+                    old = int.from_bytes(
+                        dropped[offset : offset + 2], "little", signed=True
+                    )
+                    new = int.from_bytes(
+                        data[offset : offset + 2], "little", signed=True
+                    )
+                    head += round(old + (new - old) * weight).to_bytes(
+                        2, "little", signed=True
+                    )
+                else:
+                    head.append(
+                        round(
+                            dropped[offset] + (data[offset] - dropped[offset]) * weight
+                        )
+                    )
+        self._buffer[next_seq] = replace(
+            successor,
+            packet=replace(successor.packet, data=bytes(head) + data[len(head) :]),
+        )
 
 
 class AudioStream:
