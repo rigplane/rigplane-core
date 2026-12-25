@@ -83,13 +83,13 @@ from rigplane.web.web_startup import (  # noqa: E402
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
+from rigplane.ws import make_accept_key  # noqa: E402
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio  # noqa: E402
 from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
 from integration._tx_release_diagnostics import TxReleaseDiagnostics  # noqa: E402
 from test_web_server import (  # noqa: E402
-    _ws_connect,
     _ws_recv_frame,
     _ws_send_text,
     _ws_skip_handshake,
@@ -206,31 +206,35 @@ class _WsKeyClient:
         self._drain: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
-        if self.controller_key is None:
-            self._reader, self._writer, _ = await _ws_connect(
-                self._host, self._port, self._path
+        self._reader, self._writer = await asyncio.open_connection(
+            self._host, self._port
+        )
+        key = "dGhlIHNhbXBsZSBub25jZQ=="
+        request = (
+            f"GET {self._path} HTTP/1.1\r\nHost: {self._host}:{self._port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        )
+        if self.controller_key is not None:
+            request += (
+                f"Sec-WebSocket-Protocol: rigplane-controller-v1.{self.controller_key}\r\n"
             )
-        else:
-            self._reader, self._writer = await asyncio.open_connection(
-                self._host, self._port
-            )
-            self._writer.write(
-                (
-                    f"GET {self._path} HTTP/1.1\r\nHost: {self._host}:{self._port}\r\n"
-                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                    "Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Protocol: rigplane-controller-v1.{self.controller_key}"
-                    "\r\n\r\n"
-                ).encode()
-            )
+        try:
+            self._writer.write((request + "\r\n").encode())
             await self._writer.drain()
             response = await asyncio.wait_for(
                 self._reader.readuntil(b"\r\n\r\n"), timeout=5.0
             )
             assert response.startswith(b"HTTP/1.1 101 "), response[:200]
+            assert make_accept_key(key).encode() in response, (
+                "Invalid WebSocket accept key"
+            )
+            if self._path.startswith("/api/v1/ws"):
+                await _ws_skip_handshake(self._reader)
+        except BaseException:
+            self._writer.close()
+            raise
         if self._path.startswith("/api/v1/ws"):
-            await _ws_skip_handshake(self._reader)
             # The server drops a client whose socket stays full for 3 s, and a
             # test waits on the radio longer than that: keep reading, as a
             # browser does.
@@ -365,6 +369,7 @@ class _Stack:
     web: WebServer
     rigctld: RigctldServer
     rigctld_port: int
+    cleanup: contextlib.AsyncExitStack
 
 
 async def _stand_up_stack(
@@ -389,21 +394,27 @@ async def _stand_up_stack(
         unsolicited_civ=unsolicited,
         **{"keepalive_hold_s": _KEEPALIVE_HOLD_S, **(sim_options or {})},
     )
-    await sim.start()
-
-    radio = IcomRadio(
-        host="127.0.0.1",
-        port=sim.control_port,
-        username="testuser",
-        password="testpass",
-        timeout=5.0,
-        model="IC-7610",
-        auto_reconnect=True,
-        reconnect_delay=_RECONNECT_DELAY_S,
-        reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
-        watchdog_timeout=_WATCHDOG_TIMEOUT_S,
-    )
-    return await _serve_radio(sim, radio, config_path, web_max_clients=web_max_clients)
+    try:
+        await sim.start()
+        radio = IcomRadio(
+            host="127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            timeout=5.0,
+            model="IC-7610",
+            auto_reconnect=True,
+            reconnect_delay=_RECONNECT_DELAY_S,
+            reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
+            watchdog_timeout=_WATCHDOG_TIMEOUT_S,
+        )
+        return await _serve_radio(
+            sim, radio, config_path, web_max_clients=web_max_clients
+        )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await sim.stop()
+        raise
 
 
 async def _serve_radio(
@@ -415,53 +426,60 @@ async def _serve_radio(
 ) -> _Stack:
     """Connect ``radio`` and stand the servers up over it, in the CLI's order.
 
-    ``sim`` is the far end; ``_tear_down_stack`` awaits its ``stop()``.
+    The caller owns the simulator and closes the returned Core cleanup scope.
     """
-    composition = ManagedTxComposition(radio, config_path=config_path)
-    install_managed_tx_composition(radio, composition)
-    with fast_connect():
-        await radio.connect()
 
-    web = WebServer(
-        radio,
-        WebConfig(
-            host="127.0.0.1",
-            port=0,
-            discovery=False,
-            **({} if web_max_clients is None else {"max_clients": web_max_clients}),
-        ),
-    )
-    prepare_managed_tx_observation_generation(web)
-    await composition.bind_state_store(web.command_state_store)
-    attach_managed_tx_composition(web, composition)
+    async def disconnect() -> None:
+        with fast_connect():
+            await asyncio.wait_for(radio.disconnect(), 10.0)
 
-    rigctld = RigctldServer(
-        radio,
-        RigctldConfig(host="127.0.0.1", port=0),
-        allow_not_ready=True,
-        managed_tx_authority=composition.authority,
-        command_queue=web.command_queue,
-        command_service=web.command_service,
-    )
-    await rigctld.start()
-    web.attach_rigctl_channel(rigctld.open_channel)
-    await asyncio.wait_for(web.start(), timeout=_GATE_TIMEOUT_S)
-    rigctld_port = rigctld._server.sockets[0].getsockname()[1]  # noqa: SLF001
-    return _Stack(sim, radio, composition, web, rigctld, rigctld_port)
+    async with contextlib.AsyncExitStack() as cleanup:
+        composition = ManagedTxComposition(radio, config_path=config_path)
+        cleanup.push_async_callback(
+            lambda: asyncio.wait_for(
+                composition.shutdown(termination=asyncio.Event()), 5.0
+            )
+        )
+        install_managed_tx_composition(radio, composition)
+        cleanup.push_async_callback(disconnect)
+        with fast_connect():
+            await radio.connect()
+
+        web = WebServer(
+            radio,
+            WebConfig(
+                host="127.0.0.1",
+                port=0,
+                discovery=False,
+                **({} if web_max_clients is None else {"max_clients": web_max_clients}),
+            ),
+        )
+        cleanup.push_async_callback(web.stop)
+        prepare_managed_tx_observation_generation(web)
+        await composition.bind_state_store(web.command_state_store)
+        attach_managed_tx_composition(web, composition)
+
+        rigctld = RigctldServer(
+            radio,
+            RigctldConfig(host="127.0.0.1", port=0),
+            allow_not_ready=True,
+            managed_tx_authority=composition.authority,
+            command_queue=web.command_queue,
+            command_service=web.command_service,
+        )
+        cleanup.push_async_callback(rigctld.stop)
+        await rigctld.start()
+        web.attach_rigctl_channel(rigctld.open_channel)
+        await asyncio.wait_for(web.start(), timeout=_GATE_TIMEOUT_S)
+        rigctld_port = rigctld._server.sockets[0].getsockname()[1]  # noqa: SLF001
+        return _Stack(
+            sim, radio, composition, web, rigctld, rigctld_port, cleanup.pop_all()
+        )
 
 
 async def _tear_down_stack(stack: _Stack) -> None:
     with contextlib.suppress(Exception):
-        await stack.rigctld.stop()
-    with contextlib.suppress(Exception):
-        await stack.web.stop()
-    with contextlib.suppress(Exception):
-        with fast_connect():
-            await asyncio.wait_for(stack.radio.disconnect(), 10.0)
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(
-            stack.composition.shutdown(termination=asyncio.Event()), 5.0
-        )
+        await stack.cleanup.aclose()
     with contextlib.suppress(Exception):
         await stack.sim.stop()
 
