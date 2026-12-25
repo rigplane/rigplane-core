@@ -2987,7 +2987,7 @@ describe('MOR-2342 historical instrument presentations', () => {
     expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(0);
   });
 
-  it('reserves the Standard header label place while the label is empty (MOR-6630)', () => {
+  it('reserves the Standard header label place only where A/B can drop (MOR-6630)', () => {
     const base = withReceiverIndicators('1/ab');
     const viewModel: RadioViewModel = {
       ...base,
@@ -2996,16 +2996,50 @@ describe('MOR-2342 historical instrument presentations', () => {
         { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
       ],
     };
-    const root = mountSurface({ viewModel, appearance: 'standard' });
-    // MOR-6630: the reservation is a fixed character count — the widest
-    // shipped word is the Russian active word АКТИВЕН (7 characters), so
-    // 7ch + 7 * 0.1em — never a font measurement: no measure node exists,
-    // and the value no longer depends on the webfont's load timing.
-    expect(root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
-      .toContain('--vfo-panel-label-width: calc(7ch + 7 * 0.1em)');
-    expect(root.querySelector('.vfo-label-measure')).toBeNull();
-    for (const label of root.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
+    // MOR-6630: the count follows the CURRENT locale like roleLabel — in
+    // English the known "MAIN A" label and the active word are both 6
+    // characters (6ch + 6 * 0.1em), never a font measurement.
+    const unknownIdentity = mountSurface({ viewModel, appearance: 'standard' });
+    expect(unknownIdentity.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    const readback = mountSurface(
+      { viewModel, appearance: 'standard', relativeVfoReadback: true },
+    );
+    expect(readback.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    expect(unknownIdentity.querySelector('.vfo-label-measure')).toBeNull();
+    for (const label of unknownIdentity.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
       expect(label.getAttribute('style')).toBe('min-width: var(--vfo-panel-label-width);');
+    }
+  });
+
+  it('sets no label reservation where the label can never be empty (MOR-6630)', () => {
+    const root = mountSurface({ viewModel: topologyFixtures['2/main_sub'], appearance: 'standard' });
+    const style = root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style') ?? '';
+    // MAIN/SUB labels never drop to empty, so the panel window stays exactly
+    // as on main — no inline custom property at all.
+    expect(style).not.toContain('--vfo-panel-label-width');
+    expect(root.querySelector('.panel-header .vfo-label')).not.toBeNull();
+  });
+
+  it('re-derives the reservation on a locale switch, like roleLabel (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const surface = mountSurface({ viewModel, appearance: 'standard' })
+      .querySelector<HTMLElement>('[data-vfo-appearance="standard"]')!;
+    expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    setLocale('ru-RU');
+    flushSync();
+    try {
+      expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(7ch + 7 * 0.1em)');
+    } finally {
+      _resetLocale();
     }
   });
 });

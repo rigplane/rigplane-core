@@ -458,17 +458,14 @@
     roleWidth = `${Math.ceil(widest)}px`;
   });
 
-  // MOR-6630: the PANEL header label's width is reserved in characters, never
-  // measured. The measured variant raced the webfont — the hidden node read
-  // 81px on mount, before the Cyrillic subset of 'Roboto Mono' loaded, and
-  // 69px after — so the reservation depended on font-load timing. The label's
-  // font is monospace, so N characters map to `Nch` plus N * 0.1em of the
-  // label's own letter spacing; `ch`/`em` resolve where the variable is USED
-  // (VfoPanel's `.vfo-label`), in that font's own metrics, so no measurement
-  // is needed. Same `ch` convention as the MOR-2655 unlit boxes below. The
-  // widest shipped word is the Russian active word (АКТИВЕН, 7 characters).
-  const widestLabelChars = Math.max(...ROLE_TEXTS.map((text) => [...text].length));
-  const panelLabelWidth = `calc(${widestLabelChars}ch + ${widestLabelChars} * 0.1em)`;
+  // MOR-6630: the panel header label's place is reserved in characters, never
+  // measured (that raced the webfont); only a surface that can sit in the
+  // unknown-A/B state reserves it, from what the CURRENT locale can show.
+  let panelLabelWidth = $derived.by(() => {
+    if (!relativeVfoReadback && !relativeIdentityUnknown) return undefined;
+    const chars = Math.max([...'MAIN A'].length, [...t(ACTIVE_ROLE_KEY)].length);
+    return `calc(${chars}ch + ${chars} * 0.1em)`;
+  });
 
   /**
    * MOR-1482 — the ONE stable frequency format this surface's own fallback
