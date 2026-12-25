@@ -160,6 +160,15 @@ const NEAREST_CSV_MODE: ReadonlyMap<string, string> = new Map([
   ['C4FM-VW', 'DN'],
 ]);
 
+/**
+ * Extra last column the export writes when a row's mode has no CHIRP
+ * spelling (MOR-6530): the row's real mode. CHIRP warns about the unknown
+ * field but opens every row; a file that needs no extra mode omits the
+ * column and stays byte-for-byte as before. Not a canonical column: import
+ * recognises it by name and it never takes a channel field.
+ */
+export const RIGPLANE_MODE_COLUMN = 'RigPlane mode';
+
 /** The Mode cell of an export: always a spelling CHIRP opens; FM when nothing is nearer. */
 export function exportedCsvMode(mode: string): { text: string; known: boolean } {
   const spelled = formatCsvMode(mode);

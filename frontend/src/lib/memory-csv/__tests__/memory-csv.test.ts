@@ -197,6 +197,40 @@ describe('exportMemoryCsv', () => {
       .toEqual([['FM', 'mode not known'], ['FM', 'mode not known']]);
   });
 
+  it('writes no extra column for a list of plain CHIRP modes: the header is exactly as before', () => {
+    const modes = ['FM', 'WFM', 'AM', 'USB', 'LSB', 'CW', 'RTTY', 'DV',
+      'CW-R', 'RTTY-R', 'FM-N', 'AM-N', 'C4FM-DN'];
+    const csv = exportMemoryCsv(modes.map((mode, index) => ({ ...simplex(), channel: index + 1, mode }))).csv;
+    expect(csv.split('\n')[0]).toBe(
+      'Location,Name,Frequency,Duplex,Offset,Tone,Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE',
+    );
+  });
+
+  it('writes the real mode in a last RigPlane mode column when CHIRP has no spelling for it', () => {
+    const csv = exportMemoryCsv([
+      { ...simplex(), mode: 'DATA-U' },
+      { ...simplex(), channel: 2, mode: 'FM' },
+      { ...simplex(), channel: 3, mode: '+1' },
+    ]).csv;
+    expect(csv.split('\n')[0]).toBe(
+      'Location,Name,Frequency,Duplex,Offset,Tone,Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE,RigPlane mode',
+    );
+    expect(written(csv, 1)).toMatchObject({ Mode: 'USB', Comment: 'mode DATA-U', 'RigPlane mode': 'DATA-U' });
+    expect(written(csv, 2)).toMatchObject({ Mode: 'FM', 'RigPlane mode': '' });
+    expect(written(csv, 3)).toMatchObject({ Mode: 'FM', 'RigPlane mode': "'+1" });
+  });
+
+  it('doubles a leading apostrophe in a name so it survives the round trip', () => {
+    const csv = exportMemoryCsv([
+      { ...simplex(), name: "'@Home" },
+      { ...simplex(), channel: 2, name: "'Home" },
+    ]).csv;
+    const [, first, second] = csv.split('\n');
+    expect(first).toContain("''@Home");
+    expect(second).toContain("''Home");
+    expect(importMemoryCsv(csv).channels.map((channel) => channel.name)).toEqual(["'@Home", "'Home"]);
+  });
+
   it('keeps a split channel that transmits on its receive frequency through export and back', () => {
     const imported = importMemoryCsv('Location,Frequency,Duplex,Offset,Mode\n1,145.5,split,145.5,FM').channels;
     const csv = exportMemoryCsv(imported).csv;
@@ -604,6 +638,43 @@ describe('importMemoryCsv', () => {
     expect(importMemoryCsv(csv).channels.map((channel) => channel.name)).toEqual(names);
   });
 
+  it("keeps a third-party leading apostrophe that cannot be our escaping", () => {
+    const result = importMemoryCsv('Location,Name,Frequency\n1,\'Home,145.5');
+    expect(result.channels[0]?.name).toBe("'Home");
+  });
+
+  it('still reads a lone apostrophe before =,+,-,@ as our escaping', () => {
+    // Indistinguishable from a third-party literal `'@Home` (MOR-6558): the
+    // single-apostrophe shape stays ours, since changing what our export
+    // writes for ordinary `=`, `+`, `-`, `@` names is out of scope.
+    const result = importMemoryCsv('Location,Name,Frequency\n1,\'@Home,145.5');
+    expect(result.channels[0]?.name).toBe('@Home');
+  });
+
+  it('takes the real mode from RigPlane mode only while Mode still holds its spelling', () => {
+    const matching = importMemoryCsv('Location,Frequency,Mode,RigPlane mode\n1,145.5,USB,DATA-U');
+    expect(matching.channels[0]?.mode).toBe('DATA-U');
+    const stale = importMemoryCsv('Location,Frequency,Mode,RigPlane mode\n1,145.5,FM,DATA-U');
+    expect(stale.channels[0]?.mode).toBe('FM');
+    const lower = importMemoryCsv('location,frequency,mode,rigplane mode\n1,145.5,usb,DATA-U');
+    expect(lower.channels[0]?.mode).toBe('DATA-U');
+  });
+
+  it('never fails a row on a bad RigPlane mode cell', () => {
+    const text = [
+      'Location,Frequency,Mode,RigPlane mode',
+      '1,145.5,USB,DATA-U',
+      '2,145.6,FM,',
+      `3,145.7,FM,${'x'.repeat(65)}`,
+      '4,145.8,FM,bad\x01cell',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
+    expect(result.channels.map((channel) => channel.mode)).toEqual(['DATA-U', 'FM', 'FM', 'FM']);
+    expect(result.rows.flatMap((row) => row.notes)).toEqual([]);
+  });
+
   it('normalises a zero offset to null so the round trip is exact', () => {
     const text = [HEADER, '1,Testville Call,145.500000,,0.000000,,,,,,,,FM,,,,,,,,'].join('\n');
     expect(importMemoryCsv(text).channels[0]?.offsetHz).toBeNull();
@@ -740,5 +811,15 @@ describe('round trip', () => {
     ]);
     const imported = importMemoryCsv(exported.csv);
     expect(imported.channels).toEqual([{ ...dtcsSimplex(), toneMode: null, dtcsPolarity: null }]);
+  });
+
+  it.each([
+    'CW-U', 'CW-L', 'RTTY-L', 'RTTY-U', 'DATA-U', 'DATA-L', 'DATA-FM', 'DATA-FM-N',
+    'PSK', 'PSK-R', 'DIG', 'DIGI', 'C4FM', 'C4FM-VW', 'SOMETHING',
+    '=HYPERLINK("http://x")', '+1', '@SUM(A1)',
+  ])('brings the lost mode %s back through export and import', (mode) => {
+    const csv = exportMemoryCsv([{ ...simplex(), mode }]).csv;
+    expect(csv.split('\n')[0].split(',').slice(-1)).toEqual(['RigPlane mode']);
+    expect(importMemoryCsv(csv).channels[0]?.mode).toBe(mode);
   });
 });
