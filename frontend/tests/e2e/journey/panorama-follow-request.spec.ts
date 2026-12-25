@@ -363,14 +363,10 @@ test('IC-705: after a presentation switch on the same socket the next SPAN press
 
 /**
  * MOR-6302: a page stalled past the 6 s controller lease loses its session and
- * reconnects both sockets, so a bare socket count would blame the presentation
- * swap. This changes only the failure text, not what passes.
+ * reconnects both sockets, so the failure text carries the control socket's closes.
  */
 function expectSameScopeSocket(h: Harness, before: number): void {
-  const now = h.sockets();
-  expect(now !== before && h.linkDrops() > 0
-    ? `control session lost: /api/v1/ws closed ${h.linkDrops()}x, ${now} scope sockets`
-    : now).toBe(before);
+  expect(h.sockets(), `/api/v1/ws closed ${h.linkDrops()}x since boot`).toBe(before);
 }
 
 test('IC-705: batched visibility reports keep scope output on after a presentation switch', async ({ page }, info) => {

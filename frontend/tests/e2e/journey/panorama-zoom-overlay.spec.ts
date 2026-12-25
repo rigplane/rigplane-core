@@ -84,7 +84,9 @@ async function watchRetainedCarrier(page: Page) {
     // that held the main thread for 20 s, the controller heartbeat stopped, the server dropped the
     // session and the reconnect lost the zoom (MOR-5976). Read into a buffer and collect it once
     // the GPU is done, one read at a time.
-    const reading = new WeakSet<WebGL2RenderingContext>();
+    // The first draw of another view is read even while one is pending: waiting it out would let
+    // the retained row scroll out of the history.
+    const reading = new WeakMap<WebGL2RenderingContext, number>();
     const upload = gl.texSubImage2D;
     const draw = gl.drawArrays;
     gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: unknown[]) {
@@ -100,8 +102,10 @@ async function watchRetainedCarrier(page: Page) {
       const canvas = this.canvas;
       if (!root().zoomCarrier || !(canvas instanceof HTMLCanvasElement) || !canvas.closest('.waterfall-history')) return;
       const { drawingBufferWidth: width, drawingBufferHeight: height } = this;
-      if (reading.has(this)) return;
-      reading.add(this);
+      const pending = pendingPaint.get(this);
+      const span = pending ? pending.view[1]! - pending.view[0]! : undefined;
+      if (reading.has(this) && (span === undefined || reading.get(this) === span)) return;
+      reading.set(this, span ?? 0);
       const buffer = this.createBuffer();
       this.bindBuffer(this.PIXEL_PACK_BUFFER, buffer);
       this.bufferData(this.PIXEL_PACK_BUFFER, width * height * 4, this.STREAM_READ);
