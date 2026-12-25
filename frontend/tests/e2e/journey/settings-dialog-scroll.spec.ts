@@ -63,10 +63,10 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
         // strips, 13px rows — MOR-6325 third pass) made the page taller than
         // the 660 panel, so only 720+ asserts this.
         const scrolled = await panel.evaluate((element) => ({
-          overflow: element.scrollHeight > element.clientHeight,
+          extra: element.scrollHeight - element.clientHeight,
           position: element.scrollTop,
         }));
-        expect(scrolled.overflow, 'no overflow at 720px').toBe(false);
+        expect(scrolled.extra, 'pixels to scroll at 720px').toBe(0);
         expect(scrolled.position, 'body not scrolled').toBe(0);
       }
     });
