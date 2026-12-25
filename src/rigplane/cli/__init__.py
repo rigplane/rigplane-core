@@ -135,6 +135,7 @@ from rigplane.cli._models import (  # noqa: E402
     supported_models_text as _supported_models_text,
 )
 from rigplane.core.exceptions import (  # noqa: E402
+    CommandError,
     ConnectionError as RigplaneConnectionError,
     RadioSessionHeldError,
 )
@@ -3375,7 +3376,10 @@ async def _cmd_status(radio: Radio, args: argparse.Namespace) -> int:
     power: int | str = 0
     if CAP_METERS in radio.capabilities:
         s_meter = await radio.get_s_meter()
-        power = await radio.get_rf_power()
+        try:
+            power = await radio.get_rf_power()
+        except CommandError:
+            power = "n/a"
     else:
         s_meter = "n/a"
         power = "n/a"
@@ -4013,7 +4017,14 @@ async def _cmd_power(radio: Radio, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        power = await radio.get_rf_power()
+        try:
+            power = await radio.get_rf_power()
+        except CommandError:
+            print(
+                "Error: this radio does not support reading power level.",
+                file=sys.stderr,
+            )
+            return 1
         if args.json:
             import json
 
@@ -4038,13 +4049,17 @@ async def _cmd_meter(radio: Radio, args: argparse.Namespace) -> int:
         ("power", radio.get_rf_power),
         ("swr", radio.get_swr),
     ]
-    if CAP_METERS in radio.capabilities:
+    if hasattr(radio, "get_alc_meter"):
         meter_getters.append(("alc", radio.get_alc_meter))
     for name, getter in meter_getters:
         try:
             results[name] = await getter()
         except IcomTimeout:
             results[name] = "n/a"  # Not available (e.g. SWR/ALC in RX mode)
+        except CommandError:
+            if name != "power":
+                raise
+            results[name] = "n/a"
 
     if args.json:
         import json

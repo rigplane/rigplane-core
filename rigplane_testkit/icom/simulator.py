@@ -704,6 +704,7 @@ class MockIcomRadio(AudioPortMixin):
         rx_source: RxSource | None = None,
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
+        antenna_select: bool = False,
         civ_tx_seq_jump: int = 0,
         open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
@@ -763,6 +764,11 @@ class MockIcomRadio(AudioPortMixin):
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
         self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
+        # Antenna selection (CI-V 0x12, opt-in via antenna_select): 0=ANT1,
+        # 1=ANT2, with that connector's RX-ANT byte alongside.
+        self._antenna_select = antenna_select
+        self._antenna_selected: int = 0
+        self._antenna_rx: list[int] = [0, 0]
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -3198,6 +3204,28 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_ack(to, frm)
             if len(rest) == 2 and rest == b"\x00\x00":  # full SET: DATA OFF
                 self._data_mode = 0x00
+                return self._civ_ack(to, frm)
+            return self._civ_nak(to, frm)
+
+        # --- Antenna selection (0x12), opt-in via antenna_select ---
+        # A bare read answers the selected antenna plus that connector's
+        # RX-ANT byte (``12 <00|01> <00|01>``, the hamlib icom_get_ant
+        # form); ``12 <ant> <rx>`` selects and answers FB. Anything else
+        # NAKs with no state change. Without the flag the command keeps
+        # the unknown-command NAK fallthrough below.
+        if cmd == 0x12 and self._antenna_select:
+            if not payload:
+                selected = self._antenna_selected
+                return self._civ_frame(
+                    to, frm, 0x12, data=bytes((selected, self._antenna_rx[selected]))
+                )
+            if (
+                len(payload) == 2
+                and payload[0] in (0x00, 0x01)
+                and payload[1] in (0x00, 0x01)
+            ):
+                self._antenna_selected = payload[0]
+                self._antenna_rx[payload[0]] = payload[1]
                 return self._civ_ack(to, frm)
             return self._civ_nak(to, frm)
 

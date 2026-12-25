@@ -1225,6 +1225,17 @@ async def test_tx_capture_format_without_frames_or_format_is_none(
 # ---------------------------------------------------------------------------
 
 
+async def test_audio_port_binds_when_civ_holds_the_last_port() -> None:
+    """65536 is not a port: the OS may still give CI-V number 65535."""
+    sim = MockIcomRadio()
+    sim._actual_civ_port = 65535  # noqa: SLF001
+    await sim._audio_start()  # noqa: SLF001
+    try:
+        assert 0 < sim.audio_port <= 65535
+    finally:
+        await sim._audio_stop()  # noqa: SLF001
+
+
 async def test_default_audio_port_answers_nothing() -> None:
     """Default (listener off): the status reply still advertises an audio
     port, but nothing answers there — AYT and ping draw silence."""
