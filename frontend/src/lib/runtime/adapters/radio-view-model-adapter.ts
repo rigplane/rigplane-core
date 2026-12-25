@@ -462,7 +462,9 @@ function meterPresence(state: ServerState, path: MeterSourcePath): NonNullable<M
  * question — does this S-meter reading still describe the radio — so
  * they share this predicate instead of stating it twice.
  */
-function sMeterObservationRetained(observation: DisplayObservation<number>): boolean {
+function sMeterObservationRetained(
+  observation: DisplayObservation<number>,
+): observation is Extract<DisplayObservation<number>, { state: 'current' | 'stale' }> {
   return observation.state === 'current' || observation.state === 'stale';
 }
 
