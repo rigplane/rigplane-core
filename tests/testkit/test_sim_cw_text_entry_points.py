@@ -13,8 +13,9 @@ from the rigs directory it is pointed at), and the radio is the simulated
 FTX-1 on ``socket://127.0.0.1`` (``serve --radio ftx1``). Only the radio is
 simulated; no serial port, no real radio. The sim model records KM writes
 (``keying_memory``) and KY plays (``keyer_play_requests``). The pending-
-send cases put ``_HoldingWire`` (fake serial line, part of the faked
-hardware) between the radio object and the simulator to hold one reply.
+send cases keep the radio's one CAT exchange slot (``_cat_exchange``), so
+their sends wait until the test lets go. Some cases put a fake serial line
+(``_FakeWire``, part of the faked hardware) before the simulator.
 """
 
 from __future__ import annotations
@@ -24,7 +25,11 @@ import json
 import re
 import struct
 from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+)
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -346,36 +351,24 @@ async def test_http_stop_works_without_cw_tag(tmp_path: Path) -> None:
 # ── Force-off through the production managed-TX composition ──
 
 
-class _HoldingWire:
+class _FakeWire:
     """The serial line between the radio object and the simulated FTX-1.
 
-    Fake hardware only: bytes pass both ways unchanged until :attr:`armed`;
-    then the first query line (``SM0;``, ``FA;`` ...) the radio sends makes
-    the wire sit on the radio's replies until :attr:`release` is set. The
-    transport keeps its exchange gate while it waits for that reply (up to
-    its 1 s query timeout), so CW text sends submitted meanwhile stay
-    pending: the first holds the send lock waiting to write ``KM``, the next
-    waits for the lock.
+    Fake hardware only: bytes pass both ways unchanged.
     """
-
-    _QUERY = re.compile(rb"^[A-Z]{2}[0-9]?;$")
 
     def __init__(self, device: str) -> None:
         host, port = device.removeprefix("socket://").rsplit(":", 1)
         self._upstream = (host, int(port))
-        self.armed = False
-        self.held = asyncio.Event()
-        self.release = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
 
-    async def __aenter__(self) -> _HoldingWire:
+    async def __aenter__(self) -> _FakeWire:
         self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
         port = self._server.sockets[0].getsockname()[1]
         self.device = f"socket://127.0.0.1:{port}"
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
-        self.release.set()
         self._server.close()
         for task in self._tasks:
             task.cancel()
@@ -387,20 +380,12 @@ class _HoldingWire:
         sim_reader, sim_writer = await asyncio.open_connection(*self._upstream)
 
         async def to_sim() -> None:
-            pending = b""
             while data := await radio_reader.read(4096):
                 sim_writer.write(data)
                 await sim_writer.drain()
-                pending += data
-                while b";" in pending:
-                    line, pending = pending.split(b";", 1)
-                    if self.armed and self._QUERY.match(line + b";"):
-                        self.held.set()
 
         async def to_radio() -> None:
             while data := await sim_reader.read(4096):
-                if self.held.is_set():
-                    await self.release.wait()
                 radio_writer.write(data)
                 await radio_writer.drain()
 
@@ -414,7 +399,7 @@ class _HoldingWire:
             radio_writer.close()
 
 
-class _RejectingKmWire(_HoldingWire):
+class _RejectingKmWire(_FakeWire):
     """A serial line whose radio answers ``?;`` to a ``KM`` write.
 
     Fake hardware only. Once :attr:`armed`, a ``KM`` line from the radio
@@ -426,6 +411,7 @@ class _RejectingKmWire(_HoldingWire):
 
     def __init__(self, device: str) -> None:
         super().__init__(device)
+        self.armed = False
         self.on_km: Callable[[], object] | None = None
 
     async def _serve(
@@ -470,7 +456,7 @@ async def _managed_web(
     tmp_path: Path,
     *,
     wire: bool = False,
-    line_type: type[_HoldingWire] = _HoldingWire,
+    line_type: type[_FakeWire] = _FakeWire,
 ) -> AsyncIterator[SimpleNamespace]:
     """The composition order of ``rigplane web`` (cli/__init__.py: _run, _cmd_web)."""
     async with _sim() as sim, AsyncExitStack() as stack:
@@ -635,13 +621,23 @@ _OUTCOME = {
 }
 
 
+def _cat_exchange(radio: YaesuCatRadio) -> AbstractAsyncContextManager[None]:
+    """The radio's one CAT exchange slot, for the test to keep.
+
+    The transport admits one exchange at a time, so every send and stop
+    submitted while the test holds the slot waits behind it, and only the
+    test ends the hold. Holding a radio reply on the wire did not: the
+    transport gave the slot up after its 1 s query timeout, and a stop
+    slower than that let the first KM through (MOR-6609).
+    """
+    return radio._transport._exchange_gate.exchange()  # noqa: SLF001
+
+
 async def _pending_sends(
     s: SimpleNamespace, entry: str = "http"
 ) -> tuple[asyncio.Task, asyncio.Task]:
-    """Two sends (HTTP or WebSocket) left pending behind a held radio reply."""
+    """Two sends (HTTP or WebSocket) left pending; call inside :func:`_cat_exchange`."""
     outcome = _OUTCOME[entry]
-    s.wire.armed = True
-    await asyncio.wait_for(s.wire.held.wait(), 5)
     first = asyncio.create_task(outcome(s.port, "AAA"))
     await asyncio.sleep(0.05)
     second = asyncio.create_task(outcome(s.port, "BBB"))
@@ -709,8 +705,13 @@ def _ended_unsent(entry: str, how: str, message: str | None = None) -> object:
     }
 
 
-async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
-    """A CW stop or a managed force-off over HTTP while the sends wait."""
+async def _end_pending_sends(
+    s: SimpleNamespace, how: str
+) -> asyncio.Task[tuple[int, dict]]:
+    """A CW stop or a managed force-off over HTTP while the sends wait.
+
+    Returns once it has ended the sends; its reply needs the exchange slot.
+    """
     if how == "stop":
         stop = asyncio.create_task(
             _request(s.port, "POST", "/api/v1/radio/cw/stop", {})
@@ -724,8 +725,8 @@ async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
                 {"operation": "force_off"},
             )
         )
-    # The stop has to reach the radio BEFORE the held reply is released:
-    # the first send writes its KM the moment the exchange gate opens, and
+    # The stop has to reach the radio BEFORE the exchange slot is released:
+    # the first send writes its KM the moment the slot opens, and
     # only a send already ended refuses it. A fixed 50 ms sleep lost that
     # race on a loaded host -- the reply went out while the HTTP stop was
     # still in flight and "AAA" landed in the keyer memory -- so wait for
@@ -745,8 +746,7 @@ async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
     await await_until(
         sends_ended, timeout=10, description="the stop never ended the pending sends"
     )
-    s.wire.release.set()
-    return await asyncio.wait_for(stop, 10)
+    return stop
 
 
 @pytest.mark.asyncio
@@ -756,9 +756,11 @@ async def test_stop_ends_pending_sends_before_they_play(
     tmp_path: Path, how: str, entry: str
 ) -> None:
     rigs = _rigs_dir(tmp_path, ENABLED, cw_tag=True)
-    async with _managed_web(rigs, tmp_path, wire=True) as s:
-        first, second = await _pending_sends(s, entry)
-        stopped = await _end_pending_sends(s, how)
+    async with _managed_web(rigs, tmp_path) as s:
+        async with _cat_exchange(s.radio):
+            first, second = await _pending_sends(s, entry)
+            stop = await _end_pending_sends(s, how)
+        stopped = await asyncio.wait_for(stop, 10)
         expected = _ended_unsent(entry, how)
         assert await asyncio.wait_for(first, 15) == expected
         assert await asyncio.wait_for(second, 15) == expected
@@ -833,7 +835,7 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
 ) -> None:
     # MOR-3700: the CLI's half of the cancelled-send refusal. Real argv
     # through _run and create_radio; the send waits behind a held radio
-    # reply (_HoldingWire, fake serial line) when a CW stop ends it. The CLI
+    # exchange slot (_cat_exchange) when a CW stop ends it. The CLI
     # has no stop or managed force-off of its own while ``cw`` runs, so the
     # stop is the production radio's public stop_cw_text, called on the
     # radio the CLI built (captured, not replaced). It used to print the
@@ -861,23 +863,20 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
         return radio
 
     monkeypatch.setattr("rigplane.cli.create_radio", capture_radio)
-    async with _sim() as sim, _HoldingWire(sim.device) as wire:
-        cli = asyncio.create_task(_cli(wire.device, "cw", "AAA"))
+    async with _sim() as sim:
+        cli = asyncio.create_task(_cli(sim.device, "cw", "AAA"))
         await asyncio.wait_for(reached_send.wait(), 20)
         (radio,) = built
-        wire.armed = True
-        query = asyncio.create_task(radio.get_freq())
-        await asyncio.wait_for(wire.held.wait(), 5)
-        go.set()
-        await asyncio.sleep(0.05)
-        assert not cli.done()
-        stop = asyncio.create_task(radio.stop_cw_text())
-        await asyncio.sleep(0.05)
-        wire.release.set()
+        async with _cat_exchange(radio):
+            go.set()
+            await asyncio.sleep(0.05)
+            assert not cli.done()
+            stop = asyncio.create_task(radio.stop_cw_text())
+            await asyncio.sleep(0.05)
         assert await asyncio.wait_for(cli, 15) == 1
         # The stop's own KY queues behind the send and may find the CLI
         # already disconnected; only the send's outcome matters here.
-        await asyncio.gather(stop, query, return_exceptions=True)
+        await asyncio.gather(stop, return_exceptions=True)
         await _settle()
         assert sim.model.keying_memory == {}
         assert (0, 5) not in sim.model.keyer_play_requests
