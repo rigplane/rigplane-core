@@ -512,13 +512,21 @@ function deriveMeters(
       state, caps, receiver: activeId, path: `${RECEIVER_KEY[activeId]}.sMeter`,
       structural: signalStructural, value: numOrUndef(signalRaw),
     });
+  const signalBase = meterField(
+    signalPresence, signalObservation, !onTx, state,
+    activeId === null ? null : {
+      scope: 'receiver', receiver: activeId,
+      path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
+    },
+    activeId !== null && operationalReceivers.includes(activeId),
+  );
   // MOR-6475: the "AGC off" note explains a live received-signal reading
-  // only — never a transmit meter, and never an unobserved one. The
-  // retained/operational half is the shared gate above (the same one the
-  // receiver indicators use); the transmit half is this group's own `onTx`.
-  const signalStop = !onTx && activeId !== null
-    && operationalReceivers.includes(activeId)
-    && sMeterObservationRetained(signalObservation)
+  // only — never a transmit meter, and never an unobserved one. The gate
+  // reads the built signal field's own admission (`availability` says the
+  // reading is retained and live, `relevant` says it is a receive reading)
+  // instead of recomputing it, so the two cannot diverge.
+  const signalStop = activeId !== null
+    && signalBase.availability.operational && signalBase.relevant
     ? sMeterStop(caps, state[RECEIVER_KEY[activeId]])
     : undefined;
   const compressionStructural = compressionPresence !== 'absent';
@@ -539,14 +547,7 @@ function deriveMeters(
   return {
     rfState,
     signal: {
-      ...meterField(
-        signalPresence, signalObservation, !onTx, state,
-        activeId === null ? null : {
-          scope: 'receiver', receiver: activeId,
-          path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
-        },
-        activeId !== null && operationalReceivers.includes(activeId),
-      ),
+      ...signalBase,
       ...(signalStop !== undefined ? { stoppedBy: signalStop } : {}),
     },
     power: displayTxMeter(powerMeter, 'powerMeter'),
