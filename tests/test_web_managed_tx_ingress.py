@@ -461,7 +461,9 @@ async def test_receive_reset_propagates_after_running_command_finishes(
             description="receive reset closed ingress during the command",
         )
         finish_command.set()
-        await await_until(task.done, timeout=1.0, description="receive reset propagated")
+        await await_until(
+            task.done, timeout=1.0, description="receive reset propagated"
+        )
         with pytest.raises(ConnectionResetError) as raised:
             await task
         assert raised.value is reset

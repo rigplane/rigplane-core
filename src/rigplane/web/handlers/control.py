@@ -1441,8 +1441,13 @@ class ControlHandler:
             name, params = msg.get("name"), msg.get("params")
             if params is None:
                 params = {}
-            if isinstance(name, str) and isinstance(params, dict) and (
-                name == "ptt_off" or (name == "ptt" and params.get("state") is False)
+            if (
+                isinstance(name, str)
+                and isinstance(params, dict)
+                and (
+                    name == "ptt_off"
+                    or (name == "ptt" and params.get("state") is False)
+                )
             ):
                 await self._dispatch_command(
                     msg.get("id", ""), name, params, early_release=True

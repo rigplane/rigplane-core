@@ -50,7 +50,9 @@ async def simulated_stack(tmp_path: Path) -> AsyncIterator[_Stack]:
 
 
 @pytest.fixture
-async def station(simulated_stack: _Stack) -> AsyncIterator[tuple[_Stack, _WsKeyClient]]:
+async def station(
+    simulated_stack: _Stack,
+) -> AsyncIterator[tuple[_Stack, _WsKeyClient]]:
     client = await _connect_lane_client(simulated_stack, "ws")
     assert isinstance(client, _WsKeyClient)
     try:
@@ -61,7 +63,10 @@ async def station(simulated_stack: _Stack) -> AsyncIterator[tuple[_Stack, _WsKey
 
 
 async def _send(
-    client: _WsKeyClient, command_id: str, name: str, params: dict[str, Any] | None = None
+    client: _WsKeyClient,
+    command_id: str,
+    name: str,
+    params: dict[str, Any] | None = None,
 ) -> None:
     await client.send(
         {"type": "cmd", "id": command_id, "name": name, "params": params or {}}
@@ -173,7 +178,9 @@ async def test_pending_press_never_keys(
             await client.close()
             await asyncio.wait_for(disconnect.wait(), _KEY_DEADLINE_S)
         else:
-            await _send(client, "release", end, {"state": False} if end == "ptt" else {})
+            await _send(
+                client, "release", end, {"state": False} if end == "ptt" else {}
+            )
             # Authority keeps its existing RX/no-holder reply even when
             # the release revokes a queued positive submission.
             await _reply(client, "release", ok=False)
@@ -323,7 +330,9 @@ async def test_immediate_close_drains_first_set(
     gate = asyncio.Event()
     run_commands = ControlHandler._run_commands  # noqa: SLF001
 
-    async def held_worker(handler: ControlHandler, commands: asyncio.Queue[Any]) -> None:
+    async def held_worker(
+        handler: ControlHandler, commands: asyncio.Queue[Any]
+    ) -> None:
         await gate.wait()
         await run_commands(handler, commands)
 
