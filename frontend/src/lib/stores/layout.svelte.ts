@@ -39,7 +39,7 @@ export { normalizeLayoutMode, type LayoutMode, type CanonicalLayoutMode } from '
  * Reactive: the workspace store's `$state` is the backing cell.
  *
  * MOR-6565 — the fallback for a saved or requested layout the shipped build
- * does not offer (a hidden development layout): the declared
+ * does not offer (a hidden layout): the declared
  * `fallbackLayoutId` chain is followed (MOR-6575: `followFallbackChain`,
  * next to `getLayout` in `presentation/layouts/contract.ts`) until a value
  * the shipped build offers — `peer-split`/`unified-instrument`/

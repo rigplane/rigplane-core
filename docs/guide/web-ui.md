@@ -715,14 +715,16 @@ The persistent ID vocabulary is `CANONICAL_LAYOUT_MODES` in
 IDs (`standard` maps to `desktop-v2`). The QA-only `dual-receiver-cockpit`
 query override is not a persistable workspace choice.
 
-The shipped build does not offer the two development layouts in that
+The shipped build does not offer the hidden layouts (`sdr-test`,
+`dual-sdr-face`, `peer-split`, `unified-instrument`, `panadapter-first`) in that
 dropdown, in the workspace settings panel, or in the local-extension API:
 `getLayoutOptions()` (`frontend/src/lib/local-extensions/host-ui.ts`)
-filters them with one shared development gate, and the e2e specs re-offer
-them with the `rigplane:show-hidden-layouts` localStorage opt-in. The
-extension API's `setLayout()` returns `false` for them. A saved layout that is
-not offered reads as `auto` (`getLayoutMode()`), so the app opens AUTO and the
-selector shows AUTO while the stored workspace value is kept.
+filters them with one shared gate, and the e2e specs re-offer them with the
+`rigplane:show-hidden-layouts` localStorage opt-in. The extension API's
+`setLayout()` returns `false` for them. In the shipped build `getLayoutMode()`
+reads a saved `sdr-test` or `dual-sdr-face` as `auto`, and a saved `peer-split`,
+`unified-instrument` or `panadapter-first` as `lcd-cockpit`, their declared
+manifest fallback. The stored workspace value is kept in both cases.
 
 ### Workspace settings, import and export
 
