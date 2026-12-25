@@ -726,12 +726,13 @@ def test_live_retune_and_gain_apply_to_device(soapy: _FakeSoapyHarness) -> None:
         source.set_center_freq(14_074_000)
         last = ("setFrequency", 1, 0, 14_074_000)
         wait_until(lambda: soapy.named("setFrequency")[-1:] == [last])
-        blocks = collector.wait_for(2)
+        # A block counted from the start of the test may predate the retune:
+        # wait for one that carries the new frequency.
+        wait_until(lambda: collector.blocks[-1].center_freq_hz == 14_074_000)
     finally:
         source.close()
 
     assert soapy.named("setGain")[-1] == ("setGain", 1, 0, 29.0)
-    assert blocks[-1].center_freq_hz == 14_074_000
     gain_modes = soapy.named("setGainMode")
     assert gain_modes[0] == ("setGainMode", 1, 0, True)
     assert gain_modes[-1] == ("setGainMode", 1, 0, False)
