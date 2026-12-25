@@ -1236,6 +1236,8 @@ class _TxStation:
     run: _RunningRadio
     server: WebServer
     composition: ManagedTxComposition
+    #: Why the last wait for the simulator to key gave up, if it did.
+    keyed_wait_error: str | None = None
 
     def provider_generation(self) -> int | None:
         return self.composition.authority.snapshot_nowait().provider_generation
@@ -1244,11 +1246,36 @@ class _TxStation:
         """Client session identity/generation as the press is made."""
         radio = self.run.radio
         return {
+            "at": round(self.run.clock() - self.run.started_at, 3),
             "civ_epoch": radio._civ_epoch,
             "provider_generation": self.provider_generation(),
             "sim_owner": self.run.sim.owner,
             "connection_identity": radio.connection_identity,
         }
+
+    def ptt_history(self) -> str:
+        """What the simulator did with PTT, for a press it was not seen keyed on.
+
+        MOR-6617: an ON frame was received and ``ptt_on`` was never seen True;
+        only the frames and transitions tell a key-then-unkey from a wait that
+        gave up for another reason.
+        """
+        sim = self.run.sim
+
+        def timed(events: list[tuple[float, bool]]) -> list[tuple[float, bool]]:
+            return [(round(at - self.run.started_at, 3), on) for at, on in events]
+
+        frames = [
+            f.hex(" ")
+            for f in sim.civ_frames_received
+            if f[4:6] == b"\x1c\x00" and len(f) > 7  # SETs only, not the polls
+        ]
+        return (
+            f"sim_ptt_on={sim.ptt_on}, ptt_frames={frames[-6:]}, "
+            f"ptt_set_writes={timed(sim.ptt_set_writes)}, "
+            f"ptt_transitions={timed(sim.ptt_transitions)}, "
+            f"keyed_wait_error={self.keyed_wait_error!r}"
+        )
 
     def diagnostic(self, status: int, body: Any, at_press: dict[str, Any]) -> str:
         radio = self.run.radio
@@ -1259,6 +1286,7 @@ class _TxStation:
             f"conn_state={radio.conn_state.value}, "
             f"logins={sim.login_count}, "
             f"ptt_on_frame_received={_ptt_on_frame_received(sim)}, "
+            f"{self.ptt_history()}, "
             f"last_open_decision={_last_open_decision(sim)}, "
             f"at_press={at_press!r}; {self.run.diagnostic()}"
         )
@@ -1318,7 +1346,8 @@ async def _press_and_keyed(station: _TxStation) -> tuple[int, Any, bool]:
             limit=5.0,
             description="simulated radio keyed",
         )
-    except AssertionError:
+    except AssertionError as error:
+        station.keyed_wait_error = str(error)
         return status, body, False
     return status, body, True
 
