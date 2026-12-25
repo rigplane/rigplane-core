@@ -1,13 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { emitLocalNotification, onMessage } from '$lib/transport/ws-client';
+import { onMessage } from '$lib/transport/ws-client';
 import type { WsIncoming } from '../../types/protocol';
 
 const link = vi.hoisted(() => ({ fetch: vi.fn() }));
-vi.mock('$lib/transport/ws-client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('$lib/transport/ws-client')>();
-  return { ...actual, emitLocalNotification: vi.fn(actual.emitLocalNotification) };
-});
 
 import { SystemController } from '../system-controller';
 import { getAudioState, setRxError, setTxError } from '../../stores/audio.svelte';
@@ -390,7 +386,6 @@ describe('SystemController radio link actions (MOR-6437)', () => {
   let stopListening: () => void = () => {};
   beforeEach(() => {
     link.fetch.mockReset();
-    vi.mocked(emitLocalNotification).mockClear();
     notes.length = 0;
     vi.stubGlobal('fetch', link.fetch);
     stopListening = onMessage((msg) => { notes.push(msg); });
@@ -408,7 +403,6 @@ describe('SystemController radio link actions (MOR-6437)', () => {
     const { calls, controller } = fixture();
     await controller[action]();
     expect(link.fetch).toHaveBeenCalledExactlyOnceWith(path, expect.objectContaining({ method: 'POST' }));
-    expect(emitLocalNotification).not.toHaveBeenCalled();
     expect(notes).toEqual([]);
     expect(calls).toEqual([]);
   });
@@ -416,7 +410,6 @@ describe('SystemController radio link actions (MOR-6437)', () => {
   it('leaves a busy refusal to the banner', async () => {
     link.fetch.mockResolvedValue(reply(409, { error: 'radio_session_busy', message: 'busy' }));
     await fixture().controller.connectRadio();
-    expect(emitLocalNotification).not.toHaveBeenCalled();
     expect(notes).toEqual([]);
   });
 
@@ -426,9 +419,6 @@ describe('SystemController radio link actions (MOR-6437)', () => {
   ])('tells the user about %s', async (_name, answer) => {
     link.fetch.mockImplementation(answer);
     await fixture().controller.disconnectRadio();
-    expect(emitLocalNotification).toHaveBeenCalledExactlyOnceWith(
-      'error', 'Command failed: no route', 'commandExecutionFailed', { reason: 'no route' },
-    );
     expect(notes).toHaveLength(1);
     expect(notes[0]).toMatchObject({
       level: 'error',
