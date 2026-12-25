@@ -29,6 +29,7 @@ from rigplane.runtime.managed_tx_effect_lane import (
 from rigplane.runtime.managed_tx_fence import TxAbortFence, TxAbortResult
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
+    ActuationDiagnostic,
     ActuationOperation,
     ActuationResult,
     ActuationSettled,
@@ -118,12 +119,53 @@ class _EventWakeup:
         self._event.set()
 
 
+class RadioTxReading(StrEnum):
+    """What the radio's PTT readback says about the time after a command."""
+
+    RECEIVE = "receive"
+    TRANSMIT = "transmit"
+    #: The radio can report its TX state but has not done so since.
+    NO_ANSWER = "no_answer"
+    #: The profile declares no TX readback, or it cannot be read here.
+    UNAVAILABLE = "unavailable"
+
+
+class ReleaseVerdict(StrEnum):
+    CONFIRMED = "confirmed"
+    STILL_TRANSMITTING = "still_transmitting"
+    UNVERIFIED = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseRecord:
+    """How the last release ended, about a second after it settled (MOR-6459).
+
+    ``reading`` is ``None`` when a new key came before the check, so that the
+    radio's state no longer says anything about this release. A record only
+    reports: it never sends, refuses or blocks anything.
+    """
+
+    attempt_id: str
+    result: ActuationResult
+    reading: RadioTxReading | None
+
+    @property
+    def verdict(self) -> ReleaseVerdict:
+        if self.reading is RadioTxReading.RECEIVE:
+            return ReleaseVerdict.CONFIRMED
+        if self.reading is RadioTxReading.TRANSMIT:
+            return ReleaseVerdict.STILL_TRANSMITTING
+        return ReleaseVerdict.UNVERIFIED
+
+
 @dataclass(frozen=True, slots=True)
 class ManagedTxProjection:
     state: ManagedTxState
     configured_tot_seconds: float | None
     remaining_tot_seconds: float | None
     provider_generation: int | None
+    #: ``None`` before the first release and until the last one is checked.
+    last_release: ReleaseRecord | None = None
 
 
 _SubmissionCompletion = asyncio.Task[
@@ -201,6 +243,10 @@ RELEASE_SILENCE_S: float = 5.0
 #: traffic) to arrive, short enough to tell the operator promptly.
 NOT_TRANSMITTING_CHECK_DELAY_S: float = 1.0
 
+#: Delay after a settled release before the same readback says how it ended
+#: (MOR-6459); the same wait for the same observation.
+RELEASE_CHECK_DELAY_S: float = NOT_TRANSMITTING_CHECK_DELAY_S
+
 
 def _log_release_attempt(settled: ActuationSettled) -> None:
     """Log one settled FORCE_RECEIVE; an UNCERTAIN one also warns (MOR-2860)."""
@@ -271,6 +317,10 @@ class ManagedTxAuthority:
         # accepted settlement is processed; readback older than this is
         # stale for the verdict even when newer than the key request.
         self._not_transmitting_since: float | None = None
+        # MOR-6459: the settled release whose outcome is still to be read, the
+        # clock reading at which it settled, and the record of the last one.
+        self._release_check: tuple[ActuationDiagnostic, float] | None = None
+        self._last_release: ReleaseRecord | None = None
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -1092,6 +1142,7 @@ class ManagedTxAuthority:
             self._config_store.config.timeout_seconds,
             remaining,
             self._provider_generation,
+            self._last_release,
         )
 
     def start_provider_unavailable(self) -> asyncio.Task[None]:
@@ -1489,6 +1540,53 @@ class ManagedTxAuthority:
             self._not_transmitting_since + NOT_TRANSMITTING_CHECK_DELAY_S
         )
 
+    def _radio_tx_reading_since(self, since: float) -> RadioTxReading:
+        """The radio's own TX state from an observation newer than ``since``."""
+        rx_probe = getattr(self._radio_tx, "radio_rx_since", None)
+        tx_probe = getattr(self._radio_tx, "radio_tx_since", None)
+        supported = getattr(self._radio_tx, "tx_readback_supported", None)
+        try:
+            if rx_probe is None or (callable(supported) and not supported()):
+                return RadioTxReading.UNAVAILABLE
+            if rx_probe(since):
+                return RadioTxReading.RECEIVE
+            if tx_probe is not None and tx_probe(since):
+                return RadioTxReading.TRANSMIT
+        except Exception:
+            logger.debug("managed TX readback failed", exc_info=True)
+            return RadioTxReading.UNAVAILABLE
+        return RadioTxReading.NO_ANSWER
+
+    def _arm_release_check_locked(self) -> None:
+        """Schedule the one reading that says how this release ended (MOR-6459)."""
+        settled = self._state.last_actuation
+        self._last_release = None
+        self._release_check = None if settled is None else (settled, self._clock())
+
+    def _note_release_locked(self, *, superseded: bool = False) -> None:
+        """Record how the pending release ended; report only, never act."""
+        if self._release_check is None:
+            return
+        settled, since = self._release_check
+        self._release_check = None
+        self._last_release = record = ReleaseRecord(
+            settled.attempt_id,
+            settled.result,
+            None if superseded else self._radio_tx_reading_since(since),
+        )
+        logger.log(
+            logging.WARNING
+            if record.verdict is ReleaseVerdict.STILL_TRANSMITTING
+            else logging.INFO,
+            "managed TX release attempt %s: %s (command %s, radio reads %s)",
+            record.attempt_id,
+            record.verdict.value,
+            record.result.value,
+            "nothing, a new key came first"
+            if record.reading is None
+            else record.reading.value,
+        )
+
     def _note_not_transmitting_locked(self) -> None:
         """Notice-only verdicts for an accepted key the readback never confirms.
 
@@ -1513,31 +1611,15 @@ class ManagedTxAuthority:
         # observation stamped while the command was still in flight (the
         # PTT TTL can exceed the check delay) proves nothing about the key.
         started = self._not_transmitting_since
-        probe = getattr(self._radio_tx, "radio_rx_since", None)
-        supported = getattr(self._radio_tx, "tx_readback_supported", None)
-        if callable(supported):
-            try:
-                supported = bool(supported())
-            except Exception:
-                logger.debug(
-                    "managed TX readback-capability check failed", exc_info=True
-                )
-                return
         if (
             state.intent.kind is ManagedTxIntentKind.RX
             or started is None
             or state.last_error is not None
             or state.notice is not None
-            or probe is None
-            or supported is False
         ):
             return
-        try:
-            clearly_receive = bool(probe(started))
-        except Exception:
-            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
-            return
-        if clearly_receive:
+        reading = self._radio_tx_reading_since(started)
+        if reading is RadioTxReading.RECEIVE:
             self._state = replace(state, notice=RADIO_NOT_TRANSMITTING_LAST_ERROR)
             logger.warning(
                 "managed TX key accepted but the radio still reports receive; "
@@ -1545,15 +1627,7 @@ class ManagedTxAuthority:
             )
             self._notify_changed_locked()
             return
-        tx_probe = getattr(self._radio_tx, "radio_tx_since", None)
-        try:
-            clearly_transmit = (
-                bool(tx_probe(started)) if tx_probe is not None else False
-            )
-        except Exception:
-            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
-            return
-        if clearly_transmit:
+        if reading is not RadioTxReading.NO_ANSWER:
             return
         self._state = replace(state, notice=TX_STATE_UNKNOWN_LAST_ERROR)
         logger.warning(
@@ -1584,6 +1658,16 @@ class ManagedTxAuthority:
         ):
             self._retry_due = None
             self._not_transmitting_due = None
+            self._note_release_locked(superseded=True)
+        if transition.outcome is ManagedTxOutcome.APPLIED and (
+            isinstance(event, ReleaseGivenUp)
+            or (
+                isinstance(event, ActuationSettled)
+                and event.operation is ActuationOperation.FORCE_RECEIVE
+                and event.result is ActuationResult.ACCEPTED
+            )
+        ):
+            self._arm_release_check_locked()
         if self._state_is_clean_locked():
             # A release given up on did not end the transmission: a reading
             # that says transmit still refuses the next key (MOR-3537), and
@@ -1724,6 +1808,8 @@ class ManagedTxAuthority:
             ):
                 self._not_transmitting_due = None
                 self._note_not_transmitting_locked()
+            elif (due := self._release_check_due_locked()) is not None and due <= now:
+                self._note_release_locked()
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
         if tot_cut:
@@ -1746,10 +1832,16 @@ class ManagedTxAuthority:
                 self._tot_deadline_locked(),
                 self._retry_due,
                 self._not_transmitting_due,
+                self._release_check_due_locked(),
             )
             if item is not None
         ]
         return min(due, default=None)
+
+    def _release_check_due_locked(self) -> float | None:
+        if self._release_check is None:
+            return None
+        return self._release_check[1] + RELEASE_CHECK_DELAY_S
 
     def _release_is_owed_locked(self) -> bool:
         return (

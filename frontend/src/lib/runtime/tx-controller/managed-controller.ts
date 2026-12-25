@@ -27,6 +27,18 @@ export interface ManagedTxDependencies {
   isLiveRadioAvailable?: () => boolean;
   /** A stop the page asked for did not go through; the page shows one notice. */
   onStopFailed?(error?: unknown): void;
+  /** MOR-5766: own key sent with no readable answer yet; stale data then read uncertain. */
+  noteKeySent?(): void;
+  /** MOR-5766: the key command was answered (accepted, or failed without a
+   * readable answer) — a positive receive applied after it may end the claim. */
+  noteKeyAnswered?(): void;
+  /** MOR-5766: the key command was refused — its claim ends. */
+  clearKeyClaim?(): void;
+  /** MOR-5766: a thrown key error that refuses (the station's denial below
+   * 500, or a local refusal with nothing sent) — not an unreadable failure
+   * that may still have keyed the radio. Answered by browser-dependencies,
+   * which owns the transport error types. Absent: every throw is unreadable. */
+  isRefusal?(error: unknown): boolean;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
   /** Browser-only presentation clock; never a TX or transport authority. */
@@ -43,6 +55,10 @@ export interface ManagedTxDependencies {
 /** Cleanup fence for the ON cycle a superseding server RX snapshot may end. */
 type OnCycle = { pending: true } | { cycle: number } | null;
 
+// MOR-5766: a stop with no answer inside this long feeds the failed line.
+// Local answers take under 50 ms, remote ones up to about a second.
+const STOP_SETTLE_MS = 2000;
+
 /** Gesture/media orchestration around server-owned TX state. */
 export class ManagedTxController {
   #state: ManagedTxState;
@@ -53,12 +69,30 @@ export class ManagedTxController {
   #stopPress = false;
   #latchStopUnconfirmed = false;
   #latchGeneration: number | null = null;
+  // MOR-5766: this page's own hold was stopped but not confirmed, so its
+  // end re-sends `ptt_off` (session-owned; never ends a foreign hold).
+  #holdStopUnconfirmed = false;
+  // MOR-5766: generations of this page's own key attempts a stop of this
+  // page overtook on the way out — only an overtaken attempt gets the
+  // late extra stop; anything else the server owns.
+  #overtakenTransmits = new Set<number>();
+  // MOR-5766: the stop generation that armed the latch debt, so an older
+  // stop's answer never clears a newer press's debt.
+  #latchStopGeneration: number | null = null;
+  #stopTimers = new Set<ReturnType<typeof setTimeout>>();
   #onCycle: OnCycle = null;
   #onCycleSerial = 0;
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
-  #submitInFlight = false;
+  // MOR-5766: generations of this page's own `transmit_on` attempts with no
+  // answer yet. One flag hid a newer attempt behind an older one's answer.
+  #transmitInFlight = new Set<number>();
+  // MOR-5766: this page's own key attempts with no answer yet, and whether
+  // an attempt that settled while a newer one was still unanswered may have
+  // keyed. An older answer never ends a newer attempt's claim.
+  #keysInFlight = 0;
+  #keysSettledUncertain = false;
   #disposed = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
@@ -66,13 +100,18 @@ export class ManagedTxController {
 
   constructor(private readonly dependencies: ManagedTxDependencies) {
     this.#state = dependencies.snapshot();
-    this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true }); });
+    this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true, ownOnly: true }); });
     this.#offPresentationTick = dependencies.onPresentationTick?.(() => this.#publish()) ?? (() => {});
     this.#offAuthorityChanged = dependencies.onAuthorityChanged?.(() => { void this.refresh(); })
       ?? (() => {});
   }
 
   snapshot(): ManagedTxState { return this.#state; }
+
+  /** From the press on, before any key is sent, until nothing is keyed or owed. */
+  transmissionInPlay(): boolean {
+    return this.#flow !== 'idle' || this.dependencies.snapshot().txRisk !== 'none';
+  }
 
   subscribe(listener: (state: ManagedTxState) => void): () => void {
     this.#listeners.add(listener);
@@ -82,9 +121,25 @@ export class ManagedTxController {
   async refresh(): Promise<void> {
     const onCycle = this.#onCycle;
     const revision = this.dependencies.snapshotRevision?.() ?? null;
+    // A read that started before this page's own press or stop must not
+    // clear that press's unconfirmed-stop debt when it answers late: the
+    // stop may still be unanswered while the finger is already off (MOR-5766).
+    const generation = this.#generation;
     try { await this.dependencies.refresh(); } catch { this.dependencies.invalidate(); }
     this.#publish();
-    if (this.#state.fresh && this.#state.intent !== 'latched') this.#latchStopUnconfirmed = false;
+    // A debt kept a moment longer is harmless; the next refresh clears it.
+    // While this page's own key is still unanswered a receive confirms
+    // nothing — the key may arrive after the read — so the debts stay
+    // until the last key settles (MOR-5766).
+    if (generation === this.#generation && this.#keysInFlight === 0) {
+      if (this.#state.fresh && this.#state.intent !== 'latched') {
+        this.#latchStopUnconfirmed = false;
+        this.#latchStopGeneration = null;
+      }
+      // A fresh document that no longer shows a held PTT confirms the hold's
+      // stop; a stale one, or one still showing the hold, keeps the debt.
+      if (this.#state.fresh && this.#state.intent !== 'momentary') this.#holdStopUnconfirmed = false;
+    }
     if (
       onCycle !== null && 'cycle' in onCycle && onCycle === this.#onCycle
       && this.#flow !== 'idle'
@@ -129,21 +184,24 @@ export class ManagedTxController {
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
-    // The release of a stop press repeats a stop that is not confirmed yet.
-    // The repeat is silent: the press already reported (MOR-6352).
+    // The release of a stop press repeats a stop not confirmed yet, silently
+    // (MOR-6352); a hold ending while a late latch is owed sends its first stop (MOR-5766).
     if (this.#stopPress && this.#latchStopUnconfirmed) void this.forceOff({ repeat: true });
+    else if (!this.#stopPress && this.#flow === 'ptt' && this.#latchStopUnconfirmed) void this.forceOff();
     ++this.#generation;
     this.#flow = 'idle';
     this.#stopPress = false;
-    const attempted = this.#pttAttempted;
+    // The hold's end still sends `ptt_off` while its stop is unconfirmed.
+    const stopOwed = this.#pttAttempted || this.#holdStopUnconfirmed;
     this.#pttAttempted = false;
+    this.#holdStopUnconfirmed = false;
     this.#onCycle = null;
     // MOR-3753: a user release/cancel acknowledges a latched failure; an
     // automatic release (releaseSession, gesture teardown) preserves it.
     if (!options.automatic) setTxError(false);
     this.#stopAudio({ automatic: options.automatic === true });
     try {
-      if (attempted) await this.dependencies.sendPtt('ptt_off');
+      if (stopOwed) await this.dependencies.sendPtt('ptt_off');
     } catch { this.dependencies.invalidate(); }
     finally { this.#publish(); }
   }
@@ -165,8 +223,12 @@ export class ManagedTxController {
     void this.#sendTransmitOn(generation);
   }
 
-  async forceOff(options: { automatic?: boolean; repeat?: boolean } = {}): Promise<void> {
-    if (this.#forceOffInFlight !== null && this.#flow === 'idle' && !this.#hasOwnLatch()) {
+  async forceOff(options: { automatic?: boolean; repeat?: boolean; ownOnly?: boolean } = {}): Promise<void> {
+    // MOR-5766: every UNKEY press by the user sends its own `force_off`.
+    // Only an automatic stop — or the silent repeat of the press already
+    // reported — may join a request already on its way.
+    const joinable = options.automatic === true || options.repeat === true;
+    if (joinable && this.#forceOffInFlight !== null && this.#flow === 'idle' && !this.#hasOwnLatch()) {
       await this.#forceOffInFlight;
       if (!options.automatic) setTxError(false);
       return;
@@ -191,39 +253,92 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  async #forceOff(options: { automatic?: boolean; repeat?: boolean }): Promise<void> {
+  async #forceOff(options: { automatic?: boolean; repeat?: boolean; ownOnly?: boolean }): Promise<void> {
     const automatic = options.automatic === true;
     const repeat = options.repeat === true;
-    const ownTxActive = this.#flow !== 'idle' || this.#hasOwnLatch();
-    if (this.#hasOwnLatch() && !automatic) this.#latchStopUnconfirmed = true;
+    // Read before the increment below: the latch check compares generations.
+    const ownLatch = this.#hasOwnLatch();
+    const ownTxActive = this.#flow !== 'idle' || ownLatch;
+    // MOR-6458: `force_off` ends anybody's transmission, so a stop nobody
+    // pressed (`ownOnly`) sends it for this page's own lock only: its hold
+    // gets the owner-checked `ptt_off`, and with neither nothing is sent.
+    const operation = options.ownOnly !== true || ownLatch ? 'force_off'
+      : this.#pttAttempted || this.#holdStopUnconfirmed ? 'ptt_off' : null;
+    // Every hold end counts: a stop of this page's own hold arms the debt.
+    if (this.#flow === 'ptt' || this.#pttAttempted) this.#holdStopUnconfirmed = true;
     const generation = ++this.#generation;
     const latch = this.#latchGeneration;
+    // A stop sent while this page's own keys are still on their way
+    // overtakes every unanswered attempt — mark each one, so only an
+    // overtaken attempt gets the late extra stop.
+    for (const inFlight of this.#transmitInFlight) this.#overtakenTransmits.add(inFlight);
+    // The debt moves to this stop, even an automatic one, so an older
+    // stop's answer never clears a newer press's debt (MOR-5766).
+    if (ownLatch) {
+      this.#latchStopGeneration = generation;
+      if (!automatic) this.#latchStopUnconfirmed = true;
+    }
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
     let stopped = false;
     let failure: unknown;
+    let reported = false;
+    // A stop with no answer inside the bound feeds the same failed line;
+    // the request itself is left alone, so a late answer still settles.
+    const timer = setTimeout(() => {
+      this.#stopTimers.delete(timer);
+      if (this.#disposed) return;
+      reported = true;
+      this.dependencies.invalidate();
+      if (!repeat && (!automatic || ownTxActive)) this.dependencies.onStopFailed?.(failure);
+      this.#publish();
+    }, STOP_SETTLE_MS);
+    this.#stopTimers.add(timer);
     try {
-      if (await this.dependencies.submit('force_off') === 'accepted') {
+      if (operation === null || await (operation === 'ptt_off'
+        ? this.dependencies.sendPtt(operation) : this.dependencies.submit(operation)) === 'accepted') {
         stopped = true;
-        if (latch === this.#latchGeneration) this.#latchStopUnconfirmed = false;
+        // An old answer clears only the debt its own generation armed.
+        if (latch === this.#latchGeneration
+          && (this.#latchStopGeneration === null || this.#latchStopGeneration <= generation)) {
+          this.#latchStopUnconfirmed = false;
+          this.#latchStopGeneration = null;
+        }
+        // While this page's own key is still unanswered the acceptance
+        // confirms nothing — the key may arrive after the stop (MOR-5766):
+        // the debt stays for a later stop's answer, the lifting finger,
+        // or the next ordinary read.
+        if (generation === this.#generation && this.#keysInFlight === 0) this.#holdStopUnconfirmed = false;
       }
     }
     catch (error) { failure = error; this.dependencies.invalidate(); }
     finally {
+      clearTimeout(timer);
+      this.#stopTimers.delete(timer);
       if (!automatic) setTxError(false);
       if (generation === this.#generation) this.#stopAudio({ automatic });
       this.#publish();
     }
-    if (!stopped && !repeat && !this.#disposed && (!automatic || ownTxActive)) {
+    if (!stopped && !reported && !repeat && !this.#disposed && (!automatic || ownTxActive)) {
       this.dependencies.onStopFailed?.(failure);
     }
+    // A failed stop of this page's own transmission re-reads the server:
+    // when the radio did stop after all, the debt ends here instead of
+    // turning the next press into a redundant stop. With the radio still
+    // keyed the fresh document keeps the debt, so the next press stops
+    // again (MOR-5766). A failed foreign stop re-reads nothing.
+    if (!stopped && !this.#disposed && ownTxActive) void this.refresh();
   }
 
   async releaseSession(): Promise<void> {
     this.#stopPress = false;
     this.#latchStopUnconfirmed = false;
-    if (this.#flow === 'ptt' || this.#pttAttempted) await Promise.race([
+    this.#latchStopGeneration = null;
+    this.#overtakenTransmits.clear();
+    // The hold debt survives into the `pttOff` below, which consumes it.
+    // A stop of the hold already went idle, so the debt is the only trace.
+    if (this.#flow === 'ptt' || this.#pttAttempted || this.#holdStopUnconfirmed) await Promise.race([
       // Automatic safety cleanup: preserve a latched failure for the
       // operator instead of acknowledging it (MOR-3753).
       this.pttOff({ automatic: true }), new Promise<void>((resolve) => setTimeout(resolve, 500)),
@@ -236,6 +351,9 @@ export class ManagedTxController {
     this.#flow = 'idle';
     this.#stopPress = false;
     this.#latchStopUnconfirmed = false;
+    this.#latchStopGeneration = null;
+    this.#overtakenTransmits.clear();
+    this.#holdStopUnconfirmed = false;
     this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
@@ -275,17 +393,33 @@ export class ManagedTxController {
   dropUnsentStart(): void {
     if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
     if (this.#audioPreparation === null) return;
+    // Only THIS start matters: an older attempt still on its way must not
+    // keep a new start alive past a radio outage (MOR-6111). For a hold the
+    // question is whether its own `ptt_on` was sent.
     if (this.#flow === 'transmit') {
-      if (this.#submitInFlight) return;
-    } else if (this.#pttAttempted || this.#submitInFlight) return;
+      if (this.#transmitInFlight.has(this.#generation)) return;
+    } else if (this.#pttAttempted) return;
+    // The session stays alive: a late `transmit_on` from before still gets
+    // its stop, so only the unsent start is dropped — never the overtaken
+    // marks or the unconfirmed-stop debts. The attempt flag is reset as
+    // `abandonSession` does, or the next latch would send `ptt_off` for an
+    // attempt that never went out (mor6111-press-link-drop-followup).
     const operation = this.#flow === 'transmit' ? 'transmit_on' : 'ptt_on';
-    this.abandonSession();
+    ++this.#generation;
+    this.#flow = 'idle';
+    this.#pttAttempted = false;
+    this.#onCycle = null;
+    this.#stopAudio();
+    this.invalidate();
     this.dependencies.onRadioLinkRefusal?.(operation);
   }
 
   dispose(): void {
     this.#disposed = true;
     ++this.#generation;
+    for (const timer of this.#stopTimers) clearTimeout(timer);
+    this.#stopTimers.clear();
+    this.#holdStopUnconfirmed = false;
     this.#offAuthorityChanged();
     this.#offAudioDied();
     this.#offPresentationTick();
@@ -293,6 +427,8 @@ export class ManagedTxController {
     this.#flow = 'idle';
     this.#stopPress = false;
     this.#latchStopUnconfirmed = false;
+    this.#latchStopGeneration = null;
+    this.#overtakenTransmits.clear();
     this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
@@ -302,10 +438,22 @@ export class ManagedTxController {
     if (!await this.#prepareAudio()) return;
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
     this.#pttAttempted = true;
+    // The key is sent now — stale data read uncertain until the answer.
+    // Arm before awaiting, so the claim covers the whole flight.
+    this.#armKeyClaim();
     let outcome: Outcome;
+    let failure: unknown;
     try { outcome = await this.dependencies.sendPtt('ptt_on'); }
-    catch { outcome = 'rejected'; }
-    if (generation !== this.#generation || this.#flow !== 'ptt') return;
+    catch (error) { outcome = 'rejected'; failure = error; }
+    // The claim settles with the answer even when a stop already moved
+    // on: a refusal ends it, an unreadable failure keeps it — the radio
+    // may still have keyed.
+    this.#settleKeyClaim(outcome === 'accepted'
+      || (failure !== undefined && this.dependencies.isRefusal?.(failure) !== true));
+    if (generation !== this.#generation || this.#flow !== 'ptt') {
+      this.#publish();
+      return;
+    }
     if (outcome === 'accepted') {
       this.#completeOnCycle();
     } else {
@@ -336,24 +484,95 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
-    this.#submitInFlight = true;
+    this.#transmitInFlight.add(generation);
     this.#latchGeneration = generation;
+    // The key is sent now — arm the claim for the whole flight.
+    this.#armKeyClaim();
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
-    finally { this.#submitInFlight = false; }
-    // A transmit_on that reaches the station after the stop can still latch (MOR-5766).
-    if (generation !== this.#generation || this.#flow !== 'transmit') return;
+    finally { this.#transmitInFlight.delete(generation); }
+    // A refusal ends the claim; an unreadable failure keeps it — the radio
+    // may still have keyed. A returned 'rejected' is always a refusal; a
+    // throw only when the station's own code (or a local one) says so.
+    const refused = outcome === 'rejected'
+      && (failure === undefined || this.dependencies.isRefusal?.(failure) === true);
+    // A transmit_on answered after a stop of this page overtook it may
+    // still have latched (MOR-5766): unless refused, stop it once more —
+    // silently and automatic — or, with a newer own press active, let that
+    // press's end stop it. A refused attempt, and any attempt no stop of
+    // this page overtook, sends nothing: the server owns its outcome.
+    if (this.#overtakenTransmits.delete(generation)) {
+      if (!refused) {
+        // The late stop is this latch's own: mark it owed so the stop is
+        // a new request that reports once, and a later press stops it. The
+        // last key's settle re-reads nothing while it may have keyed, so
+        // settling first changes nothing else.
+        this.#settleKeyClaim(true);
+        this.#latchStopUnconfirmed = true;
+        // Read anew: the compiler still holds the value from before the await.
+        const flow = this.#flow as 'idle' | 'ptt' | 'transmit';
+        if (flow === 'idle') void this.forceOff({ automatic: true });
+        else this.#latchStopGeneration = this.#generation;
+      } else {
+        this.#settleKeyClaim(false);
+      }
+      this.#publish();
+      return;
+    }
+    if (generation !== this.#generation || this.#flow !== 'transmit') {
+      this.#settleKeyClaim(!refused);
+      this.#publish();
+      return;
+    }
     if (outcome === 'accepted') {
       this.#latchStopUnconfirmed = false;
+      this.#latchStopGeneration = null;
+      this.#settleKeyClaim(true);
       this.#completeOnCycle();
     } else {
       this.#onCycle = null;
       this.#flow = 'idle';
       this.#stopAudio();
+      this.#settleKeyClaim(!refused);
       if (failure !== undefined) this.dependencies.invalidate();
       this.dependencies.onLatchRefusal?.(failure);
     }
     this.#publish();
+  }
+
+  /** Arms the page's key claim for one attempt with no answer yet. */
+  #armKeyClaim(): void {
+    this.#keysInFlight += 1;
+    this.dependencies.noteKeySent?.();
+  }
+
+  /**
+   * Settles one own key. While a newer attempt is still unanswered only
+   * remember whether this one may have keyed; the claim ends with the last
+   * answer — answered when any of them may have keyed, refused otherwise.
+   * Late answers after release, abandon or dispose still settle once:
+   * nothing there resets the count but a settle.
+   */
+  #settleKeyClaim(mayHaveKeyed: boolean): void {
+    if (this.#keysInFlight > 0) this.#keysInFlight -= 1;
+    if (this.#keysInFlight > 0) {
+      if (mayHaveKeyed) this.#keysSettledUncertain = true;
+      return;
+    }
+    this.#keysInFlight = 0;
+    const uncertain = mayHaveKeyed || this.#keysSettledUncertain;
+    this.#keysSettledUncertain = false;
+    if (uncertain) this.dependencies.noteKeyAnswered?.();
+    else this.dependencies.clearKeyClaim?.();
+    // A refused last key leaves a stop debt with no later answer to clear
+    // it: the next press would stop instead of keying. Re-read once — with
+    // no key unanswered a receive now truthfully ends the debt (MOR-5766).
+    // A key that may have keyed keeps its claim and ends no debt: the read
+    // would only repeat the pre-key receive while the key may still land.
+    if (!uncertain && !this.#disposed
+      && (this.#latchStopUnconfirmed || this.#holdStopUnconfirmed)) {
+      void this.refresh();
+    }
   }
 
   #hasOwnLatch(): boolean {

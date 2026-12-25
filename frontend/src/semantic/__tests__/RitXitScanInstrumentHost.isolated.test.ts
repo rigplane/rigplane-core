@@ -29,6 +29,28 @@ function withRx(view: RadioViewModel, over: Partial<RitXitViewModel>): RadioView
 }
 
 describe('RitXitScanInstrumentHost finite ownership', () => {
+  it('greys XIT with its reason as the tooltip and leaves RIT usable (MOR-6307)', () => {
+    const message = 'XIT works on the side that transmits. Select that side first.';
+    const onXitToggle = vi.fn();
+    const view = withRx(base(), {
+      xitActive: {
+        reading: { status: 'unknown' },
+        availability: { structural: true, operational: false, message },
+      },
+    });
+    const component = mount(RitXitScanInstrumentHostFixture, {
+      target, props: { view, presentation: 'grouped', onXitToggle },
+    });
+    flushSync();
+    const xit = target.querySelector('[data-testid="ritxit-xit-toggle"]') as HTMLButtonElement;
+    expect(xit.disabled).toBe(true);
+    expect(xit.title).toBe(message);
+    xit.click();
+    expect(onXitToggle).not.toHaveBeenCalled();
+    expect((target.querySelector('[data-testid="ritxit-rit-toggle"]') as HTMLButtonElement).disabled).toBe(false);
+    unmount(component);
+  });
+
   it('keeps native RIT, XIT, offset and CLEAR in order across both arrangements', () => {
     const onRitToggle = vi.fn(), onXitToggle = vi.fn(), onClear = vi.fn();
     const props = proxy({ view: base(), presentation: 'grouped' as 'grouped' | 'independent',

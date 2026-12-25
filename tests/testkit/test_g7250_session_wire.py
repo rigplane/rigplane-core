@@ -62,7 +62,7 @@ _BENCH_ROWS = [
     {"dir": "c2r", "frame": "fefe88e01a03fd"},
     {"dir": "r2c", "frame": "fefee0881a0333fd"},
     # NAKed on the bench: the 0x1A 0x01 register (band spectrum / BSR) and
-    # the 0x1C 0x01 tuner read (the G7250 has no ATU).
+    # the 0x1C 0x01 tuner read (firmware before 1.0.1; the radio answers it now).
     {"dir": "c2r", "frame": "fefe88e01a01fd"},
     {"dir": "r2c", "frame": "fefee088fafd"},
     {"dir": "c2r", "frame": "fefe88e01c01fd"},

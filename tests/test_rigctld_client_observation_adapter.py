@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane._poller_types import (
     CommandQueue,
     EnableScope,
@@ -30,7 +30,10 @@ from rigplane.backends.rigctld_client.observations import (
     build_external_rigctld_acquisition_profile,
     resolve_external_rigctld_poll_intervals,
 )
-from rigplane.backends.rigctld_client.transport import RigctldCommandError
+from rigplane.backends.rigctld_client.transport import (
+    RigctldCommandError,
+    RigctldControlSupport,
+)
 from rigplane.core.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason, StartupAborted
 from rigplane.core.acquisition_scheduler import AcquisitionScheduler, AcquisitionStatus
@@ -329,7 +332,9 @@ async def test_get_reads_emit_hamlib_observations() -> None:
 
 @pytest.mark.asyncio
 async def test_observation_poller_drains_web_commands_before_readback() -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the queued SetPreamp(2) needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -455,7 +460,9 @@ async def test_refused_ptt_cycle_completes_with_write_reconciled() -> None:
     PTT publishes unknown each cycle without the raw PTT path, the VFO
     still arrives, and a queued control write is still reconciled.
     """
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the queued SetPreamp(2) needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -738,7 +745,9 @@ async def test_observation_poller_discards_nonmatching_readback_expectation() ->
 async def test_observation_poller_discards_expectation_when_readback_unavailable(
     cancel: bool,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``set_preamp`` level-2 intent needs the daemon's list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -858,7 +867,9 @@ async def test_observation_poller_reconciles_slow_control_set_without_waiting_fo
     path_text: str,
     expected_value: object,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``set_preamp`` parameter needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -936,7 +947,9 @@ async def test_observation_poller_reconciles_slow_control_set_without_waiting_fo
 async def test_observation_poller_correlates_slow_control_after_overlay_ttl_edge() -> (
     None
 ):
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the level-2 intent needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -1151,7 +1164,9 @@ async def test_radio_observation_poller_emits_adapter_covered_reads() -> None:
 async def test_stale_external_rigctld_poll_clears_correlation_at_generation_boundary(
     slow: bool,
 ) -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the slow ``SetPreamp(2)`` needs the daemon's two-value list.
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         async with RigctldClientRadio(host=server.host, port=server.port) as radio:
             store = StateStore()
             queue = CommandQueue()
@@ -1290,6 +1305,41 @@ def test_capability_gaps_are_explicit_for_external_rigctld_profile() -> None:
     assert "VFO slot" in vfo_result.message
 
 
+@pytest.mark.parametrize("vfo_supported", (True, False))
+@pytest.mark.parametrize(
+    "control_support",
+    (
+        None,
+        # A statement that lists none of the six gated controls.
+        RigctldControlSupport(
+            preamp=False,
+            attenuator=False,
+            rf_gain=False,
+            af_level=False,
+            nb=False,
+            nr=False,
+        ),
+    ),
+    ids=("no-statement", "lists-nothing"),
+)
+def test_unsupported_capabilities_are_never_required_at_startup(
+    vfo_supported: bool,
+    control_support: RigctldControlSupport | None,
+) -> None:
+    """MOR-181: startup never waits for a control the daemon does not list."""
+    profile = build_external_rigctld_acquisition_profile(
+        vfo_supported=vfo_supported,
+        control_support=control_support,
+    )
+    scheduler = AcquisitionScheduler(profile=profile)
+
+    pending = scheduler.unobserved_startup_paths(())
+
+    # Not vacuous: the profile always leaves pollable paths outstanding.
+    assert pending
+    assert all(profile.capability_for(path).can_poll for path in pending)
+
+
 @pytest.mark.asyncio
 async def test_tx_capability_excludes_power_control_with_unsupported_power() -> None:
     """MOR-433: the rigctld-client TX capability never claims power control.
@@ -1359,7 +1409,10 @@ async def test_vfo_observation_available_when_rigctld_supports_it() -> None:
 
 @pytest.mark.asyncio
 async def test_ptt_and_slow_control_reads_cover_declared_rigctld_capabilities() -> None:
-    async with FakeRigctldServer() as server:
+    # MOR-6232: the ``preamp_db = 12`` reading maps to level 1 only
+    # through the daemon's own list.
+    state = FakeRigctldState(dump_state_model_id=1, preamp_db_values=(12, 20))
+    async with FakeRigctldServer(state=state) as server:
         server.state.ptt = 1
         server.state.preamp_db = 12
         server.state.att_db = 18
@@ -1700,3 +1753,131 @@ def test_observed_ptt_profile_declares_polling_without_write_controls() -> None:
     assert OBSERVED_PTT_PATH in profile.pollable_paths()
     assert capability.supported_controls == ()
     assert capability.command_response_observable is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7300"])
+@pytest.mark.parametrize("code", [-5, -6])
+async def test_silent_radio_rprt_timeout_flips_readiness_and_health(
+    model: str, code: int
+) -> None:
+    """MOR-6327: RPRT -5/-6 are unanswered reads, not answers.
+
+    Three silent ``f`` reads flip ``serial_no_reply``/``radio_ready`` and the
+    health cause; the first real answer clears the tally without a reconnect.
+    """
+    from rigplane.web.runtime_helpers import classify_radio_health
+
+    behavior = FakeRigctldBehavior(
+        malformed_responses={"f": f"RPRT {code}\n".encode("ascii")}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            assert radio.radio_ready is True
+            scheduler = AcquisitionScheduler(
+                profile=build_external_rigctld_acquisition_profile(vfo_supported=True)
+            )
+            radio._acquisition_scheduler = scheduler  # noqa: SLF001
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            for _ in range(3):
+                with pytest.raises(RigctldCommandError):
+                    await adapter.read_freq()
+            assert radio._critical_read_timeouts != {}  # noqa: SLF001
+            assert radio.serial_no_reply is True
+            assert radio.radio_ready is False
+            assert radio.connected is True
+            assert classify_radio_health(radio)["likelyCause"] == "radio_not_responding"
+            defect = scheduler.startup_defect
+            assert defect is not None
+            assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+            behavior.malformed_responses.clear()
+            observation = await adapter.read_freq()
+            assert observation.value == 14_074_000
+            assert radio.serial_no_reply is False
+            assert radio.radio_ready is True
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7300"])
+@pytest.mark.parametrize("code", [-9, -11])
+async def test_answered_rprt_codes_keep_radio_ready(model: str, code: int) -> None:
+    """MOR-6327: any other RPRT code still counts as an answer."""
+    from rigplane.web.runtime_helpers import classify_radio_health
+
+    behavior = FakeRigctldBehavior(
+        malformed_responses={"f": f"RPRT {code}\n".encode("ascii")}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            scheduler = AcquisitionScheduler(
+                profile=build_external_rigctld_acquisition_profile(vfo_supported=True)
+            )
+            radio._acquisition_scheduler = scheduler  # noqa: SLF001
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            for _ in range(3):
+                with pytest.raises(RigctldCommandError):
+                    await adapter.read_freq()
+            assert radio._critical_read_timeouts == {}  # noqa: SLF001
+            assert radio.serial_no_reply is False
+            assert radio.radio_ready is True
+            assert classify_radio_health(radio)["likelyCause"] == "unknown"
+            defect = scheduler.startup_defect
+            assert defect is not None
+            assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+            assert defect.command == "f"
+            assert defect.frame == f"RPRT {code}"
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_zero_frequency_counts_as_unanswered_and_recovers() -> None:
+    """MOR-6327: a frequency of 0 Hz is an unanswered read, not a reading.
+
+    A SmartSDR radio with no open slice answers ``f`` with ``0``: three
+    such reads flip ``serial_no_reply``/``radio_ready`` at the existing
+    limit without writing 0 to state or publishing it, and the first real
+    frequency clears the tally without a reconnect.
+    """
+    from rigplane.web.runtime_helpers import classify_radio_health
+
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.radio_ready is True
+            scheduler = AcquisitionScheduler(
+                profile=build_external_rigctld_acquisition_profile(vfo_supported=True)
+            )
+            radio._acquisition_scheduler = scheduler  # noqa: SLF001
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            observation = await adapter.read_freq()
+            assert observation.value == 14_074_000
+            assert radio.radio_state.main.freq == 14_074_000
+
+            server.state.frequency_hz = 0
+            for _ in range(3):
+                with pytest.raises(RadioTimeoutError):
+                    await adapter.read_freq()
+            assert radio.radio_state.main.freq == 14_074_000
+            assert radio.serial_no_reply is True
+            assert radio.radio_ready is False
+            assert radio.connected is True
+            assert classify_radio_health(radio)["likelyCause"] == "radio_not_responding"
+            defect = scheduler.startup_defect
+            assert defect is not None
+            assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+
+            server.state.frequency_hz = 14_074_000
+            observation = await adapter.read_freq()
+            assert observation.value == 14_074_000
+            assert radio.serial_no_reply is False
+            assert radio.radio_ready is True
+        finally:
+            await radio.disconnect()

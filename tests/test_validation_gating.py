@@ -503,7 +503,7 @@ def _declaration_digest() -> str:
     return sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
 
 
-_DECLARATION_DIGEST = "f2d54466976737ee09c9c49c6ca545165228d4410bc44895e9ca7748cbbd6bab"
+_DECLARATION_DIGEST = "7840f8ec468d034e664fa49c638ae5880ace466a213fb2ecc8b917b01f20a69c"
 
 
 def test_declaration_digest_matches_committed() -> None:

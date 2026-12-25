@@ -325,6 +325,9 @@ class YaesuCatRadio:
         self._tuner_provider_generation: Callable[[], int] | None = None
         self._device = device
         self._serial_open_lock = asyncio.Lock()
+        # Set by ``disconnect()``: the poller must not reopen the port
+        # (MOR-6437; the ``RigctldClientRadio`` idiom).
+        self._intentional_disconnect = False
         self._waiting_for_serial_port = False
         self.last_error: str | None = None
         # MOR-4207: the baud the caller passed (``--serial-baud``, a saved
@@ -540,6 +543,7 @@ class YaesuCatRadio:
                 await self._transport.close()
                 return
             self._waiting_for_serial_port = False
+            self._intentional_disconnect = False
             self.last_error = None
         self._connection_identity = RadioIdentity(
             status=RadioIdentityStatus.CHECKING,
@@ -603,6 +607,7 @@ class YaesuCatRadio:
         async with release_managed_tx_before_retirement(
             self, eligible=self._transport.io_available
         ):
+            self._intentional_disconnect = True
             self._waiting_for_serial_port = False
             self.last_error = None
             self._transport.last_valid_frame_monotonic = None
@@ -3018,7 +3023,9 @@ class YaesuCatRadio:
         ``self._state`` mirror, which the observation adapter does not
         write and which can therefore be stale (the MOR-507 rule for the
         filter-width mode). The one resolver serves the poll, ``get`` and
-        ``set``; a caller never chooses the group.
+        ``set``; a caller never chooses the group. The caller holds
+        ``_mode_lock`` across this read and its own ``PA`` exchange, so a
+        retune from another client cannot land between them (MOR-6284).
 
         Raises:
             CommandError: No declared group covers the tuned frequency.
@@ -3047,8 +3054,9 @@ class YaesuCatRadio:
         if not self.profile.pre_band_groups:
             result = await self._query("get_preamp")
             return int(result["value"])
-        band_group = await self._preamp_band_group(receiver)
-        result = await self._query("get_preamp", band=band_group.group)
+        async with self._mode_lock:
+            band_group = await self._preamp_band_group(receiver)
+            result = await self._query("get_preamp", band=band_group.group)
         if result["band"] != str(band_group.group):
             raise CatReplyValidationError(
                 "preamp band group mismatch: requested "
@@ -3089,8 +3097,10 @@ class YaesuCatRadio:
                 f"Preamp level must be one of {sorted(pre_values)} for "
                 f"{self._config.model!r}, got {level}"
             )
-        band = 0
-        if self.profile.pre_band_groups:
+        if not self.profile.pre_band_groups:
+            await self._write("set_preamp", band="0", value=str(level))
+            return
+        async with self._mode_lock:
             band_group = await self._preamp_band_group(receiver)
             if level not in band_group.values:
                 raise CommandError(
@@ -3099,8 +3109,9 @@ class YaesuCatRadio:
                     f"{band_group.group} ({band_group.min_hz}-"
                     f"{band_group.max_hz} Hz), got {level}"
                 )
-            band = band_group.group
-        await self._write("set_preamp", band=str(band), value=str(level))
+            await self._write(
+                "set_preamp", band=str(band_group.group), value=str(level)
+            )
 
     # -- D3: DSP (NB/NR/Notch) ----------------------------------------------
 
@@ -3190,9 +3201,8 @@ class YaesuCatRadio:
         Returns:
             Tuple of (enabled: bool, freq_index: int).
         """
-        state_result = await self._query("get_manual_notch")
-        freq_result = await self._query("get_manual_notch_freq")
-        return bool(state_result["state"]), freq_result["freq"]
+        enabled = await self.read_manual_notch(receiver)
+        return enabled, await self.read_manual_notch_freq(receiver)
 
     async def set_manual_notch(self, state: bool, receiver: int = 0) -> None:
         """Set manual notch ON/OFF."""
@@ -4122,17 +4132,63 @@ class YaesuCatRadio:
 
     # -- D8: Clarifier (RIT/XIT) --------------------------------------------
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
-        """Read clarifier state (CF000) without mutating legacy state.
+    # A profile whose CF templates carry ``{receiver}`` has a clarifier per
+    # side; RIT/XIT then mean the SELECTED side's (MOR-6307). Without the
+    # placeholder the radio has one shared clarifier.
+
+    async def _clarifier_receiver(self, receiver: int | None) -> int | None:
+        """The side a clarifier exchange addresses; ``None`` = one shared one.
+
+        ``receiver=None`` means the selected side, read fresh from the radio
+        (``VS``): the operator also changes it at the front panel, and the
+        legacy ``self._state`` mirror does not follow that. An unanswered
+        selection read raises, so no side is guessed.
+        """
+        spec = self._config.commands.get("get_clarifier")
+        if not isinstance(spec, CatCommandSpec) or "{receiver}" not in (
+            spec.read or ""
+        ):
+            return None
+        if receiver is None:
+            receiver = await self.read_vfo_select()
+        return self._validate_receiver(receiver)
+
+    async def _query_clarifier(
+        self, command: str, receiver: int | None
+    ) -> dict[str, Any]:
+        side = await self._clarifier_receiver(receiver)
+        if side is None:
+            return await self._query(command)
+        result = await self._query(command, receiver=side)
+        if result["receiver"] != side:
+            raise CatReplyValidationError(
+                f"clarifier receiver mismatch: requested {side}, "
+                f"received {result['receiver']}"
+            )
+        return result
+
+    async def _write_clarifier(
+        self, command: str, receiver: int | None, **params: Any
+    ) -> None:
+        side = await self._clarifier_receiver(receiver)
+        if side is not None:
+            params["receiver"] = side
+        await self._write(command, **params)
+
+    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
+        """Read clarifier state (CF P3=0) without mutating legacy state.
+
+        ``receiver=None`` reads the selected side (see
+        :meth:`_clarifier_receiver`).
 
         Returns:
             Tuple of (rx_clar: bool, tx_clar: bool).
         """
-        result = await self._query("get_clarifier")
+        result = await self._query_clarifier("get_clarifier", receiver)
         return result["rx"] == "1", result["tx"] == "1"
 
-    async def get_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
-        """Get clarifier state (CF000).
+    async def get_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
+        """Get clarifier state (CF P3=0).
 
         Returns:
             Tuple of (rx_clar: bool, tx_clar: bool).
@@ -4140,38 +4196,44 @@ class YaesuCatRadio:
         return await self.read_clarifier(receiver)
 
     async def set_clarifier(
-        self, rx_clar: bool, tx_clar: bool, receiver: int = 0
+        self, rx_clar: bool, tx_clar: bool, receiver: int | None = None
     ) -> None:
-        """Set clarifier RX/TX state (CF000)."""
-        await self._write(
+        """Set clarifier RX/TX state (CF P3=0)."""
+        await self._write_clarifier(
             "set_clarifier",
+            receiver,
             rx="1" if rx_clar else "0",
             tx="1" if tx_clar else "0",
             pad=0,
         )
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int:
-        """Read clarifier offset frequency in Hz (signed, CF001).
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int:
+        """Read clarifier offset frequency in Hz (signed, CF P3=1).
 
         Pure CAT read: returns the signed offset without mutating legacy state.
         """
-        result = await self._query("get_clarifier_freq")
+        result = await self._query_clarifier("get_clarifier_freq", receiver)
         offset: int = result["offset"]
         return -offset if result["sign"] == "-" else offset
 
-    async def get_clarifier_freq(self, receiver: int = 0) -> int:
-        """Get clarifier offset frequency in Hz (signed, CF001)."""
+    async def get_clarifier_freq(self, receiver: int | None = None) -> int:
+        """Get clarifier offset frequency in Hz (signed, CF P3=1)."""
         return await self.read_clarifier_freq(receiver)
 
-    async def set_clarifier_freq(self, offset: int, receiver: int = 0) -> None:
-        """Set clarifier offset frequency in Hz (signed, CF001)."""
+    async def set_clarifier_freq(
+        self, offset: int, receiver: int | None = None
+    ) -> None:
+        """Set clarifier offset frequency in Hz (signed, CF P3=1)."""
         sign = "+" if offset >= 0 else "-"
-        await self._write("set_clarifier_freq", sign=sign, offset=abs(offset))
+        await self._write_clarifier(
+            "set_clarifier_freq", receiver, sign=sign, offset=abs(offset)
+        )
 
     # -- Canonical RIT/XIT surface (RitXitCapable) --------------------------
     # Cross-vendor names that delegate to the *_clarifier* CAT helpers.
-    # set_rit_status / set_rit_tx_status do read-modify-write on CF000 so a
-    # single-bit setter does not clobber the other bit (P1-02 fix).
+    # set_rit_status / set_rit_tx_status do read-modify-write on CF P3=0 so a
+    # single-bit setter does not clobber the other bit (P1-02 fix); the side
+    # is resolved once, so the read and the write address the same one.
 
     async def get_rit_frequency(self) -> int:
         """Get RIT frequency offset in Hz (signed)."""
@@ -4188,8 +4250,9 @@ class YaesuCatRadio:
 
     async def set_rit_status(self, on: bool) -> None:
         """Set RIT (RX clarifier) on/off — preserves XIT bit (read-modify-write)."""
-        _rx_clar, tx_clar = await self.get_clarifier()
-        await self.set_clarifier(rx_clar=on, tx_clar=tx_clar)
+        side = await self._clarifier_receiver(None)
+        _rx_clar, tx_clar = await self.get_clarifier(side)
+        await self.set_clarifier(rx_clar=on, tx_clar=tx_clar, receiver=side)
 
     async def get_rit_tx_status(self) -> bool:
         """Get RIT TX / XIT (TX clarifier) on/off status."""
@@ -4198,8 +4261,9 @@ class YaesuCatRadio:
 
     async def set_rit_tx_status(self, on: bool) -> None:
         """Set RIT TX / XIT on/off — preserves RIT bit (read-modify-write)."""
-        rx_clar, _tx_clar = await self.get_clarifier()
-        await self.set_clarifier(rx_clar=rx_clar, tx_clar=on)
+        side = await self._clarifier_receiver(None)
+        rx_clar, _tx_clar = await self.get_clarifier(side)
+        await self.set_clarifier(rx_clar=rx_clar, tx_clar=on, receiver=side)
 
     # -- D9: Tone/TSQL ------------------------------------------------------
 
