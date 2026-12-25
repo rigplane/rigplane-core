@@ -5,6 +5,8 @@ MOR-6250, bench FTX-1 with Hamlib 4.7.2 (model 1051).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
@@ -17,18 +19,16 @@ from rigplane.core.command_service import (
     FrequencyRefusal,
     command_intent_from_request,
 )
-from rigplane.core.state_pipeline_contracts import CommandIntent, CommandLifecycleEvent
+from rigplane.core.state_pipeline_contracts import (
+    CommandIntent,
+    CommandLifecycleEvent,
+    Observation,
+)
 from rigplane.core.state_store import StateStore
 from rigplane.testing.timing import ManualClock
 
 _START = 145_500_000
 _REFUSED = 175_000_000
-
-
-class _Queued:
-    async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
-        del intent
-        return CommandExecutionResult()
 
 
 class _Rig:
@@ -38,16 +38,41 @@ class _Rig:
         self, server: FakeRigctldServer, clock: ManualClock | None = None
     ) -> None:
         self.radio = RigctldClientRadio(host=server.host, port=server.port)
-        self.service = CommandService(executor=_Queued(), state_store=StateStore())
+        clock = clock if clock is not None else ManualClock()
+        self.store = StateStore()
+        self.service = CommandService(
+            executor=self, state_store=self.store, clock=clock
+        )
         self.queue = CommandQueue()
+        self.frequencies: list[int] = []
         self.poller = RigctldClientObservationPoller(
             self.radio,
-            callback=lambda _: None,
+            callback=self._apply_observations,
             command_queue=self.queue,
             medium_interval=2.0,
             slow_interval=30.0,
-            clock=clock if clock is not None else ManualClock(),
+            clock=lambda: clock.advance(0.001),
         )
+        self.poller.bind_provider_generation(
+            capture=lambda: self.store.provider_generation,
+            advance=self.store.begin_provider_generation,
+        )
+
+    async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
+        self.queue.put(
+            SetFreq(intent.params["freq"], receiver=intent.params["receiver"]),
+            command_id=intent.id,
+            source=intent.source,
+            session_id=intent.params["session_id"],
+            command_service=self.service,
+        )
+        return CommandExecutionResult()
+
+    def _apply_observations(self, observations: Sequence[Observation]) -> None:
+        for observation in observations:
+            self.service.apply_observation(observation)
+            if observation.path.name == "freq_hz":
+                self.frequencies.append(observation.value)
 
     async def set_freq(self, command_id: str, freq: int) -> None:
         await self.service.execute(
@@ -59,19 +84,19 @@ class _Rig:
                 session_id="page",
             )
         )
-        self.queue.put_ordered(
-            SetFreq(freq),
-            command_id=command_id,
-            source="websocket",
-            session_id="page",
-            command_service=self.service,
-        )
 
-    async def poll(self) -> None:
-        await self.poller._poll_medium()  # noqa: SLF001
+    async def poll(self) -> float | None:
+        return await self.poller._poll_medium()  # noqa: SLF001
 
     def failures(self) -> list[CommandLifecycleEvent]:
         return [e for e in self.service.lifecycle_events() if e.state == "failed"]
+
+    def reconciled(self) -> list[str]:
+        return [
+            event.command_id
+            for event in self.service.lifecycle_events()
+            if event.state == "reconciled"
+        ]
 
 
 @pytest.mark.parametrize("echo_s", (0.0, 0.75), ids=("direct", "daemon-echo"))
@@ -91,10 +116,13 @@ async def test_a_frequency_the_radio_refused_is_reported_to_its_sender(
             await rig.set_freq("refused", _REFUSED)
             if echo_s:
                 await rig.poll()
-                assert rig.radio.radio_state.main.freq == _REFUSED
+                assert rig.reconciled() == []
+                assert rig.frequencies == [_START]
+                assert rig.radio.radio_state.main.freq == _START
                 assert rig.failures() == []
                 clock.advance(1.125)
             await rig.poll()
+            assert rig.frequencies == [_START, _START]
             assert rig.failures() == []  # one read may be early
             await rig.poll()
             (failure,) = rig.failures()
@@ -108,6 +136,7 @@ async def test_a_frequency_the_radio_refused_is_reported_to_its_sender(
             )
             await rig.poll()
             assert len(rig.failures()) == 1
+            assert rig.reconciled() == []
         finally:
             await rig.radio.disconnect()
 
@@ -122,6 +151,7 @@ async def test_a_refusal_right_after_an_accepted_frequency_is_reported() -> None
         try:
             await rig.poll()
             await rig.set_freq("accepted", 146_000_000)
+            await rig.poller._drain_commands()  # noqa: SLF001
             await rig.set_freq("refused", _REFUSED)
             await rig.poll()
             await rig.poll()
@@ -148,10 +178,10 @@ async def test_an_accepted_or_rounded_frequency_is_not_a_refusal(landed: int) ->
             await rig.radio.disconnect()
 
 
-async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second() -> (
-    None
-):
-    requested = 146_000_000
+@pytest.mark.parametrize("requested", (146_000_000, _START), ids=("new", "current"))
+async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second(
+    requested: int,
+) -> None:
     state = FakeRigctldState(frequency_hz=_START)
     clock = ManualClock()
     behavior = FakeRigctldBehavior(frequency_echo_s=0.75)
@@ -161,16 +191,23 @@ async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second(
         try:
             await rig.poll()
             await rig.set_freq("accepted", requested)
+            next_poll_at = await rig.poll()
+            assert rig.reconciled() == []
+            assert rig.frequencies == [_START]
+            assert rig.radio.radio_state.main.freq == _START
+            assert next_poll_at is not None
+            assert 0.75 < next_poll_at - clock() <= 1.0
+            clock.advance(next_poll_at - clock())
             await rig.poll()
-            assert rig.radio.radio_state.main.freq == requested
-            clock.advance(1.0)
-            await rig.poll()
+            assert rig.frequencies == [_START, requested]
+            assert rig.reconciled() == ["accepted"]
             assert rig.radio.radio_state.main.freq == requested
             # A later tune on the radio must not be attributed to the write.
             state.frequency_hz = _START
             await rig.poll()
             await rig.poll()
             assert rig.failures() == []
+            assert rig.reconciled() == ["accepted"]
         finally:
             await rig.radio.disconnect()
 
@@ -189,14 +226,14 @@ async def test_a_newer_write_restarts_the_echo_window() -> None:
             await rig.poll()
             await rig.set_freq("first", _REFUSED)
             await rig.poll()
-            assert rig.radio.radio_state.main.freq == _REFUSED
+            assert rig.frequencies == [_START]
             clock.advance(0.625)
             await rig.set_freq("newer", newer)
             await rig.poll()
-            assert rig.radio.radio_state.main.freq == newer
+            assert rig.frequencies == [_START]
             clock.advance(0.5)  # Past the first window, inside the newer one.
             await rig.poll()
-            assert rig.radio.radio_state.main.freq == newer
+            assert rig.frequencies == [_START]
             assert rig.failures() == []
             clock.advance(0.625)
             await rig.poll()
@@ -210,6 +247,31 @@ async def test_a_newer_write_restarts_the_echo_window() -> None:
                 "session_id": "page",
                 **FrequencyRefusal(newer, _START).to_details(),
             }
+            assert rig.reconciled() == []
+        finally:
+            await rig.radio.disconnect()
+
+
+async def test_a_new_provider_generation_does_not_inherit_the_echo_window() -> None:
+    requested = 146_000_000
+    state = FakeRigctldState(frequency_hz=_START)
+    async with FakeRigctldServer(state=state) as server:
+        rig = _Rig(server)
+        await rig.radio.connect()
+        try:
+            await rig.poll()
+            await rig.set_freq("old-provider", requested)
+            await rig.poll()
+            assert rig.frequencies == [_START]
+            generation = rig.store.provider_generation
+            await rig.radio.disconnect()
+            assert rig.store.provider_generation != generation
+            await rig.radio.connect()
+
+            await rig.poll()
+            assert rig.frequencies == [_START, requested]
+            assert rig.reconciled() == []
+            assert rig.failures() == []
         finally:
             await rig.radio.disconnect()
 

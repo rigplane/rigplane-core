@@ -276,12 +276,13 @@ class RigctldClientObservationPoller:
 
     async def _run_loop(
         self,
-        poll: Callable[[], Awaitable[None]],
+        poll: Callable[[], Awaitable[float | None]],
         interval: float,
     ) -> None:
         while not self._stop_requested:
+            next_poll_at = None
             try:
-                await poll()
+                next_poll_at = await poll()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -291,7 +292,10 @@ class RigctldClientObservationPoller:
                 await self._reconnect_transport()
             if self._stop_requested:
                 return
-            await asyncio.sleep(interval)
+            delay = interval
+            if next_poll_at is not None:
+                delay = min(delay, max(0.0, next_poll_at - self._clock()))
+            await asyncio.sleep(delay)
 
     async def _reconnect_transport(self) -> None:
         """Reopen the transport a failed poll cycle left closed (MOR-2757).
@@ -351,16 +355,21 @@ class RigctldClientObservationPoller:
             return
         await self._radio._forget_and_read_daemon_statement()  # noqa: SLF001
 
-    async def _poll_medium(self) -> None:
+    async def _poll_medium(self) -> float | None:
         from .observations import RigctldClientObservationAdapter
 
         capture = self._capture_provider_generation
         provider_generation = None if capture is None else capture()
         drained_entries = await self._drain_commands()
-        adapter = RigctldClientObservationAdapter(self._radio, clock=self._clock)
+        adapter = RigctldClientObservationAdapter(
+            self._radio,
+            clock=self._clock,
+            frequency_reader=self._radio._query_frequency,  # noqa: SLF001
+        )
         observations: list["Observation"] = list(
             await adapter.read_freq_mode_controls()
         )
+        next_poll_at = None
         # MOR-4456: publish the answered critical reads BEFORE asking `t` —
         # a `t` timeout retires the transport and the raise below would
         # discard these unpublished observations, starving the startup
@@ -369,6 +378,26 @@ class RigctldClientObservationPoller:
         # observation keeps its single annotated publication and its
         # correlation id.
         if self._provider_generation_is_current(provider_generation):
+            frequency = next(
+                (item for item in observations if item.path.name == "freq_hz"), None
+            )
+            check = self._frequency_check
+            if frequency is not None and frequency.value is not None:
+                if (
+                    check is not None
+                    and frequency.value == check.requested
+                    and frequency.timestamp_monotonic
+                    < check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
+                ):
+                    # The daemon's cached target is neither radio state nor
+                    # evidence that the command took effect.
+                    observations.remove(frequency)
+                    frequency = None
+                    # Use the next cycle of this loop to read after the echo
+                    # window, before the command's correlation expires.
+                    next_poll_at = check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
+                else:
+                    self._radio.radio_state.main.freq = frequency.value
             self._callback(
                 self._annotate_readback_observations(
                     self._stamp_provider_generation(
@@ -376,7 +405,8 @@ class RigctldClientObservationPoller:
                     )
                 )
             )
-            self._check_frequency_was_accepted(observations)
+            if frequency is not None:
+                self._check_frequency_was_accepted(frequency)
         observations = []
 
         def _publish_unknown_ptt() -> None:
@@ -445,7 +475,7 @@ class RigctldClientObservationPoller:
         )
         if not self._provider_generation_is_current(provider_generation):
             self._finish_readbacks(self._pending_readback_entries, "provider_lost")
-            return
+            return None
         self._callback(
             self._annotate_readback_observations(
                 self._stamp_provider_generation(observations, provider_generation)
@@ -459,6 +489,7 @@ class RigctldClientObservationPoller:
         if not (self._stop_requested or (queue is not None and queue.has_commands)):
             await self._radio._read_modes_once()  # noqa: SLF001
             await self._radio._read_preamp_lists_once()  # noqa: SLF001
+        return next_poll_at
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -570,9 +601,7 @@ class RigctldClientObservationPoller:
             written_at_monotonic=self._clock(),
         )
 
-    def _check_frequency_was_accepted(
-        self, observations: Sequence[Observation]
-    ) -> None:
+    def _check_frequency_was_accepted(self, frequency: Observation) -> None:
         """Report a frequency the daemon accepted and the radio refused.
 
         MOR-6250. rigctld answers ``RPRT 0`` when the radio rejects the
@@ -583,23 +612,10 @@ class RigctldClientObservationPoller:
         first read before it has finished moving.
         """
         check = self._frequency_check
-        frequency = next(
-            (item for item in observations if item.path.name == "freq_hz"), None
-        )
-        if check is None or frequency is None or frequency.value is None:
+        if check is None or frequency.value is None:
             return
         observed = frequency.value
-        if observed == check.requested:
-            # Later reads in this poll may have run past the echo window.
-            if (
-                frequency.timestamp_monotonic - check.written_at_monotonic
-                < _FREQUENCY_ECHO_WINDOW_S
-            ):
-                self._frequency_check = replace(check, seen_unchanged=False)
-            else:
-                self._frequency_check = None
-            return
-        if observed not in check.kept:
+        if observed == check.requested or observed not in check.kept:
             self._frequency_check = None
             return
         if not check.seen_unchanged:
@@ -1495,11 +1511,14 @@ class RigctldClientRadio:
 
     async def get_freq(self, receiver: int = 0) -> int:
         self._require_main_receiver(receiver, "get_freq")
-        freq = await self._transport.query_decoded(
-            "f", response_lines=1, decode=_decode_frequency
-        )
+        freq = await self._query_frequency()
         self._state.main.freq = freq
         return freq
+
+    async def _query_frequency(self) -> int:
+        return await self._transport.query_decoded(
+            "f", response_lines=1, decode=_decode_frequency
+        )
 
     async def set_freq(self, freq: int, receiver: int = 0) -> None:
         self._require_main_receiver(receiver, "set_freq")

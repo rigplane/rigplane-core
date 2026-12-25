@@ -61,6 +61,7 @@ from rigplane.core.tx_observation import (
     project_observed_ptt,
 )
 from rigplane.exceptions import CommandError
+from rigplane.testing.timing import ManualClock
 
 
 _MEDIUM_INTERVAL, _SLOW_INTERVAL = resolve_external_rigctld_poll_intervals(
@@ -358,9 +359,14 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 queue.put_ordered(future=future, cmd=command)
 
             observations = []
-            poller = radio.create_observation_poller(
+            clock = ManualClock()
+            poller = RigctldClientObservationPoller(
+                radio,
                 callback=observations.extend,
                 command_queue=queue,
+                clock=clock,
+                medium_interval=_MEDIUM_INTERVAL,
+                slow_interval=_SLOW_INTERVAL,
             )
 
             await poller._poll_medium()  # noqa: SLF001
@@ -368,15 +374,10 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
 
             assert all(future.done() and not future.cancelled() for future in futures)
             assert all(future.result() is None for future in futures)
-            # MOR-4456: the answered freq/mode batch is published before
-            # `t` is asked (a silent `t` must not starve it), so it leads
-            # the cycle and the ptt readback follows it. MOR-6177: the
-            # daemon lists RFPOWER_METER and SWR, so with PTT on the TX
-            # meters ride behind the transmit-state read; and it lists
-            # RFPOWER for both directions, so the slow lane closes with
-            # the power setting readback.
+            # The mode batch still leads the cycle while frequency is
+            # withheld during the echo window. TX meters follow the PTT
+            # read, and the slow lane closes with the power setting.
             assert [str(item.path) for item in observations] == [
-                "receiver.main.active.freq_mode.freq_hz",
                 "receiver.main.active.freq_mode.mode",
                 "receiver.main.active.freq_mode.filter_width",
                 "receiver.main.operator_controls.rf_gain",
@@ -399,7 +400,6 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 "global.operator_controls.power_level",
             ]
             assert [item.value for item in observations] == [
-                7_050_000,
                 "LSB",
                 1800,
                 pytest.approx(200 / 255),
@@ -422,6 +422,11 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 pytest.approx(128 / 255),
             ]
             assert all(item.source.source == "hamlib_response" for item in observations)
+            observations.clear()
+            clock.advance(1.0)
+            await poller._poll_medium()  # noqa: SLF001
+            assert str(observations[0].path) == "receiver.main.active.freq_mode.freq_hz"
+            assert observations[0].value == 7_050_000
         finally:
             await radio.disconnect()
 
@@ -548,9 +553,14 @@ async def test_newer_physical_dispatch_supersedes_older_readback(
                 command_service=service,
             )
             observations = []
-            poller = radio.create_observation_poller(
+            clock = ManualClock()
+            poller = RigctldClientObservationPoller(
+                radio,
                 callback=observations.extend,
                 command_queue=queue,
+                clock=clock,
+                medium_interval=_MEDIUM_INTERVAL,
+                slow_interval=_SLOW_INTERVAL,
             )
             results = []
             radio.set_physical_write_result_callback(results.append)
@@ -576,6 +586,7 @@ async def test_newer_physical_dispatch_supersedes_older_readback(
             assert poller._pending_readback_entries == []  # noqa: SLF001
             assert results[-1].status == "superseded"
 
+            clock.advance(1.0)
             await poller._poll_medium()  # noqa: SLF001
             for observation in observations:
                 service.apply_observation(observation)
@@ -602,7 +613,10 @@ async def test_newer_physical_dispatch_supersedes_older_readback(
 
 @pytest.mark.asyncio
 async def test_observation_poller_does_not_reconcile_nonmatching_readback() -> None:
-    async with FakeRigctldServer() as server:
+    state = FakeRigctldState(
+        frequency_hz=7_050_000, silently_refused_hz=frozenset({7_060_000})
+    )
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -621,7 +635,7 @@ async def test_observation_poller_does_not_reconcile_nonmatching_readback() -> N
             await service.execute(intent)
             future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             queue.put_ordered(
-                SetFreq(7_050_000),
+                SetFreq(7_060_000),
                 future=future,
                 command_id="ws-rigctld-mismatch",
                 source="websocket",
@@ -668,7 +682,10 @@ async def test_observation_poller_does_not_reconcile_nonmatching_readback() -> N
 
 @pytest.mark.asyncio
 async def test_observation_poller_discards_nonmatching_readback_expectation() -> None:
-    async with FakeRigctldServer() as server:
+    state = FakeRigctldState(
+        frequency_hz=7_050_000, silently_refused_hz=frozenset({7_060_000})
+    )
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -689,15 +706,19 @@ async def test_observation_poller_discards_nonmatching_readback_expectation() ->
             )
             await service.execute(intent)
             queue.put_ordered(
-                SetFreq(7_050_000),
+                SetFreq(7_060_000),
                 command_id=command_id,
                 source="websocket",
                 command_service=service,
             )
             observations = []
-            poller = radio.create_observation_poller(
+            poller = RigctldClientObservationPoller(
+                radio,
                 callback=observations.extend,
                 command_queue=queue,
+                clock=lambda: clock.advance(0.001),
+                medium_interval=_MEDIUM_INTERVAL,
+                slow_interval=_SLOW_INTERVAL,
             )
 
             await poller._poll_medium()  # noqa: SLF001
@@ -1034,9 +1055,11 @@ async def test_observation_poller_reconciles_only_matching_source_session() -> N
         await radio.connect()
         try:
             queue = CommandQueue()
+            clock = ManualClock()
             service = CommandService(
                 executor=_NoopCommandExecutor(),
                 state_store=StateStore(),
+                clock=clock,
             )
             websocket_intent = command_intent_from_request(
                 "set_freq",
@@ -1060,11 +1083,17 @@ async def test_observation_poller_reconciles_only_matching_source_session() -> N
                 command_service=service,
             )
             observations = []
-            poller = radio.create_observation_poller(
+            poller = RigctldClientObservationPoller(
+                radio,
                 callback=observations.extend,
                 command_queue=queue,
+                clock=clock,
+                medium_interval=_MEDIUM_INTERVAL,
+                slow_interval=_SLOW_INTERVAL,
             )
 
+            await poller._drain_commands()  # noqa: SLF001
+            clock.advance(1.0)
             await poller._poll_medium()  # noqa: SLF001
             for observation in observations:
                 service.apply_observation(observation)
