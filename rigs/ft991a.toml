@@ -627,6 +627,23 @@ display_unit = "Hz"
 quantization = "reject"
 restoration = "exact"
 
+# SD (CW BREAK-IN DELAY TIME, PDF p.17): P1 is 0030-3000, the delay itself in
+# milliseconds. The 10 ms step is from menu 057 CW BK-IN DELAY (PDF p.9), the
+# same setting; the SD row prints no step. UNVERIFIED on a radio.
+[controls.break_in_delay]
+mapping = "identity"
+raw_min = 30
+raw_max = 3000
+raw_step = 10
+raw_origin = 30
+display_min = 30
+display_max = 3000
+display_step = 10
+display_origin = 30
+display_unit = "ms"
+quantization = "reject"
+restoration = "exact"
+
 [controls.rf_gain]
 raw_min = 0
 raw_max = 255
