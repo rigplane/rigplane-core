@@ -393,6 +393,56 @@ async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.FORCE_RECEIVE]
+)
+@pytest.mark.parametrize(
+    "key_generation,next_generation,gone,superseded",
+    [
+        (7, 7, (), True),  # the operator's own newer request, live link
+        (7, 8, (), False),  # the connection was replaced
+        (7, 7, (7,), False),  # the link is gone
+        (7, 7, (7, 6), False),  # an older report does not take that back
+        (8, 8, (7,), True),  # a key after the reconnect
+    ],
+)
+async def test_only_a_newer_request_on_a_live_link_supersedes_a_key(
+    virtual_clock: VirtualClock,
+    operation: ActuationOperation,
+    key_generation: int,
+    next_generation: int,
+    gone: tuple[int, ...],
+    superseded: bool,
+) -> None:
+    actuator = FakeActuator()
+    started, release = asyncio.Event(), asyncio.Event()
+    actuator.actions[ActuationOperation.PTT_ON] = blocking_action(started, release)
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    deadline = virtual_clock() + 1
+    key = effect(generation=key_generation)
+    held = asyncio.create_task(lane.settle(key, deadline_monotonic=deadline))
+    newer = None
+    try:
+        await virtual_clock.elapse(0)
+        assert started.is_set()
+        for generation in gone:
+            lane.note_link_gone(generation)
+        next_request = effect(operation, next_generation, epoch=4, attempt="next")
+        newer = asyncio.create_task(
+            lane.settle(next_request, deadline_monotonic=deadline)
+        )
+        await virtual_clock.elapse(0)
+        settled = await held
+        assert settled.result is ActuationResult.UNCERTAIN
+        assert settled.superseded is superseded
+    finally:
+        release.set()
+        await virtual_clock.elapse(1)
+        tasks = (held,) if newer is None else (held, newer)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_force_receive_rejects_queued_on_without_dispatch_or_poison() -> None:
     actuator = FakeActuator()
     poisoned: list[int] = []

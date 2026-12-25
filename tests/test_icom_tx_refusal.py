@@ -531,6 +531,49 @@ async def test_icom_key_refused_after_post_write_transport_failure(
 
 
 @pytest.mark.parametrize("ingress", ["http", "ws", "rigctld"])
+@pytest.mark.parametrize("change", ["lost", "replaced"])
+@virtual_clock
+async def test_icom_key_refused_when_the_connection_goes_while_it_is_in_flight(
+    clock, monkeypatch, tmp_path, ingress, change
+):
+    async with _lost_key_ack_radio(clock, monkeypatch) as (radio, transport):
+        async with _managed_virtual_server(radio, clock, tmp_path) as (
+            server,
+            composition,
+        ):
+            transport.emitted.clear()
+            request = asyncio.create_task(
+                _assert_key_reply(
+                    server, radio, composition, ingress, ManagedTxRefusalReason.OTHER
+                )
+            )
+            goes = None
+            try:
+                await clock.elapse(0)
+                assert transport.ptt_on and not request.done()
+                goes = asyncio.create_task(
+                    composition.transport_unavailable(radio)
+                    if change == "lost"
+                    else composition.transport_ready(object())
+                )
+                await clock.elapse(authority_module.ATTEMPT_TIMEOUT_S)
+                assert request.done() and goes.done()
+                await request
+                await goes
+                assert [
+                    frame.data
+                    for _, frame in transport.emitted
+                    if frame.command == 0x1C and frame.sub == 0 and frame.data
+                ] == [b"\x01", b"\x00"]
+                assert not transport.ptt_on
+            finally:
+                tasks = (request,) if goes is None else (request, goes)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("ingress", ["http", "ws", "rigctld"])
 @virtual_clock
 async def test_yaesu_key_refused_after_post_write_transport_failure(
     clock, monkeypatch, tmp_path, ingress

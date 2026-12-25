@@ -353,6 +353,8 @@ class ManagedTxComposition:
         if self._live_transport_identity is not identity:
             return
         if self._active_provider is not None:
+            # A key still in flight is lost with the link, not superseded.
+            self._effect_lane.note_link_gone(self._active_provider.provider_generation)
             submission = await self._submit_automatic_release()
             await submission.wait_settlement()
         self._stale_transport_identities.append(identity)

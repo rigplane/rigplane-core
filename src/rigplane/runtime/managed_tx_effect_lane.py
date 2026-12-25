@@ -157,6 +157,11 @@ class ManagedTxEffectLane:
         self._release_token: EffectToken | None = None
         self._isolation: tuple[int, asyncio.Task[None], bool] | None = None
         self._displaced: dict[asyncio.Task[None], _Claim] = {}
+        # Keys of this provider generation and older lost their link.
+        self._link_gone_up_to = -1
+
+    def note_link_gone(self, provider_generation: int) -> None:
+        self._link_gone_up_to = max(self._link_gone_up_to, provider_generation)
 
     async def settle(
         self,
@@ -259,7 +264,7 @@ class ManagedTxEffectLane:
                         active_scope < scope
                         and active.operation is not ActuationOperation.FORCE_RECEIVE
                     ):
-                        self._displace_locked(active, superseded=True)
+                        self._displace_locked(active, by=token)
             slot = _slot(operation)
             if not stale_release:
                 if slot in self._slots or not self._bind_family_locked(
@@ -278,7 +283,7 @@ class ManagedTxEffectLane:
                 )
                 claim.isolation = tuple(self._displaced)
                 for active in active_ons:
-                    if barrier := self._displace_locked(active, superseded=True):
+                    if barrier := self._displace_locked(active, by=token):
                         claim.isolation += (barrier,)
                 if self._isolation is not None:
                     _, task, _ = self._isolation
@@ -445,12 +450,13 @@ class ManagedTxEffectLane:
     async def _cancel_waiter(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not claim.result.done():
-                self._displace_locked(claim, superseded=False)
+                self._displace_locked(claim, by=None)
             return claim.result.result()
 
     def _displace_locked(
-        self, claim: _Claim, *, superseded: bool
+        self, claim: _Claim, *, by: EffectToken | None
     ) -> asyncio.Task[None] | None:
+        """Settle *claim* early: *by* a newer request, or ``None`` to cancel it."""
         if claim.result.done():
             return None
         self._claims.pop((claim.token, claim.operation), None)
@@ -462,7 +468,15 @@ class ManagedTxEffectLane:
         result = (
             ActuationResult.UNCERTAIN if claim.started else ActuationResult.REJECTED
         )
-        reason = "superseded" if superseded else "attempt cancelled"
+        reason = "attempt cancelled" if by is None else "superseded"
+        # A replaced or lost connection displaces a key too, and that key's
+        # result stays unknown: it must not answer as success (MOR-6617).
+        generation = claim.token.provider_generation
+        superseded = (
+            by is not None
+            and by.provider_generation <= generation
+            and generation > self._link_gone_up_to
+        )
         phase = "after dispatch" if claim.started else "before dispatch"
         claim.result.set_result(
             _Outcome(result, f"{reason} {phase}", superseded=superseded)
