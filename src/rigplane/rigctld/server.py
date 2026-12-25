@@ -1310,12 +1310,12 @@ class RigctldServer:
                 at_capacity = len(response_tasks) >= _MAX_PENDING_CLIENT_RESPONSES
                 # ── read with idle timeout ───────────────────────────
                 try:
-                    async with asyncio.timeout(self._config.client_timeout):
-                        raw = await (
-                            self._readline(reader, separator=proto.separator)
-                            if wire_protocol is not None
-                            else self._readline(reader)
-                        )
+                    raw = await asyncio.wait_for(
+                        self._readline(reader, separator=proto.separator)
+                        if wire_protocol is not None
+                        else self._readline(reader),
+                        timeout=self._config.client_timeout,
+                    )
                 except asyncio.TimeoutError:
                     logger.info(
                         "client #%d idle timeout (%.1fs)",
