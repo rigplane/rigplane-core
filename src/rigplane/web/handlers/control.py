@@ -826,6 +826,9 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
     return memory
 
 
+_PendingControlCommand = tuple[dict[str, Any], asyncio.Task[ManagedTxSubmission] | None]
+
+
 class ControlHandler:
     """Handles the /api/v1/ws control WebSocket channel.
 
@@ -1079,6 +1082,9 @@ class ControlHandler:
         # releases the rest. A sessionless socket is the owner and always does.
         self._session_attached = tx_owner is not None
         self._last_ptt_on = False
+        # The FIFO stamps a press with the release most recently read.
+        self._ptt_release: asyncio.Task[ManagedTxSubmission] | None = None
+        self._closing = False
         self._managed_tx_authority = managed_tx_authority
         self._subscribed_streams: set[str] = set()
         self._event_queue: BoundedQueue[dict[str, Any]] = BoundedQueue(
@@ -1101,6 +1107,7 @@ class ControlHandler:
         # coalesce_key -> the single deferred-flush task scheduled for it
         # (one handle per (session, key) — this session owns them all).
         self._cmd_flush_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_command_flushes: set[asyncio.Task[None]] = set()
         self._recall_response_tasks: set[asyncio.Task[None]] = set()
         # coalesce_key -> count of frames coalesced (superseded before they
         # could flush) in the current burst — reset once that burst flushes.
@@ -1163,73 +1170,115 @@ class ControlHandler:
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 return
-        event_task: asyncio.Task[None] = asyncio.create_task(self._event_sender_loop())
-        try:
-            # Inside the try, so the finally below owns every exit from here on;
-            # ahead of the recv loop, so no command of ours can be enqueued
-            # before the poller can see who enqueued it.
-            self._publish_session_liveness(live=True)
-            while True:
-                opcode, payload = await self._ws.recv()
-                if opcode == WS_OP_TEXT:
-                    try:
-                        text = payload.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        logger.debug("control: invalid UTF-8: %s", exc)
-                        continue
-                    await self._handle_text(text)
-        except EOFError:
-            pass
-        finally:
-            controller = getattr(self._radio, "_controller_authority", None)
-            if isinstance(controller, ControllerAuthority):
-                controller.disconnect_control(self._session_id)
-            # Ahead of every step that can raise out of this block: on a dead
-            # socket ``await event_task`` re-raises the sender's error and
-            # unregister broadcasts, so either would skip the unkey on exactly
-            # the abrupt drops that need it most. The release needs neither.
-            disconnect_task = self._start_managed_ptt_disconnect()
-            deferred_cancel: asyncio.CancelledError | None = None
-            if disconnect_task is not None:
+        commands: asyncio.Queue[_PendingControlCommand | None] = asyncio.Queue()
+        disconnect_task: asyncio.Task[ManagedTxOutcome] | None = None
+
+        def close_ingress() -> None:
+            nonlocal disconnect_task
+            if not self._closing:
+                self._closing = True
+                commands.put_nowait(None)
                 try:
-                    await asyncio.shield(disconnect_task)
-                except asyncio.CancelledError as exc:
-                    # The retained authority operation must outlive this
-                    # handler, but cancellation must not skip the synchronous
-                    # session cleanup below. Re-raise it once cleanup is done.
-                    deferred_cancel = exc
+                    disconnect_task = self._start_managed_ptt_disconnect()
                 except Exception:
                     logger.warning(
                         "control: managed PTT owner disconnect failed",
                         exc_info=True,
                     )
-            self._publish_session_liveness(live=False)
+
+        event_task = asyncio.create_task(self._event_sender_loop())
+        receive_task = asyncio.create_task(
+            self._receive_commands(commands, close_ingress)
+        )
+        command_task = asyncio.create_task(self._run_commands(commands))
+        drain = False
+        try:
+            # Inside the try, so the finally below owns every exit from here on;
+            # ahead of the recv loop, so no command of ours can be enqueued
+            # before the poller can see who enqueued it.
+            self._publish_session_liveness(live=True)
+            done, _ = await asyncio.wait(
+                (receive_task, command_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            drain = True
+            for task in done:
+                task.result()
+        except EOFError:
+            pass
+        finally:
+            # Release before waiting for any in-flight command or reply.
+            close_ingress()
+            pending_flushes = tuple(self._cmd_flush_tasks.values())
             self._cancel_pending_command_flushes()
-            recall_responses = tuple(self._recall_response_tasks)
-            for task in recall_responses:
+            cancelled = (receive_task, event_task, *self._recall_response_tasks)
+            in_flight = (command_task, *self._active_command_flushes)
+            for task in cancelled:
                 task.cancel()
-            event_task.cancel()
-            teardown_error: Exception | None = None
-            if self._server is not None:
-                try:
-                    self._server.unregister_control_event_queue(
-                        self._event_queue, session_id=self._session_id
-                    )
-                except Exception as exc:
-                    teardown_error = exc
+            if not drain:
+                for task in in_flight:
+                    task.cancel()
+            unregister_error: Exception | None = None
             try:
-                await event_task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                if teardown_error is None:
-                    teardown_error = exc
-            if recall_responses:
-                await asyncio.gather(*recall_responses, return_exceptions=True)
-            if deferred_cancel is not None:
-                raise deferred_cancel
-            if teardown_error is not None:
-                raise teardown_error
+                await asyncio.gather(
+                    *cancelled, *pending_flushes, *in_flight, return_exceptions=True
+                )
+            finally:
+                # EOF discards commands still in the session FIFO. Keep the
+                # ticket and queue liveness until the started command settles.
+                controller = getattr(self._radio, "_controller_authority", None)
+                if isinstance(controller, ControllerAuthority):
+                    controller.disconnect_control(self._session_id)
+                self._publish_session_liveness(live=False)
+                try:
+                    if self._server is not None:
+                        self._server.unregister_control_event_queue(
+                            self._event_queue, session_id=self._session_id
+                        )
+                except Exception as exc:
+                    unregister_error = exc
+                if disconnect_task is not None:
+                    try:
+                        await asyncio.shield(disconnect_task)
+                    except Exception:
+                        logger.warning(
+                            "control: managed PTT owner disconnect failed",
+                            exc_info=True,
+                        )
+            if drain and unregister_error is not None:
+                raise unregister_error
+            if not event_task.cancelled() and (exc := event_task.exception()) is not None:
+                raise exc
+
+    async def _receive_commands(
+        self,
+        commands: asyncio.Queue[_PendingControlCommand | None],
+        close_ingress: Callable[[], None],
+    ) -> None:
+        try:
+            while True:
+                opcode, payload = await self._ws.recv()
+                if opcode != WS_OP_TEXT:
+                    continue
+                try:
+                    text = payload.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    logger.debug("control: invalid UTF-8: %s", exc)
+                    continue
+                await self._handle_text(text, commands=commands)
+        except EOFError:
+            pass
+        finally:
+            close_ingress()
+
+    async def _run_commands(
+        self, commands: asyncio.Queue[_PendingControlCommand | None]
+    ) -> None:
+        while not self._closing:
+            item = await commands.get()
+            if item is None or self._closing:
+                return
+            msg, ptt_release = item
+            await self._handle_message(msg, ptt_release=ptt_release)
 
     async def _event_sender_loop(self) -> None:
         """Drain event queue and forward events to WebSocket."""
@@ -1358,21 +1407,48 @@ class ControlHandler:
             == "radio_powered_off_likely"
         )
 
-    async def _handle_text(self, text: str) -> None:
+    async def _handle_text(
+        self,
+        text: str,
+        *,
+        commands: asyncio.Queue[_PendingControlCommand | None] | None = None,
+    ) -> None:
         try:
             msg = decode_json(text)
         except ValueError as exc:
             logger.debug("control: invalid JSON: %s", exc)
             return
 
-        msg_type = msg.get("type")
+        if commands is None:
+            await self._handle_message(msg)
+            return
 
+        if msg.get("type") == "cmd":
+            name, params = msg.get("name"), msg.get("params")
+            if params is None:
+                params = {}
+            if isinstance(name, str) and isinstance(params, dict) and (
+                name == "ptt_off" or (name == "ptt" and params.get("state") is False)
+            ):
+                await self._dispatch_command(
+                    msg.get("id", ""), name, params, early_release=True
+                )
+                return
+        commands.put_nowait((msg, self._ptt_release))
+
+    async def _handle_message(
+        self,
+        msg: dict[str, Any],
+        *,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+    ) -> None:
+        msg_type = msg.get("type")
         if msg_type == "subscribe":
             await self._handle_subscribe(msg)
         elif msg_type == "unsubscribe":
             await self._handle_unsubscribe(msg)
         elif msg_type == "cmd":
-            await self._handle_command(msg)
+            await self._handle_command(msg, ptt_release=ptt_release)
         elif msg_type == "controller_heartbeat":
             controller = getattr(self._radio, "_controller_authority", None)
             if isinstance(controller, ControllerAuthority):
@@ -1388,7 +1464,8 @@ class ControlHandler:
             logger.debug("control: unknown message type: %r", msg_type)
 
     async def _send_direct(self, text: str) -> None:
-        await self._ws.send_text(text)
+        if not self._closing:
+            await self._ws.send_text(text)
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
         """Send a JSON message to the WebSocket client."""
@@ -1510,7 +1587,12 @@ class ControlHandler:
             if isinstance(exc, (asyncio.CancelledError, EOFError)):
                 raise
 
-    async def _handle_command(self, msg: dict[str, Any]) -> None:
+    async def _handle_command(
+        self,
+        msg: dict[str, Any],
+        *,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+    ) -> None:
         cmd_id = msg.get("id", "")
         name = msg.get("name", "")
         params = msg.get("params", {})
@@ -1576,6 +1658,8 @@ class ControlHandler:
                 self._cmd_last[key] = self._clock()
                 self._cmd_coalesced[key] = 0
                 await self._dispatch_command(pending_id, pending_name, pending_params)
+                if self._closing:
+                    return
         elif name.startswith("set_") and name != "set_vfo_freq":
             now = self._clock()
             key = self._coalesce_key(name, params)
@@ -1596,7 +1680,7 @@ class ControlHandler:
                 return
             self._cmd_last[key] = now
 
-        await self._dispatch_command(cmd_id, name, params)
+        await self._dispatch_command(cmd_id, name, params, ptt_release=ptt_release)
 
     def _coalesce_key(self, name: str, params: dict[str, Any]) -> str:
         """Coalescing-bucket key for a SET command (MOR-1499).
@@ -1699,6 +1783,8 @@ class ControlHandler:
                     }
                 ),
             )
+            if self._closing:
+                return
         self._cmd_pending[key] = (cmd_id, name, params)
         if key not in self._cmd_flush_tasks:
             delay = max(self._CMD_MIN_INTERVAL - (now - last), 0.0)
@@ -1719,11 +1805,14 @@ class ControlHandler:
         finally:
             self._cmd_flush_tasks.pop(key, None)
         pending = self._cmd_pending.pop(key, None)
-        if pending is None:
+        if pending is None or self._closing:
             return
         cmd_id, name, params = pending
         self._cmd_last[key] = self._clock()
         self._cmd_coalesced[key] = 0
+        task = asyncio.current_task()
+        assert task is not None
+        self._active_command_flushes.add(task)
         try:
             await self._dispatch_command(cmd_id, name, params)
         except asyncio.CancelledError:
@@ -1742,6 +1831,8 @@ class ControlHandler:
                 cmd_id,
                 exc_info=True,
             )
+        finally:
+            self._active_command_flushes.discard(task)
 
     def _cancel_pending_command_flushes(self) -> None:
         """Cancel in-flight coalesced-flush tasks on session teardown (MOR-1427).
@@ -1757,7 +1848,13 @@ class ControlHandler:
         self._cmd_pending.clear()
 
     async def _dispatch_command(
-        self, cmd_id: Any, name: str, params: dict[str, Any]
+        self,
+        cmd_id: Any,
+        name: str,
+        params: dict[str, Any],
+        *,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        early_release: bool = False,
     ) -> None:
         """Validate, enqueue, and ACK a single command.
 
@@ -1788,36 +1885,50 @@ class ControlHandler:
             )
             return
 
-        # MOR-6205: a memory write or clear waits on the radio for its
-        # ACK, and a ``ptt_off`` arriving on the same socket must not wait
-        # behind it. Like the recall above, the reply is produced by a
-        # background task, so this receive loop keeps reading.
+        # MOR-6205: memory commands let the next FIFO command run once
+        # queued. PTT release also replies in the background, after the
+        # reader has synchronously registered it with the authority.
         if (
-            name == "set_memory_mode"
-            and (params.get("recall") is True or "source" in params)
-        ) or name in ("memory_write", "memory_clear"):
-            queued = asyncio.Event()
+            early_release
+            or (
+                name == "set_memory_mode"
+                and (params.get("recall") is True or "source" in params)
+            )
+            or name in ("memory_write", "memory_clear")
+        ):
+            queued = None if early_release else asyncio.Event()
+            authority = self._managed_tx_authority
+            if early_release and authority is not None and not self._read_only:
+                # Install the authority's same-owner cancellation before the
+                # reader yields, even if the poller can run on its next turn.
+                ptt_release = authority.start_ptt_submission(False, self._tx_owner)
+                self._ptt_release = ptt_release
+                self._last_ptt_on = False
             task = asyncio.create_task(
-                self._respond_to_command(cmd_id, name, params, recall_queued=queued)
+                self._respond_to_command(
+                    cmd_id, name, params, recall_queued=queued, ptt_release=ptt_release
+                )
             )
             self._recall_response_tasks.add(task)
 
             def finish(response: asyncio.Task[None]) -> None:
                 self._recall_response_tasks.discard(response)
-                queued.set()
+                if queued is not None:
+                    queued.set()
                 if (
                     not response.cancelled()
                     and (exc := response.exception()) is not None
                 ):
                     logger.debug(
-                        "control: failed to send background memory response",
+                        "control: failed to send background command response",
                         exc_info=exc,
                     )
 
             task.add_done_callback(finish)
-            await queued.wait()
+            if queued is not None:
+                await queued.wait()
             return
-        await self._respond_to_command(cmd_id, name, params)
+        await self._respond_to_command(cmd_id, name, params, ptt_release=ptt_release)
 
     async def _respond_to_command(
         self,
@@ -1826,7 +1937,10 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         recall_queued: asyncio.Event | None = None,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
     ) -> None:
+        if self._closing:
+            return
         try:
             result = await self._enqueue_command(
                 name,
@@ -1834,6 +1948,7 @@ class ControlHandler:
                 command_id=str(cmd_id),
                 source="websocket",
                 recall_queued=recall_queued,
+                ptt_release=ptt_release,
             )
         except Exception as exc:
             await self._send_command_failure(cmd_id, name, exc)
@@ -1950,11 +2065,8 @@ class ControlHandler:
 
         The poller keys on behalf of a session it cannot see (MOR-1013 D1-a), so
         the command queue — the one object both ends already hold — carries the
-        record. Teardown calls this from the top of ``run()``'s finally, beside
-        the PTT release and ahead of ``await event_task``: a dead egress socket
-        re-raises there, and a session left marked live is a session that can
-        still key. Structural check only (a server with no real queue has no
-        poller to gate), and raise-free, so it can never displace the unkey.
+        record. At EOF the authority revokes pending keys immediately,
+        while queue liveness lets the started ordinary command settle.
         """
         queue = getattr(self._server, "command_queue", None)
         if not isinstance(queue, CommandQueue):
@@ -2033,10 +2145,13 @@ class ControlHandler:
         command_id: str | None = None,
         source: CommandSource = "websocket",
         recall_queued: asyncio.Event | None = None,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
     ) -> dict[str, Any]:
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
-            return await self._enqueue_managed_ptt(name, params, source=source)
+            return await self._enqueue_managed_ptt(
+                name, params, source=source, ptt_release=ptt_release
+            )
         intent_params = dict(params)
         # MOR-3537: the executor re-checks a TX start as this owner. Server
         # stamped only; a client-sent value never survives.
@@ -2109,6 +2224,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         source: CommandSource,
+        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
     ) -> dict[str, Any]:
         if self._read_only:
             raise PermissionError(f"read-only mode: {name} rejected")
@@ -2129,20 +2245,29 @@ class ControlHandler:
                 raise ValueError("PTT state must be a boolean")
         else:
             on = name == "ptt_on"
-        # Before the submission: a close while the key is in flight releases.
-        self._last_ptt_on = on
         pending: asyncio.Task[ManagedTxSubmission] | None = None
         submission: ManagedTxSubmission
         try:
             if on:
                 if self._server is None:
                     raise RuntimeError("no command queue available")
+                if (
+                    ptt_release is not None
+                    and ptt_release is self._ptt_release
+                    and not ptt_release.done()
+                ):
+                    # A new press follows the previous release's admission.
+                    await asyncio.wait((ptt_release,))
                 loop = asyncio.get_running_loop()
                 ready: asyncio.Future[None] = loop.create_future()
                 expires_at = loop.time() + 10.0
                 connection_generation = (
                     self._server.command_queue.capture_connection_generation()
                 )
+                if self._closing or ptt_release is not self._ptt_release:
+                    raise CommandError("positive TX admission was revoked")
+                # Set before submission so EOF releases a key still in flight.
+                self._last_ptt_on = True
                 pending = authority.start_ptt_submission(
                     True,
                     self._tx_owner,
@@ -2157,8 +2282,12 @@ class ControlHandler:
                     expires_at_monotonic=expires_at,
                     connection_generation=connection_generation,
                 )
-            else:
+            elif ptt_release is None:
+                self._last_ptt_on = False
                 submission = await authority.submit_ptt(False, self._tx_owner)
+            else:
+                # Cancelling the reply task must leave the release in flight.
+                submission = await asyncio.shield(ptt_release)
         except (CommandError, RuntimeError, TimeoutError) as exc:
             if isinstance(exc, ManagedTxActuationRefused):
                 raise _ManagedPttRefused(

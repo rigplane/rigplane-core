@@ -979,8 +979,12 @@ class ManagedTxAuthority:
             and pending.operation is operation
         )
 
-    async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
+    def owner_disconnect(self, owner: str) -> Coroutine[Any, Any, ManagedTxOutcome]:
+        """Revoke pending keys synchronously and return the release operation."""
         self._cancel_pending_ptt(owner)
+        return self._finish_owner_disconnect(owner)
+
+    async def _finish_owner_disconnect(self, owner: str) -> ManagedTxOutcome:
         async with self._lock:
             if (
                 self._shutdown_requested

@@ -2240,16 +2240,25 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
             self.unregistered += 1
 
     ping = encode_json({"type": "ping"}).encode("utf-8")
+    pong_sent = asyncio.Event()
+
+    async def send_text(text: str) -> None:
+        if decode_json(text).get("type") == "pong":
+            pong_sent.set()
+
+    frames = iter(((WS_OP_TEXT, b"\xff\xfe{"), (WS_OP_TEXT, ping)))
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return frame
+        await pong_sent.wait()
+        raise EOFError
+
     ws = SimpleNamespace(
         outbound_progress=0,
-        send_text=AsyncMock(),
-        recv=AsyncMock(
-            side_effect=[
-                (WS_OP_TEXT, b"\xff\xfe{"),
-                (WS_OP_TEXT, ping),
-                EOFError(),
-            ]
-        ),
+        send_text=AsyncMock(side_effect=send_text),
+        recv=recv,
     )
     radio = SimpleNamespace(connected=True, radio_ready=True)
     authority = _FakeTxAuthority()
@@ -2257,7 +2266,7 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
     handler = _control_handler(
         ws=ws, radio=radio, server=server, session_id="test-session"
     )
-    await handler.run()
+    await asyncio.wait_for(handler.run(), timeout=1.0)
 
     sent = [decode_json(call.args[0]) for call in ws.send_text.await_args_list]
     assert {"type": "pong"} in sent

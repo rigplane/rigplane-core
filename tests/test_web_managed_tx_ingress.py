@@ -29,6 +29,7 @@ from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
+from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_http_route import _Writer, _reader
 from test_webrtc_split_channel import _FakeChannel
 
@@ -325,11 +326,31 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
     recv_gate = asyncio.Event()
     recv_started = asyncio.Event()
     sender_cancelled = asyncio.Event()
+    command_started = asyncio.Event()
+    command_cancelled = asyncio.Event()
+    frames = iter(
+        (
+            b'{"type":"cmd","id":"setting","name":"set_split_freq"}',
+            b'{"type":"cmd","id":"press","name":"ptt_on"}',
+        )
+    )
 
     async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
         recv_started.set()
         await recv_gate.wait()
         raise EOFError
+
+    async def enqueue(name: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        assert name == "set_split_freq"
+        command_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            command_cancelled.set()
+        raise AssertionError("the held command must be cancelled")
 
     async def event_sender() -> None:
         try:
@@ -348,12 +369,15 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         "unregister failed"
     )
     monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
+    enqueue_command = AsyncMock(side_effect=enqueue)
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue_command)
     pending_flush = asyncio.create_task(asyncio.Event().wait())
     handler._cmd_flush_tasks["pending"] = pending_flush  # noqa: SLF001
     handler._cmd_pending["pending"] = ("id", "set_freq", {})  # noqa: SLF001
     task = asyncio.create_task(handler.run())
     try:
         await recv_started.wait()
+        await command_started.wait()
         assert queue.session_is_live("websocket-test")
         task.cancel()
         await authority.disconnect_started.wait()
@@ -366,6 +390,8 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
             session_id="websocket-test",
         )
         assert sender_cancelled.is_set()
+        assert command_cancelled.is_set()
+        enqueue_command.assert_awaited_once()
         assert not handler._cmd_flush_tasks  # noqa: SLF001
         assert not handler._cmd_pending  # noqa: SLF001
         assert pending_flush.cancelling()
