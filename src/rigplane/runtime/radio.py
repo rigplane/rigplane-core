@@ -5776,13 +5776,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_antenna_1(self, enabled: bool) -> None:
+    async def set_antenna_1(self, on: bool) -> None:
         """Select ANT1 (0x12 0x00 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_1(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_1(on, to_addr=self._radio_addr)
         )
 
     async def get_antenna_2(self) -> bool:
@@ -5794,13 +5794,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_antenna_2(self, enabled: bool) -> None:
+    async def set_antenna_2(self, on: bool) -> None:
         """Select ANT2 (0x12 0x01 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_2(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_2(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant1(self) -> bool:
@@ -5815,10 +5815,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_rx_antenna_ant1(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant1(self, on: bool) -> None:
         """Set RX ANT state for ANT1 (0x12 0x00 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant1(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant1(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant2(self) -> bool:
@@ -5833,10 +5833,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_rx_antenna_ant2(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant2(self, on: bool) -> None:
         """Set RX ANT state for ANT2 (0x12 0x01 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant2(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant2(on, to_addr=self._radio_addr)
         )
 
     # commands/config.py, migrated onto the bound command map (MOR-2006
@@ -5997,10 +5997,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             prefix=prefix,
         )
 
-    async def set_civ_output_ant(self, enabled: bool) -> None:
+    async def set_civ_output_ant(self, on: bool) -> None:
         """Set CI-V output (ANT) status."""
         await self._send_fire_and_forget(
-            self._commands.set_civ_output_ant(enabled, to_addr=self._radio_addr)
+            self._commands.set_civ_output_ant(on, to_addr=self._radio_addr)
         )
 
     async def get_system_date(self) -> tuple[int, int, int]:
