@@ -703,6 +703,8 @@ defaults = [15000, 10000, 7000]
 # 27 12 and 27 13 are fixed Main/Single (p.15).
 scheme = "ab"
 readback = "selected_unselected"
+# IC-905 Basic Manual 1c, p. 3-1: A/B selects or copies.
+front_panel_exchange = false
 main_select = [0x00]
 sub_select = [0x01]
 swap_ab = [0xB0]

@@ -597,6 +597,7 @@ class RadioPoller:
                 generation=self._provider_generation(),
                 max_age=retention_age,
                 coherence_window=coherence_window,
+                front_panel_exchange=self._profile.vfo_front_panel_exchange,
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -2190,10 +2191,9 @@ class RadioPoller:
                     r.start <= cmd.freq <= r.end for r in self._profile.freq_ranges
                 ):
                     raise CommandError("VFO frequency outside profile receive ranges")
+                active_slot_path = FieldPath.active_slot("0")
                 try:
-                    field = self._state_store.snapshot().field(
-                        FieldPath.active_slot("0")
-                    )
+                    field = self._state_store.field(active_slot_path)
                 except KeyError as exc:
                     raise CommandError("VFO target identity is unknown") from exc
                 if (
@@ -2213,30 +2213,33 @@ class RadioPoller:
                 selected = cmd.slot == field.value
                 generation = self._vfo_binding_generation
 
-                def after_ack() -> None:
+                def check_binding() -> None:
                     if validate_currency is not None:
                         validate_currency()
+                    try:
+                        current = self._state_store.field(active_slot_path)
+                    except KeyError as exc:
+                        raise CommandError(
+                            "VFO target identity became unknown"
+                        ) from exc
                     if (
                         generation != self._vfo_binding_generation
                         or provider_generation != self._provider_generation()
+                        or current.freshness is not FreshnessState.FRESH
+                        or current.value != field.value
+                        or current.last_changed_monotonic
+                        != field.last_changed_monotonic
                     ):
-                        raise CommandError("VFO target changed during write")
-
-                def after_readback() -> None:
-                    if validate_currency is not None:
-                        validate_currency()
-                    if (
-                        generation != self._vfo_binding_generation
-                        or provider_generation != self._provider_generation()
-                    ):
-                        raise CommandError("VFO target changed during readback")
+                        raise CommandError(
+                            "VFO target changed during frequency transaction"
+                        )
 
                 observed_freq = await radio.write_relative_vfo_frequency(
                     cmd.freq,
                     selected=selected,
-                    before_set=after_ack,
-                    after_ack=after_ack,
-                    after_readback=after_readback,
+                    before_set=check_binding,
+                    after_ack=check_binding,
+                    after_readback=check_binding,
                 )
                 # Only actual transaction readback carries the command correlation.
                 path = (FieldPath.active if selected else FieldPath.unselected)(
@@ -4153,6 +4156,7 @@ class RadioPoller:
             self._state_store.reset_relative_vfo_retention(
                 generation=provider_generation
             )
+            self._state_store.reset_relative_vfo_poll(identity_stale=False)
             self._discard_vfo_identity(receiver)
             selection_confirmed = True
             apply(FieldPath.active_slot(str(receiver)), slot)

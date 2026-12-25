@@ -258,6 +258,7 @@ class _FieldEntry:
 _VFO_PAIR_LEAVES = ("freq_hz", "mode", "filter_num", "data_mode")
 _VFO_PTT = FieldPath.global_("tx_state", "ptt")
 _VFO_SPLIT = FieldPath.global_("tx_state", "split")
+_VFO_TX_TARGET = FieldPath.global_("tx_state", "tx_target")
 
 
 def _relative_vfo_pair(
@@ -277,6 +278,8 @@ class _RelativeVfoRetention:
     max_age: float
     coherence_window: float
     pending: dict[FieldPath, Observation]
+    front_panel_exchange: bool | None = None
+    identity_stale: bool = True
     expires_at: float | None = None
     poll: dict[FieldPath, Observation] = dataclass_field(default_factory=dict)
     pair: tuple[tuple[object, ...], ...] | None = None
@@ -519,11 +522,10 @@ class StateStore:
             return self._empty_changeset(timestamp=observation.timestamp_monotonic)
 
         self._observation_seq += 1
-        if observation.value is not False and observation.path in (
-            _VFO_PTT,
-            _VFO_SPLIT,
+        if observation.path in (_VFO_PTT, _VFO_SPLIT) and (
+            observation.value is not False or getattr(previous_entry, "value", None) is True
         ):
-            self.reset_relative_vfo_poll()
+            self.reset_relative_vfo_poll(identity_stale=True)
         previous_freshness = (
             FreshnessState.UNKNOWN
             if previous_entry is None
@@ -600,6 +602,7 @@ class StateStore:
         generation: int,
         max_age: float,
         coherence_window: float,
+        front_panel_exchange: bool | None = None,
     ) -> None:
         """Enable generation-scoped retention for Selected/Unselected tuples.
 
@@ -647,6 +650,7 @@ class StateStore:
             max_age=float(max_age),
             coherence_window=float(coherence_window),
             pending={},
+            front_panel_exchange=front_panel_exchange,
         )
         self.apply_relative_vfo_observations(existing, generation=generation)
 
@@ -662,10 +666,12 @@ class StateStore:
         self.reset_relative_vfo_poll()
         return self.discard(self._relative_vfo_session_paths(retention))
 
-    def reset_relative_vfo_poll(self) -> None:
+    def reset_relative_vfo_poll(self, *, identity_stale: bool | None = None) -> None:
         """Start a fresh comparison after a VFO command or TX/split activity."""
         retention = self._relative_vfo_retention
         if retention is not None:
+            if identity_stale is not None:
+                retention.identity_stale = identity_stale
             retention.poll.clear()
             retention.pair = None
             retention.candidate = None
@@ -686,7 +692,7 @@ class StateStore:
 
     def _relative_vfo_swap_confirmed(
         self, retention: _RelativeVfoRetention, observations: tuple[Observation, ...]
-    ) -> bool:
+    ) -> tuple[Observation, ...]:
         ptt = self._entries.get(_VFO_PTT)
         split = self._entries.get(_VFO_SPLIT)
         if (
@@ -695,8 +701,8 @@ class StateStore:
             or ptt.freshness is not FreshnessState.FRESH
             or (split is not None and split.value is not False)
         ):
-            self.reset_relative_vfo_poll()
-            return False
+            self.reset_relative_vfo_poll(identity_stale=True)
+            return ()
         # Repeated selected answers replace older ones without ending the sample.
         retention.poll.update((item.path, item) for item in observations)
         newest = max(item.timestamp_monotonic for item in observations)
@@ -711,9 +717,11 @@ class StateStore:
             item.path.slot is VfoSlot.UNSELECTED and item.path.name == "mode"
             for item in observations
         ):
-            return False
+            return ()
         pair = _relative_vfo_pair({path: item.value for path, item in poll.items()})
-        poll.clear()
+        if pair[0] == pair[1]:
+            retention.identity_stale = True
+        retention.poll = {}
         previous = retention.pair
         if pair == previous:
             retention.candidate = None
@@ -721,11 +729,12 @@ class StateStore:
             retention.candidate = pair
         elif previous is not None and pair == previous[::-1] and pair != previous:
             self.reset_relative_vfo_poll()
-            return True
+            retention.pair = pair
+            return tuple(poll.values())
         else:
             retention.pair = pair
             retention.candidate = None
-        return False
+        return ()
 
     def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
         """Forget the unselected VFO's readings and their bound A/B alias."""
@@ -796,12 +805,48 @@ class StateStore:
             changesets.append(self.reset_relative_vfo_retention(generation=generation))
             return self._merge_changesets(changesets)
 
-        if normal_poll and self._relative_vfo_swap_confirmed(retention, relative):
-            changesets.append(
-                self.discard(
-                    self._relative_vfo_session_paths(retention) - retention.paths
+        if normal_poll and (
+            sample := self._relative_vfo_swap_confirmed(retention, relative)
+        ):
+            slot_path = FieldPath.active_slot("0")
+            binding = self._entries.get(slot_path)
+            aliases = self._relative_vfo_session_paths(retention) - retention.paths
+            if (
+                retention.front_panel_exchange is False
+                and not retention.identity_stale
+                and binding is not None
+                and binding.freshness is FreshnessState.FRESH
+                and binding.value in ("A", "B")
+            ):
+                changesets.append(self.discard(aliases - {slot_path}))
+                changesets.append(
+                    self._apply_one(
+                        replace(
+                            relative[-1],
+                            path=slot_path,
+                            value="B" if binding.value == "A" else "A",
+                            source=replace(
+                                relative[-1].source,
+                                native_id="front_panel_vfo_selection",
+                                capability_id=str(slot_path),
+                            ),
+                            max_age=binding.max_age,
+                        )
+                    )
                 )
-            )
+                # Rebind the whole confirmed pair, including leaves read before
+                # the last reply closed the sample.
+                relative = sample
+            else:
+                changesets.append(self.discard(aliases))
+            target = self._entries.get(_VFO_TX_TARGET)
+            if (
+                binding is not None
+                and target is not None
+                and target.source.native_id == "tx_target_derivation"
+                and getattr(target.value, "slot", None) in ("A", "B")
+            ):
+                changesets.append(self.discard((_VFO_TX_TARGET,)))
 
         for observation in relative:
             previous = retention.pending.get(observation.path)

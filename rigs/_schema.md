@@ -619,6 +619,7 @@ each present base must sit above `[filters].radio_default_code`.
 | Field             | Type   | Required    | Description                                                  |
 |-------------------|--------|-------------|--------------------------------------------------------------|
 | `scheme`          | string | yes         | VFO scheme (see below)                                       |
+| `front_panel_exchange` | bool | no | Whether the front panel can exchange A/B contents. For selected/unselected readback, `false` permits following a detected selection change while the A/B binding is current. When omitted or `true`, an exchanged pair clears the A/B binding. |
 | `main_select`     | int[]  | if main_sub | Wire bytes to select Main VFO (e.g. `[0xD0]`)                |
 | `sub_select`      | int[]  | if main_sub | Wire bytes to select Sub VFO (e.g. `[0xD1]`)                 |
 | `swap_ab`         | int[]  | no          | A↔B swap within the selected receiver (e.g. `[0x07, 0xB0]`)  |

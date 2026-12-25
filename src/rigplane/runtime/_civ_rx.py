@@ -94,7 +94,9 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     ObservationSource,
     SourceMetadata,
+    VfoSlot,
 )
+from rigplane.core.radio_state import VfoSlotState
 from rigplane.core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from rigplane.core.state_store import FreshnessState
 from rigplane.profiles.control_domain import decode_legacy_control
@@ -2775,6 +2777,7 @@ class CivRuntime:
                     and (watch is None or not watch.active)
                 ),
             )
+            self._mirror_front_panel_vfo_selection(changeset)
             self._record_scheduler_results_for_changeset(changeset)
             notified = self._notify_state_store_changed(changeset)
             if qualifies_liveness and not notified:
@@ -3091,6 +3094,25 @@ class CivRuntime:
                 "civ_rx.scheduler",
                 paths=sorted(str(path) for path in paths),
             )
+
+    def _mirror_front_panel_vfo_selection(self, changeset: ChangeSet) -> None:
+        rs = getattr(self._host, "_radio_state", None)
+        if rs is None:
+            return
+        slot_path = FieldPath.active_slot("0")
+        for change in changeset.changes:
+            if change.path == slot_path and change.current in ("A", "B"):
+                values = {
+                    slot: {
+                        alias.path.name: alias.current
+                        for alias in changeset.changes
+                        if alias.path.slot is slot
+                    }
+                    for slot in (VfoSlot.A, VfoSlot.B)
+                }
+                rs.main.vfo_a = VfoSlotState(**values[VfoSlot.A])
+                rs.main.vfo_b = VfoSlotState(**values[VfoSlot.B])
+                rs.main.active_slot = change.current
 
     def _record_scheduler_results_for_changeset(self, changeset: ChangeSet) -> None:
         scheduler = getattr(self._host, "_acquisition_scheduler", None)
@@ -4476,10 +4498,7 @@ class CivRuntime:
             if self._absolute_vfo_readback():
                 return
             rcvr_byte = frame.data[0]
-            if (
-                getattr(self._host._profile, "split_tx_target", "none")
-                == "main_unselected"
-            ):
+            if self._mirror_relative_vfos_on_main():
                 main = rs.receiver("MAIN")
                 slot = main.active_slot
                 if rcvr_byte == 0x01:
@@ -4506,10 +4525,7 @@ class CivRuntime:
         # (selector 00/01 only).
         if len(frame.data) >= 2 and frame.data[0] in (0, 1):
             rcvr_byte = frame.data[0]
-            if (
-                getattr(self._host._profile, "split_tx_target", "none")
-                == "main_unselected"
-            ):
+            if self._mirror_relative_vfos_on_main():
                 main = rs.receiver("MAIN")
                 slot = main.active_slot
                 if rcvr_byte == 0x01:
@@ -4529,6 +4545,13 @@ class CivRuntime:
                 tgt.data_mode = frame.data[2]
             if len(frame.data) >= 4:
                 tgt.filter = frame.data[3]
+
+    def _mirror_relative_vfos_on_main(self) -> bool:
+        profile = self._host._profile
+        return getattr(profile, "split_tx_target", "none") == "main_unselected" or (
+            getattr(profile, "vfo_front_panel_exchange", None) is False
+            and self._vfo_readback() == "selected_unselected"
+        )
 
     def _handle_27(
         self,

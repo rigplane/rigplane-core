@@ -758,6 +758,7 @@ class RadioProfile:
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport, kw_only=True
     )
+    vfo_front_panel_exchange: bool | None = field(default=None, kw_only=True)
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
         default=None, kw_only=True
