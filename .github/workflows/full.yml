@@ -79,12 +79,12 @@ jobs:
     # Operator doc: rigplane-tower/docs/development/mac-mini-self-hosted-runners.md.
     # Build pool, not the 2 GiB gate pool (MOR-4280).
     runs-on: [self-hosted, Linux, X64, build]
-    # RC dispatch and candidate tags run slow-marked tests (`-m "not benchmark"`);
-    # main@3cb86021 rc dispatches hit the 25-minute job cap at ~25:17. Scheduled
-    # and non-rc dispatches keep the shorter budget.
-    # MOR-4544: 25 min was shorter than the suite itself (22-29 min on a loaded host), so
-    # every scheduled safety-net run was cancelled before it finished.
-    timeout-minutes: ${{ (inputs.rc || github.ref_type == 'tag') && 60 || 40 }}
+    # One budget for every run (MOR-6597). On 2026-12-25 the suite step took
+    # 30-34 minutes (24-26 on 2026-12-14) and setup added 4-6, so 40 had no
+    # margin: in run 51723090809 the 3.12 and 3.13 legs were cut at 96 % and 99 %
+    # with tests still passing (no hang), and 3.11 finished its suite in 33:16.
+    # The suite grew from 33,914 to 35,165 tests after 2026-12-22.
+    timeout-minutes: 60
     strategy:
       matrix:
         python-version: ${{ fromJSON(needs.fresh.outputs.python-versions) }}
