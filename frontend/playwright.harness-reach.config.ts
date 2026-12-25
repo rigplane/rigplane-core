@@ -44,5 +44,7 @@ export default defineConfig({
     url: `http://127.0.0.1:${PORT}/fixtures/index.html?fixture=topology-2-main-sub&theme=v2`,
     reuseExistingServer: !process.env.CI,
     timeout: 30_000,
+    // MOR-6616: vite reports page reloads and dependency re-optimisation on stdout.
+    stdout: 'pipe',
   },
 });

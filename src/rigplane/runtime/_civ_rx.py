@@ -1676,7 +1676,8 @@ class CivRuntime:
         The retry/backoff/exhaustion LADDER no longer lives here: it moved to
         the unified lifecycle RECOVERING loop
         (``CoreRadioSessionLifecycle._run_recover``), which owns the attempt
-        count (``_MAX_RECONNECTS``), the backoff (``_RECONNECT_BACKOFF``), and
+        count (``_MAX_RECONNECTS``, attempts on a silent link excepted while
+        the radio may still hold the session), the backoff (``_RECONNECT_BACKOFF``), and
         exhaustion → CLOSING + full release. The detached handoff drives
         ``host.soft_reconnect()`` (now routed to that lifecycle loop) ONCE per
         detected stall episode and then unconditionally re-arms this watchdog in
@@ -1983,7 +1984,8 @@ class CivRuntime:
 
         ``host.soft_reconnect()`` is the unified lifecycle RECOVERING loop and
         is the SINGLE owner of the retry/backoff/exhaustion policy now: it
-        performs ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF`` and,
+        resumes the session while the radio may still hold it (otherwise
+        ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF``) and,
         on exhaustion, routes through CLOSING + full release (after which the
         control session is gone and re-arming below correctly no-ops).
 
@@ -2262,6 +2264,7 @@ class CivRuntime:
                             response_kwargs: dict[str, Any] = {}
                             if isinstance(pkt, SerialResponse):
                                 response_kwargs["record_response"] = pkt.record_response
+                                response_kwargs["record_refusal"] = pkt.record_refusal
                             await self._route_civ_frame(
                                 frame,
                                 generation=source_generation,
@@ -2286,6 +2289,7 @@ class CivRuntime:
         generation: int,
         store_provider_generation: int | None = None,
         record_response: Callable[[], None] | None = None,
+        record_refusal: Callable[[float, float], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         if generation != self._host._civ_epoch:
@@ -2316,6 +2320,7 @@ class CivRuntime:
             scope_frame = self._host._scope_assembler.feed(frame.data[1:], receiver)
             if scope_frame is not None:
                 self._stamp_liveness()
+                self.reply_health.end_refusals()
                 self._publish_scope_mode_observation(
                     scope_frame, receiver=receiver, frame=frame
                 )
@@ -2338,6 +2343,10 @@ class CivRuntime:
         )
         if counts_as_reply:
             self.reply_health.record_reply(time.monotonic())
+        if record_response is None:
+            # A LAN packet carries no serial session credit of its own.
+            record_response = self.reply_health.record_response
+            record_refusal = self.reply_health.record_refusal
 
         self._host._civ_request_tracker.expire_ack_sinks(
             answer_window=self._host._civ_get_timeout
@@ -2378,13 +2387,14 @@ class CivRuntime:
                 store_provider_generation=store_provider_generation,
                 record_response=record_response,
             )
-        if (
-            event.type in (CivEventType.ACK, CivEventType.NAK)
-            and frame.sub is None
-            and not frame.data
-            and record_response is not None
-        ):
+        if event.type is CivEventType.ACK and frame.sub is None and not frame.data:
             record_response()
+        elif (
+            event.type is CivEventType.NAK
+            and counts_as_reply
+            and record_refusal is not None
+        ):
+            record_refusal(time.monotonic(), self._host._civ_get_timeout)
         claimed: _CivDataTransaction | None = None
         transport = self._host._civ_transport
         if self._host._civ_request_tracker.resolve(
@@ -4856,6 +4866,10 @@ class CivRuntime:
     async def _await_fast_soft_reconnect(self, deadline: float) -> None:
         """Run one fast soft_reconnect bounded by ``deadline`` (MOR-2083).
 
+        Returns as soon as CI-V is usable again: the shared recovery goes on
+        with its tail (state fetch, audio re-arm, up to 10 s for a silent audio
+        port), which a waiting command does not need (MOR-6378).
+
         The poller's own wait must never cancel the recovery:
         ``host.soft_reconnect()`` coalesces onto the lifecycle's shared
         ``_recover_task`` (also awaited by the watchdog's detached
@@ -4873,9 +4887,15 @@ class CivRuntime:
         if remaining <= 0:
             raise TimeoutError("CI-V transport recovery timed out")
         task = self._get_or_start_fast_reconnect_task()
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if not done:
-            raise TimeoutError("CI-V transport recovery timed out")
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=min(0.2, remaining))
+            if done:
+                break
+            if self._host._civ_transport is not None and self._host._connected:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CI-V transport recovery timed out")
         try:
             task.result()
         except (ConnectionError, TimeoutError, OSError) as exc:

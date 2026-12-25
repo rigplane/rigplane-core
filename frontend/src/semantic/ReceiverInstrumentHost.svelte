@@ -93,6 +93,7 @@
   } from '../components-v2/meters/signal-meter-motion.svelte';
   import { projectSignalMeter } from '../components-v2/meters/smeter-scale';
   import { observationValue } from '../primitives/reading-text';
+  import { sMeterStopTitle } from './s-meter-stop-text';
   import type {
     MeterReading, RadioViewModel, ReceiverIndicatorViewModel, ReceiverSMeterField, VfoViewModel,
   } from './radio-view-model';
@@ -439,18 +440,22 @@
 {#snippet mainSMeter(renderer?: ReceiverSMeterRenderer)}
   {#if mainOwner !== null}
     {@const meter = receiverMeter(mainOwner.model, 'MAIN')}
-    <MeterRendererSeat frame={mainOwner.motion.frame}
-      reading={meter?.reading ?? UNKNOWN_METER_READING} domain={meter?.domain}
-      fallback={renderer} {signalRenderer} />
+    <div class="s-meter-seat" title={sMeterStopTitle(meter?.stoppedBy)}>
+      <MeterRendererSeat frame={mainOwner.motion.frame}
+        reading={meter?.reading ?? UNKNOWN_METER_READING} domain={meter?.domain}
+        fallback={renderer} {signalRenderer} />
+    </div>
   {/if}
 {/snippet}
 
 {#snippet subSMeter(renderer?: ReceiverSMeterRenderer)}
   {#if subOwner !== null}
     {@const meter = receiverMeter(subOwner.model, 'SUB')}
-    <MeterRendererSeat frame={subOwner.motion.frame}
-      reading={meter?.reading ?? UNKNOWN_METER_READING} domain={meter?.domain}
-      fallback={renderer} {signalRenderer} />
+    <div class="s-meter-seat" title={sMeterStopTitle(meter?.stoppedBy)}>
+      <MeterRendererSeat frame={subOwner.motion.frame}
+        reading={meter?.reading ?? UNKNOWN_METER_READING} domain={meter?.domain}
+        fallback={renderer} {signalRenderer} />
+    </div>
   {/if}
 {/snippet}
 
@@ -473,3 +478,8 @@
     mainFrequency, subFrequency, mainSMeter, subSMeter, mainFacts, subFacts, frequencyTunable, powerLowerScaleFor, vfoOperations,
   })}
 {/if}
+
+<style>
+  /* The seat only carries the tooltip; the meter keeps its parent's layout. */
+  .s-meter-seat { display: contents; }
+</style>

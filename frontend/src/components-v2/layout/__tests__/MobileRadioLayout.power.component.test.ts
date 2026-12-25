@@ -364,6 +364,16 @@ describe('MOR-4299 mobile radio power', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('covers the phone and offers Power ON when the radio looks switched off, although power was read as on', async () => {
+    setCapabilities({ ...capsWith(), powerOnCommand: true }); setRadioPowerOn(true);
+    setRadioHealth({ serverReachable: true, radioLink: 'connected', readiness: 'stalled', likelyCause: 'radio_powered_off_likely', lastError: null, sinceMs: 0 });
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(radioPowerGolden.turnOn.reply)));
+    mountMobileWithAppPlan(); mountHosts();
+    expect(document.querySelector('[data-testid="global-power-off"]')?.textContent).toContain('The radio looks switched off.');
+    tap(button('.power-on-btn')); tap(button('[data-testid="confirm-dialog-confirm"]'));
+    await vi.waitFor(() => assertRequest('turnOn'));
+  });
+
   it('reports an overlay ON failure in the shared confirmation', async () => {
     setCapabilities({ ...capsWith(), powerOnCommand: true }); setRadioPowerOn(false);
     fetchMock.mockResolvedValue(new Response('boom', { status: 500 }));

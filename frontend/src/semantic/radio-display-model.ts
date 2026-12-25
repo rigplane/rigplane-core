@@ -1,6 +1,6 @@
 import type {
   DisplayObservedMeterField, MeterRfState, MeterField, MeterValueDomain,
-  RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, TxAuxField,
+  RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, ReceiverSMeterField, TxAuxField,
   VfoSlotId, VfoViewModel,
 } from './radio-view-model';
 import type { MemoryChannelTag } from '$lib/types/state';
@@ -31,6 +31,8 @@ export type DisplayTelemetry = DisplayValue<number> & {
   readonly domain?: MeterValueDomain;
 };
 
+export type DisplaySMeter = DisplayValue<number> & Pick<ReceiverSMeterField, 'stoppedBy'>;
+
 export type DisplaySlotId = ReceiverId | VfoSlotId;
 
 export interface PeerSplitReceiverDisplay {
@@ -43,7 +45,7 @@ export interface PeerSplitReceiverDisplay {
   readonly mode: DisplayValue<string>;
   readonly filter: DisplayValue<string>;
   readonly band: DisplayValue<string>;
-  readonly sMeter: DisplayValue<number>;
+  readonly sMeter: DisplaySMeter;
   readonly bandwidthHz: DisplayValue<number>;
   readonly ifShiftHz: DisplayValue<number>;
   readonly pbtInnerHz: DisplayValue<number>;
@@ -182,7 +184,11 @@ function receiverDisplay(
     mode: directValue(vfo?.mode),
     filter: directValue(vfo?.filter),
     band: isActive ? displayValue(view.band?.currentBand) : { state: 'unsupported' },
-    sMeter: displayValue(indicator?.sMeter, observed),
+    sMeter: {
+      ...displayValue(indicator?.sMeter, observed),
+      ...(observed && indicator?.sMeter.stoppedBy !== undefined
+        ? { stoppedBy: indicator.sMeter.stoppedBy } : {}),
+    },
     bandwidthHz: displayValue(indicator?.bandwidthHz, observed),
     ifShiftHz: isActive ? displayValue(view.filterPassband?.ifShift) : { state: 'unsupported' },
     pbtInnerHz: isActive ? displayValue(view.filterPassband?.pbtInner) : { state: 'unsupported' },

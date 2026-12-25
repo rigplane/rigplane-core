@@ -1236,30 +1236,50 @@ describe('SpectrumPanel component', () => {
       disconnect() {}
     } as typeof ResizeObserver;
     const original = spectrumRendererHarness.render.getMockImplementation()!;
+    // Each paint keeps its own calls: the panorama glide decides, by the clock,
+    // how often the panel paints and whether the static layers are redrawn.
+    const paints: { pixels: Uint8Array; width: number; height: number;
+      options: Parameters<typeof actual.render>[4]; lineTo: number[][]; moveTo: number[][] }[] = [];
     spectrumRendererHarness.render.mockImplementation((_ctx, pixels, width, height, options, sweep, sentAtMs) => {
       spectrumRendererHarness.lastOptions = options;
       recordCanvasLayers(painted as unknown as CanvasRenderingContext2D);
+      painted.lineTo.mockClear(); painted.moveTo.mockClear();
       actual.render(painted as unknown as CanvasRenderingContext2D, pixels, width, height, options, sweep, sentAtMs);
+      paints.push({ pixels, width, height, options: { ...options },
+        lineTo: [...painted.lineTo.mock.calls], moveTo: [...painted.moveTo.mock.calls] });
     });
+    // A held peak expires after 150 ms: time moves only here, so a slow host
+    // cannot expire it and hide history that the wider payload failed to retire.
+    let clock = 1_000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => clock);
     try {
       mountPanel({ autoFloor: false });
       emitFrame({ pixels: new Uint8Array([80, 80]), sequence: 1, sentAtMs: 1_000 });
       await flushWaterfallPaint();
-      expect(painted.lineTo.mock.calls.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
-      painted.lineTo.mockClear(); painted.moveTo.mockClear();
+      expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
+      clock += 40;
       emitFrame({ pixels: new Uint8Array([0, 0]), sequence: 2, sentAtMs: 1_100 });
       await flushWaterfallPaint();
       const fallingStepY = 100 * (1 - Math.sqrt(Math.exp(-100 / 400)));
-      expect(painted.lineTo.mock.calls.some(([x, y]) => x > 5 && x < 190 && Math.abs(y - fallingStepY) < 1e-5)).toBe(true);
-      painted.lineTo.mockClear(); painted.moveTo.mockClear();
+      expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && Math.abs(y - fallingStepY) < 1e-5)).toBe(true);
+      // The peak of frame 1 is still held when the width changes.
+      expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
+      const widened = paints.length;
+      clock += 40;
       emitFrame({ pixels: new Uint8Array([0, 0, 0, 0]), sequence: 3, sentAtMs: 1_200 });
       await flushWaterfallPaint();
-      const last = spectrumRendererHarness.render.mock.calls.at(-1)!;
+      const before = paints[widened - 1]!, first = paints[widened]!;
+      expect(first.pixels).toHaveLength(4);
+      // The oracle starts from the static layers the panel's renderer held, so
+      // both redraw them for this paint, or neither does.
       recordCanvasLayers(fresh as unknown as CanvasRenderingContext2D);
-      expected.render(fresh as unknown as CanvasRenderingContext2D, last[1], last[2], last[3], last[4]);
-      expect(painted.lineTo.mock.calls).toEqual(fresh.lineTo.mock.calls);
-      expect(painted.moveTo.mock.calls).toEqual(fresh.moveTo.mock.calls);
+      expected.render(fresh as unknown as CanvasRenderingContext2D, first.pixels, first.width, first.height, before.options);
+      fresh.lineTo.mockClear(); fresh.moveTo.mockClear();
+      expected.render(fresh as unknown as CanvasRenderingContext2D, first.pixels, first.width, first.height, first.options);
+      expect(first.lineTo).toEqual(fresh.lineTo.mock.calls);
+      expect(first.moveTo).toEqual(fresh.moveTo.mock.calls);
     } finally {
+      nowSpy.mockRestore();
       spectrumRendererHarness.render.mockImplementation(original);
       globalThis.ResizeObserver = previousObserver;
     }

@@ -404,8 +404,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # Watchdog timing (used by _watchdog_loop)
     WATCHDOG_CHECK_INTERVAL = 0.5
-    # True while ``connect`` runs on the radio's reconnect task (MOR-6378).
-    _reconnect_connect_running = False
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
     # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
@@ -809,7 +807,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # attempts is the radio's own keepalive window, and the lifecycle
             # already RELEASES the (partial) session before each retry, so no
             # client-side cooldown sleep is needed here.  The within-attempt
-            # conninfo retry pacing for reconnects and not-ready sessions
+            # conninfo retry pacing for a session that is not ready
             # still lives in ``_connect_once`` (``_STATUS_RETRY_PAUSE``).  The
             # longer-lived Pro service constructs the lifecycle with the
             # default 10/30 s cooldowns.
@@ -827,9 +825,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # at or after first-busy plus the live-holder threshold proves
             # a LIVE session holds the radio (part 1b), which stops with
             # the honest busy error.
-            # Later connects keep the immediate attempts above; their
-            # status-stage busy path stays in ``_connect_once`` — only the
-            # automatic reconnect paces it in the lifecycle (MOR-6378).
+            # A user's later connect reports a busy radio at once; the
+            # automatic reconnect waits the busy cooldown (MOR-6378).
             first_connect_busy_cooldown_s=(ControlPhaseRuntime._STATUS_REJECT_COOLDOWN),
             first_connect_busy_budget_s=(
                 ControlPhaseRuntime.STARTUP_BUSY_HOLD_BUDGET_S
@@ -969,7 +966,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         Read-only for consumers: wait on it or probe ``is_set()``, never
         set or clear it. The session lifecycle sets it when the first
-        connect enters one of these cooldowns, and when an automatic
+        connect enters one of these cooldowns or retries an unanswered
+        discovery (no cooldown, so no retry countdown), and when an automatic
         reconnect waits out a busy refusal (MOR-6378), and clears it on
         CONNECTED/DISCONNECTED; a user Connect's busy retries never set it.
         Lets start-up serve not-ready while the same connect keeps running.
@@ -1018,6 +1016,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     @property
     def radio_ready(self) -> bool:
         """Whether CI-V stream is healthy enough for client operations."""
+        return self._civ_link_ready and self._civ_runtime.reply_health.responding
+
+    @property
+    def _civ_link_ready(self) -> bool:
+        """The CI-V stream delivers, whatever the radio answers.
+
+        A radio switched off by its button refuses every request over a
+        working link (MOR-5777): not ready, but a reconnect has recovered it.
+        """
         if not self.connected:
             return False
         if self._civ_recovering or not self._civ_stream_ready:
@@ -1028,7 +1035,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         last = getattr(self, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)):
             return False
+        if not self._civ_runtime.reply_health.link_alive:
+            return False
         return (time.monotonic() - float(last)) <= self._civ_ready_idle_timeout
+
+    @property
+    def radio_refusing(self) -> bool:
+        """The link is open and the radio refuses every request (MOR-5777)."""
+        return self._civ_runtime.reply_health.refusing
 
     #: MOR-3845: liveness source label for the ``connection.liveness`` web
     #: field — this backend family talks to the radio directly.
@@ -1623,8 +1637,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ):
             # MOR-6378: the reconnect task's busy wait owns the link's only
             # login loop; the attempt's release left conn_state
-            # DISCONNECTED. Read RECONNECTING through the wait so the web
-            # guard refuses a user Connect.
+            # DISCONNECTED. Read RECONNECTING through the wait, so a user
+            # Connect joins it.
             self._conn_state = RadioConnectionState.RECONNECTING
 
     def set_state_change_callback(
@@ -1680,6 +1694,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if password is not None:
             self._password = password
 
+    def wake_recovery(self) -> bool:
+        """Make a running automatic recovery try again now (MOR-6378).
+
+        Returns whether one is running: the data-path recovery or the
+        reconnect task. ``False`` means a :meth:`connect` would log in.
+        """
+        if self.connected:
+            return False
+        reconnect = self._reconnect_task
+        if not self._session_lifecycle.recovery_in_flight() and (
+            reconnect is None or reconnect.done()
+        ):
+            return False
+        self._session_lifecycle.wake_recovery()
+        return True
+
     async def connect(self) -> None:
         """Open connection to the radio and authenticate.
 
@@ -1697,11 +1727,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         this connect just built, and it must not delay the state fetch every
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
+
+        While an automatic recovery runs this only wakes it (see
+        :meth:`wake_recovery`) and returns; ``connected`` follows when the
+        recovery succeeds.
         """
-        if self._reconnect_connect_running:
-            # MOR-6378: the reconnect task holds the lock below for as long
-            # as the radio stays busy; answer now instead of waiting on it.
-            raise ConnectionError("backend is already managing radio recovery")
+        on_reconnect_task = asyncio.current_task() is self._reconnect_task
+        if not on_reconnect_task and self.wake_recovery():
+            # MOR-6378: a recovery is running; no second login beside it. It
+            # holds the lock below for as long as the radio stays busy.
+            return
         async with self._connect_lock:
             if self.connected:
                 return
@@ -1719,24 +1754,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # A connect running on the reconnect task is automatic recovery
             # after our own link died (MOR-6378): the lifecycle paces its
             # busy refusals and never gives up. Cleared below whatever happens.
-            reconnect_task = getattr(self, "_reconnect_task", None)
-            self._reconnect_connect_running = (
-                reconnect_task is not None and asyncio.current_task() is reconnect_task
-            )
-            self._session_lifecycle._reconnect_loop_caller = (
-                self._reconnect_connect_running
-            )
+            self._session_lifecycle._reconnect_loop_caller = on_reconnect_task
             # MOR-6437: the owner stopped this radio before, so this connect
             # is one login on request, not the start of another busy wait.
             self._session_lifecycle._after_owner_stop = (
-                owner_stop_epoch > 0 and not self._reconnect_connect_running
+                owner_stop_epoch > 0 and not on_reconnect_task
             )
             try:
                 await self._session_lifecycle.connect()
             finally:
                 self._session_lifecycle._reconnect_loop_caller = False
                 self._session_lifecycle._after_owner_stop = False
-                self._reconnect_connect_running = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop
@@ -5748,13 +5776,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_antenna_1(self, enabled: bool) -> None:
+    async def set_antenna_1(self, on: bool) -> None:
         """Select ANT1 (0x12 0x00 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_1(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_1(on, to_addr=self._radio_addr)
         )
 
     async def get_antenna_2(self) -> bool:
@@ -5766,13 +5794,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_antenna_2(self, enabled: bool) -> None:
+    async def set_antenna_2(self, on: bool) -> None:
         """Select ANT2 (0x12 0x01 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_2(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_2(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant1(self) -> bool:
@@ -5787,10 +5815,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_rx_antenna_ant1(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant1(self, on: bool) -> None:
         """Set RX ANT state for ANT1 (0x12 0x00 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant1(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant1(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant2(self) -> bool:
@@ -5805,10 +5833,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_rx_antenna_ant2(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant2(self, on: bool) -> None:
         """Set RX ANT state for ANT2 (0x12 0x01 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant2(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant2(on, to_addr=self._radio_addr)
         )
 
     # commands/config.py, migrated onto the bound command map (MOR-2006
@@ -5969,10 +5997,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             prefix=prefix,
         )
 
-    async def set_civ_output_ant(self, enabled: bool) -> None:
+    async def set_civ_output_ant(self, on: bool) -> None:
         """Set CI-V output (ANT) status."""
         await self._send_fire_and_forget(
-            self._commands.set_civ_output_ant(enabled, to_addr=self._radio_addr)
+            self._commands.set_civ_output_ant(on, to_addr=self._radio_addr)
         )
 
     async def get_system_date(self) -> tuple[int, int, int]:
