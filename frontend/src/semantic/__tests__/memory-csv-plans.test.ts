@@ -6,6 +6,7 @@ import { csvChannels, csvFileName, planCsvExport } from '../memory-csv-export';
 import {
   applyCsvImport,
   assignNumbers,
+  csvModeQuestions,
   defaultChoice,
   occupiedNumbers,
   planCsvImport,
@@ -178,6 +179,33 @@ describe('CSV import plan', () => {
     expect(run(rows).status).toBe('not-saved');
     expect(run(rows, undefined, 'FM').status).toBe('saved');
     expect(loadMemoryChannels().get(1)).toEqual({ freq: 145_500_000, mode: 'FM', name: '145.500 000' });
+  });
+
+  it('uses the RigPlane mode on a radio that has it, and the Mode cell on one that does not', () => {
+    const text = 'Location,Frequency,Mode,RigPlane mode\n1,145.5,USB,DATA-U';
+    const withMode = planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), ['USB', 'DATA-U', 'FM']);
+    expect(withMode.rows[0]?.mode).toBe('DATA-U');
+    const noRadio = planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), []);
+    expect(noRadio.rows[0]?.mode).toBe('DATA-U');
+    const withoutMode = planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), ['USB', 'FM']);
+    expect(withoutMode.rows[0]?.mode).toBe('USB');
+  });
+
+  it('asks nothing and imports on a radio without the real mode', () => {
+    const text = 'Location,Frequency,Mode,RigPlane mode\n1,145.5,USB,DATA-U';
+    const modes = ['USB', 'FM'];
+    const rows = planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), modes);
+    expect(csvModeQuestions(rows, modes)).toEqual([]);
+    expect(run(rows)).toMatchObject({ status: 'saved', count: 1 });
+    expect(loadMemoryChannels().get(1)?.mode).toBe('USB');
+  });
+
+  it('falls back to the Mode cell when the RigPlane mode cell is garbage', () => {
+    const text = `Location,Frequency,Mode,RigPlane mode\n1,145.5,USB,${'x'.repeat(65)}`;
+    const modes = ['USB', 'DATA-U', 'FM'];
+    const rows = planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), modes);
+    expect(rows.rows[0]?.mode).toBe('USB');
+    expect(csvModeQuestions(rows, modes)).toEqual([]);
   });
 
   it('says so when the browser does not keep the list', () => {

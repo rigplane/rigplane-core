@@ -230,7 +230,7 @@ describe('CSV export dialog', () => {
     render('export', { shown: [row(1, 'DATA-U'), row(2, 'DATA-U'), row(3, 'CW-L'), row(4, 'USB')] });
     expect([...(at('mc-export-losses')?.querySelectorAll('li') ?? [])].map((item) => item.textContent)).toEqual([
       'Channels written with the nearest mode for other programs. Reading this file back restores '
-      + 'the real mode (USB instead of DATA-U, CWR instead of CW-L) unless Mode was changed: 3',
+      + 'the real mode (USB instead of DATA-U, CWR instead of CW-L) on a radio that has it, unless Mode was changed: 3',
     ]);
   });
 

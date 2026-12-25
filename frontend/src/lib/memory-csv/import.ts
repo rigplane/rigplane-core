@@ -28,6 +28,7 @@ import {
   type MemoryCsvDelimiter,
 } from './table';
 import {
+  isRigplaneModeCellValid,
   MEMORY_CSV_COLUMNS,
   MEMORY_CSV_FIELD_COLUMNS,
   RIGPLANE_MODE_COLUMN,
@@ -91,6 +92,12 @@ interface RowAccess {
    * Its cells never fail a row and never surface as dropped values.
    */
   rigplaneAt: number;
+  /**
+   * Whether the extra column may name the real mode: only for an
+   * automatically recognised layout. Columns mapped by hand never read it,
+   * so a `RigPlane mode` column left at `not-used` cannot override `Mode`.
+   */
+  rigplaneAuto: boolean;
   /** The file's own column name for every channel field it carries. */
   fieldColumns: Partial<Record<MemoryCsvField, string>>;
   cell: (cells: string[], field: MemoryCsvField) => string;
@@ -121,6 +128,7 @@ function ruleAccess(headers: string[]): RowAccess {
   });
   return {
     rigplaneAt,
+    rigplaneAuto: true,
     fieldColumns: Object.fromEntries([...fieldIndex].map(([field, at]) => [field, headers[at]])),
     cell: (cells, field) => {
       const at = fieldIndex.get(field);
@@ -167,6 +175,7 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
   const empty: RowAccess['raw'] = () => '';
   return {
     rigplaneAt,
+    rigplaneAuto: false,
     fieldColumns: Object.fromEntries([...byField].map(([field, at]) => [field, label(at)])),
     cell: (cells, field) => {
       const at = byField.get(field);
@@ -222,6 +231,7 @@ function parseRow(
     channel: null,
     error,
     notes,
+    rigplaneMode: null,
   });
 
   // Our extra column never blocks a row: a bad cell there is ignored below.
@@ -452,20 +462,23 @@ function parseRow(
   }
   if (rawMode !== '') channel.mode = parseCsvMode(rawMode);
 
-  // Our own extra column (MOR-6530): the real mode, used only when the Mode
-  // cell still holds the spelling it exports to. Somebody who edited Mode
-  // elsewhere wins over a stale extra column; a bad cell is ignored, never
-  // a failure.
-  const rigplaneRaw = access.rigplaneAt === -1 ? '' : (cells[access.rigplaneAt] ?? '').trim();
-  if (rigplaneRaw !== '') {
-    const candidate = unguardFormulaCell(rigplaneRaw);
-    if (
-      candidate !== ''
-      && candidate.length <= MAX_MEMORY_CSV_NAME_LENGTH
-      && !hasControlChars(candidate)
-      && exportedCsvMode(candidate).text.toUpperCase() === unguardFormulaCell(access.cell(cells, 'mode').trim()).toUpperCase()
-    ) {
-      channel.mode = candidate;
+  // Our own extra column (MOR-6530): the real mode, carried beside the Mode
+  // cell and used only when the Mode cell still holds the spelling it
+  // exports to. Somebody who edited Mode elsewhere wins over a stale extra
+  // column; a bad cell is ignored, never a failure. Columns mapped by hand
+  // never read it. The planner picks it only for a radio that has it.
+  let rigplaneMode: string | null = null;
+  if (access.rigplaneAuto && access.rigplaneAt !== -1) {
+    const rigplaneRaw = (cells[access.rigplaneAt] ?? '').trim();
+    if (rigplaneRaw !== '') {
+      const candidate = unguardFormulaCell(rigplaneRaw);
+      if (
+        isRigplaneModeCellValid(candidate)
+        && exportedCsvMode(candidate).text.toUpperCase()
+          === unguardFormulaCell(access.cell(cells, 'mode').trim()).toUpperCase()
+      ) {
+        rigplaneMode = candidate;
+      }
     }
   }
 
@@ -487,7 +500,7 @@ function parseRow(
     });
   }
 
-  return { row: line, ok: true, channel, error: null, notes };
+  return { row: line, ok: true, channel, error: null, notes, rigplaneMode };
 }
 
 export function importMemoryCsv(

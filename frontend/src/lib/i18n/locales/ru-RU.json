@@ -547,7 +547,7 @@
   "core.memory.csv.loss.data": "Отметка цифрового режима: {count}",
   "core.memory.csv.loss.failed": "Каналов пропущено, частота или тон неверны: {count}",
   "core.memory.csv.loss.filter": "Фильтр: {count}",
-  "core.memory.csv.loss.mode": "Каналы записаны с ближайшим режимом, его видят другие программы. При обратном чтении настоящий режим вернётся ({pairs}), если Mode не меняли: {count}",
+  "core.memory.csv.loss.mode": "Каналы записаны с ближайшим режимом, его видят другие программы. На радио, где настоящий режим есть, он вернётся при обратном чтении ({pairs}), если Mode не меняли: {count}",
   "core.memory.csv.loss.name": "Имена изменены, чтобы таблица не приняла их за формулу: {count}",
   "core.memory.csv.loss.renumbered": "Каналы получат новые номера, прежние записаны в Comment: {count}",
   "core.memory.csv.loss.shiftUnknown": "Каналы с неизвестным сдвигом, пометка есть в Comment: {count}",

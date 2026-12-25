@@ -12,7 +12,7 @@ search apply. The window names everything the file cannot carry before you save.
 | Column | From the channel |
 |--------|------------------|
 | `Location` | Channel number |
-| `Name` | Name; a name that starts with `'`, `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula; reading the file back removes it |
+| `Name` | Name; a name that starts with `=`, `+`, `-` or `@`, even after leading apostrophes, gets a leading `'`, so a spreadsheet does not run it as a formula; reading the file back removes it. A leading `'` before anything else stays as it is |
 | `Frequency` | Receive frequency, MHz |
 | `Duplex` | Blank, `+`, `-` or `split` |
 | `Offset` | Shift in MHz; with `split`, the transmit frequency itself |
@@ -33,9 +33,10 @@ while `Tone` is blank. Import reads files with or without these columns.
 
 - The filter, the data mode mark, and the transmit mode and tone of a split
   channel have no column.
-- Reading the file back restores the real mode as long as the `Mode` cell was
-  not changed: a `DATA-U` channel written as `USB` comes back as `DATA-U`. The
-  window says so before you save.
+- Reading the file back restores the real mode on a radio that has it, as long
+  as the `Mode` cell was not changed: a `DATA-U` channel written as `USB`
+  comes back as `DATA-U` where the radio has `DATA-U`, otherwise the written
+  mode is used. The window says so before you save.
 - When two groups hold the same channel number, the channels are numbered from 1.
 - The FTX-1 does not report the shift size or the tone frequency of a channel.
   CHIRP would fill a missing value with its own default, so `Duplex` and `Tone`

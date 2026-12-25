@@ -1,4 +1,5 @@
-import type { MemoryCsvColumnTarget, MemoryCsvField } from './types';
+import { hasControlChars } from './table';
+import { MAX_MEMORY_CSV_NAME_LENGTH, type MemoryCsvColumnTarget, type MemoryCsvField } from './types';
 
 /**
  * The generic CSV header a running CHIRP program writes (MOR-3647): the
@@ -168,6 +169,15 @@ const NEAREST_CSV_MODE: ReadonlyMap<string, string> = new Map([
  * recognises it by name and it never takes a channel field.
  */
 export const RIGPLANE_MODE_COLUMN = 'RigPlane mode';
+
+/**
+ * Whether a `RigPlane mode` cell may be used (MOR-6530): non-blank, within
+ * the name length, and free of control characters. Export and import share
+ * this check, so export never writes a value that import silently ignores.
+ */
+export function isRigplaneModeCellValid(cell: string): boolean {
+  return cell !== '' && cell.length <= MAX_MEMORY_CSV_NAME_LENGTH && !hasControlChars(cell);
+}
 
 /** The Mode cell of an export: always a spelling CHIRP opens; FM when nothing is nearer. */
 export function exportedCsvMode(mode: string): { text: string; known: boolean } {

@@ -144,30 +144,30 @@ export function stripControlChars(text: string): { text: string; changed: boolea
 
 /**
  * Make a text cell inert for spreadsheet formula evaluation: prefix a single
- * quote when it starts with `=`, `+`, `-` or `@`, and double its own leading
- * apostrophe (MOR-6558) so a name such as `'@Home` still reads back with it.
+ * quote when it starts with `=`, `+`, `-` or `@`, even after its own leading
+ * apostrophes (MOR-6558) so a name such as `'@Home` still reads back with it.
  * A leading apostrophe already marks the cell as text, so the file stays safe
- * for spreadsheets either way. On export the Name, Comment and extra RigPlane
- * mode cells go through the guard; on import the Name, Mode and extra RigPlane
- * mode cells go through the undo. CHIRP's own `+`/`-` duplex values never do.
+ * for spreadsheets either way. A leading apostrophe before anything else is a
+ * third-party literal and is left alone, as is a doubled one. On export the
+ * Name, Comment and extra RigPlane mode cells go through the guard; on import
+ * the Name, Mode and extra RigPlane mode cells go through the undo. CHIRP's
+ * own `+`/`-` duplex values never do.
  */
 export function guardFormulaCell(text: string): { text: string; changed: boolean } {
-  if (text.startsWith("'")) return { text: `'${text}`, changed: true };
-  if (/^[=+\-@]/.test(text)) return { text: `'${text}`, changed: true };
+  if (/^'*[=+\-@]/.test(text)) return { text: `'${text}`, changed: true };
   return { text, changed: false };
 }
 
 /**
- * Undo {@link guardFormulaCell}, so our own export reads back unchanged: a
- * doubled leading apostrophe loses one; a single one before `=`, `+`, `-`
- * or `@` is our escaping. A single apostrophe before anything else is a
- * third-party literal and stays: we never write that shape. A lone
- * apostrophe before `=`, `+`, `-` or `@` is ambiguous (our escaping or a
- * third-party literal) and still reads as our escaping.
+ * Undo {@link guardFormulaCell}, so our own export reads back unchanged: one
+ * apostrophe is removed only from one-or-more apostrophes before `=`, `+`,
+ * `-` or `@`. A third-party literal such as `'Home` or `''Home` stays as it
+ * is: we never write that shape. A lone apostrophe before `=`, `+`, `-` or
+ * `@` is ambiguous (our escaping or a third-party literal) and still reads as
+ * our escaping.
  */
 export function unguardFormulaCell(text: string): string {
-  if (text.startsWith("''")) return text.slice(1);
-  return /^'[=+\-@]/.test(text) ? text.slice(1) : text;
+  return /^'+[=+\-@]/.test(text) ? text.slice(1) : text;
 }
 
 export type DecimalParse =

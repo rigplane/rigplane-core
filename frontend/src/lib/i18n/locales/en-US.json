@@ -547,7 +547,7 @@
   "core.memory.csv.loss.data": "Data mode mark: {count}",
   "core.memory.csv.loss.failed": "Channels left out, no valid frequency or tone: {count}",
   "core.memory.csv.loss.filter": "Filter: {count}",
-  "core.memory.csv.loss.mode": "Channels written with the nearest mode for other programs. Reading this file back restores the real mode ({pairs}) unless Mode was changed: {count}",
+  "core.memory.csv.loss.mode": "Channels written with the nearest mode for other programs. Reading this file back restores the real mode ({pairs}) on a radio that has it, unless Mode was changed: {count}",
   "core.memory.csv.loss.name": "Names changed to be safe in a spreadsheet: {count}",
   "core.memory.csv.loss.renumbered": "Channels get new numbers, the radio's own are in Comment: {count}",
   "core.memory.csv.loss.shiftUnknown": "Channels with an unknown shift, a note is in Comment: {count}",
