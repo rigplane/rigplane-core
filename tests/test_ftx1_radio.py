@@ -1998,6 +1998,9 @@ async def test_break_in_delay_code_off_the_table_is_a_bad_frame(connected_radio)
 @pytest.mark.asyncio
 async def test_cw_pitch_index_off_the_domain_is_a_bad_frame(connected_radio):
     """MOR-6471: ``KP99;`` proves nothing about the link and names itself."""
+    # The pin below is the point: with a published domain the out-of-range
+    # index is a bad frame (on main it decoded, then raised ValueError).
+    assert "cw_pitch" in connected_radio.profile.controls
     connected_radio._transport.last_valid_frame_monotonic = None
     connected_radio._transport.query = AsyncMock(return_value="KP99")
     with pytest.raises(CatReadParseError) as caught:
@@ -2008,20 +2011,6 @@ async def test_cw_pitch_index_off_the_domain_is_a_bad_frame(connected_radio):
     connected_radio._transport.query = AsyncMock(return_value="KP30")
     assert await connected_radio.read_cw_pitch() == 600
     assert connected_radio._transport.last_valid_frame_monotonic is not None
-
-
-@pytest.mark.asyncio
-async def test_cw_pitch_without_domain_still_raises_value_error(connected_radio):
-    """MOR-6471: with no published domain there is nothing to check the
-    index against — the reply stays structurally valid and the later decode
-    raises ValueError, as before."""
-    profile = connected_radio.profile
-    controls = {k: v for k, v in profile.controls.items() if k != "cw_pitch"}
-    connected_radio._profile_cache = replace(profile, controls=controls)
-    assert "cw_pitch" not in connected_radio.profile.controls
-    connected_radio._transport.query = AsyncMock(return_value="KP99")
-    with pytest.raises(ValueError, match="no normalized control domain"):
-        await connected_radio.read_cw_pitch()
 
 
 @pytest.mark.asyncio

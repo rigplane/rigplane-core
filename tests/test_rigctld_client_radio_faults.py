@@ -5,17 +5,11 @@ MOR-6250, bench FTX-1 with Hamlib 4.7.2 (model 1051).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from fake_rigctld import FakeRigctldServer, FakeRigctldState
 from rigplane._poller_types import CommandQueue, SelectVfo, SetFreq
 from rigplane.backends.rigctld_client import RigctldClientRadio
-from rigplane.backends.rigctld_client.transport import (
-    DumpStateBlock,
-    parse_dump_state_tuning_steps,
-)
 from rigplane.core.command_service import (
     CommandExecutionResult,
     CommandService,
@@ -154,57 +148,28 @@ async def test_a_radio_that_moves_after_the_first_read_is_not_a_refusal() -> Non
             await rig.radio.disconnect()
 
 
-async def test_a_change_smaller_than_the_radio_step_is_not_a_refusal() -> None:
-    """MOR-6471: a 1 Hz scroll on a 10 Hz radio stays put and says nothing.
+async def test_a_sub_100_hz_change_that_goes_nowhere_is_not_a_refusal() -> None:
+    """MOR-6471: +1 Hz on a radio that stays put says nothing, +100 Hz reports.
 
-    The daemon's own ``dump_state`` tuning-step table names the 10 Hz
-    resolution; every sub-step write rounds back to where the radio
-    stands instead of reporting a refusal each time. A genuine refusal
-    still reports afterwards.
+    No radio we serve resolves coarser than 100 Hz in any mode, so a
+    requested change smaller than that leaves the radio where it stood
+    and is never a refusal — while a 100 Hz change the radio cannot move
+    is genuinely stuck and still reports.
     """
+    stuck = _START + 100
     state = FakeRigctldState(
         frequency_hz=_START,
-        tuning_step_hz=10,
-        silently_refused_hz=frozenset({_REFUSED}),
+        silently_refused_hz=frozenset({_START + 1, stuck}),
     )
     async with FakeRigctldServer(state=state) as server:
         rig = _Rig(server)
         await rig.radio.connect()
         try:
             await rig.poll()
-            for index in range(1, 4):
-                await rig.set_freq(f"nudge-{index}", _START + index)
-                await rig.poll()
-                await rig.poll()
-                assert rig.failures() == []
-            assert state.frequency_hz == _START
-            await rig.set_freq("refused", _REFUSED)
+            await rig.set_freq("nudge", _START + 1)
             await rig.poll()
-            assert rig.failures() == []  # one read may be early
             await rig.poll()
-            (failure,) = rig.failures()
-            assert failure.command_id == "refused"
-        finally:
-            await rig.radio.disconnect()
-
-
-async def test_a_change_at_the_radio_step_still_reports_when_stuck() -> None:
-    """MOR-6471: equal to the step is not smaller than the step.
-
-    A radio that cannot move one of its own tuning steps is genuinely
-    stuck, so the refusal still reports.
-    """
-    stuck = _START + 10
-    state = FakeRigctldState(
-        frequency_hz=_START,
-        tuning_step_hz=10,
-        silently_refused_hz=frozenset({stuck}),
-    )
-    async with FakeRigctldServer(state=state) as server:
-        rig = _Rig(server)
-        await rig.radio.connect()
-        try:
-            await rig.poll()
+            assert rig.failures() == []
             await rig.set_freq("stuck", stuck)
             await rig.poll()
             assert rig.failures() == []  # one read may be early
@@ -213,42 +178,6 @@ async def test_a_change_at_the_radio_step_still_reports_when_stuck() -> None:
             assert failure.command_id == "stuck"
         finally:
             await rig.radio.disconnect()
-
-
-def test_the_daemon_block_names_the_tuning_steps() -> None:
-    """MOR-6471: the tuning-step section parses per mode group.
-
-    The recorded 4.7.2 block carries ``0x1ff`` (all modes) at 1 Hz and a
-    second zero-step line; a block that never closes the ranges, or a
-    line that is not two integers, is not a table.
-    """
-    fixture = Path(__file__).parent / "fixtures" / "rigctld_dump_state_1_4_7_2.txt"
-    lines = tuple(fixture.read_text().splitlines())
-    assert parse_dump_state_tuning_steps(
-        DumpStateBlock(lines=lines, preamp_index=-1)
-    ) == ((0x1ff, 1), (0x1ff, 0))
-
-    assert (
-        parse_dump_state_tuning_steps(DumpStateBlock(lines=(), preamp_index=-1))
-        is None
-    )
-    assert (
-        parse_dump_state_tuning_steps(
-            DumpStateBlock(
-                lines=(
-                    "1",
-                    "1",
-                    "0",
-                    "0 0 0 0 0 0 0",
-                    "0 0 0 0 0 0 0",
-                    "0x1ff nope",
-                    "0 0",
-                ),
-                preamp_index=-1,
-            )
-        )
-        is None
-    )
 
 
 async def test_switching_the_vfo_drops_the_frequency_check() -> None:

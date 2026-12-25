@@ -739,4 +739,14 @@ describe('controlDisplaySteps (MOR-6305, MOR-6306)', () => {
       controlDisplaySteps(caps, 'break_in_delay'),
     );
   });
+
+  it('freezes the shared list so a caller cannot reshape it (MOR-6471)', () => {
+    const caps = {
+      capabilities: [], receivers: 1, controls: wireGoldens['FT-991A'].capabilities.controls,
+    } as unknown as Capabilities;
+    const first = controlDisplaySteps(caps, 'break_in_delay');
+    expect(first).not.toBeNull();
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(controlDisplaySteps(caps, 'break_in_delay')).toBe(first);
+  });
 });

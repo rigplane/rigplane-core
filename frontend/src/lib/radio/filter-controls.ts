@@ -535,7 +535,7 @@ export function resolveControlContract(
  *  reference re-runs the CW panel's derived values. Capabilities objects are
  *  replaced, never mutated, when the radio's declaration changes, so object
  *  identity is the cache key: a new declaration computes once. */
-const displayStepsCache = new WeakMap<object, Map<ControlDomainKey, number[] | null>>();
+const displayStepsCache = new WeakMap<object, Map<ControlDomainKey, readonly number[] | null>>();
 
 /** Every display value of a published control, smallest first, for a control
  *  whose slider runs over the positions in this list. The codes are walked by
@@ -544,13 +544,13 @@ const displayStepsCache = new WeakMap<object, Map<ControlDomainKey, number[] | n
 export function controlDisplaySteps(
   caps: Capabilities | null | undefined,
   key: ControlDomainKey,
-): number[] | null {
+): readonly number[] | null {
   if (typeof caps === 'object' && caps !== null) {
     let perCaps = displayStepsCache.get(caps);
     if (perCaps?.has(key)) return perCaps.get(key) ?? null;
     const steps = computeControlDisplaySteps(caps, key);
     if (perCaps === undefined) {
-      perCaps = new Map<ControlDomainKey, number[] | null>();
+      perCaps = new Map<ControlDomainKey, readonly number[] | null>();
       displayStepsCache.set(caps, perCaps);
     }
     perCaps.set(key, steps);
@@ -562,7 +562,7 @@ export function controlDisplaySteps(
 function computeControlDisplaySteps(
   caps: Capabilities | null | undefined,
   key: ControlDomainKey,
-): number[] | null {
+): readonly number[] | null {
   const { displayDomain: domain, rawStep, ...contract } = resolveControlContract(caps, key);
   if (!domain || rawStep === null) return null;
   const atMin = contract.displayToRaw(domain.min);
@@ -574,7 +574,10 @@ function computeControlDisplaySteps(
     if (value === null) return null;
     steps.push(value);
   }
-  return atMin <= atMax ? steps : steps.reverse();
+  // MOR-6471: the cached list is shared by reference, so it is frozen —
+  // a caller cannot reshape what every later reader of the same
+  // capabilities object sees.
+  return Object.freeze(atMin <= atMax ? steps : steps.reverse());
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */
