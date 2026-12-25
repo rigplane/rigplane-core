@@ -573,10 +573,11 @@ describe('the More panel ([MORE ▾])', () => {
   it.each([
     ['a descendant', 'scope-more-radio-held'],
     ['the panel itself', 'scope-more-panel'],
-  ])('stays open when %s scrolls', (_scrollTarget, testId) => {
+  ])('stays open when %s scrolls', async (_scrollTarget, testId) => {
     const r = render(base());
     try {
       r.openMore();
+      await nextFrame();
       r.el(testId)!.dispatchEvent(new Event('scroll'));
       flushSync();
       expect(r.el('scope-more-panel')).not.toBeNull();
@@ -592,6 +593,19 @@ describe('the More panel ([MORE ▾])', () => {
       document.body.dispatchEvent(new Event('scroll'));
       flushSync();
       expect(r.el('scope-more-panel')).not.toBeNull();
+    } finally {
+      r.dispose();
+    }
+  });
+
+  it('adds no scroll listener when closed within its first frame (MOR-6564)', async () => {
+    const add = vi.spyOn(window, 'addEventListener');
+    const r = render(base());
+    try {
+      r.openMore();
+      pressEscape();
+      await nextFrame();
+      expect(add.mock.calls.filter(([type]) => type === 'scroll')).toHaveLength(0);
     } finally {
       r.dispose();
     }
