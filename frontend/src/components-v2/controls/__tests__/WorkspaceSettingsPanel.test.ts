@@ -70,7 +70,7 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
   it('MOR-6159: every layout option carries the getLayoutOptions() label for its value', () => {
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
-    const labels = new Map(getLayoutOptions().map((option) => [option.value, option.label]));
+    const labels = new Map<string, string>(getLayoutOptions().map((option) => [option.value, option.label]));
     expect(sel.options.length).toBeGreaterThan(0);
     for (const option of Array.from(sel.options)) {
       expect(option.text, `label of ${option.value}`).toBe(labels.get(option.value));
