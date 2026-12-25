@@ -42,6 +42,7 @@
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
+  import { isLiveRadioAvailable } from '$lib/stores/connection.svelte';
   import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
   import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import {
@@ -76,20 +77,21 @@
     getModeArmed, getAgcArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
+    getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
+  import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
+  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
   } from '../../presentation/workspace/resolution';
-  import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
   import { controlDisplaySteps } from '$lib/radio/filter-controls';
   import AntennaSurface from '../../semantic/AntennaSurface.svelte';
   import AntennaInstrumentHost from '../../semantic/AntennaInstrumentHost.svelte';
   import BandSurface from '../../semantic/BandSurface.svelte';
   import BandInstrumentHost from '../../semantic/BandInstrumentHost.svelte';
   import FrequencyEntryDialog from '../../semantic/FrequencyEntryDialog.svelte';
-  import type { BandControlLayout } from '../../semantic/band-instruments';
+  import { isFrequencyTunable, type BandControlLayout } from '../../semantic/band-instruments';
   import DspSurface, {
     type DspLevelField, type DspSurfacePart, type DspToggleField,
   } from '../../semantic/DspSurface.svelte';
@@ -536,7 +538,7 @@
    * `makeRxAudioHandlers` (whose `onAfLevelChange` takes 0..1 — the contract's
    * own unit, so nothing rescales on the way out either), routing from
    * `makeAudioRoutingHandlers`, and the MOD-input remedy from
-   * `makeModeHandlers().onModInputChange` — the SAME command
+   * `makeModeHandlers().onSetModInputLan` — the SAME command
    * `ModInputTxWarning`'s "Set LAN" fires, so a mismatch has one fix, not two.
    * `ModInputTxWarning` itself is untouched and stays in the rx-tx zone.
    */
@@ -554,7 +556,7 @@
   const ANTENNA_PORT_INTENT: Record<number, () => void> = {
     1: antennaIntents.onSelectAnt1, 2: antennaIntents.onSelectAnt2,
   };
-  const setModInputLan = () => semanticHandlers.mode.onModInputChange(LAN_MOD_INPUT_SOURCE);
+  const setModInputLan = () => semanticHandlers.mode.onSetModInputLan();
   /**
    * MOR-1304. `makeModeHandlers` owns mode/dataMode intents, `makeFilterHandlers`
    * the rest — the SAME v2 command vocabulary `FilterPanel` already dispatches
@@ -764,8 +766,10 @@
    * radio (or a connection whose memory layout differs) drops the book.
    */
   let memoryRadio = $state<MemoryWindowRadio | null>(null);
-  /** Effect-internal identity of the radio the book belongs to; not reactive. */
-  let memoryRadioKey: string | null = null;
+  /** The identity of the radio the book belongs to (MOR-6205): a change
+   *  drops the book above — and the window closes its pending Store/Clear
+   *  dialogs on the same change through the `radioKey` prop below. */
+  let memoryRadioKey: string | null = $state(null);
   $effect(() => {
     const caps = runtime.caps;
     // The component-level reactive session mirror (kept by the
@@ -776,20 +780,45 @@
     // the connection is lost the place stays sticky: the rows keep showing
     // but turn view-only (live: false), so a recall cannot hit a station of
     // the radio now on the wire, which the kept list no longer describes.
-    if (!caps || session.state !== 'connected') {
-      if (memoryRadio !== null && memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
+    // MOR-6203: the same shared rule the transport uses to refuse commands
+    // (`isLiveRadioAvailable`) also gates liveness — an unplugged radio
+    // (rigConnected/radioReady false) is view-only with the same notice,
+    // and the book stays to go live again on return.
+    const radioAvailable = isLiveRadioAvailable();
+    const live = session.state === 'connected' && radioAvailable;
+    // The effect both reads and writes `memoryRadio`/`memoryRadioKey` —
+    // read them untracked so the writes below never re-trigger it.
+    const prev = untrack(() => memoryRadio);
+    const prevKey = untrack(() => memoryRadioKey);
+    if (!caps) {
+      if (prev !== null && prev.live) memoryRadio = { ...prev, live: false };
+      return;
+    }
+    if (session.state !== 'connected') {
+      if (prev !== null && prev.live) memoryRadio = { ...prev, live: false };
       return;
     }
     const memory = caps.memory;
     const readable = memoryReadable;
+    // MOR-6205: the window's Store/Clear follow what the server publishes —
+    // the same `memory_write` / `memory_clear` tags the old window's verbs
+    // need — never the model name.
+    const canStore = caps.capabilities.includes('memory_write');
+    const canClear = caps.capabilities.includes('memory_clear');
     let numberSelect: MemoryWindowRadio['numberSelect'] = null;
     if (!readable && memory?.addressing === 'channel') {
       const first = Math.max(1, memory.firstChannel);
       const last = Math.min(99, memory.lastChannel);
       if (first <= last) numberSelect = { first, last };
     }
+    // MOR-6205: a channel write with no memory section at all (the IC-905:
+    // write, no read, no section) still gets the number grid — over the
+    // old window's 1-99 range, the same bare select + write it sends.
+    if (!readable && numberSelect === null && canStore) {
+      numberSelect = { first: 1, last: 99 };
+    }
     if (!readable && numberSelect === null) {
-      if (memoryRadioKey !== null) {
+      if (prevKey !== null) {
         memoryBook.reset();
         memoryRadioKey = null;
       }
@@ -809,20 +838,55 @@
       memory?.firstChannel ?? '',
       memory?.lastChannel ?? '',
     ].join('|');
-    if (key !== memoryRadioKey) {
+    if (!live) {
+      // Session connected but the radio unavailable: an unchanged radio
+      // keeps the place and the book, only marked not live. A changed
+      // radio (or no place yet) falls through to the normal path with
+      // `live: false`, so the old book is reset and nothing of the old
+      // radio stays; a radio with no memory features clears the place.
+      if (prev !== null && key === prevKey) {
+        if (prev.live) memoryRadio = { ...prev, live: false };
+        return;
+      }
+    }
+    if (key !== prevKey) {
       memoryBook.reset(); // a radio or connection change drops the book
       memoryRadioKey = key;
     }
+    // MOR-6205: the Store/Clear read-back of the chosen slot — the same
+    // single-channel read the pre-write probe makes (the server defaults a
+    // group-less read to the profile's first group). A channel-addressed
+    // radio without a list reads back exactly like a grouped one; a radio
+    // the server cannot read at all (404 "no memory listing") keeps the
+    // "sent" verdict instead (panel-commands).
+    const readSlot = async (group: number | null, channel: number) => {
+      if (key !== memoryRadioKey) return null;
+      const page = group !== null
+        ? await memoryHandlers.fetchPage({ group, start: channel, count: 1 })
+        : await memoryHandlers.fetchPage({ start: channel, count: 1 });
+      return key === memoryRadioKey ? page.entries[0] ?? null : null;
+    };
+    // MOR-6205: the Store dialog's probe of a slot the book does not know
+    // (a number-grid channel, or a group or page not read yet) — the same
+    // single read as the read-back above.
+    const probeSlot = async (group: number | null, channel: number) => readSlot(group, channel);
     memoryRadio = {
       name: caps.model,
       readable,
       numberSelect,
       book: memoryBook,
-      live: true,
+      live,
       onTune: memoryHandlers.onRecallListed,
       onTuneNumber: memoryHandlers.onRecall,
+      canStore,
+      canClear,
+      onStore: (request) => requestRadioStore(request, readSlot),
+      onProbeSlot: probeSlot,
+      onClear: (request) => requestRadioClear(request, readSlot),
     };
   });
+  // MOR-5861: the memory tag names a recalled channel from the list it came from.
+  $effect(() => publishMemoryNames(memoryBook.entries));
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
     const state = runtime.state;
@@ -838,14 +902,23 @@
    * MOR-6204: tuning the VFO to a local catalogue channel through the shipped
    * absolute VFO + mode intents (the same `tuneFrequency` every digit path
    * funnels through). The active receiver gates it, exactly like `selectBand`.
+   * MOR-6388: `localTuneBlockedReason` is that gate for the row and the send
+   * alike, so a row that would send nothing is off and says why.
    */
+  let localTuneReceiver = $derived.by(() => {
+    const active = toRadioViewModel(runtime.state, runtime.caps)?.activeReceiver;
+    return active?.status === 'known' ? active.receiver : null;
+  });
+  let localTuneBlockedReason = $derived.by(() =>
+    controlSession.state !== 'connected' || !isLiveRadioAvailable()
+      ? 'core.memory.window.tuneOffline' : getLocalTuneBlockedReason(localTuneReceiver),
+  );
   function tuneLocalChannel(frequencyHz: number, mode: string): boolean {
     if (!Number.isFinite(frequencyHz) || typeof mode !== 'string' || mode.length === 0) return false;
-    const model = toRadioViewModel(runtime.state, runtime.caps);
-    const active = model?.activeReceiver;
-    if (active?.status !== 'known') return false;
-    tuneFrequency(active.receiver, frequencyHz, 'jump');
-    vfo.onModeChange(mode, active.receiver === 'MAIN' ? 0 : 1);
+    const receiver = localTuneReceiver;
+    if (receiver === null || localTuneBlockedReason !== null) return false;
+    tuneFrequency(receiver, frequencyHz, 'jump');
+    vfo.onModeChange(mode, receiver === 'MAIN' ? 0 : 1);
     return true;
   }
   /**
@@ -1984,10 +2057,16 @@
     const model = toRadioViewModel(state, caps);
     const authority = bandFiniteAuthority(state, caps, session, model);
     const currentBand = model?.band;
+    // MOR-6382: the gap gate — the SAME `isFrequencyTunable` check the entry
+    // itself validates against, here as the second, independent mechanism
+    // (MOR-1307 §(d)): a value inside the envelope but in no declared range
+    // would otherwise reach `onDirectFrequencyChange`, which refuses it
+    // silently (returns null, sends nothing).
     if (currentBand === undefined
       || currentBand.tuneMinHz === null || currentBand.tuneMaxHz === null
       || !Number.isFinite(frequencyHz)
-      || frequencyHz < currentBand.tuneMinHz || frequencyHz > currentBand.tuneMaxHz) return;
+      || frequencyHz < currentBand.tuneMinHz || frequencyHz > currentBand.tuneMaxHz
+      || !isFrequencyTunable(frequencyHz, currentBand.tuneRanges)) return;
     const capture = frequencyEntryCapture;
     if (capture !== null) {
       if (!frequencyAuthorityMatches(capture)) return;
@@ -2124,7 +2203,7 @@
       tuner: view.radioWideIndicators?.atu,
       vox: view.txAux?.vox,
       dialLock: view.radioWideIndicators?.dialLock,
-      vfoMemory: hasTuningSource ? vfoMemoryField(runtime.state?.tuningSource) : undefined,
+      vfoMemory: hasTuningSource ? vfoMemoryField(tuningSourceView(runtime.state)?.source) : undefined,
       onToggleTuner: txAuxIntents.onAtuToggle,
       onToggleVox: txAuxIntents.onVoxToggle,
       onToggleDialLock: toggleDialLock,
@@ -2154,9 +2233,13 @@
     {#snippet children()}
       <MemoryWindow
         radio={memoryRadio}
-        local={{ onTune: tuneLocalChannel }}
+        radioActions={controlSession.state === 'connected' ? getMemoryActionState() : undefined}
+        radioKey={memoryRadioKey}
+        local={{ onTune: tuneLocalChannel, modes: runtime.caps?.modes, tuneBlockedReason: localTuneBlockedReason }}
         rx={memoryRx}
         vfo={memoryVfo}
+        lastCommandedSource={runtime.state?.lastCommandedSource}
+        memoryTag={view?.memoryTag}
         onClose={closeMemoryWindow}
       />
     {/snippet}

@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from rigplane.profiles import get_radio_profile
 from rigplane.types import AudioCodec
 
@@ -49,11 +51,12 @@ def test_direct_lan_single_data_falls_back_to_legacy_policy() -> None:
     assert rigctld_wsjtx_policy(route) == (None, None)
 
 
-def test_mk2_lan_route_selects_declared_data1_lan_input() -> None:
+@pytest.mark.parametrize("model", ["IC-7300MK2", "IC-9700"])
+def test_single_data_lan_route_selects_declared_lan_input(model: str) -> None:
     from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
     from rigplane.radio import IcomRadio
 
-    route = resolve_audio_route(IcomRadio("192.0.2.1", model="IC-7300MK2"))
+    route = resolve_audio_route(IcomRadio("192.0.2.1", model=model))
 
     assert route.data_mode_policy.value == "data1_lan"
     assert rigctld_wsjtx_policy(route) == (1, 5)
@@ -62,7 +65,7 @@ def test_mk2_lan_route_selects_declared_data1_lan_input() -> None:
 def test_single_data_lan_requires_declared_supported_lan_input() -> None:
     from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
 
-    for model in ("IC-705", "IC-9700", "IC-7300"):
+    for model in ("IC-705", "IC-7300"):
         radio = SimpleNamespace(
             backend_id="rigplane",
             profile=get_radio_profile(model),

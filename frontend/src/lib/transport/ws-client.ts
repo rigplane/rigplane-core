@@ -5,12 +5,13 @@ import { managedTxRefusalToastCode } from '../types/managed-transmit';
 import { messageFromReasonCode } from '../i18n';
 import { refusalBlockedReason, type KeyBlockedReason } from '../../semantic/rx-tx-surface';
 import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
-import { setRxSilent } from '../stores/rx-silence.svelte';
+import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
 import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
 import { setCommandNotSentSink } from '../stores/command-not-sent';
+import { isCommandFailureClaimed } from '../stores/command-failure-claim';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
 import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from './controller-client';
@@ -30,6 +31,7 @@ export interface CommandDeliveryEvent {
   originalEpoch: number;
   eventEpoch: number;
   error?: string;
+  errorCode?: string;
   cancelled?: boolean;
   /** Sanitized finite 0..1 `result.admitted_level`, only on a response-ok frame. */
   admittedLevel?: number;
@@ -74,7 +76,9 @@ type TrackedLifecycleCommand = {
 };
 
 const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
+// MOR-6378: after a long outage the next attempt must come within about 5 s
+// (plus jitter), not after up to 36 s — the cap is the whole fix.
+const BACKOFF_MAX_MS = 4_000;
 const HEARTBEAT_TIMEOUT_MS = 30_000;  // server may be idle on control WS
 const KEEPALIVE_INTERVAL_MS = 15_000; // send ping to prevent idle timeout
 const MAX_QUEUE_SIZE = 20;
@@ -456,13 +460,33 @@ export class WsChannel {
             this._emitCommandLifecycle(raw, socketEpoch);
             return;
           }
+          // Asked before the result is emitted: that drops the tracked command.
+          const failed = raw.ok === false || raw.type === 'error' || raw.status === 'error';
+          const tracked = failed && typeof raw.id === 'string'
+            ? this.trackedNonPttCommands.get(raw.id) : undefined;
+          const claimed = tracked !== undefined && tracked.eventEpoch === socketEpoch
+            && isCommandFailureClaimed({
+              name: tracked.command.name,
+              params: tracked.command.params ?? {},
+              code: typeof raw.error === 'string' ? raw.error : undefined,
+            });
           this._emitCommandResult(raw, socketEpoch);
           const refusalCode = typeof raw.code === 'string' ? raw.code : null;
-          const refusalToast = refusalCode === null ? null : managedTxRefusalToastCode(refusalCode);
+          // MOR-6430: the radio left memory mode without its earlier VFO settings.
+          const refusalToast = refusalCode !== null ? managedTxRefusalToastCode(refusalCode)
+            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored' : null;
           const refusalFields = refusalToast === null ? {} : { code: refusalToast };
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);
           if (refusalCode !== null && (raw.ok === false || raw.type === 'error' || raw.status === 'error')) {
             console.warn('[tx] Managed transmit refused:', refusalCode);
+          }
+          if (claimed) {
+            // The claiming surface shows the outcome; the raw text stays in the log.
+            console.warn(`[ws] command ${raw.id} failed (${raw.error ?? 'no code'}): ${raw.message ?? ''}`);
+            if (raw['status'] !== 'error') {
+              this.messageHandlers.forEach((h) => h(raw as unknown as WsIncoming));
+            }
+            return;
           }
           // Handle status-based error responses ({"status":"error", ...})
           if (raw['status'] === 'error') {
@@ -856,6 +880,7 @@ export class WsChannel {
     }
     const generic = this.trackedNonPttCommands.get(id);
     if (!generic || generic.eventEpoch !== eventEpoch) return;
+    const errorCode = typeof raw.error === 'string' ? raw.error : undefined;
     if (raw.type === 'ack') this._emitTracked(generic, 'ack', generic.eventEpoch);
     else if (raw.type === 'response') {
       this._emitTracked(
@@ -865,10 +890,12 @@ export class WsChannel {
         raw.ok === false ? String(raw.message ?? raw.error ?? 'Command failed') : undefined,
         raw.ok === false ? undefined : admittedLevelOf(raw),
         raw.ok === false ? undefined : admittedWidthOf(raw),
+        raw.ok === false ? errorCode : undefined,
       );
       this.trackedNonPttCommands.delete(id);
     } else if (raw.type === 'error' || raw.status === 'error') {
-      this._emitTracked(generic, 'error', generic.eventEpoch, String(raw.message ?? raw.error ?? 'Command failed'));
+      this._emitTracked(generic, 'error', generic.eventEpoch,
+        String(raw.message ?? raw.error ?? 'Command failed'), undefined, undefined, errorCode);
       this.trackedNonPttCommands.delete(id);
     }
     const lifecycle = this.trackedLifecycleCommands.get(id);
@@ -992,6 +1019,7 @@ export class WsChannel {
     error?: string,
     admittedLevel?: number,
     admittedWidth?: number,
+    errorCode?: string,
   ): void {
     if (tracked.seen.has(kind)) return;
     tracked.seen.add(kind);
@@ -1001,6 +1029,7 @@ export class WsChannel {
       originalEpoch: tracked.originalEpoch,
       eventEpoch,
       ...(error ? { error } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
       ...(admittedLevel !== undefined ? { admittedLevel } : {}),
       ...(admittedWidth !== undefined ? { admittedWidth } : {}),
     });
@@ -1084,6 +1113,8 @@ _ctrl.onStateChange((s) => {
     holdScope();
     resetRadioState();
     clearCapabilities();
+    // MOR-6056: a link-bound "restoring" must not survive the link.
+    setAudioSessionState(null);
     // MOR-1526 (F1 verifier finding): a WS drop that never gets a terminal
     // `connection_status` event (server restart; reconnect_loop hitting
     // asyncio.CancelledError on either exit path in radio_reconnect.py)
@@ -1159,6 +1190,9 @@ function resetForProviderGeneration(generation: number): void {
   _expectedProviderGeneration = generation;
   resetRadioState();
   clearCapabilities();
+  // MOR-6056: the new provider's audio session starts unreported, so a
+  // "restoring" left over from the replaced radio must not stay.
+  setAudioSessionState(null);
 }
 
 function commitCurrentState(): boolean {
@@ -1356,6 +1390,10 @@ _ctrl.onMessage((msg) => {
     if (ev.name === 'audio_session') {
       const silent = ev.data?.rxSilent;
       if (typeof silent === 'boolean') setRxSilent(silent);
+      // MOR-6056: keep the session state so the page can say audio is being
+      // restored. A payload without a usable state counts as "not restoring".
+      const sessionState = ev.data?.state;
+      setAudioSessionState(typeof sessionState === 'string' ? sessionState : null);
     }
   }
   // Companion-injected state (RC-28 tuning step, etc.)
@@ -1418,6 +1456,21 @@ const REFUSAL_NOTICE_DEBOUNCE_MS = 3_000;
 let lastRefusalNoticeAt = -Infinity;
 let lastNotSentNoticeAt = -Infinity;
 
+/**
+ * Says that `name` was refused because the radio link is down. The one owner
+ * of this notice and its debounce: `sendCommand` and a transmit start refused
+ * before it reaches `sendCommand` (MOR-6111) both report here.
+ */
+export function reportRadioLinkRefusal(name: string): void {
+  console.warn('[cmd] blocked while radio health is degraded', name);
+  const now = Date.now();
+  if (now - lastRefusalNoticeAt < REFUSAL_NOTICE_DEBOUNCE_MS) return;
+  lastRefusalNoticeAt = now;
+  _ctrl.emitLocalNotification(
+    'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
+  );
+}
+
 export function sendCommand(
   name: string,
   params: Record<string, unknown> = {},
@@ -1442,17 +1495,10 @@ export function sendCommand(
   // guard is what keeps the two policies from double-judging the same
   // command.)
   if (_ctrl.isConnected() && !isLiveRadioAvailable() && pttIntent(name, params) !== 'off') {
-    console.warn('[cmd] blocked while radio health is degraded', name);
     if (pttIntent(name, params) === null) {
       _ctrl.rejectNonPtt(commandId, 'radio health is degraded');
     }
-    const now = Date.now();
-    if (now - lastRefusalNoticeAt >= REFUSAL_NOTICE_DEBOUNCE_MS) {
-      lastRefusalNoticeAt = now;
-      _ctrl.emitLocalNotification(
-        'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
-      );
-    }
+    reportRadioLinkRefusal(name);
     return false;
   }
   return _ctrl.send({

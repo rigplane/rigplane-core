@@ -16,12 +16,27 @@ import { setRxError, setTxError } from '$lib/stores/audio.svelte';
 import { getAuthHeaders } from '$lib/auth';
 import { apiFetch } from '$lib/api/api-fetch';
 
+/**
+ * One `/api/v1/eibi/identify` entry: `eibi.py: EiBiProvider.identify`, or the
+ * FCC fallback (`_parse_fcc_pipe`), which alone sends city, state and source
+ * and sends no `on_air_for_s`.
+ */
 export interface EibiStation {
-  name?: string;
-  freq?: number;
-  language?: string;
-  target?: string;
-  [key: string]: unknown;
+  station: string;
+  freq_khz: number;
+  language_name: string;
+  country: string;
+  target: string;
+  remarks: string;
+  band: string;
+  days: string;
+  time_str: string;
+  on_air: boolean;
+  /** Seconds until the entry leaves the schedule. */
+  on_air_for_s?: number;
+  city?: string;
+  state?: string;
+  source?: string;
 }
 
 export interface EibiResult {
@@ -83,6 +98,31 @@ export class SystemController {
       body: JSON.stringify({ state: 'off' }),
     });
     if (!resp.ok) throw new Error(await resp.text());
+  }
+
+  /** Stop the server's radio connection and its retries, for every page. */
+  disconnectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/disconnect');
+  }
+
+  /** Ask the server for one radio connect; settles when that connect ends. */
+  connectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/connect');
+  }
+
+  private async _radioLinkAction(path: string): Promise<void> {
+    let reason: string;
+    try {
+      const resp = await apiFetch(path, { method: 'POST', headers: getAuthHeaders() });
+      if (resp.ok) return;
+      const body: { error?: string; message?: string } = await resp.json().catch(() => ({}));
+      // The served session state already tells every page about this one.
+      if (body.error === 'radio_session_busy') return;
+      reason = body.message ?? `HTTP ${resp.status}`;
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    emitLocalNotification('error', `Command failed: ${reason}`, 'commandExecutionFailed', { reason });
   }
 
   /** Disconnect all frontend channels: WS, audio, MediaSession. Default is

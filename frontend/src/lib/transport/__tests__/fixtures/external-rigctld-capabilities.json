@@ -1,5 +1,11 @@
 {
   "capabilities": {
+    "attValues": [
+      0,
+      6,
+      12,
+      18
+    ],
     "audio": false,
     "audioConfig": {
       "channels": 1,
@@ -30,6 +36,11 @@
     "modeFamilies": {},
     "model": "External rigctld",
     "modes": [],
+    "preValues": [
+      0,
+      1,
+      2
+    ],
     "providerGeneration": 0,
     "receivers": 1,
     "scope": false,
@@ -82,6 +93,7 @@
         "rigConnected": true,
         "session": {
           "busy": false,
+          "operatorStop": null,
           "retryInSeconds": null
         }
       },
@@ -1169,6 +1181,7 @@
       "keySpeed": null,
       "lastCommandedSource": null,
       "lastRecalledChannel": null,
+      "lastRecalledGroup": null,
       "main": {
         "activeSlot": "A",
         "afLevel": null,

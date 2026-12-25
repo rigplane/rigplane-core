@@ -107,4 +107,16 @@ describe('UiSelect', () => {
     // The native popup content is the bound option list.
     expect([...el.options].map((o) => o.value)).toEqual(['fm', 'usb', 'cw']);
   });
+
+  it('a disabled select refuses the keys that would change it but lets Tab and Esc through', () => {
+    const { target } = setup({ disabled: true });
+    const select = target.querySelector('select')!;
+    const refused = (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      select.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(['ArrowDown', 'Enter', ' '].map(refused)).toEqual([true, true, true]);
+    expect(['Tab', 'Escape'].map(refused)).toEqual([false, false]);
+  });
 });

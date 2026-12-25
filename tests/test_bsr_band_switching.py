@@ -15,7 +15,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -62,28 +62,29 @@ class TestCivExpectsResponseBSR:
     def _make_frame(self, cmd: int, sub: int | None, data: bytes) -> SimpleNamespace:
         return SimpleNamespace(command=cmd, sub=sub, data=data)
 
-    def test_bsr_read_expects_response(self) -> None:
-        """BSR read (1A 01 with 2 data bytes) should expect a response."""
+    def _runtime(self):  # type: ignore[no-untyped-def]
         from rigplane.runtime._civ_rx import CivRuntime
 
+        return CivRuntime(
+            SimpleNamespace(_profile=resolve_radio_profile(model="IC-7610"))
+        )
+
+    def test_bsr_read_expects_response(self) -> None:
+        """BSR read (1A 01 with 2 data bytes) should expect a response."""
         frame = self._make_frame(cmd=0x1A, sub=0x01, data=bytes([0x05, 0x01]))
-        assert CivRuntime._civ_expects_response(frame) is True
+        assert self._runtime()._civ_expects_response(frame) is True
 
     def test_bsr_write_does_not_expect_response(self) -> None:
         """BSR write (1A 01 with >2 data bytes = full content) → fire-and-forget."""
-        from rigplane.runtime._civ_rx import CivRuntime
-
         # Write: band(1) + register(1) + freq(5) + mode(1) + filter(1) = 9 bytes
         data = bytes([0x05, 0x01, 0x00, 0x40, 0x26, 0x14, 0x00, 0x01, 0x01])
         frame = self._make_frame(cmd=0x1A, sub=0x01, data=data)
-        assert CivRuntime._civ_expects_response(frame) is False
+        assert self._runtime()._civ_expects_response(frame) is False
 
     def test_config_read_still_works(self) -> None:
         """Existing 1A 05 (config read, 2 data bytes) still expects response."""
-        from rigplane.runtime._civ_rx import CivRuntime
-
         frame = self._make_frame(cmd=0x1A, sub=0x05, data=bytes([0x00, 0x71]))
-        assert CivRuntime._civ_expects_response(frame) is True
+        assert self._runtime()._civ_expects_response(frame) is True
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +210,31 @@ class TestSetBandBSRRecall:
 
         radio.set_freq.assert_awaited_once_with(14264000)
         radio.set_mode.assert_awaited_once_with("USB", 1)
+
+    @pytest.mark.asyncio
+    async def test_bsr_recall_with_sub_selected_writes_and_records_sub(self) -> None:
+        """MOR-6254: the band button follows the selected receiver."""
+        radio = _make_radio(model="IC-7610", active="SUB")
+        freq_bcd = b"\x00\x40\x26\x14\x00"  # 14264000 in BCD
+        radio.send_civ = AsyncMock(
+            return_value=_bsr_response_frame(0x05, 0x01, freq_bcd, 0x01, 0x01)
+        )
+        events: list[tuple[str, dict]] = []
+        poller = _make_poller(radio, events=events, model="IC-7610")
+
+        await poller._execute(SetBand(band=5, receiver=1))  # noqa: SLF001
+
+        assert radio.set_freq.await_args_list == [call(14264000, receiver=1)]
+        assert radio.set_mode.await_args_list == [call("USB", 1, receiver=1)]
+        assert [(n, d["receiver"]) for n, d in events] == [
+            ("freq_changed", 1),
+            ("mode_changed", 1),
+        ]
+        snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        assert snapshot.field("receiver.1.active.freq_mode.freq_hz").value == 14264000
+        assert [
+            f for f in snapshot.fields if str(f.path).startswith("receiver.0.")
+        ] == []
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
@@ -834,14 +860,15 @@ class TestSetBandProductionComposition:
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
-        ("model", "band", "expected_hz", "expected_mode"),
+        ("model", "band", "expected_hz", "expected_mode", "receiver"),
         [
-            ("IC-705", 0x0A, 50_125_000, "USB"),  # 6 m
-            ("IC-705", 0x0D, 146_520_000, "FM"),  # 2 m
-            ("IC-705", 0x0E, 446_000_000, "FM"),  # 70 cm
-            ("IC-9700", 0x01, 146_520_000, "FM"),  # 2 m
-            ("IC-9700", 0x02, 446_000_000, "FM"),  # 70 cm
-            ("IC-9700", 0x03, 1_294_500_000, "FM"),  # 23 cm
+            ("IC-705", 0x0A, 50_125_000, "USB", 0),  # 6 m
+            ("IC-705", 0x0D, 146_520_000, "FM", 0),  # 2 m
+            ("IC-705", 0x0E, 446_000_000, "FM", 0),  # 70 cm
+            ("IC-9700", 0x01, 146_520_000, "FM", 0),  # 2 m
+            ("IC-9700", 0x02, 446_000_000, "FM", 0),  # 70 cm
+            ("IC-9700", 0x03, 1_294_500_000, "FM", 0),  # 23 cm
+            ("IC-9700", 0x02, 446_000_000, "FM", 1),
         ],
     )
     async def test_icom_bsr_miss_fallback_reaches_wire_and_radio_state(
@@ -851,6 +878,7 @@ class TestSetBandProductionComposition:
         band: int,
         expected_hz: int,
         expected_mode: str,
+        receiver: int,
     ) -> None:
         profile = resolve_radio_profile(model=model)
         hardware = _FakeIcomHardware(profile.civ_addr)
@@ -864,7 +892,7 @@ class TestSetBandProductionComposition:
         # profile (IC-9700) are admitted only for the selected receiver.
         # The connect flow learns it from the radio's 0x07 0xD2 answer;
         # this fixture bypasses connect, so deliver that answer here.
-        observe_selected_receiver(radio, 0)
+        observe_selected_receiver(radio, receiver)
         srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         poller = RadioPoller(
             radio,
@@ -878,6 +906,8 @@ class TestSetBandProductionComposition:
             await srv.command_queue.wait(timeout=5.0)
             entry = srv.command_queue.take_entry()
             assert entry is not None
+            assert isinstance(entry.command, SetBand)
+            assert entry.command.receiver == receiver
             await poller._execute_queued_entry(entry)  # noqa: SLF001
 
         consumer = asyncio.create_task(drain_one())
@@ -885,7 +915,14 @@ class TestSetBandProductionComposition:
             _post_json(
                 srv,
                 "/api/v1/commands",
-                {"id": "bsr-miss", "name": "set_band", "params": {"band": band}},
+                {
+                    "id": "bsr-miss",
+                    "name": "set_band",
+                    "params": {
+                        "band": band,
+                        **({"receiver": receiver} if receiver else {}),
+                    },
+                },
             )
         )
         try:
@@ -916,7 +953,9 @@ class TestSetBandProductionComposition:
             # What the radio itself reports afterwards: its echo of the new
             # frequency and mode went through the real CI-V receive path.
             def _settled_on_fallback() -> bool:
-                vfo = radio.radio_state.main.vfo_a  # type: ignore[union-attr]
+                vfo = (
+                    radio.radio_state.sub if receiver else radio.radio_state.main
+                ).vfo_a  # type: ignore[union-attr]
                 return bool(vfo.freq_hz == expected_hz and vfo.mode == expected_mode)
 
             await await_until(
@@ -944,7 +983,10 @@ class TestSetBandProductionComposition:
                     cleanup.cancel()
 
     @pytest.mark.asyncio
-    async def test_ftx1_uses_native_band_recall_not_the_profile_default(self) -> None:
+    @pytest.mark.parametrize("receiver", [0, 1])
+    async def test_ftx1_uses_native_band_recall_not_the_profile_default(
+        self, receiver: int
+    ) -> None:
         """The FTX-1 recalls the band natively: ``BS013;``, no default freq/mode."""
         profile = load_rig(Path(__file__).parents[1] / "rigs" / "ftx1.toml")
         radio = YaesuCatRadio("/dev/null", profile=profile)
@@ -970,7 +1012,11 @@ class TestSetBandProductionComposition:
                 _post_json(
                     srv,
                     "/api/v1/commands",
-                    {"id": "ftx1-band", "name": "set_band", "params": {"band": 0x0D}},
+                    {
+                        "id": "ftx1-band",
+                        "name": "set_band",
+                        "params": {"band": 0x0D, "receiver": receiver},
+                    },
                 ),
                 timeout=10.0,
             )
@@ -981,6 +1027,6 @@ class TestSetBandProductionComposition:
 
         assert writer.response_status == 200
         assert writer.response_body["ok"] is True
-        assert "BS013;" in written, written
+        assert f"BS{receiver}13;" in written, written
         # No frequency/mode write: the radio's own band-stack contents win.
         assert not [w for w in written if w.startswith(("FA", "FB", "MD"))], written

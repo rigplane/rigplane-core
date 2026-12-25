@@ -445,7 +445,18 @@
     },
     "memory_write": {
       "effect_class": "radio_write",
-      "params": [],
+      "params": [
+        {
+          "kind": "integer",
+          "name": "channel",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "group",
+          "required": false
+        }
+      ],
       "state_field": null
     },
     "ptt": {
@@ -776,6 +787,11 @@
           "kind": "integer",
           "name": "band",
           "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
         }
       ],
       "state_field": null

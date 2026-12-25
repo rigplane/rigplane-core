@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { getLayoutOptions } from '$lib/local-extensions/host-ui';
 
 function readCatalogue(): string {
   return readFileSync('src/lib/local-extensions/host-ui.ts', 'utf8')
@@ -59,10 +60,14 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(source).toMatch(/\.skin-select\s*\{[^}]*box-sizing:\s*border-box;[^}]*inline-size:\s*128px;/s);
   });
 
-  it('lists the production dual SDR face', () => {
+  it('declares the dual SDR face entry (skin code stays) but hides it in the shipped build', () => {
     const source = readCatalogue();
     const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
     expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
     expect(match![1]).toMatch(/\{\s*value:\s*'dual-sdr-face',\s*label:\s*'Dual SDR Face'\s*\}/);
+    // MOR-6565: Dual SDR Face is display-only, so the owner ordered it hidden
+    // from the menu with the same development filter as sdr-test.
+    expect(getLayoutOptions(false).map(option => option.value)).not.toContain('dual-sdr-face');
+    expect(getLayoutOptions(true).map(option => option.value)).toContain('dual-sdr-face');
   });
 });

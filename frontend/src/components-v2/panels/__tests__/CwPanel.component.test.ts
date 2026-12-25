@@ -438,6 +438,20 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
     expect(mockHandlers.onBreakInDelayChange).toHaveBeenCalledExactlyOnceWith(500);
   });
 
+  it('keeps the confirmed delay after a failed request for a delay off the list (MOR-6306)', () => {
+    Object.assign(mockFeedback, {
+      confirmed: 200, target: null, requestedTarget: 120, phase: 'failed', busy: false,
+      availability: 'available', transitionId: 'off-table', outcome: { phase: 'failed' },
+    });
+    const t = mountPanel({
+      breakIn: 1, breakInDelaySteps: delaySteps({ break_in_delay: tableDomain() }),
+    });
+    const input = delayInput(t);
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('4');
+    expect(input.getAttribute('aria-valuetext')).toContain('Failed 120 ms; confirmed 200 ms');
+  });
+
   it('keeps the 0..255 percent slider for a radio that publishes no domain (Icom)', () => {
     const t = mountPanel({ breakIn: 1, breakInDelaySteps: delaySteps({}) });
     const input = delayInput(t);

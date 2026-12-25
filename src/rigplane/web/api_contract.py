@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, NotRequired, TypedDict
+from typing import Final, Literal, NotRequired, TypeAlias, TypedDict
 
 from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -189,17 +189,26 @@ class ConnectionIdentityRecord(TypedDict):
     answeredId: str | None
 
 
+#: The operator's stop of the radio connection (MOR-6437): ``stopped`` — Core
+#: does not connect by itself; ``connecting`` — the operator asked again and
+#: that one connect is running; ``still_busy`` — the radio refused it as busy
+#: and Core is stopped again.
+OperatorStop: TypeAlias = Literal["stopped", "connecting", "still_busy"]
+
+
 class ConnectionSessionRecord(TypedDict):
     """The wire ``connection.session`` object of ``GET /api/v1/info`` and
     the public state payload (MOR-3391 part 2, pushed by MOR-4279).
 
     Always present: ``busy`` false and ``retryInSeconds`` null outside a
     start-up busy hold. Produced by ``_startup_busy_session_payload`` from
-    ``WebServer._startup_busy_hold``.
+    ``WebServer._startup_busy_hold``. ``operatorStop`` is null while no
+    operator stop is in force.
     """
 
     busy: bool
     retryInSeconds: float | None
+    operatorStop: OperatorStop | None
 
 
 class AudioDeviceCandidateRecord(TypedDict):

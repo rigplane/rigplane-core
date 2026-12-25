@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Capabilities, ControlDomain, FilterModeConfig } from '$lib/types/capabilities';
+import wireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import {
   controlDisplayDomain,
+  controlDisplaySteps,
   deriveIfShift,
   mapIfShiftToPbt,
   measuredPbtDisplayDomain,
@@ -685,5 +687,37 @@ describe('mapIfShiftToPbt keeps the passband width on the write path (MOR-2500)'
       .toEqual({ pbtInner: 100, pbtOuter: 0 });
     expect(mapIfShiftToPbt(-1000, 50, -50, 250, PBT_MEASURED_STEP_HZ))
       .toEqual({ pbtInner: 0, pbtOuter: -100 });
+  });
+});
+
+describe('controlDisplaySteps (MOR-6305, MOR-6306)', () => {
+  const steps = (controls: unknown) => controlDisplaySteps(
+    { capabilities: [], receivers: 1, controls } as unknown as Capabilities, 'break_in_delay',
+  );
+  const lookupDomain = (raw_step: number, lookup: { raw: number; display: string }[]) => ({
+    mapping: 'lookup', raw_min: 0, raw_max: raw_step * (lookup.length - 1), raw_step, raw_origin: 0,
+    display_min: '30', display_max: '100', display_step: '10', display_origin: '30',
+    display_unit: 'ms', quantization: 'reject', restoration: 'exact', lookup,
+  });
+
+  it('lists every 10 ms delay the FT-991A profile publishes', () => {
+    const { controls } = wireGoldens['FT-991A'].capabilities;
+    expect(steps(controls)).toEqual(Array.from({ length: 298 }, (_, i) => 30 + i * 10));
+  });
+
+  it('walks the codes by the published raw step', () => {
+    expect(steps({ break_in_delay: lookupDomain(2, [
+      { raw: 0, display: '30' }, { raw: 2, display: '50' }, { raw: 4, display: '100' },
+    ]) })).toEqual([30, 50, 100]);
+  });
+
+  it('lists the delays smallest first when they fall as the codes rise', () => {
+    expect(steps({ break_in_delay: lookupDomain(1, [
+      { raw: 0, display: '100' }, { raw: 1, display: '50' }, { raw: 2, display: '30' },
+    ]) })).toEqual([30, 50, 100]);
+  });
+
+  it('is null for a radio that publishes no domain', () => {
+    expect(steps({})).toBeNull();
   });
 });

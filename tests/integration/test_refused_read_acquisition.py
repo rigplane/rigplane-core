@@ -389,3 +389,49 @@ async def test_refused_reads_never_count_as_timeouts_while_writes_stay_fast(
         await server.stop()
         await radio.disconnect()
         await endpoint.stop()
+
+
+@pytest.mark.parametrize("model", sorted(_SERIAL_RADIOS))
+async def test_rigctld_set_survives_a_slow_loop_turn_as_its_ack_arrives(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6489: the radio's ACK is not lost when the RX wait expires with it.
+
+    The serial link re-arms a short receive wait; a loop turn slower than the
+    rest of that wait lets the wait expire in the turn that reads the ACK. The
+    ACK used to be dropped there: the radio had applied the frequency, and the
+    client got ``RPRT -5`` two seconds later.
+    """
+    fake, endpoint, radio = await _connected(model)
+    server = RigctldServer(radio, RigctldConfig(host="127.0.0.1", port=0))
+    stream = radio._civ_transport._civ_link._reader
+    feed_data = stream.feed_data
+    stalled = False
+
+    def feed_ack_in_a_slow_turn(data: bytes) -> None:
+        nonlocal stalled
+        feed_data(data)
+        if not stalled and b"\xfb\xfd" in data:
+            stalled = True
+            # Longer than the RX loop's 0.2 s receive wait.
+            time.sleep(0.25)  # real-time: the slow loop turn under test
+
+    writer = None
+    try:
+        await server.start()
+        port = server._server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        monkeypatch.setattr(stream, "feed_data", feed_ack_in_a_slow_turn)
+        target = fake.frequency_hz + 100
+        writer.write(f"F {target}\n".encode())
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 5) == b"RPRT 0\n"
+        assert stalled, "the ACK arrived in the slow turn"
+        assert fake.frequency_hz == target
+    finally:
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+        await server.stop()
+        await radio.disconnect()
+        await endpoint.stop()

@@ -123,4 +123,64 @@ describe('layout preference normalization', () => {
     expect(getLayoutMode()).toBe('auto');
     expect(persistedLayout(data)).toBe('auto');
   });
+
+  // MOR-6565: a saved layout the shipped build does not offer (a hidden
+  // development layout) opens AUTO on screen and in the selector, while the
+  // stored value itself is kept — the validator still accepts it, so a
+  // development build or the e2e opt-in keeps mounting it.
+  it.each(['dual-sdr-face', 'sdr-test'] as const)(
+    'opens AUTO for a saved hidden layout %s in the shipped build but keeps it stored',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+      const workspace = await import('../../../presentation/workspace/store.svelte');
+
+      expect(getLayoutMode(false)).toBe('auto');
+      expect(workspace.getWorkspace().layout).toBe(layout);
+    },
+  );
+
+  it('keeps mounting a saved hidden layout in development', async () => {
+    const { getLayoutMode } = await loadStore({
+      [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout: 'dual-sdr-face' }),
+      [MIGRATED_KEY]: '1',
+    });
+
+    expect(getLayoutMode(true)).toBe('dual-sdr-face');
+    expect(getLayoutMode()).toBe('dual-sdr-face');
+  });
+
+  // MOR-6575: the three display-only segmentline layouts are hidden in the
+  // shipped build like the dev layouts — but a saved one must NOT read as
+  // 'auto': it opens its declared manifest fallback ('lcd-cockpit'), on a
+  // one- and a two-receiver radio alike (`getLayoutMode` takes no
+  // capabilities). The stored value is untouched.
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'opens the declared fallback for a saved hidden layout %s in the shipped build but keeps it stored',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+      const workspace = await import('../../../presentation/workspace/store.svelte');
+
+      expect(getLayoutMode(false)).toBe('lcd-cockpit');
+      expect(workspace.getWorkspace().layout).toBe(layout);
+    },
+  );
+
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'keeps mounting a saved hidden segmentline layout %s in development',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+
+      expect(getLayoutMode(true)).toBe(layout);
+      expect(getLayoutMode()).toBe(layout);
+    },
+  );
 });

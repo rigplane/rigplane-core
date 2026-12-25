@@ -57,16 +57,29 @@ test('desktop Settings fits the viewport and scrolls to the TX input device card
       expect(cardBox!.y + cardBox!.height, 'card bottom')
         .toBeLessThanOrEqual(scrolledBox.y + scrolledBox.height + 1);
 
-      if (height === 720) {
-        // The Transmit page fits without scrolling from 720px up. At 660px
-        // it needs a short vertical scroll: the approved cards (header
-        // strips, 13px rows — MOR-6325 third pass) made the page taller than
-        // the 660 panel, so only 720+ asserts this.
+      if (height === 660) {
+        // At 660px the page is taller than the dialog, so the user must be
+        // able to scroll it: setting scrollTop alone also works when the
+        // dialog hides its overflow.
         const scrolled = await panel.evaluate((element) => ({
-          overflow: element.scrollHeight > element.clientHeight,
+          overflowing: element.scrollHeight > element.clientHeight,
+          position: element.scrollTop,
+          overflowY: getComputedStyle(element).overflowY,
+        }));
+        expect(scrolled.overflowing, 'taller than the dialog at 660px').toBe(true);
+        expect(scrolled.position, 'body scrolled').toBeGreaterThan(0);
+        expect(['auto', 'scroll'], 'the user can scroll').toContain(scrolled.overflowY);
+      }
+
+      if (height === 800) {
+        // The Transmit page fits without scrolling at 800px. At 720px it
+        // depends on the platform's font metrics (no scroll on macOS, 6px on
+        // Linux), and at 660px it needs a short vertical scroll.
+        const scrolled = await panel.evaluate((element) => ({
+          extra: element.scrollHeight - element.clientHeight,
           position: element.scrollTop,
         }));
-        expect(scrolled.overflow, 'no overflow at 720px').toBe(false);
+        expect(scrolled.extra, 'pixels to scroll at 800px').toBe(0);
         expect(scrolled.position, 'body not scrolled').toBe(0);
       }
     });

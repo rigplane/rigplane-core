@@ -153,6 +153,7 @@
     "rigConnected": true,
     "session": {
      "busy": false,
+     "operatorStop": null,
      "retryInSeconds": null
     }
    },
@@ -1612,6 +1613,7 @@
    "keySpeed": null,
    "lastCommandedSource": null,
    "lastRecalledChannel": null,
+   "lastRecalledGroup": null,
    "main": {
     "activeSlot": null,
     "afLevel": null,

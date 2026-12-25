@@ -17,15 +17,29 @@
     /** Key of the row the radio's observed state reports; the only RX mark. */
     rxKey: string | null;
     groupLabel: (group: number) => string;
+    /** The group column's name: groups, or the bands of a band-addressed radio. */
+    groupHeading: string;
     onSort: (column: MemoryColumnId) => void;
     onTune: (row: MemoryRow) => void;
+    tuneDisabledReason?: string;
     /**
-     * MOR-6204: row actions of the local catalogue (rename / delete). Both
+     * MOR-6204: row actions of the local catalogue (edit / delete). Both
      * or neither — a place without them renders no action cell at all. The
      * radio place never passes them: its channels are the radio's own.
      */
-    onRename?: (row: MemoryRow) => void;
+    onEdit?: (row: MemoryRow) => void;
     onDelete?: (row: MemoryRow) => void;
+    /**
+     * MOR-6205: Clear a radio channel (the radio place only) — stored and
+     * unreadable rows alike get the same trash button. Never combined with
+     * edit/delete — those belong to the local catalogue.
+     */
+    onClear?: (row: MemoryRow) => void;
+    /**
+     * MOR-6205: why Clear is unavailable (a lost connection) — the buttons
+     * render visibly off, never silently dead.
+     */
+    clearDisabledReason?: string;
   }
 </script>
 
@@ -33,7 +47,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, groupHeading, onSort, onTune, tuneDisabledReason, onEdit, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -45,18 +59,21 @@
     group: '6.5rem',
   };
 
-  const COL_LABEL: Record<MemoryColumnId, string> = {
+  const COL_LABEL: Record<Exclude<MemoryColumnId, 'group'>, string> = {
     number: 'core.memory.window.column.number',
     name: 'core.memory.window.column.name',
     frequency: 'core.memory.window.column.frequency',
     mode: 'core.memory.window.column.mode',
     tone: 'core.memory.window.column.tone',
     shift: 'core.memory.window.column.shift',
-    group: 'core.memory.window.column.group',
   };
 
+  const heading = (column: MemoryColumnId): string =>
+    column === 'group' ? groupHeading : t(COL_LABEL[column]);
+
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
-  let hasActions = $derived(onRename !== undefined && onDelete !== undefined);
+  let hasActions = $derived((onEdit !== undefined && onDelete !== undefined) || onClear !== undefined);
+  let clearDisabled = $derived(clearDisabledReason !== undefined);
 
   function label(row: MemoryRow): string {
     // One spoken description per row, the picture's aria-label shape.
@@ -82,10 +99,10 @@
         role="columnheader"
         aria-sort={sort === column ? (dir === 1 ? 'ascending' : 'descending') : undefined}
         data-testid="mw-sort-{column}"
-        title={t('core.memory.window.sortBy', { column: t(COL_LABEL[column]) })}
+        title={t('core.memory.window.sortBy', { column: heading(column) })}
         onclick={() => onSort(column)}
       >
-        {t(COL_LABEL[column])}
+        {heading(column)}
         {#if sort === column}
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d={dir === 1 ? 'M6 14l6-6 6 6' : 'M6 10l6 6 6-6'} />
@@ -105,12 +122,28 @@
       {@const observed = row.key === rxKey}
       {#if row.status === 'unreadable'}
         <!-- A slot the radio answered but whose record cannot be decoded:
-             it keeps its place in channel order and offers no action. -->
-        <div class="mw-line" role="row" data-testid="mw-row-{row.key}">
+             it keeps its place in channel order and never tunes (no tune
+             face), but where the radio has Clear it carries the same trash
+             button in the same actions column as the stored rows. -->
+        <div class="mw-line" class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
           <div class="mw-face is-unreadable" style:--mw-cols={template}>
             <span class="mw-num">{String(row.channel).padStart(2, '0')}</span>
             <span class="mw-name">{t('core.memory.window.unreadable')}</span>
           </div>
+          {#if onClear !== undefined}
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.clear')}
+                title={clearDisabledReason ?? t('core.memory.window.clear')}
+                testid="mw-clear-{row.key}"
+                disabled={clearDisabled}
+                onclick={() => onClear?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {/if}
         </div>
       {:else}
         <div class="mw-line" class:is-observed={observed} class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
@@ -119,11 +152,12 @@
             class="mw-face ui-focus-ring"
             style:--mw-cols={template}
             disabled={!row.tunable}
+            aria-disabled={tuneDisabledReason !== undefined ? 'true' : undefined}
             aria-label={label(row)}
-            title={label(row)}
+            title={tuneDisabledReason ?? (row.tunable ? label(row) : t('core.memory.window.readOnly'))}
             aria-current={observed ? 'true' : undefined}
             data-mw-row
-            onclick={() => onTune(row)}
+            onclick={() => { if (row.tunable && tuneDisabledReason === undefined) onTune(row); }}
           >
             <span class="mw-num">
               {#if observed}
@@ -148,16 +182,31 @@
             </span>
             {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
           </button>
-          {#if hasActions}
+          {#if onClear !== undefined}
+            <!-- MOR-6205: the radio place's Clear sits OUTSIDE the tune face
+                 for the same reason (never a button inside a button). -->
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.clear')}
+                title={clearDisabledReason ?? t('core.memory.window.clear')}
+                testid="mw-clear-{row.key}"
+                disabled={clearDisabled}
+                onclick={() => onClear?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {:else if hasActions}
             <!-- MOR-6204: the local catalogue's row actions sit OUTSIDE the
                  tune face — a button inside a button is not valid HTML, and
                  the face stays a single "tune" target. -->
             <span class="mw-actions">
               <UiButton
                 icon
-                label={t('core.memory.window.rename')}
-                testid="mw-rename-{row.key}"
-                onclick={() => onRename?.(row)}
+                label={t('core.memory.edit.open')}
+                testid="mw-edit-{row.key}"
+                onclick={() => onEdit?.(row)}
               >
                 {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 20h4l11-11-4-4L4 16v4zM13.5 6.5l4 4" /></svg>{/snippet}
               </UiButton>
@@ -323,7 +372,7 @@
     background: transparent;
   }
 
-  .mw-face:disabled {
+  .mw-face:is(:disabled, [aria-disabled='true']) {
     /* MOR-6204: an untunable row (a view-only book, a lost connection) is
        visibly unavailable — dimmed with the not-allowed cursor — never a
        control that silently does nothing. */
@@ -378,7 +427,7 @@
     border-radius: 4px;
     background: var(--ui-solid);
     color: var(--ui-on-solid);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     font-style: normal;
     line-height: 16px;
@@ -431,7 +480,7 @@
       grid-row: 1 / 3;
       padding-left: 4px;
       gap: 2px;
-      font-size: 12px;
+      font-size: 13px;
     }
 
     .mw-speaker {
@@ -440,15 +489,20 @@
     }
 
     .mw-name {
-      font-size: 13px;
+      display: block;
+      min-width: 0;
       padding-right: 2px;
-      gap: 4px;
+      overflow: hidden;
+      font-size: 16px;
+      font-weight: 650;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     .mw-freq {
       grid-column: 3;
       justify-self: end;
-      font-size: 12px;
+      font-size: 13px;
       /* The phone uses the normal UI font, not the desktop's monospace. */
       font-family: inherit;
     }
@@ -457,7 +511,11 @@
       grid-column: 2;
       grid-row: 2;
       max-width: 72px;
-      font-size: 11px;
+      min-width: 0;
+      overflow: hidden;
+      font-size: 12px;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     /* One flex row for the tags: the mode badge gets its own width and can
@@ -475,7 +533,7 @@
     .mw-mode,
     .mw-tone,
     .mw-shift {
-      font-size: 11px;
+      font-size: 12px;
       white-space: nowrap;
     }
   }

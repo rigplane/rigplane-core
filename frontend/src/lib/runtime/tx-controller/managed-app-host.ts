@@ -1,13 +1,14 @@
 import { getContext, setContext } from 'svelte';
 import { createManagedBrowserDependencies } from './browser-dependencies';
 import { ManagedTxController } from './managed-controller';
+import { controllerClient } from '$lib/transport/controller-client';
 import type { ManagedTxState } from './managed-state';
 
 type Listener = (state: Readonly<ManagedTxState>) => void;
 export type ManagedAppTxController = Readonly<{
   snapshot(): Readonly<ManagedTxState>;
   subscribe(listener: Listener): () => void;
-  pttOn(): void;
+  pttOn(): boolean;
   /** User release by default (acknowledges a latched failure);
    *  { automatic: true } is teardown-owned cleanup and preserves it. */
   pttOff(options?: { automatic?: boolean }): void;
@@ -42,6 +43,11 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   const controller = new ManagedTxController(browser.dependencies);
   let disposed = false;
   let controlSessionEpoch: number | null = null;
+  // A late session re-attaches the control channel: only over a connected one
+  // (not after a disconnect), and never over a transmission (MOR-4646).
+  const offLateSession = controllerClient.setLateSessionGate(
+    () => controlSessionEpoch !== null && !controller.transmissionInPlay(),
+  );
   let providerGeneration: number | null = null;
   let contextRevision = 0;
   let refreshInFlight: { revision: number; promise: Promise<void>; queued: boolean } | null = null;
@@ -75,6 +81,9 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       const wasFresh = controller.snapshot().fresh;
       providerGeneration = next;
       contextRevision++;
+      // MOR-6111: a start still waiting for the microphone belongs to the
+      // old provider — drop it before it can be sent on the new one.
+      controller.dropUnsentStart();
       controller.invalidate();
       if (wasFresh) controller.clearClaim();
     }
@@ -84,7 +93,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   const facade = Object.freeze<ManagedAppTxController>({
     snapshot: () => controller.snapshot(),
     subscribe: (listener) => disposed ? noop : controller.subscribe(listener),
-    pttOn: () => { if (!disposed) controller.pttOn(); },
+    pttOn: () => disposed ? false : controller.pttOn(),
     pttOff: (options) => { if (!disposed) void controller.pttOff(options); },
     transmitOn: () => { if (!disposed) controller.transmitOn(); },
     forceOff: () => { if (!disposed) void controller.forceOff(); },
@@ -100,6 +109,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     disposed = true;
     for (const cleanup of [offBarrier, offSession, offLifecycle]) cleanup();
     void controller.releaseSession().finally(() => {
+      offLateSession();
       controller.dispose();
       browser.dispose();
     });

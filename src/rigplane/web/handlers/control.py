@@ -31,10 +31,13 @@ from ...core.command_dispatch import (
 from ...core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
 from ...core.radio_protocol import TuningSource
+from ...core.radio_transport import control_transport_of
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
 from ...runtime.controller_authority import ControllerAuthority, ControllerError
@@ -48,6 +51,7 @@ from ...profiles import (
     CwTextSendCancelledError,
     MemoryWriteUnverifiedError,
     RadioProfile,
+    admit_memory_clear,
     admit_memory_write,
     cw_text_sender,
     resolve_radio_profile,
@@ -228,6 +232,7 @@ from ...radio_protocol import (
     ControlDomainCapable,
     MemoryCapable,
     PowerControlCapable,
+    ProviderOwnedStateCapable,
 )
 
 __all__ = ["ControlHello", "ControlHandler", "control_hello_message"]
@@ -1292,7 +1297,9 @@ class ControlHandler:
         # protocol-gated tags even when the profile supports them).
         raw_profile = getattr(self._radio, "profile", None)
         if isinstance(raw_profile, RadioProfile):
-            if capability in raw_profile.capabilities:
+            if capability in raw_profile.capabilities_for_transport(
+                control_transport_of(self._radio), raw_profile.capabilities
+            ):
                 return
         if capability in caps:
             return
@@ -1773,9 +1780,14 @@ class ControlHandler:
             )
             return
 
-        if name == "set_memory_mode" and (
-            params.get("recall") is True or "source" in params
-        ):
+        # MOR-6205: a memory write or clear waits on the radio for its
+        # ACK, and a ``ptt_off`` arriving on the same socket must not wait
+        # behind it. Like the recall above, the reply is produced by a
+        # background task, so this receive loop keeps reading.
+        if (
+            name == "set_memory_mode"
+            and (params.get("recall") is True or "source" in params)
+        ) or name in ("memory_write", "memory_clear"):
             queued = asyncio.Event()
             task = asyncio.create_task(
                 self._respond_to_command(cmd_id, name, params, recall_queued=queued)
@@ -1790,7 +1802,7 @@ class ControlHandler:
                     and (exc := response.exception()) is not None
                 ):
                     logger.debug(
-                        "control: failed to send memory selection response",
+                        "control: failed to send background memory response",
                         exc_info=exc,
                     )
 
@@ -1863,8 +1875,15 @@ class ControlHandler:
         if isinstance(exc, CwTextSendCancelledError):
             # MOR-3700: a CW stop or a transmit abort ended the send.
             error = "command_cancelled"
-        elif isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-            # MOR-3644 / MOR-3591: stable refusal code, not prose matching.
+        elif isinstance(
+            exc,
+            (
+                MemoryStoreRejectedError,
+                MemoryWriteUnverifiedError,
+                ReceiverNotSelectedError,
+                VfoNotRestoredError,
+            ),
+        ):
             error = exc.reason_code
         elif isinstance(exc, CommandUnsupportedError):
             error = "unsupported_command"
@@ -2974,7 +2993,9 @@ class ControlHandler:
                 }
             case "set_band":
                 band = _int_param(params["band"], "band")
-                q.put(SetBand(band))
+                rx = _int_param(params.get("receiver", 0), "receiver")
+                _refuse_unsupported_receiver(self._radio, rx, operation="set_band")
+                q.put(SetBand(band, receiver=rx))
                 return {"band": band}
             case "set_freq":
                 freq = _int_param(params["freq"], "freq")
@@ -3123,6 +3144,22 @@ class ControlHandler:
                     raise ValueError(
                         "command set_rf_power is not supported by this radio "
                         "(radio does not implement PowerControlCapable)"
+                    )
+                if isinstance(
+                    radio, ProviderOwnedStateCapable
+                ) and not radio.supports_command("set_rf_power"):
+                    # MOR-6177: the structural protocol above passes for a
+                    # provider-owned backend whose daemon never listed the
+                    # set level (its methods all exist) -- the daemon's own
+                    # statement decides, so the write is refused at
+                    # admission instead of failing at execution. Only a
+                    # provider-owned backend is asked: a native backend's
+                    # ``supports_command`` never promised this command, so
+                    # its admission stays the structural check above,
+                    # exactly as before MOR-6177.
+                    raise ValueError(
+                        "command set_rf_power is not supported by this radio "
+                        "(radio does not list the RFPOWER set level)"
                     )
                 level = _level_for_power(params["level"], radio)
                 # Tag the unit per radio's wire-level scale. Icom CI-V
@@ -3711,6 +3748,29 @@ class ControlHandler:
             q.recall_queued.set()
         await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
 
+    async def _confirm_memory_command(
+        self, command: MemoryWrite | MemoryClear, q: _CommandMetadataQueue
+    ) -> None:
+        """MOR-6205: ok-after-drain for the window's write path.
+
+        The Memory window reads the slot back right after the write, so
+        the ok reply must mean the radio took the command — not merely
+        that it was enqueued (the HTTP read bypasses the queue and would
+        otherwise race the drain). A refused or unanswered write answers
+        the failure instead of ok-then-silence. Non-WebSocket ingress
+        keeps the enqueue reply.
+        """
+        if q.source != "websocket":
+            q.put(command)
+            return
+        from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        q.put_ordered(command, future=completion)
+        if q.recall_queued is not None:
+            q.recall_queued.set()
+        await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
+
     async def _enqueue_rc_memory(
         self,
         name: str,
@@ -3809,8 +3869,28 @@ class ControlHandler:
                         "command memory_write is not supported by this radio "
                         "(missing MemoryCapable)"
                     )
-                q.put(MemoryWrite())
-                return {}
+                if "channel" not in params and "group" not in params:
+                    # The bare ``{}`` verb: the old window and other
+                    # clients send it; it stores into the selected slot.
+                    await self._confirm_memory_command(MemoryWrite(), q)
+                    return {}
+                if "channel" not in params:
+                    raise ValueError("channel is required when group is given")
+                memory = getattr(getattr(radio, "profile", None), "memory", None)
+                if memory is None:
+                    # No [memory] section (IC-905): the channel-only slot
+                    # write stays open, but a named group has no bounds to
+                    # check against.
+                    if "group" in params:
+                        raise ValueError("this radio's memory has no groups")
+                    channel = _int_param(params["channel"], "channel")
+                    if not 1 <= channel <= 101:
+                        raise ValueError(f"channel must be 1-101, got {channel}")
+                    await self._confirm_memory_command(MemoryWrite(channel, None), q)
+                    return {"channel": channel}
+                group, channel = _strict_memory_address(params, memory)
+                await self._confirm_memory_command(MemoryWrite(channel, group), q)
+                return {"channel": channel}
             case "memory_to_vfo":
                 if not isinstance(radio, MemoryCapable):
                     raise ValueError(
@@ -3833,10 +3913,10 @@ class ControlHandler:
                 # and the address it needs is validated strictly here --
                 # before anything is enqueued, an accepted clear never
                 # answers ok and fails later at the radio.
-                admit_memory_write(getattr(radio, "profile", None))
+                admit_memory_clear(getattr(radio, "profile", None))
                 memory = _verified_write_memory(radio)
                 group, channel = _strict_memory_address(params, memory)
-                q.put(MemoryClear(channel, group))
+                await self._confirm_memory_command(MemoryClear(channel, group), q)
                 return {"channel": channel}
             case "set_memory_contents":
                 if not isinstance(radio, MemoryCapable):

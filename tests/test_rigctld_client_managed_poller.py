@@ -231,7 +231,8 @@ async def test_positive_submission_uses_current_shared_executor(managed, change)
         await off.wait_settlement()
         assert rig.fake.commands_seen.count("T 0") == 1
         await rig.composition.shutdown(asyncio.Event())
-        assert rig.fake.commands_seen.count("T 0") == 2
+        # Nothing of ours is left on the air, so quitting writes no release.
+        assert rig.fake.commands_seen.count("T 0") == 1
     else:
         with pytest.raises((CommandError, asyncio.CancelledError)):
             await joined

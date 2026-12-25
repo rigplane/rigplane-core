@@ -146,6 +146,17 @@ describe('UiTextField', () => {
     expect(el.hasAttribute('disabled')).toBe(false);
   });
 
+  it('a disabled field cannot be cleared: no cross, and Esc belongs to the dialog', () => {
+    const { target, values } = setup({ ariaLabel: 'Name', value: 'abc', clearable: true, disabled: true });
+    expect(clearButton(target)).toBeNull();
+    expect(input(target).hasAttribute('data-ui-clear-first')).toBe(false);
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    input(target).dispatchEvent(escape);
+    flushSync();
+    expect(values.value).toBe('abc');
+    expect(escape.defaultPrevented).toBe(false);
+  });
+
   // As rendered (real clear seat injected, see loadFieldCss above).
   // The read happens in `beforeEach`, never in a test body — like
   // UiMenu.component.test.ts — so the source-text ledger sees no pin

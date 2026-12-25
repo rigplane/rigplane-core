@@ -76,10 +76,7 @@ def add_subparser(sub: Any) -> argparse.ArgumentParser:
         "--read-only",
         dest="read_only",
         action="store_true",
-        help=(
-            "Disable all writes (write checks SKIP). Default is read/write "
-            "with automatic restore."
-        ),
+        help=_validate.READ_ONLY_HELP,
     )
     p.add_argument(
         "--tx-allowed",

@@ -195,6 +195,7 @@ function assertIdentifiers() {
   const unkeys = target.querySelectorAll('.rx-tx-unkey, .m-ls-unkey, .ptt-fab-latched, .ptt-latched');
   for (const unkey of unkeys) {
     expect(unkey.closest(markerSelector), NEVER_GUARDED.unkey.reason).toBeNull();
+    expect(unkey.hasAttribute('data-rp-unkey'), 'a release control is marked (MOR-6412)').toBe(true);
   }
   expect(target.querySelector(markerSelector)).not.toBeNull();
 }
@@ -506,6 +507,16 @@ describe('operation variants and composite renderers', () => {
     flushSync();
     const release = target.querySelector('button')!;
     expect(release.closest(markerSelector), NEVER_GUARDED.unkey.reason).toBeNull();
+    expect(release.hasAttribute('data-rp-unkey')).toBe(true);
+  });
+
+  it.each([
+    ['ptt-strip-unkey', { releaseRequired: true }],
+    ['ptt-fab-unkey', { releaseRequired: true, radioTx: 'on' }],
+  ] as const)('marks the portrait release %s (MOR-6412)', async (testId, owed) => {
+    harness.tx = { ...IDLE_TX, ...owed };
+    await render('mobile');
+    expect(target.querySelector(`[data-testid="${testId}"]`)!.hasAttribute('data-rp-unkey')).toBe(true);
   });
 
   it('also marks the phone landscape PTT', async () => {

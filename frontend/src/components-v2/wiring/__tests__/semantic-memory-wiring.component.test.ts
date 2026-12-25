@@ -27,10 +27,8 @@
  *       recalls with. The frame comes from `tests/fixtures/memory-recall-
  *       click-wire.json`, which `tests/test_memory_recall.py` sends through
  *       the real WebServer to the radio and checks against the bytes on the
- *       wire — the same row, read by both sides of that seam. Store, Clear
- *       and the catalogue recall have no UI in this release (list, names,
- *       search and Recall only), so only the radio-list clicks run here;
- *       the handler-level frames stay pinned in the panel-commands tests.
+ *       wire — the same row, read by both sides of that seam.
+ *   (h) a new provider generation closes open Store and Clear dialogs.
  *
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
@@ -48,7 +46,6 @@ import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 
 const h = vi.hoisted(() => ({
   state: null as unknown,
-  caps: null as unknown,
   authoritySubscribers: new Set<(next: {
     state: unknown; caps: unknown; session: ControlSessionTransition;
     rxAudioTarget: RxAudioTargetSnapshot;
@@ -87,7 +84,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => ({
     fetchMemoryPage: (await import('$lib/transport/http-client')).fetchMemoryPage,
     onTxAudioDied: () => () => {},
     get state() { return h.state; },
-    get caps() { return h.caps; },
+    get caps() { return getCapabilities(); },
     get controlSession() { return h.session; },
     subscribeControlSession(handler: (event: ControlSessionTransition) => void) {
       h.sessionSubscriber = handler;
@@ -96,7 +93,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => ({
     subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
       h.authoritySubscribers.add(handler);
       handler({
-        state: h.state, caps: h.caps, session: h.session,
+        state: h.state, caps: getCapabilities(), session: h.session,
         rxAudioTarget: Object.freeze({ muted: h.audio.muted, rxEnabled: h.audio.rxEnabled }),
       });
       return () => { h.authoritySubscribers.delete(handler); };
@@ -131,7 +128,10 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 import { sendCommand } from '$lib/transport/ws-client';
 import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
-import { setCapabilities } from '$lib/stores/capabilities.svelte';
+import { getCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
+import { setControlConnected, setRadioHealth, setRadioReady, setRigConnected } from '$lib/stores/connection.svelte';
+import { memoryTagLeave } from '$lib/runtime/adapters/panel-adapters';
+import { MEMORY_TAG_LEAVE_CONTEXT_KEY } from '../../../primitives/memory-tag/memory-tag';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/declarations';
@@ -191,22 +191,33 @@ let txHarness: ManagedAppTxHarness;
 
 function useState(state: ServerState, caps: Capabilities): void {
   h.state = state;
-  h.caps = caps;
   resetRadioState();
   setRadioState(state);
   setCapabilities(caps);
+  // MOR-6203: the window's liveness reads the shared transport gate
+  // (`isLiveRadioAvailable`), not the mocked `h.state` — drive it through
+  // the connection store's own setters so a "connected radio" is live.
+  const connection = (state as unknown as {
+    connection?: { rigConnected?: unknown; radioReady?: unknown; controlConnected?: unknown };
+  }).connection;
+  setRigConnected(connection?.rigConnected === true);
+  setRadioReady(connection?.radioReady === true);
+  setControlConnected(connection?.controlConnected === true);
+  setRadioHealth(null);
 }
 
 /** Mounts the REAL `RadioLayout` behind a reactive `skinId`, with a resolved
  *  `SurfacePlan` in context so `zoneOwning()` can answer for real — same
  *  shape as `semantic-cw-keyer-wiring.component.test.ts`'s `renderHosted`. */
-function renderHosted(skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2') {
+function renderHosted(
+  skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2', provided: [unknown, unknown][] = [],
+) {
   target = document.createElement('div');
   document.body.appendChild(target);
   const props = proxy({ skinId });
   const context = new Map<unknown, unknown>([[SURFACE_PLAN_CONTEXT_KEY, () =>
     resolveSurfacePlan(props.skinId === 'desktop-v2' ? desktopV2Layout : sdrTestLayout,
-      readWorkspace({ version: 1 }).workspace)]]);
+      readWorkspace({ version: 1 }).workspace)], ...provided]);
   component = mount(HostedRadioLayoutFixture, { target, props, context });
   flushSync();
   return props;
@@ -632,6 +643,43 @@ describe('the Memory button opens the window in the shared dialog', () => {
   });
 });
 
+it.each([
+  { action: 'Store', opener: 'mw-store', pending: 'mw-store-channel' },
+  { action: 'Clear', opener: 'mw-clear-open', pending: 'mw-clear-ask' },
+])('closes an open $action dialog when the provider generation changes', ({ opener, pending }) => {
+  const caps: Capabilities = {
+    ...liveCaps(), capabilities: ['dual_rx', 'memory_write', 'memory_clear'],
+  };
+  // The capabilities store keeps the newest provider generation between
+  // cases, so each case starts from it and state and capabilities agree.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
+  renderHosted();
+  const dialog = openMemory();
+  const button = dialog.querySelector<HTMLButtonElement>(`[data-testid="${opener}"]`);
+  expect(button?.disabled).toBe(false);
+  press(button!);
+  flushSync();
+
+  const pendingDialog = () => q(`[data-testid="${pending}"]`);
+  expect(pendingDialog()).not.toBeNull();
+
+  // Keep the radio model, layout and control session fixed.
+  useState(
+    { ...liveState(), providerGeneration: generation + 1 },
+    { ...caps, providerGeneration: generation + 1 },
+  );
+  flushSync();
+
+  expect(pendingDialog()).toBeNull();
+  expect(dialog.contains(q('[data-testid="memory-window"]'))).toBe(true);
+  expect(button?.getAttribute('aria-expanded')).toBe('false');
+  expect(commands()).toEqual([]);
+});
+
 it('a reconnect to another radio of the same layout starts a fresh read; rows of the lost connection are view-only (MOR-6204)', async () => {
   // The read book is keyed to ONE authority — the provider generation and
   // the control-session epoch. Reconnecting to another radio of the same
@@ -680,4 +728,212 @@ it('a reconnect to another radio of the same layout starts a fresh read; rows of
   await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the fresh read');
   expect(fetchMock.mock.calls.length).toBeGreaterThan(requestsBefore);
   expect(recallOf()?.disabled).toBe(false);
+});
+
+it('a radio drop turns the place view-only with the notice and sends nothing; return goes live again (MOR-6203)', async () => {
+  // The defect: browser-to-server link up, radio unplugged
+  // (`rigConnected=false`, `radioReady=false`) — the window stayed live,
+  // Store answered the raw "radio health is degraded". The place must follow
+  // the SAME shared rule the transport refuses commands with.
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab',
+    capabilities: ['memory_read', 'memory_write', 'memory_clear'],
+  };
+  // The capabilities store keeps the newest provider generation between
+  // cases: state and capabilities must agree or every write is blocked.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
+  renderHosted();
+  const dialog = openMemory();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the stored row');
+  const recallOf = () => dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`);
+  const storeButtonOf = () => dialog.querySelector<HTMLButtonElement>('[data-testid="mw-store"]');
+  expect(recallOf()?.disabled).toBe(false);
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBeNull();
+
+  // An already open Store dialog must not send once the radio drops.
+  press(storeButtonOf()!);
+  flushSync();
+  expect(q('[data-testid="mw-store-channel"]')).not.toBeNull();
+  const storeGoOf = () => q<HTMLButtonElement>('[data-testid="mw-store-go"]');
+
+  // The radio is unplugged; the session stays connected.
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBe('true');
+  expect(storeButtonOf()?.title).toBeTruthy();
+  expect(storeGoOf()?.getAttribute('aria-disabled')).toBe('true');
+  vi.mocked(sendCommand).mockClear();
+  press(recallOf()!);
+  flushSync();
+  press(storeGoOf()!);
+  flushSync();
+  expect(commands()).toEqual([]);
+
+  // The radio is back on the same connection: the kept book goes live again.
+  setRigConnected(true);
+  setRadioReady(true);
+  setControlConnected(true);
+  setRadioHealth(null);
+  flushSync();
+
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).toBeNull();
+  expect(recallOf()?.disabled).toBe(false);
+  expect(storeButtonOf()?.getAttribute('aria-disabled')).toBeNull();
+  expect(dialog.querySelector(`[data-testid="${testid}"]`)).not.toBeNull();
+  press(recallOf()!);
+  flushSync();
+  expect(commands().length).toBeGreaterThan(0);
+});
+
+it('a window opened while the radio is already unavailable shows the place with the notice (MOR-6203)', async () => {
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab', capabilities: ['memory_read'],
+  };
+  useState(liveState(), caps);
+  setRigConnected(false);
+  setRadioReady(false);
+  setRadioHealth(null);
+  renderHosted();
+  const dialog = openMemory();
+  // The radio place is there with the notice — not hidden, no crash.
+  expect(dialog.querySelector('[data-testid="mw-place-radio"]')).not.toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the kept row');
+  expect(dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`)?.disabled).toBe(true);
+  vi.mocked(sendCommand).mockClear();
+  press(dialog.querySelector(`[data-testid="${testid}"] button`) as HTMLElement);
+  flushSync();
+  expect(commands()).toEqual([]);
+});
+
+it('a radio change while unavailable drops the old rows but keeps the notice', async () => {
+  // The defect: with the session connected but the radio unavailable, a
+  // change of caps to another radio was ignored — the window kept the old
+  // radio's name and rows. A changed radio must go through the normal path
+  // with `live: false`, so the old book is reset and nothing of the old
+  // radio stays, while the notice stays on.
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab', capabilities: ['memory_read'],
+  };
+  // The capabilities store keeps the newest provider generation between
+  // cases: state and capabilities must agree or every write is blocked.
+  const generation = Number(getCapabilities()?.providerGeneration ?? 0);
+  useState(
+    { ...liveState(), providerGeneration: generation },
+    { ...caps, providerGeneration: generation },
+  );
+  renderHosted();
+  const dialog = openMemory();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the stored row');
+  const recallOf = () => dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`);
+  expect(recallOf()?.disabled).toBe(false);
+
+  // The radio drops while the session stays connected: the kept rows stay
+  // visible but turn view-only.
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+
+  // Caps and state move to another radio model with a newer provider
+  // generation while the radio stays unavailable: the old row is gone at
+  // once — the book is reset, not served to the new radio — and the notice
+  // stays.
+  const nextGeneration = Number(getCapabilities()?.providerGeneration ?? 0) + 1;
+  useState(
+    { ...liveState(), providerGeneration: nextGeneration } as ServerState,
+    { ...caps, model: 'IC-7610', providerGeneration: nextGeneration },
+  );
+  setRigConnected(false);
+  setRadioReady(false);
+  setControlConnected(false);
+  setRadioHealth(null);
+  flushSync();
+  expect(dialog.querySelector(`[data-testid="${testid}"]`)).toBeNull();
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+
+  // The fresh read serves the new radio, still view-only while unavailable.
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the new radio row');
+  expect(dialog.querySelector('[data-testid="mw-lost"]')).not.toBeNull();
+  expect(recallOf()?.disabled).toBe(true);
+});
+
+describe('MOR-6388 dual receivers without an A/B slot, through the page', () => {
+  const noSlot = (unread: string[] = []): ServerState => {
+    const state = liveState();
+    const fields = state.fieldStatus as Record<string, unknown>;
+    for (const path of Object.keys(fields)) if (/activeSlot|vfo[AB]/.test(path) || unread.includes(path)) fields[path] = { ...fresh, observed: false, freshness: 'unknown', availability: 'missing' };
+    return { ...state, providerGeneration: Number(getCapabilities()?.providerGeneration ?? 0) } as ServerState;
+  };
+  const withGeneration = (caps: Capabilities) => ({ ...caps, providerGeneration: Number(getCapabilities()?.providerGeneration ?? 0) });
+  it('IC-7610 number grid: a click recalls', () => {
+    useState(noSlot(), withGeneration(recallCaps('IC-7610', ['memory_write', 'memory_clear'])));
+    renderHosted(); const dialog = openMemory();
+    press(dialog.querySelector<HTMLElement>('[data-testid="mw-slot-5"]')!); flushSync();
+    expect(commands()).toEqual([{ name: 'set_memory_mode', params: { channel: 5, recall: true } }]);
+    for (const id of ['mw-store', 'mw-clear-open']) expect(dialog.querySelector(`[data-testid="${id}"]`)!.getAttribute('aria-disabled')).toBeNull();
+  });
+  it.each([[[], null], [['active'], 'which receiver'], [['main.mode'], 'frequency and mode']] as const)('RigPlane row with %j unread', (unread, reason) => {
+    useState(noSlot([...unread]), withGeneration(liveCaps()));
+    persistMemoryChannels(new Map([[5, { freq: 14_074_000, mode: 'USB', name: '' }]]));
+    renderHosted(); const dialog = openMemory();
+    const row = dialog.querySelector<HTMLButtonElement>('[data-testid="mw-row-local/5"] button')!;
+    if (reason !== null) expect(row.title).toContain(reason);
+    expect(row.getAttribute('aria-disabled')).toBe(reason === null ? null : 'true');
+    press(row); flushSync();
+    expect(commands()).toHaveLength(reason === null ? 2 : 0);
+  });
+});
+
+// The FTX-1 reports its memory mode; the Icom radios only acknowledge ours.
+it.each([
+  ['IC-705', { lastCommandedSource: 'memory', lastRecalledGroup: 12, lastRecalledChannel: 4 }, 'MEM 4'],
+  ['IC-7300', { lastCommandedSource: 'memory', lastRecalledGroup: 0, lastRecalledChannel: 7 }, 'MEM 7'],
+  ['FTX-1', { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' }, 'MEM 25 · Cape Coral'],
+])('%s: the open window shows the channel and its button returns to the VFO (MOR-5861)', (model, tuning, text) => {
+  useState({ ...liveState(), ...tuning } as ServerState, {
+    ...liveCaps(), model, capabilities: ['dual_rx', 'select_tuning_source'],
+  });
+  renderHosted('desktop-v2', [[MEMORY_TAG_LEAVE_CONTEXT_KEY, memoryTagLeave]]);
+  const dialog = openMemory();
+  expect(dialog.querySelector('[data-testid="memory-return"] [data-memory-tag]')?.textContent).toBe(text);
+  press(dialog.querySelector<HTMLElement>('[data-testid="memory-return-vfo"]')!);
+  flushSync();
+  expect(commands()).toEqual([{ name: 'set_memory_mode', params: { source: 'vfo' } }]);
 });

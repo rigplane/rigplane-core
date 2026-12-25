@@ -150,6 +150,7 @@ nav:
       - TCI Setup (Control Phase): guide/tci-setup.md
       - Audio Recipes: guide/audio-recipes.md
       - Web UI: guide/web-ui.md
+      - Memory Channels as CSV: guide/memory-csv.md
       - SDR Panadapter: guide/sdr-panadapter.md
       - Operating Away From Home: guide/remote-operation.md
       - Diagnostic Reports: guide/diagnostic-reports.md
