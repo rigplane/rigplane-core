@@ -265,6 +265,7 @@ from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
     provider_mode_catalog,
+    provider_preamp_values,
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
@@ -1087,6 +1088,7 @@ def _provider_owned_capability_facts(
     what can be chosen.
     """
     modes = provider_mode_catalog(radio)
+    preamp = provider_preamp_values(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
@@ -1094,6 +1096,10 @@ def _provider_owned_capability_facts(
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
+        # MOR-6232: the RigPlane preamp levels the daemon lists: level 0
+        # (off) is always valid, levels 1..N select its N values in order.
+        # Unknown (not a provider-owned radio) claims nothing.
+        "preValues": [] if preamp is None else [0, *range(1, len(preamp) + 1)],
     }
 
 
@@ -1680,7 +1686,11 @@ class WebServer:
             max_sessions_per_client=self._config.max_controller_sessions_per_ip,
         )
         self._command_queue.bind_controller(self._controller)
-        self._controller_handler_tasks: dict[ControllerTicket, asyncio.Task[Any]] = {}
+        #: Done when the channel's handler has ended. Not the connection's task:
+        #: closing the socket of a vanished peer can take minutes (MOR-6200).
+        self._controller_handler_tasks: dict[
+            ControllerTicket, asyncio.Future[None]
+        ] = {}
         self._controller_audio_cleanup: set[asyncio.Future[Any]] = set()
         self._controller_enforcement_ready = False
         self._controller_installed = False
@@ -5013,6 +5023,14 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts. A recognized model whose
+            # daemon gives no preamp list must not advertise the
+            # profile's steps while the backend refuses every level
+            # above 0.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
             # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
             # configured model that resolved to this profile lends its
             # catalogs here too, never the shape of a provider-owned state.
@@ -5029,6 +5047,11 @@ class WebServer:
             modes = provider_mode_catalog(self._radio)
             if modes:
                 capabilities["modes"] = list(modes)
+            # MOR-6232: the same for the preamp choices -- the levels the
+            # daemon lists, with level 0 (off) always valid.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5961,6 +5984,12 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts -- the same override as the
+            # state payload above.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                payload["preValues"] = [0, *range(1, len(preamp) + 1)]
         else:
             payload.update(_provider_owned_capability_facts(self._radio, caps))
         topology = _provider_owned_topology(self._radio, caps)
@@ -6573,7 +6602,7 @@ class WebServer:
         authority = self._managed_tx_authority()
         if authority is None:
             raise ControllerError("controller_not_ready", 503)
-        await authority.force_off()
+        await authority.release_ours()
         tasks = tuple(self._controller_handler_tasks.values())
         if tasks:
             await asyncio.gather(
@@ -6629,7 +6658,7 @@ class WebServer:
         if ticket.remote and self._controller.fence_audio(ticket, source):
             authority = self._managed_tx_authority()
             if authority is not None:
-                await authority.force_off()
+                await authority.release_ours()
 
     def _controller_track_audio_stop(self, stop: Awaitable[Any]) -> asyncio.Future[Any]:
         """Retain cleanup currency through timeout; a refused close stays blocked."""
@@ -9297,6 +9326,7 @@ class WebServer:
         # have no keepalive task — the controller session watchdog is the
         # one expiry mechanism (it aborts the registered channel).
         keepalive: asyncio.Task[Any] | None = None
+        ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         if transport == "ws":
             keepalive = asyncio.create_task(
                 cast(Any, conn).keepalive_loop(self._config.keepalive_interval)
@@ -9306,9 +9336,7 @@ class WebServer:
                 self._controller.add_channel(ticket, conn.abort)
             if ticket.remote:
                 self._controller.add_channel(ticket, conn.abort)
-                task = asyncio.current_task()
-                assert task is not None
-                self._controller_handler_tasks[ticket] = task
+                self._controller_handler_tasks[ticket] = ended
         try:
             if ticket is None or kind == "api":
                 # No ambient session on the api channel — keyless or keyed:
@@ -9327,6 +9355,7 @@ class WebServer:
                 exc,
             )
         finally:
+            ended.set_result(None)
             if ticket is not None:
                 self._controller.detach(ticket)
                 self._controller_handler_tasks.pop(ticket, None)

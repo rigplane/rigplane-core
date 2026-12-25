@@ -194,7 +194,7 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     vi.resetModules();
   });
 
-  it('1. double tap with transmit_on held back, link drops, second press sends one force_off; late accept and link return do not rekey', async () => {
+  it('1. double tap with transmit_on held back, link drops, second press stops; the late accept gets one more silent force_off, link return does not rekey', async () => {
     const { wsClient, connection, host, facade, socket, notes, offNotes } = await setup();
     facade.pttOn();
     await vi.waitFor(() => expect(sentOps).toEqual(['ptt_on']));
@@ -221,7 +221,7 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     connection.setRadioReady(true);
     await settle();
 
-    expect(sentOps).toEqual(['ptt_on', 'ptt_off', 'transmit_on', 'force_off']);
+    expect(sentOps).toEqual(['ptt_on', 'ptt_off', 'transmit_on', 'force_off', 'force_off']);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle', intent: null });
     expect(notes).toEqual([]);
 

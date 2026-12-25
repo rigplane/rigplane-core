@@ -1594,9 +1594,11 @@ class _ChannelSetPeer:
         kinds: tuple[str, ...],
         *,
         lone_labels: tuple[str, ...] = (),
+        may_close: tuple[str, ...] = (),
     ) -> None:
         """Open every production channel of each kind on one peer, plus
-        ``lone_labels`` as single ordered channels (a half without its pair)."""
+        ``lone_labels`` as single ordered channels (a half without its pair).
+        A label in ``may_close`` may be closed again by the time all are up."""
         from aiortc import RTCPeerConnection, RTCSessionDescription
 
         self._pc = RTCPeerConnection()
@@ -1615,7 +1617,11 @@ class _ChannelSetPeer:
             RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
         )
         await await_until(
-            lambda: all(c.readyState == "open" for c in self._channels.values()),
+            lambda: all(
+                c.readyState == "open"
+                or (label in may_close and c.readyState == "closed")
+                for label, c in self._channels.items()
+            ),
             timeout=15.0,
             description="data channels open",
         )
@@ -3446,27 +3452,72 @@ async def test_split_attach_before_control_is_held_then_attaches(
         await _tear_down_stack(stack)
 
 
+def _hold_attach_start(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> tuple[asyncio.Event, list[Any]]:
+    """Keep the attach bound of ``kind`` from starting until the event is set.
+
+    The bound starts with ``_attach_and_serve``, when the server sees the
+    channel open. A test that shortens it has to get its own attach there
+    first: on a slow host the 1 s ran out between the channel opening and the
+    send, and the send raised ``InvalidStateError``. Returns the event and the
+    held connections.
+    """
+    from rigplane.web.transport import webrtc_session
+
+    release = asyncio.Event()
+    held: list[Any] = []
+    manager = webrtc_session.WebRtcSessionManager
+    serve = manager._attach_and_serve  # noqa: SLF001
+
+    async def hold(
+        self: Any, session_id: str, session: Any, conn: Any, conn_kind: str
+    ) -> None:
+        if conn_kind == kind:
+            held.append(conn)
+            await release.wait()
+        await serve(self, session_id, session, conn, conn_kind)
+
+    monkeypatch.setattr(manager, "_attach_and_serve", hold)
+    return release, held
+
+
+async def _attach_frame_arrived(held: list[Any]) -> None:
+    """Wait until the held connection has the client's frame queued."""
+    await await_until(
+        lambda: held and held[0]._queue.qsize(),  # noqa: SLF001
+        timeout=10.0,
+        description="the attach frame at the server",
+    )
+
+
 @_webrtc
-@pytest.mark.realtime(reason="waits for the real (patched 1 s) attach bound")
+@pytest.mark.timeout(60)
 async def test_split_attach_without_control_closes_at_the_attach_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A held attach never extends the attach bound: with no control attach
-    the scope pair is closed once the bound (patched to 1 s) runs out."""
+    the server still holds the scope pair just inside the bound (patched to
+    1 s) and has closed it just past it, on virtual time."""
     from rigplane.web.transport import webrtc_session
 
-    monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+    release, held = _hold_attach_start(monkeypatch, "scope")
     stack = await _stand_up_stack(tmp_path, audio=True)
     peer = _ChannelSetPeer()
     try:
         await peer.connect(stack.web, ("control", "scope"))
         key = await _acquire_session(stack.web.port)
-        loop = asyncio.get_running_loop()
-        started = loop.time()
         peer.send_text("scope", _attach_text("scope", key))  # once
+        await _attach_frame_arrived(held)
+        async with VirtualClock.on_running_loop() as clock:
+            monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+            release.set()
+            await clock.elapse(0.9)
+            assert held[0].is_alive()
+            await clock.elapse(0.2)
+            assert not held[0].is_alive()
         await _channel_closed(peer._channels["scope-text"])  # noqa: SLF001
         await _channel_closed(peer._channels["scope"])  # noqa: SLF001
-        assert loop.time() - started <= 1.0 + 2.0
         assert peer.take("scope") is None  # never acked
     finally:
         await peer.close()
@@ -3483,15 +3534,36 @@ async def test_split_half_without_its_pair_is_closed_at_the_attach_bound(
     from rigplane.web.transport import webrtc_session
 
     monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+    # Control shares that bound, and it is not what is tested here.
+    release, held = _hold_attach_start(monkeypatch, "control")
+    armed: list[float] = []  # how long the lone half was given
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+
+    def recorded(delay: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        manager = webrtc_session.WebRtcSessionManager
+        if callback is manager._close_unpaired:  # noqa: SLF001
+            armed.append(delay)
+        return call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", recorded)
     stack = await _stand_up_stack(tmp_path)
     peer = _ChannelSetPeer()
     try:
-        await peer.connect(stack.web, ("control",), lone_labels=("scope-text",))
+        await peer.connect(
+            stack.web,
+            ("control",),
+            lone_labels=("scope-text",),
+            may_close=("scope-text",),
+        )
         lone = peer._channels["scope-text"]  # noqa: SLF001
         key = await _acquire_session(stack.web.port)
         peer.send_text("control", _attach_text("control", key))
+        await _attach_frame_arrived(held)
+        release.set()
         assert (await _frame(peer, "control", "hello"))["type"] == "hello"
         await _channel_closed(lone, timeout=1.0 + 5.0)
+        assert armed == [1.0]
         assert _registered(stack, "scope") == 0
         await _control_alive(peer)
     finally:

@@ -52,6 +52,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
+from rigplane.core.tx_target import KnownTxTarget, tx_target_from_dict
 from rigplane.startup_abort import StartupAbortReason, StartupCriticalReadFailure
 
 __all__ = [
@@ -3270,7 +3271,8 @@ def availability_clause_holds(clause: AvailabilityClause, value: Any) -> bool:
     """Return whether one ``available_when`` clause holds for ``value``.
 
     ``min``/``max`` compare numerically and read False against a value that
-    is not a number.
+    is not a number. ``same_receiver_as`` compares two fields and is resolved
+    by :func:`_clause_state`, not here.
     """
 
     operator = AvailabilityOperator(str(clause.operator))
@@ -3305,6 +3307,55 @@ def _clause_source(snapshot: StateSnapshot, path: FieldPath) -> FieldSnapshot | 
     return None
 
 
+def _named_receiver(source: FieldSnapshot | None) -> str | None:
+    """The receiver a field's value names, ``None`` when it names none.
+
+    Reads the transmit target (typed or as its wire mapping; an ``unknown``
+    target names no receiver) and the plain ``"MAIN"``/``"SUB"`` selection.
+    """
+
+    if source is None:
+        return None
+    value = source.value
+    if isinstance(value, Mapping):
+        value = tx_target_from_dict(value)
+    if isinstance(value, KnownTxTarget):
+        return value.receiver
+    return value if isinstance(value, str) else None
+
+
+def _clause_state(clause: AvailabilityClause, snapshot: StateSnapshot) -> bool | None:
+    """Whether ``clause`` holds in ``snapshot``; ``None`` while unobserved.
+
+    A clause whose ``only_while`` field does not read true holds. A
+    ``same_receiver_as`` clause is contradicted only by two known, different
+    receivers: while either side is unknown it holds.
+    """
+
+    if clause.only_while is not None:
+        guard = _clause_source(snapshot, clause.only_while)
+        if guard is None or guard.value is not True:
+            return True
+    source = _clause_source(snapshot, clause.field)
+    if clause.operator is AvailabilityOperator.SAME_RECEIVER_AS:
+        left = _named_receiver(source)
+        right = _named_receiver(_clause_source(snapshot, clause.value))
+        return left is None or right is None or left == right
+    if source is None:
+        return None
+    return availability_clause_holds(clause, source.value)
+
+
+#: Operators whose failure a profile's ``unavailable_reason`` describes.
+_REASONED_AVAILABILITY_OPERATORS = frozenset(
+    {
+        AvailabilityOperator.MIN,
+        AvailabilityOperator.MAX,
+        AvailabilityOperator.SAME_RECEIVER_AS,
+    }
+)
+
+
 def resolve_available_when(
     profile: RadioAcquisitionProfile,
     snapshot: StateSnapshot,
@@ -3326,8 +3377,8 @@ def resolve_available_when(
 
     When supplied, ``unavailable_reasons`` records each excluded field's
     profile-declared :class:`UnavailableReason` — but only while the clauses
-    that fail are exactly the numeric-bound (``min``/``max``) ones the reason
-    vocabulary describes (MOR-5710). A field excluded by an identity clause
+    that fail are exactly the ones the reason vocabulary describes: numeric
+    bounds (``min``/``max``, MOR-5710) and ``same_receiver_as``. A field excluded by an identity clause
     (e.g. FTX-1 ATT's ``active == "MAIN"`` while SUB is active) carries no
     profile wording: the bound reason would misreport why.
     """
@@ -3339,13 +3390,14 @@ def resolve_available_when(
         state: bool | None = True
         mode_change: float | None = None
         for clause in policy.available_when:
-            source = _clause_source(snapshot, clause.field)
-            if source is None:
+            allowed = _clause_state(clause, snapshot)
+            if allowed is None:
                 state = None
                 continue
-            allowed = availability_clause_holds(clause, source.value)
+            source = _clause_source(snapshot, clause.field)
             if (
                 mode_blocked_fields is not None
+                and source is not None
                 and clause.field.family is FieldFamily.FREQ_MODE
                 and clause.field.slot is VfoSlot.ACTIVE
                 and clause.field.name == "mode"
@@ -3376,12 +3428,10 @@ def resolve_available_when(
             failing = [
                 clause
                 for clause in policy.available_when
-                if (source := _clause_source(snapshot, clause.field)) is not None
-                and not availability_clause_holds(clause, source.value)
+                if _clause_state(clause, snapshot) is False
             ]
             if failing and all(
-                AvailabilityOperator(str(clause.operator))
-                in (AvailabilityOperator.MIN, AvailabilityOperator.MAX)
+                clause.operator in _REASONED_AVAILABILITY_OPERATORS
                 for clause in failing
             ):
                 unavailable_reasons[path] = policy.unavailable_reason

@@ -537,6 +537,7 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
       const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]')!;
       expect(unkey).not.toBeNull();
+      expect(unkey.hasAttribute('data-rp-unkey')).toBe(true);
       unkey.click();
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     } finally {
@@ -1174,6 +1175,140 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
       expect(txEl()).toBeNull();
       expect(faultEl()).toBeNull();
       expect(['', '0px']).toContain(edge());
+    } finally {
+      unmount(instance);
+    }
+  });
+});
+
+// ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────
+//
+// The same one shared press rule (`createUnkeyPress`) as the layout and the
+// semantic surface, pinned against the real global button with real pointer
+// events. Only `force_off` operations are counted below.
+describe('global UNKEY press rule (MOR-5766)', () => {
+  const OWED_ON_AIR = {
+    intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed',
+  } as const;
+
+  const down = (el: Element, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  const upOn = (el: Element | Document, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  /** The detail-0 activation click the browser fires for Enter, Space, or `click()`. */
+  const activate = (el: HTMLElement) => { el.click(); flushSync(); };
+  /** A real pointer-caused click: taps and mouse clicks carry detail > 0. */
+  const pointerClick = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    flushSync();
+  };
+  const keyPress = (el: HTMLElement, key: string) => {
+    // jsdom fires no activation click for keys; the click below is the one
+    // the browser produces (on key down for Enter, on key up for Space).
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    activate(el);
+  };
+  const forceOffs = () => txHarness.trace().filter((t) => t.operation === 'force_off').length;
+
+  /** Mounts the host with the retained owed claim, so the global UNKEY shows. */
+  function mountOwed() {
+    emitTx({ ...OWED_ON_AIR });
+    const instance = mountAt(AppGlobalHost);
+    txHarness.emitStale();
+    flushSync();
+    const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    return { instance, unkey };
+  }
+
+  it('press and release: one stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('press, element removed, release elsewhere: one stop', () => {
+    const { instance, unkey } = mountOwed();
+    down(unkey);
+    expect(forceOffs()).toBe(1);
+    unmount(instance);
+    upOn(document);
+    expect(forceOffs()).toBe(1);
+  });
+
+  it.each(['Enter', ' '] as const)('%s: one stop', (key) => {
+    const { instance, unkey } = mountOwed();
+    try {
+      keyPress(unkey, key);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('click(): one stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      activate(unkey);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('pointer down on another key, up and click on UNKEY: no stop', () => {
+    const { instance, unkey } = mountOwed();
+    const other = document.createElement('button');
+    other.textContent = 'other';
+    document.body.appendChild(other);
+    try {
+      // A real pointer click lands on the element under the lifted finger.
+      down(other);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(0);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('press, drag off, then Enter: two stops in all', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(document.body);
+      keyPress(unkey, 'Enter');
+      expect(forceOffs()).toBe(2);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('secondary mouse button: no stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey, { button: 2, pointerId: 2 });
+      upOn(unkey, { button: 2, pointerId: 2 });
+      unkey.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+      flushSync();
+      expect(forceOffs()).toBe(0);
     } finally {
       unmount(instance);
     }
