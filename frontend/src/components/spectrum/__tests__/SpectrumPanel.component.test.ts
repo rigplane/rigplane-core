@@ -1248,16 +1248,24 @@ describe('SpectrumPanel component', () => {
       paints.push({ pixels, width, height, options: { ...options },
         lineTo: [...painted.lineTo.mock.calls], moveTo: [...painted.moveTo.mock.calls] });
     });
+    // A held peak expires after 150 ms: time moves only here, so a slow host
+    // cannot expire it and hide history that the wider payload failed to retire.
+    let clock = 1_000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => clock);
     try {
       mountPanel({ autoFloor: false });
       emitFrame({ pixels: new Uint8Array([80, 80]), sequence: 1, sentAtMs: 1_000 });
       await flushWaterfallPaint();
       expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
+      clock += 40;
       emitFrame({ pixels: new Uint8Array([0, 0]), sequence: 2, sentAtMs: 1_100 });
       await flushWaterfallPaint();
       const fallingStepY = 100 * (1 - Math.sqrt(Math.exp(-100 / 400)));
       expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && Math.abs(y - fallingStepY) < 1e-5)).toBe(true);
+      // The peak of frame 1 is still held when the width changes.
+      expect(paints.at(-1)!.lineTo.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
       const widened = paints.length;
+      clock += 40;
       emitFrame({ pixels: new Uint8Array([0, 0, 0, 0]), sequence: 3, sentAtMs: 1_200 });
       await flushWaterfallPaint();
       const before = paints[widened - 1]!, first = paints[widened]!;
@@ -1271,6 +1279,7 @@ describe('SpectrumPanel component', () => {
       expect(first.lineTo).toEqual(fresh.lineTo.mock.calls);
       expect(first.moveTo).toEqual(fresh.moveTo.mock.calls);
     } finally {
+      nowSpy.mockRestore();
       spectrumRendererHarness.render.mockImplementation(original);
       globalThis.ResizeObserver = previousObserver;
     }
