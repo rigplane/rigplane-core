@@ -87,10 +87,6 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
   // read off the shared option list (capabilities built from the real
   // producer type; the null case is "not known yet", which must not drop).
   it('shows one Standard entry instead of AUTO and Standard', () => {
-    const source = readCatalogue();
-    const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
-    expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
-    expect(match![1]).not.toMatch(/value:\s*'auto'/);
     for (const development of [true, false]) {
       const values = getLayoutOptions(development, null).map(option => option.value);
       expect(values).toContain('standard');
@@ -104,8 +100,6 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(resolveLayoutSelection('standard')).toBe('standard');
     expect(resolveLayoutSelection('lcd-cockpit')).toBe('lcd-cockpit');
     expect(resolveLayoutDisplay('auto', true, null)).toBe('standard');
-    const source = readCatalogue();
-    expect(source).toMatch(/resolveLayoutDisplay\(getLayoutMode\(\)\)/);
   });
 
   it('keeps two-receiver layouts while capabilities are unknown, drops them on a one-receiver radio', () => {
@@ -143,11 +137,9 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     const options = getLayoutOptions(true, null);
     expect(options.length).toBeGreaterThan(0);
     for (const option of options) {
-      expect(option.hint?.trim(), `hint of ${option.value}`).not.toBe('');
+      expect(option.hint.trim(), `hint of ${option.value}`).toMatch(/^[^\r\n]+$/);
     }
     expect(options.find(option => option.value === 'standard')?.hint).toBe('The standard desktop screen.');
-    const source = readCatalogue();
-    expect(source).toMatch(/<option value=\{opt\.value\} title=\{opt\.hint\}>/);
   });
 
   it('declares the dual SDR face entry (skin code stays) but hides it in the shipped build', () => {

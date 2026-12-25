@@ -1,8 +1,9 @@
-import type { CanonicalLayoutMode, LayoutMode } from '$lib/stores/layout.svelte';
+import type { CanonicalLayoutMode, LayoutMode } from '../../presentation/layout-mode';
+import type { Capabilities } from '$lib/types/capabilities';
 import { LOCAL_SUPERVISOR_META_NAME } from './manifest';
 import { runtime } from '$lib/runtime';
 import { getRadioPowerOn } from '$lib/stores/connection.svelte';
-import { getCapabilities, hasCapability, type Capabilities } from '$lib/stores/capabilities.svelte';
+import { hasCapability } from '$lib/stores/capabilities.svelte';
 import { derivePresentationCapabilities } from '$lib/runtime/adapters/presentation-capabilities';
 import { followFallbackChain, getLayout, TOPOLOGY_CLASSES, type TopologyClass } from '../../presentation/layouts/contract';
 // Side-effect import, the same idiom `skins/registry.ts` uses for the same
@@ -185,7 +186,7 @@ export function resolveLayoutSelection(mode: LayoutMode): CanonicalLayoutMode {
 export function resolveLayoutDisplay(
   mode: LayoutMode,
   development = import.meta.env.DEV,
-  capabilities: Capabilities | null = getCapabilities(),
+  capabilities: Capabilities | null = null,
 ): CanonicalLayoutMode {
   const selected = resolveLayoutSelection(mode);
   const listed = (id: string): boolean =>
@@ -248,7 +249,7 @@ export function hasHiddenLayoutOptIn(): boolean {
   }
 }
 
-/** Whether `value` is offered by `getLayoutOptions` under the same terms. */
+/** Catalogue membership and release visibility, before radio topology filtering. */
 export function isLayoutOffered(value: unknown, development = import.meta.env.DEV): value is CanonicalLayoutMode {
   if (typeof value !== 'string') return false;
   if (!skinOptions.some(option => option.value === value)) return false;
@@ -259,7 +260,7 @@ export function isLayoutOffered(value: unknown, development = import.meta.env.DE
 
 export function getLayoutOptions(
   development = import.meta.env.DEV,
-  capabilities: Capabilities | null = getCapabilities(),
+  capabilities: Capabilities | null = null,
 ) {
   return skinOptions
     .filter(option => isLayoutOffered(option.value, development) && admitsLiveTopology(option.value, capabilities))

@@ -250,7 +250,10 @@ describe('installed host API v3 with production UI handlers', () => {
     });
     expect(JSON.parse(localStorage.getItem('rigplane:workspace')!).layout).toBe('auto');
     expect(host().getLayouts().map(option => option.value)).not.toContain('auto');
-    expect(host().getLayouts().find(option => option.value === 'standard')?.hint).toBeTruthy();
+    const standardHint = host().getLayouts().find(option => option.value === 'standard')?.hint;
+    const standardOption = document.querySelector<HTMLOptionElement>('select.skin-select option[value="standard"]');
+    expect(standardHint).toBeTruthy();
+    expect(standardOption?.title).toBe(standardHint);
   }, 30000);
 
   it.each([1, 2] as const)('offers two-receiver layouts only with %i receivers once capabilities arrive', async receivers => {

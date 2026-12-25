@@ -160,10 +160,10 @@
   // two-receiver layout on a one-receiver radio shows its manifest fallback
   // instead of a blank select. `resolveLayoutDisplay` is the shared mapping
   // the settings panel uses too.
-  let layoutMode = $derived.by<LayoutMode>(() => resolveLayoutDisplay(getLayoutMode()));
+  const layoutMode = $derived(resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps));
   // Shared catalogue keeps release filtering identical to the extension API;
   // reactive so two-receiver entries leave once capabilities arrive.
-  let skinOptions = $derived(getLayoutOptions());
+  const skinOptions = $derived(getLayoutOptions(undefined, runtime.caps));
   const hostDeclaration = readHostDeclaration();
 
   function handleSkinChange(ev: Event) {

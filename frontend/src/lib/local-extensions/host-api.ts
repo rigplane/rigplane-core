@@ -124,7 +124,7 @@ export function createLocalExtensionHostApi(
     disconnect: () => getHostUi()?.disconnect() ?? false,
     setRadioPower: (on) => typeof on === 'boolean' && (getHostUi()?.setRadioPower(on) ?? false),
     openRadioControls: () => getHostUi()?.openRadioControls() ?? false,
-    getLayouts: () => getLayoutOptions(),
+    getLayouts: () => getLayoutOptions(undefined, deps.getCapabilities()),
     setLayout(id) {
       // MOR-6667: 'auto' has no entry of its own (the list shows Standard),
       // but it stays an accepted id — a saved 'auto' keeps working and the

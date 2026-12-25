@@ -116,10 +116,13 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
   });
 
   it('MOR-6667: a saved two-receiver layout on a one-receiver radio shows its manifest fallback and stays stored', () => {
-    setCapabilities(makeOneReceiverCapabilities());
     setLayout('peer-split');
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
+    expect(sel.value).toBe('peer-split');
+    setCapabilities(makeOneReceiverCapabilities());
+    flushSync();
+    expect(Array.from(sel.options, option => option.value)).not.toContain('peer-split');
     expect(sel.value).toBe('lcd-cockpit');
     expect(getWorkspace().layout).toBe('peer-split');
     unmount(component);

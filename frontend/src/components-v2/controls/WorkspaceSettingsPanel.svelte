@@ -35,6 +35,7 @@
   import { getAvailableThemes, setThemeUserChoice } from '../theme/theme-switcher';
   import { t } from '$lib/i18n';
   import { getLayoutOptions, resolveLayoutDisplay } from '$lib/local-extensions/host-ui';
+  import { runtime } from '$lib/runtime';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
   // MOR-6667: labels and tooltips come from the shared catalogue — the same
   // source as the status-bar list and the extension API — never humanize()d
@@ -43,13 +44,14 @@
   // one-receiver radio shows its manifest fallback (`resolveLayoutDisplay`)
   // while the stored value is untouched. Reactive so two-receiver entries
   // leave once capabilities arrive.
-  const layoutOptions = $derived(
-    WORKSPACE_LAYOUT_IDS.flatMap((id) => {
-      const found = getLayoutOptions().find((option) => option.value === id);
-      return found ? [{ value: id, label: found.label, hint: found.hint }] : [];
-    }),
-  );
-  const displayedLayout = $derived(resolveLayoutDisplay(getLayoutMode()));
+  const layoutOptions = $derived.by(() => {
+    const offered = getLayoutOptions(undefined, runtime.caps);
+    return WORKSPACE_LAYOUT_IDS.flatMap((id) => {
+      const option = offered.find((entry) => entry.value === id);
+      return option ? [option] : [];
+    });
+  });
+  const displayedLayout = $derived(resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
    *  current skin's declared languages (the resolved skin, from RadioLayout). */
