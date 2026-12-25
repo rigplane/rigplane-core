@@ -21,6 +21,11 @@
   import { CAPABILITY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { t } from '$lib/i18n';
   import type { TransmitCapability } from '$lib/transmit-capabilities';
+  import {
+    fieldClaimsEscape, isBackdropClick, pushModalDialog, queryForceOffControl, trapTab,
+    type ModalSeat,
+  } from '../ui/dialog-behaviour';
+  import { modalDialogOpened } from '../ui/modal-count.svelte';
 
   type Props = {
     open: boolean;
@@ -60,38 +65,49 @@
     if (open && error) closeBtn?.focus();
   });
 
-  // Escape = cancel; keep the Tab cycle inside the dialog (same trap as
-  // SendReportDialog).
-  function handleKeydown(ev: KeyboardEvent): void {
+  // MOR-6204: while open this dialog covers the layout — register it so the
+  // App-global host knows its force-off UNKEY must show on transmit (the
+  // desktop UNKEY sits under this backdrop).
+  $effect(() => {
     if (!open) return;
+    return modalDialogOpened();
+  });
+
+  // MOR-6318: the topmost dialog owns Tab and Escape. A dialog underneath
+  // must not take a step of this Tab cycle or close on this Escape.
+  let modalSeat: ModalSeat | null = null;
+  $effect(() => {
+    if (!open) return;
+    modalSeat = pushModalDialog();
+    return () => {
+      modalSeat?.release();
+      modalSeat = null;
+    };
+  });
+
+  // Escape = cancel; keep the Tab cycle inside the dialog (same trap as
+  // SendReportDialog, shared with the window elements in ui/dialog-behaviour).
+  function handleKeydown(ev: KeyboardEvent): void {
+    if (!open || !modalRoot || (modalSeat !== null && !modalSeat.isTopmost())) return;
     if (ev.key === 'Escape') {
+      // A marked field with text claims this keypress and clears itself.
+      if (fieldClaimsEscape(ev.target)) return;
       ev.preventDefault();
+      // The dialog below must not see this key once this one has closed.
+      ev.stopImmediatePropagation();
       onCancel();
       return;
     }
-    if (ev.key !== 'Tab' || !modalRoot) return;
-    const focusables = modalRoot.querySelectorAll<HTMLElement>(
-      'button, [href], [tabindex]:not([tabindex="-1"])',
-    );
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement as HTMLElement | null;
-    if (ev.shiftKey && active === first) {
-      ev.preventDefault();
-      last.focus();
-    } else if (!ev.shiftKey && active === last) {
-      ev.preventDefault();
-      first.focus();
-    }
+    // The global force-off UNKEY stays in the cycle, as in the other dialogs.
+    if (trapTab(modalRoot, ev, undefined, queryForceOffControl())) ev.stopImmediatePropagation();
   }
 
   function handleBackdropClick(ev: MouseEvent): void {
-    if (ev.target === ev.currentTarget) onCancel();
+    if (isBackdropClick(ev)) onCancel();
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydowncapture={handleKeydown} />
 
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->

@@ -33,6 +33,20 @@ def test_ic7300_data_off_has_documented_filter_byte() -> None:
     ) == bytes.fromhex("fefe94e01a060000fd")
 
 
+@pytest.mark.parametrize("model", ["IC-7300", "G7250"])
+def test_data_off_and_on_carry_the_declared_filter_byte(model: str) -> None:
+    """The G7250 refuses ``1A 06 00 01`` over USB: off needs filter byte 00."""
+    profile = resolve_radio_profile(model=model)
+    commands = BoundCommands(profile.command_map)
+    head = f"fefe{profile.civ_addr:02x}e01a06"
+
+    assert profile.supports_capability("data_mode")
+    for on, wire in ((False, "0000"), (True, "0101")):
+        assert commands.set_data_mode(on, to_addr=profile.civ_addr) == bytes.fromhex(
+            f"{head}{wire}fd"
+        )
+
+
 @pytest.mark.parametrize("mode", [2, 3])
 def test_ic7300_refuses_undeclared_data_variants(mode: int) -> None:
     profile = resolve_radio_profile(model="IC-7300")

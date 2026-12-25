@@ -1,11 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
-import { fulfillControllerRoute, mockCapabilities, mockControllerHeartbeatAck, mockInfo, mockLocalControllerStatus, mockState } from './fixtures';
-import type { Capabilities } from '../../../src/lib/types/capabilities';
-import type { ServerState } from '../../../src/lib/types/state';
-import type {
-  LocalExtensionDescriptor,
-  LocalExtensionManifest,
-} from '../../../src/lib/local-extensions/manifest';
+import { prepareExtensionPage, type ExtensionPageOptions } from './local-extension-page';
+import type { LocalExtensionDescriptor } from '../../../src/lib/local-extensions/manifest';
 
 /**
  * MOR-6379 — collapsed local-extension pills must not cover the PTT button.
@@ -28,17 +23,6 @@ import type {
  * PTT centre hits PTT.
  */
 
-const state = mockState satisfies ServerState;
-const capabilities = mockCapabilities satisfies Capabilities;
-
-const managedTransmit = {
-  schemaVersion: 1, sampledAt: '2026-09-28T12:00:00.000Z',
-  managedTransmit: { status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
-    lastError: null, lastActuation: null, abortErrors: [],
-    tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null } },
-  txObservation: { observedPtt: 'off' },
-};
-
 // Fakes built from the real manifest types (`manifest.ts`): the host only
 // mounts same-origin entries it read from the manifest, then loads each
 // entry script, which registers itself on the host API.
@@ -47,15 +31,9 @@ const EXTENSIONS: LocalExtensionDescriptor[] = [
   { id: 'cw-console', entry: '/ext/cw-console.js', mount: 'floating-overlay', title: 'CW CONSOLE' },
 ];
 
-const manifest: LocalExtensionManifest = {
-  version: 1,
-  host_api: '3.0',
-  extensions: EXTENSIONS,
-};
-
 // Saved collapsed choice, in the legacy v1 shape the host still reads
 // (`dock-layout.ts`: v2 key first, then this v1 fallback).
-const dockLayoutV1 = {
+const dockLayoutV1: ExtensionPageOptions['layout'] = {
   version: 1,
   extensions: {
     assistant: { mode: 'collapsed' },
@@ -63,86 +41,7 @@ const dockLayoutV1 = {
   },
 };
 
-// MOR-6398: one panel EXPANDED (floating), one still collapsed.
-const expandedLayoutV1 = {
-  version: 1,
-  extensions: {
-    assistant: { mode: 'floating' },
-    'cw-console': { mode: 'collapsed' },
-  },
-};
-
 test.use({ hasTouch: true, isMobile: true });
-
-async function prepare(page: Page, layout: unknown = dockLayoutV1) {
-  const writes: string[] = [];
-  await page.addInitScript((saved) => {
-    localStorage.setItem('rigplane:local-extension-dock-layout:v1', JSON.stringify(saved));
-  }, layout);
-  // MOR-2242: without the supervisor advertisement the host never fetches the
-  // manifest. The real supervisor injects the tag into the served page.
-  await page.route((url) => url.pathname === '/', async (route) => {
-    const response = await route.fetch();
-    const html = await response.text();
-    if (!html.includes('<head>')) throw new Error('served page has no <head> to inject into');
-    await route.fulfill({
-      response,
-      body: html.replace('<head>', '<head><meta name="rigplane-local-supervisor">'),
-    });
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const pathname = new URL(request.url()).pathname;
-    if (request.method() !== 'GET') {
-      // Controller session admission (MOR-3534: one local session per
-      // browser, docs/api/web.md) is transport, not a radio write.
-      if (pathname === '/api/v1/controller') return fulfillControllerRoute(route);
-      // The local tuning-step preference is not a radio command (as in mobile-ptt-clearance).
-      if (pathname !== '/api/local/v1/rc28/tuning-step') writes.push(`${request.method()} ${pathname}`);
-      await route.fulfill({ status: 404, body: '{}' });
-      return;
-    }
-    if (pathname === '/api/local/v1/ui/manifest') {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(manifest) });
-      return;
-    }
-    const responses: Record<string, unknown> = {
-      '/api/v1/state': state,
-      '/api/v1/capabilities': capabilities,
-      '/api/v1/managed-transmit': managedTransmit,
-      '/api/v1/info': mockInfo,
-      '/api/v1/controller': mockLocalControllerStatus,
-    };
-    await route.fulfill({ status: pathname.startsWith('/api/local/') ? 404 : 200,
-      contentType: 'application/json', body: JSON.stringify(responses[pathname] ?? {}) });
-  });
-  await page.route('**/ext/*.js', async (route) => {
-    const id = new URL(route.request().url()).pathname.split('/').pop()?.replace(/\.js$/, '') ?? 'unknown';
-    const title = EXTENSIONS.find((extension) => extension.id === id)?.title ?? id;
-    // The tall filler makes an EXPANDED panel reach its maximum height, the
-    // way a real extension's content does; a collapsed panel never renders.
-    await route.fulfill({ status: 200, contentType: 'text/javascript',
-      body: `window.rigplaneExtensionHost.register({ id: ${JSON.stringify(id)}, title: ${JSON.stringify(title)}, render: function (container) { var fill = document.createElement('div'); fill.style.height = '1200px'; fill.textContent = ${JSON.stringify(title)} + ' filler'; container.appendChild(fill); } });` });
-  });
-  await page.routeWebSocket(/.*/, (socket) => {
-    socket.onMessage((message) => {
-      const frame = JSON.parse(String(message));
-      // Real Core acks session heartbeats (`controller_authority.py:
-      // heartbeat`); they are keepalive, not a radio command.
-      if (frame.type === 'controller_heartbeat') {
-        socket.send(JSON.stringify(mockControllerHeartbeatAck));
-        return;
-      }
-      if (frame.type !== 'subscribe') writes.push(String(message));
-    });
-    if (new URL(socket.url()).pathname === '/api/v1/ws') {
-      socket.send(JSON.stringify({ type: 'state_update', data: {
-        ...state, type: 'full', data: state,
-      } }));
-    }
-  });
-  return writes;
-}
 
 async function settled(page: Page, pills = 2, layoutRoot = '.m-layout') {
   await expect(page.locator(layoutRoot)).toBeVisible();
@@ -193,7 +92,7 @@ async function expectClearance(page: Page, where: string) {
 }
 
 test('collapsed extension pills stay clear of the PTT button (MOR-6379)', async ({ page }) => {
-  const writes = await prepare(page);
+  const writes = await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
   for (const viewport of [{ width: 390, height: 844 }, { width: 600, height: 1100 }]) {
     const size = `${viewport.width}×${viewport.height}`;
     await page.setViewportSize(viewport);
@@ -209,7 +108,7 @@ test('collapsed extension pills stay clear of the PTT button (MOR-6379)', async 
 });
 
 test('open TX settings sheet hides the pills, closing shows them (MOR-6379)', async ({ page }) => {
-  await prepare(page);
+  await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await settled(page);
@@ -234,65 +133,47 @@ test('open TX settings sheet hides the pills, closing shows them (MOR-6379)', as
   await expect(pills.nth(1)).toBeVisible();
 });
 
-/* ── MOR-6398: the controls UNDER the collapsed pills ─────────────────────
-   The collapsed pills hover 8px above the bottom bar (MOR-6379), but that
-   band is exactly where the scroller's last row rests at full scroll and
-   where the step picker's lowest rows open. While the pills show, the
-   scroller and the picker get that band as bottom room, so every control
-   scrolls/opens clear of the pills. No pills, no room: the rules are gated
-   on a `.local-extension-panel--collapsed` element existing, so a phone
-   without extension panels keeps its exact layout. */
-
 test('collapsed pills leave the last scroller row and the step picker reachable (MOR-6398)', async ({ page }) => {
-  await prepare(page);
+  await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await settled(page);
 
-  // Scroller: at full scroll its last control must rest above the pills.
-  // (page.evaluate serializes the function — the pill band is measured inline.)
-  const scroller = await page.evaluate(() => {
-    const content = document.querySelector<HTMLElement>('.m-content');
-    if (!content) throw new Error('the .m-content scroller is missing');
-    content.scrollTop = content.scrollHeight;
-    const contentRect = content.getBoundingClientRect();
-    const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-panel--collapsed'));
-    if (pills.length === 0) throw new Error('expected collapsed pills');
-    const pillTop = Math.min(...pills.map((pill) => pill.getBoundingClientRect().top));
-    const visible = Array.from(content.querySelectorAll<HTMLElement>('button'))
-      .map((button) => ({ label: (button.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 40), rect: button.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.height > 0 && rect.top < contentRect.bottom && rect.bottom > contentRect.top);
-    if (visible.length === 0) throw new Error('no visible buttons in the scroller');
-    const last = visible.reduce((lowest, item) => (item.rect.bottom > lowest.rect.bottom ? item : lowest));
-    return {
-      scrollable: content.scrollHeight > content.clientHeight + 1,
-      lastBottom: last.rect.bottom,
-      lastLabel: last.label,
-      pillTop,
-    };
-  });
-  expect(scroller.scrollable, 'the scroller must scroll for this check to mean anything').toBe(true);
-  expect(scroller.lastBottom,
-    `the last scroller control "${scroller.lastLabel}" ends at ${scroller.lastBottom.toFixed(1)}, `
-    + `under the collapsed pills (top ${scroller.pillTop.toFixed(1)}) — it can never scroll above them`)
-    .toBeLessThanOrEqual(scroller.pillTop + 1);
+  const pillTop = await page.locator('.local-extension-panel--collapsed').evaluateAll((pills) =>
+    Math.min(...pills.map((pill) => pill.getBoundingClientRect().top)));
+  const scroller = page.locator('.m-content');
+  await scroller.evaluate((el) => { el.scrollTop = 0; });
+  const scrollBox = (await scroller.boundingBox())!;
+  expect(scrollBox.y + scrollBox.height, 'the scrollport ends above the pills at scroll top')
+    .toBeLessThanOrEqual(pillTop + 1);
 
-  // Step picker: open it; its lowest row must end above the pills too.
+  await scroller.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const essentials = scroller.locator('#m-chip-panel-essentials');
+  for (const name of ['NB', 'NR', 'NOTCH']) {
+    const box = (await essentials.getByRole('button', { name, exact: true }).boundingBox())!;
+    expect(box.y, `${name} can scroll into the scrollport`).toBeGreaterThanOrEqual(scrollBox.y - 1);
+    expect(box.y + box.height, `${name} is fully inside the scrollport`)
+      .toBeLessThanOrEqual(scrollBox.y + scrollBox.height + 1);
+  }
+
   await page.locator('.m-tune-step').click();
-  await expect(page.locator('.m-step-option').first()).toBeVisible();
-  const picker = await page.evaluate(() => {
-    const options = Array.from(document.querySelectorAll<HTMLElement>('.m-step-option'));
-    if (options.length === 0) throw new Error('the step picker did not open');
-    const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-panel--collapsed'));
-    if (pills.length === 0) throw new Error('expected collapsed pills');
-    const pillTop = Math.min(...pills.map((pill) => pill.getBoundingClientRect().top));
-    const bottoms = options.map((option) => option.getBoundingClientRect().bottom);
-    return { lastBottom: Math.max(...bottoms), count: options.length, pillTop };
-  });
-  expect(picker.lastBottom,
-    `the step picker's lowest of ${picker.count} rows ends at ${picker.lastBottom.toFixed(1)}, `
-    + `under the collapsed pills (top ${picker.pillTop.toFixed(1)})`)
-    .toBeLessThanOrEqual(picker.pillTop + 1);
+  const lastStep = page.locator('.m-step-option').last();
+  await lastStep.scrollIntoViewIfNeeded();
+  const stepBox = (await lastStep.boundingBox())!;
+  expect(stepBox.y + stepBox.height, 'the last tuning step ends above the pills').toBeLessThanOrEqual(pillTop + 1);
+  await lastStep.click();
+  await expect(page.locator('.m-step-picker')).toHaveCount(0);
+});
+
+test('the scroller and step picker keep their normal spacing without collapsed pills (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, { extensions: [] });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page, 0);
+
+  await expect(page.locator('.m-content')).toHaveCSS('margin-bottom', '0px');
+  await page.locator('.m-tune-step').click();
+  await expect(page.locator('.m-step-picker')).toHaveCSS('margin-bottom', '4px');
 });
 
 /* ── MOR-6398: an EXPANDED panel must not cover the PTT ───────────────────
@@ -312,87 +193,68 @@ type ExpandedClearance = {
   contentScrolls: boolean;
 };
 
-test('an expanded panel ends above the phone bottom bar; PTT stays hittable (MOR-6398)', async ({ page }) => {
-  await prepare(page, expandedLayoutV1);
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/');
-  await settled(page, 1);
+for (const { width, height, landscape, mode } of [
+  { width: 390, height: 844, landscape: false, mode: 'floating' },
+  { width: 390, height: 844, landscape: false, mode: 'dock-bottom' },
+  { width: 844, height: 390, landscape: true, mode: 'floating' },
+  { width: 700, height: 390, landscape: true, mode: 'dock-left' },
+] as const) {
+  test(`an expanded ${mode} panel leaves PTT clear at ${width}×${height} (MOR-6398)`, async ({ page }) => {
+    await prepareExtensionPage(page, {
+      extensions: EXTENSIONS,
+      layout: {
+        version: 1,
+        extensions: {
+          assistant: { mode },
+          'cw-console': { mode: 'collapsed' },
+        },
+      },
+      contentHeight: 1200,
+    });
+    await page.setViewportSize({ width, height });
+    await page.goto('/');
+    await settled(page, 1, landscape ? '.m-landscape' : '.m-layout');
+    const panel = page.locator(`.local-extension-panel[data-local-extension-dock-mode="${mode}"]`);
+    await expect(panel.locator('.local-extension-content > div')).toHaveCount(1);
 
-  const measured = await page.evaluate((): ExpandedClearance => {
-    const ptt = document.querySelector<HTMLElement>('.m-tuning-strip .ptt-fab');
-    if (!ptt) throw new Error('the .ptt-fab button is missing');
-    const strip = document.querySelector<HTMLElement>('.m-tuning-strip');
-    if (!strip) throw new Error('the .m-tuning-strip bar is missing');
-    const panel = document.querySelector<HTMLElement>('.local-extension-panel:not(.local-extension-panel--collapsed)');
-    if (!panel) throw new Error('no expanded panel is mounted');
-    const content = panel.querySelector<HTMLElement>('.local-extension-content');
-    const pttRect = ptt.getBoundingClientRect();
-    const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
-    const panelRect = panel.getBoundingClientRect();
-    return {
-      pttHitsPtt: hit instanceof Element && hit.closest('.ptt-fab') !== null,
-      hitHtml: hit instanceof Element ? (hit.outerHTML ?? '').slice(0, 120) : String(hit),
-      panelTop: panelRect.top,
-      panelBottom: panelRect.bottom,
-      barEdge: strip.getBoundingClientRect().top,
-      viewportHeight: window.innerHeight,
-      contentScrolls: content ? content.scrollHeight > content.clientHeight + 1 : false,
-    };
+    const measured = await panel.evaluate((panel, landscape): ExpandedClearance => {
+      const pttSelector = landscape ? '.m-ls-ptt' : '.m-tuning-strip .ptt-fab';
+      const ptt = document.querySelector(pttSelector);
+      const bar = ptt?.closest(landscape ? '.m-ls-bar' : '.m-tuning-strip');
+      if (!ptt || !bar) throw new Error('the phone PTT button or its bar is missing');
+      const content = panel.querySelector('.local-extension-content');
+      const pttRect = ptt.getBoundingClientRect();
+      const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
+      const panelRect = panel.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      return {
+        pttHitsPtt: hit?.closest(pttSelector) === ptt,
+        hitHtml: hit?.outerHTML.slice(0, 120) ?? String(hit),
+        panelTop: panelRect.top,
+        panelBottom: panelRect.bottom,
+        barEdge: landscape ? barRect.bottom : barRect.top,
+        viewportHeight: window.innerHeight,
+        contentScrolls: content ? content.scrollHeight > content.clientHeight + 1 : false,
+      };
+    }, landscape);
+    expect(measured.pttHitsPtt, `the PTT centre must hit PTT, hit ${measured.hitHtml}`).toBe(true);
+    expect(measured.panelTop, 'the expanded panel starts above its allowed top edge')
+      .toBeGreaterThanOrEqual(landscape ? measured.barEdge - 1 : 0);
+    expect(measured.panelBottom, 'the expanded panel ends below its allowed bottom edge')
+      .toBeLessThanOrEqual(landscape ? measured.viewportHeight : measured.barEdge + 1);
+    expect(measured.contentScrolls, 'the tall extension content must scroll inside the panel').toBe(true);
   });
-  expect(measured.pttHitsPtt, `the PTT centre must hit PTT with a panel expanded, hit ${measured.hitHtml}`).toBe(true);
-  expect(measured.panelBottom,
-    `the expanded panel ends at ${measured.panelBottom.toFixed(1)}, over the bar (top ${measured.barEdge.toFixed(1)})`)
-    .toBeLessThanOrEqual(measured.barEdge + 1);
-  expect(measured.panelTop, `the panel starts at ${measured.panelTop.toFixed(1)}, above the viewport`).toBeGreaterThanOrEqual(0);
-  expect(measured.panelBottom,
-    `the panel ends at ${measured.panelBottom.toFixed(1)}, past the viewport (${measured.viewportHeight})`)
-    .toBeLessThanOrEqual(measured.viewportHeight);
-  expect(measured.contentScrolls, 'the tall extension content must scroll inside the panel').toBe(true);
-});
-
-test('an expanded panel starts below the landscape PTT bar (MOR-6398)', async ({ page }) => {
-  await prepare(page, expandedLayoutV1);
-  await page.setViewportSize({ width: 844, height: 390 });
-  await page.goto('/');
-  await settled(page, 1, '.m-landscape');
-
-  const measured = await page.evaluate((): ExpandedClearance => {
-    const ptt = document.querySelector<HTMLElement>('.m-ls-ptt');
-    if (!ptt) throw new Error('the .m-ls-ptt button is missing');
-    const bar = ptt.closest<HTMLElement>('.m-ls-bar');
-    if (!bar) throw new Error('the .m-ls-bar bar is missing');
-    const panel = document.querySelector<HTMLElement>('.local-extension-panel:not(.local-extension-panel--collapsed)');
-    if (!panel) throw new Error('no expanded panel is mounted');
-    const content = panel.querySelector<HTMLElement>('.local-extension-content');
-    const pttRect = ptt.getBoundingClientRect();
-    const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
-    const panelRect = panel.getBoundingClientRect();
-    return {
-      pttHitsPtt: hit instanceof Element && hit.closest('.m-ls-ptt') !== null,
-      hitHtml: hit instanceof Element ? (hit.outerHTML ?? '').slice(0, 120) : String(hit),
-      panelTop: panelRect.top,
-      panelBottom: panelRect.bottom,
-      barEdge: bar.getBoundingClientRect().bottom,
-      viewportHeight: window.innerHeight,
-      contentScrolls: content ? content.scrollHeight > content.clientHeight + 1 : false,
-    };
-  });
-  expect(measured.pttHitsPtt, `the landscape PTT centre must hit PTT with a panel expanded, hit ${measured.hitHtml}`).toBe(true);
-  expect(measured.panelTop,
-    `the expanded panel starts at ${measured.panelTop.toFixed(1)}, over the bar (bottom ${measured.barEdge.toFixed(1)})`)
-    .toBeGreaterThanOrEqual(measured.barEdge - 1);
-  expect(measured.panelBottom,
-    `the panel ends at ${measured.panelBottom.toFixed(1)}, past the viewport (${measured.viewportHeight})`)
-    .toBeLessThanOrEqual(measured.viewportHeight);
-  expect(measured.contentScrolls, 'the tall extension content must scroll inside the panel').toBe(true);
-});
+}
 
 test('a panel the user moved over the landscape PTT bar is held below it; the pills stay short (MOR-6398)', async ({ page }) => {
-  await prepare(page, {
-    version: 2,
-    extensions: {
-      assistant: { mode: 'floating', position: { x: 420, y: 0 } },
-      'cw-console': { mode: 'collapsed' },
+  await prepareExtensionPage(page, {
+    extensions: EXTENSIONS,
+    layout: {
+      version: 2,
+      extensions: {
+        assistant: { mode: 'floating', position: { x: 420, y: 0 } },
+        'cw-console': { mode: 'collapsed' },
+      },
     },
   });
   await page.setViewportSize({ width: 844, height: 390 });
@@ -407,4 +269,5 @@ test('a panel the user moved over the landscape PTT bar is held below it; the pi
   expect(panelBox.y + panelBox.height, 'the moved panel ends past the viewport').toBeLessThanOrEqual(390);
   const pillBox = (await page.locator('.local-extension-panel--collapsed').boundingBox())!;
   expect(pillBox.height, 'the collapsed pill is stretched').toBeLessThan(60);
+  await expect(page.locator('.local-extension-stack--floating')).toHaveCSS('pointer-events', 'none');
 });

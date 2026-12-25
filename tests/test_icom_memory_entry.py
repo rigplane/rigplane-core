@@ -10,7 +10,12 @@ from dataclasses import replace
 
 import pytest
 
-from rigplane.commands import build_memory_entry_read, parse_memory_entry
+from rigplane.commands import (
+    build_memory_entry_read,
+    parse_memory_entry,
+    parse_memory_layout_entry,
+)
+from rigplane.commands._memory_layout import layout_decode_available
 from rigplane.commands.memory import _encode_memory_address
 from rigplane.core.types import (
     MemoryBlock,
@@ -314,3 +319,182 @@ def test_read_frames_are_1a00_with_the_address() -> None:
         ic9700.memory, 2, 5, to_addr=0xA2, cmd_map=ic9700.command_map
     )
     assert frame == bytes.fromhex("fefea2e01a00020005fd")
+
+
+# --- Write-layout record decode (MOR-6205) -----------------------------------
+#
+# The measured IC-7300 replies (receive only, CI-V ``1A 00`` with the
+# channel as 2-byte BCD): empty channel 99 answers ``0099FF``; after
+# storing 14.194000 MHz USB the same channel answers the write record
+# twice plus the blank 10-byte name.
+
+_IC7300 = get_radio_profile("IC-7300")
+_IC7300_MEM = _IC7300.memory
+_IC7300_EMPTY = bytes.fromhex("0099FF")
+# fmt: off
+_IC7300_STORED = (
+    bytes.fromhex("0099")
+    + bytes.fromhex("00" "0040191400" "01" "02" "00" "000885" "000885")
+    + bytes.fromhex("0040191400" "01" "02" "00" "000885" "000885")
+    + b" " * 10
+)
+# fmt: on
+
+
+def _layout_parse(reply: bytes) -> MemoryEntry:
+    assert _IC7300_MEM is not None
+    return parse_memory_layout_entry(
+        reply, _IC7300_MEM, data_mode_count=_IC7300.data_mode_count
+    )
+
+
+def test_layout_decode_available_needs_the_write_record() -> None:
+    assert _IC7300_MEM is not None
+    assert layout_decode_available(_IC7300_MEM) is True
+    ftx1 = get_radio_profile("FTX-1")
+    assert ftx1.memory is not None
+    assert layout_decode_available(ftx1.memory) is False
+
+
+def test_layout_decode_of_the_measured_ic7300_empty_reply() -> None:
+    assert _layout_parse(_IC7300_EMPTY) == MemoryEntry(group=0, channel=99, empty=True)
+
+
+def test_layout_decode_of_the_measured_ic7300_stored_reply() -> None:
+    assert _layout_parse(_IC7300_STORED) == MemoryEntry(
+        group=0,
+        channel=99,
+        frequency_hz=14_194_000,
+        mode="USB",
+        filter=2,
+        data_mode=False,
+        tone_mode=ToneSquelchType.OFF,
+        tone_centihz=8_850,
+        tsql_centihz=8_850,
+        name="",
+    )
+
+
+def test_layout_decode_reads_the_first_block_copy_and_the_shifted_name() -> None:
+    named = bytearray(_IC7300_STORED)
+    named[17:22] = bytes.fromhex("0000954601")  # second copy: 146.950 MHz
+    named[31:] = b"HELLO     "
+    entry = _layout_parse(bytes(named))
+    assert entry.frequency_hz == 14_194_000
+    assert entry.name == "HELLO"
+
+
+@pytest.mark.parametrize(
+    ("model", "name_length"), [("IC-7300", 10), ("IC-7300MK2", 16)]
+)
+def test_two_copy_channel_layout_decodes_split(model: str, name_length: int) -> None:
+    profile = get_radio_profile(model)
+    assert profile.memory is not None
+    reply = (
+        _IC7300_STORED[:2]
+        + b"\x10"
+        + _IC7300_STORED[3:17]  # RX: 14.194 MHz USB
+        + bytes.fromhex("0000200700 00 02 00 000885 000885")  # TX: 7.2 MHz LSB
+        + b"SPLIT".ljust(name_length)
+    )
+    entry = parse_memory_layout_entry(
+        reply, profile.memory, data_mode_count=profile.data_mode_count
+    )
+    assert entry.split is True
+    assert entry.frequency_hz == 14_194_000
+    assert entry.mode == "USB"
+    assert entry.name == "SPLIT"
+
+
+def test_one_copy_channel_layout_rejects_split() -> None:
+    assert _IC7300_MEM is not None and _IC7300_MEM.write_layout is not None
+    memory = replace(
+        _IC7300_MEM, write_layout=replace(_IC7300_MEM.write_layout, copies=1)
+    )
+    reply = _IC7300_STORED[:2] + b"\x10" + _IC7300_STORED[3:17] + _IC7300_STORED[31:]
+    with pytest.raises(ValueError, match="unknown select/split byte 10"):
+        parse_memory_layout_entry(
+            reply, memory, data_mode_count=_IC7300.data_mode_count
+        )
+
+
+def test_band_write_layout_rejects_split_even_with_two_copies() -> None:
+    profile = get_radio_profile("IC-9700")
+    assert profile.memory is not None
+    reply = _ic9700_reply(_block(freq="0439000000"), band=2, channel=5, name=b"")
+    with pytest.raises(ValueError, match="unknown select/split byte 10"):
+        parse_memory_layout_entry(
+            reply[:3] + b"\x10" + reply[4:],
+            profile.memory,
+            data_mode_count=profile.data_mode_count,
+        )
+
+
+def test_layout_decode_of_a_7610_shaped_record() -> None:
+    """The same decoder over another profile's table (the legacy IC-7610
+    record: no select byte, BCD mode, Hz-BCD tones, NUL-padded name)."""
+    ic7610 = get_radio_profile("IC-7610")
+    assert ic7610.memory is not None
+    reply = (
+        bytes.fromhex("0005")
+        + b"\x00"  # scan
+        + bytes.fromhex("0040191400")  # 14.194 MHz
+        + bytes.fromhex("01")  # mode, BCD
+        + bytes.fromhex("02")  # filter
+        + b"\x00"  # data|tone
+        + bytes.fromhex("000000")  # unset tone
+        + bytes.fromhex("000000")  # unset tsql
+        + b"TEST"
+        + b"\x00" * 6  # NUL-padded name
+        + b"\x00"  # trailing pad
+    )
+    entry = parse_memory_layout_entry(
+        reply, ic7610.memory, data_mode_count=ic7610.data_mode_count
+    )
+    assert entry == MemoryEntry(
+        group=0,
+        channel=5,
+        frequency_hz=14_194_000,
+        mode="USB",
+        filter=2,
+        data_mode=False,
+        tone_mode=ToneSquelchType.OFF,
+        name="TEST",
+    )
+    with pytest.raises(ValueError, match="scan flag must be 00 or 01"):
+        parse_memory_layout_entry(
+            reply[:2] + b"\x10" + reply[3:],
+            ic7610.memory,
+            data_mode_count=ic7610.data_mode_count,
+        )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _IC7300_STORED[:-1],  # truncated record
+        _IC7300_STORED + b"\x00",  # overlong record
+        bytes.fromhex("0100FF"),  # channel 100 is outside 1-99
+        bytes.fromhex("00FAFF"),  # non-BCD address
+        bytes.fromhex("0099"),  # address with no record
+        _IC7300_STORED[:2] + b"\x20" + _IC7300_STORED[3:],  # invalid split nibble
+        _IC7300_STORED[:2] + b"\x04" + _IC7300_STORED[3:],  # select memory 4
+        # tone mode 3 where the layout allows 0-2:
+        _IC7300_STORED[:10] + b"\x03" + _IC7300_STORED[11:],
+        # data mode 2 where the radio has 0-1:
+        _IC7300_STORED[:10] + b"\x20" + _IC7300_STORED[11:],
+        # non-printable name:
+        _IC7300_STORED[:31] + b"\x01" + b" " * 9,
+        # zero frequency:
+        _IC7300_STORED[:3] + b"\x00\x00\x00\x00\x00" + _IC7300_STORED[8:],
+        # 100 MHz tops the 74.8 MHz layout limit:
+        _IC7300_STORED[:3] + bytes.fromhex("0000000010") + _IC7300_STORED[8:],
+        # bad BCD digit in the frequency:
+        _IC7300_STORED[:3] + bytes.fromhex("00401914FF") + _IC7300_STORED[8:],
+        # FF past a full record, not an empty slot:
+        _IC7300_STORED + b"\xff",
+    ],
+)
+def test_malformed_layout_replies_raise(reply: bytes) -> None:
+    with pytest.raises(ValueError):
+        _layout_parse(reply)

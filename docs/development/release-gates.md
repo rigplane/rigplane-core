@@ -98,7 +98,7 @@ The release exists before this workflow starts, so a red `validate` or `build` s
 
 ### Radio-smoke receipts
 
-Both receipts are JSON objects written before the release is published and uploaded as release assets — `radio-smoke-rx.json` by the RX-only smoke procedure and `radio-smoke-tx.json` by the live TX smoke (Pro `qa/bench/dogfood/tx_smoke.py`, which keys an IC-705 into a dummy load). The format below is the contract between those producers and `scripts/release/check_radio_smoke.py`; the checker exits non-zero with one line per violation when any rule breaks.
+Both receipts are JSON objects written before the release is published and uploaded as release assets — `radio-smoke-rx.json` by the RX-only smoke procedure and `radio-smoke-tx.json` by the live TX smoke (Pro `qa/bench/dogfood/tx_smoke.py`, which keys the owner-approved radio checked against `~/bench/no-key.toml` on the bench host — today `--profile ftx1`; the tool default is `ic705`, so pass `--profile` explicitly). The format below is the contract between those producers and `scripts/release/check_radio_smoke.py`; the checker exits non-zero with one line per violation when any rule breaks. A TX PASS proves only what the fragment carries: all five `sequences` PASS, `stuck_tx` and `release_debt` false, `ended_rx` true; it says nothing about load, antenna, band or audio.
 
 | Field | Fragment | Type | Rule |
 |---|---|---|---|

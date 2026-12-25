@@ -113,14 +113,13 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 }));
 
 import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
-import MemorySurface from '../../../semantic/MemorySurface.svelte';
-import { deriveMemoryPanelProps } from '$lib/runtime/adapters/panel-adapters';
+import MemoryWindow from '../../../semantic/MemoryWindow.svelte';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 
-/** Every semantic surface (`frontend/src/semantic/*Surface.svelte`), by testid. */
+/** Every semantic surface (`frontend/src/semantic/*Surface.svelte`), by testid — plus the Memory window. */
 const SURFACES = [
   'antenna-surface', 'band-surface', 'cw-keyer-surface', 'dsp-surface', 'filter-surface',
-  'memory-surface', 'meters-surface', 'rf-front-end-surface', 'ritxit-scan-surface',
+  'memory-window', 'meters-surface', 'rf-front-end-surface', 'ritxit-scan-surface',
   'rx-audio-surface', 'rx-tx-surface', 'scope-controls-surface', 'scope-display-surface',
   'tx-aux-surface', 'vfo-surface',
 ] as const;
@@ -235,15 +234,19 @@ let target: HTMLDivElement;
 let mounted: ReturnType<typeof mount>[] = [];
 let txHarness: ManagedAppTxHarness;
 
-/** `MemorySurface` reaches the DOM only through the wiring's `hostedMemory`
- *  snippet, so it is mounted alongside with the same props the wiring passes. */
+/** The Memory window is mounted alongside with radio-less props: the local
+ *  place reads the browser catalogue (never radio state), so it must render
+ *  identically under both freshnesses — that is what this file proves. */
 function render(freshness: 'fresh' | 'stale'): HTMLElement {
   h.state = liveState(freshness);
   target = document.createElement('div');
   document.body.appendChild(target);
   mounted = [mount(SemanticRadioSurfaces, { target, props: { strips: 'single' } })];
   flushSync();
-  mounted.push(mount(MemorySurface, { target, props: { facts: deriveMemoryPanelProps() } }));
+  mounted.push(mount(MemoryWindow, {
+    target,
+    props: { radio: null, local: { onTune: () => true }, onClose: () => {} },
+  }));
   flushSync();
   return target;
 }

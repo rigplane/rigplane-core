@@ -927,6 +927,10 @@ async def test_path12_rigctld_client_cap_refuses_newcomers_and_keeps_the_holder(
         await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
         cap = arena.stack.rigctld._config.max_clients  # noqa: SLF001
         rigs = [await arena.tcp() for _ in range(cap - 1)]  # a's channel is the cap-th
+        # connect() returns before the server admits the client, so a slot is
+        # only known to be taken once its client has been answered (MOR-6456).
+        for rig in rigs:
+            assert (await arena.tcp_line(rig, "f")).strip().isdigit()
         # At the cap a TCP newcomer and b's rigctl channel are both turned away.
         reader, writer = await asyncio.open_connection(
             "127.0.0.1", arena.stack.rigctld_port

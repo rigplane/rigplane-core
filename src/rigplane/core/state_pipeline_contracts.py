@@ -1615,13 +1615,19 @@ def _global_specs() -> tuple[FieldSpec, ...]:
         spec(FieldPath.global_("vfo", "memory_channel"), "int", writable=True),
         spec(FieldPath.global_("vfo", "memory_channel_name"), "str"),
         # The last tuning source our own ACKed select/recall commanded, and
-        # the channel of the last ACKed recall (MOR-5759 A2). Never the
+        # the group and channel of the last ACKed recall (MOR-5759 A2,
+        # MOR-5861). Never the
         # radio's reported mode: a front-panel V/M press can invalidate them
         # without us seeing it. A VFO or bare memory select clears
-        # ``last_recalled_channel``.
+        # the group and channel.
         spec(
             FieldPath.global_("vfo", "last_commanded_source"),
             "str",
+            writable=True,
+        ),
+        spec(
+            FieldPath.global_("vfo", "last_recalled_group"),
+            "int",
             writable=True,
         ),
         spec(

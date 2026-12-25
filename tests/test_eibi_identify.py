@@ -1,0 +1,104 @@
+"""EiBi identification: channel match and the end of the shown entry (MOR-6492)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from rigplane.web import eibi
+from rigplane.web.eibi import EiBiProvider
+
+# 2026-12-24 is a Thursday.
+_NOON = datetime(2026, 12, 24, 12, 0, 30, tzinfo=timezone.utc)
+
+# EiBi CSV rows (sked-b26 format).
+_CATALOGUE = b"""\
+7265;0000-2400;;HOL;Radio Europa;NL;Eu;a;0;;
+9420;1100-1300;;GRC;Voice of Greece;G;Eu;a;1;;
+9890;1100-1300;;THA;Radio Thailand;T;SEA;u;1;;
+"""
+
+
+def _set_utc(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    fixed = Mock(wraps=datetime)
+    fixed.now.return_value = now
+    monkeypatch.setattr(eibi, "datetime", fixed)
+
+
+async def _provider(tmp_path: Path, raw: bytes) -> EiBiProvider:
+    (tmp_path / "eibi.csv").write_bytes(raw)
+    provider = EiBiProvider(cache_dir=tmp_path)
+    assert (await provider.load_cache())["status"] == "ok"
+    return provider
+
+
+def _names(provider: EiBiProvider, freq_hz: int) -> list[str]:
+    return [entry["station"] for entry in provider.identify(freq_hz)]
+
+
+@pytest.mark.parametrize("offset_hz", [-5_000, -4_000, -2_001, 2_001, 4_000, 5_000])
+async def test_a_neighbouring_channel_is_not_identified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset_hz: int
+) -> None:
+    _set_utc(monkeypatch, _NOON)
+    provider = await _provider(tmp_path, _CATALOGUE)
+    assert _names(provider, 7_265_000 + offset_hz) == []
+
+
+@pytest.mark.parametrize("offset_hz", [-2_000, 0, 2_000])
+@pytest.mark.parametrize(
+    ("channel_hz", "station"),
+    [(9_420_000, "Voice of Greece"), (9_890_000, "Radio Thailand")],
+)
+async def test_a_31m_channel_names_its_station(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channel_hz: int,
+    station: str,
+    offset_hz: int,
+) -> None:
+    _set_utc(monkeypatch, _NOON)
+    provider = await _provider(tmp_path, _CATALOGUE)
+    assert _names(provider, channel_hz + offset_hz) == [station]
+
+
+@pytest.mark.parametrize(
+    ("row", "now", "seconds"),
+    [
+        # Ends today.
+        ("9420;1100-1300;;GRC;X;G;Eu;a;1;;", _NOON, 59 * 60 + 30),
+        # A 24 h entry is checked again at the UTC day change.
+        ("9420;0000-2400;;GRC;X;G;Eu;a;1;;", _NOON, 12 * 3600 - 30),
+        # Over midnight, before and after it.
+        (
+            "9420;2200-0400;;GRC;X;G;Eu;a;1;;",
+            datetime(2026, 12, 24, 23, 0, tzinfo=timezone.utc),
+            5 * 3600,
+        ),
+        (
+            "9420;2200-0400;;GRC;X;G;Eu;a;1;;",
+            datetime(2026, 12, 25, 3, 0, tzinfo=timezone.utc),
+            3600,
+        ),
+        # Over midnight with days: is_on_air() checks the new day at 00:00.
+        (
+            "9420;2200-0400;Th;GRC;X;G;Eu;a;1;;",
+            datetime(2026, 12, 24, 23, 0, tzinfo=timezone.utc),
+            3600,
+        ),
+    ],
+)
+async def test_identify_says_how_long_the_entry_stays_on_the_schedule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    row: str,
+    now: datetime,
+    seconds: int,
+) -> None:
+    _set_utc(monkeypatch, now)
+    provider = await _provider(tmp_path, f"{row}\n".encode())
+    (entry,) = provider.identify(9_420_000)
+    assert entry["on_air_for_s"] == seconds

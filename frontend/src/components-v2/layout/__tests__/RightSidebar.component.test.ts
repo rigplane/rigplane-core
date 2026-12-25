@@ -33,7 +33,6 @@ vi.mock('../../panels/RxAudioPanel.svelte', async () => ({ default: (await impor
 vi.mock('../../panels/DspPanel.svelte', async () => ({ default: (await import('./SpectrumPanelStub.svelte')).default }));
 vi.mock('../../panels/TxPanel.svelte', async () => ({ default: (await import('./SpectrumPanelStub.svelte')).default }));
 vi.mock('../../panels/CwPanel.svelte', async () => ({ default: (await import('./SpectrumPanelStub.svelte')).default }));
-vi.mock('../../panels/MemoryPanel.svelte', async () => ({ default: (await import('./SpectrumPanelStub.svelte')).default }));
 vi.mock('../../panels/audio-scope/AudioSpectrumPanel.svelte', async () => ({ default: (await import('./SpectrumPanelStub.svelte')).default }));
 
 import RightSidebar from '../RightSidebar.svelte';

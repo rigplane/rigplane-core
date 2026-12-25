@@ -248,10 +248,20 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """Validate receiver index against active profile."""
         require_receiver_for_profile(self._profile, receiver, operation=operation)
 
+    def _capability_withheld(self, capability: str) -> bool:
+        """Whether the profile withholds a capability on the link in use."""
+        gaps = self._profile.transport_capability_gaps
+        return capability in gaps.for_transport(control_transport_of(self))
+
     def _require_capability(self, capability: str, *, operation: str) -> None:
-        """Ensure a profile capability exists before executing operation."""
+        """Ensure the profile offers a capability on the link in use."""
         if self._profile.supports_capability(capability):
-            return
+            if not self._capability_withheld(capability):
+                return
+            raise CommandError(
+                f"{operation} is not available on {self._profile.model} over "
+                f"{control_transport_of(self).value} (capability: {capability})"
+            )
         raise CommandError(
             f"{operation} is not supported by profile {self._profile.model} "
             f"(missing capability: {capability})"
@@ -703,7 +713,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         keeps the old preserve-the-flag behaviour. Profile names are the
         hyphenated ``[modes].list`` strings ("CW-R"), so the enum name's
         underscores map onto them the same way ``commands/memory.py`` does.
+        On a link where the profile withholds ``data_mode`` no mode has it.
         """
+        if self._capability_withheld("data_mode"):
+            return 0
         allowed = self._profile.data_mode_modes
         if allowed is None or mode.name.replace("_", "-") in allowed:
             return current
@@ -944,6 +957,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         if data is not None and not isinstance(data, int):
             raise CommandError(
                 "direct VFO DATA must be a boolean or a DATA sub-mode number"
+            )
+        if data and self._capability_withheld("data_mode"):
+            raise CommandError(
+                f"DATA is not available on {self._profile.model} over "
+                f"{control_transport_of(self).value}"
             )
         if filter_width is not None and (
             type(filter_width) is not int or filter_width not in (1, 2, 3)
@@ -1415,6 +1433,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 _CMD_VFO,
                 data=bytes([slot_code]),
             )
+            response: CivFrame | None = None
             if confirmed:
                 response = await self._send_civ_expect(civ, label=operation)
                 if parse_ack_nak(response) is not True:
@@ -1427,6 +1446,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 else self._radio_state.main
             )
             rx_state.active_slot = norm_slot
+            if civ_epoch == self._civ_epoch:
+                self._note_vfo_slot_selected(response)
             if absolute:
                 self._remember_absolute_slot(
                     norm_slot,

@@ -156,7 +156,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
     const controller = new ManagedTxController({
       snapshot: () => ({
         phase: keyed ? 'active' : 'idle',
-        intent: keyed ? 'momentary' : null,
+        intent: keyed ? 'latched' : null,
         radioTx: keyed ? 'on' : 'off',
         txRisk: keyed ? 'confirmed-on' : 'none',
         fault: null,
@@ -238,7 +238,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
     } finally { r.controller.dispose(); }
   });
 
-  it('manual ForceOFF joining automatic cleanup clears failure without another command', async () => {
+  it('manual ForceOFF during automatic cleanup sends its own command and clears failure (MOR-5766)', async () => {
     const r = await rig();
     try {
       await driveLatchedFailure(r);
@@ -246,7 +246,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
       r.resolveForceOff();
       await manual;
       expect(r.store.getAudioState().txError).toBe(false);
-      expect(r.submit.mock.calls).toEqual([['transmit_on'], ['force_off']]);
+      expect(r.submit.mock.calls).toEqual([['transmit_on'], ['force_off'], ['force_off']]);
       expect(r.keyed()).toBe(false);
     } finally { r.controller.dispose(); }
   });

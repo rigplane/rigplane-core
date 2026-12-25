@@ -171,7 +171,6 @@ docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/layout/
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/layout/RadioLayout.svelte:191-195
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/layout/StatusBar.svelte:47-78
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/layout/StatusBar.svelte:87-108
-docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/panels/MemoryPanel.svelte:56-80
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/panels/TxPanel.svelte:55-80
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/panels/audio-scope/AudioSpectrumPanel.svelte:18-27
 docs/plans/2026-04-11-v2-lcd-runtime-audit.md	frontend/src/components-v2/panels/audio-scope/AudioSpectrumPanel.svelte:55-72

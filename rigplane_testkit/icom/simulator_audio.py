@@ -24,6 +24,13 @@ Recorded evidence — real IC-7610 LAN audio port, 10-minute idle RX window
   client's audio numbering broke twice (lost packets, then a restart at
   0).
 
+Observed on a Xiegu G7250 over LAN (LIVE 2026-12-24, MOR-6522): when the
+client's audio-level numbers restarted at 0 for a second transmission of
+the same session, the radio transmitted no sound; with continued numbers
+every transmission carried it. The TX sink therefore drops an audio number
+that is not newer than the last one of the stream, for every model: whether
+the IC-7610 or IC-705 do the same is not known.
+
 NOT recorded on the bench (simulator choices, never claimed as radio
 behaviour): the TX audio path — transmit is never actuated, so the sink
 records the CLIENT's format as the only reference, and only while the
@@ -193,6 +200,8 @@ class AudioPortMixin:
         self._audio_rx_frames_sent: int = 0
         self.audio_tx_frames: list[ClientAudioFrame] = []
         self._audio_last_client_seq: int | None = None
+        # Newest audio-level number (0x12) heard from the client's stream.
+        self._audio_tx_last_inner_seq: int | None = None
         self._audio_retransmit_requests_received: int = 0
         # Optional RX audio source (``rigplane_testkit/icom/rx_source.py``),
         # set by the radio constructor; None keeps the synthetic ramp.
@@ -393,6 +402,7 @@ class AudioPortMixin:
         """
         self._audio_stop_rx(reason)
         self._audio_last_client_seq = None
+        self._audio_tx_last_inner_seq = None
         self._audio_tx_format = None
         self._audio_rx_format = None
 
@@ -497,6 +507,8 @@ class AudioPortMixin:
                 # stream; close stops it).
                 if data[0x15] == _sim._OPENCLOSE_OPEN:
                     self._audio_start_rx(addr, sender_id)
+                    # A new client stream numbers its audio from 0.
+                    self._audio_tx_last_inner_seq = None
                     # The open itself is the first tracked packet, like
                     # the CI-V port's open (``_civ_gap_ensure``).
                     self._audio_last_client_seq = seq
@@ -512,10 +524,18 @@ class AudioPortMixin:
                 # scope of this sink is a simulator choice.
                 if self._audio_client is not None:
                     self._audio_last_client_seq = seq
+                    inner_seq = struct.unpack_from(">H", data, 0x12)[0]
+                    last = self._audio_tx_last_inner_seq
+                    if (
+                        last is not None
+                        and not 0 < (inner_seq - last) & 0xFFFF < 0x8000
+                    ):
+                        return  # already heard: no sound (MOR-6522)
+                    self._audio_tx_last_inner_seq = inner_seq
                     self.audio_tx_frames.append(
                         ClientAudioFrame(
                             seq=seq,
-                            inner_seq=struct.unpack_from(">H", data, 0x12)[0],
+                            inner_seq=inner_seq,
                             payload_len=n - AUDIO_HEADER_SIZE,
                             received_at=time.monotonic(),
                             ptt=self.ptt_on,
