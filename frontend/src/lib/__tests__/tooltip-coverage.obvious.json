@@ -1,10 +1,4 @@
 {
-  "../../AppGlobalHost.svelte": {
-    "button {action.label}": {
-      "count": 1,
-      "reason": "Stop trying / Try again beside the sentence about the radio link: the visible words name the action"
-    }
-  },
   "../../components-v2/controls/BandSelector.svelte": {
     "HardwareButton {preset.name}": {
       "count": 1,
