@@ -1187,8 +1187,17 @@ class ControlHandler:
                         exc_info=True,
                     )
 
+        def release_reply_failed() -> None:
+            close_ingress()
+            receive_task.cancel()
+            # Both production transports can abort outstanding I/O. A
+            # socket double may only implement recv and send_text.
+            abort = getattr(self._ws, "abort", None)
+            if callable(abort):
+                abort()
+
         receive_task = asyncio.create_task(
-            self._receive_commands(commands, close_ingress)
+            self._receive_commands(commands, close_ingress, release_reply_failed)
         )
         event_task = asyncio.create_task(self._event_sender_loop())
         command_task = asyncio.create_task(self._run_commands(commands))
@@ -1252,7 +1261,8 @@ class ControlHandler:
                         exc_info=True,
                     )
         if drained:
-            receive_task.result()
+            if not receive_task.cancelled():
+                receive_task.result()
             if unregister_error is not None:
                 raise unregister_error
         if not event_task.cancelled() and (exc := event_task.exception()) is not None:
@@ -1262,6 +1272,7 @@ class ControlHandler:
         self,
         commands: asyncio.Queue[_PendingControlCommand | None],
         close_ingress: Callable[[], None],
+        release_reply_failed: Callable[[], None],
     ) -> None:
         try:
             while True:
@@ -1273,7 +1284,9 @@ class ControlHandler:
                 except UnicodeDecodeError as exc:
                     logger.debug("control: invalid UTF-8: %s", exc)
                     continue
-                await self._handle_text(text, commands=commands)
+                await self._handle_text(
+                    text, commands=commands, release_reply_failed=release_reply_failed
+                )
         except EOFError:
             pass
         finally:
@@ -1424,6 +1437,7 @@ class ControlHandler:
         text: str,
         *,
         commands: asyncio.Queue[_PendingControlCommand | None] | None = None,
+        release_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         try:
             msg = decode_json(text)
@@ -1450,7 +1464,10 @@ class ControlHandler:
                 )
             ):
                 await self._dispatch_command(
-                    msg.get("id", ""), name, params, early_release=True
+                    msg.get("id", ""),
+                    name,
+                    params,
+                    release_reply_failed=release_reply_failed,
                 )
                 return
         commands.put_nowait((msg, self._ptt_release))
@@ -1873,7 +1890,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
-        early_release: bool = False,
+        release_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         """Validate, enqueue, and ACK a single command.
 
@@ -1888,6 +1905,7 @@ class ControlHandler:
         # MOR-6205: memory commands let the next FIFO command run once
         # queued. PTT release also replies in the background, after the
         # reader has synchronously registered it with the authority.
+        early_release = release_reply_failed is not None
         if (
             early_release
             or (
@@ -1928,6 +1946,8 @@ class ControlHandler:
                         "control: failed to send background command response",
                         exc_info=exc,
                     )
+                    if release_reply_failed is not None:
+                        release_reply_failed()
 
             task.add_done_callback(finish)
             if queued is not None:
@@ -2332,6 +2352,23 @@ class ControlHandler:
                 and pending.exception() is None
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
+            if (
+                on
+                and reason is ManagedTxRefusalReason.OTHER
+                and ptt_release is not self._ptt_release
+            ):
+                # A press revoked before admission may have no receipt.
+                # Preserve the holder refusal if another owner still holds TX.
+                holder = (
+                    authority.tx_holder_nowait()
+                    if pending is None or pending.cancelled()
+                    else None
+                )
+                if holder is not None and holder != self._tx_owner:
+                    raise _ManagedPttRefused(
+                        _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    ) from exc
+                return {"superseded": True}
             if reason is ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE:
                 # MOR-6600: an expired wait in the command queue answers with
                 # the same code as a missing authority; the log says which.
@@ -2344,10 +2381,14 @@ class ControlHandler:
                 raise _ManagedPttRefused(
                     _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                 )
-            raise _ManagedPttRefused(
-                "managed PTT admission rejected",
-                submission_refusal_reason(submission, self._tx_owner),
-            )
+            reason = submission_refusal_reason(submission, self._tx_owner)
+            if (
+                on
+                and reason is ManagedTxRefusalReason.OTHER
+                and ptt_release is not self._ptt_release
+            ):
+                return {"superseded": True}
+            raise _ManagedPttRefused("managed PTT admission rejected", reason)
         server, radio = self._server, self._radio
         if (
             on

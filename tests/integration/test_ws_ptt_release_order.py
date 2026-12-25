@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 import pytest
 
 from rigplane.web.handlers.control import ControlHandler
-from rigplane.ws import WS_OP_CLOSE, make_frame
+from rigplane.ws import WS_OP_CLOSE, WebSocketConnection, make_frame
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -74,7 +75,12 @@ async def _send(
 
 
 async def _reply(
-    client: _WsKeyClient, command_id: str, *, ok: bool | None = True
+    client: _WsKeyClient,
+    command_id: str,
+    *,
+    ok: bool | None = True,
+    code: str = "other",
+    superseded: bool = False,
 ) -> None:
     response = await client._until(lambda msg: msg.get("type") == "response")  # noqa: SLF001
     assert response["id"] == command_id, response
@@ -82,7 +88,9 @@ async def _reply(
         assert response["ok"] is ok, response
     if ok is False:
         assert response["error"] == "radio_nak"
-        assert response["code"] == "other"
+        assert response["code"] == code
+    if superseded:
+        assert response["result"] == {"superseded": True}
 
 
 async def _hold_poller(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Event:
@@ -195,7 +203,7 @@ async def test_pending_press_never_keys(
         else:
             if ahead:
                 await _reply(client, "set", ok=None)
-            await _reply(client, "press", ok=False)
+            await _reply(client, "press", superseded=True)
             await _send(client, "barrier", "set_split_freq", _SPLIT)
             await _reply(client, "barrier")
         assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
@@ -258,7 +266,7 @@ async def test_press_release_press_keeps_only_the_new_press(
         await _reply(client, "release", ok=False)
         assert not stack.sim.ptt_on
         gate.set()
-        await _reply(client, "first", ok=False)
+        await _reply(client, "first", superseded=True)
         await _reply(client, "second")
         assert stack.sim.ptt_on
         assert [on for _, on in stack.sim.ptt_set_writes[start:] if on] == [True]
@@ -286,6 +294,41 @@ async def test_healthy_press_stays_keyed_until_release(
     await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
 
 
+@pytest.mark.parametrize("ahead", [False, True], ids=["at-authority", "behind-set"])
+async def test_overtaken_press_still_refused_while_another_owner_holds(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch, ahead: bool
+) -> None:
+    stack, holder = station
+    assert await holder.key("holder")
+    await _wait_ptt(stack.sim, True, _KEY_DEADLINE_S)
+    client = await _connect_lane_client(stack, "ws")
+    assert isinstance(client, _WsKeyClient)
+    submitted = _Submissions(stack, monkeypatch)
+    try:
+        gate = await _hold_poller(stack, monkeypatch)
+        start = len(stack.sim.ptt_set_writes)
+        try:
+            if ahead:
+                await _send(client, "set", "set_split_freq", _SPLIT)
+            await _send(client, "press", "ptt_on")
+            completion = await submitted.next("set" if ahead else None)
+            await _send(client, "release", "ptt_off")
+            await _reply(client, "release", ok=False, code="tx_held_by_other")
+            assert not completion.done()
+            gate.set()
+            if ahead:
+                await _reply(client, "set")
+            await _reply(client, "press", ok=False, code="tx_held_by_other")
+            assert stack.sim.ptt_on
+            assert stack.sim.ptt_set_writes[start:] == []
+        finally:
+            gate.set()
+    finally:
+        await client.close()
+    assert (await holder.command("holder-release", "ptt_off"))["ok"]
+    await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
+
+
 def _observe_set_writes(stack: _Stack, patch: pytest.MonkeyPatch) -> list[int]:
     sim = stack.sim
     dispatch = sim._dispatch_civ  # noqa: SLF001
@@ -298,6 +341,63 @@ def _observe_set_writes(stack: _Stack, patch: pytest.MonkeyPatch) -> list[int]:
 
     patch.setattr(sim, "_dispatch_civ", capture)
     return writes
+
+
+def _fail_reply(command_id: str, patch: pytest.MonkeyPatch) -> asyncio.Event:
+    failed = asyncio.Event()
+    send_text = WebSocketConnection.send_text
+
+    async def send(ws: WebSocketConnection, text: str) -> None:
+        if json.loads(text).get("id") == command_id:
+            failed.set()
+            raise BrokenPipeError("reply write failed with reader still open")
+        await send_text(ws, text)
+
+    patch.setattr(WebSocketConnection, "send_text", send)
+    return failed
+
+
+async def test_failed_release_reply_drains_received_commands(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack, client = station
+    assert await client.key("initial-key")
+    await _wait_ptt(stack.sim, True, _KEY_DEADLINE_S)
+    failed = _fail_reply("release", monkeypatch)
+    unregistered = _observe_unregister(stack, monkeypatch)
+    writes = _observe_set_writes(stack, monkeypatch)
+    submitted = _Submissions(stack, monkeypatch)
+    gate = await _hold_poller(stack, monkeypatch)
+    start = len(stack.sim.ptt_set_writes)
+    try:
+        await _send(client, "split", "set_split_freq", _SPLIT)
+        completion = await submitted.next("split")
+        await _send(client, "press", "ptt_on")
+        await _send(client, "mode", "set_split_mode", _SPLIT_MODE)
+        await _send(client, "release", "ptt_off")
+        await asyncio.wait_for(failed.wait(), _KEY_DEADLINE_S)
+        await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
+        assert not completion.done()
+        gate.set()
+        await asyncio.wait_for(unregistered.wait(), _KEY_DEADLINE_S)
+        assert writes == [0x25, 0x26]
+        assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    finally:
+        gate.set()
+
+
+async def test_failed_command_worker_reply_unkeys_and_ends_session(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack, client = station
+    failed = _fail_reply("press", monkeypatch)
+    unregistered = _observe_unregister(stack, monkeypatch)
+    start = len(stack.sim.ptt_set_writes)
+    await _send(client, "press", "ptt_on")
+    await asyncio.wait_for(failed.wait(), _KEY_DEADLINE_S)
+    await asyncio.wait_for(unregistered.wait(), _KEY_DEADLINE_S)
+    await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
+    assert [on for _, on in stack.sim.ptt_set_writes[start:]] == [True, False]
 
 
 async def test_ordinary_commands_keep_wire_and_reply_order(

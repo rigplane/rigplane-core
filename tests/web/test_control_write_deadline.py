@@ -207,8 +207,6 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             writer.stall = blocked_write == "ack"
             unkey = _command("unkey", name, params)
             readers[-1].feed_data(_command("key", "ptt_on", {}))
-            if blocked_write == "ack":
-                readers[-1].feed_data(unkey)
             await clock.elapse(0)
             entry = srv.command_queue.take_entry()
             assert entry is not None
@@ -218,7 +216,22 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             assert actuator.operations == [ActuationOperation.PTT_ON]
             assert authority.tx_holder_nowait() is not None
             assert b'"id":"key"' in writer.outbound.buffer
-            if blocked_write != "ack":
+            if blocked_write == "ack":
+                assert writer.drain_parked.is_set()
+                assert b'"id":"unkey"' not in writer.outbound.buffer
+                readers[-1].feed_data(unkey)
+                await clock.elapse(0)
+                assert not readers[-1]._buffer
+                # Both replies can reach Transport.write while their drains
+                # are parked. The release reaches the actuator before either
+                # drain completes and before the watchdog aborts.
+                assert b'"id":"unkey","ok":true' in writer.outbound.buffer
+                assert radio._ptt is False
+                assert actuator.operations == [
+                    ActuationOperation.PTT_ON,
+                    ActuationOperation.FORCE_RECEIVE,
+                ]
+            else:
                 assert not writer.drain_parked.is_set()
                 # The key-down ACK completed before the event sender filled
                 # the downlink. Uplink remains open with key-up behind PING/CLOSE.
@@ -239,12 +252,12 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
                     make_frame(reply_opcode, payload)
                 )
                 assert readers[-1]._buffer == unkey
+                assert b'"id":"unkey"' not in writer.outbound.buffer
+                assert readers[-1]._buffer
             assert writer.drain_parked.is_set()
-            assert b'"id":"unkey"' not in writer.outbound.buffer
-            assert readers[-1]._buffer
 
             await clock.elapse(2.99)
-            assert radio._ptt is True
+            assert radio._ptt is (blocked_write != "ack")
             assert not writer.outbound.aborted
             assert not tasks[-1].done()
             await clock.elapse(0.12)
