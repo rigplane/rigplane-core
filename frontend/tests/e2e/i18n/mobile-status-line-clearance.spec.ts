@@ -2448,6 +2448,11 @@ async function paintedAt(page: Page, x: number, y: number): Promise<number[]> {
 /** The page background in the gap between the first two keys of the portrait panel. */
 async function backgroundBetweenKeys(page: Page): Promise<number[]> {
   const keys = page.locator('#m-chip-panel-essentials button');
+  // MOR-6591: the panel is drawn twice while the page loads — without the
+  // radio's capabilities, then again with them, with new key nodes at another
+  // height. The mode keys exist only in the second drawing; a box read before
+  // it can be of the wrong screen, or null for a key that just went.
+  await expect(keys.filter({ hasText: /^\s*USB\s*$/ })).toBeVisible();
   const left = (await keys.nth(0).boundingBox())!;
   const right = (await keys.nth(1).boundingBox())!;
   expect(right.x - (left.x + left.width), 'no gap between the first two keys').toBeGreaterThanOrEqual(2);
