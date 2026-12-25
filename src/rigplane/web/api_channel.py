@@ -31,10 +31,8 @@ transmit_on with 403
 ``controller_tx_unsupported`` (see
 :func:`rigplane.web.web_routing.api_channel_tx_refusal` for the
 body-by-body rule, shared with the control seat's own classifier).
-Dedicated CW send goes through the shared controller gate with a live key
-and the command handler checks the TX owner.
-Transmission ends pass through to the shared dispatch, like the control
-and remote HTTP route gates.
+Dedicated CW send passes through to the shared dispatch. Transmission
+ends do too, like the control and remote HTTP route gates.
 
 Wire format (typed, versioned): every message is a binary header
 ``[u8 version=1][u8 type][u32 request_id BE][u8 flags]`` plus payload.
