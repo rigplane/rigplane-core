@@ -380,6 +380,7 @@ class RigctldClientObservationAdapter:
     radio: RigctldObservationRadio | None
     profile: RadioAcquisitionProfile
     clock: Clock = time.monotonic
+    _frequency_reader: Callable[[], Awaitable[int]] | None = None
 
     def __init__(
         self,
@@ -387,8 +388,10 @@ class RigctldClientObservationAdapter:
         *,
         profile: RadioAcquisitionProfile | None = None,
         clock: Clock = time.monotonic,
+        frequency_reader: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         self.radio = radio
+        self._frequency_reader = frequency_reader
         if profile is None:
             provider_profile = getattr(radio, "provider_acquisition_profile", None)
             if callable(provider_profile):
@@ -450,9 +453,10 @@ class RigctldClientObservationAdapter:
 
     async def read_freq(self) -> Observation:
         radio = self._require_radio()
+        read = self._frequency_reader or radio.get_freq
         return self._observation(
             _FREQ,
-            await self._read_critical("freq", radio.get_freq, _FREQ, command="f"),
+            await self._read_critical("freq", read, _FREQ, command="f"),
             native_id="f",
         )
 
