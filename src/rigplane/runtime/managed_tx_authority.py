@@ -53,6 +53,7 @@ from rigplane.runtime.managed_tx_state import (
     TransmitOn,
     reduce_managed_tx,
 )
+from rigplane.runtime.tx_interlock import RfState
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +278,7 @@ class ManagedTxAuthority:
         attempt_timeout_seconds: float = ATTEMPT_TIMEOUT_S,
         retry_delay_seconds: float = RETRY_DELAY_S,
         radio_tx: RadioTxProbe | None = None,
+        control_rf_state_since: Callable[[float], RfState] | None = None,
     ) -> None:
         if not 0 < attempt_timeout_seconds < float("inf") or not 0 < (
             retry_delay_seconds
@@ -343,6 +345,9 @@ class ManagedTxAuthority:
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
+        # Keep admission and the release retry bound on the same RF projection
+        # as the other control paths. Verdicts use the stricter radio_tx probe.
+        self._control_rf_state_since = control_rf_state_since
         self._idle_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
@@ -1886,7 +1891,9 @@ class ManagedTxAuthority:
         )
 
     def _radio_answered_since(self, since: float) -> bool:
-        """Whether the radio reported its PTT, either way, after ``since``."""
+        """Whether the retry bound has fresh PTT traffic after ``since``."""
+        if self._control_rf_state_since is not None:
+            return self._control_rf_state_since(since) is not RfState.UNKNOWN
         return any(
             probe(since)
             for name in ("radio_tx_since", "radio_rx_since")
@@ -1956,11 +1963,15 @@ class ManagedTxAuthority:
 
     def _radio_tx_refusal_locked(self) -> str | None:
         """Refusal code while the radio transmits and Core holds and owes no TX."""
-        if self._radio_tx is None or not self._state_is_clean_locked():
+        if not self._state_is_clean_locked():
             return None
-        if not self._radio_tx.radio_tx_since(self._idle_since):
-            return None
-        return RADIO_TX_REFUSAL
+        if self._control_rf_state_since is not None:
+            transmitting = self._control_rf_state_since(self._idle_since) is RfState.TX
+        else:
+            transmitting = self._radio_tx is not None and self._radio_tx.radio_tx_since(
+                self._idle_since
+            )
+        return RADIO_TX_REFUSAL if transmitting else None
 
     def _pending_settlements_locked(self) -> tuple[_SubmissionCompletion, ...]:
         return tuple(task for task in self._settlement_tasks if not task.done())

@@ -20,6 +20,7 @@ from rigplane.core.civ import (
     PTT_REPLY_QUIESCENCE_S,
     PttReplyLedger,
     is_directed_ptt_reply,
+    read_identity_from_frame,
     request_key_from_frame,
 )
 from rigplane.core.exceptions import CommandError, TimeoutError
@@ -268,6 +269,42 @@ async def _inject(radio, shape="rx", generation=None):
         frame, generation=radio._civ_epoch if generation is None else generation
     )
     return frame
+
+
+@pytest.mark.parametrize("pending_read", [False, True], ids=["debt-only", "sent-read"])
+async def test_ptt_echo_does_not_pay_debt_but_a_sent_read_wins(
+    radio, pending_read, virtual_clock: VirtualClock
+):
+    request = _request()
+    tracker = radio._civ_request_tracker
+    ledger = radio._civ_runtime._ptt_reply_ledger
+    debt = ledger.note_dispatch(request)
+    ledger.note_written(debt)
+    if pending_read:
+        reply = tracker.register_response(request_key_from_frame(request))
+        tracker.mark_sent(virtual_clock(), futures=(reply,))
+    write = parse_civ_frame(
+        build_civ_frame(0x98, CONTROLLER_ADDR, 0x1C, sub=0, data=b"\x00")
+    )
+    ack = tracker.register_ack(
+        consume_backlog=False, write_identity=read_identity_from_frame(write)
+    )
+    tracker.mark_sent(virtual_clock(), futures=(ack,))
+
+    frame = await _inject(radio)
+    if pending_read:
+        assert reply.result() is frame
+        assert debt.answered_by is frame
+        assert not ack.done()
+        ack.cancel()
+    else:
+        assert ack.result().command == 0xFB
+        assert debt.answered_by is None
+        assert ledger.owed_count == 1
+        assert not ledger.eligible()
+        assert await _inject(radio) is debt.answered_by
+    assert ledger.owed_count == 0
+    assert ledger.orphan_count == 0
 
 
 @pytest.mark.parametrize(

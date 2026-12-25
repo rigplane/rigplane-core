@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from rigplane.core.radio_protocol import ManagedTxSupervisor, TransmitStateReadable
-from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_safety import (
     RadioTx,
@@ -39,8 +38,6 @@ from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
-
-_PTT_PATH = FieldPath.global_("tx_state", "ptt")
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +181,7 @@ class ManagedTxComposition:
             self._abort_fence,
             provider_generation=None,
             radio_tx=self,
+            control_rf_state_since=self._control_rf_state_since,
         )
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
@@ -270,24 +268,8 @@ class ManagedTxComposition:
             await self._ensure_current_locked()
 
     def radio_tx_since(self, since: float) -> bool:
-        """Whether the radio reported TX in an observation newer than ``since``.
-
-        MOR-3537: the observed-RF truth every TX seat already resolves; the
-        observation time is read from the same validated field, on the
-        ``time.monotonic`` clock the authority reads (see
-        ``RigctldHandler._ptt_observed_after`` for the clock-domain note).
-        Whoever keyed the radio, such a TX refuses every TX start; it never
-        gates force_off (MOR-3921: no origin classification).
-        """
-        store = self._state_store
-        if store is None:
-            return False
-        snapshot = store.snapshot()
-        if resolve_rf_state(snapshot) is not RfState.TX:
-            return False
-        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
-            return False
-        return True
+        """Whether the radio reported TX in an observation newer than ``since``."""
+        return self._rf_state_since(since, readback_only=True) is RfState.TX
 
     def tx_readback_supported(self) -> bool:
         """Whether the profile declares a TX-state readback (MOR-5433).
@@ -298,24 +280,19 @@ class ManagedTxComposition:
         return self._tx_readback_supported
 
     def radio_rx_since(self, since: float) -> bool:
-        """Whether the radio reported RX in an observation newer than ``since``.
+        """Whether the radio reported RX in an observation newer than ``since``."""
+        return self._rf_state_since(since, readback_only=True) is RfState.RX
 
-        MOR-5433: the accepted-but-silent verdict's readback leg — the
-        mirror of :meth:`radio_tx_since` over the same validated field and
-        the same clock domain, shared by every backend (Icom CI-V, Yaesu
-        CAT, rigctld all feed ``tx_state.ptt``). Strictly receive: an
-        unknown, stale or missing observation reads ``False``, so a radio
-        that reports no TX state never produces a verdict.
-        """
+    def _control_rf_state_since(self, since: float) -> RfState:
+        return self._rf_state_since(since, readback_only=False)
+
+    def _rf_state_since(self, since: float, *, readback_only: bool) -> RfState:
         store = self._state_store
         if store is None:
-            return False
-        snapshot = store.snapshot()
-        if resolve_rf_state(snapshot) is not RfState.RX:
-            return False
-        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
-            return False
-        return True
+            return RfState.UNKNOWN
+        return resolve_rf_state(
+            store.snapshot(), readback_only=readback_only, observed_after=since
+        )
 
     def _provider_generation_changed(self, generation: int) -> None:
         self._observation_generation = int(generation)

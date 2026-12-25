@@ -2299,8 +2299,6 @@ class CivRuntime:
             # left to pay -- and taken here it would pay the oldest read of
             # the NEW session, a stale "PTT off" answer confirming a release.
             return
-        if is_directed_ptt_reply(frame, self._host._radio_addr):
-            self._ptt_reply_ledger.note_reply(frame)
         if frame.from_addr != self._host._radio_addr:
             return
         if frame.to_addr not in (CONTROLLER_ADDR, 0x00):
@@ -2364,6 +2362,7 @@ class CivRuntime:
             )
             self._update_state_cache_from_frame(
                 frame,
+                write_echo=True,
                 source_generation=generation,
                 store_provider_generation=store_provider_generation,
                 record_response=record_response,
@@ -2374,6 +2373,9 @@ class CivRuntime:
             ):
                 self._notify_change("liveness", {})
             return
+
+        if is_directed_ptt_reply(frame, self._host._radio_addr):
+            self._ptt_reply_ledger.note_reply(frame)
 
         if frame.command == 0xFB:
             event = CivEvent(type=CivEventType.ACK, frame=frame)
@@ -2489,6 +2491,7 @@ class CivRuntime:
         self,
         frame: CivFrame,
         *,
+        write_echo: bool = False,
         source_generation: int | None = None,
         store_provider_generation: int | None = None,
         record_response: Callable[[], None] | None = None,
@@ -2496,6 +2499,7 @@ class CivRuntime:
         """Best-effort update of state cache from an incoming CI-V frame."""
         self._apply_state_store_observations(
             frame,
+            write_echo=write_echo,
             generation=(
                 self._host._state_store.provider_generation
                 if store_provider_generation is None
@@ -2675,6 +2679,7 @@ class CivRuntime:
         self,
         frame: CivFrame,
         *,
+        write_echo: bool = False,
         generation: int | None = None,
         record_response: Callable[[], None] | None = None,
     ) -> None:
@@ -2743,12 +2748,17 @@ class CivRuntime:
         observations = tuple(
             _replace_dataclass(
                 observation,
+                source=(
+                    _replace_dataclass(observation.source, source="write_echo")
+                    if write_echo
+                    else observation.source
+                ),
                 provider_generation=store_provider_generation,
             )
             for observation in observations
         )
         fallback = self._selected_read_fallback()
-        if fallback is not None and observations:
+        if fallback is not None and observations and not write_echo:
             # MOR-5004: label which plain read answered, replies only.
             fallback.note_reply(frame, observations, matches=_field_paths_match)
 
@@ -2786,11 +2796,8 @@ class CivRuntime:
             # 30 s fallback TTL never decays it while answers keep
             # arriving at least once per half TTL. 0x18 readbacks are
             # excluded: they
-            # carry the explicit truth and must not be clobbered. 0xFA/0xFB
-            # and our own echo never reach this function:
-            # ``_route_civ_frame`` turns them into ACK/NAK events and drops
-            # frames not sent by this radio. A fresh answer that reaches
-            # this point also overrides the retained last-commanded power
+            # carry the explicit truth and must not be clobbered. A fresh
+            # answer here also overrides the retained last-commanded power
             # state. The observation is appended after the
             # generation-stamping loop above, so it is stamped explicitly
             # with the same ``store_provider_generation`` — it cannot join
@@ -2951,6 +2958,8 @@ class CivRuntime:
         observation: Observation,
         changeset: ChangeSet,
     ) -> None:
+        if observation.source.source == "write_echo":
+            return
         scheduler = getattr(self._host, "_acquisition_scheduler", None)
         if not isinstance(scheduler, AcquisitionScheduler):
             return

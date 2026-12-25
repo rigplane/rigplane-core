@@ -54,6 +54,7 @@ LOCAL_MONOTONIC_CLOCK_DOMAIN = "local_monotonic"
 ObservationSource = Literal[
     "civ_unsolicited",
     "command_response",
+    "write_echo",
     "poll_response",
     "state_poller",
     "hamlib_response",
