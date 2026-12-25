@@ -186,9 +186,15 @@ describe('exportMemoryCsv', () => {
   ])('writes mode %s, which CHIRP does not know, as %s and names it in Comment', (mode, csvMode) => {
     const result = exportMemoryCsv([{ ...simplex(), mode }]);
     expect(written(result.csv)).toMatchObject({ Mode: csvMode, Comment: `mode ${mode}` });
-    expect(result.rows[0]?.notes).toEqual([
-      { row: 0, column: 'Mode', field: 'mode', code: 'value-changed', from: mode, to: csvMode },
-    ]);
+    const modeNote = { row: 0, column: 'Mode', field: 'mode', code: 'value-changed', from: mode, to: csvMode };
+    if (mode === '+1' || mode === '=HYPERLINK("http://x")' || mode === '@SUM(A1)') {
+      expect(result.rows[0]?.notes).toEqual([
+        { row: 0, column: 'RigPlane mode', field: 'mode', code: 'value-changed', from: mode, to: `'${mode}` },
+        modeNote,
+      ]);
+    } else {
+      expect(result.rows[0]?.notes).toEqual([modeNote]);
+    }
   });
 
   it('never writes a blank mode', () => {
