@@ -2629,8 +2629,9 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     }
     expect(t.querySelectorAll('[data-panel-id="semantic-tx-aux"]')).toHaveLength(0);
 
-    // The Memory opener follows RX AUDIO (the AF level, kept in view) and
-    // precedes DSP and CW, so it stays above the fold.
+    // The Memory opener follows RX AUDIO (with the AF level, kept in
+    // view) and precedes DSP and CW (it may still need a scroll on a
+    // short window).
     const persisted = JSON.parse(localStorage.getItem('rigplane:right-panel-order') ?? '[]') as string[];
     expect(persisted).toContain('semantic-memory');
     expect(persisted.indexOf('semantic-memory')).toBeGreaterThan(persisted.indexOf('semantic-rx-audio'));
