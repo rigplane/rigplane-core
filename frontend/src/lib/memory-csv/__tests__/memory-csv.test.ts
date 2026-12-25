@@ -599,12 +599,23 @@ describe('importMemoryCsv', () => {
   it.each([
     ['name', 'AB\x01CD', '', 'Name'],
     ['quoted line break', '"AB\nCD"', '', 'Name'],
-    ['unused column', 'Fine', 'bell\x07', 'Comment'],
   ])('refuses a row with a control character: %s', (_, name, comment, column) => {
     const text = [HEADER, `1,${name},145.500000,,,,,,,,,,FM,,,,${comment},,,,`].join('\n');
     const result = importMemoryCsv(text);
     expect(result.channels).toEqual([]);
     expect(result.rows[0]?.error).toEqual({ code: 'control-character', column, value: null });
+  });
+
+  it('imports a row when an unused cell has a control character', () => {
+    const result = importMemoryCsv('Location,Frequency,Comment\n1,145.5,bell\x07');
+    expect(result.channels).toHaveLength(1);
+    expect(result.rows[0]?.ok).toBe(true);
+  });
+
+  it('skips a spacer containing only the extra mode', () => {
+    const result = importMemoryCsv('Location,Frequency,Mode,RigPlane mode\n1,145.5,FM,\n,,,DATA-U\n2,145.6,FM,');
+    expect(result.rows.map((row) => row.row)).toEqual([2, 4]);
+    expect(result.rows.every((row) => row.ok)).toBe(true);
   });
 
   it.each([

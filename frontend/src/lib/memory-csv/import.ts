@@ -92,6 +92,7 @@ interface RowAccess {
    * Its cells never fail a row and never surface as dropped values.
    */
   rigplaneAt: number;
+  importedAt: (at: number) => boolean;
   /**
    * Whether the extra column may name the real mode: only for an
    * automatically recognised layout. Columns mapped by hand never read it,
@@ -128,6 +129,7 @@ function ruleAccess(headers: string[]): RowAccess {
   });
   return {
     rigplaneAt,
+    importedAt: (at) => consumed.has(at) || canonicalIndex.get('CrossMode') === at,
     rigplaneAuto: true,
     fieldColumns: Object.fromEntries([...fieldIndex].map(([field, at]) => [field, headers[at]])),
     cell: (cells, field) => {
@@ -175,6 +177,7 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
   const empty: RowAccess['raw'] = () => '';
   return {
     rigplaneAt,
+    importedAt: (at) => [...byField.values()].includes(at),
     rigplaneAuto: false,
     fieldColumns: Object.fromEntries([...byField].map(([field, at]) => [field, label(at)])),
     cell: (cells, field) => {
@@ -235,7 +238,7 @@ function parseRow(
   });
 
   // Our extra column never blocks a row: a bad cell there is ignored below.
-  const dirty = cells.findIndex((cell, at) => at !== access.rigplaneAt && hasControlChars(cell));
+  const dirty = cells.findIndex((cell, at) => access.importedAt(at) && hasControlChars(cell));
   if (dirty !== -1) {
     return fail({ code: 'control-character', column: headers[dirty] || `#${dirty + 1}`, value: null });
   }
@@ -554,7 +557,11 @@ export function importMemoryCsv(
   }
 
   const headers: string[] = hasHeader ? (nonBlank[0]?.cells.map((cell) => cell.trim()) ?? []) : [];
-  const body = hasHeader ? nonBlank.slice(1) : nonBlank;
+  const initialBody = hasHeader ? nonBlank.slice(1) : nonBlank;
+  const rigplaneAt = headers.findIndex((header) => header.toLowerCase() === RIGPLANE_MODE_COLUMN.toLowerCase());
+  const ignoredModeAt = options.mapping && options.mapping[rigplaneAt] !== undefined
+    && options.mapping[rigplaneAt] !== 'not-used' ? -1 : rigplaneAt;
+  const body = initialBody.filter((row) => !row.cells.every((cell, at) => at === ignoredModeAt || cell.trim() === ''));
 
   if (headers.some((header) => hasControlChars(header))) {
     return refuse('control-character', null, delimiter);
