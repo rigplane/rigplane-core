@@ -533,7 +533,8 @@
         ? sMeterStopTitle(sMeterStop(caps, vfoAActive ? rx : radioState?.main)) : undefined}>
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <button class="lcd-meter-src-btn" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <!-- The row's AGC-off note belongs to the meter, not to this key. -->
+          <button class="lcd-meter-src-btn" title="" onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 

@@ -41,6 +41,7 @@ from rigplane.core.acquisition_scheduler import AcquisitionScheduler, Acquisitio
 from rigplane.core.capabilities import CAP_POWER_CONTROL, CAP_TX
 from rigplane.core.radio_protocol import (
     PhysicalWriteReadbackCapable,
+    PowerControlCapable,
 )
 from rigplane.core.state_acquisition_policy import FieldAvailability
 from rigplane.core.command_service import (
@@ -1400,17 +1401,7 @@ def test_unsupported_capabilities_are_never_required_at_startup(
 
 @pytest.mark.asyncio
 async def test_tx_capability_excludes_power_control_with_unsupported_power() -> None:
-    """MOR-433/MOR-6177: power CONTROL follows the daemon's RFPOWER listing.
-
-    The backend advertises ``CAP_TX`` (PTT key/un-key). Since MOR-6177 it
-    structurally satisfies :class:`PowerControlCapable` so the web power-set
-    path can reach ``set_rf_power`` -- but ``CAP_POWER_CONTROL`` is declared
-    only when the daemon lists RFPOWER for both directions (here it lists
-    PREAMP only), and the power STATE surface stays refused: the acquisition
-    profile mirrors this by declaring the ``power_on`` field ``UNSUPPORTED``
-    rather than emitting a synthesized/default observed value, so consumers
-    see the gap explicitly instead of a fabricated ``power_on=True``.
-    """
+    """MOR-433/MOR-6177: the RFPOWER API keeps radio power state unsupported."""
     power_path = FieldPath.global_("tx_state", "power_on")
     state = FakeRigctldState(
         dump_state_get_level="0x1",
@@ -1424,6 +1415,7 @@ async def test_tx_capability_excludes_power_control_with_unsupported_power() -> 
             # daemon never listed.
             assert CAP_TX in radio.capabilities
             assert isinstance(radio, PhysicalWriteReadbackCapable)
+            assert isinstance(radio, PowerControlCapable)
             assert CAP_POWER_CONTROL not in radio.capabilities
             assert "power" not in radio.capabilities
             # The power-state pair itself stays refused: no wire command

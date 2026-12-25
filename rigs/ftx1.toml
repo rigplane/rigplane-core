@@ -172,6 +172,7 @@ polling_only = [
     "receiver.main.operator_controls.att",
     "receiver.main.operator_controls.preamp",
     "receiver.main.operator_controls.agc",
+    "receiver.sub.operator_controls.preamp",
     "receiver.sub.operator_controls.agc",
     "receiver.main.operator_controls.if_shift",
     "receiver.main.operator_toggles.narrow",
@@ -537,6 +538,14 @@ unavailable_reason = { code = "aboveFrequency", limit_hz = 75000000 }
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# SUB twin of the preamp policy above (MOR-6307): `PA` carries no receiver
+# digit — it addresses the band group of a receiver's tuned frequency
+# (MOR-6247), so SUB's preamp is the group of SUB's frequency, read with
+# `PA<group>;` after a fresh `FB;` inside `read_preamp(1)`.
+[state_acquisition.field_policies."receiver.sub.operator_controls.preamp"]
+cadence_seconds = 1.0
+freshness_ttl_seconds = 2.0
+
 [state_acquisition.field_policies."receiver.main.operator_controls.agc"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
@@ -731,16 +740,22 @@ cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
 # Clarifier RIT/XIT controls (MOR-454). Slow-changing global operator/TX state:
-# rit_on/rit_tx (global tx_state bools, CAT ``CF000``) and rit_freq (global
-# operator-control signed Hz offset, CAT ``CF001``). All use the slow-control
-# cadence, matching the other global TX/operator setpoints above.
+# rit_on/rit_tx (global tx_state bools) and rit_freq (global operator-control
+# signed Hz offset), CAT ``CF`` of the selected side (MOR-6307). All use the
+# slow-control cadence, matching the other global TX/operator setpoints above.
 [state_acquisition.field_policies."global.tx_state.rit_on"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# In split the transmitter can sit on the side that is not selected; the
+# selected side's TX clarifier then moves nothing on the air.
 [state_acquisition.field_policies."global.tx_state.rit_tx"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "global.tx_state.tx_target", same_receiver_as = "global.slow_state.active", only_while = "global.tx_state.split" },
+]
+unavailable_reason = { code = "xitOnTransmittingSide" }
 
 [state_acquisition.field_policies."global.operator_controls.rit_freq"]
 cadence_seconds = 1.0
@@ -1715,10 +1730,13 @@ get_break_in_delay = { cat = { read = "SD;", parse = "SD{delay:02d};" } }
 set_break_in_delay = { cat = { write = "SD{delay:02d};" } }
 
 # ── Clarifier (RIT/XIT) ──
-get_clarifier  = { cat = { read = "CF000;", parse = "CF000{rx}{tx}{pad:03d};" } }
-set_clarifier  = { cat = { write = "CF000{rx}{tx}{pad:03d};" } }
-get_clarifier_freq = { cat = { read = "CF001;", parse = "CF001{sign}{offset:04d};" } }
-set_clarifier_freq = { cat = { write = "CF001{sign}{offset:04d};" } }
+# CAT manual 2508-C, CF: P1 0 = MAIN side, 1 = SUB side; P2 fixed 0; P3 0 =
+# setting, 1 = frequency. `{receiver}` declares a clarifier per side: RIT/XIT
+# act on the selected one (MOR-6307).
+get_clarifier  = { cat = { read = "CF{receiver}00;", parse = "CF{receiver}00{rx}{tx}{pad:03d};" } }
+set_clarifier  = { cat = { write = "CF{receiver}00{rx}{tx}{pad:03d};" } }
+get_clarifier_freq = { cat = { read = "CF{receiver}01;", parse = "CF{receiver}01{sign}{offset:04d};" } }
+set_clarifier_freq = { cat = { write = "CF{receiver}01{sign}{offset:04d};" } }
 
 # ── Tone / CTCSS ──
 # MOR-473: the live FTX-1 answers ``CT0;`` with a SINGLE-digit P2 ("CT00;"),

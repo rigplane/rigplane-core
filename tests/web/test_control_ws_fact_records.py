@@ -328,7 +328,7 @@ def test_sdk_record_types_pin_the_wire_shapes() -> None:
         "answeredId",
     }
     session_hints = typing.get_type_hints(session_record)
-    assert set(session_hints) == {"busy", "retryInSeconds"}
+    assert set(session_hints) == {"busy", "retryInSeconds", "operatorStop"}
     receive_hints = typing.get_type_hints(receive_record)
     assert set(receive_hints) == {"schemaVersion", "failure"}
     document_hints = typing.get_type_hints(document_record)
@@ -389,7 +389,11 @@ async def test_connect_baseline_carries_identity_session_and_audio_receive() -> 
         "answeredModel": "FAKE-FACTS",
         "answeredId": "94",
     }
-    assert connection["session"] == {"busy": True, "retryInSeconds": 12.5}
+    assert connection["session"] == {
+        "busy": True,
+        "retryInSeconds": 12.5,
+        "operatorStop": None,
+    }
     assert payload["audioReceive"] == {"schemaVersion": 1, "failure": None}
 
 

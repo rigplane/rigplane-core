@@ -1713,7 +1713,7 @@ async def test_rigctld_levels_roundtrip() -> None:
 
 
 async def test_rigctld_preamp_attenuator_nb_nr() -> None:
-    state = FakeRigctldState(dump_state_model_id=1)
+    state = FakeRigctldState(dump_state_model_id=1, attenuator_db_values=(12,))
     async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
@@ -1725,7 +1725,7 @@ async def test_rigctld_preamp_attenuator_nb_nr() -> None:
             assert await radio.get_attenuator() is False
             await radio.set_attenuator(True)
             assert await radio.get_attenuator() is True
-            assert await radio.get_attenuator_level() == 6
+            assert await radio.get_attenuator_level() == 12
 
             assert await radio.get_nb() is False
             await radio.set_nb(True)
@@ -2277,6 +2277,9 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
             status, info = await _request(web.port, "GET", "/api/v1/info")
             assert status == 200, info
             assert info["capabilities"]["preValues"] == [0, 1, 2]
+            # MOR-3879: the attenuator choices, in the daemon's own dB.
+            assert capabilities["attValues"] == [0, 6, 12, 18]
+            assert info["capabilities"]["attValues"] == [0, 6, 12, 18]
         finally:
             await web.stop()
             await radio.disconnect()
@@ -2293,6 +2296,7 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
             )
             assert status == 200, capabilities
             assert capabilities["preValues"] == [0]
+            assert capabilities["attValues"] == [0]
         finally:
             await web.stop()
             await radio.disconnect()
@@ -2326,6 +2330,9 @@ async def test_web_capabilities_follow_provider_preamp_for_resolved_profile(
             status, info = await _request(web.port, "GET", "/api/v1/info")
             assert status == 200, info
             assert info["capabilities"]["preValues"] == expected
+            # The daemon's list, not the IC-7300 profile's ``[0, 20]``.
+            assert capabilities["attValues"] == [0, 6, 12, 18]
+            assert info["capabilities"]["attValues"] == [0, 6, 12, 18]
             for level in range(1, len(preamp_db) + 1):
                 await radio.set_preamp(level)
             await radio.set_preamp(0)
@@ -2333,6 +2340,42 @@ async def test_web_capabilities_follow_provider_preamp_for_resolved_profile(
                 await radio.set_preamp(len(preamp_db) + 1)
         finally:
             await web.stop()
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize("listed", [(), (6, 12, 18)])
+async def test_rigctld_attenuator_on_without_one_step_is_refused(
+    listed: tuple[int, ...],
+) -> None:
+    """MOR-3879: "on" is never an invented 6 dB; nothing is written."""
+    state = FakeRigctldState(dump_state_model_id=1, attenuator_db_values=listed)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            with pytest.raises(CommandError, match="ambiguous"):
+                await radio.set_attenuator(True)
+            assert not [c for c in server.commands_seen if c.startswith("L ATT")]
+            await radio.set_attenuator(False)
+            assert server.commands_seen[-1] == "L ATT 0"
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_reconnect_forgets_the_attenuator_steps() -> None:
+    """MOR-3879: the same address may serve another radio now."""
+    state = FakeRigctldState(dump_state_model_id=2037, attenuator_db_values=(12,))
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        assert radio.attenuator_db_steps() == (0,)
+        await radio.connect()
+        assert radio.attenuator_db_steps() == (0, 12)
+        await radio.disconnect()
+        server.behavior.unsupported_commands.add(r"+\dump_state")
+        await radio.connect()
+        try:
+            assert radio.attenuator_db_steps() == (0,)
+        finally:
             await radio.disconnect()
 
 

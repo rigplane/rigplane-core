@@ -205,6 +205,10 @@ returns HTTP 409:
 {"error":"backend_recovering","message":"backend is already managing radio recovery"}
 ```
 
+After a disconnect the server does not connect by itself. A connect that the
+radio then refuses as busy returns HTTP 409 with `"error": "radio_session_busy"`
+and is not retried.
+
 ### Common commands
 
 - Tuning/control: `set_freq`, `set_mode`, `set_filter`, `set_band`, `ptt`
@@ -695,9 +699,9 @@ and lazy-loaded through `skins/registry.ts`:
    - `lcd-cockpit` -> LCD Cockpit skin (TS-990S-style dual-cockpit)
    - `lcd-scope` -> LCD Scope skin (IC-7300-style scope-dominant)
    - `standard` -> desktop-v2 skin
-   - `sdr-test` -> SDR Screen test skin
+   - `sdr-test` -> SDR Screen test skin (development only, hidden in shipped builds)
    - `peer-split`, `unified-instrument`, `panadapter-first` -> their respective LCD shell presentations on a dual-receiver radio; on a single-receiver radio each falls back to `lcd-cockpit`
-   - `dual-sdr-face` -> dual-receiver SDR instrument face
+   - `dual-sdr-face` -> dual-receiver SDR instrument face (development only, hidden in shipped builds: the face is display-only — its controls are disabled and it sends no command)
    - `auto` -> desktop-v2 unconditionally; scope availability does not affect this resolution.
 
 `normalizeLayoutMode()` (`frontend/src/presentation/layout-mode.ts`, re-exported from `lib/stores/layout.svelte.ts` for existing
@@ -710,6 +714,15 @@ The persistent ID vocabulary is `CANONICAL_LAYOUT_MODES` in
 `frontend/src/presentation/layout-mode.ts`; it is distinct from skin manifest
 IDs (`standard` maps to `desktop-v2`). The QA-only `dual-receiver-cockpit`
 query override is not a persistable workspace choice.
+
+The shipped build does not offer the two development layouts in that
+dropdown, in the workspace settings panel, or in the local-extension API:
+`getLayoutOptions()` (`frontend/src/lib/local-extensions/host-ui.ts`)
+filters them with one shared development gate, and the e2e specs re-offer
+them with the `rigplane:show-hidden-layouts` localStorage opt-in. The
+extension API's `setLayout()` returns `false` for them. A saved layout that is
+not offered reads as `auto` (`getLayoutMode()`), so the app opens AUTO and the
+selector shows AUTO while the stored workspace value is kept.
 
 ### Workspace settings, import and export
 

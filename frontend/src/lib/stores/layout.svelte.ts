@@ -25,12 +25,23 @@ import {
   setLayout as setWorkspaceLayout,
 } from '../../presentation/workspace/store.svelte';
 import { normalizeLayoutMode, type LayoutMode } from '../../presentation/layout-mode';
+import { isLayoutOffered } from '../local-extensions/host-ui';
 
 export { normalizeLayoutMode, type LayoutMode, type CanonicalLayoutMode } from '../../presentation/layout-mode';
 
-/** Reactive: the workspace store's `$state` is the backing cell. */
-export function getLayoutMode(): LayoutMode {
-  return getWorkspace().layout;
+/**
+ * Reactive: the workspace store's `$state` is the backing cell.
+ *
+ * MOR-6565 — the single fallback for a saved or requested layout the shipped
+ * build does not offer (a hidden development layout): it reads as AUTO, so
+ * the mounted skin (`App.svelte` → `resolveSkinId`) opens AUTO and the
+ * StatusBar selector — which binds this same value — shows AUTO. The stored
+ * workspace value is untouched (the validator still accepts it), so a
+ * development build or the e2e opt-in keeps mounting it.
+ */
+export function getLayoutMode(development = import.meta.env.DEV): LayoutMode {
+  const stored = getWorkspace().layout;
+  return isLayoutOffered(stored, development) ? stored : 'auto';
 }
 
 export function setLayoutMode(m: LayoutMode): void {

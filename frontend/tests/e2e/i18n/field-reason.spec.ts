@@ -33,6 +33,9 @@ async function prepare(page: Page, layout: string) {
   await page.addInitScript(value => {
     localStorage.setItem('rigplane:workspace', JSON.stringify({ version: 1, layout: value,
       designLanguage: 'studioline', theme: 'github-light' }));
+    // MOR-6565: dual-sdr-face is hidden in the shipped build; this opt-in
+    // (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts) keeps it mounted for these rows.
+    localStorage.setItem('rigplane:show-hidden-layouts', '1');
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
   }, layout);
   await page.route('**/api/**', async route => {

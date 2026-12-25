@@ -19,6 +19,7 @@ from ..core.state_store import (
     StateSnapshot,
     StateStore,
     is_immutable_value,
+    source_is_radio_answer,
 )
 from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
@@ -1004,7 +1005,7 @@ def store_has_radio_observation(store: "StateStore") -> bool:
     """
 
     return any(
-        field.source.source != "local_reconcile" for field in store.snapshot().fields
+        source_is_radio_answer(field.source) for field in store.snapshot().fields
     )
 
 

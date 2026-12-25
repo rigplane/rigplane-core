@@ -1185,7 +1185,7 @@ class TestReceiverDeclaredControlTags:
             ),
             ("ic9700", {"attenuator_main", "preamp_main"}),
             ("ic705", {"attenuator_main", "preamp_main", "manual_notch_width"}),
-            ("ftx1", {"attenuator_main", "preamp_main"}),
+            ("ftx1", {"attenuator_main", "preamp_main", "preamp_sub"}),
             ("tx500", set()),
             ("x6100", set()),
             ("x6200", {"attenuator_main", "preamp_main"}),

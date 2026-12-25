@@ -71,7 +71,13 @@ from ..startup_checks import (
 )
 from . import audit as _audit  # noqa: TID251
 from .circuit_breaker import CircuitBreaker, CircuitState  # noqa: TID251
-from .contract import ClientSession, HamlibError, RigctldConfig, is_ptt_off  # noqa: TID251
+from .contract import (  # noqa: TID251
+    ClientSession,
+    HamlibError,
+    RigctldConfig,
+    data_mode_withheld,
+    is_ptt_off,
+)
 from .protocol import ArgumentCountError  # noqa: TID251
 from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
@@ -1141,6 +1147,11 @@ class RigctldServer:
 
     async def _wsjtx_compat_prewarm(self) -> None:
         """Best-effort DATA-mode prewarm for WSJT-X compatibility mode."""
+        profile = getattr(self._radio, "profile", None)
+        if isinstance(profile, RadioProfile) and data_mode_withheld(
+            profile, self._radio
+        ):
+            return
         get_mode = get_mode_reader(self._radio, _mode_to_name)
         if get_mode is None:
             return

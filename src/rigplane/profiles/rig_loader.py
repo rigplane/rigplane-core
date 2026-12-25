@@ -899,6 +899,7 @@ class RigConfig:
     pre_values: tuple[int, ...] | None
     pre_labels: dict[str, str] | None
     pre_band_groups: tuple[PreampBandGroup, ...]
+    pre_hamlib_db: dict[int, int] | None = field(default=None, kw_only=True)
     agc_modes: tuple[int, ...] | None
     agc_labels: dict[str, str] | None
     agc_readback_modes: tuple[int, ...] | None
@@ -1234,6 +1235,7 @@ class RigConfig:
             pre_values=self.pre_values,
             pre_labels=self.pre_labels,
             pre_band_groups=self.pre_band_groups,
+            pre_hamlib_db=self.pre_hamlib_db,
             agc_modes=self.agc_modes,
             agc_labels=self.agc_labels,
             agc_readback_modes=self.agc_readback_modes,
@@ -1907,6 +1909,24 @@ def _reject_unknown_keys(
         )
 
 
+def _parse_hamlib_model_id(filename: str, radio: dict[str, Any]) -> int | None:
+    """Parse the optional ``[radio].hamlib_model_id`` (MOR-6248).
+
+    Declared per rig TOML or ``None``, never a default (MOR-6242). A value
+    of another type is refused rather than converted: ``int()`` turned
+    ``true`` into 1 (Hamlib's Dummy) and ``1051.9`` into 1051.
+    """
+    if "hamlib_model_id" not in radio:
+        return None
+    value = radio["hamlib_model_id"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise RigLoadError(
+            f"{filename}: [radio].hamlib_model_id must be a positive integer, "
+            f"got {value!r}"
+        )
+    return value
+
+
 def _parse_enumerated_domain(
     filename: str,
     section: str,
@@ -2063,6 +2083,34 @@ def _parse_pre_band_groups(
     return tuple(groups)
 
 
+def _parse_pre_hamlib_db(
+    filename: str, raw: Any, pre_values: tuple[int, ...] | None
+) -> dict[int, int] | None:
+    """Parse ``[preamp].hamlib_db``: preamp step -> rigctld dB (MOR-3879).
+
+    Every key names a declared non-zero step and every number is a distinct
+    positive integer, so a number a client sends selects one step. A step may
+    be left out: it then has no number on the rigctld wire.
+    """
+    if raw is None:
+        return None
+    section = f"{filename}: [preamp].hamlib_db"
+    if not isinstance(raw, dict) or not raw:
+        raise RigLoadError(f"{section} must be a non-empty table of step = dB")
+    steps = {str(step): step for step in pre_values or () if step != 0}
+    unknown = sorted(set(raw) - set(steps))
+    if unknown:
+        raise RigLoadError(
+            f"{section} key {unknown[0]!r} is not a non-zero step of [preamp] values"
+        )
+    numbers = list(raw.values())
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in numbers):
+        raise RigLoadError(f"{section} numbers must be positive integers")
+    if len(set(numbers)) != len(numbers):
+        raise RigLoadError(f"{section} numbers must be distinct")
+    return {steps[key]: number for key, number in raw.items()}
+
+
 def _strict_policy_bool(
     filename: str,
     prefix: str,
@@ -2139,8 +2187,30 @@ _ACQUISITION_POLICY_KEYS = frozenset(
 
 #: Operator keys an ``available_when`` clause may carry; a clause must use
 #: exactly one of them alongside its ``field``.
-_AVAILABILITY_OPERATOR_KEYS = ("in", "not_in", "min", "max", "equals")
-_AVAILABILITY_CLAUSE_KEYS = frozenset({"field", *_AVAILABILITY_OPERATOR_KEYS})
+_AVAILABILITY_OPERATOR_KEYS = (
+    "in",
+    "not_in",
+    "min",
+    "max",
+    "equals",
+    "same_receiver_as",
+)
+_AVAILABILITY_CLAUSE_KEYS = frozenset(
+    {"field", "only_while", *_AVAILABILITY_OPERATOR_KEYS}
+)
+
+
+def _clause_field_path(
+    filename: str, label: str, raw_clause: dict[str, Any], key: str
+) -> FieldPath:
+    if not isinstance(raw_clause.get(key), str):
+        raise RigLoadError(f"{filename}: {label}.{key} must be a field path string")
+    try:
+        return FieldPath.parse(raw_clause[key])
+    except ValueError as exc:
+        raise RigLoadError(
+            f"{filename}: {label}.{key} is not a field path: {exc}"
+        ) from exc
 
 
 def _parse_available_when(
@@ -2158,14 +2228,7 @@ def _parse_available_when(
         if not isinstance(raw_clause, dict):
             raise RigLoadError(f"{filename}: {label} must be a table")
         _reject_unknown_keys(filename, label, raw_clause, _AVAILABILITY_CLAUSE_KEYS)
-        if not isinstance(raw_clause.get("field"), str):
-            raise RigLoadError(f"{filename}: {label}.field must be a field path string")
-        try:
-            path = FieldPath.parse(raw_clause["field"])
-        except ValueError as exc:
-            raise RigLoadError(
-                f"{filename}: {label}.field is not a field path: {exc}"
-            ) from exc
+        path = _clause_field_path(filename, label, raw_clause, "field")
         present = [key for key in _AVAILABILITY_OPERATOR_KEYS if key in raw_clause]
         if len(present) != 1:
             raise RigLoadError(
@@ -2178,9 +2241,21 @@ def _parse_available_when(
             raise RigLoadError(f"{filename}: {label}.{operator} must be a list")
         if operator in ("min", "max"):
             operand = _strict_policy_float(filename, label, operator, operand)
+        if operator == "same_receiver_as":
+            operand = _clause_field_path(filename, label, raw_clause, operator)
+        only_while = (
+            _clause_field_path(filename, label, raw_clause, "only_while")
+            if "only_while" in raw_clause
+            else None
+        )
         try:
             clauses.append(
-                AvailabilityClause(field=path, operator=operator, value=operand)
+                AvailabilityClause(
+                    field=path,
+                    operator=operator,
+                    value=operand,
+                    only_while=only_while,
+                )
             )
         except ValueError as exc:
             raise RigLoadError(f"{filename}: {label} invalid: {exc}") from exc
@@ -4935,10 +5010,7 @@ def load_rig(path: Path) -> RigConfig:
         xiegu_model_id=xiegu_model_id,
         receiver_count=receiver_count,
         transceiver_count=int(radio.get("transceiver_count", 1)),
-        hamlib_model_id=(
-            # MOR-6242: declared per rig TOML or None — never a default.
-            int(radio["hamlib_model_id"]) if "hamlib_model_id" in radio else None
-        ),
+        hamlib_model_id=_parse_hamlib_model_id(filename, radio),
         has_lan=radio["has_lan"],
         has_wifi=radio["has_wifi"],
         default_baud=radio.get("default_baud", 19200),
@@ -4980,6 +5052,9 @@ def load_rig(path: Path) -> RigConfig:
         pre_values=pre_values,
         pre_labels=pre_labels,
         pre_band_groups=pre_band_groups,
+        pre_hamlib_db=_parse_pre_hamlib_db(
+            filename, pre_section.get("hamlib_db"), pre_values
+        ),
         agc_modes=agc_modes,
         agc_labels=agc_labels,
         agc_readback_modes=agc_readback_modes,

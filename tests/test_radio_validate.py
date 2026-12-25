@@ -113,3 +113,25 @@ def test_radio_validate_command_registered() -> None:
     args = _parse(["radio-validate", "X6200"])
     assert args.command == "radio-validate"
     assert args.provider == "native"
+
+
+def test_read_only_help_is_shared_and_names_ptt_off() -> None:
+    """MOR-5363: both verbs share one ``--read-only`` text naming the PTT off.
+
+    The shared text (``_validate.READ_ONLY_HELP``) must say that no setting
+    is changed and nothing is keyed, yet closing may still send one PTT-off
+    command — the old "never mutated" wording promised too much for
+    Icom-protocol radios over LAN.
+    """
+    parser = _build_parser()
+    subparsers = parser._subparsers._group_actions[0].choices
+    helps = {}
+    for verb in ("validate", "radio-validate"):
+        for action in subparsers[verb]._actions:
+            if action.dest == "read_only":
+                helps[verb] = action.help
+                break
+        else:
+            raise AssertionError(f"--read-only not found on {verb}")
+    assert helps["validate"] == helps["radio-validate"] == _validate.READ_ONLY_HELP
+    assert "PTT off" in helps["validate"]

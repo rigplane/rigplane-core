@@ -12,6 +12,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.hamlib_modes import HAMLIB_MODE_MASKS
+from ..core.radio_transport import control_transport_of
 
 if TYPE_CHECKING:
     from ..profiles import RadioProfile
@@ -90,6 +91,18 @@ def selected_mode_data_capable(profile: RadioProfile) -> bool:
             profile.supports_command(name)
             for name in ("get_selected_mode", "set_selected_mode", "get_selected_freq")
         )
+    )
+
+
+def data_mode_withheld(profile: RadioProfile | None, radio: object) -> bool:
+    """Whether the profile withholds DATA on the link *radio* is driven over.
+
+    There a packet mode is set as its plain sideband and no DATA is written.
+    """
+    return (
+        profile is not None
+        and "data_mode"
+        in profile.transport_capability_gaps.for_transport(control_transport_of(radio))
     )
 
 

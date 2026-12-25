@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -27,6 +28,8 @@ from ...core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ...core.tx_observation import TxStateReading
+from ...core.types import MeterCalibrationPoint
+from ...profiles import attenuator_on_step
 from ...radio_state import RadioState
 from ...runtime._poller_types import (
     canonicalize_level_command,
@@ -48,11 +51,11 @@ from .transport import (
     RigctldControlSupport,
     RigctldLevelSupport,
     RigctldTransport,
+    parse_dump_state_attenuator_values,
     parse_dump_state_control_support,
     parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
-from ...profiles import MeterCalibrationPoint
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -1062,6 +1065,8 @@ class RigctldClientRadio:
         # (explicit or automatic): the same address may serve another
         # radio now. Kept while disconnected.
         self._preamp_db_values: tuple[int, ...] = ()
+        # MOR-3879: the daemon's attenuator values, same block, same life.
+        self._attenuator_db_values: tuple[int, ...] = ()
         # MOR-181: which of the six gated controls the daemon's mask
         # lines list for both directions, read from the same block.
         # ``None`` until a block parsed: missing information must not
@@ -1133,17 +1138,17 @@ class RigctldClientRadio:
         the control masks are forgotten with them -- a daemon that
         refuses ``+\\dump_state`` after a reconnect leaves support
         unknown (``None``), so all six tags stay declared, instead of
-        keeping the previous radio's answer. MOR-6177: the meter and
-        power level masks join the same forget -- a reconnect starts
-        with no meters and no power control, never the previous radio's
-        listing. The mode list is deliberately not forgotten (MOR-6175):
-        the client's own reconnect is the same address and the same
-        daemon, so it keeps the list and never asks ``M ?`` again -- only
-        an explicit ``connect()`` resets ``_modes_asked`` itself. A
-        release that is owed still goes first: the once-reads below keep
-        their own ``release_required`` guard.
+        keeping the previous radio's answer. The attenuator list and
+        meter/power masks are also connection-scoped. The mode list is
+        deliberately not forgotten (MOR-6175): the client's own
+        reconnect is the same address and the same daemon, so it keeps
+        the list and never asks ``M ?`` again -- only an explicit
+        ``connect()`` resets ``_modes_asked`` itself. A release that is
+        owed still goes first: the once-reads below keep their own
+        ``release_required`` guard.
         """
         self._preamp_db_values = ()
+        self._attenuator_db_values = ()
         self._preamp_lists_asked = False
         self._control_support = None
         self._level_support = None
@@ -1835,8 +1840,21 @@ class RigctldClientRadio:
         return await self.get_attenuator_level(receiver) > 0
 
     async def set_attenuator(self, on: bool, receiver: int = 0) -> None:
+        """Switch the attenuator; "on" is the daemon's only step.
+
+        The profile-backed rule (``IcomRadio.set_attenuator``) on the
+        daemon's list: with several steps, or none named, "on" has no one
+        meaning and is refused before anything is written.
+        """
         self._require_main_receiver(receiver, "set_attenuator")
-        await self._transport.command(f"L ATT {'6' if on else '0'}")
+        db = attenuator_on_step(self._attenuator_db_values) if on else 0
+        if db is None:
+            raise CommandError(
+                "set_attenuator(on=True) is ambiguous for this external rigctld: "
+                f"it lists the attenuator values {list(self._attenuator_db_values)}; "
+                "call set_attenuator_level with the desired dB value instead"
+            )
+        await self.set_attenuator_level(db, receiver)
 
     async def get_attenuator_level(self, receiver: int = 0) -> int:
         self._require_main_receiver(receiver, "get_attenuator_level")
@@ -1845,6 +1863,14 @@ class RigctldClientRadio:
             response_lines=1,
             decode=lambda lines: _parse_int_level(lines[0], "attenuator"),
         )
+
+    def attenuator_db_steps(self) -> tuple[int, ...]:
+        """The daemon's attenuator dB values behind 0 (off).
+
+        MOR-3879. Read with ``+\\dump_state`` like the preamp values; only
+        off until the daemon answered.
+        """
+        return (0, *self._attenuator_db_values)
 
     def project_attenuator_observation_value(self, db: int) -> int:
         return db
@@ -1998,6 +2024,7 @@ class RigctldClientRadio:
         try:
             block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
+            attenuator_values = parse_dump_state_attenuator_values(block)
             support = parse_dump_state_control_support(block)
             level_support = parse_dump_state_level_support(block)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
@@ -2005,6 +2032,8 @@ class RigctldClientRadio:
             return
         if values is not None:
             self._preamp_db_values = values
+        if attenuator_values is not None:
+            self._attenuator_db_values = attenuator_values
         if support is not None:
             self._control_support = support
         if level_support is not None:
@@ -2103,17 +2132,17 @@ def _float_to_level_255(value: float) -> int:
 def _parse_level_255(line: str, name: str) -> int:
     try:
         value = float(line)
-    except ValueError as exc:
+        return _float_to_level_255(value)
+    except (ValueError, OverflowError) as exc:
         raise CommandError(
             f"External rigctld returned malformed {name}: {line!r}."
         ) from exc
-    return _float_to_level_255(value)
 
 
 def _parse_int_level(line: str, name: str) -> int:
     try:
         return int(float(line))
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise CommandError(
             f"External rigctld returned malformed {name}: {line!r}."
         ) from exc
@@ -2133,7 +2162,7 @@ def _parse_swr(line: str) -> float:
         raise CommandError(
             f"External rigctld returned malformed SWR: {line!r}."
         ) from exc
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise CommandError(f"External rigctld returned invalid SWR: {value}.")
     return value
 

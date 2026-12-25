@@ -809,6 +809,7 @@ async def _capture_g7250_passband() -> dict:
         receive(0x07, None, bytes([0xD2, 0]))  # MAIN selected
         receive(0x03, None, bcd_encode(1_825_000))
         receive(0x04, None, bytes([1, 2]))  # USB, FIL2
+        receive(0x1A, 0x06, bytes([0, 0]))  # DATA off (LIVE reply 2026-12-24)
         receive(0x1A, 0x03, bytes([28]))  # G7250 LAN width index for 2400 Hz
         server.scope_hub
         source = server._iq_scope_source

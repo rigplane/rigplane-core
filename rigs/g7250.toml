@@ -121,12 +121,16 @@ codec_preference = ["PCM_1CH_16BIT", "ULAW_1CH"]
 #     0x16 0x44 compressor, 0x16 0x50 dial lock) — the meaning of 0x02 on
 #     this radio is unconfirmed, so no toggle state is declared from them.
 #   - no ``break_in``: 0x16 0x47 NAKs (LIVE).
-#   - no ``tuner``: 0x1C 0x01 NAKed pre-1.0.1 (LIVE) — but the Xiegu G7250
-#     CI-V Reference Rev 1.2 (2026-11-06), Table 1-9 / page 9 documents
-#     1C 01 as a [Real] shared ATU (00 OFF / 01 ON / 02 tune, tune starts
-#     TX). Markers stay absent on the bench evidence; activating them needs
-#     the TX-gated follow-up (audit section B, out of scope here).
-#   - no ``data_mode``: 0x1A 0x06 NAKs (LIVE).
+#   - ``tuner`` IS declared: 0x1C 0x01 NAKed on firmware before 1.0.1
+#     (LIVE 2026-11-09) and answers since (LIVE G7250 LAN 2026-12-24:
+#     read 01 with the ATU on). Values per the Xiegu G7250 CI-V Reference
+#     Rev 1.2 (2026-11-06), Table 1-9 / page 9: 00 off, 01 on, 02 tune;
+#     a tune transmits.
+#   - ``data_mode`` IS declared: 0x1A 0x06 NAKed on firmware before 1.0.1
+#     (LIVE 2026-11-09) and reads and writes since (LIVE G7250 2026-12-24,
+#     LAN and USB). Offered over USB only, where DATA on shows as USB-D
+#     and is what puts USB sound on the air; see
+#     [capabilities.transport_gaps] for the LAN link.
 #   - ``scope`` IS declared: over LAN in wfview mode the scope answers
 #     (LIVE G7250 LAN 2026-11-13, MOR-4436). Over USB serial 0x27
 #     0x10/0x11/0x14/0x15 got NO reply (LIVE pre-1.0.1; the reference
@@ -157,6 +161,8 @@ features = [
     "meters",
     "agc",
     "power_control",
+    "tuner",
+    "data_mode",
     # Answers over LAN only — see [scope] and
     # [capabilities.transport_gaps] below (MOR-4437: the gap is profile
     # data, enforced by the runtime against the connection's actual
@@ -174,6 +180,12 @@ features = [
 # answers 0x27 on USB is a data edit here.
 [capabilities.transport_gaps]
 serial = ["scope"]
+# LIVE G7250 LAN 2026-12-24: DATA on over LAN (1A 06 01 01, or 26 00 with
+# DATA 01) shows as "DV" in USB. Network sound goes on the air in it, but
+# weaker than in plain USB: the power reading was 0-1 against 8-9, and a
+# second receiver heard the tone about 10 dB lower. Plain USB and LSB are the
+# modes for computer sound over LAN, so DATA is not offered there.
+lan = ["data_mode"]
 
 # LIVE 2026-12-07: writes were acknowledged and echoed within the session,
 # but a new session read the old value. AGC over LAN read raw 2 in every mode.
@@ -190,8 +202,7 @@ set_cw_pitch = "The radio does not apply CW pitch writes over USB."
 
 [state_acquisition]
 # inherited from X6200, not probed on G7250 (provider shape); every polled
-# GET below answered LIVE on the bench. The X6200's tuner_status poll is
-# dropped: 0x1C 0x01 NAKs on the G7250 (LIVE).
+# GET below answered LIVE on the bench.
 provider = "xiegu_civ"
 default_cadence_seconds = 2.0
 default_freshness_ttl_seconds = 8.0
@@ -225,6 +236,7 @@ polling_only = [
     "global.operator_controls.mic_gain",
     "global.operator_controls.monitor_gain",
     "global.tx_state.ptt",
+    "global.operator_controls.tuner_status",
     # MOR-4454: SWR is read like the IC-7300's, TX only (policy below).
     "global.meters.swr",
     # LIVE G7250 LAN 2026-11-13 (MOR-4436): 27 14 00 / 27 15 00 / 27 16 /
@@ -242,6 +254,7 @@ command_response_observable = [
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.active.freq_mode.filter_width",
+    "receiver.main.active.freq_mode.data_mode",
     "global.operator_controls.cw_pitch",
     "global.operator_controls.key_speed",
 ]
@@ -270,6 +283,13 @@ external_cat_pause = "pause_polling"
 # field_policies). inherited from X6200, not probed on G7250 (shape); the
 # GET itself is LIVE (0x1A 0x03 answers).
 [state_acquisition.field_policies."receiver.main.active.freq_mode.filter_width"]
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.active.freq_mode.data_mode"]
+reason = "on-demand, not polled: prime_unobserved (MOR-1490) reads only field_policies paths, and the never TTL keeps the value from expiring"
 cadence_seconds = 25.0
 freshness_ttl_seconds = "never"
 reconciliation_priority = "command_response"
@@ -324,6 +344,12 @@ available_when = [
 [modes]
 list = ["USB", "LSB", "CW", "AM", "FM"]
 families = { cw = ["CW"] }
+
+# One DATA level, in LSB/USB/AM/FM only (Rev 1.2, Table 1-7 / page 7).
+[data_mode]
+count = 1
+labels = { "0" = "OFF", "1" = "DATA" }
+modes = ["USB", "LSB", "AM", "FM"]
 
 [filters]
 list = ["FIL1", "FIL2", "FIL3"]
@@ -411,6 +437,8 @@ values = [0, 20]
 # LIVE G7250 2026-11-09 (MOR-4352): read back 00 (off).
 [preamp]
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-6 / page 6:
 # 0x16 0x12 [Real] 00 OFF, 01 FAST, 03 SLOW; 02 MID is [Compat] (stored per
@@ -879,6 +907,11 @@ get_filter_width          = [0x1A, 0x03]
 # the PTT SET bytes are inherited from X6200, not probed (read-only audit).
 ptt_on           = [0x1C, 0x00, 0x01]
 ptt_off          = [0x1C, 0x00, 0x00]
+get_tuner_status = [0x1C, 0x01]  # LIVE G7250 LAN 2026-12-24: answers 01, ATU on
+set_tuner_status = [0x1C, 0x01]  # Rev 1.2, Table 1-9 / page 9: 00 off, 01 on, 02 tune
+get_data_mode    = [0x1A, 0x06]  # LIVE G7250 2026-12-24, LAN and USB
+# LIVE G7250 2026-12-24: over USB, off is accepted as 00 00 and refused as 00 01.
+set_data_mode    = { bytes = [0x1A, 0x06], value_variants = { "0" = [0x1A, 0x06, 0x00, 0x00], "1" = [0x1A, 0x06, 0x01, 0x01] } }
 get_transceiver_status = [0x1C, 0x00]
 set_transceiver_status = [0x1C, 0x00]  # inherited from X6200, not probed on G7250
 
@@ -907,10 +940,6 @@ get_command_ok_fb    = [0xFB]
 # ── Live-confirmed absences (read sent, 0xFA NAK answered; LIVE G7250
 # 2026-11-09, MOR-4352) ─────────────────────────────────────────────
 get_band_spectrum_display = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1A 0x01 NAKed on the bench — no CI-V band spectrum display" }
-get_tuner_status          = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1C 0x01 NAKed on the bench pre-1.0.1 — the reference (Rev 1.2 Table 1-9 / p9) documents 1C 01 as a [Real] shared ATU; activation needs the TX-gated follow-up" }
-set_tuner_status          = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1C 0x01 NAKed on the bench pre-1.0.1 — the reference (Rev 1.2 Table 1-9 / p9) documents 1C 01 as a [Real] shared ATU; activation needs the TX-gated follow-up" }
-get_data_mode             = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1A 0x06 NAKed on the bench — no CI-V data-mode register" }
-set_data_mode             = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1A 0x06 NAKed on the bench — no CI-V data-mode register" }
 get_memory_contents       = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1A 0x00 NAKed on the bench — no CI-V memory *contents* register (reference Rev 1.2 Table 4-2 / p13 unimplemented); memory itself is real via 08/09/0A/0B (Table 1-3 / p3), wiring is a follow-up" }
 set_memory_contents       = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x1A 0x00 NAKed on the bench — no CI-V memory *contents* register (reference Rev 1.2 Table 4-2 / p13 unimplemented); memory itself is real via 08/09/0A/0B (Table 1-3 / p3), wiring is a follow-up" }
 get_break_in              = { absent = "LIVE G7250 2026-11-09 (MOR-4352): 0x16 0x47 NAKed on the bench" }

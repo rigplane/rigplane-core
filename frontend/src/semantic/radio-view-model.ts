@@ -774,6 +774,17 @@ export interface BandChoice {
 }
 
 /**
+ * One declared tuning range of the radio (`caps.freqRanges`), as a
+ * frequency-entry validation pair. The SAME ranges the adapter already
+ * summarizes as the `tuneMinHz`/`tuneMaxHz` envelope — here un-summarized so
+ * the entry can reject a value in a gap between ranges (MOR-6382).
+ */
+export interface TuneRange {
+  startHz: number;
+  endHz: number;
+}
+
+/**
  * Band facts (MOR-1262 decomposition slice 7A, MOR-1294): the current band,
  * the capability-derived band choice set with its per-band TX permits, and
  * the tuning envelope a frequency-entry surface validates against. Facts only
@@ -810,11 +821,17 @@ export interface BandChoice {
  * question from `bandChoices[].defaultHzTxPermit`, which is a point sample at
  * a band's default frequency, and the two must never be conflated.
  *
- * `tuneMinHz`/`tuneMaxHz` are the frequency-entry constraint: the envelope of
- * the declared `freqRanges` (range bounds, not band bounds — the gaps between
- * bands are still tunable). `null` when the radio declares no range at all;
- * never `primitives/frequency/frequency-tuning.ts::adjustFreqByDigit`'s
+ * `tuneMinHz`/`tuneMaxHz` are the tuning envelope of the declared
+ * `freqRanges` (range bounds, not band bounds). `null` when the radio
+ * declares no range at all; never `primitives/frequency/frequency-tuning.ts::adjustFreqByDigit`'s
  * fabricated `0 … 999 MHz` defaults.
+ *
+ * `tuneRanges` is the SAME declared `freqRanges` as an entry-validation
+ * allow-list, one `{ startHz, endHz }` pair per range, in capability order.
+ * A typed frequency is tunable only inside one of these pairs: a value in a
+ * gap between ranges (inside the `tuneMinHz`/`tuneMaxHz` envelope but in no
+ * pair) is rejected by the entry, and the range text names the pairs so it
+ * never claims the gap is tunable (MOR-6382).
  */
 export interface BandViewModel {
   currentBand: BandField<string>;
@@ -850,6 +867,7 @@ export interface BandViewModel {
   currentBandTx: TxPermit;
   tuneMinHz: number | null;
   tuneMaxHz: number | null;
+  tuneRanges: readonly TuneRange[];
 }
 
 /**
@@ -2388,11 +2406,23 @@ function validateBandChoice(value: unknown, path: string): BandChoice {
   };
 }
 
-/** N4 again: exactly the six facts the adapter reads, no speculative keys.
+function validateTuneRange(value: unknown, path: string): TuneRange {
+  const v = record(value, path);
+  exactKeys(v, ['startHz', 'endHz'], path);
+  return { startHz: num(v.startHz, `${path}.startHz`), endHz: num(v.endHz, `${path}.endHz`) };
+}
+
+/** Same idea as `strArray`, for `BandViewModel.tuneRanges` — see its doc comment. */
+function tuneRangeArray(value: unknown, path: string): TuneRange[] {
+  if (!Array.isArray(value)) invalid(path, 'an array of tune ranges');
+  return value.map((item, i) => validateTuneRange(item, `${path}[${i}]`));
+}
+
+/** N4 again: exactly the seven facts the adapter reads, no speculative keys.
  *  See `radio-view-model-adapter.ts::deriveBand`. */
 function validateBand(value: unknown, path: string): BandViewModel {
   const v = record(value, path);
-  exactKeys(v, ['currentBand', 'receiverBands', 'bandChoices', 'currentBandTx', 'tuneMinHz', 'tuneMaxHz'], path);
+  exactKeys(v, ['currentBand', 'receiverBands', 'bandChoices', 'currentBandTx', 'tuneMinHz', 'tuneMaxHz', 'tuneRanges'], path);
   if (!Array.isArray(v.bandChoices)) invalid(`${path}.bandChoices`, 'an array');
   const bandsRecord = record(v.receiverBands, `${path}.receiverBands`);
   exactKeys(bandsRecord, ['main', 'sub'], `${path}.receiverBands`);
@@ -2415,6 +2445,7 @@ function validateBand(value: unknown, path: string): BandViewModel {
     currentBandTx,
     tuneMinHz: nullableNumber(v.tuneMinHz, `${path}.tuneMinHz`),
     tuneMaxHz: nullableNumber(v.tuneMaxHz, `${path}.tuneMaxHz`),
+    tuneRanges: tuneRangeArray(v.tuneRanges, `${path}.tuneRanges`),
   };
 }
 

@@ -620,6 +620,16 @@ class AttemptOutcome(Enum):
     AUTH_CREDENTIALS = "auth_credentials"
 
 
+class _RecoveryBusyReject(RigplaneConnectionError):
+    """Busy refusal on the soft-reconnect full-connect route (MOR-6378).
+
+    The refused login was already released; the recovery loop paces the
+    fresh login with the busy cooldown instead of the recovery backoff.
+    A :class:`ConnectionError` subclass, so every existing handler still
+    treats it as a failed recovery attempt.
+    """
+
+
 @dataclass(frozen=True)
 class AttemptResult:
     """Result of one :meth:`SessionMechanism.connect_attempt`.
@@ -736,6 +746,15 @@ class CoreRadioSessionLifecycle:
             )
         self._first_connect_discovery_retries = first_connect_discovery_retries
         self._connected_once = False
+        # Set by ``CoreRadio.connect`` while it runs on the radio's
+        # reconnect task (MOR-6378): that connect is automatic recovery —
+        # its busy refusals wait the busy cooldown and never count against
+        # ``max_connect_attempts``.
+        self._reconnect_loop_caller = False
+        # Set by ``CoreRadio.connect`` while it runs after an owner stop
+        # (MOR-6437): a busy or unanswered login ends that connect instead of
+        # starting another wait, so the owner's stop stays in force.
+        self._after_owner_stop = False
 
         self._state: LifecycleState = LifecycleState.DISCONNECTED
         self._last_error: LifecycleErrorReason = LifecycleErrorReason.NONE
@@ -767,9 +786,8 @@ class CoreRadioSessionLifecycle:
         # CONNECTED/DISCONNECTED. Upper layers (CLI start-up, the web
         # wire) wait on / read this instead of the private lifecycle, so a
         # start-up hold can serve not-ready while the same connect keeps
-        # running. Never set for reconnect busy rejects (those keep the
-        # immediate attempts) — the set below lives only in the
-        # first-connect policy branch.
+        # running. An automatic reconnect's busy wait sets it too
+        # (MOR-6378); a user Connect's busy retries never set it.
         self.startup_busy_hold_event = asyncio.Event()
 
     # ------------------------------------------------------------------
@@ -891,6 +909,9 @@ class CoreRadioSessionLifecycle:
             return
         if self._state is LifecycleState.CONNECTED:
             return
+        if self.recovery_in_flight():
+            # MOR-6378: the data-path recovery owns the link's login loop.
+            raise RigplaneConnectionError("backend is already managing radio recovery")
         self._connect_task = asyncio.ensure_future(self._run_connect())
         try:
             await self._connect_task
@@ -935,6 +956,8 @@ class CoreRadioSessionLifecycle:
             try:
                 outcome = await self._attempt_with_release()
             except DiscoveryTimeout:
+                if self._after_owner_stop:
+                    raise
                 # MOR-3391 round 2: after at least one busy reject on the
                 # first connect, an unanswered discovery is one more busy
                 # pass — the radio is holding a session and not answering
@@ -1018,6 +1041,40 @@ class CoreRadioSessionLifecycle:
                     "Authentication failed (error=0xFEFFFFFF); credentials rejected"
                 )
 
+            if outcome is AttemptOutcome.SESSION_BUSY_REJECT and self._after_owner_stop:
+                # The refused login was already released inside
+                # ``_attempt_with_release``.
+                self._connecting_started = None
+                self._emit(
+                    LifecycleState.DISCONNECTED,
+                    reason=LifecycleErrorReason.SESSION_BUSY_REJECT,
+                )
+                raise RadioSessionHeldError(
+                    "radio busy: it refused the login, and RigPlane does not "
+                    "log in again until asked"
+                )
+
+            if (
+                outcome is AttemptOutcome.SESSION_BUSY_REJECT
+                and self._reconnect_loop_caller
+            ):
+                # MOR-6378: a busy refusal on the radio's reconnect task —
+                # the refused login was already released inside
+                # ``_attempt_with_release``; the fresh login waits the busy
+                # cooldown and never counts against ``max_connect_attempts``.
+                busy_attempts += 1
+                from rigplane.runtime._control_phase import ControlPhaseRuntime
+
+                cooldown = ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
+                self._connecting_started = None
+                self._emit(
+                    LifecycleState.COOLDOWN,
+                    reason=LifecycleErrorReason.SESSION_BUSY_REJECT,
+                    cooldown_remaining_s=cooldown,
+                )
+                await self._busy_cooldown_wait(cooldown)
+                continue
+
             if (
                 outcome is AttemptOutcome.SESSION_BUSY_REJECT
                 and not self._connected_once
@@ -1047,10 +1104,11 @@ class CoreRadioSessionLifecycle:
             # (0xFFFFFFFF).  The session was already released inside
             # ``_attempt_with_release`` (release BEFORE the wait — Hole 4 / Cause
             # A inversion).  Now enter COOLDOWN and wait in-process.
-            # Busy passes that retried under the first-connect policy above
-            # must not consume these retries; busy passes on later connects
-            # (``busy_attempts`` stays 0 there) still count.  Silent
-            # first-discovery retries are the same kind of policy-loop pass.
+            # Busy passes that retried under the first-connect policy, or
+            # on the reconnect task, above must not consume these retries;
+            # busy passes on a user's later Connect (``busy_attempts``
+            # stays 0 there) still count.  Silent first-discovery retries
+            # are the same kind of policy-loop pass.
             if (
                 attempt - busy_attempts - silent_discovery_attempts
                 >= self._max_connect_attempts
@@ -1088,6 +1146,20 @@ class CoreRadioSessionLifecycle:
                 if not self.startup_busy_hold_event.is_set():
                     self._cooldown_total_s = None
             # loop → CONNECTING again, inside the same resident process.
+
+    async def _busy_cooldown_wait(self, cooldown: float) -> None:
+        """Wait out a busy refusal with the hold signal raised (MOR-6378).
+
+        The refused login was already released; the hold signal carries
+        the retry countdown to the window for the wait's duration.
+        """
+        self._cooldown_total_s = cooldown
+        self._cooldown_deadline = time.monotonic() + cooldown
+        self.startup_busy_hold_event.set()
+        try:
+            await asyncio.sleep(cooldown)
+        finally:
+            self._cooldown_deadline = None
 
     async def _first_connect_busy_pass(
         self,
@@ -1342,6 +1414,7 @@ class CoreRadioSessionLifecycle:
 
     async def _run_recover(self) -> None:
         last_exc: BaseException | None = None
+        busy_retry = False
         for attempt in range(1, self._max_recovery_attempts + 1):
             self._recovery_attempt = attempt
             self._emit(
@@ -1350,13 +1423,30 @@ class CoreRadioSessionLifecycle:
                 recovery_attempt=attempt,
                 recovery_max=self._max_recovery_attempts,
             )
-            if attempt > 1:
+            if attempt > 1 and not busy_retry:
                 backoff = self._recovery_backoff_s[
                     min(attempt - 2, len(self._recovery_backoff_s) - 1)
                 ]
                 await asyncio.sleep(backoff)
+            busy_retry = False
             try:
                 await self._mech.soft_reconnect_once()
+            except _RecoveryBusyReject as exc:
+                # MOR-6378: the refused login was already released inside
+                # the soft route; wait the busy cooldown (it replaces the
+                # recovery backoff), then log in again.
+                last_exc = exc
+                busy_retry = True
+                _logger.warning(
+                    "lifecycle.soft_reconnect.busy_retrying",
+                    extra={"attempt": attempt, "max": self._max_recovery_attempts},
+                )
+                from rigplane.runtime._control_phase import ControlPhaseRuntime
+
+                await self._busy_cooldown_wait(
+                    ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
+                )
+                continue
             except Exception as exc:  # noqa: BLE001 — count + retry/exhaust
                 last_exc = exc
                 _logger.warning(

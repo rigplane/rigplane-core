@@ -34,8 +34,15 @@ class LocalTxWorkRunner:
     def __init__(self, abort_fence: TxAbortFence) -> None:
         self._abort_fence = abort_fence
 
-    async def run(self, work: LocalTxWork[_T]) -> _T:
+    async def run(self, work: LocalTxWork[_T], *, keys_radio: bool = True) -> _T:
+        """Run *work* under the fence.
+
+        *keys_radio* is false only for a command known not to put the radio
+        on the air: it leaves no transmission of ours behind (MOR-6200).
+        """
         token = self._abort_fence.issue()
+        if keys_radio:
+            self._abort_fence.unrecorded_tx = True
 
         async def invoke() -> _T:
             return await work(lambda: self._abort_fence.is_current(token))

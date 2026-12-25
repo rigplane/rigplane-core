@@ -72,6 +72,9 @@ const observations: LayoutObservation[] = [];
 let outputDir: string | undefined;
 
 async function seedWorkspaceLayout(page: Page, layout: string): Promise<void> {
+  // MOR-6565: hidden layouts stay reachable in the production build only
+  // with this opt-in (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts).
+  await page.addInitScript(() => localStorage.setItem('rigplane:show-hidden-layouts', '1'));
   await page.addInitScript(
     ([key, value]) => window.localStorage.setItem(key, value),
     [

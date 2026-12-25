@@ -683,6 +683,28 @@ describe('the live Band frequency entry uses current synchronous authority', () 
     expect(setFreqCalls()).toEqual([]);
   });
 
+  // MOR-6382 P1: 300 MHz sits inside the 30 kHz … 470 MHz envelope but in the
+  // gap between this radio's two declared ranges. The entry must reject it
+  // up front — nothing sent, draft kept, reason naming the pairs.
+  it('refuses a typed frequency in a gap between declared ranges end to end', () => {
+    h.caps = liveCaps([
+      { ...BAND_PLAN[0], start: 30000, end: 200000000 },
+      { start: 400000000, end: 470000000 },
+    ]);
+    render();
+    typeFrequency('300.000');
+    flushSync();
+    expect(q('[data-testid="band-entry-rejected"]')?.textContent).toContain(
+      '0.030 MHz … 200.000 MHz, 400.000 MHz … 470.000 MHz',
+    );
+    q<HTMLInputElement>('[data-testid="band-entry-input"]')!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(setFreqCalls()).toEqual([]);
+    expect(setDirectFreqCalls()).toEqual([]);
+    expect(q<HTMLInputElement>('[data-testid="band-entry-input"]')!.value).toBe('300.000');
+  });
+
   it.each([
     ['null', () => { h.controlSession = { state: 'disconnected', epoch: 1 }; },
       () => { h.controlSession = { state: 'connected', epoch: 1 }; }],

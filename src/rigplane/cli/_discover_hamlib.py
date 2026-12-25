@@ -14,24 +14,19 @@ modification.
 
 from __future__ import annotations
 
-from typing import cast
-
 # Re-export from the canonical public location.  All helpers that were private
 # to this module have been moved to rigplane.backends.discovery; they are not
 # part of the public API and are not re-exported here.
 from rigplane.backends.discovery import (
-    HamlibValidationPayload,
+    HamlibDiscoveryPayload,
     build_hamlib_discovery_payload as build_hamlib_discovery_payload,
 )  # noqa: PLC0414
 
 
-def print_hamlib_human(payload: dict[str, object]) -> None:
+def print_hamlib_human(payload: HamlibDiscoveryPayload) -> None:
     catalog = payload["catalog"]
-    assert isinstance(catalog, dict)
     candidates = payload["candidates"]
-    assert isinstance(candidates, list)
     messages = payload["messages"]
-    assert isinstance(messages, list)
 
     print("\nHamlib assisted discovery:")
     if catalog.get("available"):
@@ -56,10 +51,8 @@ def print_hamlib_human(payload: dict[str, object]) -> None:
         )
         suggested = candidate.get("suggestedModel") or "manual model selection"
         print(f"    Suggested: {candidate['suggestedBackend']} / {suggested}")
-        evidence = candidate.get("evidence")
-        assert isinstance(evidence, list)
+        evidence = candidate["evidence"]
         for item in evidence:
-            assert isinstance(item, dict)
             detail = f" ({item['detail']})" if item.get("detail") else ""
             print(
                 f"    Evidence: {item['source']} {item['kind']}="
@@ -69,10 +62,14 @@ def print_hamlib_human(payload: dict[str, object]) -> None:
         if candidate.get("autoSelectable"):
             print("    Auto-selectable: yes")
 
-    validation = cast("HamlibValidationPayload | None", payload.get("validation"))
-    if isinstance(validation, dict):
+    validation = payload.get("validation")
+    if validation is not None:
         print("  Read-only validation:")
         print(f"    Status: {validation['status']}")
+        reported = validation["reportedModel"]
+        if reported is not None:
+            name = f" ({reported['name']})" if reported.get("name") else ""
+            print(f"    Reported model: {reported['modelId']}{name}")
         print(
             "    Frequency/mode: "
             f"{'readable' if validation['frequencyReadable'] else 'not readable'} / "

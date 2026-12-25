@@ -492,6 +492,8 @@ values = [0, 20]
 [preamp]
 # CI-V 0x16 0x02: 0=OFF, 1=P.AMP1, 2=P.AMP2
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 [agc]
 # CI-V 0x16 0x12: 1=FAST, 2=MID, 3=SLOW

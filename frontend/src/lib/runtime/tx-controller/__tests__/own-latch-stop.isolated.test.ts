@@ -427,7 +427,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.isAudioOpen()).toBe(true);
   });
 
-  it('v. automatic stop in flight, then a manual forceOff(): joined, one command', async () => {
+  it('v. automatic stop in flight, then a manual forceOff(): its own command, two force_offs', async () => {
     const rig = createFakeRig();
     rig.controller.transmitOn();
     await flush();
@@ -442,7 +442,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     stop.resolve('accepted');
     await Promise.all([automatic, manual]);
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
   });
 
   it('w. own latch, the first force_off throws, second press within the gesture arrives as transmitOn(): a second force_off, no transmit_on', async () => {
