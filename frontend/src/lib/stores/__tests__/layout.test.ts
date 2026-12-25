@@ -123,4 +123,32 @@ describe('layout preference normalization', () => {
     expect(getLayoutMode()).toBe('auto');
     expect(persistedLayout(data)).toBe('auto');
   });
+
+  // MOR-6565: a saved layout the shipped build does not offer (a hidden
+  // development layout) opens AUTO on screen and in the selector, while the
+  // stored value itself is kept — the validator still accepts it, so a
+  // development build or the e2e opt-in keeps mounting it.
+  it.each(['dual-sdr-face', 'sdr-test'] as const)(
+    'opens AUTO for a saved hidden layout %s in the shipped build but keeps it stored',
+    async (layout) => {
+      const { getLayoutMode } = await loadStore({
+        [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout }),
+        [MIGRATED_KEY]: '1',
+      });
+      const workspace = await import('../../../presentation/workspace/store.svelte');
+
+      expect(getLayoutMode(false)).toBe('auto');
+      expect(workspace.getWorkspace().layout).toBe(layout);
+    },
+  );
+
+  it('keeps mounting a saved hidden layout in development', async () => {
+    const { getLayoutMode } = await loadStore({
+      [WORKSPACE_KEY]: JSON.stringify({ version: 2, layout: 'dual-sdr-face' }),
+      [MIGRATED_KEY]: '1',
+    });
+
+    expect(getLayoutMode(true)).toBe('dual-sdr-face');
+    expect(getLayoutMode()).toBe('dual-sdr-face');
+  });
 });
