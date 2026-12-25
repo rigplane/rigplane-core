@@ -25,7 +25,7 @@ import {
 import {
   derivePresentationCapabilities,
 } from '$lib/runtime/adapters/presentation-capabilities';
-import { getLayout, TOPOLOGY_CLASSES } from '../presentation/layouts/contract';
+import { followFallbackChain, getLayout, TOPOLOGY_CLASSES } from '../presentation/layouts/contract';
 // Side-effect import, the same idiom `App.svelte` uses for the same registry:
 // it populates the layout manifests `getLayout` resolves against. Imported
 // here as well so `admitsLiveTopology` below cannot depend on the composition
@@ -171,20 +171,17 @@ function reportRefusal(id: SkinId, capabilities: Capabilities | null, mounted: S
  * `lib/stores/qa-cockpit-override.ts` already uses to explain its own no-op.
  */
 function resolveWithFallback(id: SkinId, capabilities: Capabilities | null): SkinId {
-  if (admitsLiveTopology(id, capabilities)) return id;
-  const visited = new Set<string>([id]);
-  let mounted: SkinId = DEFAULT_SKIN_ID;
-  let candidate = getLayout(id)?.fallbackLayoutId ?? null;
-  while (candidate !== null && !visited.has(candidate)) {
-    visited.add(candidate);
-    if (BUILT_IN_SKIN_IDS.has(candidate) && admitsLiveTopology(candidate, capabilities)) {
-      mounted = candidate as SkinId;
-      break;
-    }
-    candidate = getLayout(candidate)?.fallbackLayoutId ?? null;
-  }
-  reportRefusal(id, capabilities, mounted);
-  return mounted;
+  // MOR-6575: the walk itself moved to `followFallbackChain`
+  // (`presentation/layouts/contract.ts`); the predicate keeps the two
+  // conditions a hop must satisfy here (a built-in skin admitting the live
+  // topology), so behaviour is unchanged — including the refusal report on
+  // every refused preference, even when the chain runs out at the default.
+  const isHop = (candidate: string): boolean =>
+    BUILT_IN_SKIN_IDS.has(candidate) && admitsLiveTopology(candidate, capabilities);
+  if (isHop(id)) return id;
+  const mounted = followFallbackChain(id, isHop) ?? DEFAULT_SKIN_ID;
+  reportRefusal(id, capabilities, mounted as SkinId);
+  return mounted as SkinId;
 }
 
 /**

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { getContext, onDestroy, untrack } from 'svelte';
   import {
     TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings, type TxAuxScalarHandles, type TxAuxScalarPresentation,
@@ -208,7 +208,7 @@
     },
   );
   const pttHold = createPttHold({
-    press: () => ptt.down(), release: () => ptt.up(), abort: () => ptt.abort(),
+    press: (at?: number) => ptt.down(at), release: (at?: number) => ptt.up(at), abort: () => ptt.abort(),
   });
   const pttButton = pttHold.attach;
 
@@ -324,6 +324,7 @@
     <button
       class="ptt-button"
       {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+      {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
       class:ptt-held={owned && !latched}
       class:ptt-latched={latched}
       aria-disabled={starting}

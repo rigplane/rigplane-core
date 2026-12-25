@@ -813,6 +813,17 @@ async def test_turn_pop_move_ends_correlated_session(
         # aioice's non-ICE peer API so it can carry data through the relay.
         await connection.add_remote_candidate(remote)
         connection.set_selected_pair(1, local.foundation, remote.foundation)
+        if refresh:
+            # The first data over the pair binds a TURN channel: a request on
+            # a real socket with TURN_RECOVERY_TIMEOUT_S (2 virtual s) to be
+            # answered. Bind it with the clock still, or elapse(500) can spend
+            # those seconds before the reply is read.
+            await connection.send(b"bind the channel")
+            await await_until(
+                lambda: send_tasks and all(task.done() for task in send_tasks),
+                description="the TURN channel bound",
+            )
+            assert clients[0].peer_to_channel, "no TURN channel bound"
         double.move_pop(code, refresh=refresh)
         if refresh:
             await virtual_clock.elapse(500)

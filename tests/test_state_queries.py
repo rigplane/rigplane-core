@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 import logging
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
@@ -1272,6 +1273,29 @@ class TestScopeReceiverSelector:
 # ------------------------------------------------------------------
 
 
+def _make_poll_due(scheduler, path) -> bool:
+    """Bring the next poll of ``path``'s group forward to now.
+
+    The schedule entry stays, so a sweep that keeps postponing it is not
+    hidden. Its deadline must be within the field's 30 s. While a read of it
+    is still pending nothing changes and the answer is False: that read's
+    completion would put the old cadence back.
+    """
+    keys = [
+        key for key, paths in scheduler._poll_cadence_groups().items() if path in paths
+    ]
+    assert keys, f"{path} is not a polled field"
+    if any(path in request.paths for request in scheduler.pending_requests()):
+        return False
+    now = time.monotonic()
+    for key in keys:
+        state = scheduler._cadence_by_key.get(key)
+        if state is not None:
+            assert state.next_due_monotonic <= now + 30
+            scheduler._cadence_by_key[key] = replace(state, next_due_monotonic=now)
+    return True
+
+
 class TestScopeFixedEdgeSlot:
     """The periodic 0x27 0x1E read answers for the ADDRESSED slot only
     (MOR-662). It must address the range holding the scope receiver's
@@ -1366,7 +1390,7 @@ class TestScopeFixedEdgeSlot:
             await server.start()
             async with aiohttp.ClientSession() as client:
 
-                async def acquired(freq_hz, edge):
+                async def acquired(freq_hz, edge, *, poll_now=False):
                     band = next(
                         (
                             band
@@ -1416,6 +1440,20 @@ class TestScopeFixedEdgeSlot:
                                     )
                                 ):
                                     return slot
+                                if (
+                                    poll_now
+                                    and slot is not None
+                                    and state_queries_module.scope_fixed_edge_slot(
+                                        profile, server.command_state_store.snapshot()
+                                    )
+                                    == (band.range_index, edge)
+                                ):
+                                    poll_now = not _make_poll_due(
+                                        radio._acquisition_scheduler,
+                                        FieldPath.scope_control(
+                                            "display", "fixed_edge"
+                                        ),
+                                    )
                     except TimeoutError:
                         pytest.fail(
                             f"fixed-edge acquisition: expected {expected}, "
@@ -1437,7 +1475,11 @@ class TestScopeFixedEdgeSlot:
                     status, result = await _request(server, "http", name, params)
                     assert status == 200
                     assert result["ok"] is True
-                slot = await acquired(14_250_000, 3)
+                # The background poll of this field comes every 30 s, too
+                # close to the wait above on a busy machine (MOR-6454). Once
+                # the new slot is known the poll is made due: the read is
+                # still the background one, only sooner.
+                slot = await acquired(14_250_000, 3, poll_now=True)
                 if profile.scope_fixed_edge_ranges:
                     assert slot == b"\x06\x03"
                     assert slot in fixed_edge_reads()[known_at:]

@@ -373,6 +373,7 @@ from .memory import (
     parse_band_stack_response,
     parse_memory_contents_response,
     parse_memory_entry,
+    parse_memory_layout_entry,
     parse_memory_mode_response,
     set_bsr,
 )
@@ -779,6 +780,7 @@ __all__ = [
     "parse_memory_mode_response",
     "parse_memory_contents_response",
     "parse_memory_entry",
+    "parse_memory_layout_entry",
     "parse_band_stack_response",
     # Levels extras
     "get_af_level",

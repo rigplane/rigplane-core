@@ -56,6 +56,7 @@ vi.mock('$lib/stores/lcd-display-mode.svelte', () => ({
   LCD_DISPLAY_MODES: ['clean', 'vintage', 'crt', 'flicker'],
 }));
 vi.mock('$lib/stores/connection.svelte', () => ({
+  isLiveRadioAvailable: vi.fn(() => true),
   getConnectionStatus: vi.fn(() => ({ connected: false })),
   getWsConnected: vi.fn(() => false),
   hasEverConnected: vi.fn(() => false),

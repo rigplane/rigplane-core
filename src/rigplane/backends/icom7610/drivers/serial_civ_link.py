@@ -220,7 +220,7 @@ class SerialCivLink:
     @property
     def connected(self) -> bool:
         """Whether serial transport is currently connected."""
-        return self.io_available and self._link_health.responding
+        return self.io_available and self._link_health.link_alive
 
     @property
     def io_available(self) -> bool:
@@ -230,7 +230,7 @@ class SerialCivLink:
     @property
     def healthy(self) -> bool:
         """Whether I/O path is currently healthy."""
-        return self._healthy and self._link_health.responding
+        return self._healthy and self._link_health.link_alive
 
     @property
     def ready(self) -> bool:
@@ -523,12 +523,19 @@ class SerialCivLink:
                     raise
                 continue
             except asyncio.TimeoutError:
-                if self._codec.expire_partial():
-                    self._healthy = False
-                    raise SerialFrameTimeoutError(
-                        "Timed out waiting for complete frame."
-                    )
-                return None
+                # The deadline cancels this coroutine through the awaited
+                # read_task, so read_task is finished here: cancelled, or done.
+                if read_task.cancelled():
+                    if self._codec.expire_partial():
+                        self._healthy = False
+                        raise SerialFrameTimeoutError(
+                            "Timed out waiting for complete frame."
+                        )
+                    return None
+                # The read finished in the same loop turn the deadline fired:
+                # its bytes have left the stream reader and exist only here,
+                # so returning None would lose a radio answer (MOR-6489).
+                chunk = read_task.result()
             finally:
                 if self._read_task is read_task:
                     self._read_task = None
@@ -538,22 +545,32 @@ class SerialCivLink:
             if chunk is None:
                 return None
             for parsed in self._codec.feed(chunk):
-                self._frames.put_nowait(SerialResponse(parsed, chunk.record_response))
+                self._frames.put_nowait(
+                    SerialResponse(parsed, chunk.record_response, chunk.record_refusal)
+                )
 
     def _response_with_credit(self, frame: bytes) -> SerialResponse:
         receive_generation = self._receive_generation
         health_generation = self._link_health.generation
 
-        def record_response() -> None:
-            if (
+        def is_current() -> bool:
+            return (
                 self._connected
                 and self._receive_generation == receive_generation
                 and self._link_health.generation == health_generation
-            ):
+            )
+
+        def record_response() -> None:
+            if is_current():
                 self._healthy = True
                 self._link_health.record_response()
 
-        return SerialResponse(frame, record_response)
+        def record_refusal(now: float, answer_window: float) -> None:
+            if is_current():
+                self._healthy = True
+                self._link_health.record_refusal(now, answer_window)
+
+        return SerialResponse(frame, record_response, record_refusal)
 
     async def _read_once(self) -> SerialResponse | None:
         reader = self._reader

@@ -24,6 +24,7 @@ export const READ_PATTERN = /readFileSync|readFile\(|import\.meta\.glob|\?raw/;
 export const DATA_READERS = Object.freeze({
   'src/__tests__/control-feedback-ownership.test.ts': '`?raw` occurs only inside string literals',
   'src/components-v2/panels/meter-utils.test.ts': 'reads rigs/*.toml calibration data',
+  'src/lib/runtime/commands/__tests__/memory-profile-authority.isolated.test.ts': 'reads rigs/*.toml memory and VFO capabilities',
   'src/lib/transport/__tests__/ws-client.isolated.test.ts': 'reads wire vectors from docs/api/command-catalog.md',
   'tests/e2e/i18n/mobile-operator-recovery.spec.ts': 'reads a capture file named by the environment',
   'tests/e2e/placeholder-guard/page-scan.spec.ts': 'reads its own offenders.json',

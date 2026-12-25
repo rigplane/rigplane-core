@@ -227,6 +227,8 @@ class IcomTransport:
         self._audio_rx_callback: Callable[[bytes], None] | None = None
         self._raw_send = self._default_raw_send
         self.rx_packet_count: int = 0  # total packets received (incl. pings)
+        # Monotonic time of the last packet received (incl. pings).
+        self.last_rx_monotonic: float | None = None
         self._last_tracked_send: float = 0.0  # monotonic time of last tracked send
         # Consecutive UDP errors (Broken pipe etc.); reset to 0 on any
         # inbound datagram by _handle_packet.
@@ -935,6 +937,7 @@ class IcomTransport:
         if len(data) < HEADER_SIZE:
             return
         self.rx_packet_count += 1
+        self.last_rx_monotonic = time.monotonic()
 
         length = struct.unpack_from("<I", data, 0)[0]
         ptype = struct.unpack_from("<H", data, 4)[0]

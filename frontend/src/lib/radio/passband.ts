@@ -70,6 +70,10 @@ export function getPassbandEdgesHz(mode: string | null, widthHz: number | null, 
   return { ...shiftedPassbandWindow(name, widthHz, hz), legs: null, position: 'convention' };
 }
 
+export function canResizePassbandInMode(mode: string): boolean {
+  return mode.trim().toUpperCase() !== 'LSB';
+}
+
 export function canResizeFromRightEdge(mode: string): boolean {
   return passbandPlacement(mode.trim()) !== 'below';
 }

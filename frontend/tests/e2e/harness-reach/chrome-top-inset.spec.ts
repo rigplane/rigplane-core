@@ -3,6 +3,30 @@ import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures
 
 test.use({ actionTimeout: 10_000 });
 
+// MOR-6616: one CI run lost an evaluate to a navigation nothing explained. On a
+// failure, print every navigation, console line and dev-server websocket frame.
+const pageEvents: string[] = [];
+
+test.beforeEach(({ page }) => {
+  pageEvents.length = 0;
+  const start = Date.now();
+  const note = (line: string) => pageEvents.push(`+${Date.now() - start}ms ${line.slice(0, 300)}`);
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) note(`navigated ${frame.url()}`);
+  });
+  page.on('console', (message) => note(`console ${message.type()}: ${message.text()}`));
+  page.on('websocket', (socket) => {
+    socket.on('framereceived', ({ payload }) => note(`ws ${String(payload)}`));
+    socket.on('close', () => note('ws closed'));
+  });
+});
+
+test.afterEach(({}, testInfo) => {
+  if (testInfo.status !== testInfo.expectedStatus) {
+    console.log(`page events of the failed row:\n${pageEvents.join('\n')}`);
+  }
+});
+
 async function open(page: Page, path: string, inset: number) {
   await page.goto(path);
   await page.waitForSelector('body[data-harness-ready="true"]');

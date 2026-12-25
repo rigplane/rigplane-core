@@ -583,7 +583,7 @@ class _IcomSerialRadioBase(CoreRadio):
             return False
         if self._civ_recovering or not self._civ_stream_ready:
             return False
-        return self._serial_session.ready
+        return self._serial_session.ready and self._serial_link_health.responding
 
     @property
     def connection_identity(self) -> RadioIdentity | None:
@@ -2274,7 +2274,7 @@ class _IcomSerialRadioBase(CoreRadio):
                             consecutive_failures,
                             exc,
                         )
-                    await asyncio.sleep(
+                    await self._session_lifecycle.reconnect_pause.wait(
                         self._serial_watchdog_retry_delay(consecutive_failures)
                     )
         except asyncio.CancelledError:

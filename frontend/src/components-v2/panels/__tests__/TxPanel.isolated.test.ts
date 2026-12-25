@@ -216,7 +216,7 @@ describe('panel structure', () => {
     // MOR-2910 closes the deferred A12 rfPower fix: RF power is bound now.
     expect(txPanelSource).toContain('binding={rfPowerBinding}');
     expect(txPanelSource).not.toMatch(/stores\/(commands|radio)|sendCommand|dispatchRadioIntent/);
-    for (const seam of ['ptt.down()', 'ptt.up()', 'onAtuTune', 'onCompToggle', 'onMonToggle']) {
+    for (const seam of ['ptt.down(at)', 'ptt.up(at)', 'onAtuTune', 'onCompToggle', 'onMonToggle']) {
       expect(txPanelSource).toContain(seam);
     }
   });

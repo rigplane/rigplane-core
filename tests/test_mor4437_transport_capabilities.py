@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import json
 import textwrap
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -34,13 +36,16 @@ from rigplane.audio.route import (
 from rigplane.backends.ic705.serial import XieguSerialRadio
 from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
+from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.profiles import (
     TransportCapabilityGaps,
+    resolve_radio_profile,
     get_radio_profile,
 )
 from rigplane.profiles.rig_loader import RigLoadError, load_rig
 from rigplane.radio import IcomRadio
+from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.runtime_helpers import runtime_capabilities
 from rigplane.web.server import WebConfig, WebServer
 from test_web_server import _http_get
@@ -96,7 +101,9 @@ class TestPacesLikeSerial:
 class TestTransportCapabilityGapsLoader:
     def test_g7250_declares_serial_scope_gap(self):
         profile = get_radio_profile(G7250)
-        assert profile.transport_capability_gaps.serial == frozenset({"scope"})
+        assert profile.transport_capability_gaps.serial == frozenset(
+            {"scope", "mod_input_routing"}
+        )
 
     def test_g7250_scope_survives_lan_drops_serial(self):
         profile = get_radio_profile(G7250)
@@ -292,6 +299,77 @@ class TestRuntimeCapabilitiesTransportGate:
             capabilities = {"tx", "meters"}
 
         assert runtime_capabilities(_NoProfile()) == {"tx", "meters"}
+
+
+# ── DATA: withheld on one link, refused at every entry ───────────────
+
+
+_DATA_LINKS = [
+    pytest.param("lan", "G7250", False, id="G7250-lan"),
+    pytest.param("serial", "G7250", True, id="G7250-serial"),
+    pytest.param("lan", "IC-705", True, id="IC-705-lan"),
+    pytest.param("lan", "IC-7610", True, id="IC-7610-lan"),
+    pytest.param("serial", "IC-7300", True, id="IC-7300-serial"),
+]
+
+
+def _radio_on(link: str, model: str) -> IcomRadio:
+    if link == "lan":
+        return IcomRadio(host="192.0.2.1", model=model)
+    backend = XieguSerialRadio if model == "G7250" else Ic7300SerialRadio
+    return backend(device="/dev/null", model=model)
+
+
+class TestDataModeTransportGate:
+    @pytest.mark.parametrize("link,model,offered", _DATA_LINKS)
+    def test_published_and_probed(self, link, model, offered):
+        radio = _radio_on(link, model)
+        assert ("data_mode" in runtime_capabilities(radio)) is offered
+        assert radio.supports_command("set_data_mode") is offered
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("link,model,offered", _DATA_LINKS)
+    async def test_web_command(self, link, model, offered):
+        radio = _radio_on(link, model)
+        server = WebServer(radio)
+        handler = ControlHandler(object(), radio, "test", model, server=server)
+        request = handler._enqueue_command("set_data_mode", {"mode": 1})  # noqa: SLF001
+        if offered:
+            await request
+        else:
+            with pytest.raises(ValueError, match="missing capability: data_mode"):
+                await request
+        assert len(server.command_queue.drain_entries()) == int(offered)
+
+    @pytest.mark.asyncio
+    async def test_the_radio_method_refuses_before_the_wire(self, monkeypatch):
+        radio = IcomRadio(host="192.0.2.1", model="G7250")
+        sent: list[bytes] = []
+
+        async def send(frame: bytes, **_: object) -> None:
+            sent.append(frame)
+
+        monkeypatch.setattr(radio, "_check_connected", lambda: None)
+        monkeypatch.setattr(radio, "_send_civ_expect", send)
+        with pytest.raises(CommandError, match="not available on G7250 over lan"):
+            await radio.set_data_mode(1)
+        assert sent == []
+
+    @pytest.mark.asyncio
+    async def test_the_direct_vfo_write_refuses_data_before_the_wire(self, monkeypatch):
+        """0x26 carries a DATA byte of its own; the split TX VFO is set with it."""
+        profile = replace(
+            resolve_radio_profile(model="IC-705"),
+            transport_capability_gaps=TransportCapabilityGaps(
+                lan=frozenset({"data_mode"})
+            ),
+        )
+        radio = IcomRadio(host="192.0.2.1", profile=profile)
+        send = AsyncMock()
+        monkeypatch.setattr(radio, "send_civ", send)
+        with pytest.raises(CommandError, match="DATA is not available on IC-705"):
+            await radio.write_relative_vfo_mode(1, selected=False, data=True)
+        send.assert_not_awaited()
 
 
 # ── One derivation: the audio route consumes it, never re-classifies ─

@@ -136,6 +136,15 @@ def _rebuild_stubs(radio: IcomRadio) -> Iterator[None]:
             )
         )
         stack.enter_context(patch.object(radio, "_start_identity_read"))
+        # The offline transport runs no pump, so no CI-V data can arrive:
+        # stub the soft reconnect's readiness wait (MOR-6378), as the
+        # connect tests stub the full login's.
+        stack.enter_context(
+            patch(
+                "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+                new=AsyncMock(),
+            )
+        )
         stack.enter_context(patch.object(radio, "rearm_managed_tx", new=AsyncMock()))
         stack.enter_context(patch.object(radio, "_start_audio_watchdog"))
         for name in (

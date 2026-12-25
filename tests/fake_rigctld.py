@@ -17,6 +17,7 @@ _GET_VFO = {"v", r"\get_vfo"}
 _SET_VFO = {"V", r"\set_vfo"}
 _GET_INFO = {r"\get_info"}
 _DUMP_STATE = {r"\dump_state"}
+_DUMP_STATE_EXTENDED = {r"+\dump_state"}
 _GET_LEVEL = {"l", r"\get_level"}
 _SET_LEVEL = {"L", r"\set_level"}
 _GET_FUNC = {"u", r"\get_func"}
@@ -29,6 +30,10 @@ class FakeRigctldState:
     """Mutable radio state exposed through fake ``rigctld`` commands."""
 
     frequency_hz: int = 14_074_000
+    # Frequencies the radio refuses while the daemon still answers
+    # ``RPRT 0`` and the radio keeps the old one (FTX-1 with Hamlib 4.7.2,
+    # measured 2026-12-22, MOR-6250).
+    silently_refused_hz: frozenset[int] = frozenset()
     mode: str = "USB"
     passband_hz: int = 2400
     ptt: int = 0
@@ -51,17 +56,48 @@ class FakeRigctldState:
         "RTTYR",
     )
     # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
-    # keeps the historical behavior: the endpoint refuses the command.
+    # keeps the historical behavior for the plain form: the endpoint
+    # refuses the command. The extended ``+\dump_state`` form is always
+    # answered the way the real daemon answers it -- the block carrying
+    # the state's preamp values, under the dummy model number when no
+    # model was configured -- so the client reads its list from it.
     dump_state_model_id: int | None = None
+    # Protocol version reported as line 1 of the generated ``\dump_state``
+    # block (MOR-6232: older daemons report ``"0"`` with the same fields).
+    dump_state_version: str = "1"
     # Raw ``\dump_state`` reply bytes replayed verbatim (for example recorded
     # from a real rigctld). Takes precedence over ``dump_state_model_id``.
     dump_state_raw: bytes | None = None
+    # Preamp dB values the generated ``\dump_state`` block advertises, in
+    # daemon order (MOR-6232). The legacy two-step shape; per-model realism
+    # comes from ``dump_state_raw`` fixtures, never from this default.
+    preamp_db_values: tuple[int, ...] = (10, 20)
+    # The attenuator list behind it (MOR-3879).
+    attenuator_db_values: tuple[int, ...] = (6, 12, 18)
+    # MOR-6177: the has_get_level / has_set_level mask lines of the
+    # generated block. The defaults are the dummy rig's recorded masks
+    # (``tests/fixtures/rigctld_dump_state_1_4_7_2.txt``), which list
+    # STRENGTH, SWR, RFPOWER_METER and RFPOWER for both directions.
+    dump_state_get_level: str = "0xfffffffff7ffffff"
+    dump_state_set_level: str = "0xfffeff7083ffffff"
+    # The has_get_func / has_set_func mask lines of the generated block.
+    # The defaults are the dummy rig's recorded masks (all funcs, NB and
+    # NR among them); a test that needs a daemon listing no funcs states
+    # "0x0" here (MOR-6177).
+    dump_state_get_func: str = "0xffffffffffffffff"
+    dump_state_set_func: str = "0xffffffffffffffff"
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
     att_db: int = 0
     nb: int = 0
     nr: int = 0
+    # MOR-6177 meter levels: STRENGTH is dB relative to S9, RFPOWER_METER
+    # and RFPOWER are 0.0..1.0, SWR is a ratio -- Hamlib's own units.
+    strength_db: int = -40
+    power_meter: float = 0.5
+    swr: float = 1.2
+    rfpower: float = 0.5
 
 
 @dataclass(slots=True)
@@ -257,9 +293,11 @@ class FakeRigctldServer:
             if len(tokens) != 2:
                 return _error(HamlibError.EINVAL)
             try:
-                self.state.frequency_hz = int(tokens[1])
+                frequency_hz = int(tokens[1])
             except ValueError:
                 return _error(HamlibError.EINVAL)
+            if frequency_hz not in self.state.silently_refused_hz:
+                self.state.frequency_hz = frequency_hz
             return _ok()
 
         if key in _GET_MODE:
@@ -313,12 +351,30 @@ class FakeRigctldServer:
         if key in _GET_INFO:
             return f"{self.state.info}\n".encode("ascii")
 
-        if key in _DUMP_STATE:
+        if key in _DUMP_STATE or key in _DUMP_STATE_EXTENDED:
             if self.state.dump_state_raw is not None:
-                return self.state.dump_state_raw
-            if self.state.dump_state_model_id is None:
-                return _error(HamlibError.ENIMPL)
-            return _dump_state_block(self.state.dump_state_model_id)
+                block = self.state.dump_state_raw
+            else:
+                model_id = self.state.dump_state_model_id
+                if model_id is None and key not in _DUMP_STATE_EXTENDED:
+                    return _error(HamlibError.ENIMPL)
+                block = _dump_state_block(
+                    model_id if model_id is not None else 1,
+                    self.state.preamp_db_values,
+                    self.state.attenuator_db_values,
+                    version=self.state.dump_state_version,
+                    get_level=self.state.dump_state_get_level,
+                    set_level=self.state.dump_state_set_level,
+                    get_func=self.state.dump_state_get_func,
+                    set_func=self.state.dump_state_set_func,
+                )
+            if key in _DUMP_STATE_EXTENDED:
+                # Extended response mode: the daemon echoes
+                # ``dump_state:``, then the block, closed by ``RPRT 0``.
+                if not block.endswith(b"\n"):
+                    block += b"\n"
+                return b"dump_state:\n" + block + _ok()
+            return block
 
         return _error(HamlibError.ENIMPL)
 
@@ -334,6 +390,14 @@ class FakeRigctldServer:
             return f"{self.state.preamp_db}\n".encode("ascii")
         if name == "ATT":
             return f"{self.state.att_db}\n".encode("ascii")
+        if name == "STRENGTH":
+            return f"{self.state.strength_db}\n".encode("ascii")
+        if name == "RFPOWER_METER":
+            return f"{self.state.power_meter:.3f}\n".encode("ascii")
+        if name == "SWR":
+            return f"{self.state.swr:.2f}\n".encode("ascii")
+        if name == "RFPOWER":
+            return f"{self.state.rfpower:.3f}\n".encode("ascii")
         return _error(HamlibError.ENIMPL)
 
     def _set_level(self, tokens: list[str]) -> bytes:
@@ -352,6 +416,9 @@ class FakeRigctldServer:
                 return _ok()
             if name == "ATT":
                 self.state.att_db = int(tokens[2])
+                return _ok()
+            if name == "RFPOWER":
+                self.state.rfpower = float(tokens[2])
                 return _ok()
         except ValueError:
             return _error(HamlibError.EINVAL)
@@ -385,38 +452,50 @@ def _mode_list(modes: tuple[str, ...]) -> bytes:
     return (" ".join(modes) + "\n").encode("ascii") + _ok()
 
 
-def _dump_state_block(model_id: int) -> bytes:
-    """Realistic ``\\dump_state`` reply shape (Hamlib 4.7 ``rigctld``).
+def _dump_state_block(
+    model_id: int,
+    preamp_db_values: tuple[int, ...] = (10, 20),
+    attenuator_db_values: tuple[int, ...] = (6, 12, 18),
+    version: str = "1",
+    get_level: str = "0xfffffffff7ffffff",
+    set_level: str = "0xfffeff7083ffffff",
+    get_func: str = "0xffffffffffffffff",
+    set_func: str = "0xffffffffffffffff",
+) -> bytes:
+    """Structural ``\\dump_state`` reply shape (Hamlib 4.6/4.7 ``rigctld``).
 
-    Only the first two lines and the trailing ``done`` follow the observed
-    wire shape: line 1 is the protocol version, line 2 the model number,
-    then a variable-length capability block closed by ``done`` (older
-    servers stop after the block without ``done``). The middle lines are
-    representative filler; the probe reads only the first two.
+    The sections mirror the real format the client parses: one RX range,
+    one TX range, one tuning step, one filter, the four scalar lines,
+    then the preamp line carrying *preamp_db_values* (``"0"`` when empty)
+    ahead of the attenuator line (*attenuator_db_values*), closed by the six mask lines. The probe
+    still reads only the first two (protocol version, model number).
     """
+    preamp_line = " ".join(str(value) for value in preamp_db_values)
+    attenuator_line = " ".join(str(value) for value in attenuator_db_values)
     lines = [
-        "1",
+        version,
         str(model_id),
         "0",
-        "0",
-        "0",
-        "0x0",
-        "2400",
-        "0",
-        "100000 30000000 0x2f -1 -1 0x0 0x0",
+        "150000.000000 1500000000.000000 0x1ff -1 -1 0x17e00007 0x1f",
         "0 0 0 0 0 0 0",
+        "150000.000000 1500000000.000000 0x1ff 5000 100000 0x17e00007 0x1f",
         "0 0 0 0 0 0 0",
+        "0x1ff 1",
+        "0 0",
+        "0x1ff 2400",
+        "0 0",
+        "9990",
+        "9990",
+        "10000",
         "0",
-        "0",
-        "144000000 148000000 0x70 -1 -1 0x0 0x0",
-        "430000000 440000000 0x70 -1 -1 0x0 0x0",
-        "0 0 0 0 0 0 0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "done",
+        f"{preamp_line} " if preamp_line else "0",
+        f"{attenuator_line} ",
+        get_func,
+        set_func,
+        get_level,
+        set_level,
+        "0xffffffffffffffff",
+        "0xffffffffffffffbf",
     ]
     return ("\n".join(lines) + "\n").encode("ascii")
 

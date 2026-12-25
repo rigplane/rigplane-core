@@ -31,6 +31,8 @@ interface Harness {
     sourceId?: string; spanHz?: number; requestSeq?: number; width?: number; maxFps?: number; socket: number;
   }>;
   sockets(): number;
+  /** Times the control link closed: a lost controller session reconnects the scope socket too. */
+  linkDrops(): number;
   writes(): Promise<ScopeWriteReceipt[]>;
   width(): number;
   coverageWidth(): number;
@@ -47,7 +49,9 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
   const frames: Harness['frames'] = [];
   const subscribes: Harness['subscribes'] = [];
   let sockets = 0;
+  let linkDrops = 0;
   page.on('websocket', socket => {
+    if (new URL(socket.url()).pathname === '/api/v1/ws') socket.on('close', () => { linkDrops += 1; });
     if (!socket.url().endsWith('/api/v1/scope')) return;
     const index = ++sockets;
     socket.on('framesent', ({ payload }) => {
@@ -76,7 +80,7 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
   await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
   const caps = await (await page.request.get(`http://127.0.0.1:${port}/api/v1/capabilities`)).json() as { span_choices_hz: number[] };
   return {
-    server, evidence, frames, subscribes, writes, sockets: () => sockets,
+    server, evidence, frames, subscribes, writes, sockets: () => sockets, linkDrops: () => linkDrops,
     width: () => { const v = frames.at(-1)?.view; return v ? v[1] - v[0] : 0; },
     coverageWidth: () => { const c = frames.at(-1)?.coverage; return c ? c[1] - c[0] : 0; },
     choices: [...caps.span_choices_hz].sort((a, b) => a - b),
@@ -341,7 +345,7 @@ test('IC-705: after a presentation switch on the same socket the next SPAN press
     await page.setViewportSize({ width: 1728, height: 1200 });
     await expect(page.getByTestId('scope-span-value').first()).toBeVisible();
     await settleOnFrames(h, 30);
-    expect(h.sockets()).toBe(sockets);
+    expectSameScopeSocket(h, sockets);
     // The next SPAN+ steps from the radio's window as it streams now.
     const observed = h.coverageWidth();
     const next = h.choices.find(choice => choice > observed)!;
@@ -356,6 +360,14 @@ test('IC-705: after a presentation switch on the same socket the next SPAN press
     await h.server.kill();
   }
 });
+
+/**
+ * MOR-6302: a page stalled past the 6 s controller lease loses its session and
+ * reconnects both sockets, so the failure text carries the control socket's closes.
+ */
+function expectSameScopeSocket(h: Harness, before: number): void {
+  expect(h.sockets(), `/api/v1/ws closed ${h.linkDrops()}x since boot`).toBe(before);
+}
 
 test('IC-705: batched visibility reports keep scope output on after a presentation switch', async ({ page }, info) => {
   await page.addInitScript(() => {
@@ -413,7 +425,7 @@ test('IC-705: batched visibility reports keep scope output on after a presentati
     }).toEqual({ active: true, output: 1 });
     await settleOnFrames(h, 30);
     expect(await lastScopeOutput()).toBe(1);
-    expect(h.sockets()).toBe(sockets);
+    expectSameScopeSocket(h, sockets);
     expectPanoramaSettled(watch);
   } finally {
     await h.server.kill();
@@ -441,7 +453,7 @@ async function swapPresentations(page: Page, h: Harness): Promise<void> {
   await page.setViewportSize({ width: 1728, height: 1200 });
   await expect(page.getByTestId('scope-span-value').first()).toBeVisible();
   await settleOnFrames(h, 30);
-  expect(h.sockets()).toBe(sockets);
+  expectSameScopeSocket(h, sockets);
   expect(h.subscribes.length).toBeGreaterThan(sentBefore);
 }
 
@@ -603,7 +615,7 @@ test('IC-705: rotating the phone after a chosen 200 kHz window writes no span an
     await page.setViewportSize({ width: 1728, height: 1200 });
     await expect(page.getByTestId('scope-span-value').first()).toBeVisible();
     await settleOnFrames(h, 30);
-    expect(h.sockets()).toBe(sockets);
+    expectSameScopeSocket(h, sockets);
     expect((await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15)).toEqual([]);
     expect(h.coverageWidth()).toBe(200_000);
     await expectFollowWindow(page, 200_000);
@@ -623,6 +635,9 @@ test('IC-705: rotating the phone after a chosen 200 kHz window writes no span an
  * subscription carries requestSeq 0 through the shared surface mechanism.
  */
 test('IC-705: switching to the dual-sdr-face presentation after a chosen span writes no span', async ({ page }, info) => {
+  // MOR-6565: dual-sdr-face is hidden in the shipped build; this opt-in
+  // (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts) keeps the selector offering it.
+  await page.addInitScript(() => localStorage.setItem('rigplane:show-hidden-layouts', '1'));
   const h = await boot(page, info, Number(process.env.PANORAMA_SWAP_PORT_PANADAPTER ?? 22346));
   try {
     await chooseSpan(page, h, 20_000);

@@ -160,7 +160,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", default=18780, type=int)
     parser.add_argument("--sim-port", default=None, type=int)
     parser.add_argument("--static-dir", default=ROOT / "frontend" / "dist", type=Path)
+    parser.add_argument(
+        "--refuse-file",
+        default=None,
+        type=Path,
+        help=(
+            "while this file exists the simulator refuses every CI-V request, as "
+            "a radio switched off by its own button does (MOR-5777); its keyed "
+            "state stays as it was"
+        ),
+    )
     return parser.parse_args()
+
+
+async def _refusal_seam(sim: Any, refuse_file: Path) -> None:
+    """Refuse every request while ``refuse_file`` exists, answer as before after."""
+    answering = set(sim.refused_civ_commands)
+    every = {(command, None) for command in range(256)}
+    while True:
+        sim.refused_civ_commands = every if refuse_file.exists() else answering
+        await asyncio.sleep(0.1)
 
 
 class _SimSidecar:
@@ -273,6 +292,11 @@ async def run() -> None:
     sidecar = _SimSidecar(sim)
     sim_server: asyncio.AbstractServer | None = None
     web: WebServer | None = None
+    refusal_seam = (
+        asyncio.get_running_loop().create_task(_refusal_seam(sim, args.refuse_file))
+        if args.refuse_file is not None
+        else None
+    )
     try:
         config_path = (
             Path(tempfile.gettempdir()) / f"remote-e2e-managed-tx-{args.port}.json"
@@ -304,6 +328,8 @@ async def run() -> None:
             )
         )
     finally:
+        if refusal_seam is not None:
+            refusal_seam.cancel()
         if sim_server is not None:
             sim_server.close()
         if web is not None:

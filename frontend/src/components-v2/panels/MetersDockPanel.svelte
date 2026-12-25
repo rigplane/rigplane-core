@@ -41,6 +41,8 @@
    */
   interface Props {
     sValue?: number;
+    /** MOR-6252: why the S tile stands still, already localized. */
+    sTitle?: string;
     powerMeter?: number;
     swrMeter?: number;
     alcMeter?: number;
@@ -56,6 +58,7 @@
 
   let {
     sValue,
+    sTitle,
     powerMeter,
     swrMeter,
     alcMeter,
@@ -294,6 +297,7 @@
         class="dock-tile"
         role="group"
         aria-label={`${tile.label} meter`}
+        title={tile.key === 's' ? sTitle : undefined}
         data-meter={tile.key}
         data-relevant={tile.relevant}
         data-fault={tile.fault ? 'true' : 'false'}
