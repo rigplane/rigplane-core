@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.profiles import get_radio_profile
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
@@ -262,6 +263,23 @@ async def test_key_split_mismatch_refused() -> None:
         "trx:0,false;",
     )
     await authority.force_off()
+    await authority.close()
+
+
+async def test_ic9700_digu_selects_its_lan_input_and_the_key_is_admitted() -> None:
+    radio = StubIcomRadio(model="IC-9700", profile=get_radio_profile("IC-9700"))
+    radio.mod_inputs = {1: 0}  # MIC
+    # The route asks for the command; the stub alone knows only DATA mode.
+    radio.supports_command = radio.profile.command_map.has
+    handler, authority, lane, _queue = _seam(radio=radio)
+    await _program_digu(handler)
+    assert radio.mod_inputs == {1: 5}
+    outcome = await handler.on_command("trx", ("0", "true"))
+    assert outcome.to_sender == ("trx:0,true;",)
+    assert [e.operation.name for e in lane.effects] == ["PTT_ON"]
+    assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
+        "trx:0,false;",
+    )
     await authority.close()
 
 
