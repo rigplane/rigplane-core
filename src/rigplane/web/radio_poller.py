@@ -4178,6 +4178,7 @@ class RadioPoller:
                         else FieldPath.unselected(receiver_id, "freq_mode", name),
                         getattr(state, name),
                     )
+            self._state_store.seed_relative_vfo_poll()
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

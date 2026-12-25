@@ -835,6 +835,14 @@ class CivRuntime:
         write_guard: Callable[[], bool] | None = None,
     ) -> None:
         entry = self._note_ptt_dispatch(frame, is_current)
+        if frame.to_addr == self._host._radio_addr and (
+            frame.command in (0x05, 0x06, 0x07, 0x08, 0x0A)
+            or (frame.command == 0x1A and frame.sub == 0x00)
+            or (frame.command in (0x25, 0x26) and len(frame.data) > 1)
+            or (frame.command == 0x1C and frame.sub == 0x00 and frame.data)
+            or (frame.command == 0x0F and frame.data)
+        ):
+            self._host._state_store.reset_relative_vfo_poll()
         watch = self._commanded_memory()
         if watch is not None:
             watch.note_sent(frame)
@@ -2759,6 +2767,12 @@ class CivRuntime:
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
                 generation=store_provider_generation,
+                normal_poll=(
+                    frame.command in (0x25, 0x26)
+                    and frame.to_addr == CONTROLLER_ADDR
+                    and getattr(self._host, "external_cat_session_active", False) is not True
+                    and (watch is None or not watch.active)
+                ),
             )
             self._record_scheduler_results_for_changeset(changeset)
             notified = self._notify_state_store_changed(changeset)

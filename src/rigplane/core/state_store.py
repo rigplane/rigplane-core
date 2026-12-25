@@ -255,6 +255,18 @@ class _FieldEntry:
     projected: FieldSnapshot | None = None
 
 
+_VFO_PAIR_LEAVES = ("freq_hz", "mode", "filter_num", "data_mode")
+_VFO_PTT = FieldPath.global_("tx_state", "ptt")
+_VFO_SPLIT = FieldPath.global_("tx_state", "split")
+
+
+def _relative_vfo_pair(values: dict[FieldPath, object]) -> tuple[tuple[object, ...], ...]:
+    return tuple(
+        tuple(values[builder("0", "freq_mode", name)] for name in _VFO_PAIR_LEAVES)
+        for builder in (FieldPath.active, FieldPath.unselected)
+    )
+
+
 @dataclass(slots=True)
 class _RelativeVfoRetention:
     generation: int
@@ -264,6 +276,9 @@ class _RelativeVfoRetention:
     coherence_window: float
     pending: dict[FieldPath, Observation]
     expires_at: float | None = None
+    poll: dict[FieldPath, Observation] = dataclass_field(default_factory=dict)
+    pair: tuple[tuple[object, ...], ...] | None = None
+    swap_seen: bool = False
 
 
 class FreshnessClock:
@@ -378,6 +393,7 @@ class StateStore:
         if retention is not None:
             retention.pending.clear()
             retention.expires_at = None
+            self.reset_relative_vfo_poll()
         removed = tuple(
             FieldChange(path=path, previous=_copy_value(entry.value), current=None)
             for path, entry in sorted(
@@ -501,6 +517,8 @@ class StateStore:
             return self._empty_changeset(timestamp=observation.timestamp_monotonic)
 
         self._observation_seq += 1
+        if observation.value is not False and observation.path in (_VFO_PTT, _VFO_SPLIT):
+            self.reset_relative_vfo_poll()
         previous_freshness = (
             FreshnessState.UNKNOWN
             if previous_entry is None
@@ -592,7 +610,7 @@ class StateStore:
         paths = frozenset(
             builder("0", "freq_mode", name)
             for builder in (FieldPath.active, FieldPath.unselected)
-            for name in ("freq_hz", "mode", "filter_num", "data_mode")
+            for name in _VFO_PAIR_LEAVES
         )
         now = self._freshness_clock.now()
         existing = tuple(
@@ -636,7 +654,68 @@ class StateStore:
         retention.generation = generation
         retention.pending.clear()
         retention.expires_at = None
+        self.reset_relative_vfo_poll()
         return self.discard(self._relative_vfo_session_paths(retention))
+
+    def reset_relative_vfo_poll(self) -> None:
+        """Start a fresh comparison after a VFO command or TX/split activity."""
+        retention = self._relative_vfo_retention
+        if retention is not None:
+            retention.poll.clear()
+            retention.pair = None
+            retention.swap_seen = False
+
+    def seed_relative_vfo_poll(self) -> None:
+        """Use the complete readback of an acknowledged A/B select as reference."""
+        retention = self._relative_vfo_retention
+        if retention is None:
+            return
+        values = {
+            path: entry.value
+            for path in retention.paths
+            if (entry := self._entries.get(path)) is not None and entry.value is not None
+        }
+        if values.keys() == retention.paths:
+            retention.pair = _relative_vfo_pair(values)
+
+    def _relative_vfo_swap_confirmed(
+        self, retention: _RelativeVfoRetention, observations: tuple[Observation, ...]
+    ) -> bool:
+        ptt = self._entries.get(_VFO_PTT)
+        split = self._entries.get(_VFO_SPLIT)
+        if (
+            ptt is None
+            or ptt.value is not False
+            or ptt.freshness is not FreshnessState.FRESH
+            or (split is not None and split.value is not False)
+        ):
+            self.reset_relative_vfo_poll()
+            return False
+        poll = retention.poll
+        for item in observations:
+            # A second answer for a leaf ends an incomplete sample.
+            if item.path in poll or (
+                poll
+                and item.timestamp_monotonic - next(iter(poll.values())).timestamp_monotonic
+                > retention.coherence_window
+            ):
+                poll.clear()
+                retention.swap_seen = False
+            poll[item.path] = item
+        if poll.keys() != retention.paths:
+            return False
+        pair = _relative_vfo_pair({path: item.value for path, item in poll.items()})
+        poll.clear()
+        previous = retention.pair
+        if previous is not None and pair != previous and pair == previous[::-1]:
+            if retention.swap_seen:
+                self.reset_relative_vfo_poll()
+                return True
+            retention.swap_seen = True
+        else:
+            retention.pair = pair
+            retention.swap_seen = False
+        return False
 
     def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
         """Forget the unselected VFO's readings and their bound A/B alias."""
@@ -657,6 +736,7 @@ class StateStore:
         observations: Iterable[Observation],
         *,
         generation: int,
+        normal_poll: bool = False,
     ) -> ChangeSet:
         """Stage/bootstrap or immediately patch one relative VFO provider batch."""
 
@@ -705,6 +785,11 @@ class StateStore:
         ):
             changesets.append(self.reset_relative_vfo_retention(generation=generation))
             return self._merge_changesets(changesets)
+
+        if normal_poll and self._relative_vfo_swap_confirmed(retention, relative):
+            changesets.append(
+                self.discard(self._relative_vfo_session_paths(retention) - retention.paths)
+            )
 
         for observation in relative:
             previous = retention.pending.get(observation.path)
@@ -852,6 +937,7 @@ class StateStore:
             return ()
         retention.expires_at = None
         retention.pending.clear()
+        self.reset_relative_vfo_poll()
         aliases = {
             alias
             for path in retention.paths

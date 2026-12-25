@@ -1033,6 +1033,28 @@ describe('uncertainty is rendered explicitly, never defaulted', () => {
 // ── Selection intents: payload correctness + disabled/absent gating ────────
 
 describe('VFO selection intent', () => {
+  it.each([true, false])('keeps both Standard A/B keys usable for relative readback=%s', (relativeVfoReadback) => {
+    const onSelectVfo = vi.fn();
+    const base = withReceiverIndicators('1/ab');
+    const { frequencyHz, mode, filter, display } = base.vfos[0];
+    const viewModel = {
+      ...base,
+      vfos: base.vfos.map((vfo) => ({ ...vfo, frequencyHz, mode, filter, display })),
+    };
+    const root = mountSurface({
+      viewModel, appearance: 'standard', relativeVfoReadback, onSelectVfo,
+    });
+    const a = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="A"]')!;
+    const b = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="B"]')!;
+    expect(a.getAttribute('data-active')).toBe('true');
+    expect(a.disabled).toBe(!relativeVfoReadback);
+    expect(b.disabled).toBe(false);
+    a.click();
+    b.click();
+    expect(onSelectVfo.mock.calls.map(([target]) => target.slot.id))
+      .toEqual(relativeVfoReadback ? ['A', 'B'] : ['B']);
+  });
+
   it('relative bootstrap shows honest values and explicit A/B selectors with duplicate protection', () => {
     vi.useFakeTimers();
     const onSelectVfo = vi.fn();

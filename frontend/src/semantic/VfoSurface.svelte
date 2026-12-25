@@ -215,6 +215,7 @@
    *  switches the radio's A/B selection -- the identity selectors render
    *  for that readout. False keeps the readout with no selector. */
   abSelectionOnReadout?: boolean;
+    relativeVfoReadback?: boolean;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -271,6 +272,7 @@
     indicatorReceiver,
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
+    relativeVfoReadback = false,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -297,13 +299,16 @@
   let vfoPool = $derived(selectionPoolSize ?? viewModel.vfos.length);
   let hasVfoPair = $derived(vfoPool > 1);
   let relativeIdentityUnknown = $derived(viewModel.vfos.some((vfo) => vfo.slot.kind === 'relative'));
+  let knownPairSelectors = $derived(relativeVfoReadback && !relativeIdentityUnknown
+    && viewModel.vfos.filter((vfo) => vfo.slot.kind === 'slotted').length === 2
+    && (vfoTiles === 'active' || appearance === 'sdr'));
   // MOR-5718: a `single` state keeps ONE receiver-level readout, and when
   // its provider still switches A/B (`abSelectionOnReadout`, the `vfo` tag)
   // the selectors address that readout's receiver. A daemon without the
   // tag shows the readout with no selector.
   let relativeReceiver = $derived(
     viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
-      ?? (abSelectionOnReadout
+      ?? (abSelectionOnReadout || knownPairSelectors
         ? viewModel.vfos.find((vfo) => vfo.receiver === 'MAIN')?.receiver ?? null
         : null),
   );
@@ -571,7 +576,8 @@
   }
 
   function isSelectable(vfo: VfoViewModel): boolean {
-    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive;
+    return hasVfoPair && vfo.slot.kind !== 'relative'
+      && (!vfo.isActive || (relativeVfoReadback && vfo.slot.kind === 'slotted'));
   }
 
   function selectVfo(vfo: VfoViewModel): void {
@@ -581,6 +587,12 @@
 
   function selectAbsoluteSlot(id: 'A' | 'B'): void {
     if (disabled || relativeSelectionPending || relativeReceiver === null) return;
+    if (knownPairSelectors) {
+      const vfo = viewModel.vfos.find((item) => item.receiver === relativeReceiver
+        && item.slot.kind === 'slotted' && item.slot.id === id);
+      if (vfo) selectVfo(vfo);
+      return;
+    }
     relativeSelectionPending = true;
     onSelectVfo?.({ receiver: relativeReceiver, slot: { kind: 'slotted', id } });
     window.setTimeout(() => { relativeSelectionPending = false; }, 2500);
@@ -890,7 +902,7 @@
   {#if appearance === 'semantic'}{@render activeReceiverStatus()}{/if}
 
   {#snippet vfoTile(vfo: VfoViewModel, i: number)}
-      {@const selectable = isSelectable(vfo)}
+      {@const selectable = !knownPairSelectors && isSelectable(vfo)}
       {@const selectDisabled = selectable && (vfo.slot.kind === 'unknown' || receiverSelectDisabled(vfo))}
       {@const freq = frequencyDisplay(vfo)}
       {@const pendingHz = pendingFrequencyHz?.[vfo.receiver] ?? null}
@@ -1046,14 +1058,14 @@
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="A"
-        title={absoluteReason ?? relativeSelectionHelp} aria-label="Select VFO A"
+        title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="B"
-        title={absoluteReason ?? relativeSelectionHelp} aria-label="Select VFO B"
+        title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('B')}
@@ -1114,7 +1126,7 @@
           color="cyan"
           active={vfo.isActiveSlot}
           ariaLabel={`SELECT ${slot}`}
-          disabled={disabled || vfo.isActiveSlot}
+          disabled={disabled || (!relativeVfoReadback && vfo.isActiveSlot)}
           data={{ 'standard-select-vfo': slot }}
           onclick={() => selectVfo(vfo)}
         >{slot}</HardwareButton>
