@@ -101,8 +101,13 @@ async def wait_for_radio_startup_ready(
     *,
     timeout: float = 5.0,
     component: str = "startup",
+    link_only: bool = False,
 ) -> None:
-    """Wait until a radio is fully ready for connect/startup flows."""
+    """Wait until a radio is fully ready for connect/startup flows.
+
+    ``link_only`` also accepts a radio whose CI-V link delivers
+    (``_civ_link_ready``) while the radio refuses every request.
+    """
     if radio is None:
         return
 
@@ -111,6 +116,8 @@ async def wait_for_radio_startup_ready(
 
     while True:
         connected, ready, control_connected = _radio_details(radio)
+        if link_only and getattr(radio, "_civ_link_ready", None) is True:
+            ready = True
         if connected and ready and control_connected is not False:
             return
         if time.monotonic() >= deadline:

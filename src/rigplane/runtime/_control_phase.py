@@ -1129,6 +1129,8 @@ class ControlPhaseRuntime:
                 h,  # type: ignore[arg-type]
                 timeout=getattr(h, "_timeout", 5.0),
                 component="soft reconnect",
+                # A switched-off radio refuses everything over a good link.
+                link_only=True,
             )
         except (RuntimeError, asyncio.CancelledError) as exc:
             cancel_identity_read = getattr(h, "_cancel_identity_read", None)

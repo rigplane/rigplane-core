@@ -1016,6 +1016,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     @property
     def radio_ready(self) -> bool:
         """Whether CI-V stream is healthy enough for client operations."""
+        return self._civ_link_ready and self._civ_runtime.reply_health.responding
+
+    @property
+    def _civ_link_ready(self) -> bool:
+        """The CI-V stream delivers, whatever the radio answers.
+
+        A radio switched off by its button refuses every request over a
+        working link (MOR-5777): not ready, but a reconnect has recovered it.
+        """
         if not self.connected:
             return False
         if self._civ_recovering or not self._civ_stream_ready:
@@ -1026,7 +1035,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         last = getattr(self, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)):
             return False
-        if not self._civ_runtime.reply_health.responding:
+        if not self._civ_runtime.reply_health.link_alive:
             return False
         return (time.monotonic() - float(last)) <= self._civ_ready_idle_timeout
 

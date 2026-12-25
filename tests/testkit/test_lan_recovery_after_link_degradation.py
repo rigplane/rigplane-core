@@ -513,6 +513,45 @@ async def _usable_after_return(
     return run.clock() - returned_at, stages
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_cut_link_to_a_switched_off_radio_resumes_and_stays(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6378 with MOR-5777: a radio that refuses everything is still linked.
+
+    A radio switched off by its button keeps its session and answers ``FA``.
+    After a short cut, recovery must resume that session and stay on it, so
+    the page keeps saying "switched off" and power-on can reach the radio.
+    """
+    run = running_radio
+    run.sim.refused_civ_commands = {(command, None) for command in range(256)}
+    await run.clock.elapse_until(
+        lambda: run.radio.radio_refusing,
+        limit=30.0,
+        description="the radio to be seen refusing",
+    )
+    logins = run.sim.login_count
+    run.sim.fault_plan = _cut_link()
+    await run.observe(45.0)
+    run.sim.fault_plan = None
+    await run.clock.elapse(30.0)
+    stream = run.radio._civ_transport
+    await run.clock.elapse(30.0)
+
+    assert run.radio.conn_state.value == "connected", run.diagnostic()
+    assert stream is not None and run.radio._civ_transport is stream, run.diagnostic()
+    assert run.radio.radio_refusing, run.diagnostic()
+    assert run.sim.login_count == logins, run.diagnostic()
+
+    run.sim.refused_civ_commands = set()
+    await run.clock.elapse_until(
+        lambda: run.radio.radio_ready and run.last_read_hz is not None,
+        limit=15.0,
+        description="ready after power-on",
+    )
+
+
 async def _press(run: _RunningRadio, server: WebServer, action: str) -> tuple[int, Any]:
     """POST /api/v1/radio/<action>; the answer must come at once."""
     writer = _FakeWriter()
