@@ -21,7 +21,11 @@ from ..core.state_store import (
     is_immutable_value,
     source_is_radio_answer,
 )
-from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
+from ..core.radio_protocol import (
+    RadioIdentityStatus,
+    RefusalObservable,
+    ReplyObservable,
+)
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
 from ..profiles import RadioProfile, admit_memory_clear, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
@@ -1073,6 +1077,10 @@ def classify_radio_health(
     is ``radio_not_connected`` while the latest port open failed
     (``last_error`` set), otherwise ``radio_powered_off_likely``.
 
+    ``radio.radio_refusing`` (MOR-5777) is the backend's own evidence for the
+    same verdict on an open link: the radio refuses every request
+    (``core/serial_health.py: SerialLinkHealth.record_refusal``).
+
     ``operator_disconnected`` (MOR-3452) is the web server's record of an
     intentional operator disconnect: the verdict is ``idle`` /
     ``operator_disconnected`` with the link held at ``disconnected``,
@@ -1185,6 +1193,20 @@ def classify_radio_health(
             "sinceMs": 0,
             "lastError": last_error_value,
             **os_error_field,
+        }
+
+    if (
+        control_connected
+        and isinstance(radio, RefusalObservable)
+        and radio.radio_refusing is True
+    ):
+        return {
+            "serverReachable": True,
+            "radioLink": radio_link,
+            "readiness": "stalled",
+            "likelyCause": "radio_powered_off_likely",
+            "sinceMs": 0,
+            "lastError": last_error_value,
         }
 
     if ready:

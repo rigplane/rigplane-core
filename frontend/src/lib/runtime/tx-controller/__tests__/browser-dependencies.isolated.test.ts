@@ -39,6 +39,7 @@ vi.mock('$lib/transport/ws-client', () => ({
 }));
 import { createManagedBrowserDependencies } from '../browser-dependencies';
 import { ManagedTxController } from '../managed-controller';
+import { setRadioHealth } from '$lib/stores/connection.svelte';
 import { ManagedTransmitClient, ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 const emit = (event: CommandDeliveryEvent) => [...h.deliveries].forEach((fn) => fn(event));
 const emitMessage = (message: { type?: string; name?: string; data?: unknown }) => {
@@ -53,6 +54,22 @@ beforeEach(() => {
   h.refresh.mockClear();
 });
 describe('managed browser TX dependencies', () => {
+  it.each([
+    ['radio_powered_off_likely', true],
+    ['radio_not_responding', false],
+  ] as const)('a key press on an open link with cause %s goes out: %s (MOR-5777)', (likelyCause, goesOut) => {
+    h.sessionState = 'connected';
+    const browser = createManagedBrowserDependencies();
+    setRadioHealth({
+      serverReachable: true, radioLink: 'connected', readiness: 'stalled', likelyCause, sinceMs: 0, lastError: null,
+    });
+    try {
+      expect(browser.dependencies.isLiveRadioAvailable?.()).toBe(goesOut);
+    } finally {
+      setRadioHealth(null); browser.dispose();
+    }
+  });
+
   it('reports a stale press and refreshes once without sending or replaying the key', async () => {
     let finishRefresh!: () => void;
     const refreshed = new Promise<void>((resolve) => { finishRefresh = resolve; });

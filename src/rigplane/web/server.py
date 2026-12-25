@@ -113,6 +113,7 @@ from ..runtime.controller_authority import (
     without_controller_ticket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
+from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
@@ -1848,6 +1849,7 @@ class WebServer:
         self._managed_tx_rebind_lock: asyncio.Lock = asyncio.Lock()
         # Unsubscribes the managed TX authority invalidation listener on stop.
         self._managed_tx_change_unsubscribe: Callable[[], None] | None = None
+        self._managed_tx_publication_unsubscribe: Callable[[], None] | None = None
         self._scope_hidden_published: bool | None = None
         # MOR-5640: the published cause behind the hidden verdict (None =
         # never published or published-clear, both reading "no cause leaf").
@@ -2073,6 +2075,13 @@ class WebServer:
     def _radio_ready(self) -> bool:
         """Backend view of radio readiness (CI-V healthy)."""
         return bool(radio_ready(self._radio))
+
+    def _managed_tx_publication_pending(self) -> bool:
+        port = self._production_managed_tx_port
+        return (
+            isinstance(port, ManagedTxPublicationObservable)
+            and port.provider_publication_pending is True
+        )
 
     def attach_rigctl_channel(self, open_channel: OpenRigctlChannel) -> None:
         """Serve ``/api/v1/rigctl`` through the bundled rigctld server (MOR-3536)."""
@@ -3215,7 +3224,7 @@ class WebServer:
                 (FieldPath.parse("connection.connection.connected"), connected),
                 (
                     FieldPath.parse("connection.connection.radio_ready"),
-                    radio_ready(radio),
+                    radio_ready(radio) and not self._managed_tx_publication_pending(),
                 ),
                 (
                     FieldPath.parse("connection.connection.control_connected"),
@@ -3475,6 +3484,8 @@ class WebServer:
             # held session is a bounded wait, so the verdict is the
             # ``recovering`` readiness literal, never ``stalled``.
             health["likelyCause"] = "radio_session_busy"
+            health["readiness"] = "recovering"
+        elif health["readiness"] == "ready" and self._managed_tx_publication_pending():
             health["readiness"] = "recovering"
         signature = (
             health.get("serverReachable"),
@@ -4463,6 +4474,13 @@ class WebServer:
             self._detach_audio_session_listener()
             self._detach_reconnect_status_listener()
             return
+        port = self._production_managed_tx_port
+        if isinstance(port, ManagedTxPublicationObservable):
+            self._managed_tx_publication_unsubscribe = (
+                port.subscribe_provider_publication(self._broadcast_state_update)
+            )
+            if self._control_event_queues:
+                self._broadcast_state_update()
         if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
@@ -4682,6 +4700,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._managed_tx_publication_unsubscribe
+        self._managed_tx_publication_unsubscribe = None
         if unsubscribe is not None:
             unsubscribe()
         unsubscribe = self._unsubscribe_reconnect_attempts
@@ -5247,6 +5269,12 @@ class WebServer:
         elif radio is None:
             readiness = "requires_configuration_or_auth"
             message = "Start the station server with a configured radio target."
+        elif (
+            backend in {"icom_serial", "yaesu_cat"}
+            and health.get("likelyCause") == "radio_powered_off_likely"
+        ):
+            readiness = "radio_powered_off_or_unreachable"
+            message = "The radio looks switched off. Switch it on."
         elif backend in {"icom_serial", "yaesu_cat"}:
             readiness = "no_usb_radio_connected"
             message = "Connect the radio by USB and confirm serial permissions."

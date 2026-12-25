@@ -336,6 +336,9 @@ class ManagedTxAuthority:
         # Owner of a latched TRANSMIT intent (MOR-3534): the controller session
         # that sent transmit_on, or None for a sessionless one.
         self._transmit_owner: str | None = None
+        # Owner of the PTT whose release is on the books (MOR-5777); a newer
+        # key takes the books over, a confirmed release closes them.
+        self._release_owner: str | None = None
         # MOR-3537: the radio's PTT readback, and the clock reading at which
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
@@ -1423,6 +1426,16 @@ class ManagedTxAuthority:
             return self._force_off_locked(), True
         if action == "release_ours":
             return self._release_ours_locked(), True
+        if (
+            action == "ptt_up"
+            and owner is not None
+            and owner == self._release_owner
+            and self._release_is_owed_locked()
+        ):
+            # MOR-5777: this owner's transmission was already ended here (its
+            # link was lost, the radio refused the key) and its release is
+            # owed: taken, with nothing more to write.
+            return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED), False
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
                 return self._reduce_locked(
@@ -1648,6 +1661,10 @@ class ManagedTxAuthority:
             self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
+        if self._state.intent.kind is not ManagedTxIntentKind.RX:
+            self._release_owner = self._state.intent.owner_token
+        elif not self._state.release_required:
+            self._release_owner = None
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
             self._release_answering_since = None

@@ -1028,7 +1028,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         last = getattr(self, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)):
             return False
+        if not self._civ_runtime.reply_health.responding:
+            return False
         return (time.monotonic() - float(last)) <= self._civ_ready_idle_timeout
+
+    @property
+    def radio_refusing(self) -> bool:
+        """The link is open and the radio refuses every request (MOR-5777)."""
+        return self._civ_runtime.reply_health.refusing
 
     #: MOR-3845: liveness source label for the ``connection.liveness`` web
     #: field — this backend family talks to the radio directly.
