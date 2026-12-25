@@ -11,6 +11,7 @@ import pytest
 
 from _helpers import wrap_civ_in_udp
 from _perf_helpers import fast_connect
+from rigplane.backends.yaesu_cat.transport import CatTransportError
 from rigplane.cli import _ManagedTxRadioSession
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.commander import IcomCommander
@@ -19,8 +20,10 @@ from rigplane.commands.bound import BoundCommands
 from rigplane.core import civ as civ_module
 from rigplane.core.civ import PttReplyLedger
 from rigplane.core.exceptions import CommandError, StaleBeforeWireError, TimeoutError
-from rigplane.rigctld.contract import HamlibError, RigctldCommand, RigctldConfig
+from rigplane.core.exceptions import ConnectionError as RadioConnectionError
+from rigplane.rigctld.contract import ClientSession, RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
+from rigplane.rigctld.protocol import format_response
 from rigplane.runtime._poller_types import (
     CommandQueueEntry,
     execute_command_queue_entry,
@@ -37,6 +40,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ActuationSettled,
     EffectToken,
+    ManagedTxActuationRefused,
     ManagedTxIntentKind,
     ManagedTxOutcome,
     ManagedTxRefusalReason,
@@ -61,6 +65,7 @@ from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.leaked_radio_guard import fake_connected
 from test_radio import MockTransport
 from test_managed_tx_http_route import _Writer, _reader
+from test_managed_tx_retirement import production_web
 
 
 @pytest.fixture
@@ -136,10 +141,14 @@ async def test_simulator_key_reply_is_the_typed_write_result(
         assert radio.radio_state.ptt is False
 
 
-@pytest.mark.parametrize("result", list(ActuationResult))
+@pytest.mark.parametrize("result", [None, *ActuationResult])
 async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(result):
-    settlement = ActuationSettled(
-        EffectToken(1, 1, "shared-key"), ActuationOperation.PTT_ON, result
+    settlement = (
+        None
+        if result is None
+        else ActuationSettled(
+            EffectToken(1, 1, "shared-key"), ActuationOperation.PTT_ON, result
+        )
     )
     transition = ManagedTxTransition(ManagedTxState(), ManagedTxOutcome.ACCEPTED)
 
@@ -159,10 +168,14 @@ async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(result
         command=None, positive_tx_ready=ready, positive_tx_submission=submission
     )
     try:
-        if result is ActuationResult.REJECTED:
-            with pytest.raises(CommandError, match="actuation was rejected") as refused:
+        expected_refusal = {
+            ActuationResult.REJECTED: ManagedTxRefusalReason.RADIO_REFUSED,
+            ActuationResult.UNCERTAIN: ManagedTxRefusalReason.OTHER,
+        }.get(result)
+        if expected_refusal is not None:
+            with pytest.raises(ManagedTxActuationRefused) as refused:
                 await execute_positive_tx_queue_entry(entry)
-            assert refused.value.reason is ManagedTxRefusalReason.RADIO_REFUSED
+            assert refused.value.reason is expected_refusal
         else:
             await execute_positive_tx_queue_entry(entry)
         assert receipt.settlement_done
@@ -236,8 +249,70 @@ async def test_shared_queue_does_not_name_pre_dispatch_failure_as_radio_refusal(
     assert await receipt.wait_settlement() is settlement
 
 
+async def _assert_key_reply(server, radio, composition, ingress, reason):
+    refused = reason is not None
+    if ingress == "http":
+        writer = _Writer()
+        await _http_key(server, writer)
+        assert writer.status == (409 if refused else 202)
+        assert writer.payload["ok"] is (not refused)
+        assert writer.payload["result"] == ("rejected" if refused else "accepted")
+        if refused:
+            assert writer.payload["code"] == reason
+    elif ingress == "ws":
+        ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+        handler = ControlHandler(
+            ws,
+            radio,
+            "test",
+            radio.model,
+            server=server,
+            managed_tx_authority=composition.authority,
+            session_id="refusal-client",
+        )
+        handler._publish_session_liveness(live=True)
+        await handler._dispatch_command("refusal-key", "ptt_on", {})
+        body = decode_json(ws.send_text.await_args.args[0])
+        assert body["ok"] is (not refused)
+        if refused:
+            assert body["code"] == reason
+            assert body["message"] == "positive TX actuation was rejected"
+    else:
+        handler = RigctldHandler(
+            radio,
+            RigctldConfig(),
+            state_store=server.command_state_store,
+            managed_tx_authority=composition.authority,
+            command_queue=server.command_queue,
+            command_service=server.command_service,
+        )
+        handler.bind_provider_generation(
+            lambda: server.command_state_store.provider_generation
+        )
+        submission, ready = ManagedPttTracker().begin_key(
+            composition.authority,
+            owner="refusal-client",
+            on=True,
+            expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
+            connection_generation=server.command_queue.capture_connection_generation(),
+        )
+        command = RigctldCommand(
+            short_cmd="T", long_cmd="set_ptt", args=("1",), is_set=True
+        )
+        response = await handler.execute(
+            command,
+            session_id="refusal-client",
+            ptt_submission=submission,
+            ptt_ready=ready,
+        )
+        assert format_response(command, response, ClientSession()) == (
+            b"RPRT -9\n" if refused else b"RPRT 0\n"
+        )
+
+
 @pytest.mark.parametrize("ingress", ["http", "ws", "rigctld"])
 @pytest.mark.parametrize("answer", ["nak", "ack", "silence", "lost-ack"])
+@pytest.mark.realtime(reason="the CI-V LAN simulator uses live UDP and ACK timeouts")
 async def test_ingress_radio_refused_only_for_nak_after_key_written(
     simulated_key, ingress, answer
 ):
@@ -251,71 +326,8 @@ async def test_ingress_radio_refused_only_for_nak_after_key_written(
     await composition.authority._stop_scheduler(composition.authority._scheduler_task)
     drain = asyncio.create_task(_drain_queue(server))
     try:
-        if ingress == "http":
-            reader, headers = _reader({"operation": "transmit_on"})
-            writer = _Writer()
-            await server._handle_http(
-                writer,
-                "POST",
-                "/api/v1/managed-transmit/command",
-                headers=headers,
-                reader=reader,
-            )
-            assert writer.status == (409 if answer == "nak" else 202)
-            assert writer.payload["result"] == (
-                "rejected" if answer == "nak" else "accepted"
-            )
-            if answer == "nak":
-                assert writer.payload["code"] == ManagedTxRefusalReason.RADIO_REFUSED
-        elif ingress == "ws":
-            ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
-            handler = ControlHandler(
-                ws,
-                radio,
-                "test",
-                radio.model,
-                server=server,
-                managed_tx_authority=composition.authority,
-                session_id="refusal-client",
-            )
-            handler._publish_session_liveness(live=True)
-            await handler._dispatch_command("refusal-key", "ptt_on", {})
-            body = decode_json(ws.send_text.await_args.args[0])
-            assert body["ok"] is (answer != "nak")
-            if answer == "nak":
-                assert body["code"] == ManagedTxRefusalReason.RADIO_REFUSED
-                assert body["message"] != "managed transmit authority unavailable"
-        else:
-            handler = RigctldHandler(
-                radio,
-                RigctldConfig(),
-                state_store=server.command_state_store,
-                managed_tx_authority=composition.authority,
-                command_queue=server.command_queue,
-                command_service=server.command_service,
-            )
-            handler.bind_provider_generation(
-                lambda: server.command_state_store.provider_generation
-            )
-            submission, ready = ManagedPttTracker().begin_key(
-                composition.authority,
-                owner="refusal-client",
-                on=True,
-                expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
-                connection_generation=radio,
-            )
-            response = await handler.execute(
-                RigctldCommand(
-                    short_cmd="T", long_cmd="set_ptt", args=("1",), is_set=True
-                ),
-                session_id="refusal-client",
-                ptt_submission=submission,
-                ptt_ready=ready,
-            )
-            assert response.error == (
-                HamlibError.ERJCTED if answer == "nak" else HamlibError.OK
-            )
-
+        reason = ManagedTxRefusalReason.RADIO_REFUSED if answer == "nak" else None
+        await _assert_key_reply(server, radio, composition, ingress, reason)
         assert script["keys"] == 1
         assert sim.ptt_on is (answer in ("ack", "lost-ack"))
         state = (await composition.authority.snapshot()).state
@@ -348,6 +360,7 @@ class _LostKeyAckTransport(MockTransport):
         super().__init__()
         self.clock = clock
         self.ptt_on = False
+        self.fail_after_key = False
         self.emitted = []
         self.silent_commands = set()
 
@@ -368,6 +381,8 @@ class _LostKeyAckTransport(MockTransport):
         if frame.command == 0x1C and frame.sub == 0:
             if frame.data == b"\x01":
                 self.ptt_on = True
+                if self.fail_after_key:
+                    raise RadioConnectionError("link failed after writing the key")
                 return  # Apply the key, but lose its ACK.
             if frame.data == b"\x00":
                 self.ptt_on = False
@@ -466,6 +481,83 @@ async def _http_key(server, writer):
         headers=headers,
         reader=reader,
     )
+
+
+@pytest.mark.parametrize("ingress", ["http", "ws", "rigctld"])
+@virtual_clock
+async def test_icom_key_refused_after_post_write_transport_failure(
+    clock, monkeypatch, tmp_path, ingress
+):
+    async with _lost_key_ack_radio(clock, monkeypatch) as (radio, transport):
+        async with _managed_virtual_server(radio, clock, tmp_path) as (
+            server,
+            composition,
+        ):
+            transport.emitted.clear()
+            transport.fail_after_key = True
+            request = asyncio.create_task(
+                _assert_key_reply(
+                    server, radio, composition, ingress, ManagedTxRefusalReason.OTHER
+                )
+            )
+            try:
+                await clock.elapse(authority_module.ATTEMPT_TIMEOUT_S)
+                assert request.done()
+                assert [
+                    frame.data
+                    for _, frame in transport.emitted
+                    if frame.command == 0x1C and frame.sub == 0 and frame.data
+                ] == [b"\x01", b"\x00"]
+                assert not transport.ptt_on
+                assert (
+                    composition.authority.snapshot_nowait().state.intent.kind
+                    is ManagedTxIntentKind.RX
+                )
+                await request
+            finally:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.parametrize("ingress", ["http", "ws", "rigctld"])
+@virtual_clock
+async def test_yaesu_key_refused_after_post_write_transport_failure(
+    clock, monkeypatch, tmp_path, ingress
+):
+    for module in (authority_module, effect_lane_module):
+        clock.scope_to(monkeypatch, module)
+        monkeypatch.setattr(module, "asyncio", asyncio)
+    server, radio, transport, composition, events = await production_web(
+        tmp_path, "yaesu"
+    )
+    write = transport.write
+
+    async def fail_after_key(command, **kwargs):
+        await write(command, **kwargs)
+        if command == "TX1;":
+            raise CatTransportError("link failed after writing TX1")
+
+    monkeypatch.setattr(transport, "write", fail_after_key)
+    events.clear()
+    drain = asyncio.create_task(_drain_queue(server))
+    try:
+        await _assert_key_reply(
+            server, radio, composition, ingress, ManagedTxRefusalReason.OTHER
+        )
+        assert events == ["on", "off"]
+        assert (
+            composition.authority.snapshot_nowait().state.intent.kind
+            is ManagedTxIntentKind.RX
+        )
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        try:
+            await radio.disconnect()
+        finally:
+            termination = asyncio.Event()
+            termination.set()
+            await composition.shutdown(termination)
 
 
 @pytest.mark.parametrize("control_alive", [False, True])
