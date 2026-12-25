@@ -715,10 +715,10 @@ The shipped build does not offer the two development layouts in that
 dropdown, in the workspace settings panel, or in the local-extension API:
 `getLayoutOptions()` (`frontend/src/lib/local-extensions/host-ui.ts`)
 filters them with one shared development gate, and the e2e specs re-offer
-them with the `rigplane:show-hidden-layouts` localStorage opt-in. A saved
-or requested layout that is not offered reads as `auto` (`getLayoutMode()`),
-so the app opens AUTO and the selector shows AUTO while the stored
-workspace value is kept.
+them with the `rigplane:show-hidden-layouts` localStorage opt-in. The
+extension API's `setLayout()` returns `false` for them. A saved layout that is
+not offered reads as `auto` (`getLayoutMode()`), so the app opens AUTO and the
+selector shows AUTO while the stored workspace value is kept.
 
 ### Workspace settings, import and export
 
