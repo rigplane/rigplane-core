@@ -924,7 +924,6 @@ class ControlPhaseRuntime:
                 h._conn_state = RadioConnectionState.CONNECTED
                 h._civ_stream_ready = True
                 h._civ_recovering = False
-                h._last_civ_data_received = now
                 # ``data_flowing`` being True implies ``last_data`` is numeric;
                 # re-narrow for mypy so ``float(last_data)`` type-checks.
                 assert isinstance(last_data, (int, float))
@@ -1008,6 +1007,12 @@ class ControlPhaseRuntime:
                 )
             if outcome is not AttemptOutcome.CONNECTED:
                 raise ConnectionError("Radio session not ready during recovery")
+            # A quiet login may have queued the normal connect tail. Take
+            # ownership before yielding so only the recovery tail publishes.
+            cancel_connect_tail = getattr(h, "_cancel_connect_tail", None)
+            if cancel_connect_tail is not None:
+                cancel_connect_tail()
+            await self._wait_for_reconnect_ready()
             await self._after_reconnect_parts(audio_runtime, audio_snapshot)
             return
 
@@ -1106,37 +1111,41 @@ class ControlPhaseRuntime:
         else:
             h._start_civ_worker()
             h._start_civ_data_watchdog()
-        # MOR-6378: a rebuilt stream is not a recovered radio until real
-        # CI-V data has arrived on it. Start the identity read that wakes
-        # the stream, then take the same bounded readiness wait the full
-        # login uses, ahead of the tail that publishes TX admission.
-        # Silence within the bound fails this attempt, so the lifecycle
-        # counts it and ends in the full login, instead of reporting
-        # success on a session the radio may already have forgotten.
-        # Hosts without a readiness signal keep the old unconditional
-        # tail (the seam style of ``_after_reconnect_parts``).
+        # Start the identity read that wakes the rebuilt CI-V stream.
         start_identity_read = getattr(h, "_start_identity_read", None)
         if start_identity_read is not None:
             start_identity_read()
-        if getattr(h, "radio_ready", None) is not None:
-            try:
-                await wait_for_radio_startup_ready(
-                    h,  # type: ignore[arg-type]
-                    timeout=getattr(h, "_timeout", 5.0),
-                    component="soft reconnect",
-                )
-            except RuntimeError as exc:
-                ctrl_alive = getattr(h, "control_connected", False)
-                h._conn_state = (
-                    RadioConnectionState.RECONNECTING
-                    if ctrl_alive
-                    else RadioConnectionState.DISCONNECTED
-                )
-                h._civ_stream_ready = False
-                h._civ_recovering = ctrl_alive
-                raise ConnectionError(str(exc)) from exc
+        await self._wait_for_reconnect_ready()
         logger.info("Soft reconnect to %s (civ=%d)", h._host, h._civ_port)
         await self._after_reconnect_parts(audio_runtime, audio_snapshot)
+
+    async def _wait_for_reconnect_ready(self) -> None:
+        """Require real CI-V data before running the recovery tail."""
+        h = self._host
+        if getattr(h, "radio_ready", None) is None:
+            return
+        try:
+            await wait_for_radio_startup_ready(
+                h,  # type: ignore[arg-type]
+                timeout=getattr(h, "_timeout", 5.0),
+                component="soft reconnect",
+            )
+        except (RuntimeError, asyncio.CancelledError) as exc:
+            cancel_identity_read = getattr(h, "_cancel_identity_read", None)
+            if cancel_identity_read is not None:
+                cancel_identity_read()
+            # A late reply on this stream could send the next attempt down
+            # the no-op branch and skip the tail that re-arms managed TX.
+            transport = h._civ_transport
+            async with release_managed_tx_before_retirement(
+                h,
+                transport,
+                eligible=getattr(transport, "_udp_transport", None) is not None,
+            ):
+                await h._force_cleanup_civ()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise ConnectionError(str(exc)) from exc
 
     async def _after_reconnect_parts(
         self, audio_runtime: object, audio_snapshot: object

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -193,7 +193,11 @@ async def test_stalled_stream_replacement_unkeys_old_transport(clock, tmp_path, 
     radio._control_phase._connect_once = AsyncMock()
     radio._civ_runtime._rearm_data_watchdog_after_recovery = lambda: None
     if caller == "control":
-        await radio._control_phase.soft_reconnect()
+        with patch(
+            "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+            new=AsyncMock(),
+        ):
+            await radio._control_phase.soft_reconnect()
     else:
         radio.soft_reconnect = AsyncMock()
         await radio._civ_runtime._watchdog_recover()

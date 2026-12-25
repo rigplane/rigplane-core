@@ -465,11 +465,12 @@ class TestReadinessAbortInsideRecovery:
         events: list[LifecycleEvent] = []
         lifecycle.add_event_listener(events.append)
         aborted_in: list[asyncio.Task[Any]] = []
-        readiness_calls = 0
+        readiness_components: list[str] = []
 
-        async def readiness_fails_once(*args: object, **kwargs: object) -> None:
-            nonlocal readiness_calls
-            readiness_calls += 1
+        async def readiness_fails_once(
+            *args: object, component: str, **kwargs: object
+        ) -> None:
+            readiness_components.append(component)
             if not aborted_in:
                 task = asyncio.current_task()
                 assert task is not None
@@ -488,7 +489,11 @@ class TestReadinessAbortInsideRecovery:
                 patch.object(radio, "_ensure_audio_transport", new=AsyncMock()),
             ):
                 await asyncio.wait_for(radio.soft_reconnect(), timeout=5.0)
-            assert readiness_calls == 2
+            assert readiness_components == [
+                "radio connect",
+                "radio connect",
+                "soft reconnect",
+            ]
             assert aborted_in[0].cancelling() == 0
             assert [e.to_state for e in events] == [
                 LifecycleState.RECOVERING,
