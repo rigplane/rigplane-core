@@ -52,6 +52,9 @@ async def test_web_rx_and_tx_work_after_the_radio_returns() -> None:
         ),
         timeout=0.2,
     )
+    # The fake link leaves most state polls of the web server unanswered; hold the CI-V
+    # watchdog off so the test does not race its link-down declaration.
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
     await radio.connect()
     await _wait_for_identity_hold_clear(radio)
     server = WebServer(

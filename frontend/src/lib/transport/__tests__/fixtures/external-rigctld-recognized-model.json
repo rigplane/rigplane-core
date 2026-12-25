@@ -39,7 +39,9 @@
       },
       "attValues": [
         0,
-        1
+        6,
+        12,
+        18
       ],
       "audio": false,
       "audioConfig": {
@@ -85,6 +87,20 @@
         },
         "attenuator": {
           "style": "selector"
+        },
+        "break_in_delay": {
+          "display_max": "3000",
+          "display_min": "30",
+          "display_origin": "30",
+          "display_step": "10",
+          "display_unit": "ms",
+          "mapping": "identity",
+          "quantization": "reject",
+          "raw_max": 3000,
+          "raw_min": 30,
+          "raw_origin": 30,
+          "raw_step": 10,
+          "restoration": "exact"
         },
         "cw_pitch": {
           "display_max": "1050",
@@ -2820,21 +2836,9 @@
       "attLabels": {},
       "attValues": [
         0,
-        3,
         6,
-        9,
         12,
-        15,
-        18,
-        21,
-        24,
-        27,
-        30,
-        33,
-        36,
-        39,
-        42,
-        45
+        18
       ],
       "audio": false,
       "audioConfig": {

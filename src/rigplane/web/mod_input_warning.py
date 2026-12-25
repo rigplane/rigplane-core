@@ -8,7 +8,11 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from rigplane.audio.route import TxAudioSource, resolve_audio_route
+from rigplane.audio.route import (
+    TxAudioSource,
+    mod_input_source_named,
+    resolve_audio_route,
+)
 from rigplane.core.radio_protocol import Radio
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot, StateStore
@@ -107,14 +111,6 @@ def tx_voice_facts(store: StateStore, profile: RadioProfile) -> _TxFacts | None:
     return None
 
 
-def _usb_source_value(profile: RadioProfile) -> tuple[int, dict[int, str]] | None:
-    names = dict(profile.data_mode_inputs or ())
-    for value, name in names.items():
-        if name == "USB":
-            return value, names
-    return None
-
-
 async def warn_when_mod_input_blocks_voice(
     server: ModInputWarningHost, radio: Radio, session_id: str
 ) -> None:
@@ -133,13 +129,13 @@ async def _check(server: ModInputWarningHost, radio: Radio, session_id: str) -> 
     if not isinstance(radio, ModInputReadable):
         return
     profile = radio.profile
-    mapping = _usb_source_value(profile)
+    usb_value = mod_input_source_named(profile, "USB")
     if (
-        mapping is None
+        usb_value is None
         or resolve_audio_route(radio).tx_audio_source is not TxAudioSource.USB
     ):
         return
-    usb_value, names = mapping
+    names = dict(profile.data_mode_inputs or ())
     facts = tx_voice_facts(server.command_state_store, profile)
     if facts is None or facts.mode not in VOICE_MODES or facts.data_mode != 0:
         return

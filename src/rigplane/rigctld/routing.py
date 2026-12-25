@@ -27,9 +27,15 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from ..radio_protocol import Radio
 
+from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import ControlDomainCapable
 from ..core.state_pipeline_contracts import FieldPath
 from .contract import HamlibError, RigctldResponse  # noqa: TID251
+from .dump_state import (  # noqa: TID251
+    dump_state_with_radio_facts,
+    preamp_step_to_wire,
+    preamp_wire_to_step,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -232,9 +238,9 @@ def _path_on_receiver(path: FieldPath, receiver: int) -> FieldPath:
 
 _YAESU_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    # rig model — placeholder only: YaesuRouting.dump_state always
-    # substitutes it from the radio's TOML (or Dummy for no declared id).
-    "1",  # RIG_MODEL_DUMMY
+    # The model number and the preamp/attenuator lists are placeholders:
+    # ``dump_state_with_radio_facts`` fills them in for the served radio.
+    "0",  # rig model
     "1",  # ITU region
     "30000.000000 56000000.000000 0x1ff -1 -1 0x3 0xf",
     "0 0 0 0 0 0 0",
@@ -363,7 +369,14 @@ class YaesuRouting:
                     values=[_format_raw_scaled_float(value, raw_divisor=10.0)]
                 )
             if level == "PREAMP":
-                return RigctldResponse(values=[str(int(value))])
+                wire_value = preamp_step_to_wire(
+                    self._radio, resolved_radio_profile(self._radio), value
+                )
+                return (
+                    _err(HamlibError.ENAVAIL)
+                    if wire_value is None
+                    else RigctldResponse(values=[str(wire_value)])
+                )
             if level == "ATT":
                 return RigctldResponse(values=[str(int(bool(value)))])
         except (TypeError, ValueError):
@@ -471,8 +484,13 @@ class YaesuRouting:
 
         if level == "PREAMP":
             value = await radio.get_preamp(**side)
+            wire_value = preamp_step_to_wire(
+                radio, resolved_radio_profile(radio), value
+            )
+            if wire_value is None:
+                return _err(HamlibError.ENAVAIL)
             self._observe(self.state_path_for_level(level, receiver=receiver), value)
-            return RigctldResponse(values=[str(value)])
+            return RigctldResponse(values=[str(wire_value)])
         if level == "ATT":
             value = await radio.get_attenuator()
             self._observe(self.state_path_for_level(level), bool(value))
@@ -571,7 +589,13 @@ class YaesuRouting:
             await radio.set_key_speed(round(value))
             return _ok()
         if level == "PREAMP":
-            await radio.set_preamp(round(value), **side)
+            profile = resolved_radio_profile(radio)
+            index = (
+                preamp_wire_to_step(radio, profile, value)
+                if getattr(profile, "pre_hamlib_db", None) is not None
+                else round(value)
+            )
+            await radio.set_preamp(index, **side)
             return _ok()
         if level == "ATT":
             await radio.set_attenuator(round(value))
@@ -681,22 +705,19 @@ class YaesuRouting:
     # -- dump / info ---------------------------------------------------------
 
     def dump_state(self) -> list[str]:
-        state = list(_YAESU_DUMP_STATE)
-        # Substitute the rig model from the radio's TOML config (closes #441),
-        # passed in typed at construction time. Hamlib's dump_state protocol
-        # requires SOME rig_model integer in line 2 — clients parse it
-        # positionally (rigctl_parse.c), and this repo's own rigctld client
-        # never reads it — so a radio whose profile declares no
-        # hamlib_model_id (MOR-6242: None, never an invented number) reports
-        # 1 = RIG_MODEL_DUMMY rather than another rig's id.
-        model_id = self._hamlib_model_id
-        state[1] = "1" if model_id is None else str(int(model_id))
-        return state
+        # The model number is the TOML's (closes #441), passed in typed at
+        # construction time; the level lists come from the profile.
+        return dump_state_with_radio_facts(
+            _YAESU_DUMP_STATE,
+            self._radio,
+            resolved_radio_profile(self._radio),
+            hamlib_model_id=self._hamlib_model_id,
+        )
 
     def get_info(self) -> str:
         raw_model = getattr(self._radio, "model", "Yaesu")
         model = raw_model if isinstance(raw_model, str) and raw_model else "Yaesu"
-        return f"Yaesu {model} (rigplane)"
+        return f"Yaesu {model} {RIGPLANE_INFO_SUFFIX}"
 
 
 # ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@
  * When the user opts in (TX panel settings, persisted in localStorage):
  *
  *   - TX start (`tx-adapter.startTx`, before the MOR-617 guard arms): if the
- *     active DATA group's MOD-input source is known and != LAN(5), remember
+ *     active DATA group's MOD-input source is known and not LAN, remember
  *     it, then dispatch the per-group SET through the typed intent facade
  *     (T1/MOR-615 backend, T2/MOR-616 helpers). The Store is never written
  *     optimistically (MOR-1409 A08): the MOR-617 warning stays armed
@@ -24,7 +24,6 @@
 
 import { getRadioState } from '$lib/stores/radio.svelte';
 import { getCapabilities } from '$lib/stores/capabilities.svelte';
-import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
 import { dispatchRadioIntent } from '../commands/radio-intents';
 import {
   autoLanModInputAvailable,
@@ -111,7 +110,7 @@ export function autoSetLanModInputForTx(): void {
   // readback (MOR-615).
   dispatchRadioIntent({
     name: plan.command,
-    params: { source: LAN_MOD_INPUT_SOURCE },
+    params: { source: plan.lanSource },
   });
 }
 

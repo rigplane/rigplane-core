@@ -1989,7 +1989,7 @@ def _discover_hamlib(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
-    # These rows test what the replies mean, not the probe's 0.25 s read
+    # These rows test what the replies mean, not the probe's read
     # deadline: a loaded host outran it although the fake does answer. Here
     # the deadline only ends a stuck run.
     monkeypatch.setattr(

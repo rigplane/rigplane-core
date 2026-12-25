@@ -430,7 +430,12 @@ async def test_pending_start_is_not_stopped_concurrently_and_refused_close_is_ow
 
 
 @pytest.fixture
-def native_driver(monkeypatch: pytest.MonkeyPatch):
+def native_driver(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock):
+    # ``virtual_clock``: the driver's stop bound must not run on the runner's
+    # clock. The native calls here are fakes on a real worker thread, so a
+    # loaded runner could miss the bound and raise the timeout instead of the
+    # fake's own error (MOR-3326). Tests that use this fixture set a real-time
+    # watchdog, because a bound nobody elapses never fires.
     events: list[str] = []
     handles: list[object] = []
     state = SimpleNamespace(fail_start=False, fail_close=False)
@@ -507,6 +512,7 @@ async def _start(driver: usb_driver.UsbAudioDriver, kind: str) -> None:
         await getattr(driver, f"start_{kind}")(lambda _frame: None)
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("kind", ["rx", "tx", "duplex"])
 @pytest.mark.parametrize("retry", ["stop", "start"])
 async def test_driver_retains_failed_close_until_explicit_cleanup(
@@ -538,6 +544,7 @@ async def test_driver_retains_failed_close_until_explicit_cleanup(
     assert events.count("retain") == events.count("release")
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("kind", ["rx", "tx", "duplex"])
 async def test_failed_start_and_failed_cleanup_remain_owned_by_driver(
     native_driver, kind: str
@@ -555,6 +562,7 @@ async def test_failed_start_and_failed_cleanup_remain_owned_by_driver(
     assert len(handles) == events.count("closed") == events.count("release") == 1
 
 
+@pytest.mark.timeout(10)
 async def test_exclusive_handoff_refuses_replacement_after_failed_rx_close(
     native_driver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -577,6 +585,7 @@ async def test_exclusive_handoff_refuses_replacement_after_failed_rx_close(
     assert len(handles) == events.count("closed") == events.count("release") == 2
 
 
+@pytest.mark.timeout(10)
 async def test_dead_duplex_cleanup_precedes_plain_rx_replacement(native_driver) -> None:
     driver, state, events, handles = native_driver
     await driver.start_duplex(lambda _frame: None)

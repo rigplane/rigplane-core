@@ -1534,6 +1534,76 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
+    """``set_rf_power`` is refused at admission when the set level is unlisted.
+
+    MOR-6177: the ``PowerControlCapable`` structural check passes for an
+    external rigctld radio whose daemon never listed the set level (its
+    methods all exist), so the daemon's own statement --
+    ``supports_command("set_rf_power")`` -- decides, asked only of a
+    provider-owned backend. The write never reaches the queue.
+    """
+    queue = _QueueRecorder()
+    radio = _capable_radio()
+    # The provider-owned markers of the external rigctld backend
+    # (``ProviderOwnedStateCapable``): the daemon's statement is consulted
+    # only for a backend that owns its capability contract.
+    radio.has_provider_owned_state = True
+    radio.provider_vfo_scheme = "single"
+    radio.supports_command = MagicMock(
+        side_effect=lambda command, **kwargs: command != "set_rf_power"
+    )
+    # Built directly: ``_control_handler`` reads the real clock on its
+    # ``ptt`` branch, which the realtime guard counts against its callers.
+    handler = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue, command_state_store=StateStore()),
+    )
+
+    with pytest.raises(ValueError, match="not supported"):
+        await handler._enqueue_command("set_rf_power", {"level": 0.5})
+
+    assert queue.items == []
+
+
+@pytest.mark.asyncio
+async def test_enqueue_set_rf_power_native_radio_never_asks_supports_command() -> None:
+    """A native radio sets power even when ``supports_command`` says False.
+
+    MOR-6177 regression: the daemon-listing refusal is meant for a
+    provider-owned backend (an external rigctld) whose methods all exist
+    whether or not the daemon listed the set level. A native backend's
+    ``supports_command`` never promised ``set_rf_power`` (the FTX-1
+    answers False there), so its admission stays the structural
+    ``PowerControlCapable`` check and the write reaches the queue exactly
+    as on ``origin/main``.
+    """
+    queue = _QueueRecorder()
+    radio = _capable_radio()
+    radio.supports_command = MagicMock(
+        side_effect=lambda command, **kwargs: command != "set_rf_power"
+    )
+    # Built directly: ``_control_handler`` reads the real clock on its
+    # ``ptt`` branch, which the realtime guard counts against its callers.
+    handler = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue, command_state_store=StateStore()),
+    )
+
+    await handler._enqueue_command("set_rf_power", {"level": 0.8})
+
+    assert isinstance(queue.items[-1], SetPower)
+    assert queue.items[-1].level == 204
+    assert queue.items[-1].unit == "raw_255"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("native_power_unit", "max_watts", "expected_power"),
     [

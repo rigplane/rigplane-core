@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from rigplane.core.hamlib_identity import is_no_hamlib_model_placeholder
 from rigplane.exceptions import CommandError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
@@ -102,12 +103,23 @@ class ProbeOptions:
 
     Probing is disabled by default. When disabled, callers must receive an empty
     result without constructing transports or touching any target.
+
+    ``command_timeout`` bounds the connect and each answer. ``f``, ``m`` and,
+    for some backends, ``\\get_info`` wait for the radio, and one unanswered
+    command costs the connection and with it the model number. Hamlib 4.7.2
+    gives a serial radio up to 3.0 s for one read (FT-817/818), and an FT-747
+    needs 0.8 s of 4800 baud line time for ``f`` alone. 5.0 s covers these and
+    equals the ``rigctld`` backend's own default, so the probe never gives up
+    on an endpoint that the backend would work with.
+
+    ``target_timeout`` leaves room for the connect and all four reads at that
+    limit. A silent endpoint ends at the first missed answer, long before it.
     """
 
     enabled: bool = False
     max_concurrency: int = 2
-    command_timeout: float = 0.25
-    target_timeout: float = 1.0
+    command_timeout: float = 5.0
+    target_timeout: float = 25.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +140,8 @@ class ProbeResult:
     ``reported_model_id`` is the model number the endpoint gave on line 2 of
     its ``\\dump_state`` reply, as given: also when the catalog cannot name
     it, because ranking is not the only consumer. ``None`` when the endpoint
-    gave no usable number.
+    gave no usable number, which includes the placeholder RigPlane's own
+    server sends for a radio without a Hamlib number.
     """
 
     target_ref: str
@@ -269,6 +282,11 @@ async def _probe_one(
         dump_state_model_id = await _query_dump_state_model(
             transport, options, target_ref, audit_records
         )
+        if dump_state_model_id is not None and is_no_hamlib_model_placeholder(
+            info_text, dump_state_model_id
+        ):
+            # Not a model number: it must not confirm Hamlib's Dummy rig.
+            dump_state_model_id = None
     except asyncio.CancelledError:
         audit_records.append(
             ProbeAuditRecord(

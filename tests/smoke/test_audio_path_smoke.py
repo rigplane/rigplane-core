@@ -274,6 +274,9 @@ def _make_usb_serial_rig() -> _UsbSerialRig:
         audio_driver=driver,
         timeout=0.2,  # keep background poller CI-V timeouts short on the fake link
     )
+    # The fake link leaves most state polls of the web server unanswered; hold the CI-V
+    # watchdog off so a test does not race its link-down declaration.
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
     return _UsbSerialRig(radio=radio, backend=backend)
 
 

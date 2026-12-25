@@ -215,8 +215,9 @@ def test_g7250_tx_band_table_reads_are_asked_as_absent() -> None:
     asked_absent = [item for item in plan.asked if item.expected == "absent"]
     # 18 + the eight 0x27 scope reads the G7250 answers with no value byte
     # (MOR-4436 scope PR: main_sub, single_dual, hold, speed, during_tx,
-    # center_type, vbw, rbw).
-    assert len(asked_absent) == 26
+    # center_type, vbw, rbw) + the DATA 2 and DATA 3 sound sources, which a
+    # radio with one DATA level does not have.
+    assert len(asked_absent) == 28
     skipped_unsafe = [
         entry for entry in plan.skipped if entry.reason == "unsafe_family"
     ]

@@ -1965,7 +1965,7 @@ async def test_read_cw_keyer_family_are_pure_reads() -> None:
     assert await radio.read_break_in() is BreakInMode.SEMI
     assert radio.radio_state.break_in == 2
 
-    radio._query = AsyncMock(return_value={"delay": "6"})  # type: ignore[method-assign]
+    radio._query = AsyncMock(return_value={"delay": 6})  # type: ignore[method-assign]
     assert await radio.read_break_in_delay() == 300  # code 06 in the profile table
     assert radio.radio_state.break_in_delay == 888
 
