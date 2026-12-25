@@ -705,8 +705,7 @@ export function makeAntennaHandlers() {
   const selectAntenna = (port: 1 | 2): void => {
     if ((getCapabilities()?.antennas ?? 0) < 2) return;
     const field = port === 2 ? 'rxAntenna2' : 'rxAntenna1';
-    const state = getRadioState();
-    const bit = (state as unknown as Record<string, unknown> | null)?.[field];
+    const bit = getRadioState()?.[field];
     const on = knownTopLevelField(field) && typeof bit === 'boolean' ? bit : false;
     dispatchRadioIntent({ name: port === 2 ? 'set_antenna_2' : 'set_antenna_1', params: { on } });
   };
