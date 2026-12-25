@@ -51,6 +51,7 @@
   --v2-text-lcd-amber: var(--v2-meter-source-power-text);
   --v2-text-popover: var(--v2-text-primary);
   --v2-text-popover-muted: var(--v2-text-secondary);
+  --v2-text-schedule: var(--v2-text-dim);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
