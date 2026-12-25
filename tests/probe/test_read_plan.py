@@ -90,13 +90,13 @@ def test_every_declared_read_is_asked_or_skipped_with_reason(
         )
 
 
-def test_g7250_absent_data_mode_is_asked_as_absent() -> None:
+def test_g7250_absent_auto_notch_is_asked_as_absent() -> None:
     plan = build_read_plan(_load("g7250"), siblings=_siblings())
     by_name = {item.name: item for item in plan.asked}
-    assert "get_data_mode" in by_name
-    assert by_name["get_data_mode"].expected == "absent"
-    assert by_name["get_data_mode"].body == bytes((0x1A, 0x06))
-    assert "bytes from profile(s)" in by_name["get_data_mode"].note
+    assert "get_auto_notch" in by_name
+    assert by_name["get_auto_notch"].expected == "absent"
+    assert by_name["get_auto_notch"].body == bytes((0x16, 0x41))
+    assert "bytes from profile(s)" in by_name["get_auto_notch"].note
 
 
 def test_g7250_native_present_read_is_asked_as_present() -> None:
@@ -104,6 +104,8 @@ def test_g7250_native_present_read_is_asked_as_present() -> None:
     by_name = {item.name: item for item in plan.asked}
     assert by_name["get_freq"].expected == "present"
     assert by_name["get_freq"].note == ""
+    assert by_name["get_data_mode"].expected == "present"
+    assert by_name["get_data_mode"].body == bytes((0x1A, 0x06))
 
 
 def test_g7250_skipped_reasons() -> None:
@@ -211,10 +213,10 @@ def test_g7250_tx_band_table_reads_are_asked_as_absent() -> None:
     assert by_name["get_tx_band_edge"].expected == "absent"
     assert by_name["get_tx_band_edge"].body == bytes((0x1E, 0x01))
     asked_absent = [item for item in plan.asked if item.expected == "absent"]
-    # 19 + the eight 0x27 scope reads the G7250 answers with no value byte
+    # 18 + the eight 0x27 scope reads the G7250 answers with no value byte
     # (MOR-4436 scope PR: main_sub, single_dual, hold, speed, during_tx,
     # center_type, vbw, rbw).
-    assert len(asked_absent) == 27
+    assert len(asked_absent) == 26
     skipped_unsafe = [
         entry for entry in plan.skipped if entry.reason == "unsafe_family"
     ]
