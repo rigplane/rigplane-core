@@ -443,7 +443,8 @@ class RigctldTransport:
             return
         while True:
             try:
-                chunk = await asyncio.wait_for(reader.read(4096), timeout=0.001)
+                async with asyncio.timeout(0.001):
+                    chunk = await reader.read(4096)
             except (asyncio.TimeoutError, TimeoutError):
                 return
             except OSError as exc:
@@ -737,7 +738,8 @@ class RigctldTransport:
                 if line.startswith("RPRT ") or reader is None:
                     break
                 try:
-                    raw = await asyncio.wait_for(reader.readline(), timeout=0.001)
+                    async with asyncio.timeout(0.001):
+                        raw = await reader.readline()
                 except (asyncio.TimeoutError, TimeoutError):
                     # Nothing else buffered — `line` is the actual response.
                     break
@@ -785,7 +787,8 @@ class RigctldTransport:
         self._require_write_currency(is_current)
         try:
             writer.write(f"{line}\n".encode("ascii"))
-            await asyncio.wait_for(writer.drain(), timeout=self.timeout)
+            async with asyncio.timeout(self.timeout):
+                await writer.drain()
         except TimeoutError as exc:
             await self._close_connection(reader, writer)
             raise RadioTimeoutError(
@@ -822,7 +825,8 @@ class RigctldTransport:
         if reader is None:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:
-            raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout)
+            async with asyncio.timeout(self.timeout):
+                raw = await reader.readline()
         except asyncio.CancelledError:
             # Cancelled with this command's answer still outstanding. The
             # exchange retires the socket on the way out; whether the

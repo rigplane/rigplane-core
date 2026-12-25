@@ -1593,6 +1593,7 @@ class CommandQueue:
 
     async def wait(self, timeout: float | None = None) -> None:
         try:
-            await asyncio.wait_for(self._notify.wait(), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self._notify.wait()
         except (TimeoutError, asyncio.TimeoutError):
             pass

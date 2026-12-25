@@ -5078,10 +5078,8 @@ class CivRuntime:
             )
 
         if self._host._commander is None:
-            coro = dispatch()
-            if timeout is not None:
-                return await asyncio.wait_for(coro, timeout=timeout)
-            return await coro
+            async with asyncio.timeout(timeout):
+                return await dispatch()
 
         return await self._host._commander.send(
             civ_frame,

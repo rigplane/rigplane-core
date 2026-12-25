@@ -1349,9 +1349,8 @@ class AudioBridge:
                     raise OSError("TX capture stream stopped unexpectedly")
 
                 try:
-                    pcm_bytes = await asyncio.wait_for(
-                        self._tx_queue.get(), timeout=1.0
-                    )
+                    async with asyncio.timeout(1.0):
+                        pcm_bytes = await self._tx_queue.get()
                 except asyncio.TimeoutError:
                     continue
 
