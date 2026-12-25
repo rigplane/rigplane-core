@@ -1,23 +1,11 @@
 """Every descriptor-backed command must fit the Radio method it calls.
 
-``execute_command_intent`` (``src/rigplane/core/command_dispatch.py``) invokes
-the resolved Radio method with exactly the keywords in the descriptor's
-``argument_names`` (plus ``before_set`` for the split pair when a currency
-check rides along). A renamed parameter on any radio — MOR-4876's ``enabled``
-vs ``on`` on the five antenna setters — raises ``TypeError`` and no CI-V
-frame is ever sent, so this guard walks the whole descriptor table instead of
-pinning five names: for every descriptor it resolves every method name the
-parameters can select (including the ``antenna``-dependent resolver) and
-checks the dispatched keywords fit the signature of that method on
-``CoreRadio``, ``YaesuCatRadio`` and ``RigctldClientRadio``, wherever the
-method exists. A backend that does not implement the method is skipped, not
-failed: absence refuses earlier, at ``supports_command``.
-
-``KNOWN_MISMATCHES`` names mismatches this guard tolerates, so the list stays
-visible. It is empty: the MOR-4876 sweep over all three classes found nothing
-besides the five fixed antenna setters. If the guard ever reports a new
-mismatch, fix the code — add it here only for a deliberate, documented reason
-— and never silently shrink the sweep to make it pass.
+``execute_command_intent`` invokes the resolved Radio method with exactly
+the keywords in the descriptor's ``argument_names`` (plus ``before_set``
+for the split pair). This guard walks the whole descriptor table and
+checks the dispatched keywords bind on ``CoreRadio``,
+``YaesuCatRadio`` and ``RigctldClientRadio`` wherever the method exists.
+A backend without the method is skipped: absence refuses earlier.
 """
 
 from __future__ import annotations
@@ -30,10 +18,6 @@ from rigplane.core.command_dispatch import command_descriptors
 from rigplane.runtime.radio import CoreRadio
 
 _RADIO_CLASSES = (CoreRadio, YaesuCatRadio, RigctldClientRadio)
-
-# (class name, method name, dispatched keywords) this guard tolerates.
-# Empty: every mismatch found so far was a defect and got fixed.
-KNOWN_MISMATCHES: frozenset[tuple[str, str, frozenset[str]]] = frozenset()
 
 # ``set_rx_antenna`` resolves its method from ``params["antenna"]``; probe both
 # selectors so each reachable method is checked, not just the resolver.
@@ -68,30 +52,24 @@ def _expected_kwargs(descriptor) -> frozenset[str]:
     )
 
 
-def _accepts_kwargs(method: object, kwargs: frozenset[str]) -> bool:
-    """Whether calling ``method(**kwargs)`` can bind (no unexpected keyword)."""
+def _bind_error(method: object, kwargs: frozenset[str]) -> str | None:
+    """None when the dispatched keywords bind; else the ``TypeError`` text."""
     try:
-        parameters = inspect.signature(method).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    accepted = {
-        parameter.name
-        for parameter in parameters
-        if parameter.kind
-        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    if any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
-    ):
-        return True
-    return set(kwargs) <= accepted
+        signature = inspect.signature(method)
+    except (TypeError, ValueError) as exc:
+        return str(exc)
+    try:
+        signature.bind(object(), **{name: None for name in kwargs})
+    except TypeError as exc:
+        return str(exc)
+    return None
 
 
 def test_every_dispatched_command_fits_its_radio_methods() -> None:
     """The whole descriptor table binds on every radio that has the method."""
     descriptors = command_descriptors()
     assert descriptors, "no command descriptors registered"
-    mismatches: set[tuple[str, str, frozenset[str]]] = set()
+    mismatches: dict[tuple[str, str, frozenset[str]], str] = {}
     covered = 0
     for descriptor in descriptors.values():
         method_names = _resolved_method_names(descriptor)
@@ -103,18 +81,16 @@ def test_every_dispatched_command_fits_its_radio_methods() -> None:
                 if method is None:
                     continue
                 covered += 1
-                if not _accepts_kwargs(method, kwargs):
-                    mismatches.add(
-                        (radio_cls.__name__, method_name, frozenset(kwargs))
-                    )
+                error = _bind_error(method, kwargs)
+                if error is not None:
+                    key = (radio_cls.__name__, method_name, frozenset(kwargs))
+                    mismatches[key] = error
     assert covered, "no descriptor method found on any radio class"
-    unexpected = mismatches - KNOWN_MISMATCHES
-    assert not unexpected, (
-        "descriptor keywords do not fit the Radio method "
-        f"(fix the signature, do not narrow this guard): {sorted(unexpected)}"
+    details = sorted(
+        f"{cls}.{name}{sorted(kw)}: {err}"
+        for (cls, name, kw), err in mismatches.items()
     )
-    stale = KNOWN_MISMATCHES - mismatches
-    assert not stale, (
-        f"known mismatches no longer mismatch, drop them from KNOWN_MISMATCHES: "
-        f"{sorted(stale)}"
+    assert not mismatches, (
+        "descriptor keywords do not fit the Radio method "
+        f"(fix the signature, do not narrow this guard): {details}"
     )
