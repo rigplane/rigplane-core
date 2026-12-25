@@ -192,6 +192,10 @@ polling_only = [
     "global.operator_controls.compressor_level",
     "global.tx_state.ptt",
     "global.operator_controls.tuner_status",
+    # MOR-4876: bare 0x12 antenna readback (the get_antenna row in
+    # [commands]); polled like every other panel setting, default class
+    # policy — no field_policies entry.
+    "global.operator_controls.tx_antenna",
     "global.tx_state.split",
     "global.operator_controls.mic_gain",
     "global.operator_controls.monitor_gain",

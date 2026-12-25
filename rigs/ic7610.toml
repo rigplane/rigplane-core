@@ -266,6 +266,10 @@ polling_only = [
     # here -- this poll is the field's single producer.
     "global.tx_state.tx_target",
     "global.operator_controls.tuner_status",
+    # MOR-4876: bare 0x12 antenna readback (the get_antenna row in
+    # [commands]); polled like every other panel setting, default class
+    # policy — no field_policies entry.
+    "global.operator_controls.tx_antenna",
     # MOR-1491 (field-policy membership wave, profile parity): filter_shape
     # (CI-V 0x16 0x56). docs/validation/cat-audits/ic7610.md documents this
     # as S/R (``filter_shape.presence`` ✅), and rigs/ic7610.toml's own
