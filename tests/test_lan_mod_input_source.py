@@ -54,23 +54,24 @@ def test_usb_links_require_no_network_input() -> None:
 
 
 @pytest.mark.parametrize(
-    "model,wire",
+    "model,setter,wire",
     [
-        ("G7250", "fefea0e01a05006603fd"),
-        ("IC-7610", "fefe98e01a05009105fd"),
-        ("IC-9700", "fefea2e01a05011505fd"),
-        ("IC-7300MK2", "fefeb6e01a05008405fd"),
+        ("G7250", "set_data_off_mod_input", "fefea0e01a05006603fd"),
+        ("IC-7610", "set_data_off_mod_input", "fefe98e01a05009105fd"),
+        ("IC-9700", "set_data_off_mod_input", "fefea2e01a05011505fd"),
+        # The write of rigctld's WSJT-X mode and of TCI's digital modes.
+        ("IC-9700", "set_data1_mod_input", "fefea2e01a05011605fd"),
+        ("IC-7300MK2", "set_data_off_mod_input", "fefeb6e01a05008405fd"),
     ],
 )
 def test_switching_to_the_network_input_sends_the_radios_own_bytes(
-    model: str, wire: str
+    model: str, setter: str, wire: str
 ) -> None:
     radio = _lan(model)
     source = browser_tx_audio_facts(radio).required_mod_input_source
     assert source is not None
-    frame = BoundCommands(radio.profile.command_map).set_data_off_mod_input(
-        source, to_addr=radio.profile.civ_addr
-    )
+    build = getattr(BoundCommands(radio.profile.command_map), setter)
+    frame = build(source, to_addr=radio.profile.civ_addr)
     assert frame.hex() == wire
 
 
