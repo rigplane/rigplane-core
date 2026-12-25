@@ -18,6 +18,7 @@ import type { SkinId } from '../../../skins/registry';
 import {
   DEFAULT_WORKSPACE, WORKSPACE_LAYOUT_IDS, WORKSPACE_SKIN_DESIGN_LANGUAGES, WORKSPACE_THEME_IDS,
 } from '../../../presentation/workspace/contract';
+import { getLayoutOptions } from '$lib/local-extensions/host-ui';
 import enUS from '$lib/i18n/locales/en-US.json' with { type: 'json' };
 
 class FakeStorage {
@@ -59,12 +60,12 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     expect(Array.from(sel.options).map(o => o.value)).not.toContain('sdr-test');
     unmount(component);
   });
-  it('MOR-6565: a saved layout the release build does not offer shows AUTO and stays stored', () => {
+  it('MOR-6565: a saved layout the release build does not offer shows Standard and stays stored', () => {
     vi.stubEnv('DEV', false);
     setLayout('dual-sdr-face');
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
-    expect(sel.value).toBe('auto');
+    expect(sel.value).toBe('standard');
     expect(getWorkspace().layout).toBe('dual-sdr-face');
     unmount(component);
   });
@@ -80,10 +81,33 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
       unmount(component);
     },
   );
-  it('enumerates exactly the registered layout ids, in order', () => {
+  it('enumerates exactly the registered layout ids minus auto, in order', () => {
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
-    expect(Array.from(sel.options).map((o) => o.value)).toEqual([...WORKSPACE_LAYOUT_IDS]);
+    // MOR-6667: the list shows one Standard entry; 'auto' stays accepted and
+    // stored but is displayed as Standard (covered below), never listed.
+    expect(Array.from(sel.options).map((o) => o.value))
+      .toEqual([...WORKSPACE_LAYOUT_IDS].filter((id) => id !== 'auto'));
+    unmount(component);
+  });
+
+  it('MOR-6667: every layout option carries the shared label and a tooltip; a saved auto shows Standard', () => {
+    setLayout('auto');
+    const { target, component } = setup();
+    const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
+    const shared = new Map(getLayoutOptions().map((option) => [option.value, option]));
+    expect(sel.value).toBe('standard');
+    expect(getWorkspace().layout).toBe('auto');
+    expect(sel.options.length).toBeGreaterThan(0);
+    for (const option of Array.from(sel.options)) {
+      const entry = shared.get(option.value);
+      expect(entry, `shared entry for ${option.value}`).toBeDefined();
+      expect(option.text, `label of ${option.value}`).toBe(entry!.label);
+      expect(option.title, `tooltip of ${option.value}`).toBe(entry!.hint);
+      expect(option.title.trim()).not.toBe('');
+    }
+    const label = sel.closest('label');
+    expect(label?.title, 'row tooltip').toBe(enUS['core.settings.workspace.layoutHint']);
     unmount(component);
   });
 

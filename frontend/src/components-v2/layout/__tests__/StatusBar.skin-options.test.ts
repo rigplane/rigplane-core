@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { getLayoutOptions } from '$lib/local-extensions/host-ui';
+import { getLayoutOptions, resolveLayoutSelection } from '$lib/local-extensions/host-ui';
+import type { Capabilities } from '$lib/types/capabilities';
 
 function readCatalogue(): string {
   return readFileSync('src/lib/local-extensions/host-ui.ts', 'utf8')
@@ -44,7 +45,7 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     const source = readCatalogue();
     const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
     expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
-    expect(match![1]).toMatch(/\{\s*value:\s*'peer-split',\s*label:\s*'LCD Peer Split'\s*\}/);
+    expect(match![1]).toMatch(/\{\s*value:\s*'peer-split',\s*label:\s*'LCD Peer Split',\s*hintKey:\s*'[^']+'\s*\}/);
   });
 
   it.each([
@@ -52,7 +53,7 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     ['panadapter-first', 'LCD Panadapter'],
   ])('lists production segmentline layout %s', (value, label) => {
     const source = readCatalogue();
-    expect(source).toContain(`{ value: '${value}', label: '${label}' }`);
+    expect(source).toContain(`{ value: '${value}', label: '${label}', hintKey: `);
   });
 
   it('pins closed selector geometry independently of its longest option', () => {
@@ -60,11 +61,64 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(source).toMatch(/\.skin-select\s*\{[^}]*box-sizing:\s*border-box;[^}]*inline-size:\s*128px;/s);
   });
 
+  // MOR-6667 — one Standard entry, tooltips, and the receiver-aware filter,
+  // read off the shared option list (capabilities built from the real
+  // producer type; the null case is "not known yet", which must not drop).
+  it('shows one Standard entry instead of AUTO and Standard', () => {
+    const source = readCatalogue();
+    const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
+    expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
+    expect(match![1]).not.toMatch(/value:\s*'auto'/);
+    for (const development of [true, false]) {
+      const values = getLayoutOptions(development, null).map(option => option.value);
+      expect(values).toContain('standard');
+      expect(values).not.toContain('auto');
+      expect(values.filter(value => value === 'standard')).toHaveLength(1);
+    }
+  });
+
+  it('shows a saved auto as the Standard entry', () => {
+    expect(resolveLayoutSelection('auto')).toBe('standard');
+    expect(resolveLayoutSelection('standard')).toBe('standard');
+    expect(resolveLayoutSelection('lcd-cockpit')).toBe('lcd-cockpit');
+    const source = readCatalogue();
+    expect(source).toMatch(/resolveLayoutSelection\(getLayoutMode\(\)\)/);
+  });
+
+  it('keeps two-receiver layouts while capabilities are unknown, drops them on a one-receiver radio', () => {
+    const dualOnly = ['peer-split', 'unified-instrument', 'panadapter-first'];
+    const base = {
+      capabilities: ['audio'], scope: false, audio: true, audioFftAvailable: false,
+      scopeSources: [], scopeDefaultSourceId: null, scopeSource: null,
+    };
+    const oneReceiver = { ...base, vfoScheme: 'single', receivers: 1 } as unknown as Capabilities;
+    const twoReceivers = { ...base, vfoScheme: 'main_sub', receivers: 2,
+      capabilities: ['audio', 'dual_rx'] } as unknown as Capabilities;
+    const unknown = getLayoutOptions(true, null).map(option => option.value);
+    expect(unknown).toEqual(expect.arrayContaining(dualOnly));
+    const one = getLayoutOptions(true, oneReceiver).map(option => option.value);
+    expect(one.filter(value => dualOnly.includes(value))).toEqual([]);
+    expect(one).toEqual(expect.arrayContaining(['standard', 'lcd-cockpit', 'lcd-scope']));
+    const two = getLayoutOptions(true, twoReceivers).map(option => option.value);
+    expect(two).toEqual(expect.arrayContaining(dualOnly));
+  });
+
+  it('carries a one-line tooltip for every entry', () => {
+    const options = getLayoutOptions(true, null);
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) {
+      expect(option.hint?.trim(), `hint of ${option.value}`).not.toBe('');
+    }
+    expect(options.find(option => option.value === 'standard')?.hint).toBe('The standard desktop screen.');
+    const source = readCatalogue();
+    expect(source).toMatch(/<option value=\{opt\.value\} title=\{opt\.hint\}>/);
+  });
+
   it('declares the dual SDR face entry (skin code stays) but hides it in the shipped build', () => {
     const source = readCatalogue();
     const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
     expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
-    expect(match![1]).toMatch(/\{\s*value:\s*'dual-sdr-face',\s*label:\s*'Dual SDR Face'\s*\}/);
+    expect(match![1]).toMatch(/\{\s*value:\s*'dual-sdr-face',\s*label:\s*'Dual SDR Face',\s*hintKey:\s*'[^']+'\s*\}/);
     // MOR-6565: Dual SDR Face is display-only, so the owner ordered it hidden
     // from the menu with the same development filter as sdr-test.
     expect(getLayoutOptions(false).map(option => option.value)).not.toContain('dual-sdr-face');

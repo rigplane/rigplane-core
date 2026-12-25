@@ -223,10 +223,12 @@ describe('installed host API v3 with production UI handlers', () => {
     await start(2);
     // MOR-6565/MOR-6575: the shipped catalogue hides the development layouts
     // (sdr-test and the display-only dual-sdr-face) and the three
-    // display-only segmentline layouts with the same gate.
+    // display-only segmentline layouts with the same gate. MOR-6667: the
+    // list shows one Standard entry — 'auto' is accepted and stored but
+    // displayed as Standard, never listed.
     const expected = new Set([...CANONICAL_LAYOUT_MODES]
-      .filter(mode => development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face'
-        && mode !== 'peer-split' && mode !== 'unified-instrument' && mode !== 'panadapter-first')));
+      .filter(mode => mode !== 'auto' && (development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face'
+        && mode !== 'peer-split' && mode !== 'unified-instrument' && mode !== 'panadapter-first'))));
     expect(new Set(host().getLayouts().map(option => option.value))).toEqual(expected);
     for (const layout of expected) {
       expect(host().setLayout(layout)).toBe(true);
@@ -237,6 +239,36 @@ describe('installed host API v3 with production UI handlers', () => {
         expect(new Set(Array.from(selector!.options, option => option.value))).toEqual(expected);
       });
     }
+  }, 30000);
+
+  it('accepts setLayout(auto) and shows it as Standard while auto stays stored', async () => {
+    await start(2);
+    expect(host().setLayout('auto')).toBe(true);
+    await vi.waitFor(() => {
+      flushSync();
+      expect(document.querySelector<HTMLSelectElement>('select.skin-select')?.value).toBe('standard');
+    });
+    expect(JSON.parse(localStorage.getItem('rigplane:workspace')!).layout).toBe('auto');
+    expect(host().getLayouts().map(option => option.value)).not.toContain('auto');
+    expect(host().getLayouts().find(option => option.value === 'standard')?.hint).toBeTruthy();
+  }, 30000);
+
+  it.each([1, 2] as const)('offers two-receiver layouts only with %i receivers once capabilities arrive', async receivers => {
+    await start(receivers);
+    await vi.waitFor(() => {
+      flushSync();
+      const offered = host().getLayouts().map(option => option.value);
+      expect(offered).toContain('standard');
+      expect(offered).toEqual(expect.arrayContaining(['lcd-cockpit', 'lcd-scope']));
+      if (receivers === 2) {
+        expect(offered).toEqual(expect.arrayContaining(['peer-split', 'unified-instrument', 'panadapter-first']));
+      } else {
+        expect(offered).not.toContain('peer-split');
+        expect(offered).not.toContain('unified-instrument');
+        expect(offered).not.toContain('panadapter-first');
+        expect(host().setLayout('peer-split')).toBe(false);
+      }
+    });
   }, 30000);
 
   it.each([1, 2] as const)('uses validated %i-receiver documents for LOCAL, MUTE and playback', async receivers => {

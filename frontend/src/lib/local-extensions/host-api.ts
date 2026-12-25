@@ -126,6 +126,14 @@ export function createLocalExtensionHostApi(
     openRadioControls: () => getHostUi()?.openRadioControls() ?? false,
     getLayouts: () => getLayoutOptions(),
     setLayout(id) {
+      // MOR-6667: 'auto' has no entry of its own (the list shows Standard),
+      // but it stays an accepted id — a saved 'auto' keeps working and the
+      // public host API keeps accepting it. It stores literally: resolution
+      // and display map it to Standard.
+      if (id === 'auto') {
+        setLayoutMode('auto');
+        return true;
+      }
       const option = getLayoutOptions().find(option => option.value === id);
       if (!option) return false;
       setLayoutMode(option.value);
