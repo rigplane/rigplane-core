@@ -51,10 +51,6 @@ pytestmark = [
 ]
 
 
-class _ForeignTxCut(AssertionError):
-    """PTT-off was written under the operator's transmission."""
-
-
 @pytest.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[_Stack]:
     built = await _stand_up_stack(
@@ -85,10 +81,9 @@ def _provider(stack: _Stack) -> int | None:
     return stack.composition.authority.snapshot_nowait().provider_generation
 
 
-def _expect_left_alone(stack: _Stack, since: float) -> None:
+def _assert_left_alone(stack: _Stack, since: float) -> None:
     offs = _ptt_off_writes(stack, since)
-    if offs:
-        raise _ForeignTxCut(f"PTT-off written under the operator's TX: {offs}")
+    assert not offs, f"PTT-off written under the operator's TX: {offs}"
 
 
 async def _reconnect(stack: _Stack) -> None:
@@ -119,7 +114,7 @@ async def test_a_reconnect_leaves_the_operators_transmission_alone(
     since = time.monotonic()
     await _reconnect(stack)
     await asyncio.sleep(_SETTLE_S)
-    _expect_left_alone(stack, since)
+    _assert_left_alone(stack, since)
 
 
 async def test_a_reconnect_still_releases_our_own_transmission(
@@ -186,7 +181,7 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
         state = stack.web._controller.status()  # noqa: SLF001
         assert (state["state"], state["generation"]) == ("held", grant["generation"])
         assert _provider(stack) == provider
-        _expect_left_alone(stack, since)
+        _assert_left_alone(stack, since)
     finally:
         beat.cancel()
         await asyncio.gather(beat, return_exceptions=True)
