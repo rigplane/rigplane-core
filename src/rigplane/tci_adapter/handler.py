@@ -61,6 +61,7 @@ from .notifier import (
     profile_cw_mode_target,
     project_state,
     supports_data_mode,
+    supports_drive,
     tx_frequency,
     tx_role_tci,
 )
@@ -299,13 +300,14 @@ class TciAdapterHandler:
     # -- dispatch --------------------------------------------------------
 
     async def _dispatch(self, name: str, args: tuple[str, ...]) -> CommandOutcome:
-        if name not in TIER_AB_COMMANDS:
-            # Tier C or unknown (spec 6.1): ignored without a reply, logged
-            # once per connection with the name only (C0 needs the names).
+        if name not in TIER_AB_COMMANDS or (
+            name in ("drive", "tune_drive") and not supports_drive(self._radio)
+        ):
+            # Unsupported commands (spec 6.1) are logged once without a reply.
             if name not in self._ignored_logged:
                 self._ignored_logged.add(name)
                 logger.info(
-                    "tci %s: ignoring Tier C/unknown command %s", self._owner, name
+                    "tci %s: ignoring unsupported command %s", self._owner, name
                 )
             return CommandOutcome()
         if name in _TRX_SCOPED and not self._trx_ok(args):
@@ -506,6 +508,8 @@ class TciAdapterHandler:
 
     async def _read_drive(self, name: str = "drive") -> CommandOutcome:
         state = await self._state()
+        if state.drive is None:
+            return CommandOutcome()
         return self._reply(f"{name}:0,{state.drive};")
 
     async def _read_rit_enable(self, name: str) -> CommandOutcome:

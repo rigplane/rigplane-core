@@ -1411,10 +1411,8 @@ class RigctldClientRadio:
         # ``"tx"`` here advertises PTT key/un-key only (``get_ptt`` /
         # ``set_ptt``). It deliberately does NOT imply power control:
         # external rigctld exposes no power-state read/set surface, so
-        # ``"power_control"`` is omitted and this backend does not
-        # implement ``PowerControlCapable``. The acquisition profile
-        # mirrors the gap by declaring ``power_on`` UNSUPPORTED rather
-        # than synthesizing a default value (MOR-433).
+        # ``"power_control"`` is omitted. The acquisition profile
+        # declares ``power_on`` UNSUPPORTED (MOR-433).
         #
         # MOR-5718: the hand-listed tags are this backend's command surface.
         # The read-side tags are not listed: they are derived from the
@@ -1447,9 +1445,6 @@ class RigctldClientRadio:
         if level_support is not None:
             if level_support.strength or level_support.power_meter or level_support.swr:
                 caps.add("meters")
-        # MOR-6177: no ``power_control`` -- that tag is the power ON/OFF
-        # button, which an external daemon cannot do. The RF power *level*
-        # still works through ``PowerControlCapable``.
         if self._vfo_supported:
             caps.add("vfo")
         caps |= _declared_read_side_tags(self.provider_acquisition_profile())
@@ -1950,11 +1945,11 @@ class RigctldClientRadio:
         await self._transport.command(f"U NR {1 if on else 0}")
 
     def _require_level(self, field: str, command: str) -> None:
-        """Refuse a level the daemon never listed, before anything is written."""
+        """Refuse an unsupported level before writing to the daemon."""
         support = self._level_support
         if support is None or not getattr(support, field):
             raise CommandError(
-                f"External rigctld does not list the level for {command!r}."
+                f"External rigctld does not support the level for {command!r}."
             )
 
     async def get_s_meter(self, receiver: int = 0) -> int:
@@ -2085,7 +2080,11 @@ class RigctldClientRadio:
         if support is not None:
             self._control_support = support
         if level_support is not None:
-            self._level_support = level_support
+            # Hamlib #2240: reading RFPOWER can leave TX power at minimum.
+            # Restore the setting's read/write support when Hamlib fixes it.
+            self._level_support = replace(
+                level_support, rfpower_get=False, rfpower_set=False
+            )
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:

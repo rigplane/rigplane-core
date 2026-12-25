@@ -16,6 +16,7 @@
     getTxAuxControlFeedback,
     getTxHandlers,
   } from '$lib/runtime/adapters/panel-adapters';
+  import { showsRfPowerSetting } from '$lib/runtime/adapters/radio-view-model-adapter';
   import {
     createContinuousScalar,
     createHBarContinuousScalarPolicy,
@@ -443,18 +444,20 @@
       <button class="modal-close" aria-label={t('common.action.close')} onclick={() => (settingsOpen = false)}>✕</button>
     </div>
     <div class="modal-body" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}>
-      <div class="tx-level-slot" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
-        {#if scalarHandles}
-          {@render scalarHandles.rfPower(levelPresentation(t('core.settings.txLevels.rfPower')))}
-        {:else}
-          <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.rfPower')} binding={rfPowerBinding}
-            renderer="hbar" displayFn={rfPowerLabel} accentColor="var(--v2-accent-red)"
-            issuedStatusPresentation={rfPowerStatus} variant="hardware-illuminated" />
-          {#if !rfPowerBinding.view.editable}
-            <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+      {#if showsRfPowerSetting(runtime.state)}
+        <div class="tx-level-slot" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
+          {#if scalarHandles}
+            {@render scalarHandles.rfPower(levelPresentation(t('core.settings.txLevels.rfPower')))}
+          {:else}
+            <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.rfPower')} binding={rfPowerBinding}
+              renderer="hbar" displayFn={rfPowerLabel} accentColor="var(--v2-accent-red)"
+              issuedStatusPresentation={rfPowerStatus} variant="hardware-illuminated" />
+            {#if !rfPowerBinding.view.editable}
+              <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+            {/if}
           {/if}
-        {/if}
-      </div>
+        </div>
+      {/if}
       <!-- MOR-2658: each level value keeps its own reserved slot (`4ch`
            covers `100%`) so a first reading cannot shift the row. -->
       <div class="tx-level-slot">
