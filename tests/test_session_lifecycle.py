@@ -1693,19 +1693,33 @@ async def test_a_wake_ends_only_the_pause_between_attempts(
 async def test_a_wake_never_shortens_the_wait_after_a_busy_answer(
     monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
 ) -> None:
+    """A Connect press during the busy cooldown does not log in any earlier."""
+    from rigplane.runtime._control_phase import ControlPhaseRuntime
+
     virtual_clock.scope_to(monkeypatch, session_lifecycle)
-    lc, _mech, _events = make_lifecycle()
+    mech = FakeMechanism()
+    lc = CoreRadioSessionLifecycle(mech, max_recovery_attempts=2)
+    logins = 0
+
+    async def _busy_once() -> None:
+        nonlocal logins
+        logins += 1
+        if logins == 1:
+            raise RadioSessionBusyError("busy")
+
+    mech.soft_reconnect_once = _busy_once  # type: ignore[method-assign]
+    cooldown = ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
     async with asyncio.TaskGroup() as tasks:
-        wait = tasks.create_task(lc._busy_cooldown_wait(30.0))
+        recovery = tasks.create_task(lc.soft_reconnect())
         await virtual_clock.elapse(0)
         assert lc.startup_busy_hold_event.is_set()
 
         lc.wake_recovery()
-        await virtual_clock.elapse(29.0)
-        assert not wait.done()
+        await virtual_clock.elapse(cooldown - 1.0)
+        assert logins == 1
 
         await virtual_clock.elapse(1.0)
-        assert wait.result() is None
+        assert logins == 2 and recovery.result() is None
 
 
 async def test_recovery_attempts_the_radio_answers_stay_counted(
