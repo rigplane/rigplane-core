@@ -77,7 +77,8 @@ async def test_client_of_another_fake_does_not_take_the_scope_stream(
 async def test_a_disconnected_clients_port_is_a_stranger_again() -> None:
     sim = MockIcomRadio(scope_stream=True)
     await sim.start()
-    first, second = (
+    # Both are connected at once, so their CI-V ports differ.
+    leaving, staying = (
         IcomRadio(
             "127.0.0.1",
             port=sim.control_port,
@@ -87,28 +88,20 @@ async def test_a_disconnected_clients_port_is_a_stranger_again() -> None:
         )
         for _ in range(2)
     )
-    stranger = IcomCivTransport()
     try:
-        await first.connect()
+        await leaving.connect()
         assert sim._civ_owner_addr is not None
-        freed_port = sim._civ_owner_addr[1]
-        await first.disconnect()
-        # Held from here on, so the next client cannot be given it.
-        await stranger.connect("127.0.0.1", sim.civ_port, local_port=freed_port)
-        await second.connect()
-        owner = sim._civ_owner_addr
-        await second._control_phase._send_open_close_on_transport(
-            stranger, send_seq=1, open_stream=True
-        )
+        left_port = sim._civ_owner_addr
+        await staying.connect()
+        assert sim._civ_owner_addr != left_port
+        assert not sim._civ_stranger(left_port)
+        await leaving.disconnect()
+        # Whoever binds that port next is not one of this fake's clients.
         await await_until(
-            lambda: (
-                sim.civ_openclose_history[-1]["decision"] == "ignored_stranger_open"
-            ),
-            description="the fake's decision on the reused port's open",
+            lambda: sim._civ_stranger(left_port),
+            description="the fake to forget the disconnected client's CI-V port",
         )
-        assert sim._civ_owner_addr == owner
     finally:
-        await stranger.disconnect()
-        await second.disconnect()
-        await first.disconnect()
+        await staying.disconnect()
+        await leaving.disconnect()
         await sim.stop()

@@ -1273,22 +1273,27 @@ class TestScopeReceiverSelector:
 # ------------------------------------------------------------------
 
 
-def _make_poll_due(scheduler, path) -> None:
+def _make_poll_due(scheduler, path) -> bool:
     """Bring the next poll of ``path``'s group forward to now.
 
     The schedule entry stays, so a sweep that keeps postponing it is not
-    hidden. Its deadline must be within the field's 30 s.
+    hidden. Its deadline must be within the field's 30 s. While a read of it
+    is still pending nothing changes and the answer is False: that read's
+    completion would put the old cadence back.
     """
     keys = [
         key for key, paths in scheduler._poll_cadence_groups().items() if path in paths
     ]
     assert keys, f"{path} is not a polled field"
+    if any(path in request.paths for request in scheduler.pending_requests()):
+        return False
     now = time.monotonic()
     for key in keys:
         state = scheduler._cadence_by_key.get(key)
         if state is not None:
             assert state.next_due_monotonic <= now + 30
             scheduler._cadence_by_key[key] = replace(state, next_due_monotonic=now)
+    return True
 
 
 class TestScopeFixedEdgeSlot:
@@ -1443,8 +1448,7 @@ class TestScopeFixedEdgeSlot:
                                     )
                                     == (band.range_index, edge)
                                 ):
-                                    poll_now = False
-                                    _make_poll_due(
+                                    poll_now = not _make_poll_due(
                                         radio._acquisition_scheduler,
                                         FieldPath.scope_control(
                                             "display", "fixed_edge"
