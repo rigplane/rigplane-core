@@ -43,7 +43,9 @@ _STARTUP_DEADLINE_S = 30.0
 _WIRE_DEADLINE_S = 15.0
 
 
-def _stack_for(model: str) -> Callable[[], AsyncIterator[tuple[WebServer, MockIcomRadio]]]:
+def _stack_for(
+    model: str,
+) -> Callable[[], AsyncIterator[tuple[WebServer, MockIcomRadio]]]:
     """The production stack against the simulated radio (MOR-3624's shape)."""
     profile = resolve_radio_profile(model=model)
 
@@ -96,18 +98,14 @@ async def _wait_for_server(web: WebServer) -> None:
         await asyncio.sleep(0.1)
 
 
-async def _wait_for_frame(
-    sim: MockIcomRadio, expected: bytes, *, since: int
-) -> None:
+async def _wait_for_frame(sim: MockIcomRadio, expected: bytes, *, since: int) -> None:
     """Fail loudly unless the exact frame arrives within the bound."""
     deadline = time.monotonic() + _WIRE_DEADLINE_S
     while True:
         if expected in [bytes(raw) for raw in sim.civ_frames_received[since:]]:
             return
         if time.monotonic() >= deadline:
-            raise AssertionError(
-                f"timed out waiting for wire frame {expected.hex()!r}"
-            )
+            raise AssertionError(f"timed out waiting for wire frame {expected.hex()!r}")
         await asyncio.sleep(0.05)
 
 
