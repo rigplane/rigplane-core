@@ -790,6 +790,7 @@
   "core.tooltips.desktop.cwSettings": "Shows more CW settings, such as delay and paddle.",
   "core.tooltips.desktop.ptt": "Switches the radio to transmit.",
   "core.tooltips.desktop.pttHold": "Transmits while held; release to receive.",
+  "core.tooltips.desktop.pttHoldLatch": "Transmits while held; double-tap to stay on transmit.",
   "core.tooltips.desktop.unkey": "Stops transmitting at once.",
   "core.tooltips.desktop.atuTune": "Matches the antenna; the radio transmits briefly.",
   "core.tooltips.desktop.compressor": "Makes your voice punchier on the air.",

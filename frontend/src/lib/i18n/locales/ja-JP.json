@@ -801,6 +801,7 @@
   "core.tooltips.desktop.cwSettings": "遅延やパドルなどの CW 設定を表示します。",
   "core.tooltips.desktop.ptt": "無線機を送信に切り替えます。",
   "core.tooltips.desktop.pttHold": "押している間だけ送信し、離すと受信に戻ります。",
+  "core.tooltips.desktop.pttHoldLatch": "押している間送信します。2回続けて押すと送信を保持します。",
   "core.tooltips.desktop.unkey": "送信をただちに止めます。",
   "core.tooltips.desktop.atuTune": "アンテナの整合を取ります。短時間送信します。",
   "core.tooltips.desktop.compressor": "音声を圧縮して相手に聞き取りやすくします。",

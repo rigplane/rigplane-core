@@ -228,6 +228,12 @@
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
   let latched = $derived(txState.fresh && txState.intent === 'latched');
+  // MOR-6159: the key promises what the gesture really does — a double
+  // tap latches unless the PTT style is momentary, so the latch-capable
+  // style names the lock and the momentary style keeps the hold text.
+  let pttTooltip = $derived(
+    latched ? 'unkey' : runtime.pttStyle === 'momentary' ? 'pttHold' : 'pttHoldLatch',
+  );
   // MOR-6189: an owed release (`releasing`) no longer marks the key
   // disabled — the server admits the next key there, so the button never
   // claims otherwise; the UNKEYING… label below stays as the owed-release
@@ -324,7 +330,7 @@
     <!-- Unkey is never gated: the latched gesture releases the TX lock. -->
     <button
       class="ptt-button"
-      title={controlTooltip(latched ? 'unkey' : 'pttHold')}
+      title={controlTooltip(pttTooltip)}
       {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
       {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
       class:ptt-held={owned && !latched}

@@ -790,6 +790,7 @@
   "core.tooltips.desktop.cwSettings": "Показывает другие настройки CW: задержку, манипулятор.",
   "core.tooltips.desktop.ptt": "Переключает радио на передачу.",
   "core.tooltips.desktop.pttHold": "Передаёт, пока держите; отпустите — приём.",
+  "core.tooltips.desktop.pttHoldLatch": "Передаёт, пока держите; двойное нажатие оставляет передачу включённой.",
   "core.tooltips.desktop.unkey": "Сразу прекращает передачу.",
   "core.tooltips.desktop.atuTune": "Подстраивает антенну тюнером; радио коротко передаёт.",
   "core.tooltips.desktop.compressor": "Уплотняет голос, чтобы вас лучше слышали.",
