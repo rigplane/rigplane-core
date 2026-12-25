@@ -8,6 +8,7 @@ import pytest
 from rigplane.core.state_store import StateStore
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.managed_tx_authority import ShutdownResult
+from rigplane.runtime.managed_tx_effect_lane import ReleaseLinkTiming
 from rigplane.runtime.radio import CoreRadio, RadioConnectionState
 from rigplane.runtime._civ_rx import CivRuntime
 from rigplane.runtime.managed_tx_state import (
@@ -16,6 +17,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
+from rigplane.testing.timing import VirtualClock
 
 
 class RecordingActuator:
@@ -343,3 +345,41 @@ async def test_shutdown_is_ordered_joinable_and_retires_once(tmp_path) -> None:
     ]
     assert retired == [1]
     assert store._provider_generation_subscribers == []
+
+
+class LostLinkActuator(RecordingActuator):
+    """A backend whose link is down and stays down."""
+
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+    release_link_up = False
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.tries = 0
+
+    async def reopen_release_link(self) -> None:
+        self.tries += 1
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("owed", [False, True])
+async def test_only_an_owed_release_reopens_a_lost_link(
+    virtual_clock: VirtualClock, tmp_path, owed: bool
+) -> None:
+    """MOR-6465: ten retry periods with the link down, on the virtual clock."""
+    actuator = LostLinkActuator()
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    if owed:
+        await composition.authority.submit_force_off()
+    assert composition.release_required is owed
+    restoring = asyncio.create_task(composition._restore_release_link())
+    try:
+        await virtual_clock.elapse(2.5)
+        assert not restoring.done()
+        assert actuator.tries >= 10 if owed else actuator.tries == 0
+    finally:
+        restoring.cancel()
+        await asyncio.gather(restoring, return_exceptions=True)
+        terminated = asyncio.Event()
+        terminated.set()
+        await composition.shutdown(terminated)

@@ -20,7 +20,8 @@ from unittest.mock import patch
 import pytest
 
 from rigplane.radio import IcomRadio
-from rigplane.runtime import _control_phase, radio_reconnect, session_lifecycle
+from rigplane.runtime import _control_phase, radio_reconnect, reconnect_pause
+from rigplane.runtime import session_lifecycle
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.types import AudioCodec
 from rigplane.testing.timing import VirtualClock, await_until
@@ -182,6 +183,8 @@ async def test_reboot_mid_session_client_reconnects_with_new_token(
                 clock.scope_to(monkeypatch, module)
                 monkeypatch.setattr(module, "time", time)
                 monkeypatch.setattr(module.asyncio, "sleep", sleep)
+            # The busy cooldown is slept in ReconnectPause (MOR-6465).
+            monkeypatch.setattr(reconnect_pause, "asyncio", session_lifecycle.asyncio)
 
             def reconnected(seen: list[RadioConnectionState]) -> bool:
                 return (
@@ -259,6 +262,8 @@ async def test_recovery_without_auto_reconnect_gives_up_on_a_busy_radio(
                 clock.scope_to(monkeypatch, module)
                 monkeypatch.setattr(module, "time", time)
                 monkeypatch.setattr(module.asyncio, "sleep", paced_sleep)
+            # The busy cooldown is slept in ReconnectPause (MOR-6465).
+            monkeypatch.setattr(reconnect_pause, "asyncio", session_lifecycle.asyncio)
 
             sim.reboot(at=0.1, down_for=0.0, busy_for=1000.0)
 
