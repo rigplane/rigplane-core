@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR
-from rigplane.core import transport
+from rigplane.core import civ, transport
 from rigplane.core.exceptions import DiscoveryTimeout, RigplaneError
 from rigplane.core.types import PacketType
 from rigplane.profiles import resolve_radio_profile
@@ -333,8 +333,11 @@ async def running_radio(
     radio_model: str,
 ) -> AsyncIterator[_RunningRadio]:
     assert asyncio.get_running_loop().time is virtual_clock
+    # ``civ`` stamps each pending CI-V waiter and ``_civ_rx`` expires them, so
+    # both must read the same clock (MOR-6648).
     for module in (
         _civ_rx,
+        civ,
         _control_phase,
         _dual_rx_runtime,
         radio_module,
@@ -1431,8 +1434,11 @@ async def tx_station(
     wire_log: _WireLog,
 ) -> AsyncIterator[_TxStation]:
     assert asyncio.get_running_loop().time is virtual_clock
+    # ``civ`` stamps each pending CI-V waiter and ``_civ_rx`` expires them, so
+    # both must read the same clock (MOR-6648).
     for module in (
         _civ_rx,
+        civ,
         _control_phase,
         _dual_rx_runtime,
         radio_module,
