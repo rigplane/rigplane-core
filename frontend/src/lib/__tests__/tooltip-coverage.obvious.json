@@ -23,6 +23,10 @@
     "button {m}": {
       "count": 1,
       "reason": "Operating mode key: the visible label names the mode"
+    },
+    "div aria-label={t('core.mobile.closeStepPicker')}": {
+      "count": 2,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
     }
   },
   "../../components-v2/layout/RadioLayout.svelte": {

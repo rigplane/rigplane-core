@@ -1,10 +1,4 @@
 {
-  "../../components-v2/layout/MobileRadioLayout.svelte": {
-    "Unkey transmitter": {
-      "count": 2,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components-v2/panels/lcd/AmberMemoryStrip.svelte": {
     "MHz": {
       "count": 1,
