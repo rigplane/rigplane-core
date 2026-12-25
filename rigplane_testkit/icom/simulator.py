@@ -1044,7 +1044,9 @@ class MockIcomRadio(AudioPortMixin):
         # that logged in, and the strangers already logged. See
         # ``_civ_stranger``.
         self._logged_in: set[tuple[tuple[str, int], int]] = set()
-        self._declared_civ_addrs: set[tuple[str, int]] = set()
+        self._declared_civ_addrs: dict[
+            tuple[tuple[str, int], int], set[tuple[str, int]]
+        ] = {}
         self._civ_strangers: set[tuple[str, int]] = set()
         # The reboot fence also ignores CI-V-port pings; the drop_session fence
         # does not (recorded: the CI-V port keeps answering pings after a drop).
@@ -2097,7 +2099,7 @@ class MockIcomRadio(AudioPortMixin):
             )
             reply = self._conninfo_status(addr, sender_id)
             if (addr, sender_id) in self._logged_in and _status_accepted(reply):
-                self._declared_civ_addrs.add(
+                self._declared_civ_addrs.setdefault((addr, sender_id), set()).add(
                     (addr[0], struct.unpack_from(">I", data, 0x7C)[0])
                 )
             if own_conninfo and declared_port is not None and _status_accepted(reply):
@@ -2137,6 +2139,7 @@ class MockIcomRadio(AudioPortMixin):
         if n == _HEADER_SIZE and ptype == _PT_DISCONNECT:
             self._discovered_control_ids.discard(sender_id)
             self._logged_in.discard((addr, sender_id))
+            self._declared_civ_addrs.pop((addr, sender_id), None)
             if self.single_owner and self._owner == (addr, sender_id):
                 self._release_session("disconnect")
                 self._retire_token()
@@ -2200,7 +2203,7 @@ class MockIcomRadio(AudioPortMixin):
         declared an address, every open is served: tests that speak CI-V
         over a bare socket never log in.
         """
-        declared = self._declared_civ_addrs
+        declared = set().union(*self._declared_civ_addrs.values())
         if not declared or addr in declared or (addr[0], 0) in declared:
             return False
         if addr not in self._civ_strangers:
