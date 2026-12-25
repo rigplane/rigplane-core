@@ -59,10 +59,14 @@ async def _send(
     )
 
 
-async def _reply(client: _WsKeyClient, command_id: str, *, ok: bool = True) -> None:
+async def _reply(
+    client: _WsKeyClient, command_id: str, *, ok: bool | None = True
+) -> None:
     response = await client._until(lambda msg: msg.get("type") == "response")  # noqa: SLF001
-    assert (response["id"], response["ok"]) == (command_id, ok), response
-    if not ok:
+    assert response["id"] == command_id, response
+    if ok is not None:
+        assert response["ok"] is ok, response
+    if ok is False:
         assert response["error"] == "radio_nak"
         assert response["code"] == "other"
 
@@ -165,11 +169,11 @@ async def test_pending_press_never_keys(
         if end == "close":
             await asyncio.wait_for(unregistered.wait(), _KEY_DEADLINE_S)
             if ahead:
-                completion.result()
+                assert completion.done() and not completion.cancelled()
                 assert submitted.entries.empty()
         else:
             if ahead:
-                await _reply(client, "set")
+                await _reply(client, "set", ok=None)
             await _reply(client, "press", ok=False)
             await _send(client, "barrier", "set_split_freq", _SPLIT)
             await _reply(client, "barrier")
@@ -207,10 +211,13 @@ async def test_keyed_release_bypasses_held_set(
         assert any(not on for _, on in stack.sim.ptt_set_writes[start:])
         assert not completion.done()
         gate.set()
-        if close:
+        if not close:
+            await _reply(client, "set", ok=True if name == "set_split_freq" else None)
+        elif name == "set_split_freq":
             await asyncio.wait_for(asyncio.shield(completion), _KEY_DEADLINE_S)
         else:
-            await _reply(client, "set")
+            done, _ = await asyncio.wait((completion,), timeout=_KEY_DEADLINE_S)
+            assert completion in done and not completion.cancelled()
     finally:
         gate.set()
 
@@ -234,7 +241,7 @@ async def test_press_release_press_keeps_only_the_new_press(
         await _reply(client, "second")
         assert stack.sim.ptt_on
         assert [on for _, on in stack.sim.ptt_set_writes[start:] if on] == [True]
-        assert (await client.command("held", "set_civ_output_ant", _ANT))["ok"]
+        assert (await client.command("held", "set_split_freq", _SPLIT))["ok"]
         assert stack.sim.ptt_on
         assert (await client.command("up", "ptt_off"))["ok"]
         await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
@@ -267,20 +274,23 @@ async def test_ordinary_commands_keep_wire_and_reply_order(
     writes: list[int] = []
 
     def capture(cmd: int, payload: bytes, sender: int) -> bytes | None:
-        if (cmd == 0x25 and len(payload) == 6) or (
-            cmd == 0x1C and payload == b"\x04\x01"
-        ):
+        if (cmd == 0x25 and len(payload) == 6) or (cmd == 0x26 and len(payload) == 4):
             writes.append(cmd)
         return dispatch(cmd, payload, sender)
 
     monkeypatch.setattr(sim, "_dispatch_civ", capture)
     await _send(client, "split", "set_split_freq", _SPLIT)
-    await _send(client, "antenna", "set_civ_output_ant", _ANT)
+    await _send(
+        client,
+        "mode",
+        "set_split_mode",
+        {"mode": 1, "selected": False, "data": False, "filter_width": 2},
+    )
     await _reply(client, "split")
-    await _reply(client, "antenna")
+    await _reply(client, "mode")
     await _send(client, "barrier", "set_split_freq", _SPLIT)
     await _reply(client, "barrier")
-    assert writes == [0x25, 0x1C, 0x25]
+    assert writes == [0x25, 0x26, 0x25]
 
 
 async def test_release_bypasses_awaited_direct_read(

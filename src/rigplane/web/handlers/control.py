@@ -846,6 +846,8 @@ class ControlHandler:
             decisions; defaults to ``time.monotonic``.
     """
 
+    _closing: bool = False
+
     # Each name's client metadata (params, state path, effect class) lives
     # in ``command_metadata.py``; an unclassified name is published as
     # ``forbidden`` (``contracts/command-vocabulary.json``).
@@ -1084,7 +1086,6 @@ class ControlHandler:
         self._last_ptt_on = False
         # The FIFO stamps a press with the release most recently read.
         self._ptt_release: asyncio.Task[ManagedTxSubmission] | None = None
-        self._closing = False
         self._managed_tx_authority = managed_tx_authority
         self._subscribed_streams: set[str] = set()
         self._event_queue: BoundedQueue[dict[str, Any]] = BoundedQueue(
@@ -1186,10 +1187,10 @@ class ControlHandler:
                         exc_info=True,
                     )
 
-        event_task = asyncio.create_task(self._event_sender_loop())
         receive_task = asyncio.create_task(
             self._receive_commands(commands, close_ingress)
         )
+        event_task = asyncio.create_task(self._event_sender_loop())
         command_task = asyncio.create_task(self._run_commands(commands))
         drain = False
         try:
@@ -1200,9 +1201,9 @@ class ControlHandler:
             done, _ = await asyncio.wait(
                 (receive_task, command_task), return_when=asyncio.FIRST_COMPLETED
             )
-            drain = True
             for task in done:
                 task.result()
+            drain = True
         except EOFError:
             pass
         finally:
@@ -1236,14 +1237,16 @@ class ControlHandler:
                         )
                 except Exception as exc:
                     unregister_error = exc
-                if disconnect_task is not None:
-                    try:
-                        await asyncio.shield(disconnect_task)
-                    except Exception:
-                        logger.warning(
-                            "control: managed PTT owner disconnect failed",
-                            exc_info=True,
-                        )
+            # Keep the release shielded, but never enter a new wait from the
+            # gather's finally if cancellation interrupted that gather.
+            if disconnect_task is not None:
+                try:
+                    await asyncio.shield(disconnect_task)
+                except Exception:
+                    logger.warning(
+                        "control: managed PTT owner disconnect failed",
+                        exc_info=True,
+                    )
             if drain and unregister_error is not None:
                 raise unregister_error
             if not event_task.cancelled() and (exc := event_task.exception()) is not None:
@@ -1419,7 +1422,9 @@ class ControlHandler:
             logger.debug("control: invalid JSON: %s", exc)
             return
 
-        if commands is None:
+        if commands is None or msg.get("type") in ("subscribe", "unsubscribe"):
+            # Apply subscriptions on receipt so the sender can pick up the
+            # baseline even while the command worker is busy.
             await self._handle_message(msg)
             return
 
@@ -1866,25 +1871,6 @@ class ControlHandler:
             await self._send_unknown_command(cmd_id, name)
             return
 
-        if self._radio is None:
-            await self._send_direct(
-                encode_json(
-                    {
-                        "type": "response",
-                        "id": cmd_id,
-                        "ok": False,
-                        "error": "no_radio",
-                        "message": "no radio connected",
-                        **(
-                            {"code": ManagedTxRefusalReason.OTHER}
-                            if name in self._MANAGED_PTT_COMMANDS
-                            else {}
-                        ),
-                    }
-                ),
-            )
-            return
-
         # MOR-6205: memory commands let the next FIFO command run once
         # queued. PTT release also replies in the background, after the
         # reader has synchronously registered it with the authority.
@@ -1898,10 +1884,20 @@ class ControlHandler:
         ):
             queued = None if early_release else asyncio.Event()
             authority = self._managed_tx_authority
-            if early_release and authority is not None and not self._read_only:
+            if (
+                early_release
+                and self._radio is not None
+                and authority is not None
+                and not self._read_only
+            ):
                 # Install the authority's same-owner cancellation before the
                 # reader yields, even if the poller can run on its next turn.
-                ptt_release = authority.start_ptt_submission(False, self._tx_owner)
+                if isinstance(authority, ManagedTxAuthority):
+                    ptt_release = authority.start_ptt_release(self._tx_owner)
+                else:
+                    ptt_release = asyncio.create_task(
+                        authority.submit_ptt(False, self._tx_owner)
+                    )
                 self._ptt_release = ptt_release
                 self._last_ptt_on = False
             task = asyncio.create_task(
@@ -1940,6 +1936,24 @@ class ControlHandler:
         ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
     ) -> None:
         if self._closing:
+            return
+        if self._radio is None:
+            await self._send_direct(
+                encode_json(
+                    {
+                        "type": "response",
+                        "id": cmd_id,
+                        "ok": False,
+                        "error": "no_radio",
+                        "message": "no radio connected",
+                        **(
+                            {"code": ManagedTxRefusalReason.OTHER}
+                            if name in self._MANAGED_PTT_COMMANDS
+                            else {}
+                        ),
+                    }
+                ),
+            )
             return
         try:
             result = await self._enqueue_command(
