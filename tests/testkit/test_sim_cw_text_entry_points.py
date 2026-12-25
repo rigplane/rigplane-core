@@ -129,7 +129,9 @@ async def _ws_send_text(writer: asyncio.StreamWriter, text: str) -> None:
     await writer.drain()
 
 
-async def _ws_command(port: int, name: str, params: dict) -> dict:
+async def _ws_command(
+    port: int, name: str, params: dict, frame_timeout: float | None = 2.0
+) -> dict:
     reader, writer = await _ws_connect("127.0.0.1", port, "/api/v1/ws")
     try:
         await _ws_send_text(
@@ -137,7 +139,7 @@ async def _ws_command(port: int, name: str, params: dict) -> dict:
             json.dumps({"type": "cmd", "id": "cw-1", "name": name, "params": params}),
         )
         for _ in range(50):
-            _op, payload = await _ws_recv_frame(reader)
+            _op, payload = await _ws_recv_frame(reader, timeout=frame_timeout)
             message = json.loads(payload.decode("utf-8"))
             if message.get("type") == "response" and message.get("id") == "cw-1":
                 return message
@@ -161,13 +163,15 @@ async def _cli(device: str, *argv: str, model: tuple[str, ...] = ()) -> int:
 async def _plays(model: object, expected: tuple) -> None:
     """The keyer plays the simulator records, once it has read them all.
 
-    A ``KY`` write gets no reply, so the user's answer can come first.
+    A ``KY`` write gets no reply, so the user's answer can come first. The
+    settle then lets a write that must not follow arrive before the comparison.
     """
     await await_until(
         lambda: len(model.keyer_play_requests) >= len(expected),  # type: ignore[attr-defined]
         timeout=10,
         description="the simulator recorded the keyer plays",
     )
+    await _settle()
     assert model.keyer_play_requests == expected  # type: ignore[attr-defined]
 
 
@@ -611,7 +615,9 @@ async def _ws_send_outcome(port: int, text: str) -> dict | None:
     """A WebSocket ``send_cw_text``; ``None`` when no response ever comes."""
     try:
         return await asyncio.wait_for(
-            _ws_command(port, "send_cw_text", {"text": text}), 10
+            # No per-frame limit: the test decides how long the send stays parked.
+            _ws_command(port, "send_cw_text", {"text": text}, frame_timeout=None),
+            10,
         )
     except (TimeoutError, asyncio.IncompleteReadError, ConnectionError, AssertionError):
         return None

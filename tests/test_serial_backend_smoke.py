@@ -262,8 +262,9 @@ async def _ws_send_text(writer: asyncio.StreamWriter, text: str) -> None:
 
 async def _ws_recv_frame(
     reader: asyncio.StreamReader,
+    timeout: float | None = 2.0,
 ) -> tuple[int, bytes]:
-    header = await asyncio.wait_for(reader.readexactly(2), timeout=2.0)
+    header = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
     op = header[0] & 0x0F
     payload_len = header[1] & 0x7F
     if payload_len == 126:
