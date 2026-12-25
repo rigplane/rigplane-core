@@ -3062,17 +3062,12 @@ async def _run_with_startup_output(
         backstop = _ShutdownBackstop(shutdown_task, _first_signal_shutdown_bound_s())
 
     def mark_clean_exit() -> None:
-        if candidate_composition is None:
-            return
-        record = rigctld_exit_record or lock
-        if record is not None and (
-            candidate_composition.startup_settled
-            or (
-                rigctld_exit_record is not None
-                and candidate_composition.shutdown_settled_startup
-            )
+        if (
+            lock is not None
+            and candidate_composition is not None
+            and candidate_composition.startup_settled
         ):
-            record.mark_clean_exit()
+            lock.mark_clean_exit()
 
     session = (
         radio
@@ -3279,7 +3274,19 @@ async def _run_with_startup_output(
     finally:
         try:
             if isinstance(session, _ManagedTxRadioSession):
-                await session.shutdown()
+                drained = await session.shutdown()
+                # A failed rigctld connect skips the session exit callback.
+                if (
+                    drained
+                    and rigctld_exit_record is not None
+                    and candidate_composition is not None
+                    and (
+                        candidate_composition.startup_settled
+                        or candidate_composition.shutdown_settled_startup
+                        or not rigctld_exit_record.previous_exit_unclean
+                    )
+                ):
+                    rigctld_exit_record.mark_clean_exit()
         finally:
             if rigctld_exit_record is not None:
                 rigctld_exit_record.close()

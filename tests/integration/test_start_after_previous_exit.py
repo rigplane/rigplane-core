@@ -61,7 +61,7 @@ class _Station(Generic[_Simulator]):
         self.port = 0
         self.child: asyncio.subprocess.Process | None = None
 
-    async def start(self) -> None:
+    async def spawn(self) -> asyncio.subprocess.Process:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -83,10 +83,14 @@ class _Station(Generic[_Simulator]):
                 stderr=log,
                 env=env,
             )
+        return self.child
+
+    async def start(self) -> None:
+        child = await self.spawn()
         end = asyncio.get_running_loop().time() + _START_BUDGET_S
         # The provider is published after the start decided about a keyed radio.
         while not await self._managed_tx_available():
-            assert self.child.returncode is None, self.log()
+            assert child.returncode is None, self.log()
             assert asyncio.get_running_loop().time() < end, self.log()
             await asyncio.sleep(0.1)
 
@@ -268,6 +272,43 @@ async def test_rigctld_start_releases_tx_left_by_a_crash(
     await station.start()
     await await_until(lambda: not station.ptt_on(), timeout=15)
     assert station.offs() > before
+
+
+@pytest.mark.parametrize("previous_exit", ["absent", "clean", "crash"])
+async def test_rigctld_start_without_a_ptt_read_preserves_the_previous_verdict(
+    rigctld_station: _Station[FakeRigctldServer], previous_exit: str
+) -> None:
+    station = rigctld_station
+    if previous_exit != "absent":
+        await station.start()
+        if previous_exit == "crash":
+            await station.key()
+            await station.kill()
+            assert station.ptt_on(), station.log()
+        else:
+            await station.quit()
+    if previous_exit != "crash":
+        station.sim.state.ptt = 1
+    before = station.offs()
+    first_command = len(station.sim.commands_seen)
+    # Drop the startup connection at the VFO probe, before the PTT read.
+    station.sim.behavior.disconnect_commands.add("v")
+    try:
+        child = await station.spawn()
+        assert await asyncio.wait_for(child.wait(), _EXIT_BUDGET_S) == 1, station.log()
+    finally:
+        station.sim.behavior.disconnect_commands.remove("v")
+    commands = station.sim.commands_seen[first_command:]
+    assert "v" in commands and "t" not in commands, station.log()
+    assert station.offs() == before, station.log()
+
+    await station.start()
+    if previous_exit == "crash":
+        await await_until(lambda: not station.ptt_on(), timeout=15)
+        assert station.offs() > before, station.log()
+    else:
+        assert station.ptt_on(), station.log()
+        assert station.offs() == before, station.log()
 
 
 async def test_rigctld_start_releases_tx_left_by_an_unconfirmed_quit(

@@ -219,9 +219,10 @@ def _exchange_hint(handle: BinaryIO, hint: str) -> bool | None:
         handle.seek(0)
         # A PID is decimal and fits well within this bound.
         previous = handle.read(32)
+        # Empty first so a failed write cannot leave the previous clean hint.
+        handle.truncate(0)
         handle.seek(0)
         handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
-        handle.truncate()
         handle.flush()
         os.fsync(handle.fileno())
     except OSError as exc:
