@@ -133,7 +133,7 @@
       {/if}
       <div class="ws-notice-actions">
         {#if notice.kind === 'forward-read-only'}
-          <UiButton testid="workspace-override-reset" title={t('core.settings.workspace.resetHint')} onclick={handleReset}>
+          <UiButton testid="workspace-override-reset" title={t('core.settings.workspace.overrideHint')} onclick={handleReset}>
             {#snippet children()}{t('core.settings.workspace.overrideButton')}{/snippet}
           </UiButton>
         {/if}

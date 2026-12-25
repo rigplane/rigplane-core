@@ -278,6 +278,7 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
       'core.settings.workspace.themeLabel', 'core.settings.workspace.resetButton',
       'core.settings.workspace.resetHint', 'core.settings.workspace.undoButton',
       'core.settings.workspace.dismissButton', 'core.settings.workspace.overrideButton',
+      'core.settings.workspace.overrideHint',
       'core.settings.workspace.noticeForwardReadOnly', 'core.settings.workspace.noticeRepaired',
       'core.settings.workspace.noticeReset', 'core.settings.workspace.noticeVersionDiscarded',
       'core.settings.workspace.noticePersistFailed',
