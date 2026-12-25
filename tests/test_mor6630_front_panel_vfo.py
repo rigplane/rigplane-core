@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
-from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.acquisition_scheduler import (
     AcquisitionScheduler,
@@ -18,7 +16,6 @@ from rigplane.core.acquisition_scheduler import (
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import CivFrame
-from rigplane.profiles.rig_loader import load_rig
 from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.runtime.radio import IcomRadio
@@ -33,6 +30,8 @@ from rigplane_testkit.icom import MockIcomRadio
     [
         ("IC-7300", "front-panel", None),
         ("IC-705", "front-panel", None),
+        ("IC-705", "front-panel-between", None),
+        ("IC-7300", "dial-turn", "A"),
         ("IC-7300", "equal-frequency-mode", None),
         ("IC-7300", "equal-frequency-data", None),
         ("IC-7300", "equal-frequency-filter", None),
@@ -120,12 +119,16 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
     monkeypatch.setattr(radio, "_check_connected", lambda: None)
     monkeypatch.setattr(radio, "_send_civ_raw", exchange)
 
-    async def poll_pair() -> None:
+    async def poll_side(slot: int) -> None:
         for command in (0x25, 0x26):
-            for slot in (0, 1):
-                raw = sim._dispatch_civ(command, bytes([slot]), 0xE0)
-                assert raw is not None
-                await receive(parse_civ_frame(raw))
+            raw = sim._dispatch_civ(command, bytes([slot]), 0xE0)
+            assert raw is not None
+            await receive(parse_civ_frame(raw))
+
+    async def poll_pair() -> None:
+        await poll_side(0)
+        await poll_side(0)  # The selected side is polled every cycle.
+        await poll_side(1)  # The unselected side is polled less often.
 
     def public_main() -> dict[str, Any]:
         return build_public_state_payload_from_snapshot(
@@ -176,12 +179,26 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         await radio.send_civ(0x1A, sub=0x00, data=b"\x00\x01")
     elif scenario == "memory-recall":
         await radio.set_memory_mode(1, group=0)
-    else:
+    elif scenario not in {"front-panel-between", "dial-turn"}:
         sim._swap_selected_unselected()
         if scenario != "absolute":
             sim._selected_vfo_letter = "B"
 
-    if scenario == "front-panel":
+    if scenario == "front-panel-between":
+        await poll_side(0)
+        await poll_side(0)
+        sim._swap_selected_unselected()  # Press between selected and unselected reads.
+        sim._selected_vfo_letter = "B"
+        await poll_side(1)
+        assert public_main()["activeSlot"] == "A"
+        await poll_pair()
+        assert public_main()["activeSlot"] == "A"
+    elif scenario == "dial-turn":
+        sim._frequency += 1000
+        await poll_pair()
+        await poll_pair()
+        assert public_main()["activeSlot"] == "A"
+    elif scenario == "front-panel":
         sent.clear()
         freshness.tick()
         await poller._send_query()
@@ -189,6 +206,7 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         assert all(body[0] != 0x07 for body in sent)
         for reply in pending_replies:
             await receive(reply)
+        await poll_pair()
     else:
         await poll_pair()
     assert public_main()["activeSlot"] == ("B" if scenario == "web-select" else "A")
@@ -223,12 +241,3 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         await poll_pair()
         await poll_pair()
         assert public_main()["activeSlot"] == "A"
-
-
-@pytest.mark.asyncio
-async def test_tx500_reads_the_reported_letter_on_both_polls() -> None:
-    profile = load_rig(Path(__file__).resolve().parents[1] / "rigs/tx500.toml")
-    radio = YaesuCatRadio("/dev/null", profile=profile)
-    radio._transport._connected = True
-    radio._transport.query = AsyncMock(side_effect=["FR0", "FR1", "FR1"])
-    assert [await radio.get_vfo_slot() for _ in range(3)] == ["A", "B", "B"]

@@ -278,7 +278,7 @@ class _RelativeVfoRetention:
     expires_at: float | None = None
     poll: dict[FieldPath, Observation] = dataclass_field(default_factory=dict)
     pair: tuple[tuple[object, ...], ...] | None = None
-    swap_seen: bool = False
+    candidate: tuple[tuple[object, ...], ...] | None = None
 
 
 class FreshnessClock:
@@ -663,7 +663,7 @@ class StateStore:
         if retention is not None:
             retention.poll.clear()
             retention.pair = None
-            retention.swap_seen = False
+            retention.candidate = None
 
     def seed_relative_vfo_poll(self) -> None:
         """Use the complete readback of an acknowledged A/B select as reference."""
@@ -691,30 +691,33 @@ class StateStore:
         ):
             self.reset_relative_vfo_poll()
             return False
-        poll = retention.poll
-        for item in observations:
-            # A second answer for a leaf ends an incomplete sample.
-            if item.path in poll or (
-                poll
-                and item.timestamp_monotonic - next(iter(poll.values())).timestamp_monotonic
-                > retention.coherence_window
-            ):
-                poll.clear()
-                retention.swap_seen = False
-            poll[item.path] = item
-        if poll.keys() != retention.paths:
+        # Repeated selected answers replace older ones without ending the sample.
+        retention.poll.update((item.path, item) for item in observations)
+        newest = max(item.timestamp_monotonic for item in observations)
+        poll = {
+            path: item for path, item in retention.poll.items()
+            if newest - item.timestamp_monotonic <= retention.coherence_window
+        }
+        retention.poll = poll
+        # The unselected mode batch follows its frequency and closes the slow read.
+        if poll.keys() != retention.paths or not any(
+            item.path.slot is VfoSlot.UNSELECTED and item.path.name == "mode"
+            for item in observations
+        ):
             return False
         pair = _relative_vfo_pair({path: item.value for path, item in poll.items()})
         poll.clear()
         previous = retention.pair
-        if previous is not None and pair != previous and pair == previous[::-1]:
-            if retention.swap_seen:
-                self.reset_relative_vfo_poll()
-                return True
-            retention.swap_seen = True
+        if pair == previous:
+            retention.candidate = None
+        elif pair != retention.candidate:
+            retention.candidate = pair
+        elif previous is not None and pair == previous[::-1] and pair != previous:
+            self.reset_relative_vfo_poll()
+            return True
         else:
             retention.pair = pair
-            retention.swap_seen = False
+            retention.candidate = None
         return False
 
     def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
