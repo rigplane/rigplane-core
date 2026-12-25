@@ -457,7 +457,8 @@ async def _playout_cap_preroll(fake: LanAudioFake, *, stereo: bool = False) -> N
 
 # MOR-5687: a slow source is recognised as paced and leaves the cap. The MOR-5193 scenarios below need the
 # delay to sit at the cap while blocks arrive late, which can still happen for a slow source the detector does
-# not recognise (very noisy arrivals), so they run with recognition switched off. Assertions are unchanged.
+# not recognise (very noisy arrivals), so they run with recognition switched off. MOR-6520 moves the lateness
+# that all recent packets share from the delay to the media clock, so the delay itself reads below the cap.
 _slow_source_unrecognised = mock.patch.multiple(
     lan_stream, _RX_CADENCE_MIN_RISE=float("inf"), _RX_CADENCE_MIN_SLOPE=float("inf")
 )
@@ -502,7 +503,7 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
         # including the last two seconds that run at the delay cap.
         assert delivered == [index for index in range(2 * blocks) if index != 200]
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert 400 < stats["playout_delay_ms"] <= 595
         assert stats["underrun_count"] > 1
         assert stats["stale_packets_dropped"] == 1  # the late resend of #200
     finally:
@@ -631,7 +632,7 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
         newest_arrival = (blocks - 1) * 0.022
         assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert 400 < stats["playout_delay_ms"] <= 595
         # Ingress really stops: only concealment follows the last real frame
         # and stays within the budget, the heartbeat does not move, and the
         # RX liveness timeout passes.
@@ -742,7 +743,7 @@ async def test_playout_recovers_after_concealment_budget_is_exhausted(
             if block == first_survivor:
                 assert fake.stream._playout_timer is None
                 stats = fake.stream.get_audio_stats()
-                assert stats["playout_delay_ms"] == pytest.approx(595)
+                assert 400 < stats["playout_delay_ms"] <= 595
                 assert bus.last_rx_frame_monotonic == pytest.approx(
                     (loss_start - 1) * 0.022
                 )

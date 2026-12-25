@@ -83,6 +83,9 @@ async def _force_off(composition: ManagedTxComposition) -> None:
 async def _run_route(
     composition: ManagedTxComposition, route: str, identity: object
 ) -> None:
+    if route in ("shutdown", "transport_unavailable"):
+        # Our CW is on the air: these two release nothing else (MOR-6200).
+        await composition.local_tx_work_runner.run(AsyncMock())
     if route == "force_off":
         await _force_off(composition)
     elif route == "shutdown":

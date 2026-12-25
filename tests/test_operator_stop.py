@@ -298,7 +298,7 @@ async def test_try_again_logs_in_once_the_radio_is_free() -> None:
 @pytest.mark.timeout(30)
 async def test_try_again_after_a_startup_hold_runs_the_owed_startup_fetches() -> None:
     """The one-time fetches ran against the held radio; the late login owes them."""
-    radio = MagicMock()
+    radio = MagicMock(spec=IcomRadio)
     radio.connected = False
     radio.radio_ready = False
     radio.conn_state = RadioConnectionState.DISCONNECTED

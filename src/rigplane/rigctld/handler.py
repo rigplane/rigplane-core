@@ -91,6 +91,7 @@ from .contract import (  # noqa: TID251
     RigctldConfig,
     RigctldResponse,
     is_ptt_off,
+    data_mode_withheld,
     profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
@@ -1018,6 +1019,13 @@ class RigctldHandler:
             for name, mode in self._mode_table.items()
             if mode.packet
         }
+        # On a link where the profile withholds DATA, a packet mode is set as
+        # its plain sideband. A client such as WSJT-X takes any other answer
+        # than the mode it asked for as an error, so the packet name is
+        # remembered per VFO ("split" = the split TX VFO) and answered while
+        # the radio stays in that sideband. A plain set forgets it.
+        self._packet_as_plain = data_mode_withheld(mode_profile, radio)
+        self._packet_set_as_plain: dict[int | Literal["split"], str] = {}
         # MOR-4157: the link-loss reason currently latched for the one-episode
         # transition log (None = link considered up; see _link_loss_refusal).
         self._link_loss_reason_logged: str | None = None
@@ -1950,8 +1958,20 @@ class RigctldHandler:
                 return alias
         return _mode_to_hamlib_str(mode)
 
-    def _mode_response_name(self, mode: str, data_mode: int) -> str:
-        return self._packet_mode_names.get(mode, mode) if data_mode else mode
+    def _mode_response_name(
+        self, mode: str, data_mode: int, vfo: int | Literal["split"] = 0
+    ) -> str:
+        if data_mode or self._packet_set_as_plain.get(vfo) == mode:
+            return self._packet_mode_names.get(mode, mode)
+        return mode
+
+    def _remember_packet_as_plain(
+        self, vfo: int | Literal["split"], native: str, *, packet: bool
+    ) -> None:
+        if packet:
+            self._packet_set_as_plain[vfo] = self._profile_mode_name(native)
+        else:
+            self._packet_set_as_plain.pop(vfo, None)
 
     async def _cmd_get_mode(self, cmd: RigctldCommand) -> RigctldResponse:
         try:
@@ -1998,6 +2018,7 @@ class RigctldHandler:
             and (
                 projected_data_mode is not None
                 or mode_str not in self._packet_mode_names
+                or self._packet_as_plain
             )
         ):
             filter_num_value = projected_filter_num.value
@@ -2013,7 +2034,10 @@ class RigctldHandler:
                 else 0
             )
             return RigctldResponse(
-                values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+                values=[
+                    self._mode_response_name(mode_str, data_mode, receiver),
+                    str(passband),
+                ]
             )
 
         # Per-VFO routing for VFOB on dual-RX: read SUB receiver state directly.
@@ -2033,7 +2057,7 @@ class RigctldHandler:
                 # /api/v1/state on every WSJT-X poll. (MOR-895, pro#1200.)
                 return RigctldResponse(
                     values=[
-                        self._mode_response_name(mode_str, data_mode),
+                        self._mode_response_name(mode_str, data_mode, receiver),
                         str(passband),
                     ]
                 )
@@ -2075,7 +2099,10 @@ class RigctldHandler:
                 data_mode = False
 
         return RigctldResponse(
-            values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+            values=[
+                self._mode_response_name(mode_str, data_mode, receiver),
+                str(passband),
+            ]
         )
 
     async def _cmd_set_mode(self, cmd: RigctldCommand) -> RigctldResponse:
@@ -2086,7 +2113,8 @@ class RigctldHandler:
         if mode is None:
             return _err(HamlibError.EINVAL)
         base_mode_str = mode.native
-        packet = mode.packet
+        packet_as_plain = mode.packet and self._packet_as_plain
+        packet = mode.packet and not packet_as_plain
         passband_hz = 0
         if len(cmd.args) >= 2:
             try:
@@ -2122,6 +2150,7 @@ class RigctldHandler:
                 if dropped is not None:
                     return dropped
             await self._execute_write(intent)
+            self._remember_packet_as_plain(1, base_mode_str, packet=packet_as_plain)
             # ``filter_width`` (the local var) is a filter NUMBER, so the
             # readback overlay belongs on ``filter_num`` — that is the key the
             # get_mode projection now reads for the passband. (MOR-895.)
@@ -2162,6 +2191,7 @@ class RigctldHandler:
             if dropped is not None:
                 return dropped
         await self._execute_write(intent)
+        self._remember_packet_as_plain(0, base_mode_str, packet=packet_as_plain)
         # ``filter_width`` (the local var) is a filter NUMBER, so the readback
         # overlay belongs on ``filter_num`` — that is the key the get_mode
         # projection now reads for the passband. (MOR-895.)
@@ -2796,7 +2826,10 @@ class RigctldHandler:
             routed_projection = self._project_routed_level(level, receiver=receiver)
             if routed_projection is not None:
                 return routed_projection
-            return await self._routing.get_level(level, vfo=cmd.vfo_arg)
+            # Live reads get the RESOLVED receiver's label — "VFOB" once
+            # the handler resolved receiver 1, the raw label otherwise.
+            routed_vfo = "VFOB" if receiver == 1 else cmd.vfo_arg
+            return await self._routing.get_level(level, vfo=routed_vfo)
 
         all_levels = (
             {
@@ -2959,9 +2992,10 @@ class RigctldHandler:
         # Simple 0-255 → 0.0-1.0 float levels
         if level in _GET_LEVEL_FLOAT:
             method = getattr(self._radio, _GET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms — pass receiver=
-            # when targeting SUB. Other levels are radio-global.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes) — pass receiver= when targeting SUB.
+            # COMP / MICGAIN / MONITOR_GAIN stay radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 raw = await method(receiver=receiver)
             else:
                 raw = await method()
@@ -2984,9 +3018,13 @@ class RigctldHandler:
             )
             return RigctldResponse(values=[str(val)])
 
-        # PREAMP — returns dB (0, 12, 20)
+        # PREAMP — returns dB (0, 12, 20). Per-receiver on dual-RX Icoms
+        # (command 29 route), like NB / NR above (MOR-6307).
         if level == "PREAMP":
-            idx = await self._radio.get_preamp()
+            if receiver == 1:
+                idx = await self._radio.get_preamp(receiver=receiver)
+            else:
+                idx = await self._radio.get_preamp()
             db = _preamp_index_to_db(idx)
             if db is None:
                 return _err(HamlibError.ENAVAIL)
@@ -3091,8 +3129,10 @@ class RigctldHandler:
         power_native: int | None = None,
     ) -> HamlibError:
         if self._routing is not None:
+            # Write and read agree on the resolved receiver (MOR-6307).
+            routed_vfo = "VFOB" if receiver == 1 else vfo_arg
             return HamlibError(
-                (await self._routing.set_level(level, value, vfo=vfo_arg)).error
+                (await self._routing.set_level(level, value, vfo=routed_vfo)).error
             )
 
         if level == "RFPOWER":
@@ -3124,8 +3164,10 @@ class RigctldHandler:
         if level in _SET_LEVEL_FLOAT:
             raw = max(0, min(255, round(value * 255)))
             method = getattr(self._radio, _SET_LEVEL_FLOAT[level])
-            # NB / NR are per-receiver on dual-RX Icoms.
-            if level in ("NB", "NR") and receiver == 1:
+            # AF / RF / SQL / NB / NR are per-receiver on dual-RX Icoms
+            # (profile cmd29 routes). COMP / MICGAIN / MONITOR_GAIN stay
+            # radio-global (MOR-6498).
+            if level in ("AF", "RF", "SQL", "NB", "NR") and receiver == 1:
                 await method(raw, receiver=receiver)
             else:
                 await method(raw)
@@ -3140,7 +3182,12 @@ class RigctldHandler:
             return HamlibError.OK
 
         if level == "PREAMP":
-            await self._radio.set_preamp(_preamp_db_to_index(value))
+            index = _preamp_db_to_index(value)
+            if receiver == 1:
+                # Per-receiver on dual-RX (command 29 route), like NB / NR.
+                await self._radio.set_preamp(index, receiver=receiver)
+            else:
+                await self._radio.set_preamp(index)
             return HamlibError.OK
 
         if level == "ATT":
@@ -3486,7 +3533,7 @@ class RigctldHandler:
         except CommandError:
             return _err(HamlibError.ENAVAIL)
         mode_str = self._profile_mode_name(unselected.mode)
-        if unselected.data_mode:
+        if unselected.data_mode or self._packet_set_as_plain.get("split") == mode_str:
             mode_str = HAMLIB_PACKET_MODES.get(mode_str, mode_str)
         return RigctldResponse(
             values=[mode_str, str(_filter_to_passband(unselected.filter_num))]
@@ -3510,7 +3557,8 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         filter_width = _passband_to_filter(passband_hz)
-        packet_modes = {"PKTUSB", "PKTLSB", "PKTRTTY"}
+        packet = requested_mode in {"PKTUSB", "PKTLSB", "PKTRTTY"}
+        packet_as_plain = packet and self._packet_as_plain
         try:
             self._validate_split_tx_vfo_arg(cmd.vfo_arg)
         except ValueError:
@@ -3524,9 +3572,9 @@ class RigctldHandler:
                 "filter_width": filter_width,
                 "data": (
                     True
-                    if requested_mode in packet_modes
+                    if packet and not packet_as_plain
                     else False
-                    if requested_mode in ("USB", "LSB")
+                    if packet_as_plain or requested_mode in ("USB", "LSB")
                     else None
                 ),
             },
@@ -3540,6 +3588,7 @@ class RigctldHandler:
             if dropped is not None:
                 return dropped
         await self._execute_write(intent)
+        self._remember_packet_as_plain("split", mode.name, packet=packet_as_plain)
         return _ok()
 
     async def _execute_set_split_mode(

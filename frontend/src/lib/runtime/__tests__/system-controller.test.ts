@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const link = vi.hoisted(() => ({ fetch: vi.fn(), notify: vi.fn() }));
-vi.mock('$lib/transport/ws-client', async (importOriginal) => ({
-  ...await importOriginal<typeof import('$lib/transport/ws-client')>(),
-  emitLocalNotification: link.notify,
-}));
+import { emitLocalNotification, onMessage } from '$lib/transport/ws-client';
+import type { WsIncoming } from '../../types/protocol';
+
+const link = vi.hoisted(() => ({ fetch: vi.fn() }));
+vi.mock('$lib/transport/ws-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/transport/ws-client')>();
+  return { ...actual, emitLocalNotification: vi.fn(actual.emitLocalNotification) };
+});
 
 import { SystemController } from '../system-controller';
 import { getAudioState, setRxError, setTxError } from '../../stores/audio.svelte';
@@ -383,12 +386,19 @@ describe('SystemController credential-free HTTP', () => {
 
 describe('SystemController radio link actions (MOR-6437)', () => {
   const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status });
+  const notes: WsIncoming[] = [];
+  let stopListening: () => void = () => {};
   beforeEach(() => {
     link.fetch.mockReset();
-    link.notify.mockReset();
+    vi.mocked(emitLocalNotification).mockClear();
+    notes.length = 0;
     vi.stubGlobal('fetch', link.fetch);
+    stopListening = onMessage((msg) => { notes.push(msg); });
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    stopListening();
+    vi.unstubAllGlobals();
+  });
 
   it.each([
     ['disconnectRadio', '/api/v1/radio/disconnect'],
@@ -398,14 +408,16 @@ describe('SystemController radio link actions (MOR-6437)', () => {
     const { calls, controller } = fixture();
     await controller[action]();
     expect(link.fetch).toHaveBeenCalledExactlyOnceWith(path, expect.objectContaining({ method: 'POST' }));
-    expect(link.notify).not.toHaveBeenCalled();
+    expect(emitLocalNotification).not.toHaveBeenCalled();
+    expect(notes).toEqual([]);
     expect(calls).toEqual([]);
   });
 
   it('leaves a busy refusal to the banner', async () => {
     link.fetch.mockResolvedValue(reply(409, { error: 'radio_session_busy', message: 'busy' }));
     await fixture().controller.connectRadio();
-    expect(link.notify).not.toHaveBeenCalled();
+    expect(emitLocalNotification).not.toHaveBeenCalled();
+    expect(notes).toEqual([]);
   });
 
   it.each([
@@ -414,8 +426,15 @@ describe('SystemController radio link actions (MOR-6437)', () => {
   ])('tells the user about %s', async (_name, answer) => {
     link.fetch.mockImplementation(answer);
     await fixture().controller.disconnectRadio();
-    expect(link.notify).toHaveBeenCalledExactlyOnceWith(
+    expect(emitLocalNotification).toHaveBeenCalledExactlyOnceWith(
       'error', 'Command failed: no route', 'commandExecutionFailed', { reason: 'no route' },
     );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      level: 'error',
+      message: 'Command failed: no route',
+      code: 'commandExecutionFailed',
+      params: { reason: 'no route' },
+    });
   });
 });

@@ -11,7 +11,7 @@
   ("render safety/status overlays outside the selected layout").
 -->
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import Toast from './components/shared/Toast.svelte';
   import {
@@ -73,11 +73,11 @@
   // whatever the live link state does in between (the watchdog reopens the
   // silent port to 'connected' within seconds, which round 2's
   // radioLink 'reconnecting' condition never saw). The overlay follows
-  // that cause, so Power ON stays reachable; no reading is fabricated for
-  // the overlay. The cause wins over a powerOn read earlier (MOR-5777): a
-  // radio switched off by its own button never reports that it is off.
+  // that cause, so Power ON stays reachable. On an open link the cause
+  // also overrides the last power reading (MOR-5777).
   let radioNotAnswering = $derived(
-    runtime.radioHealth?.likelyCause === 'radio_powered_off_likely',
+    runtime.radioHealth?.likelyCause === 'radio_powered_off_likely'
+      && (runtime.radioPowerOn !== true || runtime.radioHealth.radioLink === 'connected'),
   );
   // MOR-2876: the server started while the radio's serial port could not be
   // opened ('radio_not_connected'). The same overlay says so, without Power
@@ -99,6 +99,7 @@
     powered_off: { state: 'powered-off', label: 'core.overlay.poweredOff.label' },
   } as const satisfies Partial<Record<RadioLinkNotice, { state: string; label: string }>>;
   let overlayNotice = $derived.by((): keyof typeof OVERLAYS | null => {
+    if (runtime.radioHealth?.likelyCause === 'operator_disconnected') return null;
     if (radioNotConnected) return 'not_connected';
     if (radioNotAnswering) return 'switched_off';
     return runtime.radioPowerOn === false ? 'powered_off' : null;
@@ -113,12 +114,11 @@
   //    suppresses this lamp in favour of its own);
   //  - MOR-5777: the overlay below covers the whole layout, its PTT and
   //    UNKEY included, while the control socket is open.
-  // Every claim that lights the lamp counts. `unconfirmed` is the usual one
-  // under the overlay: a radio that refuses every request also refuses the
-  // transmit-state read, so our held key loses its readback within seconds.
-  // The release stays reachable here until the claim clears or verifies.
-  let hasUnkey = $derived(txIndication !== null && (!txState.fresh || overlayVisible));
-  let showLamp = $derived(txIndication !== null && (showTxIndication || hasUnkey));
+  // Under the overlay even a held key with expired readback needs UNKEY.
+  let owedClaim = $derived(claim === 'owed' || claim === 'owed-on-air');
+  let retainedClaim = $derived(!txState.fresh && (owedClaim || claim === 'unconfirmed'));
+  let hasUnkey = $derived((txIndication !== null && overlayVisible) || (retainedClaim && owedClaim));
+  let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim || overlayVisible));
 
   // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
   // fault badge — all `position: fixed` at the top centre, z-index 10001)
@@ -138,11 +138,11 @@
   let hasFault = $derived(!!(txState.fault || txState.notice));
   let txBottomEdge = $derived(
     hasUnkey
-      ? `calc(var(--rp-chrome-top, 0px) + ${hasFault ? 90 : 64}px)`
+      ? `calc(var(--global-tx-top) + ${hasFault ? 90 : 64}px)`
       : hasFault
-        ? 'calc(var(--rp-chrome-top, 0px) + 50px)'
+        ? 'calc(var(--global-tx-top) + 50px)'
         : showLamp
-          ? 'calc(var(--rp-chrome-top, 0px) + 24px)'
+          ? 'calc(var(--global-tx-top) + 24px)'
           : undefined,
   );
 
@@ -177,10 +177,10 @@
       return {
         notice: 'radio_busy' as const,
         text: t('core.app.radioBusyHold', { seconds: sessionRetrySeconds }),
-        action: { label: t('core.app.radioStopTrying'), run: () => runtime.system.disconnectRadio() },
+        action: { label: t('core.app.radioStopTrying'), title: t('core.app.radioStopTryingTooltip'), run: () => runtime.system.disconnectRadio() },
       };
     }
-    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), run: () => runtime.system.connectRadio() });
+    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), title: t('core.app.radioTryAgainTooltip'), run: () => runtime.system.connectRadio() });
     const stopped = (text: string, action: ReturnType<typeof tryAgain> | null) =>
       ({ notice: 'operator_stop' as const, text, action });
     switch (heldSession?.operatorStop) {
@@ -210,10 +210,10 @@
 <div class="app-global-host" data-testid="app-global-host" style:--rp-global-tx-bottom={txBottomEdge}>
   <Toast />
 
-  {#if sessionNotice}
+  {#if sessionNotice && !overlayVisible}
     {@const action = sessionNotice.action}
     <div class="session-hold-status" data-testid="session-hold-status" role="status">
-      <span>{sessionNotice.text}</span>{#if action}<button type="button" onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
+      <span>{sessionNotice.text}</span>{#if action}<button type="button" title={action.title} onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
     </div>
   {/if}
 
@@ -228,6 +228,7 @@
     {#if hasUnkey}
       <!-- Unkey is never gated: the release action of last resort. -->
       <button
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
         aria-label="Unkey transmitter" title="Unkey transmitter"
         use:unkeyButton
@@ -299,6 +300,23 @@
      break `position: fixed` on its children. */
   .app-global-host {
     display: contents;
+    /* Where the TX stack (lamp, UNKEY, fault badge) starts. */
+    --global-tx-top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+  }
+
+  /* MOR-6431: on a phone held sideways the top centre belongs to the bar's
+     keys, and the scope's "transmitting" sentence is centred right below
+     it. The stack goes under the bar — and under a status line, which the
+     bar's published edge includes — at the left, below the frequency. */
+  :global(:root:has(.m-landscape)) .app-global-host {
+    --global-tx-top: max(var(--rp-chrome-top, 0px), var(--m-header-bottom, 0px));
+  }
+
+  :global(:root:has(.m-landscape)) .global-tx,
+  :global(:root:has(.m-landscape)) .global-tx-unkey,
+  :global(:root:has(.m-landscape)) .global-tx-fault {
+    left: calc(env(safe-area-inset-left, 0px) + 8px);
+    transform: none;
   }
 
   .session-hold-status {
@@ -331,6 +349,10 @@
     pointer-events: auto;
   }
 
+  :global(:root:has(.m-landscape)) .session-hold-status {
+    top: var(--rp-global-tx-bottom, var(--global-tx-top));
+  }
+
   .global-tx,
   .global-tx-fault {
     position: fixed;
@@ -344,7 +366,7 @@
   }
 
   .global-tx {
-    top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+    top: var(--global-tx-top);
     display: flex;
     align-items: center;
     gap: 6px;
@@ -386,7 +408,7 @@
 
   .global-tx-unkey {
     position: fixed;
-    top: calc(var(--rp-chrome-top, 0px) + 30px);
+    top: calc(var(--global-tx-top) + 30px);
     left: 50%;
     transform: translateX(-50%);
     z-index: 10001;
@@ -403,7 +425,7 @@
   }
 
   .global-tx-fault {
-    top: calc(var(--rp-chrome-top, 0px) + 28px); /* MOR-3845 */
+    top: calc(var(--global-tx-top) + 28px);
     padding: 3px 12px;
     border-radius: 4px;
     font-size: 11px;
@@ -411,7 +433,7 @@
     background: var(--danger, #b91c1c);
   }
 
-  .global-tx-fault.below-unkey { top: calc(var(--rp-chrome-top, 0px) + 68px); }
+  .global-tx-fault.below-unkey { top: calc(var(--global-tx-top) + 68px); }
 
   /* `inset: 0` keeps the overlay full-screen; the inline `top` (the only
      MOR-1240 edge) starts it below a mounted status bar via the

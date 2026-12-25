@@ -57,6 +57,8 @@ for (const view of VIEWS) {
       await expect(overlay).toContainText(ru['core.overlay.poweredOff.notAnsweringLabel']);
       if (view.name === 'computer') {
         await expect(page.getByTestId('radio-reason')).toBeVisible();
+      } else {
+        await expect(page.getByTestId('radio-link-line')).toHaveCount(0);
       }
       // The top bar stays usable on the computer; the phone has none.
       const disconnect = overlay.getByRole(
@@ -81,6 +83,7 @@ for (const view of VIEWS) {
         const state = async () => (await (await page.request.get(`${URL}/api/v1/state`)).json());
         await expect(banner).toContainText(ru['core.app.radioStopped']);
         await expect(overlay).toHaveCount(0);
+        await expect(page.getByTestId('radio-link-line')).toHaveCount(0);
         await expect.poll(state).toMatchObject({
           connection: { rigConnected: false }, wsClients: { control: 1 },
         });
