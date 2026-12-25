@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { getLayoutOptions, resolveLayoutDisplay, resolveLayoutSelection } from '$lib/local-extensions/host-ui';
 import type { Capabilities } from '$lib/types/capabilities';
+import { sdrTestLayout } from '../../../presentation/layouts/declarations';
 
 /** Radio facts built from the real producer type — no casts. */
 function makeCapabilities(overrides: Partial<Capabilities> = {}): Capabilities {
@@ -100,6 +101,16 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(resolveLayoutSelection('standard')).toBe('standard');
     expect(resolveLayoutSelection('lcd-cockpit')).toBe('lcd-cockpit');
     expect(resolveLayoutDisplay('auto', true, null)).toBe('standard');
+  });
+
+  it.each([null, 'desktop-v2'])('shows Standard when a hidden layout falls back to %s', fallbackLayoutId => {
+    const originalFallback = sdrTestLayout.fallbackLayoutId;
+    Object.assign(sdrTestLayout, { fallbackLayoutId });
+    try {
+      expect(resolveLayoutDisplay('sdr-test', false)).toBe('standard');
+    } finally {
+      Object.assign(sdrTestLayout, { fallbackLayoutId: originalFallback });
+    }
   });
 
   it('keeps two-receiver layouts while capabilities are unknown, drops them on a one-receiver radio', () => {

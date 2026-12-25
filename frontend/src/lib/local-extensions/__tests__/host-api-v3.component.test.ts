@@ -25,6 +25,8 @@ import { parseHostDeclaration, readHostDeclaration, getLayoutOptions, type Local
 import type { ServerState } from '$lib/types/state';
 import type { LocalExtensionHostApiV3, LocalExtensionHostWindow } from '../host-api';
 import { CANONICAL_LAYOUT_MODES } from '../../../presentation/layout-mode';
+import { DEFAULT_WORKSPACE } from '../../../presentation/workspace/contract';
+import { WORKSPACE_STORAGE_KEY } from '../../../presentation/workspace/repository';
 import '../../../skins/desktop-v2/DesktopSkin.svelte';
 import '../../../skins/mobile/MobileSkin.svelte';
 import '../../../skins/lcd-cockpit/LcdCockpitSkin.svelte';
@@ -72,12 +74,13 @@ function resize(width: number, height = 900) {
   Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
   window.dispatchEvent(new Event('resize'));
 }
-async function start(receivers: 1 | 2) {
+async function start(receivers: 1 | 2, beforeCapabilities?: () => void) {
   const document: Capabilities = { ...mockCapabilities, receivers, vfoScheme: receivers === 2 ? 'main_sub' : 'single',
     capabilities: receivers === 2 ? ['audio', 'af_level', 'power_control', 'dual_rx'] : ['audio', 'af_level', 'power_control'] };
   caps = validateCapabilities(document);
   app = mount(App, { target: globalThis.document.body });
   await vi.waitFor(() => expect(instances.length).toBeGreaterThan(0));
+  beforeCapabilities?.();
   const socket = instances[0];
   socket.simulateOpen();
   const state: ServerState = { ...mockState, active: receivers === 2 ? 'SUB' : 'MAIN',
@@ -221,6 +224,7 @@ describe('installed host API v3 with production UI handlers', () => {
   it.each([true, false])('keeps mounted pickers and the host catalogue synchronized with DEV=%s', async development => {
     vi.stubEnv('DEV', development);
     await start(2);
+    expect(host().getHostSnapshot().layout).toBe('standard');
     // MOR-6565/MOR-6575: the shipped catalogue hides the development layouts
     // (sdr-test and the display-only dual-sdr-face) and the three
     // display-only segmentline layouts with the same gate. MOR-6667: the
@@ -243,17 +247,34 @@ describe('installed host API v3 with production UI handlers', () => {
 
   it('accepts setLayout(auto) and shows it as Standard while auto stays stored', async () => {
     await start(2);
+    expect(host().setLayout('lcd-cockpit')).toBe(true);
+    flushSync();
+    expect(host().getHostSnapshot().layout).toBe('lcd-cockpit');
     expect(host().setLayout('auto')).toBe(true);
     await vi.waitFor(() => {
       flushSync();
       expect(document.querySelector<HTMLSelectElement>('select.skin-select')?.value).toBe('standard');
+      expect(host().getHostSnapshot().layout).toBe('standard');
     });
-    expect(JSON.parse(localStorage.getItem('rigplane:workspace')!).layout).toBe('auto');
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)!).layout).toBe('auto');
     expect(host().getLayouts().map(option => option.value)).not.toContain('auto');
     const standardHint = host().getLayouts().find(option => option.value === 'standard')?.hint;
     const standardOption = document.querySelector<HTMLOptionElement>('select.skin-select option[value="standard"]');
     expect(standardHint).toBeTruthy();
     expect(standardOption?.title).toBe(standardHint);
+  }, 30000);
+
+  it('republishes the saved layout as LCD Cockpit when one-receiver capabilities arrive', async () => {
+    vi.stubEnv('DEV', true);
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({ ...DEFAULT_WORKSPACE, layout: 'peer-split' }));
+    await start(1, () => {
+      flushSync();
+      expect(runtime.caps).toBeNull();
+      expect(host().getHostSnapshot().layout).toBe('peer-split');
+    });
+    expect(runtime.caps?.receivers).toBe(1);
+    expect(host().getHostSnapshot().layout).toBe('lcd-cockpit');
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)!).layout).toBe('peer-split');
   }, 30000);
 
   it.each([1, 2] as const)('offers two-receiver layouts only with %i receivers once capabilities arrive', async receivers => {

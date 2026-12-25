@@ -131,7 +131,7 @@ function channel<T>(initial: T) {
   };
 }
 
-const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'auto', theme: 'default', radioLinkNotice: null });
+const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'standard', theme: 'default', radioLinkNotice: null });
 const listening = channel<ListeningSnapshot>({ mode: 'local', level: null, target: 'radio', enabled: false, maxLevel: 1 });
 export const getHostSnapshot = host.get;
 export const publishHostSnapshot = (next: Omit<HostSnapshot, 'radioLinkNotice'>): void =>
@@ -179,9 +179,8 @@ export function resolveLayoutSelection(mode: LayoutMode): CanonicalLayoutMode {
  * id down the stored id's declared `fallbackLayoutId` chain that the shared
  * option list offers. A saved two-receiver layout on a one-receiver radio
  * therefore shows LCD Cockpit (what `skins/registry.ts` mounts there)
- * instead of a blank select, and a saved hidden id still shows Standard
- * (via the `getLayoutMode` fallback to AUTO). Display-only: the stored
- * value is untouched, and an id the list cannot place keeps its selection.
+ * instead of a blank select. A chain with no offered id shows Standard,
+ * including one that ends at the internal desktop-v2 id.
  */
 export function resolveLayoutDisplay(
   mode: LayoutMode,
@@ -192,7 +191,7 @@ export function resolveLayoutDisplay(
   const listed = (id: string): boolean =>
     isLayoutOffered(id, development) && admitsLiveTopology(id, capabilities);
   const shown = followFallbackChain(selected, listed);
-  return shown === null ? selected : (shown as CanonicalLayoutMode);
+  return shown === null ? 'standard' : (shown as CanonicalLayoutMode);
 }
 
 /**
