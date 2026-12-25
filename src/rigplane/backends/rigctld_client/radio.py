@@ -2174,8 +2174,10 @@ def _parse_swr(line: str) -> float:
         raise CommandError(
             f"External rigctld returned malformed SWR: {line!r}."
         ) from exc
-    if not math.isfinite(value) or value < 0:
-        raise CommandError(f"External rigctld returned invalid SWR: {value}.")
+    if not math.isfinite(value) or value < 1.0:
+        raise CommandError(
+            f"External rigctld returned invalid SWR: {value} (expected 1.0 or more)."
+        )
     return value
 
 
