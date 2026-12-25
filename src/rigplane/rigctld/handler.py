@@ -1518,11 +1518,11 @@ class RigctldHandler:
         )
 
     def _external_level_refused(self, command: str) -> RigctldResponse | None:
-        """ENIMPL when the external daemon never listed ``command``'s level.
+        """ENIMPL when the external backend does not support the level.
 
         MOR-6177: without this the backend refusal maps to EINTERNAL
         instead of the truthful ENIMPL. ``None`` for other radios and
-        listed levels (the caller proceeds).
+        supported levels (the caller proceeds).
         """
         if not _is_external_rigctld_radio(self._radio):
             return None
@@ -2890,6 +2890,10 @@ class RigctldHandler:
         )
         if level not in all_levels:
             return _err(HamlibError.EINVAL)
+        if level == "RFPOWER":
+            refused = self._external_level_refused("get_rf_power")
+            if refused is not None:
+                return refused
         if level_path is not None:
             projection = self._project_with_freshness(
                 (level_path,),
@@ -3021,11 +3025,10 @@ class RigctldHandler:
             ):
                 raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
-            if _is_external_rigctld_radio(self._radio):
-                refused = self._external_level_refused("get_rf_power")
-                if refused is not None:
-                    return refused
-            elif CAP_METERS not in self._radio.capabilities:
+            if (
+                not _is_external_rigctld_radio(self._radio)
+                and CAP_METERS not in self._radio.capabilities
+            ):
                 return _err(HamlibError.ENIMPL)
             raw = await self._radio.get_rf_power()
             self._record_state_sample(
@@ -3832,6 +3835,10 @@ class RigctldHandler:
                 ),
             )
         )
+        if self._routing is None:
+            for index, command in ((21, "get_rf_power"), (22, "set_rf_power")):
+                if self._external_level_refused(command) is not None:
+                    values[index] = f"0x{int(values[index], 16) & ~(1 << 12):08X}"
         if self._mode_profiled:
             mask = 0
             for mode in self._mode_table.values():

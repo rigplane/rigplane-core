@@ -121,6 +121,7 @@ async def _managed_reconnect_path(tmp_path: Path):
         transport._stats.record_success()
 
     transport.connect = AsyncMock(side_effect=connect)
+    radio.read_ptt = AsyncMock(return_value=False)
     actuator = _ReconnectActuator()
     composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
@@ -302,12 +303,15 @@ async def test_managed_reconnect_restores_current_provider_without_replaying_on(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("boundary", ["failure", "provider", "transport", "cooldown"])
+@pytest.mark.parametrize(
+    "boundary", ["failure", "provider", "transport", "cooldown", "probe_timeout"]
+)
 async def test_managed_reconnect_does_not_publish_failed_or_stale_readiness(
     virtual_clock: VirtualClock,
     tmp_path: Path,
     boundary: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     radio, poller, store, composition, actuator = await _managed_reconnect_path(
         tmp_path
@@ -332,6 +336,9 @@ async def test_managed_reconnect_does_not_publish_failed_or_stale_readiness(
     transport.connect = AsyncMock(side_effect=connect)
     if boundary == "cooldown":
         transport._last_reconnect = virtual_clock.now
+    elif boundary == "probe_timeout":
+        transport._link_health.record_failure()
+        radio.read_ptt.side_effect = CatTimeoutError("silent radio")
     try:
         reconnect = asyncio.ensure_future(poller._try_reconnect())
         await virtual_clock.elapse(1.0)
@@ -344,6 +351,12 @@ async def test_managed_reconnect_does_not_publish_failed_or_stale_readiness(
         assert not actuator.operations
         with pytest.raises(RuntimeError, match="not current"):
             composition.validate_state_store(store)
+        if boundary == "probe_timeout":
+            radio.read_ptt.assert_awaited_once_with()
+            assert "YaesuCatPoller: reconnect failed" not in caplog.text
+            transport._link_health.record_response()
+            await poller._restore_reopened_provider()
+            composition.transport_ready.assert_awaited_once_with(transport._writer)
     finally:
         termination = asyncio.Event()
         termination.set()

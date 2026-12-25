@@ -475,22 +475,16 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
     expect(rx.disabled).toBe(false);
   });
 
-  /**
-   * The two guards are DIFFERENT guards, and this row proves it in both
-   * directions from one publication — the trap the census named: mutating the
-   * store without publishing lets the HOST refuse (vacuous), and publishing
-   * without mutating proves nothing about the handler.
-   *
-   * MUTATION KILLED: folding the shipped `makeAntennaHandlers` destination-
-   * evidence check into host admission, or dropping it.
-   */
-  it('emits under host admission and still refuses at the shipped handler alone', () => {
+  // MOR-4876: an unknown RX-ANT bit selects with on:false — the radio reports
+  // the bit only for the selected antenna.
+  it('emits under host admission and defaults an unknown bit at the shipped handler', () => {
+    h.state = liveState({ rxAntenna2: true });
     render();
 
     // Admission side, stated first: this exact gesture DOES reach the transport.
     btn('port-2')!.click();
     flushSync();
-    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: false });
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: true });
     vi.mocked(sendCommand).mockClear();
 
     // Same session, same generation, same antenna structure — only ANT 2's own
@@ -503,13 +497,14 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
     expect(btn('port-2')!.title).toBe('');
     expect(btn('port-2')!.disabled).toBe(false);
     forceClick(btn('port-2')!);
-    expect(sendCommand).not.toHaveBeenCalled();
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: false });
 
     // …and the RX-ANT toggle, whose evidence this publication left intact,
     // reaches the shipped command from the SAME host admission.
     btn('rx-toggle')!.click();
     flushSync();
-    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_rx_antenna_ant1', { on: true });
+    expect(sendCommand).toHaveBeenCalledTimes(2);
+    expect(sendCommand).toHaveBeenNthCalledWith(2, 'set_rx_antenna_ant1', { on: true });
   });
 });
 

@@ -284,14 +284,18 @@ def civ_response_matches(key: CivRequestKey, frame: CivFrame) -> bool:
     """Whether *frame* answers the request described by *key*.
 
     The one pure CI-V attribution predicate: command and sub-command
-    must agree, a keyed receiver must agree, and a keyed data prefix
+    must agree (but for the ``0x12`` read noted below), a keyed receiver must agree, and a keyed data prefix
     must prefix the reply. :meth:`CivRequestTracker._matches` delegates
     here, and single-flight probers reuse it instead of reimplementing
     it; stricter probers add their own selector checks on top.
     """
     if frame.command != key.command:
         return False
-    if frame.sub != key.sub:
+    if frame.sub != key.sub and not (
+        # The antenna read is sent with no sub-command; its reply names the
+        # selected antenna there (12 00 / 12 01).
+        key.command == 0x12 and key.sub is None and frame.sub in (0x00, 0x01)
+    ):
         return False
     if key.receiver is not None and frame.receiver != key.receiver:
         return False
