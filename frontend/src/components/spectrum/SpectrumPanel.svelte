@@ -70,7 +70,7 @@
   import EiBiBrowser from './EiBiBrowser.svelte';
   import { t } from '$lib/i18n';
   import {
-    canResizeFromRightEdge, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift,
+    canResizeFromRightEdge, canResizePassbandInMode, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift,
   } from '$lib/radio/passband';
   import { getPassbandGeometry } from './passband-geometry';
   import {
@@ -600,11 +600,11 @@
   // MOR-6056 web part: publishes where the spectrum row starts, in viewport
   // pixels, as `--scope-area-top` on the message layer. The landscape rule
   // (the styles at the end) keeps every scope message 6 px below the lower
-  // edge of the layout's overlay column (`--m-ls-overlay-bottom`, also a
+  // edge of the layout's header (`--m-header-bottom`, also a
   // viewport pixel), so it needs both ends. Re-read whenever the split
   // region or the spectrum row is resized — a toolbar that wraps grows or
   // shrinks above them. No fixed number for either: the layout publishes
-  // its column's live height the same way.
+  // its header's live height the same way.
   $effect(() => {
     const layer = scopeMessageLayer;
     if (!layer) return;
@@ -824,10 +824,6 @@
       return innerHz !== null && outerHz !== null ? { kind: 'twin-pbt', innerHz, outerHz } : null;
     }
     return authority.ifShiftHz === null ? null : { kind: 'if-shift', hz: authority.ifShiftHz };
-  }
-
-  function canResizePassbandInMode(mode: string): boolean {
-    return mode.trim().toUpperCase() !== 'LSB';
   }
 
   let authorityShift = $derived(readPassbandShift(spectrumAuthority));
@@ -1235,10 +1231,19 @@
     return t('core.scope.hatch.widerThanCoverage');
   }
   const spectrumSurface = new CanvasSurface({ stageScale: getStageScale() });
-  let spectrumFacts = $derived(spectrumSurface.facts);
+  // MOR-5711: a phone scrolls the spectrum out while the waterfall below it is
+  // still on screen; either one in view keeps the frames coming.
+  const waterfallSurface = new CanvasSurface();
+  let spectrumFacts = $derived({
+    ...spectrumSurface.facts, visible: spectrumSurface.visible || waterfallSurface.visible,
+  });
   $effect(() => {
     const host = spectrumArea;
     if (host) return untrack(() => spectrumSurface.attach(host));
+  });
+  $effect(() => {
+    const host = waterfallContent;
+    if (host) return untrack(() => waterfallSurface.attach(host));
   });
   let scopeSubscriptionValue = $derived.by(() => {
     const stream = runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware');
@@ -1712,7 +1717,8 @@
     const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
     let widthHz: number | null;
     if (unequalPbt && fromRightEdge && modeName !== 'USB' && modeName !== 'DATA-U') {
-      widthHz = authority.filterWidthHz! + pointerDeltaHz;
+      // With no shift the rule turns an edge distance into a width change: twice the distance in centred modes.
+      widthHz = authority.filterWidthHz! + (getFilterWidthFromRightEdgeHz(mode, 0, pointerDeltaHz) ?? 0);
     } else {
       const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
       const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
@@ -2822,6 +2828,18 @@
     padding-bottom: 6px;
   }
 
+  /* MOR-6431: on the narrow landscape phones the bar wraps and reaches
+     down to the middle of this area; the transmit sentence stands in the
+     lower part there, like the messages above, and starts right of the TX
+     badge (AppGlobalHost: 8 px from the safe area, ~57 px wide). */
+  @media (max-width: 800px) {
+    :global(.m-landscape) .scope-tx-overlay {
+      align-items: flex-end;
+      padding-bottom: 6px;
+      padding-left: calc(72px + env(safe-area-inset-left, 0px));
+    }
+  }
+
   /* MOR-6056 web part (`messageLayer`, the phone's landscape mount): the
      messages come from a LAYER over the spectrum row — a second in-flow
      item of the split region's row 1 (it holds nothing in flow, so it
@@ -2835,10 +2853,11 @@
      above the divider (z-index 20) so a message's button wins the tap,
      and catches nothing itself — the button does.
      The message's place is ONE rule for every message of the family: its
-     top edge is at least 6 px below the lower edge of the layout's overlay
-     column (bar plus status line, at its live height: the layout publishes
-     that edge as `--m-ls-overlay-bottom`; the panel publishes its own row
-     top as `--scope-area-top`; both are viewport pixels). The present place
+     top edge is at least 6 px below the lower edge of the layout's header
+     (the landscape bar plus status line, at its live height: the layout
+     publishes that edge as `--m-header-bottom`; the panel publishes its
+     own row top as `--scope-area-top`; both are viewport pixels). The
+     present place
      — bottom-anchored, 6 px above the divider — stays whenever it is
      already lower: the padding-top is 0 then, and `min-height: 100%` with
      `align-content: flex-end` keeps the message where it was, to the pixel.
@@ -2874,8 +2893,11 @@
     background: none;
   }
 
+  /* MOR-6352: landscape only — the portrait header publishes the same
+     property, but no portrait rule reads it, so the portrait look is
+     unchanged. */
   :global(.m-landscape) .scope-message-layer .scope-disconnected-overlay {
-    padding-top: max(0px, calc(var(--m-ls-overlay-bottom, 0px) - var(--scope-area-top, 0px) + 6px));
+    padding-top: max(0px, calc(var(--m-header-bottom, 0px) - var(--scope-area-top, 0px) + 6px));
   }
 
   .scope-out-of-range {

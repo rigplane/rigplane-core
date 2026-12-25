@@ -264,14 +264,15 @@
     if (phase === 'unavailable') {
       return confirmed === null && target === null && requestedTarget === null && outcome === null;
     }
-    if (!validLevel(confirmed) || (target !== null && !validLevel(target))
-      || (requestedTarget !== null && !validLevel(requestedTarget))) return false;
+    if (!validLevel(confirmed) || (target !== null && !validLevel(target))) return false;
     if (phase === 'idle') return target === null && requestedTarget === null && outcome === null;
     if (BUSY_BREAK_IN_DELAY_PHASES.has(phase)) {
-      return target !== null && requestedTarget !== null && outcome === null
+      return target !== null && validLevel(requestedTarget) && outcome === null
         && typeof transitionId === 'string' && transitionId.length > 0;
     }
-    return target === null && requestedTarget !== null && outcome?.phase === phase
+    // MOR-6306: a finished request may name a delay the radio does not offer
+    // (that is why it failed); the confirmed delay still stands.
+    return target === null && Number.isSafeInteger(requestedTarget) && outcome?.phase === phase
       && typeof transitionId === 'string' && transitionId.length > 0;
   }
   let effectiveBreakInDelayFeedback = $derived.by<Readonly<BreakInDelayFeedback>>(() => {

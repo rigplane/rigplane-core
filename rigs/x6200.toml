@@ -344,6 +344,8 @@ labels = { "0" = "OFF", "1" = "ON" }
 # PDF page 8: ``0x16 0x02 0x00`` / ``0x16 0x02 0x01`` — binary toggle.
 [preamp]
 values = [0, 1]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12 }
 
 # PDF page 8: ``0x16 0x12 0x00..0x03`` — off / fast / slow / auto.
 [agc]

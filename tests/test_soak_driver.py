@@ -81,6 +81,7 @@ from unittest.mock import Mock
 import pytest
 import aiohttp
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
+from _soak_helpers import reconnect_at_least_once
 from serial_stub import SerialMockRadio
 
 from rigplane.audio.session import AudioSessionState
@@ -536,7 +537,9 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
     assert all(sample["asyncioTasks"] is not None for sample in samples)
 
 
-async def test_soak_completes_when_reconnect_cycle_outlives_the_run() -> None:
+async def test_soak_completes_when_reconnect_cycle_outlives_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A cycle running past the deadline must not wedge the run.
 
     Past the deadline the periodic loops' capped wait goes negative and
@@ -549,6 +552,7 @@ async def test_soak_completes_when_reconnect_cycle_outlives_the_run() -> None:
     under ``fault_drop=1.0`` with the cycle starting before and ending
     after the 8 s deadline; the run must complete inside the bound.
     """
+    reconnect_at_least_once(monkeypatch)
     report = await asyncio.wait_for(
         soak_driver.run_soak(
             _smoke_config(

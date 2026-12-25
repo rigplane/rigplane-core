@@ -6,7 +6,7 @@ export type CommandLifecycleStatus = 'pending' | 'acknowledged' | 'confirmed' | 
 export interface CommandLifecycle {
   id: string; name: string; params: Readonly<Record<string, unknown>>;
   originalEpoch: number; eventEpoch?: number; createdAt: number; updatedAt: number;
-  timeoutMs: number; status: CommandLifecycleStatus; error?: string;
+  timeoutMs: number; status: CommandLifecycleStatus; error?: string; errorCode?: string;
   /** Actual provider at submission; absent/null legacy records fail closed. */
   providerGeneration?: number | null;
   /**
@@ -599,7 +599,7 @@ function reserveRecordSlot(): void {
 }
 function transition(
   id: string, originalEpoch: number,
-  status: 'acknowledged' | 'failed' | 'confirmed', eventEpoch: number, error?: string,
+  status: 'acknowledged' | 'failed' | 'confirmed', eventEpoch: number, error?: string, errorCode?: string,
 ): void {
   const command = commands.find((item) => item.id === id && item.originalEpoch === originalEpoch
     && ((item.status === 'pending' && status !== 'confirmed')
@@ -607,6 +607,7 @@ function transition(
   if (!command) return;
   command.status = status; command.eventEpoch = eventEpoch; command.updatedAt = Date.now();
   if (error) command.error = error;
+  if (errorCode !== undefined) command.errorCode = errorCode;
   if (status === 'acknowledged') {
     const radio = getRadioState(); command.ackObservationSeq = radio?.observationSeq;
     const observations: Record<string, number> = {};
@@ -730,8 +731,8 @@ export const acknowledgeCommand = (
   }
   transition(id, epoch, 'acknowledged', eventEpoch);
 };
-export const failCommand = (id: string, epoch: number, eventEpoch: number, error = 'Command failed'): void =>
-  transition(id, epoch, 'failed', eventEpoch, error);
+export const failCommand = (id: string, epoch: number, eventEpoch: number, error = 'Command failed', errorCode?: string): void =>
+  transition(id, epoch, 'failed', eventEpoch, error, errorCode);
 /** Downstream observation adapters may call this only after qualifying radio truth. */
 export const confirmCommand = (id: string, epoch: number, eventEpoch: number): void =>
   transition(id, epoch, 'confirmed', eventEpoch);

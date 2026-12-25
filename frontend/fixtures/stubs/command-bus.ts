@@ -93,7 +93,9 @@ export function makeTxHandlers() {
  *  are mirrored for the same reason every other unused member here is —
  *  a stub that omits a name fails at module resolution, not call time. */
 export function makeModeHandlers() {
-  return recorders('mode', ['onModeChange', 'onDataModeChange', 'onModInputChange'] as const);
+  return recorders('mode', [
+    'onModeChange', 'onDataModeChange', 'onModInputChange', 'onSetModInputLan',
+  ] as const);
 }
 
 /** MOR-1279: dual-RX audio routing (focus / stereo split / per-channel gain).

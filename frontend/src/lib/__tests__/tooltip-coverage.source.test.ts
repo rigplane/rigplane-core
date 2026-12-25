@@ -65,8 +65,6 @@ const OTHER_WINDOWS = [
   'components/spectrum/EiBiBrowser.svelte',
   'lib/local-extensions/LocalExtensionsHost.svelte',
   'semantic/FrequencyEntryDialog.svelte',
-  'semantic/MemorySurface.svelte',
-  'semantic/RadioMemoryList.svelte',
 ];
 
 // Pass-through renderers only forward the caller's title prop, so they are

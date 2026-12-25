@@ -160,7 +160,7 @@ Representative strings:
   `alert()` strings.
 - Now-Playing popover (lines 213–245): static labels `Frequency:`,
   `Location:`, `Language:`, `Country:`, `Target:`, `Schedule:`, `Band:`,
-  `Details:`, `Source:`, `LIVE`, plus aria-labels `Station details`.
+  `Details:`, `Source:`, `By schedule`, plus aria-labels `Station details`.
 
 Glossary tokens: `ON`, `OFF`, `MAIN`, `SUB`, `LIVE`, scope/audio/control
 labels are protocol-stable.
@@ -475,6 +475,12 @@ Representative strings:
 Notes: `>>VFO` / `<<VFO` / `CLR` / `VFO -> M` are glossary-stable (hardware
 mnemonics). `Yes`/`No`/`Cancel`/`Click to edit name`/`No stored channels…`
 are ordinary translatable copy.
+
+The new Memory window (MOR-6203: `frontend/src/semantic/MemoryWindow.svelte`,
+`MemoryChannelTable.svelte`, `MemoryNumberGrid.svelte`) is born cataloged:
+its ~26 strings — place tabs, column headers, group rail, hints, reading /
+partial / error states, number grid — ship as `core.memory.window.*` keys in
+the locale catalogs, so it adds no hardcoded-string debt to this inventory.
 
 ### P1.5 — VFO header, ops, panel, mobile VFO bar, BandPlan / EiBi overlays
 

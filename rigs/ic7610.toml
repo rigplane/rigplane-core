@@ -358,6 +358,7 @@ command_response_observable = [
     # radio never reports its VFO/memory state. What can be retained is our
     # own ACKed select/recall: command-response only, never polled.
     "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_group",
     "global.vfo.last_recalled_channel",
 ]
 supported_controls = [
@@ -494,6 +495,8 @@ values = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45]
 [preamp]
 # CI-V 0x16 0x02: 0=OFF, 1=P.AMP1, 2=P.AMP2
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 [agc]
 # CI-V 0x16 0x12: 1=FAST, 2=MID, 3=SLOW, NO OFF (MOR-1522).
@@ -1591,7 +1594,8 @@ tx_state_map = { "0" = "rx" }
 # deliberately deferred to MOR-2055, the owner decides whether to switch.
 # The read-side listing stays OFF for this radio: the memory_read
 # capability is deliberately not declared (the 47-byte 1A 00 read record
-# is not proven here; see runtime/radio.py get_memory_contents).
+# is not proven here; see runtime/radio.py get_memory_contents). Only a
+# single-channel read decodes, from this same write record (MOR-6205).
 addressing = "channel"
 first_group = 0
 last_group = 0

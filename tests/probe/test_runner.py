@@ -904,8 +904,8 @@ async def test_run_records_expected_and_skipped() -> None:
     )
     assert report.file.skipped == plan.skipped
     by_name = {row.name: row for row in report.file.commands}
-    assert by_name["get_data_mode"].expected == "absent"
-    assert "bytes from profile(s)" in by_name["get_data_mode"].note
+    assert by_name["get_auto_notch"].expected == "absent"
+    assert "bytes from profile(s)" in by_name["get_auto_notch"].note
     assert by_name["get_freq"].expected == "present"
     assert "get_memory_contents" not in by_name
     assert {entry.reason for entry in report.file.skipped} >= {

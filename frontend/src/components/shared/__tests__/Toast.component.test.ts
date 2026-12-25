@@ -381,3 +381,107 @@ describe('Toast — sticky error cap (MOR-1489 review R2)', () => {
     expect(messages).toEqual(['Command failed #3', 'Command failed #4', 'Command failed #5']);
   });
 });
+
+describe('Toast — identical-notice replacement (MOR-6352)', () => {
+  // A repeated notice must not grow the stack over PTT/UNKEY: the same
+  // (level, code, message, params) still shown is replaced by the new one
+  // at the end, with its own id and its own timer. `MAX_STICKY_ERRORS`
+  // above is untouched — replacement happens before the cap counts.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function countToasts(): number {
+    return host.querySelectorAll('.toast').length;
+  }
+
+  /**
+   * Same shape as the dismissal helper above: advance, flush, then let the
+   * outro's own (stubbed) animation timer finish so a dismissed node leaves
+   * the DOM before the count is read.
+   */
+  function settle(ms: number): void {
+    vi.advanceTimersByTime(ms);
+    flushSync();
+    vi.advanceTimersByTime(200);
+    flushSync();
+  }
+
+  it('shows one notice for the same failed-stop error three times', () => {
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    // The real wire shape of the stop owed path (`browser-dependencies.ts`:
+    // `onStopFailed` → `emitLocalNotification('error', …, 'txStopFailed')`).
+    const failedStop = {
+      level: 'error',
+      message: 'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
+      code: 'txStopFailed',
+    };
+    for (let i = 0; i < 3; i++) {
+      dispatchNotification(failedStop);
+      flushSync();
+    }
+    // Each replaced notice leaves the DOM only after its 150 ms outro ends.
+    settle(0);
+
+    expect(countToasts()).toBe(1);
+    expect(getToastText()).toBe(failedStop.message);
+  });
+
+  it('keeps two errors with the same code but different params', () => {
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    // Same code and wire message, different params — two different notices.
+    // (`audio-manager.ts`: `_failTxAudio` raises `txAudioDeviceLost` with
+    // `{ reason }` for each mid-TX capture death.)
+    const lost = (reason: string) => ({
+      level: 'error',
+      message: 'TX audio failed: microphone track ended',
+      code: 'txAudioDeviceLost',
+      params: { reason },
+    });
+    dispatchNotification(lost('microphone track ended'));
+    flushSync();
+    dispatchNotification(lost('mic unplugged'));
+    flushSync();
+
+    expect(countToasts()).toBe(2);
+  });
+
+  it('lets a repeated warning live its full time from the last repeat', () => {
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    // The real wire shape of the MOD warning (`mod_input_warning.py`:
+    // level `"warning"`, `code: 'modInputNotUsb'`, `{source, expected}`).
+    const modWarning = {
+      level: 'warning',
+      message: 'MOD input is not USB: your voice will not go out',
+      code: 'modInputNotUsb',
+      params: { source: 'MIC', expected: 'USB' },
+    };
+    dispatchNotification(modWarning);
+    flushSync();
+    expect(countToasts()).toBe(1);
+
+    settle(4_000);
+    dispatchNotification(modWarning);
+    flushSync();
+
+    // 5 s after the FIRST dispatch the first timer fires, but it dismisses
+    // only the replaced id — and the replaced node's 150 ms outro has ended
+    // by then — so the repeat stands alone.
+    settle(1_000);
+    expect(countToasts()).toBe(1);
+
+    // 5 s after the LAST repeat its own timer fires — now it goes.
+    settle(4_000);
+    expect(countToasts()).toBe(0);
+  });
+});

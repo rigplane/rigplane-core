@@ -76,7 +76,7 @@ These components bypass `command-bus` and call `sendCommand(...)` themselves:
   Sends `set_freq` during drag tuning.
 - `frontend/src/components-v2/panels/lcd/AmberLcdDisplay.svelte:284`
   Sends `set_tuner_status` directly.
-- `frontend/src/components-v2/panels/MemoryPanel.svelte:56-80`
+- `MemoryPanel.svelte` (removed; the Memory window replaced it)
   Sends memory commands directly.
 
 Consequence: behavior can diverge by component even if state derivation is shared.

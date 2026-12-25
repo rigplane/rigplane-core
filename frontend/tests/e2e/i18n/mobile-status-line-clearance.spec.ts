@@ -66,6 +66,7 @@ import {
   mockLocalControllerStatus,
   mockState,
 } from './fixtures';
+import type { Capabilities } from '../../../src/lib/types/capabilities';
 import type { ServerState } from '../../../src/lib/types/state';
 import enUS from '../../../src/lib/i18n/locales/en-US.json' with { type: 'json' };
 import jaJP from '../../../src/lib/i18n/locales/ja-JP.json' with { type: 'json' };
@@ -207,7 +208,10 @@ interface Prepared {
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page, options: { locale?: string; holdRetry?: boolean } = {}): Promise<Prepared> {
+async function prepare(
+  page: Page,
+  options: { locale?: string; holdRetry?: boolean; capabilities?: Capabilities; theme?: string } = {},
+): Promise<Prepared> {
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
   const commands: string[] = [];
@@ -245,11 +249,25 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
         });
       }, true);
     }
-  }, { workspace, locale: options.locale ?? 'en-US' });
+  }, {
+    workspace: { ...workspace, theme: options.theme ?? workspace.theme },
+    locale: options.locale ?? 'en-US',
+  });
 
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
+    // MOR-6352: UNKEY releases through the managed-transmit command
+    // endpoint (`managed-transmit-client.ts`: `command('force_off')` → POST
+    // `…/command`, 202 when accepted). Recorded in `commands` like the WS
+    // command names so a test can count releases; no existing case posts
+    // here (they all got 404 before), so nothing else changes.
+    if (request.method() === 'POST' && pathname === '/api/v1/managed-transmit/command') {
+      const body = request.postDataJSON() as { operation?: unknown };
+      if (typeof body.operation === 'string') commands.push(body.operation);
+      await route.fulfill({ status: 202, contentType: 'application/json', body: '{}' });
+      return;
+    }
     if (request.method() !== 'GET') {
       // Controller session admission (MOR-3534: one local session per
       // browser, docs/api/web.md) is transport, not a radio write.
@@ -258,7 +276,7 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
       return;
     }
     const body = pathname === '/api/v1/state' ? servedState
-      : pathname === '/api/v1/capabilities' ? mockCapabilities
+      : pathname === '/api/v1/capabilities' ? options.capabilities ?? mockCapabilities
       : pathname === '/api/v1/managed-transmit' ? managedDoc
       : pathname === '/api/v1/info' ? mockInfo
       : pathname === '/api/v1/controller' ? mockLocalControllerStatus
@@ -323,6 +341,15 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
 
 async function settled(page: Page): Promise<void> {
   await expect(page.locator('.m-layout, .m-landscape')).toBeVisible();
+  // MOR-6591: the page is drawn twice while it loads — without the radio's
+  // capabilities, then with them: keys appear (the mode keys, the TX chip,
+  // PTT), the panorama too, and everything else moves. Anything read from the
+  // first drawing is of the wrong screen, or null for a node that just went.
+  // Only the second drawing has these: the portrait TX chip (whichever chip is
+  // open) and the landscape mode keys.
+  const portrait = page.locator('.m-layout .m-chip[aria-controls="m-chip-panel-tx"]');
+  const landscape = page.locator('.m-ls-bar button').filter({ hasText: /^\s*USB\s*$/ });
+  await expect(portrait.or(landscape)).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
 }
 
@@ -887,14 +914,18 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   await expect(page.getByTestId('radio-link-line')).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/link-loss');
+});
 
-  // The owed-release variants (MOR-6189): while the radio itself REPORTS
-  // transmit ('owed-on-air') UNKEY takes the FAB's place (`ptt-fab-unkey`,
-  // no idle PTT); a release that is only owed ('owed') keeps PTT with
-  // UNKEY beside it in the strip (`ptt-strip-unkey`). In each state the
-  // restoring line still moves nothing — neither the UNKEY key, nor the
-  // kept PTT, nor the tuning keys.
-  for (const owed of owedVariants) {
+// The owed-release variants (MOR-6189): while the radio itself REPORTS
+// transmit ('owed-on-air') UNKEY takes the FAB's place (`ptt-fab-unkey`,
+// no idle PTT); a release that is only owed ('owed') keeps PTT with
+// UNKEY beside it in the strip (`ptt-strip-unkey`). In each state the
+// restoring line still moves nothing — neither the UNKEY key, nor the
+// kept PTT, nor the tuning keys.
+for (const owed of owedVariants) {
+  test(`portrait, ${owed.name} release: the restoring line moves no key`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: 390, height: 844 });
     prepared.setManaged(owed.managed);
     prepared.setState(mockState);
     await page.goto('/');
@@ -917,8 +948,8 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
     expectBoxesUnmoved(variantBaseline, await measureKeys(page, variantKeys), `portrait/${owed.name}-restoring`);
     await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
-  }
-});
+  });
+}
 
 test('landscape: the status lines never move the bar or its keys', async ({ page }) => {
   const prepared = await prepare(page);
@@ -1104,11 +1135,12 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
     await expectLineStickyAtTop(page, viewport, 'radio-link-line', `portrait ${viewport.width}/link-loss-scrolled`);
   });
 
-  test(`portrait ${viewport.width}x${viewport.height}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
-    const prepared = await prepare(page);
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
-
-    for (const divider of ['default', 'bottom', 'top'] as const) {
+  // One test per divider position: each walks six page loads, and all three in
+  // one test ran past its time limit on a busy runner.
+  for (const divider of ['default', 'bottom', 'top'] as const) {
+    test(`portrait ${viewport.width}x${viewport.height}, divider at ${divider}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
+      const prepared = await prepare(page);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
       const at = `portrait ${viewport.width}/divider-${divider}`;
       // A panorama message WITHOUT a button (the disconnected message the
       // stub's missing stream draws), with each of the three lines.
@@ -1169,8 +1201,8 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       if ((await page.getByTestId('scope-turn-on').count()) > 0) {
         await expectTurnOnClear(page, 'radio-link-line', `${at}/button-link-loss`);
       }
-    }
-  });
+    });
+  }
 }
 
 test('portrait: no status line covers a button or the frequency', async ({ page }) => {
@@ -1218,13 +1250,17 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
   await expect(page.locator('.m-layout'))
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
   await expectNoControlCovered(page, 'radio-link-line', baseline, 'portrait/link-loss', { veil: true });
+});
 
-  // The owed-release variants (MOR-6189): 'owed-on-air' shows UNKEY in
-  // the FAB's place, 'owed' beside a kept PTT in the strip. Each variant
-  // collects its own no-line baseline — the UNKEY key and the kept PTT
-  // join the collected controls like any other — and the restoring line
-  // must cover nothing in either.
-  for (const owed of owedVariants) {
+// The owed-release variants (MOR-6189): 'owed-on-air' shows UNKEY in
+// the FAB's place, 'owed' beside a kept PTT in the strip. Each variant
+// collects its own no-line baseline — the UNKEY key and the kept PTT
+// join the collected controls like any other — and the restoring line
+// must cover nothing in either.
+for (const owed of owedVariants) {
+  test(`portrait, ${owed.name} release: no status line covers a button or the frequency`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: 390, height: 844 });
     prepared.setState(mockState);
     prepared.setManaged(owed.managed);
     await page.goto('/');
@@ -1239,8 +1275,8 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
     await expectNoControlCovered(page, 'rx-audio-restoring', variantBaseline, `portrait/${owed.name}-restoring`);
     await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
-  }
-});
+  });
+}
 
 test('landscape: no status line covers a button or the frequency', async ({ page }) => {
   const prepared = await prepare(page);
@@ -1285,6 +1321,11 @@ test('landscape: no status line covers a button or the frequency', async ({ page
   await expect(page.locator('.m-landscape'))
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
   await expectNoControlCovered(page, 'radio-link-line', baseline, 'landscape/link-loss', { veil: true });
+});
+
+test('landscape: no status line covers the scope message button', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
 
   // A scope message with a button — the radio keeps its panorama off
   // (MOR-5640). The message's own "resume"-class button is a control like
@@ -1683,12 +1724,14 @@ const LANDSCAPE_VIEWPORTS = [
   { width: 667, height: 375 },
 ] as const;
 
-// The message's content box (text + Resume) at the DEFAULT divider, as
-// 3f1fcc29e8 draws it in landscape — the present place, identical with
-// and without a line. Measured with this suite's stub.
-const DEFAULT_DIVIDER_MESSAGE_BOX: Record<string, Box> = {
-  '844x390': { x: 313, y: 101, width: 262, height: 24 },
-  '667x375': { x: 224.5, y: 96.5, width: 262, height: 24 },
+// The place of the message's content box (text + Resume) at the DEFAULT
+// divider, as 3f1fcc29e8 draws it in landscape: its horizontal centre, top
+// and height, measured with this suite's stub. Its width, and with it its
+// left edge, follow the host's text font (262 px on Linux, about 268 px on
+// macOS), so they are compared between the states instead of pinned.
+const DEFAULT_DIVIDER_MESSAGE_PLACE: Record<string, { centreX: number; y: number; height: number }> = {
+  '844x390': { centreX: 444, y: 101, height: 24 },
+  '667x375': { centreX: 355.5, y: 96.5, height: 24 },
 };
 
 /** The content box of the panorama's hidden message: a Range over the overlay's children (the text and its button). */
@@ -1768,7 +1811,8 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
       const column = page.locator('.m-ls-overlay');
       const resume = page.getByTestId('scope-turn-on');
       const restoring = page.getByTestId('rx-audio-restoring');
-      const expectedBox = DEFAULT_DIVIDER_MESSAGE_BOX[size];
+      const expectedPlace = DEFAULT_DIVIDER_MESSAGE_PLACE[size];
+      let firstStateBox: Box | null = null;
 
       const states = [
         { name: 'no-line', lineTestId: null as string | null,
@@ -1813,9 +1857,17 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
           // unchanged to the pixel.
           expect(Math.abs(box.y + box.height - (rowBox.y + rowBox.height - 6)),
             `${label}: the message is not 6 px above the divider`).toBeLessThanOrEqual(0.5);
+          const place = { centreX: box.x + box.width / 2, y: box.y, height: box.height };
+          for (const edge of ['centreX', 'y', 'height'] as const) {
+            expect(Math.abs(place[edge] - expectedPlace[edge]),
+              `${label}: the message's ${edge} moved from the present place (${place[edge].toFixed(2)} vs ${expectedPlace[edge].toFixed(2)})`)
+              .toBeLessThanOrEqual(0.5);
+          }
+          // Identical with and without a line: the first state has none.
+          firstStateBox ??= box;
           for (const edge of ['x', 'y', 'width', 'height'] as const) {
-            expect(Math.abs(box[edge] - expectedBox[edge]),
-              `${label}: the message's ${edge} moved from the present place (${box[edge].toFixed(2)} vs ${expectedBox[edge].toFixed(2)})`)
+            expect(Math.abs(box[edge] - firstStateBox[edge]),
+              `${label}: the line changed the message's ${edge} (${box[edge].toFixed(2)} vs ${firstStateBox[edge].toFixed(2)})`)
               .toBeLessThanOrEqual(0.5);
           }
         }
@@ -1853,7 +1905,7 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
 /* ── MOR-6056 web part: a recovery shorter than the line's delay ──────
    The restoring line keeps its layout space while it is still
    `visibility: hidden` (its 1 s delayed appearance). The edge the layout
-   publishes (`--m-ls-overlay-bottom`) must count only what is VISIBLE: a
+   publishes (`--m-header-bottom`) must count only what is VISIBLE: a
    recovery that ends before the line appears moves no scope message, and
    when the line does appear the edge follows at once.
 
@@ -2030,8 +2082,8 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
   if ((await resume.count()) > 0) {
     expect((await hitAtCentre(resume)).hitIsElement, `${label}: Resume is not hit at its centre`).toBe(true);
   }
-  const edge = await page.locator('.m-landscape').evaluate((el) =>
-    parseFloat(getComputedStyle(el).getPropertyValue('--m-ls-overlay-bottom')));
+  const edge = await page.evaluate(() =>
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--m-header-bottom')));
   expect(Math.abs(edge - lineBottom),
     `landscape: the published edge is not the link-loss line's lower edge (${edge.toFixed(2)} vs ${lineBottom.toFixed(2)})`)
     .toBeLessThanOrEqual(0.5);
@@ -2141,3 +2193,421 @@ for (const viewport of PAINT_VIEWPORTS) {
         + ` (${(messageBox.x + messageBox.width / 2).toFixed(1)} vs ${(areaBox.x + areaBox.width / 2).toFixed(1)})`).toBeLessThanOrEqual(0.5);
   });
 }
+
+/* ── MOR-6352: notices never cover PTT or UNKEY ─────────────────────
+   The toast stack is click-intercepting (`pointer-events: all`,
+   z-index 9999), so three notices standing together must still leave every
+   transmit key hittable at its centre — in receive and while a stop is
+   owed. Two states, each in portrait 390x844, 360x740 and 320x568 and
+   landscape 932x430, 844x390, 667x375 and 568x320, each in en-US and ru-RU:
+   - state A, receive: `txStopFailed` (error), the MOD input warning and the
+     lost-microphone error together;
+   - state B, a stop is owed: the page's own "unconfirmed" lamp (the hollow
+     TX lamp, `global-tx-indication[data-tx="uncertain"]`), so UNKEY is
+     shown — the same three notices.
+   The notices arrive the way the page gets them: a `notification` frame on
+   the control socket, with the real codes and params from the producers —
+   no invented codes:
+   - `txStopFailed`, error, no params — `browser-dependencies.ts`:
+     `onStopFailed` → `emitLocalNotification('error',
+     messageFromReasonCode('txStopFailed'), 'txStopFailed')`;
+   - `modInputNotUsb`, warning, `{source, expected}` —
+     `src/rigplane/web/mod_input_warning.py`: `send_notification_to_session`
+     with `"MOD input is not USB: your voice will not go out"` and
+     `{"source": "MIC", "expected": "USB"}` (the MIC value is the one the
+     server's own `test_mod_input_warning.py` uses);
+   - `txAudioDeviceLost`, error, `{reason}` — `audio-manager.ts`:
+     `_failTxAudio` → `('error', `TX audio failed: ${reason}`,
+     'txAudioDeviceLost', { reason })` with `reason:
+     'microphone track ended'` (the value its own isolated test uses).
+   In each state every visible PTT and every visible UNKEY control
+   (`.ptt-fab`, `.m-ls-ptt`, `.m-ls-unkey`, `ptt-strip-unkey`,
+   `global-tx-unkey`) is the element hit at its centre — `hitAtCentre`
+   above — and the three notices are really visible with the texts the
+   locale resolves. State A asserts a PTT is found, state B that an UNKEY
+   is found, so the test cannot pass with nothing on the page. PTT is never
+   pressed (only `elementFromPoint` probes); in state B one trusted press
+   on the layout UNKEY sends exactly one `force_off` (counted on the
+   managed-transmit command endpoint the station mock above records).
+   In both states no notice box intersects the frequency display's box —
+   the MOR-6352 step-three rule is that a notice never covers the
+   frequency, in any viewport.
+   Portrait only, state A: the phone shows a TUNE/ATU tune control — the
+   TX chip's `.m-atu-btn` (long-press tunes the transmitter via
+   `txHandlers.onAtuTune()`; `MobileRadioLayout.svelte`, capability
+   `TRANSMIT_CAPABILITIES.tune`). It is a transmitter control, so with the
+   three notices standing it too must be the element hit at its centre.
+   Landscape shows no TUNE/ATU control at all (the bar's tune arrows step
+   the receive frequency; the TX settings sheet with its TUNE key lives in
+   the portrait branch only), so there is nothing to probe there.
+   The test must fail when the `--m-header-bottom` term is taken out of
+   `Toast.svelte`: without it the stack's `top` falls back to the chrome
+   edge — landscape: onto the bar row (the overlay column is z-index 60 and
+   its keys carry no z-index above the toasts' 9999, while the toasts are
+   `pointer-events: all` — so the right-anchored stack covers
+   `.m-ls-ptt`/`.m-ls-unkey` and the centre hit lands on the toast; the
+   global centred UNKEY keeps its own 10001 lead, the bar keys do not);
+   portrait: onto the header block, so a notice covers the frequency and
+   the no-intersection assertion below fails. */
+
+// The exact wire shape each producer emits (see the header above).
+const TX_NOTICES = [
+  { level: 'error', message: 'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.', code: 'txStopFailed', category: 'command' },
+  { level: 'warning', message: 'MOD input is not USB: your voice will not go out', code: 'modInputNotUsb', params: { source: 'MIC', expected: 'USB' }, category: 'audio' },
+  { level: 'error', message: 'TX audio failed: microphone track ended', code: 'txAudioDeviceLost', params: { reason: 'microphone track ended' }, category: 'command' },
+] as const;
+
+// What the three notices resolve to per locale (`core.toast.<code>` plus
+// the English `reason` the template does not carry itself).
+const EXPECTED_TX_NOTICE_TEXTS: Record<'en-US' | 'ru-RU', readonly string[]> = {
+  'en-US': [
+    'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
+    'MOD input is MIC, not USB — your voice will not go out. Set the radio\'s MOD input to USB.',
+    'Microphone disconnected — TX audio stopped — microphone track ended',
+  ],
+  'ru-RU': [
+    'Станция не подтвердила, что передача прекращена. Если радио всё ещё передаёт, повторите или остановите передачу на самом радио.',
+    'Вход MOD установлен в MIC, а не USB — голос не выйдет в эфир. Установите на радио вход MOD в USB.',
+    'Микрофон отключён — TX-аудио остановлено — microphone track ended',
+  ],
+};
+
+const NOTICE_VIEWPORTS = [
+  { width: 390, height: 844 },
+  { width: 360, height: 740 },
+  { width: 320, height: 568 },
+  { width: 932, height: 430 },
+  { width: 844, height: 390 },
+  { width: 667, height: 375 },
+  { width: 568, height: 320 },
+] as const;
+
+const NOTICE_PTT_CONTROLS = ['.ptt-fab', '.m-ls-ptt'];
+const NOTICE_UNKEY_CONTROLS = ['.m-ls-unkey', '[data-testid="ptt-strip-unkey"]', '[data-testid="global-tx-unkey"]'];
+
+/** Delivers the three notices the way the page gets them. */
+async function showTxNotices(prepared: Prepared): Promise<void> {
+  for (const notice of TX_NOTICES) {
+    await prepared.sendControl({ type: 'notification', ...notice });
+  }
+}
+
+/** The three notices are really shown, reading as the locale resolves them. */
+async function expectTxNotices(page: Page, label: string, locale: 'en-US' | 'ru-RU'): Promise<void> {
+  await expect(page.locator('.toast'), `${label}: not all three notices are shown`).toHaveCount(3);
+  const texts = (await page.locator('.toast .toast-msg').allTextContents())
+    .map((text) => text.trim()).sort();
+  expect(texts, `${label}: the notices do not read as sent`).toEqual([...EXPECTED_TX_NOTICE_TEXTS[locale]].sort());
+}
+
+/**
+ * Every visible PTT/UNKEY control is the element hit at its centre.
+ * Controls absent from the DOM or hidden in this orientation/state are
+ * skipped — a hidden mount proves nothing and must not fail.
+ */
+async function expectNoticeKeysClear(page: Page, label: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const selector of [...NOTICE_PTT_CONTROLS, ...NOTICE_UNKEY_CONTROLS]) {
+    const candidates = page.locator(selector);
+    const count = await candidates.count();
+    for (let i = 0; i < count; i++) {
+      const key = candidates.nth(i);
+      if (!(await key.isVisible())) continue;
+      found.push(selector);
+      expect((await hitAtCentre(key)).hitIsElement, `${label}: the notice stack covers ${selector}`).toBe(true);
+    }
+  }
+  return found;
+}
+
+/**
+ * No notice covers the frequency: no `.toast` box intersects the frequency
+ * display's box (portrait `.m-vfo-freq`, landscape `.m-ls-vfo`).
+ */
+async function expectNoticesClearOfFrequency(
+  page: Page, orientation: 'portrait' | 'landscape', label: string,
+): Promise<void> {
+  const freq = page.locator(orientation === 'portrait' ? '.m-vfo-freq' : '.m-ls-vfo');
+  await expect(freq, `${label}: no frequency display on the page — the test proves nothing`).toBeVisible();
+  const freqBox = (await freq.boundingBox())!;
+  const boxes = await page.locator('.toast').evaluateAll((els) =>
+    els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    }));
+  expect(boxes.length, `${label}: no notices on the page — the test proves nothing`).toBeGreaterThan(0);
+  for (const box of boxes) {
+    const separate = box.y + box.height <= freqBox.y + 0.5
+      || box.y >= freqBox.y + freqBox.height - 0.5
+      || box.x + box.width <= freqBox.x + 0.5
+      || box.x >= freqBox.x + freqBox.width - 0.5;
+    expect(separate, `${label}: a notice covers the frequency`).toBe(true);
+  }
+}
+
+async function trustedPointerDowns(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const targets = (window as Window & { __trustedPointerTargets?: Array<{ event: string; trusted: boolean; target: string }> })
+      .__trustedPointerTargets ?? [];
+    return targets.filter(({ event, trusted }) => event === 'pointerdown' && trusted).length;
+  });
+}
+
+for (const viewport of NOTICE_VIEWPORTS) {
+  for (const locale of ['en-US', 'ru-RU'] as const) {
+    const orientation = viewport.height > viewport.width ? 'portrait' : 'landscape';
+    const atuAsserted = orientation === 'portrait' && viewport.width !== 320;
+    test(`MOR-6352 ${orientation} ${viewport.width}x${viewport.height} ${locale}: notices never cover PTT, UNKEY, the frequency${atuAsserted ? ' or the ATU key' : ''}`, async ({ page }) => {
+      const prepared = await prepare(page, { locale });
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const label = `${orientation} ${viewport.width}x${viewport.height}/${locale}`;
+
+      // State A, receive: PTT must be on the page, then the three notices.
+      // PTT is never pressed — only `elementFromPoint` probes below.
+      prepared.setManaged(managedRx);
+      prepared.setState(mockState);
+      await page.goto('/');
+      await settled(page);
+      await expect(page.locator(orientation === 'portrait' ? '.m-layout' : '.m-landscape'),
+        `${label}/receive: the ${orientation} layout is missing`).toBeVisible();
+      const ptt = page.locator(orientation === 'portrait' ? '.ptt-fab' : '.m-ls-ptt');
+      await expect(ptt, `${label}/receive: no PTT on the page — the test proves nothing`).toBeVisible();
+      // Portrait only: open the TX chip — its ATU key is the phone's
+      // TUNE/ATU tune control (nothing like it exists in landscape).
+      let atu: ReturnType<Page['locator']> | null = null;
+      if (orientation === 'portrait') {
+        await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
+        atu = page.locator('#m-chip-panel-tx .m-atu-btn');
+        await expect(atu, `${label}/receive: no ATU on the page — the test proves nothing`).toBeVisible();
+      }
+      await showTxNotices(prepared);
+      await expectTxNotices(page, `${label}/receive`, locale);
+      const foundA = await expectNoticeKeysClear(page, `${label}/receive`);
+      expect(foundA.some((selector) => NOTICE_PTT_CONTROLS.includes(selector)),
+        `${label}/receive: no PTT was hit-tested — the test proves nothing`).toBe(true);
+      if (atu && atuAsserted) {
+        // 320 px is narrower than every other width in this file (360 px is the narrowest elsewhere), so three notices leave no room beside the ATU key.
+        expect((await hitAtCentre(atu)).hitIsElement,
+          `${label}/receive: the notice stack covers the ATU key`).toBe(true);
+      }
+      await expectNoticesClearOfFrequency(page, orientation, `${label}/receive`);
+
+      // State B, a stop is owed: the page's own unconfirmed lamp, so UNKEY
+      // is shown — with the same three notices standing.
+      prepared.setManaged(managedOwed);
+      await page.goto('/');
+      await settled(page);
+      const lamp = page.getByTestId('global-tx-indication');
+      await expect(lamp, `${label}/owed: the unconfirmed lamp is missing`).toBeVisible();
+      expect(await lamp.getAttribute('data-tx'), `${label}/owed: not the unconfirmed lamp`).toBe('uncertain');
+      const unkey = page.locator(orientation === 'portrait' ? '[data-testid="ptt-strip-unkey"]' : '.m-ls-unkey');
+      await expect(unkey, `${label}/owed: no UNKEY on the page — the test proves nothing`).toBeVisible();
+      // Both stand on the screen whole: 320 px has no room for all strip keys.
+      for (const key of [unkey, page.locator(orientation === 'portrait' ? '.ptt-fab' : '.m-ls-unkey')]) {
+        const box = (await key.boundingBox())!;
+        expect(box.x, `${label}/owed: a key starts outside the screen`).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width, `${label}/owed: a key ends outside the screen`).toBeLessThanOrEqual(viewport.width);
+      }
+      await showTxNotices(prepared);
+      await expectTxNotices(page, `${label}/owed`, locale);
+      const foundB = await expectNoticeKeysClear(page, `${label}/owed`);
+      expect(foundB.some((selector) => NOTICE_UNKEY_CONTROLS.includes(selector)),
+        `${label}/owed: no UNKEY was hit-tested — the test proves nothing`).toBe(true);
+      await expectNoticesClearOfFrequency(page, orientation, `${label}/owed`);
+
+      // One trusted press on the layout UNKEY sends exactly one force_off.
+      const forceOffsBefore = prepared.commands.filter((name) => name === 'force_off').length;
+      const downsBefore = await trustedPointerDowns(page);
+      await unkey.click();
+      await expect.poll(
+        () => prepared.commands.filter((name) => name === 'force_off').length,
+        { message: `${label}/owed: the press on UNKEY did not send exactly one force_off` },
+      ).toBe(forceOffsBefore + 1);
+      expect(await trustedPointerDowns(page),
+        `${label}/owed: the press did not reach UNKEY as one trusted press`).toBe(downsBefore + 1);
+    });
+  }
+}
+
+/* ── MOR-6322: the link-loss veil on the phone ──────────────────────────
+   In portrait the whole body stands inside `.semantic-surfaces.hosted`
+   (`display: contents`): the veil's filter landed on that wrapper and
+   painted nothing, so a stale S-meter, panorama and keys kept full colour.
+   "Effective" below means a filter on an element that generates a box. */
+
+const VEIL = 'saturate(0.08) contrast(0.5) brightness(0.62)';
+
+const noPanoramaCapabilities: Capabilities = {
+  ...mockCapabilities,
+  scope: false,
+  scopeSource: null,
+  capabilities: mockCapabilities.capabilities.filter((name) => name !== 'scope'),
+};
+
+/** The effective filters from the element up to the page, nearest first. */
+async function effectiveFilters(locator: Locator): Promise<string[]> {
+  return locator.evaluate((element) => {
+    const found: string[] = [];
+    for (let el: Element | null = element; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.display !== 'contents' && style.filter !== 'none') found.push(style.filter);
+    }
+    return found;
+  });
+}
+
+/** The colour actually painted at a viewport point. */
+async function paintedAt(page: Page, x: number, y: number): Promise<number[]> {
+  const shot = await page.screenshot({ clip: { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 } });
+  return page.evaluate(async (base64) => {
+    const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const context = new OffscreenCanvas(1, 1).getContext('2d')!;
+    context.drawImage(bitmap, 0, 0);
+    return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+  }, shot.toString('base64'));
+}
+
+/** The page background in the gap between the first two keys of the portrait panel. */
+async function backgroundBetweenKeys(page: Page): Promise<number[]> {
+  const keys = page.locator('#m-chip-panel-essentials button');
+  // MOR-6591: the panel is drawn twice while the page loads — without the
+  // radio's capabilities, then again with them, with new key nodes at another
+  // height. The mode keys exist only in the second drawing; a box read before
+  // it can be of the wrong screen, or null for a key that just went.
+  await expect(keys.filter({ hasText: /^\s*USB\s*$/ })).toBeVisible();
+  const left = (await keys.nth(0).boundingBox())!;
+  const right = (await keys.nth(1).boundingBox())!;
+  expect(right.x - (left.x + left.width), 'no gap between the first two keys').toBeGreaterThanOrEqual(2);
+  return paintedAt(page, (left.x + left.width + right.x) / 2, left.y + left.height / 2);
+}
+
+/** The veil maps every colour into 40…119 (0.62 × (0.25…0.75) × 255), light
+ *  or dark; the page backgrounds used here lie outside that range. */
+const looksVeiled = (rgb: number[]) => rgb.every((channel) => channel >= 38 && channel <= 121);
+
+/** Opens the page with the radio link lost and waits for the veil. */
+async function openVeiled(page: Page, prepared: Prepared, root: string): Promise<void> {
+  prepared.setState(mockDisconnectedState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator(root))
+    .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
+}
+
+for (const { orientation, viewport, root, theme } of [
+  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout', theme: undefined },
+  { orientation: 'portrait', viewport: { width: 390, height: 844 }, root: '.m-layout', theme: 'ayu-dark' },
+  { orientation: 'landscape', viewport: { width: 844, height: 390 }, root: '.m-landscape', theme: undefined },
+] as const) {
+  for (const panorama of [true, false]) {
+    const name = `${orientation} ${panorama ? 'with' : 'without'} a panorama${theme ? `, ${theme}` : ''}`;
+    test(`MOR-6322: ${name}: a lost link veils the stale parts once and never the line`, async ({ page }, testInfo) => {
+      const prepared = await prepare(page, {
+        theme, ...(panorama ? {} : { capabilities: noPanoramaCapabilities }),
+      });
+      await page.setViewportSize(viewport);
+      if (orientation === 'portrait') {
+        await page.goto('/');
+        await settled(page);
+        const live = await backgroundBetweenKeys(page);
+        expect(looksVeiled(live), `${name}: the background is dimmed without a fault (${live})`).toBe(false);
+      }
+      await openVeiled(page, prepared, root);
+
+      const line = page.getByTestId('radio-link-line');
+      await expect(line).toBeVisible();
+      // Before the checks: a run on the old rule must leave its picture too.
+      await page.screenshot({
+        path: testInfo.outputPath(`mor-6322-${orientation}-${panorama ? 'panorama' : 'no-panorama'}${theme ? `-${theme}` : ''}.png`),
+      });
+      // Nothing is painted over the line either: its own dark red shows.
+      const lineBox = (await line.boundingBox())!;
+      expect(await paintedAt(page, lineBox.x + 3, lineBox.y + 3), `${name}: the line lost its colour`)
+        .toEqual([127, 29, 29]);
+      if (orientation === 'portrait') {
+        const between = await backgroundBetweenKeys(page);
+        expect(looksVeiled(between), `${name}: the background between two keys is not dimmed (${between})`)
+          .toBe(true);
+      }
+      expect(await effectiveFilters(line), `${name}: the connection-loss line is veiled`).toEqual([]);
+
+      const stale = orientation === 'landscape'
+        ? ['.m-ls-bar', '.m-ls-mode-btn', '.m-ls-ptt', ...(panorama ? ['.m-ls-spectrum'] : [])]
+        : ['.m-vfo-bar', '.m-vfo-meta', '.m-smeter-bar', '.m-chip', '.m-section',
+          '.m-tuning-strip', ...(panorama ? ['.m-spectrum'] : [])];
+      await expect(page.locator('.m-spectrum, .m-ls-spectrum')).toHaveCount(panorama ? 1 : 0);
+      for (const selector of stale) {
+        expect(await effectiveFilters(page.locator(selector).first()),
+          `${name}: ${selector} is not veiled exactly once`).toEqual([VEIL]);
+      }
+    });
+  }
+}
+
+// A filter makes its element the containing block of `position: fixed`
+// descendants. The dialogs below are mounted inside the portrait body.
+for (const { name, open, parts } of [
+  {
+    name: 'the memory dialog',
+    open: async (page: Page) => {
+      // MOR-6204: the MEMORY chip is a dialog chip (aria-haspopup="dialog",
+      // no aria-controls) that opens the Memory window directly. That
+      // attribute is language-independent, unlike the chip's label.
+      await page.locator('.m-chip[aria-haspopup="dialog"]').click();
+      await expect(page.getByTestId('memory-window')).toBeVisible();
+    },
+    parts: ['[data-testid="frequency-entry-dialog-backdrop"]', '[data-testid="frequency-entry-dialog-panel"]'],
+  },
+  {
+    name: 'the TX settings sheet',
+    open: async (page: Page) => {
+      await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
+      await page.locator('.m-tx-settings-btn').click();
+    },
+    parts: ['.m-sheet-backdrop', '.m-sheet'],
+  },
+  {
+    name: 'the setup sheet',
+    open: async (page: Page) => { await page.locator('.m-settings-btn').click(); },
+    parts: ['.m-sheet-backdrop', '.m-sheet'],
+  },
+]) {
+  test(`MOR-6322: portrait: ${name} keeps its place while the link is lost`, async ({ page }) => {
+    const prepared = await prepare(page);
+    const viewport = { width: 390, height: 844 };
+    await page.setViewportSize(viewport);
+    await openVeiled(page, prepared, '.m-layout');
+    await open(page);
+
+    const [backdrop, panel] = parts.map((selector) => page.locator(selector));
+    await expect(panel).toBeVisible();
+    expect(await backdrop.boundingBox(), `${name}: the backdrop left the viewport`)
+      .toEqual({ x: 0, y: 0, ...viewport });
+    // Polled: a sheet slides in.
+    await expect.poll(async () => {
+      const box = (await panel.boundingBox())!;
+      return box.x >= 0 && box.y >= 0
+        && box.x + box.width <= viewport.width + 0.5 && box.y + box.height <= viewport.height + 0.5;
+    }, { message: `${name}: the panel is not fully on the screen` }).toBe(true);
+    // The rest of the stale face stays veiled behind it.
+    expect(await effectiveFilters(page.locator('.m-smeter-bar'))).toEqual([VEIL]);
+  });
+}
+
+// The step menu is no dialog: its backdrop is what closes it, and the strip
+// it stands in is veiled. Anchored to the strip, it caught no tap above it.
+test('MOR-6322: portrait: a tap outside closes the step menu while the link is lost', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openVeiled(page, prepared, '.m-layout');
+
+  const menu = page.locator('.m-step-picker');
+  await page.locator('.m-tune-step').tap();
+  await expect(menu).toBeVisible();
+  const meter = (await page.locator('.m-smeter-bar').boundingBox())!;
+  await page.touchscreen.tap(meter.x + meter.width / 2, meter.y + meter.height / 2);
+  await expect(menu, 'the tap outside did not close the step menu').toHaveCount(0);
+  // Closed again, the strip is veiled again.
+  expect(await effectiveFilters(page.locator('.m-tuning-strip'))).toEqual([VEIL]);
+});

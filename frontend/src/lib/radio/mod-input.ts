@@ -16,11 +16,14 @@
  * `set_data2_mod_input` / `set_data3_mod_input` with `{ source: int }`.
  */
 
+import type { Capabilities } from '$lib/types/capabilities';
+
 export interface ModInputOption {
   readonly value: number;
   readonly label: string;
 }
 
+/** The IC-7610's inputs. Other radios number them differently: read `caps.dataModeInputs`. */
 export const MOD_INPUT_SOURCES: readonly ModInputOption[] = [
   { value: 0, label: 'MIC' },
   { value: 1, label: 'ACC' },
@@ -30,8 +33,27 @@ export const MOD_INPUT_SOURCES: readonly ModInputOption[] = [
   { value: 5, label: 'LAN' },
 ];
 
-/** Source value that routes network (web) audio into the modulator. */
-export const LAN_MOD_INPUT_SOURCE = 5;
+/**
+ * Source value that routes network (web) audio into the modulator: the
+ * number the server publishes for this radio (5 on the IC-7610, 3 on the
+ * G7250), null when the audio route is not LAN or none is declared.
+ */
+export function requiredLanSource(
+  caps: Pick<Capabilities, 'audioTxRoute' | 'audioTxRequiredModInputSource'> | null,
+): number | null {
+  return caps?.audioTxRoute === 'lan' ? caps.audioTxRequiredModInputSource ?? null : null;
+}
+
+/**
+ * Whether the radio's MOD inputs can be read and set on this link. The server
+ * drops `mod_input_routing` on a link that refuses them and publishes no
+ * inputs there; DATA itself may be missing on a link that has them (the G7250
+ * over LAN).
+ */
+export function modInputsOffered(caps: Pick<Capabilities, 'capabilities'> | null): boolean {
+  const tags = caps?.capabilities ?? [];
+  return tags.includes('data_mode') || tags.includes('mod_input_routing');
+}
 
 /** camelCase `ServerState` keys of the four DATA-group sources. */
 export type ModInputStateKey =
@@ -61,9 +83,12 @@ const COMMANDS: readonly ModInputCommand[] = [
   'set_data3_mod_input',
 ];
 
-/** Human label for a source value; null when unknown or unread. */
-export function modInputSourceLabel(source: number | null | undefined): string | null {
-  return MOD_INPUT_SOURCES.find((option) => option.value === source)?.label ?? null;
+/** This radio's own label (`caps.dataModeInputs`) for a source value; null when unknown or unread. */
+export function modInputSourceLabel(
+  source: number | null | undefined,
+  inputs: readonly ModInputOption[],
+): string | null {
+  return inputs.find((option) => option.value === source)?.label ?? null;
 }
 
 /** `ServerState` key for a receiver's data_mode group (out-of-range → DATA OFF). */

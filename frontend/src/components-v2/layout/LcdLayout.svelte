@@ -176,17 +176,10 @@
 
     <!-- MOR-1092: the LCD's VFO facts and TX action are owned by the semantic
          surfaces (MOR-1063/1064). For `cockpit`/`scope`, wired exactly once
-         here by SemanticRadioSurfaces — no new TX path. `peer-split`'s glass
-         (`PeerSplitLayout.svelte`) mounts its own `SemanticRadioSurfaces
-         strips="dual"` instead, so this slot is suppressed whenever that
-         glass actually mounts (`segmentlineStage`, MOR-2153 PR-1 / MOR-2253
-         slice 1). Every presentation consumes the single App-root managed TX
-         facade, so a presentation switch cannot create a second writer. The
-         legacy TX panel is suppressed on BOTH sidebars for
-         every variant (a cross-sidebar drag can move it), and
-         VfoControlPanel drops the two facts the surface now presents. The
-         amber glass (`cockpit`/`scope`) keeps its legacy presentation for
-         this slice; MOR-1162 redesigns it. -->
+         here by SemanticRadioSurfaces — no new TX path. MOR-6575: the
+         segmentline glass is read-only (`readonlyDisplay`), so this slot
+         stays suppressed while it mounts (`segmentlineStage`) and both
+         sidebars keep `hideTxPanel`. -->
     <div class="content-right">
       <VfoControlPanel hideVfoFacts />
       {#if !segmentlineStage}

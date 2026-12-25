@@ -443,29 +443,27 @@ async def test_icom_receiving_at_connect_is_never_written(
 
 
 @pytest.mark.asyncio
-async def test_yaesu_left_keyed_at_reconnect_is_released_again(
+async def test_yaesu_found_keyed_at_reconnect_is_left_alone(
     tmp_path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """MOR-6200: only the start answers for a key a previous process left."""
     fake = _YaesuStartupFake(ptt_token="1")
     caplog.set_level(logging.INFO)
     composition, store = await _activated_yaesu_composition(tmp_path, fake)
     try:
         assert fake.set_ptt_writes == ["0"]
 
-        # The link dropped and came back; the rig was keyed again in
-        # between (or the drop never unkeyed it). The poller's reconnect
-        # reports the new transport: same edge, same release.
+        # The link dropped and came back; the operator keyed the rig in
+        # between. This process holds and owes nothing.
         fake.ptt_token = "1"
         store.begin_provider_generation()
         await composition.transport_ready(object())
 
-        assert fake.set_ptt_writes == ["0", "0"]
-        assert fake.ptt_token == "0"
+        assert fake.set_ptt_writes == ["0"]
+        assert fake.ptt_token == "1"
         assert await _authority_is_clean(composition)
         composition.validate_state_store(store)
-        messages = _startup_unkey_records(caplog)
-        assert len(messages) == 2
-        assert all("force_receive confirmed" in message for message in messages)
+        assert len(_startup_unkey_records(caplog)) == 1
     finally:
         await composition.shutdown(asyncio.Event())
 
