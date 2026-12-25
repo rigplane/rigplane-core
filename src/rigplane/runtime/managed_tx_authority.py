@@ -138,7 +138,7 @@ class ReleaseVerdict(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ReleaseRecord:
-    """How the last release ended, about a second after it settled (MOR-6459).
+    """The outcome of the settled release's readback window (MOR-6459).
 
     ``reading`` is ``None`` when a new key came before the check, so that the
     radio's state no longer says anything about this release. A record only
@@ -277,6 +277,7 @@ class ManagedTxAuthority:
         attempt_timeout_seconds: float = ATTEMPT_TIMEOUT_S,
         retry_delay_seconds: float = RETRY_DELAY_S,
         radio_tx: RadioTxProbe | None = None,
+        release_readback_is_current: Callable[[int], bool] | None = None,
     ) -> None:
         if not 0 < attempt_timeout_seconds < float("inf") or not 0 < (
             retry_delay_seconds
@@ -317,10 +318,10 @@ class ManagedTxAuthority:
         # accepted settlement is processed; readback older than this is
         # stale for the verdict even when newer than the key request.
         self._not_transmitting_since: float | None = None
-        # MOR-6459: the settled release whose outcome is still to be read, the
-        # clock reading at which it settled, and the record of the last one.
-        self._release_check: tuple[ActuationDiagnostic, float] | None = None
+        # MOR-6459: pending release diagnostic, settlement time and provider.
+        self._release_check: tuple[ActuationDiagnostic, float, int | None] | None = None
         self._last_release: ReleaseRecord | None = None
+        self._release_readback_is_current = release_readback_is_current
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -1258,6 +1259,7 @@ class ManagedTxAuthority:
                 await asyncio.gather(drain, release, return_exceptions=True)
             if not drained:
                 async with self._lock:
+                    self._note_release(RadioTxReading.UNAVAILABLE)
                     scheduler = self._scheduler_task
                 await self._stop_scheduler(scheduler)
                 await self._cancel_abort_cleanup()
@@ -1382,6 +1384,7 @@ class ManagedTxAuthority:
             if self._shutting_down and not from_shutdown:
                 raise RuntimeError("managed TX shutdown is in progress")
             self._closing = True
+            self._note_release(RadioTxReading.UNAVAILABLE)
             scheduler = self._scheduler_task
         await self._stop_scheduler(scheduler)
         await self._finish_abort_cleanup()
@@ -1570,22 +1573,26 @@ class ManagedTxAuthority:
             return RadioTxReading.UNAVAILABLE
         return RadioTxReading.NO_ANSWER
 
-    def _arm_release_check_locked(self) -> None:
+    def _arm_release_check_locked(self, generation: int | None) -> None:
         """Schedule the one reading that says how this release ended (MOR-6459)."""
+        self._note_release(RadioTxReading.UNAVAILABLE)
         settled = self._state.last_actuation
         self._last_release = None
-        self._release_check = None if settled is None else (settled, self._clock())
+        if settled is not None:
+            self._release_check = settled, self._clock(), generation
 
-    def _note_release_locked(self, *, superseded: bool = False) -> None:
+    def note_local_tx_start(self) -> None:
+        """Close the pending readback window synchronously as local keying starts."""
+        self._note_release(None)
+
+    def _note_release(self, reading: RadioTxReading | None) -> None:
         """Record how the pending release ended; report only, never act."""
         if self._release_check is None:
             return
-        settled, since = self._release_check
+        settled, _, _ = self._release_check
         self._release_check = None
         self._last_release = record = ReleaseRecord(
-            settled.attempt_id,
-            settled.result,
-            None if superseded else self._radio_tx_reading_since(since),
+            settled.attempt_id, settled.result, reading
         )
         logger.log(
             logging.WARNING
@@ -1675,7 +1682,7 @@ class ManagedTxAuthority:
         ):
             self._retry_due = None
             self._not_transmitting_due = None
-            self._note_release_locked(superseded=True)
+            self._note_release(None)
         if transition.outcome is ManagedTxOutcome.APPLIED and (
             isinstance(event, ReleaseGivenUp)
             or (
@@ -1684,7 +1691,12 @@ class ManagedTxAuthority:
                 and event.result is ActuationResult.ACCEPTED
             )
         ):
-            self._arm_release_check_locked()
+            generation = (
+                event.token.provider_generation
+                if isinstance(event, ActuationSettled)
+                else self._provider_generation
+            )
+            self._arm_release_check_locked(generation)
         if self._state_is_clean_locked():
             # A release given up on did not end the transmission: a reading
             # that says transmit still refuses the next key (MOR-3537), and
@@ -1825,8 +1837,20 @@ class ManagedTxAuthority:
             ):
                 self._not_transmitting_due = None
                 self._note_not_transmitting_locked()
-            elif (due := self._release_check_due_locked()) is not None and due <= now:
-                self._note_release_locked()
+            elif self._release_check is not None:
+                _, since, generation = self._release_check
+                if since + RELEASE_CHECK_DELAY_S <= now:
+                    reading = RadioTxReading.UNAVAILABLE
+                    if (
+                        generation is not None
+                        and generation == self._provider_generation
+                        and (
+                            self._release_readback_is_current is None
+                            or self._release_readback_is_current(generation)
+                        )
+                    ):
+                        reading = self._radio_tx_reading_since(since)
+                    self._note_release(reading)
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
         if tot_cut:

@@ -9,6 +9,7 @@ refuses or blocks anything, and an accepted command alone confirms nothing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -25,6 +26,7 @@ from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
     RadioTxReading,
     ReleaseVerdict,
+    ShutdownResult,
 )
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
@@ -174,6 +176,62 @@ async def test_a_new_key_is_admitted_and_closes_the_open_check() -> None:
         assert after.last_release.verdict is ReleaseVerdict.UNVERIFIED
         assert after.state.intent.kind is ManagedTxIntentKind.PTT
         await managed.ptt_up("owner")
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_clean_shutdown_records_a_pending_check_as_unverified(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    probe = FakeProbe()
+    managed, clock, lane = await _released(probe)
+    attempt = lane.effects[-1].token.attempt_id
+    clock.now = RELEASED_AT + 0.2
+    probe.observe(clock.now, tx=False)
+
+    async def retire(_generation: int) -> None:
+        pass
+
+    with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_authority"):
+        result = await managed.shutdown(
+            retire_provider=retire, termination=asyncio.Event()
+        )
+    assert result is ShutdownResult.DRAINED
+    record = (await managed.snapshot()).last_release
+    assert record is not None
+    assert (record.attempt_id, record.verdict) == (attempt, ReleaseVerdict.UNVERIFIED)
+    message = f"managed TX release attempt {attempt}: unverified"
+    assert sum(line.startswith(message) for line in caplog.messages) == 1
+    assert len(lane.effects) == 2
+
+
+@pytest.mark.asyncio
+async def test_second_force_off_records_the_displaced_check(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    probe = FakeProbe()
+    managed, clock, lane = _authority(probe)
+    try:
+        clock.now = RELEASED_AT
+        assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+        first = lane.effects[-1].token.attempt_id
+        probe.observe(RELEASED_AT + 0.1, tx=True)
+        clock.now = RELEASED_AT + 0.2
+        with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_authority"):
+            assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+        second = lane.effects[-1].token.attempt_id
+        assert second != first
+        message = f"managed TX release attempt {first}: unverified"
+        assert sum(line.startswith(message) for line in caplog.messages) == 1
+
+        probe.observe(RELEASED_AT + 0.3, tx=False)
+        clock.now += RELEASE_CHECK_DELAY_S
+        await managed._process_due()
+        record = (await managed.snapshot()).last_release
+        assert record is not None
+        assert (record.attempt_id, record.verdict) == (second, ReleaseVerdict.CONFIRMED)
+        assert len(lane.effects) == 2
     finally:
         await managed.close()
 

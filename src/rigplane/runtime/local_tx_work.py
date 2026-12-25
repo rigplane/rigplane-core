@@ -31,8 +31,14 @@ class LocalTxWorkRunner:
     live currency check.
     """
 
-    def __init__(self, abort_fence: TxAbortFence) -> None:
+    def __init__(
+        self,
+        abort_fence: TxAbortFence,
+        *,
+        on_key_start: Callable[[], None] | None = None,
+    ) -> None:
         self._abort_fence = abort_fence
+        self._on_key_start = on_key_start
 
     async def run(self, work: LocalTxWork[_T], *, keys_radio: bool = True) -> _T:
         """Run *work* under the fence.
@@ -45,6 +51,8 @@ class LocalTxWorkRunner:
             self._abort_fence.unrecorded_tx = True
 
         async def invoke() -> _T:
+            if keys_radio and self._on_key_start is not None:
+                self._on_key_start()
             return await work(lambda: self._abort_fence.is_current(token))
 
         task = asyncio.create_task(invoke())
