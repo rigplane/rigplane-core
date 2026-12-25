@@ -1,7 +1,7 @@
 /**
  * MOR-6325 verifies the rebuilt desktop Settings dialog stays unclipped:
- * the dialog and its page never scroll sideways, and the body scrolls down
- * to the TX input device card, whose help is a tooltip (MOR-6159). Viewports stay at or above 640 px in both
+ * the dialog and its page never scroll sideways, the TX input device card
+ * (help is a tooltip, MOR-6159) is reachable, and a long page scrolls. Viewports stay at or above 640 px in both
  * dimensions: below that the app mounts the mobile skin, which has no
  * desktop Settings dialog.
  */
@@ -57,24 +57,8 @@ test('desktop Settings fits the viewport and scrolls to the TX input device card
       expect(cardBox!.y + cardBox!.height, 'card bottom')
         .toBeLessThanOrEqual(scrolledBox.y + scrolledBox.height + 1);
 
-      if (height === 660) {
-        // At 660px the page is taller than the dialog, so the user must be
-        // able to scroll it: setting scrollTop alone also works when the
-        // dialog hides its overflow.
-        const scrolled = await panel.evaluate((element) => ({
-          overflowing: element.scrollHeight > element.clientHeight,
-          position: element.scrollTop,
-          overflowY: getComputedStyle(element).overflowY,
-        }));
-        expect(scrolled.overflowing, 'taller than the dialog at 660px').toBe(true);
-        expect(scrolled.position, 'body scrolled').toBeGreaterThan(0);
-        expect(['auto', 'scroll'], 'the user can scroll').toContain(scrolled.overflowY);
-      }
-
       if (height === 800) {
-        // The Transmit page fits without scrolling at 800px. At 720px it
-        // depends on the platform's font metrics (no scroll on macOS, 6px on
-        // Linux), and at 660px it needs a short vertical scroll.
+        // The Transmit page fits without scrolling at 800px.
         const scrolled = await panel.evaluate((element) => ({
           extra: element.scrollHeight - element.clientHeight,
           position: element.scrollTop,
@@ -84,4 +68,23 @@ test('desktop Settings fits the viewport and scrolls to the TX input device card
       }
     });
   }
+
+  await test.step('a page taller than the dialog scrolls at 1280×660', async () => {
+    // The Transmit page fits at this height since its explanations became
+    // tooltips, so user scrolling is checked on the longer Appearance page.
+    await page.setViewportSize({ width: 1280, height: 660 });
+    await dialog.getByRole('button', { name: 'Appearance and tuning' }).click({ timeout: 5_000 });
+    // Setting scrollTop alone also works when the dialog hides its overflow,
+    // so the overflow mode is checked too.
+    await expect
+      .poll(() => panel.evaluate((element) => element.scrollHeight - element.clientHeight),
+        { timeout: 5_000, message: 'taller than the dialog at 660px' })
+      .toBeGreaterThan(0);
+    const scrolled = await panel.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+      return { position: element.scrollTop, overflowY: getComputedStyle(element).overflowY };
+    });
+    expect(scrolled.position, 'body scrolled').toBeGreaterThan(0);
+    expect(['auto', 'scroll'], 'the user can scroll').toContain(scrolled.overflowY);
+  });
 });
