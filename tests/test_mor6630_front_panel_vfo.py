@@ -204,15 +204,16 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         await poller._send_query()
         assert {b"\x25\x00", b"\x25\x01", b"\x26\x00", b"\x26\x01"} <= set(sent)
         assert all(body[0] != 0x07 for body in sent)
+        # Poll 1 of 2: delivering these four 25/26 replies completes one full poll and keeps "A".
         for reply in pending_replies:
             await receive(reply)
-        await poll_pair()
     else:
         await poll_pair()
     assert public_main()["activeSlot"] == ("B" if scenario == "web-select" else "A")
 
     if scenario == "one-poll":
         sim._swap_selected_unselected()
+    # Poll 2 of 2: for front-panel, this second full poll drops the A/B letters.
     await poll_pair()
     after = public_main()
     assert after["activeSlot"] == expected_letter
