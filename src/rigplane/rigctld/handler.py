@@ -22,7 +22,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..commands import build_civ_frame
-from ..core.acquisition_scheduler import AcquisitionStatus, EnsureFreshResult
+from ..core.acquisition_scheduler import (
+    AcquisitionStatus,
+    EnsureFreshResult,
+    resolve_available_when,
+)
 from ..core.command_service import (
     CommandExecutionInvalidatedError,
     CommandExecutionResult,
@@ -280,6 +284,7 @@ _FUNC_SET: dict[str, str] = {
     "MON": "set_monitor",
     "APF": "set_audio_peak_filter",
 }
+_RECEIVER_FUNCS = frozenset({"NB", "NR", "ANF", "APF", "TONE", "TSQL"})
 
 # Filter number → approximate passband in Hz (IC-7610 USB defaults)
 _FILTER_TO_PASSBAND: dict[int, int] = {1: 3000, 2: 2400, 3: 1800}
@@ -2843,6 +2848,20 @@ class RigctldHandler:
         # via set_vfo_slot, not receiver= (issue #1354).
         receiver = self._receiver_index_for(target)
 
+        level_path = self._level_path(level, receiver=receiver)
+        if (
+            level == "RF"
+            and level_path is not None
+            and self._resolved_profile is not None
+        ):
+            acquisition = self._resolved_profile.state_acquisition
+            if acquisition is not None:
+                availability = resolve_available_when(
+                    acquisition, self._state_store.snapshot()
+                )
+                if availability.get(level_path) is False:
+                    return _err(HamlibError.ENAVAIL)
+
         if self._routing is not None:
             routed_projection = self._project_routed_level(level, receiver=receiver)
             if routed_projection is not None:
@@ -2871,7 +2890,6 @@ class RigctldHandler:
         )
         if level not in all_levels:
             return _err(HamlibError.EINVAL)
-        level_path = self._level_path(level, receiver=receiver)
         if level_path is not None:
             projection = self._project_with_freshness(
                 (level_path,),
@@ -3106,7 +3124,10 @@ class RigctldHandler:
             return RigctldResponse(values=[str(db)])
 
         if level == "ATT":
-            db = await self._radio.get_attenuator_level()
+            if receiver == 1:
+                db = await self._radio.get_attenuator_level(receiver=receiver)
+            else:
+                db = await self._radio.get_attenuator_level()
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
                 db,
@@ -3270,7 +3291,10 @@ class RigctldHandler:
                     # Only "off" is named: snapping would answer success.
                     return HamlibError.EINVAL
                 db = min(steps, key=lambda step: (abs(step - db), -step))
-            await self._radio.set_attenuator_level(db)
+            if receiver == 1:
+                await self._radio.set_attenuator_level(db, receiver=receiver)
+            else:
+                await self._radio.set_attenuator_level(db)
             return HamlibError.OK
 
         return HamlibError.EINVAL
@@ -3319,9 +3343,7 @@ class RigctldHandler:
                 return _err(HamlibError.ENAVAIL)
             return RigctldResponse(values=[str(int(bool(projected.value)))])
         method = getattr(self._radio, _FUNC_GET[func])
-        # NB / NR are per-receiver on dual-RX Icoms.  Other funcs are
-        # radio-global — VFO arg is validated above but ignored.
-        if func in ("NB", "NR") and receiver == 1:
+        if func in _RECEIVER_FUNCS and receiver == 1:
             result = await method(receiver=receiver)
         else:
             result = await method()
@@ -3388,14 +3410,12 @@ class RigctldHandler:
 
         if func not in _FUNC_SET:
             return HamlibError.EINVAL
-        if func == "APF":
-            # APF takes an int mode: 0=off, 1=soft
-            await self._radio.set_audio_peak_filter(1 if on else 0)
-        elif func in ("NB", "NR") and receiver == 1:
-            # Per-receiver NB / NR on dual-RX.
-            await getattr(self._radio, _FUNC_SET[func])(on, receiver=receiver)
+        method = getattr(self._radio, _FUNC_SET[func])
+        value = int(on) if func == "APF" else on
+        if func in _RECEIVER_FUNCS and receiver == 1:
+            await method(value, receiver=receiver)
         else:
-            await getattr(self._radio, _FUNC_SET[func])(on)
+            await method(value)
         return HamlibError.OK
 
     # ------------------------------------------------------------------
