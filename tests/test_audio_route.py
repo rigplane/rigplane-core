@@ -62,6 +62,25 @@ def test_single_data_lan_route_selects_declared_lan_input(model: str) -> None:
     assert rigctld_wsjtx_policy(route) == (1, 5)
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("IC-705", (None, None)),
+        ("IC-905", (None, None)),
+        ("G7250", (None, None)),
+        ("IC-7610", (2, 5)),
+    ],
+)
+def test_packet_mode_write_set_matches_main(
+    model: str, expected: tuple[int | None, int | None]
+) -> None:
+    from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
+    from rigplane.radio import IcomRadio
+
+    route = resolve_audio_route(IcomRadio("192.0.2.1", model=model))
+    assert rigctld_wsjtx_policy(route) == expected
+
+
 def test_single_data_lan_requires_declared_supported_lan_input() -> None:
     from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
 
