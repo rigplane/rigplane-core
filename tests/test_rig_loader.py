@@ -642,6 +642,18 @@ modes = [0, 1, 2, 3, 4]
         with pytest.raises(RigLoadError, match=error):
             load_rig(p)
 
+    def test_agc_s_meter_stops_mode_is_declared_per_radio(self, tmp_path):
+        agc = '\n[agc]\nmodes = [0, 1]\nlabels = { "0" = "OFF", "1" = "FAST" }\n'
+        rig = load_rig(_write_toml(tmp_path, _MINIMAL_TOML + agc))
+        assert rig.to_profile().agc_s_meter_stops_mode is None
+        declared = _MINIMAL_TOML + agc + "s_meter_stops_mode = 0\n"
+        rig = load_rig(_write_toml(tmp_path, declared))
+        assert rig.to_profile().agc_s_meter_stops_mode == 0
+        for bad in ("2", "false", '"0"'):
+            broken = _MINIMAL_TOML + agc + f"s_meter_stops_mode = {bad}\n"
+            with pytest.raises(RigLoadError, match="s_meter_stops_mode"):
+                load_rig(_write_toml(tmp_path, broken))
+
     def test_agc_auto_speed_labels_reject_settable_non_auto_code(self, tmp_path):
         p = _write_toml(
             tmp_path,
@@ -926,6 +938,7 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
             FieldPath.parse(f"receiver.{receiver}.operator_controls.filter_shape")
             for receiver in ("main", "sub")
         }
+        expected.add(FieldPath.parse("global.operator_controls.tx_antenna"))
         actual = {
             capability.path
             for capability in acquisition.capabilities

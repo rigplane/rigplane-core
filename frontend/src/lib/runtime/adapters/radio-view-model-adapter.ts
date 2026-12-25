@@ -47,6 +47,7 @@ import { getFieldAvailability, getFieldAvailabilityMessage, isFieldAvailable, is
 import { modInputStateKey } from '$lib/radio/mod-input';
 import { flattenBands, findActiveBand, receiverInRepeaterBand } from '$lib/radio/band-plan';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
+import { sMeterStop } from '$lib/radio/s-meter-stop';
 import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
@@ -501,6 +502,8 @@ function deriveMeters(
       state, caps, receiver: activeId, path: `${RECEIVER_KEY[activeId]}.sMeter`,
       structural: signalStructural, value: numOrUndef(signalRaw),
     });
+  const signalStop = activeId === null
+    ? undefined : sMeterStop(caps, state[RECEIVER_KEY[activeId]]);
   const compressionStructural = compressionPresence !== 'absent';
   const compressionObservation = qualifyRadioDisplayObservation({
     state, caps, path: 'compMeter', structural: compressionStructural,
@@ -518,14 +521,17 @@ function deriveMeters(
   });
   return {
     rfState,
-    signal: meterField(
-      signalPresence, signalObservation, !onTx, state,
-      activeId === null ? null : {
-        scope: 'receiver', receiver: activeId,
-        path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
-      },
-      activeId !== null && operationalReceivers.includes(activeId),
-    ),
+    signal: {
+      ...meterField(
+        signalPresence, signalObservation, !onTx, state,
+        activeId === null ? null : {
+          scope: 'receiver', receiver: activeId,
+          path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
+        },
+        activeId !== null && operationalReceivers.includes(activeId),
+      ),
+      ...(signalStop !== undefined ? { stoppedBy: signalStop } : {}),
+    },
     power: displayTxMeter(powerMeter, 'powerMeter'),
     swr: displayTxMeter(swrMeter, 'swrMeter'),
     alc: displayTxMeter(alcMeter, 'alcMeter'),
@@ -1213,6 +1219,7 @@ function deriveReceiverIndicators(
     const sMeterRetained = sMeterObservation.state === 'current' || sMeterObservation.state === 'stale';
     const sMeterOperational = receiverOperational && sMeterRetained;
     const providerGeneration = state?.providerGeneration;
+    const stoppedBy = sMeterOperational ? sMeterStop(caps, rx) : undefined;
 
     // MOR-2588: a receiver's att/preamp exists only when the radio declares
     // it for THAT receiver — MAIN by the server-served
@@ -1250,6 +1257,7 @@ function deriveReceiverIndicators(
               path: receiver === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
             }
           : null,
+        ...(stoppedBy !== undefined ? { stoppedBy } : {}),
       },
       bandwidthHz: strictField(hasWidth, 'filterWidth', numOrUndef(rx?.filterWidth)),
       // MOR-2706: the structural ceiling the BW fact's slot reservation

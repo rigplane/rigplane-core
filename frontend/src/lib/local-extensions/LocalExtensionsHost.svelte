@@ -43,6 +43,11 @@
       action: () => connect ? runtime.system.connect() : runtime.system.disconnect() });
     return true;
   }
+  function requestRadioDisconnect(): boolean {
+    requestConfirm({ message: t('core.statusbar.connection.confirmDisconnect'),
+      action: () => runtime.system.disconnectRadio() });
+    return true;
+  }
   function requestPower(on: boolean, origin?: 'powered-off-overlay'): boolean {
     if (confirmOpen || !powerRequestAllowed(on, origin)) return false;
     requestConfirm({ capability: on ? TRANSMIT_CAPABILITIES.powerOn.id : undefined,
@@ -52,6 +57,7 @@
     return true;
   }
   onMount(() => bindHostUi({ connect: () => requestConnection(true), disconnect: () => requestConnection(false),
+    disconnectRadio: requestRadioDisconnect,
     setRadioPower: requestPower, openRadioControls: () => {
       if (runtime.remoteController) return false;
       if (!openHostRadioControls()) controlsOpen = true;

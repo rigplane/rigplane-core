@@ -71,3 +71,37 @@ async def test_client_of_another_fake_does_not_take_the_scope_stream(
         await stranger_control.disconnect()
         await radio.disconnect()
         await sim.stop()
+
+
+@pytest.mark.mock_integration
+async def test_a_disconnected_clients_port_is_a_stranger_again() -> None:
+    sim = MockIcomRadio(scope_stream=True)
+    await sim.start()
+    # Both are connected at once, so their CI-V ports differ.
+    leaving, staying = (
+        IcomRadio(
+            "127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            model="IC-7610",
+        )
+        for _ in range(2)
+    )
+    try:
+        await leaving.connect()
+        assert sim._civ_owner_addr is not None
+        left_port = sim._civ_owner_addr
+        await staying.connect()
+        assert sim._civ_owner_addr != left_port
+        assert not sim._civ_stranger(left_port)
+        await leaving.disconnect()
+        # Whoever binds that port next is not one of this fake's clients.
+        await await_until(
+            lambda: sim._civ_stranger(left_port),
+            description="the fake to forget the disconnected client's CI-V port",
+        )
+    finally:
+        await staying.disconnect()
+        await leaving.disconnect()
+        await sim.stop()

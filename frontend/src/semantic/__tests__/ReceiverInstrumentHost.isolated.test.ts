@@ -664,6 +664,26 @@ describe('ReceiverInstrumentHost', () => {
   });
 });
 
+describe('S-meter stopped by AGC off (MOR-6252)', () => {
+  function agcOff(mainS: number): Publication {
+    const pub = publication({ mainS, subS: -24 });
+    (pub.caps as Capabilities).agcSMeterStopsMode = 0;
+    (pub.state as ServerState).main.agc = 0;
+    return pub;
+  }
+  const titled = (root: HTMLElement) => root.querySelectorAll('[title^="AGC off."]').length;
+
+  it('carries the tooltip only while the meter stands at its lowest value', () => {
+    const publisher = new Publisher(agcOff(-54));
+    const root = mountFixture(publisher);
+    expect(titled(root)).toBe(1);
+    publisher.emit(agcOff(-30)); flushSync();
+    expect(titled(root)).toBe(0);
+    publisher.emit(publication({ mainS: -54 })); flushSync();
+    expect(titled(root)).toBe(0);
+  });
+});
+
 // MOR-2852 — the phone meta row reaches the receiver facts through the
 // host's mainFacts / subFacts handles, the same pattern as mainSMeter/subSMeter.
 describe('receiver facts handles (MOR-2852)', () => {

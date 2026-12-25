@@ -391,6 +391,11 @@ async def test_soft_reconnect_full_connect_when_ctrl_never_logged_in() -> None:
                 "_read_lan_identity_payload",
                 new=AsyncMock(return_value=b"\x98"),
             ),
+            # The stubbed login brings no CI-V stream to become ready.
+            patch(
+                "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+                new=AsyncMock(),
+            ),
         ):
             await radio._control_phase.soft_reconnect()
         assert connect.await_count == 1

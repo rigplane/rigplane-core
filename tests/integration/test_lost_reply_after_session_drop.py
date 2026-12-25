@@ -124,7 +124,13 @@ async def dropped(
         loss="release",
         tot_seconds=_LINK_FAULT_TOT_S,
         unsolicited=False,
-        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+        # With no audio port the simulator advertises one that nobody answers,
+        # so the reconnect spends 10 s on it with the command queue waiting and
+        # a key sent meanwhile expires (MOR-6606).
+        sim_options={
+            "keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S,
+            "enable_audio": True,
+        },
     )
     state = _Dropped(
         stack=stack,
@@ -169,6 +175,17 @@ async def dropped(
         assert radio._civ_runtime._ptt_reply_ledger.owed_count >= 1  # noqa: SLF001
         sim.drop_session(at=0.05, notice=True)
         await _wait_recovered(sim, radio, old_token, _BUDGETS["drop_notice"])
+        # MOR-6600: managed TX is re-armed after the link is back, and a key
+        # before that is refused.
+        authority = stack.composition.authority
+        await await_until(
+            lambda: (
+                radio.radio_ready
+                and authority.snapshot_nowait().provider_generation is not None
+            ),
+            timeout=_GATE_TIMEOUT_S,
+            description="managed TX to be re-armed",
+        )
         yield state
     except BaseException:
         print(f"[{lane}] TX release diagnostics: {state.diagnostics.dump()}")
