@@ -552,6 +552,32 @@ async def test_a_cut_link_to_a_switched_off_radio_resumes_and_stays(
     )
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_echoes_alone_do_not_complete_a_resume(
+    running_radio: _RunningRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-6378: our own frames coming back are not an answer from the radio."""
+    run = running_radio
+    run.sim.fault_plan = _cut_link()
+    await run.observe(45.0)
+    with monkeypatch.context() as patched:
+        patched.setattr(run.sim, "_dispatch_civ", lambda *_: None)
+        run.sim.fault_plan = None
+        with caplog.at_level(logging.INFO, "rigplane.runtime._control_phase"):
+            await run.clock.elapse(30.0)
+    assert "Soft reconnect to" not in caplog.text, run.diagnostic()
+
+    heard = run.last_read_hz = None
+    await run.clock.elapse_until(
+        lambda: run.radio.radio_ready and run.last_read_hz is not heard,
+        limit=60.0,
+        description="ready once the radio answers again",
+    )
+
+
 async def _press(run: _RunningRadio, server: WebServer, action: str) -> tuple[int, Any]:
     """POST /api/v1/radio/<action>; the answer must come at once."""
     writer = _FakeWriter()
