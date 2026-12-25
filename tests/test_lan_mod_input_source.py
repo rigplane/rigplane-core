@@ -28,6 +28,7 @@ def _lan(model: str) -> IcomRadio:
     "model,required,wsjtx",
     [
         ("IC-7610", 5, (2, 5)),
+        ("IC-9700", 5, (1, 5)),
         ("IC-7300MK2", 5, (1, 5)),
         ("G7250", 3, (None, None)),
         # Declares the input but not the routing the window acts on.
@@ -57,6 +58,7 @@ def test_usb_links_require_no_network_input() -> None:
     [
         ("G7250", "fefea0e01a05006603fd"),
         ("IC-7610", "fefe98e01a05009105fd"),
+        ("IC-9700", "fefea2e01a05011505fd"),
         ("IC-7300MK2", "fefeb6e01a05008405fd"),
     ],
 )

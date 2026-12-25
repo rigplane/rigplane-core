@@ -127,8 +127,9 @@ features = [
     "repeater_shift",
     # MOR-3624: duplex offset magnitude over 0C/0D (guide p.4). Tier B-.
     "repeater_offset",
-    # Data
+    # Data; the MOD sources include LAN (guide: 1A 05 0115/0116, 05=LAN)
     "data_mode",
+    "mod_input_routing",
     # System
     "power_control",
     "dial_lock",
@@ -507,6 +508,7 @@ inputs = [
     { value = 2, name = "MIC+ACC" },
     { value = 3, name = "USB" },
     { value = 4, name = "MIC+USB" },
+    { value = 5, name = "LAN" },
 ]
 
 [filters]
