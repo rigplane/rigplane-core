@@ -328,3 +328,26 @@ async def test_positive_ac_acquisition_is_inside_one_abort_fence() -> None:
     # The final guard must still reject a transport that delays admission.
     for call in radio._transport.write.await_args_list:
         assert call.kwargs["is_current"]() is False
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "keys_radio"),
+    [
+        ("set_tuner_status", (1,), False),
+        ("set_tuner_status", (2,), True),
+        ("set_tuner", (1,), False),
+        ("set_tuner", (3,), True),
+        ("set_tuner", (1, 0, 1), True),  # another tuner type: meaning unknown
+        ("send_cw", ("0", "1"), True),
+    ],
+)
+async def test_only_a_command_that_can_key_leaves_a_transmission_of_ours(
+    command: str, args: tuple[object, ...], keys_radio: bool
+) -> None:
+    """MOR-6200: a tuner ON must not make the operator's next key look ours."""
+    radio = radio_with_answer()
+    fence = TxAbortFence()
+    radio._local_tx_work = LocalTxWorkRunner(fence)
+    await getattr(radio, command)(*args)
+    radio._transport.write.assert_awaited_once()
+    assert fence.unrecorded_tx is keys_radio

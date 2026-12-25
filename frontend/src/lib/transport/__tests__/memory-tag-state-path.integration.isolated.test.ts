@@ -209,7 +209,7 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     expect(leafOf(replayed(session, 5), 'tuningSource')).toEqual({ found: true, value: 'vfo' });
     expect(back.set).toEqual(expect.arrayContaining([[['memoryChannel'], null]]));
     expect(everywhere()).toEqual([null, null, null]);
-    expect(counters()).toEqual({ publicStateSeq: 6, stateRevision: 31 });
+    expect(counters()).toEqual({ publicStateSeq: 6, stateRevision: 32 });
   });
 
   it('a client that connects later starts from memory mode and the server\'s own counters', () => {
@@ -218,7 +218,7 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     expect(late.type).toBe('full');
     expect(late.data).toMatchObject({ ...MEMORY, publicStateSeq: 10 });
     session.deliver(late);
-    expect(counters()).toEqual({ publicStateSeq: 10, stateRevision: 34 });
+    expect(counters()).toEqual({ publicStateSeq: 10, stateRevision: 35 });
     expect(everywhere()).toEqual(Array(3).fill(tagOf(MEMORY)));
   });
 

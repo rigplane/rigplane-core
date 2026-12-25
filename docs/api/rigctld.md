@@ -331,7 +331,7 @@ the handler in the dispatch table, and translates exceptions:
 | `x` | `get_split_mode` | GET | Split TX mode + passband Hz (profile-declared split target) |
 | `X` | `set_split_mode` | SET | Split TX mode + optional passband (profile-declared split target) |
 | `q` | `quit` | CTL | Close connection |
-| `\dump_state` | `dump_state` | CTL | Capability block; the mode masks are the profile's advertised mode list |
+| `\dump_state` | `dump_state` | CTL | Capability block; the model number, the mode masks and the preamp/attenuator lists are the served radio's. Each list holds at most seven steps (Hamlib's limit): a radio with more lists its lowest seven, the others stay settable |
 | `1` | `dump_caps` | CTL | Alias for `dump_state` |
 | `\get_info` | `get_info` | CTL | Rig info string |
 | `\chk_vfo` | `chk_vfo` | CTL | VFO mode check |
@@ -421,15 +421,15 @@ advertised set is refused with `RPRT -1`; `PKTRTTY` is not a Hamlib mode, so
 
 | Name | Returns | Range |
 |------|---------|-------|
-| `STRENGTH` | S-meter in dBm (−54 to +60) | −54 … +60 |
+| `STRENGTH` | S-meter in dB relative to S9 | −54 … +60 on profile-backed radios |
 | `RFPOWER` | Normalised RF power | 0.0 … 1.0 |
 | `SWR` | SWR ratio | 1.0 … 5.0 |
 | `AF`, `RF`, `SQL`, `NR`, `NB`, `COMP`, `MICGAIN`, `MONITOR_GAIN` | Normalised float | 0.0 … 1.0 |
 | `RFPOWER_METER`, `COMP_METER`, `ID_METER`, `VD_METER` | Normalised float | 0.0 … 1.0 |
 | `KEYSPD` | Key speed (WPM) | radio-dependent int |
 | `CWPITCH` | CW pitch (Hz) | radio-dependent int |
-| `PREAMP` | Preamp level in dB | 0 / 12 / 20 |
-| `ATT` | Attenuator in dB | the profile's attenuator values (e.g. 0–45 in 3 dB steps on the IC-7610) |
+| `PREAMP` | Preamp level | daemon values for external rigctld, otherwise the profile's Hamlib numbers or native step numbers |
+| `ATT` | Attenuator in dB | daemon values for external rigctld, otherwise the profile's attenuator values (e.g. 0–45 in 3 dB steps on the IC-7610) |
 
 **Writable levels** for `set_level`:
 

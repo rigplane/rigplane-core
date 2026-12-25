@@ -294,13 +294,23 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
 
     def test_focused_checks_run_on_any_build_runner(self) -> None:
         # Owner 2026-12-16: a developer's test run must not wait for one host, so
-        # focused.yml takes home build runners and the DOKS build scale set.
+        # a non-pixel focused.yml dispatch takes home build runners and the
+        # DOKS build scale set; a pixel dispatch (visual, i18n) takes the
+        # ARM64 build pool its baselines were rendered on (MOR-6511).
         text = (ROOT / ".github" / "workflows" / "focused.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(
-            text.count("    runs-on: [self-hosted, linux, build]\n"), 1
-        )
+        runs_on = [
+            line
+            for line in text.splitlines()
+            if line.strip().startswith("runs-on:")
+        ]
+        self.assertEqual(len(runs_on), 1)
+        self.assertIn("frontend/tests/e2e/visual/", runs_on[0])
+        self.assertIn("frontend/tests/e2e/i18n/", runs_on[0])
+        self.assertIn('["self-hosted", "Linux", "ARM64", "build"]', runs_on[0])
+        self.assertIn('["self-hosted", "Linux", "build"]', runs_on[0])
+        self.assertIn("runs-on-allowlist:", text)
         self.assertNotIn("group: rigplane-ci", text)
         self.assertIn("  workflow_dispatch:", text)
 
@@ -312,6 +322,20 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         step = step.split("      - name:", 1)[0]
         self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", step)
         self.assertIn("npm run check", step)
+
+        # Every step of every workflow that type-checks the frontend: full.yml
+        # ran out of memory at Node's default limit (MOR-6597).
+        checking = []
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            for chunk in text.split("\n      - "):
+                lines = {line.strip() for line in chunk.splitlines()}
+                if not lines & {"npm run check", "run: npm run check"}:
+                    continue
+                checking.append(workflow.name)
+                with self.subTest(workflow=workflow.name):
+                    self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", lines)
+        self.assertLessEqual({"full.yml", "publish.yml", "quick.yml"}, set(checking))
 
     def test_release_gate_changes_select_the_route_that_runs_receipt_tests(
         self,

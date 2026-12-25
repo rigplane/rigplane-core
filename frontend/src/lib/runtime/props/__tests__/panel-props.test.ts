@@ -609,9 +609,17 @@ describe('Mode panel MOD-input source (MOR-616)', () => {
     expect(props.modInputSource).toBe(3);
   });
 
-  it('hides the control without the data_mode capability', () => {
-    const props = toModeProps(modInputState(), { capabilities: [] } as any);
+  it('hides the control when the link offers neither DATA nor the MOD inputs', () => {
+    const props = toModeProps(modInputState(), { ...caps, capabilities: [] });
     expect(props.hasModInput).toBe(false);
+  });
+
+  it('keeps the MOD inputs on a link that offers them without DATA', () => {
+    const lanOnly = { ...caps, capabilities: ['mod_input_routing'], dataModeCount: 1 };
+    const props = toModeProps(modInputState(), lanOnly);
+    expect(props.hasDataMode).toBe(false);
+    expect(props.hasModInput).toBe(true);
+    expect(props.modInputSource).toBe(0);
   });
 
   it('hides the control when the profile does not declare a source domain', () => {

@@ -4038,6 +4038,18 @@ def test_ic7610_real_profile_vfo_global_pollable_and_emit_reads() -> None:
     assert acquisition_query(0x10) not in set(sent)
 
 
+@pytest.mark.parametrize("model", ["G7250", "X6200", "IC-705"])
+def test_tuner_status_is_polled_with_the_read_form_only(model: str) -> None:
+    """The read carries no data byte: ``1C 01 02`` would start a tune."""
+    profile = get_radio_profile(model)
+    executor, _ = recording_executor(profile)
+    tuner_status = FieldPath.global_("operator_controls", "tuner_status")
+
+    assert profile.supports_capability("tuner")
+    assert profile.supports_command("set_tuner_status")
+    assert executor.query_for_path(tuner_status) == acquisition_query(0x1C, sub=0x01)
+
+
 def test_ic9700_real_profile_tone_tuner_query_for_path() -> None:
     executor, sent = recording_executor(get_radio_profile("IC-9700"))
 

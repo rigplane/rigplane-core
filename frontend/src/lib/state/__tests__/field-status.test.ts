@@ -95,6 +95,7 @@ describe('field-status parent/child resolution', () => {
     [{ code: 'aboveFrequency', limitHz: 7_300_000 }, 'Not available above 7.3 MHz'],
     [{ code: 'aboveFrequency', limitHz: 600 }, 'Not available above 600 Hz'],
     [{ code: 'aboveFrequency', limitHz: null }, 'Not available above '],
+    [{ code: 'xitOnTransmittingSide', limitHz: null }, 'XIT works on the side that transmits. Select that side first.'],
   ] as const)('renders the profile-declared reason %o as "%s"', (unavailableReason, message) => {
     const state = stateWith({
       'main.att': { availability: 'unavailable', freshness: 'unknown', observed: false, unavailableReason },

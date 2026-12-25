@@ -40,6 +40,19 @@ export function useMemoryTagLeave(): MemoryTagLeaveSource {
   return getContext<MemoryTagLeaveSource | undefined>(MEMORY_TAG_LEAVE_CONTEXT_KEY) ?? NO_LEAVE;
 }
 
+/** MOR-5861 — the localized explanation of a tag RigPlane selected on a radio
+ *  that does not report its memory mode; provided like the way back. */
+export type MemoryTagNoteSource = () => string | null;
+const MEMORY_TAG_NOTE_CONTEXT_KEY = Symbol('MemoryTagNote');
+
+export function provideMemoryTagNote(source: MemoryTagNoteSource): void {
+  setContext(MEMORY_TAG_NOTE_CONTEXT_KEY, source);
+}
+
+export function useMemoryTagNote(): MemoryTagNoteSource {
+  return getContext<MemoryTagNoteSource | undefined>(MEMORY_TAG_NOTE_CONTEXT_KEY) ?? (() => null);
+}
+
 /**
  * A form fits a box when its measured width is at most the box's layout
  * width plus this slack. Both are whole pixels, each rounded from its own

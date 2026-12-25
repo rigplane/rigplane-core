@@ -114,6 +114,142 @@ describe('FrequencyEntryDialog', () => {
     unmount(component);
   });
 
+  it('keeps main-screen shortcuts from firing through the open dialog (MOR-6204)', async () => {
+    const onclose = vi.fn();
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+
+    // A key pressed on a control inside the dialog (VFO arrows, V, F1…)
+    // never reaches the window-level shortcut handler.
+    const input = target.querySelector<HTMLElement>('[data-dialog-input]')!;
+    const arrow = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+    input.dispatchEvent(arrow);
+    expect(shortcut).not.toHaveBeenCalled();
+    expect(arrow.defaultPrevented).toBe(false); // the control's own key still works
+
+    // Clicking the window title drops focus to <body>; a key pressed there is
+    // swallowed as well — the modal dialog owns the keyboard while open.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    const keyV = new KeyboardEvent('keydown', { key: 'v', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(keyV);
+    expect(shortcut).not.toHaveBeenCalled();
+    expect(keyV.defaultPrevented).toBe(true);
+    expect(onclose).not.toHaveBeenCalled();
+
+    // Escape and Tab keep their dialog behaviour.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(onclose).toHaveBeenCalledOnce();
+    expect(shortcut).not.toHaveBeenCalled();
+    window.removeEventListener('keydown', shortcut);
+    unmount(component);
+  });
+
+  it('drops the frame header for a window that brings its own (MOR-6204)', () => {
+    const onclose = vi.fn();
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    const dialog = target.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.querySelector('header')).toBeNull();
+    expect(dialog.getAttribute('aria-label')).toBe('Memory');
+    expect(dialog.getAttribute('aria-labelledby')).toBeNull();
+    target.querySelector<HTMLElement>('[data-testid="frequency-entry-dialog-backdrop"]')?.click();
+    expect(onclose).toHaveBeenCalledOnce();
+    unmount(component);
+  });
+
+  it('keeps the global force-off UNKEY reachable by keyboard while modal (MOR-6204 SAFETY)', async () => {
+    const onclose = vi.fn();
+    // The AppGlobalHost force-off control, mounted outside the dialog.
+    const unkey = document.createElement('button');
+    unkey.setAttribute('data-tx-force-off', '');
+    unkey.textContent = 'UNKEY';
+    document.body.appendChild(unkey);
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    try {
+      // Tab from the last control inside the dialog steps OUT — onto exactly
+      // the force-off UNKEY, the one allowed step outside a modal dialog.
+      const setButton = target.querySelector<HTMLButtonElement>('.content button')!;
+      setButton.focus();
+      setButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(unkey);
+
+      // The UNKEY's own keys are never swallowed by the modal: Enter is not
+      // cancelled and does not close the dialog.
+      const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      unkey.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(false);
+      expect(onclose).not.toHaveBeenCalled();
+
+      // Tab from the UNKEY steps back into the dialog's cycle.
+      unkey.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+      expect(target.contains(document.activeElement)).toBe(true);
+
+      // Shift+Tab from the first control reaches the UNKEY backwards.
+      const input = target.querySelector<HTMLInputElement>('[data-dialog-input]')!;
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(unkey);
+    } finally {
+      unmount(component);
+      unkey.remove();
+    }
+  });
+
+  it('never lets a key on the focused force-off UNKEY reach the layout shortcuts (MOR-6204 SAFETY)', async () => {
+    // The window open during a latched transmit, the global UNKEY holding
+    // focus: a letter key pressed there must not fire a radio shortcut
+    // behind the dialog (`x` would send a RIT/XIT command). Enter and Space
+    // keep activating UNKEY, Tab stays in the cycle.
+    const onclose = vi.fn();
+    const unkey = document.createElement('button');
+    unkey.setAttribute('data-tx-force-off', '');
+    unkey.textContent = 'UNKEY';
+    document.body.appendChild(unkey);
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+    try {
+      unkey.focus();
+      expect(document.activeElement).toBe(unkey);
+
+      const keyX = new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true });
+      unkey.dispatchEvent(keyX);
+      expect(shortcut).not.toHaveBeenCalled(); // the layout never sees it
+      expect(keyX.defaultPrevented).toBe(true); // and nothing else acts on it
+      expect(onclose).not.toHaveBeenCalled();
+
+      // Enter and Space still ACTIVATE the button: never cancelled, and the
+      // window-level shortcut listener does not see them either.
+      for (const key of ['Enter', ' ']) {
+        const press = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        unkey.dispatchEvent(press);
+        expect(press.defaultPrevented).toBe(false);
+        expect(shortcut).not.toHaveBeenCalled();
+      }
+      expect(onclose).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', shortcut);
+      unmount(component);
+      unkey.remove();
+    }
+  });
+
   it('keeps the frequency-entry heading and close label by default', () => {
     const component = mount(FrequencyEntryDialog, {
       target, props: { open: true, targetLabel: 'VFO A', children: content },
@@ -121,6 +257,39 @@ describe('FrequencyEntryDialog', () => {
     flushSync();
     expect(target.querySelector('h2')?.textContent).toBe('Set frequency — VFO A');
     expect(target.querySelector('button.close')?.getAttribute('aria-label')).toBe('Close frequency entry');
+    unmount(component);
+  });
+
+  // MOR-6382: the field keeps the previous draft, so opening selects it —
+  // the next keystroke replaces it instead of appending to it.
+  it('selects the entry text on open so typing replaces it', async () => {
+    const filled = createRawSnippet(() => ({
+      render: () => '<div><input data-dialog-input value="14.305"></div>',
+    }));
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, targetLabel: 'VFO B', children: filled },
+    });
+    flushSync();
+    await Promise.resolve();
+    const input = target.querySelector<HTMLInputElement>('[data-dialog-input]')!;
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe('14.305'.length);
+    unmount(component);
+  });
+
+  // The select-on-open must not throw when the first control carries no
+  // selectable text (MOR-4220's Memory dialog opens on buttons).
+  it('opens safely when the first control is not a text field', async () => {
+    const buttonFirst = createRawSnippet(() => ({
+      render: () => '<div><button type="button">Set</button></div>',
+    }));
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, targetLabel: 'VFO B', children: buttonFirst },
+    });
+    flushSync();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(target.querySelector('button:not(.close)'));
     unmount(component);
   });
 });

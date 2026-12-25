@@ -26,7 +26,7 @@ from rigplane.runtime import (
     startup_checks,
 )
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until, await_until_released
 from rigplane.web.runtime_helpers import classify_radio_health
 from rigplane.web.state_schema import RadioHealthPublic
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio, simulator
@@ -309,9 +309,23 @@ async def running_radio(
     connect = asyncio.create_task(radio.connect())
     poll = None
     try:
-        await virtual_clock.elapse(20.0)
-        assert connect.done(), "initial LAN connection did not complete"
+        # The replies cross real UDP sockets. A jump of 20 virtual seconds
+        # spends the login deadline while a late reply is still in the kernel,
+        # so the clock is given out at about the pace of real time instead.
+        await await_until_released(
+            connect.done,
+            virtual_clock,
+            timeout=60.0,
+            step=0.01,
+            interval=0.01,
+            description="the initial LAN connection",
+        )
         connect.result()
+        # The tests below count from 20 s after the start (the first token
+        # renewal is due at 60 s), so spend what the login left of them.
+        login_s = virtual_clock() - running.started_at
+        assert login_s <= 20.0, "initial LAN connection did not complete in 20 s"
+        await virtual_clock.elapse(20.0 - login_s)
         poll = asyncio.create_task(running.poll())
         await running.observe(30.0)
         healthy = await running.observe(2.0, civ_flow=True)

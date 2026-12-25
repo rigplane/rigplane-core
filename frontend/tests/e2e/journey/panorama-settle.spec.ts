@@ -116,10 +116,9 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         const area = page.locator('.spectrum-area').first();
         const marker = page.locator('.waterfall-content .tune-line');
         if (zoom === true) {
-          await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
+          // The zoom keys are in the panorama corner, not in MORE: opening MORE would put its backdrop over them.
           await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
           await expect.poll(() => frames.at(-1)?.view).toEqual([14_225_000, 14_275_000]);
-          await page.keyboard.press('Escape');
           // MOR-4387: zoom keeps follow mode with the zoomed width — the
           // VFO marker survives and later tuning still follows.
           await expect.poll(() => sent.at(-1)?.view).toEqual({ follow: 'vfo', spanHz: 50_000 });
@@ -500,9 +499,8 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       const marker = page.locator('.waterfall-content .tune-line');
       await expect(marker).toBeVisible({ timeout: 30_000 });
       await expect.poll(() => frames.count, { timeout: 30_000 }).toBeGreaterThan(10);
-      await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
+      // The zoom keys are in the panorama corner, not in MORE: opening MORE would put its backdrop over them.
       await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
-      await page.keyboard.press('Escape');
       await expect.poll(() => sent.at(-1)?.view).toEqual({ follow: 'vfo', spanHz: 50_000 });
       await expect(marker).toBeVisible();
       const sentBefore = sent.length;
@@ -566,9 +564,8 @@ test('IC-705: a drag continues through a short scope frame gap', async ({ page }
   try {
     const watch = watchPanoramaErrors(page);
     await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
-    await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
+    // The zoom keys are in the panorama corner, not in MORE: opening MORE would put its backdrop over them.
     await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
-    await page.keyboard.press('Escape');
     await expect(page.locator('.spectrum-panel').first()).toContainText('14.275');
     await awaitRenderPipeline(page);
     const box = (await page.locator('.spectrum-area').first().boundingBox())!;

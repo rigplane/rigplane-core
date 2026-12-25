@@ -81,9 +81,19 @@ In **Settings → Audio**:
 | **Input** | `RigPlane Virtual Cable Input` | Receives RX audio played into the cable Output end |
 | **Output** | `RigPlane Virtual Cable Output` | Sends TX audio captured from the cable Input end |
 
+WSJT-X, like any other program, **plays into `RigPlane Virtual Cable Output`**
+and **records from `RigPlane Virtual Cable Input`**. A program never plays into
+the Input end.
+
+These are the names of the cable that ships with RigPlane Pro on macOS and
+Windows; with your own virtual cable (for example VB-Cable on Windows) use its
+two ends the same way. On Linux, RigPlane Pro creates two separate devices
+instead of one cable: in WSJT-X choose **Input**
+`Monitor of RigPlane RX` and **Output** `RigPlane TX`.
+
 The audio bridge routes:
-- **Radio RX → rigplane → RigPlane Virtual Cable Output → WSJT-X Input** (decode FT8/FT4)
-- **WSJT-X Output → RigPlane Virtual Cable Input → rigplane → Radio TX** (transmit FT8/FT4)
+- **Decode:** radio RX → rigplane plays into Cable Output → WSJT-X records from Cable Input
+- **Transmit:** WSJT-X plays into Cable Output → rigplane records from Cable Input → radio TX
 
 In the web server, the bridge sends captured audio to the radio only while a
 managed transmit authority is keyed, or while observed PTT is not OFF. The

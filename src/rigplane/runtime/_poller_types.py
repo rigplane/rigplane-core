@@ -763,7 +763,8 @@ class SetMemoryMode:
 
 @dataclass(frozen=True, slots=True)
 class MemoryWrite:
-    pass
+    channel: int | None = None
+    group: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
