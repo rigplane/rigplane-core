@@ -10,7 +10,9 @@ When the radio is not named explicitly, discovery broadcasts or serial
 probes run first — the lock identity is unknown until discovery answers —
 and the guard is taken once the backend config is built. The rigctld
 backend is never guarded: an external rigctld accepts several clients, so
-there is no exclusive session to protect.
+there is no exclusive session to protect. Managed rigctld sessions use the
+same exit hint format with a lock protecting the record for the run. A client
+that cannot take the hint lock can still start and use the radio.
 
 The OS file lock is the authority: it is released by the OS when the holder
 exits, including SIGKILL, so a restart after a crash is never blocked. The
@@ -55,6 +57,7 @@ __all__ = [
     "acquire_resident_lock",
     "guards_backend",
     "lock_file_for_identity",
+    "open_rigctld_exit_record",
     "radio_lock_identity",
 ]
 
@@ -156,7 +159,7 @@ def _read_holder_pid(path: Path) -> int | None:
 
 
 class ResidentLock:
-    """An acquired per-radio resident lock, held until closed or exit."""
+    """A locked per-radio exit record, held until closed or exit."""
 
     def __init__(self, identity: str, path: Path, handle: BinaryIO) -> None:
         self.identity = identity
@@ -164,8 +167,17 @@ class ResidentLock:
         self.pid = os.getpid()
         self._handle = handle
         self._closed = False
-        #: Whether the last holder left through :meth:`mark_clean_exit`.
-        self.previous_exit_clean = _exchange_hint(handle, str(self.pid))
+        self._previous_exit_clean = _exchange_hint(handle, str(self.pid))
+
+    @property
+    def previous_exit_clean(self) -> bool:
+        """The last holder marked a clean exit."""
+        return self._previous_exit_clean is True
+
+    @property
+    def previous_exit_unclean(self) -> bool:
+        """There was a record of a holder that did not mark a clean exit."""
+        return self._previous_exit_clean is False
 
     @property
     def closed(self) -> bool:
@@ -197,27 +209,31 @@ class ResidentLock:
         self.close()
 
 
-def _exchange_hint(handle: BinaryIO, hint: str) -> bool:
-    """Write *hint* after the locked byte; whether a cleared one was there.
+def _exchange_hint(handle: BinaryIO, hint: str) -> bool | None:
+    """Write *hint* after the locked byte and return the previous exit state.
 
     Cleared is a file of exactly the locked byte: a new file is empty, and a
     process that did not end cleanly leaves its pid.
     """
     try:
-        cleared = handle.seek(0, os.SEEK_END) == _PID_OFFSET
-        # Emptied first: a write that then fails does not read as cleared.
-        handle.truncate(0)
+        handle.seek(0)
+        # A PID is decimal and fits well within this bound.
+        previous = handle.read(32)
         handle.seek(0)
         handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
+        handle.truncate()
         handle.flush()
         os.fsync(handle.fileno())
     except OSError as exc:
-        # The lock itself is already held, so keep it and start with a warning.
-        logger.warning(
-            "single-instance guard pid hint unwritable (%s); holding the lock", exc
-        )
+        logger.warning("radio exit record unavailable (%s)", exc)
+        return None
+    if previous == b"\0":
+        return True
+    if previous.startswith(b"\0") and previous[1:].isdigit() and len(previous) < 32:
         return False
-    return cleared
+    if previous:
+        logger.warning("invalid radio exit record; ignoring its previous state")
+    return None
 
 
 _HELD: dict[str, ResidentLock] = {}
@@ -242,40 +258,11 @@ def acquire_resident_lock(
     path = lock_file_for_identity(identity, cache_dir=cache_dir)
     held = _HELD.get(str(path))
     if held is not None and not held.closed:
-        held.previous_exit_clean = _exchange_hint(held._handle, str(held.pid))
+        held._previous_exit_clean = _exchange_hint(held._handle, str(held.pid))
         return held
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # O_CREAT without O_TRUNC (never "w+b"): when two processes start
-        # against a radio for the first time at once, the loser must open
-        # the winner's just-created file — not truncate it. No placeholder
-        # byte is written before locking: the fixed lock byte is guarded
-        # first, and locking past end-of-file is allowed (on Windows the
-        # locked region may extend beyond EOF).
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
-        try:
-            handle: BinaryIO = os.fdopen(fd, "r+b")
-        except OSError:
-            os.close(fd)
-            raise
+        handle = _open_locked_file(path)
     except OSError as exc:
-        logger.warning(
-            "single-instance guard unavailable (%s); starting without it", exc
-        )
-        return None
-    try:
-        _lock_nonblocking(handle, path)
-    except ResidentAlreadyRunningError:
-        try:
-            handle.close()
-        except OSError:
-            pass
-        raise
-    except OSError as exc:
-        try:
-            handle.close()
-        except OSError:
-            pass
         logger.warning(
             "single-instance guard unavailable (%s); starting without it", exc
         )
@@ -283,6 +270,49 @@ def acquire_resident_lock(
     lock = ResidentLock(identity, path, handle)
     _HELD[str(path)] = lock
     return lock
+
+
+def open_rigctld_exit_record(
+    config: RigctldBackendConfig, *, cache_dir: str | Path | None = None
+) -> ResidentLock | None:
+    """Begin recording a managed session on an external rigctld endpoint.
+
+    A concurrent client can use the radio immediately. It skips the record
+    so it neither mistakes a live holder for a crash nor overwrites its hint.
+    """
+    host, separator, zone = config.host.strip().partition("%")
+    identity = f"rigctld:{host.lower()}{separator}{zone}:{config.port}"
+    try:
+        path = lock_file_for_identity(identity, cache_dir=cache_dir)
+        handle = _open_locked_file(path)
+    except ResidentAlreadyRunningError:
+        logger.info("rigctld exit record in use; starting without it")
+        return None
+    except OSError as exc:
+        logger.warning("rigctld exit record unavailable (%s); starting without it", exc)
+        return None
+    return ResidentLock(identity, path, handle)
+
+
+def _open_locked_file(path: Path) -> BinaryIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Open without truncation: a concurrent starter must leave the hint alone
+    # before taking the fixed lock byte, which can be locked past EOF.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        handle: BinaryIO = os.fdopen(fd, "r+b")
+    except OSError:
+        os.close(fd)
+        raise
+    try:
+        _lock_nonblocking(handle, path)
+    except (ResidentAlreadyRunningError, OSError):
+        try:
+            handle.close()
+        except OSError:
+            pass
+        raise
+    return handle
 
 
 def _lock_nonblocking(handle: BinaryIO, path: Path) -> None:

@@ -28,11 +28,13 @@ import pytest
 from fake_rigctld import FakeRigctldServer
 from integration.test_tx_under_fault_matrix import _WsKeyClient
 from rigplane import cli
+from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.cli._instance_guard import ResidentLock, open_rigctld_exit_record
 from rigplane.diagnostics.contributors.radio import RadioContributor
 from rigplane.radio import IcomRadio
 from rigplane.runtime.managed_tx_composition import (
@@ -84,6 +86,8 @@ class _Rig:
     radio: Any = None
     composition: Any = None
     server: Any = None
+    rigctld_config: RigctldBackendConfig | None = None
+    exit_record: ResidentLock | None = None
 
     def record(self, open_link: Callable[..., Awaitable[Any]]) -> Any:
         async def recorded(*args: Any, **kwargs: Any) -> Any:
@@ -146,6 +150,7 @@ async def _rigctld_rig() -> _Rig:
         # Its own wait is a constant 2 s: tries 1.5 s and 3.5 s after the stop.
         widened_s=0.0,
         stop_after_try_s=0.5,
+        rigctld_config=RigctldBackendConfig(host=host, port=port),
     )
     return rig
 
@@ -300,8 +305,18 @@ _RIGS: dict[str, Callable[[], Awaitable[_Rig]]] = {
 async def _start(rig: _Rig, config_path: Path, previous_exit_clean: bool) -> None:
     """One process start, in the CLI's order."""
     rig.radio = rig.new_radio()
+    if rig.rigctld_config is not None:
+        rig.exit_record = open_rigctld_exit_record(
+            rig.rigctld_config, cache_dir=config_path.parent
+        )
+        assert rig.exit_record is not None
     rig.composition = ManagedTxComposition(
-        rig.radio, config_path=config_path, previous_exit_clean=previous_exit_clean
+        rig.radio,
+        config_path=config_path,
+        previous_exit_clean=previous_exit_clean,
+        release_unverified_startup_tx=(
+            rig.exit_record is not None and rig.exit_record.previous_exit_unclean
+        ),
     )
     install_managed_tx_composition(rig.radio, rig.composition)
     rig.server = WebServer(
@@ -323,14 +338,22 @@ async def _start(rig: _Rig, config_path: Path, previous_exit_clean: bool) -> Non
 
 async def _quit(rig: _Rig) -> bool:
     """The CLI's drain; whether the exit is recorded as clean."""
-    return await cli._shutdown_managed_tx_composition(rig.composition)
+    clean = await cli._shutdown_managed_tx_composition(rig.composition)
+    if clean and rig.exit_record is not None:
+        rig.exit_record.mark_clean_exit()
+    return clean
 
 
 async def _end(rig: _Rig) -> None:
     try:
         await rig.server.stop()
     finally:
-        await rig.radio.disconnect()
+        try:
+            await rig.radio.disconnect()
+        finally:
+            if rig.exit_record is not None:
+                rig.exit_record.close()
+                rig.exit_record = None
 
 
 @pytest.fixture(params=list(_RIGS))
@@ -422,7 +445,6 @@ async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) 
 
 async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     rig: _Rig,
-    request: pytest.FixtureRequest,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -458,11 +480,7 @@ async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     await rig.restore()
     offs = rig.offs()
     await _start(rig, tmp_path / "tx.json", previous_exit_clean=clean)
-    if "rigctld" in request.node.callspec.id:
-        # rigctld's reading carries no proof that it is fresh, and a start
-        # writes nothing on such a reading (MOR-4186): it only warns.
-        assert rig.offs() == offs
-        return
     await await_until(
         lambda: not rig.keyed(), timeout=15, description="the next start to release"
     )
+    assert rig.offs() > offs

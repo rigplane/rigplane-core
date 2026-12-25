@@ -105,6 +105,7 @@ from rigplane.cli._instance_guard import (  # noqa: E402
     ResidentLock,
     acquire_resident_lock,
     guards_backend,
+    open_rigctld_exit_record,
     radio_lock_identity,
 )
 from rigplane.cli._validate import (  # noqa: E402
@@ -3020,6 +3021,7 @@ async def _run_with_startup_output(
 
     managed_tx_composition: ManagedTxCompositionPort | None = None
     candidate_composition: ManagedTxComposition | None = None
+    rigctld_exit_record: ResidentLock | None = None
     if args.command in ("web", "station"):
         try:
             import platformdirs
@@ -3027,21 +3029,30 @@ async def _run_with_startup_output(
             from rigplane._platformdirs_migration import migrate_legacy_platformdirs
 
             migrate_legacy_platformdirs()
+            if isinstance(config, RigctldBackendConfig):
+                rigctld_exit_record = open_rigctld_exit_record(config)
             candidate_composition = ManagedTxComposition(
                 cast(ManagedTxActuator, radio),
                 config_path=(
                     Path(platformdirs.user_config_path("rigplane")) / "managed-tx.json"
                 ),
-                # rigctld has no lock, so no record of the last exit. Its
-                # PTT reading proves no fresh read either, so a start that
-                # finds it transmitting only warns.
+                # The rigctld record is used only for startup release. Its
+                # later automatic releases still use the existing settlement.
                 previous_exit_clean=lock is not None and lock.previous_exit_clean,
+                release_unverified_startup_tx=(
+                    rigctld_exit_record is not None
+                    and rigctld_exit_record.previous_exit_unclean
+                ),
             )
             install_managed_tx_composition(radio, candidate_composition)
             managed_tx_composition = candidate_composition
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            if candidate_composition is not None:
-                await _shutdown_managed_tx_composition(candidate_composition)
+            try:
+                if candidate_composition is not None:
+                    await _shutdown_managed_tx_composition(candidate_composition)
+            finally:
+                if rigctld_exit_record is not None:
+                    rigctld_exit_record.close()
             print(f"Error: managed TX composition unavailable: {exc}", file=sys.stderr)
             return 1
 
@@ -3051,13 +3062,17 @@ async def _run_with_startup_output(
         backstop = _ShutdownBackstop(shutdown_task, _first_signal_shutdown_bound_s())
 
     def mark_clean_exit() -> None:
-        # Not by a run that never learned whether the last one left a key.
-        if (
-            lock is not None
-            and candidate_composition is not None
-            and candidate_composition.startup_settled
+        if candidate_composition is None:
+            return
+        record = rigctld_exit_record or lock
+        if record is not None and (
+            candidate_composition.startup_settled
+            or (
+                rigctld_exit_record is not None
+                and candidate_composition.shutdown_settled_startup
+            )
         ):
-            lock.mark_clean_exit()
+            record.mark_clean_exit()
 
     session = (
         radio
@@ -3262,10 +3277,14 @@ async def _run_with_startup_output(
             return 3
         return 1
     finally:
-        if isinstance(session, _ManagedTxRadioSession):
-            await session.shutdown()
-        if backstop is not None:
-            backstop.disarm()
+        try:
+            if isinstance(session, _ManagedTxRadioSession):
+                await session.shutdown()
+        finally:
+            if rigctld_exit_record is not None:
+                rigctld_exit_record.close()
+            if backstop is not None:
+                backstop.disarm()
 
 
 def _audio_frame_bytes(

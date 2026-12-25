@@ -1,8 +1,7 @@
-"""MOR-6200: a start answers only for a key the previous process may have left.
+"""MOR-6200 and MOR-6495: recover a key the previous process may have left.
 
-Real ``rigplane web`` child processes, one after another, over one LAN radio
-simulator in this process that keeps transmitting when a session ends. The only
-thing the children share is the per-radio lock file of the instance guard.
+Real ``rigplane web`` child processes, one after another, over a LAN radio
+or external rigctld simulator that keeps transmitting when a session ends.
 
 A reconnect inside one process is ``tests/test_managed_tx_releases_only_ours``.
 
@@ -16,21 +15,23 @@ import contextlib
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Generic, TypeVar
 
 import pytest
 
 # Make tests/integration/ importable.
 sys.path.insert(0, str(Path(__file__).parent))
 
+from fake_rigctld import FakeRigctldServer  # noqa: E402
 from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
 from test_tx_under_fault_matrix import _http_json  # noqa: E402
 
 pytestmark = [
     pytest.mark.mock_integration,
-    pytest.mark.realtime(reason="real child processes, real UDP simulator"),
+    pytest.mark.realtime(reason="real child processes and loopback simulators"),
     pytest.mark.timeout(240),
     pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals"),
 ]
@@ -38,14 +39,25 @@ pytestmark = [
 _START_BUDGET_S = 90.0
 _EXIT_BUDGET_S = 45.0
 _PTT_OFF = b"\x00\x00"
+_Simulator = TypeVar("_Simulator", MockIcomRadio, FakeRigctldServer)
 
 
-class _Station:
+class _Station(Generic[_Simulator]):
     """Starts ``rigplane web`` children that share one home directory."""
 
-    def __init__(self, sim: MockIcomRadio, home: Path) -> None:
+    def __init__(
+        self,
+        sim: _Simulator,
+        home: Path,
+        radio_args: tuple[str, ...],
+        ptt_on: Callable[[], bool],
+        offs: Callable[[], int],
+    ) -> None:
         self.sim = sim
         self.home = home
+        self.radio_args = radio_args
+        self.ptt_on = ptt_on
+        self.offs = offs
         self.port = 0
         self.child: asyncio.subprocess.Process | None = None
 
@@ -61,9 +73,10 @@ class _Station:
         }
         with open(self.home / "child.log", "ab") as log:
             self.child = await asyncio.create_subprocess_exec(
-                *(sys.executable, "-m", "rigplane", "--host", "127.0.0.1"),
-                *("--control-port", str(self.sim.control_port)),
-                *("--user", "testuser", "--pass", "testpass", "--model", "IC-7610"),
+                sys.executable,
+                "-m",
+                "rigplane",
+                *self.radio_args,
                 *("web", "--listen", "127.0.0.1", "--port", str(self.port)),
                 *("--no-rigctld", "--no-discovery"),
                 stdout=log,
@@ -94,7 +107,7 @@ class _Station:
             {"operation": "transmit_on"},
         )
         assert status == 202, body
-        await await_until(lambda: self.sim.ptt_on, timeout=10)
+        await await_until(self.ptt_on, timeout=10)
 
     async def quit(self) -> None:
         assert self.child is not None
@@ -106,30 +119,47 @@ class _Station:
         self.child.kill()
         await self.child.wait()
 
-    def offs(self) -> int:
-        return sum(1 for _, on in self.sim.ptt_set_writes if not on)
+    async def cleanup(self) -> None:
+        if self.child is not None and self.child.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self.child.kill()
+            await self.child.wait()
 
     def log(self) -> str:
         return (self.home / "child.log").read_text(errors="replace")[-4000:]
 
 
 @pytest.fixture
-async def station(tmp_path: Path) -> AsyncIterator[_Station]:
+async def station(tmp_path: Path) -> AsyncIterator[_Station[MockIcomRadio]]:
     sim = MockIcomRadio(stateful_ptt=True, ptt_on_session_loss="hold")
     await sim.start()
-    built = _Station(sim, tmp_path)
+    built = _Station(
+        sim,
+        tmp_path,
+        (
+            "--host",
+            "127.0.0.1",
+            "--control-port",
+            str(sim.control_port),
+            "--user",
+            "testuser",
+            "--pass",
+            "testpass",
+            "--model",
+            "IC-7610",
+        ),
+        lambda: sim.ptt_on,
+        lambda: sum(1 for _, on in sim.ptt_set_writes if not on),
+    )
     try:
         yield built
     finally:
-        if built.child is not None and built.child.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                built.child.kill()
-            await built.child.wait()
+        await built.cleanup()
         await sim.stop()
 
 
 async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
-    station: _Station,
+    station: _Station[MockIcomRadio],
 ) -> None:
     await station.start()
     await station.quit()
@@ -145,7 +175,9 @@ async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
     assert station.sim.ptt_on
 
 
-async def test_after_a_kill_the_key_it_left_is_released(station: _Station) -> None:
+async def test_after_a_kill_the_key_it_left_is_released(
+    station: _Station[MockIcomRadio],
+) -> None:
     await station.start()
     await station.quit()  # a clean record from before must not survive
     await station.start()
@@ -157,7 +189,7 @@ async def test_after_a_kill_the_key_it_left_is_released(station: _Station) -> No
 
 
 async def test_after_an_unconfirmed_release_at_quit_it_is_released(
-    station: _Station, monkeypatch: pytest.MonkeyPatch
+    station: _Station[MockIcomRadio], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sim = station.sim
     await station.start()
@@ -177,8 +209,80 @@ async def test_after_an_unconfirmed_release_at_quit_it_is_released(
     await await_until(lambda: not sim.ptt_on, timeout=15)
 
 
-async def test_the_first_start_ever_releases_a_keyed_radio(station: _Station) -> None:
+async def test_the_first_start_ever_releases_a_keyed_radio(
+    station: _Station[MockIcomRadio],
+) -> None:
     station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
     await station.start()
     await await_until(lambda: not station.sim.ptt_on, timeout=15)
     assert station.offs()
+
+
+@pytest.fixture
+async def rigctld_station(tmp_path: Path) -> AsyncIterator[_Station[FakeRigctldServer]]:
+    async with FakeRigctldServer() as sim:
+        host, port = sim.address
+        built = _Station(
+            sim,
+            tmp_path,
+            ("--backend", "rigctld", "--host", host, "--control-port", str(port)),
+            lambda: sim.state.ptt != 0,
+            lambda: sim.commands_seen.count("T 0"),
+        )
+        try:
+            yield built
+        finally:
+            await built.cleanup()
+
+
+@pytest.mark.parametrize("previous_clean_exit", [False, True], ids=["first", "clean"])
+async def test_rigctld_start_leaves_foreign_tx_on(
+    rigctld_station: _Station[FakeRigctldServer], previous_clean_exit: bool
+) -> None:
+    station = rigctld_station
+    if previous_clean_exit:
+        await station.start()
+        await station.key()
+        await station.quit()
+        assert not station.ptt_on(), station.log()
+    station.sim.state.ptt = 1
+    before = station.offs()
+    first_command = len(station.sim.commands_seen)
+    await station.start()
+    assert "t" in station.sim.commands_seen[first_command:], station.log()
+    assert station.ptt_on(), station.log()
+    assert station.offs() == before, station.log()
+
+
+async def test_rigctld_start_releases_tx_left_by_a_crash(
+    rigctld_station: _Station[FakeRigctldServer],
+) -> None:
+    station = rigctld_station
+    await station.start()
+    await station.quit()  # The next run must replace this clean record.
+    await station.start()
+    await station.key()
+    await station.kill()
+    assert station.ptt_on()
+    before = station.offs()
+    await station.start()
+    await await_until(lambda: not station.ptt_on(), timeout=15)
+    assert station.offs() > before
+
+
+async def test_rigctld_start_releases_tx_left_by_an_unconfirmed_quit(
+    rigctld_station: _Station[FakeRigctldServer],
+) -> None:
+    station = rigctld_station
+    await station.start()
+    await station.key()
+    before = station.offs()
+    station.sim.behavior.unsupported_commands.add("T 0")
+    await station.quit()
+    assert station.ptt_on(), station.log()
+    assert station.offs() > before, station.log()
+    station.sim.behavior.unsupported_commands.remove("T 0")
+    before = station.offs()
+    await station.start()
+    await await_until(lambda: not station.ptt_on(), timeout=15)
+    assert station.offs() > before
