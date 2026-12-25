@@ -171,9 +171,9 @@ const NEAREST_CSV_MODE: ReadonlyMap<string, string> = new Map([
 export const RIGPLANE_MODE_COLUMN = 'RigPlane mode';
 
 /**
- * Whether a `RigPlane mode` cell may be used (MOR-6530): non-blank, within
- * the name length, and free of control characters. Export and import share
- * this check, so export never writes a value that import silently ignores.
+ * Whether a `RigPlane mode` cell may be used on import (MOR-6530): non-blank,
+ * within the name length, and free of control characters. A bad cell is
+ * ignored, never a failure.
  */
 export function isRigplaneModeCellValid(cell: string): boolean {
   return cell !== '' && cell.length <= MAX_MEMORY_CSV_NAME_LENGTH && !hasControlChars(cell);

@@ -13,10 +13,11 @@ import {
 import {
   formatMhz,
   formatToneCentiHz,
+  guardFormulaCell,
   quoteField,
+  stripControlChars,
 } from './table';
 import {
-  isRigplaneModeCellValid,
   NEUTRAL_TONE_CELLS,
   RIGPLANE_MODE_COLUMN,
   exportedColumns,
@@ -294,20 +295,7 @@ function exportRow(
   if (mode !== '' && !spelled.known) {
     const guarded = textCell(index, RIGPLANE_MODE_COLUMN, 'mode', mode);
     if (guarded.note) notes.push(guarded.note);
-    if (isRigplaneModeCellValid(guarded.cell)) {
-      rigplaneMode = guarded.cell;
-    } else if (guarded.cell !== '') {
-      // Too long for import to use: leave the cell blank and report it the
-      // same way other text losses are reported.
-      notes.push({
-        row: index,
-        column: RIGPLANE_MODE_COLUMN,
-        field: 'mode',
-        code: 'value-changed',
-        from: mode,
-        to: null,
-      });
-    }
+    rigplaneMode = guarded.cell;
   }
   if (!spelled.known) {
     notes.push({

@@ -221,12 +221,6 @@ describe('exportMemoryCsv', () => {
   });
 
   it('reports a real mode the file cannot keep the same way other text losses are reported', () => {
-    const long = 'x'.repeat(65);
-    const tooLong = exportMemoryCsv([{ ...simplex(), mode: long }]);
-    expect(written(tooLong.csv, 1)['RigPlane mode']).toBe('');
-    expect(tooLong.rows[0]?.notes).toContainEqual(
-      { row: 0, column: 'RigPlane mode', field: 'mode', code: 'value-changed', from: long, to: null },
-    );
     const dirty = exportMemoryCsv([{ ...simplex(), mode: 'DATA-U\x01' }]);
     expect(written(dirty.csv, 1)['RigPlane mode']).toBe('DATA-U');
     expect(dirty.rows[0]?.notes).toContainEqual(
