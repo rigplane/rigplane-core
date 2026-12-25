@@ -221,10 +221,12 @@ describe('installed host API v3 with production UI handlers', () => {
   it.each([true, false])('keeps mounted pickers and the host catalogue synchronized with DEV=%s', async development => {
     vi.stubEnv('DEV', development);
     await start(2);
-    // MOR-6565: the shipped catalogue hides both development layouts (sdr-test
-    // and the display-only dual-sdr-face) with the same gate.
+    // MOR-6565/MOR-6575: the shipped catalogue hides the development layouts
+    // (sdr-test and the display-only dual-sdr-face) and the three
+    // display-only segmentline layouts with the same gate.
     const expected = new Set([...CANONICAL_LAYOUT_MODES]
-      .filter(mode => development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face')));
+      .filter(mode => development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face'
+        && mode !== 'peer-split' && mode !== 'unified-instrument' && mode !== 'panadapter-first')));
     expect(new Set(host().getLayouts().map(option => option.value))).toEqual(expected);
     for (const layout of expected) {
       expect(host().setLayout(layout)).toBe(true);

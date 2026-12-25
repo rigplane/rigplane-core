@@ -700,7 +700,7 @@ and lazy-loaded through `skins/registry.ts`:
    - `lcd-scope` -> LCD Scope skin (IC-7300-style scope-dominant)
    - `standard` -> desktop-v2 skin
    - `sdr-test` -> SDR Screen test skin (development only, hidden in shipped builds)
-   - `peer-split`, `unified-instrument`, `panadapter-first` -> their respective LCD shell presentations on a dual-receiver radio; on a single-receiver radio each falls back to `lcd-cockpit`
+   - `peer-split`, `unified-instrument`, `panadapter-first` -> hidden in the shipped build (see below); a saved value opens the declared manifest fallback (`lcd-cockpit`) on any radio
    - `dual-sdr-face` -> dual-receiver SDR instrument face (development only, hidden in shipped builds: the face is display-only — its controls are disabled and it sends no command)
    - `auto` -> desktop-v2 unconditionally; scope availability does not affect this resolution.
 

@@ -192,7 +192,8 @@ import { getLayoutMode } from '$lib/stores/layout.svelte';
 import { getWorkspace, initWorkspaceStore } from '../../../presentation/workspace/store.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
 import { topologyFixtures, type TopologyFixtureId } from '../../../semantic/fixtures/topologies';
-import { loadSkin, resolveSkinId } from '../../../skins/registry';
+import { resolveSkinId } from '../../../skins/registry';
+import LcdCockpitSkin from '../../../skins/lcd-cockpit/LcdCockpitSkin.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' };
 const receiver = (hz: number) => ({ freqHz: hz, mode: 'USB', filter: 1, dataMode: 0 });
@@ -288,7 +289,7 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
     },
   );
 
-  it('the mounted fallback skin keys the transmitter on click', async () => {
+  it('the mounted fallback skin keys the transmitter on click', () => {
     seedWorkspace('peer-split');
     const mode = getLayoutMode(false);
     const skin = resolveSkinId({
@@ -299,10 +300,9 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
     });
     expect(skin).toBe('lcd-cockpit');
 
-    const Skin = await loadSkin(skin);
     target = document.createElement('div');
     document.body.appendChild(target);
-    mounted.push(mount(Skin, { target }));
+    mounted.push(mount(LcdCockpitSkin, { target }));
     flushSync();
 
     const key = target.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]');
