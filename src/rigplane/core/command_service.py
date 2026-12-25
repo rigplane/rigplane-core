@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from rigplane.core.acquisition_scheduler import AcquisitionPriority, AcquisitionStatus
 from rigplane.core.command_dispatch import (
@@ -54,6 +54,7 @@ _WRITE_CONFIRMATION_MAX_AGE = 1e-9
 
 __all__ = [
     "COMMAND_OUTCOME_INVALIDATED",
+    "FrequencyRefusal",
     "CommandExecutionInvalidatedError",
     "CommandExecutionResult",
     "CommandExecutor",
@@ -95,6 +96,44 @@ LifecycleSubscriber = Callable[[CommandLifecycleEvent], None]
 #: RP-ML-005 notification code, MOR-2847) read this structured outcome
 #: instead of matching the free-text reason.
 COMMAND_OUTCOME_INVALIDATED = "commandInvalidated"
+
+
+@dataclass(frozen=True, slots=True)
+class FrequencyRefusal:
+    """A tuning command the radio refused: what was asked, where it stayed.
+
+    MOR-6250. The backend that sees the refusal ends the command with
+    :meth:`to_details`; the web server reads it back to tell the operator in
+    their own language instead of passing the English reason on.
+    """
+
+    OUTCOME: ClassVar[str] = "frequencyRefused"
+
+    requested_hz: int
+    kept_hz: int
+
+    def __str__(self) -> str:
+        return (
+            f"The radio did not accept {self.requested_hz / 1e6:.6f} MHz "
+            f"and stayed on {self.kept_hz / 1e6:.6f} MHz."
+        )
+
+    def to_details(self) -> dict[str, Any]:
+        return {
+            "outcome": self.OUTCOME,
+            "requestedHz": self.requested_hz,
+            "keptHz": self.kept_hz,
+        }
+
+    @classmethod
+    def from_details(cls, details: Mapping[str, Any] | None) -> FrequencyRefusal | None:
+        """The refusal *details* carry, or ``None`` when they carry none."""
+        if details is None or details.get("outcome") != cls.OUTCOME:
+            return None
+        requested, kept = details.get("requestedHz"), details.get("keptHz")
+        if type(requested) is not int or type(kept) is not int:
+            return None
+        return cls(requested_hz=requested, kept_hz=kept)
 
 
 class CommandExecutionInvalidatedError(RuntimeError):

@@ -32,6 +32,7 @@
           6
         ]
       },
+      "agcSMeterStopsMode":0,
       "antennas": 1,
       "attLabels": {
         "0": "OFF",

@@ -30,6 +30,10 @@ class FakeRigctldState:
     """Mutable radio state exposed through fake ``rigctld`` commands."""
 
     frequency_hz: int = 14_074_000
+    # Frequencies the radio refuses while the daemon still answers
+    # ``RPRT 0`` and the radio keeps the old one (FTX-1 with Hamlib 4.7.2,
+    # measured 2026-12-22, MOR-6250).
+    silently_refused_hz: frozenset[int] = frozenset()
     mode: str = "USB"
     passband_hz: int = 2400
     ptt: int = 0
@@ -289,9 +293,11 @@ class FakeRigctldServer:
             if len(tokens) != 2:
                 return _error(HamlibError.EINVAL)
             try:
-                self.state.frequency_hz = int(tokens[1])
+                frequency_hz = int(tokens[1])
             except ValueError:
                 return _error(HamlibError.EINVAL)
+            if frequency_hz not in self.state.silently_refused_hz:
+                self.state.frequency_hz = frequency_hz
             return _ok()
 
         if key in _GET_MODE:

@@ -66,6 +66,7 @@ from ..core.acquisition_scheduler import (
 from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
+    FrequencyRefusal,
     CommandExecutionResult,
     CommandService,
     command_intent_from_request,
@@ -936,6 +937,12 @@ def _serialize_agc_readback(profile: "RadioProfile") -> dict[str, object] | None
         "autoMode": profile.agc_auto_mode,
         "autoSpeedLabels": profile.agc_auto_speed_labels,
     }
+
+
+def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
+    """The AGC mode that can stop the S-meter, only for radios that declare it."""
+    mode = profile.agc_s_meter_stops_mode
+    return {} if mode is None else {"agcSMeterStopsMode": mode}
 
 
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
@@ -3684,13 +3691,23 @@ class WebServer:
             if outcome == COMMAND_OUTCOME_INVALIDATED
             else "commandExecutionFailed"
         )
+        params = {"reason": reason}
+        refusal = FrequencyRefusal.from_details(event.details)
+        if refusal is not None:
+            # MOR-6250: no ``reason`` here -- the toast would append its
+            # English text to the translated line.
+            code = "frequencyRefused"
+            params = {
+                "requested": f"{refusal.requested_hz / 1e6:.6f}",
+                "kept": f"{refusal.kept_hz / 1e6:.6f}",
+            }
         self.send_notification_to_session(
             session_id,
             "error",
             f"Command failed: {reason}",
             "command",
             code=code,
-            params={"reason": reason},
+            params=params,
         )
         self._send_lifecycle(event)
 
@@ -3797,6 +3814,17 @@ class WebServer:
             if details.get("outcome") != COMMAND_OUTCOME_INVALIDATED:
                 return False
             public_details = {"outcome": COMMAND_OUTCOME_INVALIDATED}
+        elif event.state == "failed" and set(details) == {
+            "session_id",
+            "outcome",
+            "requestedHz",
+            "keptHz",
+        }:
+            # MOR-6250: the frequencies ride on the notification; the
+            # lifecycle frame only names the outcome.
+            if FrequencyRefusal.from_details(details) is None:
+                return False
+            public_details = {"outcome": FrequencyRefusal.OUTCOME}
         elif set(details) != {"session_id"}:
             return False
         acknowledged = any(
@@ -5064,6 +5092,7 @@ class WebServer:
                     ),
                     "agcLabels": profile.agc_labels,
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
@@ -6038,6 +6067,7 @@ class WebServer:
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels

@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { createSmoother } from '$lib/utils/smoothing.svelte';
-  import type { DisplayValue } from '../../semantic/radio-display-model';
+  import type { DisplaySMeter } from '../../semantic/radio-display-model';
+  import { sMeterStopTitle } from '../../semantic/s-meter-stop-text';
   import { isSmeterCalibrated } from '../../components-v2/meters/smeter-scale';
   import { meterFill } from './lcd-display-helpers';
 
   interface Props {
-    field: DisplayValue<number>;
+    field: DisplaySMeter;
   }
 
   let { field }: Props = $props();
@@ -32,7 +33,7 @@
   });
 </script>
 
-<div class="s-meter" data-state={field.state}>
+<div class="s-meter" data-state={field.state} title={sMeterStopTitle(field.stoppedBy)}>
   <span class="meter-label">{calibrated ? 'S' : ''}</span>
   <div class="meter-track">
     <div class="meter-fill" style:width={`${displayFill * 100}%`}></div>
