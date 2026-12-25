@@ -2571,9 +2571,12 @@ class _Ftx1CriticalRadio:
         # profile's state-acquisition block, plus the FT answer map from
         # the real FTX-1 profile contract (``RadioProfile.tx_func``), which
         # ``_read_tx_target`` reads directly to interpret the ``FT;`` digit.
+        real = get_radio_profile("yaesu_ftx1")
         return SimpleNamespace(
             state_acquisition=self._acquisition_scheduler._profile,
-            tx_func=get_radio_profile("yaesu_ftx1").tx_func,
+            tx_func=real.tx_func,
+            pre_band_groups=real.pre_band_groups,
+            resolve_pre_band_group=real.resolve_pre_band_group,
         )
 
     @property

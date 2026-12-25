@@ -7,7 +7,7 @@ import asyncio
 import logging
 import struct
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import combinations, pairwise
 from statistics import median
@@ -355,6 +355,8 @@ _RX_HEADROOM = 0.040
 # How long past its deadline a number the radio has not sent yet is covered
 # with silence before it is given up as lost (MOR-5193).
 _RX_LATE_GRACE = 0.040
+# The radio sends 20 ms blocks: a later fragment is early by its place in one.
+_RX_BLOCK = 0.020
 _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
@@ -377,6 +379,14 @@ _PCM_FRAME_BYTES = {
     AudioCodec.PCM_2CH_8BIT: 2,
     AudioCodec.PCM_1CH_16BIT: 2,
     AudioCodec.PCM_2CH_16BIT: 4,
+}
+
+#: Sample width for the PCM codecs that crossfade (u-law/Opus keep the hard cut).
+_PCM_SAMPLE_WIDTH = {
+    AudioCodec.PCM_1CH_8BIT: 1,
+    AudioCodec.PCM_2CH_8BIT: 1,
+    AudioCodec.PCM_1CH_16BIT: 2,
+    AudioCodec.PCM_2CH_16BIT: 2,
 }
 
 
@@ -426,6 +436,7 @@ class _RxPlayoutBuffer:
         self.clock = clock
         self._frame_bytes = _PCM_FRAME_BYTES.get(codec, 0)
         self._bytes_per_second = self._frame_bytes * sample_rate
+        self._sample_width = _PCM_SAMPLE_WIDTH.get(codec)
         self._silence_byte = (
             b"\xff"
             if codec in (AudioCodec.ULAW_1CH, AudioCodec.ULAW_2CH)
@@ -511,18 +522,25 @@ class _RxPlayoutBuffer:
         ms = round(min(excursion, _RX_MAX_DELAY - _RX_HEADROOM) * 1000)
         if ms + round(_RX_HEADROOM * 1000) <= round(_RX_MIN_DELAY * 1000):
             return
-        self._last_excursion = max(self._last_excursion, now)
+        if (ms / 1000 + _RX_HEADROOM) > self.delay - self._last_duration:
+            # Only an excursion that needs the present delay restarts the calm
+            # window; a smaller one just limits how far the delay may fall.
+            self._last_excursion = max(self._last_excursion, now)
         while self._peaks and self._peaks[0][0] <= now - _RX_CALM_WINDOW:
             self._peaks.popleft()
         while self._peaks and self._peaks[-1][1] <= ms:
             self._peaks.pop()
         self._peaks.append((now, ms))
 
-    def target(self, now: float) -> float:
+    def _needed(self, now: float) -> float:
+        """The delay that covers every excursion inside the calm window."""
         for arrived, ms in self._peaks.copy():
             if arrived > now - _RX_CALM_WINDOW:
-                return (ms + round(_RX_HEADROOM * 1000)) / 1000
-        return max(_RX_MIN_DELAY, self.delay - self._decay_budget(now))
+                return max(_RX_MIN_DELAY, (ms + round(_RX_HEADROOM * 1000)) / 1000)
+        return _RX_MIN_DELAY
+
+    def target(self, now: float) -> float:
+        return max(self._needed(now), self.delay - self._decay_budget(now))
 
     def _decay_budget(self, now: float) -> float:
         calm_since = max(self._last_excursion + _RX_CALM_WINDOW, self._decay_at)
@@ -536,6 +554,26 @@ class _RxPlayoutBuffer:
         # During a loss burst, stop extrapolating beyond the next window.
         elapsed = min(media_at - anchor, 2 * _RX_CADENCE_WINDOW)
         return media_at + phase + elapsed * self._source_rate_deficit
+
+    def _source_offset(self) -> float:
+        """How late even the quickest recent packet is; negative means early."""
+        samples = self._cadence_samples
+        if self._paced_source or len(samples) < _RX_CADENCE_MAX_SAMPLES:
+            return 0.0
+        return min(phase for _, phase in samples) - self._lag
+
+    def _absorb_source_offset(self) -> None:
+        """Move lateness shared by all recent packets from the delay to the clock.
+
+        The playout deadlines stay where they are (MOR-6520).
+        """
+        ms = round(min(self.delay - _RX_MIN_DELAY, self._source_offset()) * 1000)
+        if ms <= 0:
+            return
+        self.delay -= ms / 1000
+        self._media_at += ms / 1000
+        self._lag += ms / 1000
+        self._peaks = deque((at, peak - ms) for at, peak in self._peaks)
 
     def _track_cadence(self, now: float, arrival: float) -> None:
         media_at = self._media_at - self._lag
@@ -745,6 +783,7 @@ class _RxPlayoutBuffer:
             # Its old deadlines can expire media, but cannot measure cadence.
             if not (self._paced_source and self._resuming):
                 self._track_cadence(now, arrival)
+                self._absorb_source_offset()
                 source_at = self._source_time()
                 self._observe(
                     now,
@@ -756,15 +795,16 @@ class _RxPlayoutBuffer:
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
             if self._resuming and seq == self._newest and not timely:
                 # Keep the old deadlines for the earlier media in a burst.
-                # Restart at the newest arrival without adding buffer delay.
-                self.delay = max(self.delay, target)
-                self._media_at = arrival - self.delay
+                # Restart at the newest arrival like a new stream: buffer it for
+                # the delay the link needed before the gap. The burst's peaks
+                # were measured on the clock this restart replaces (MOR-6520).
+                self._media_at = arrival
                 self._lag = 0.0
                 self._cadence_samples.clear()
                 self._cadence_low = None
-                source_at = self._media_at
-                deadline = arrival
-                timely = True
+                self._peaks.clear()
+                self._last_excursion = now
+                return None
         # A late event-loop wakeup cannot send a backlog past the hard cap.
         past_cap = now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
         expired = past_cap or now >= deadline + duration
@@ -785,7 +825,7 @@ class _RxPlayoutBuffer:
             budget = self._decay_budget(now)
             if (
                 budget + _CLOCK_EPSILON >= duration
-                and self.delay - _RX_MIN_DELAY >= duration
+                and self.delay - self._needed(now) >= duration
             ):
                 # Use this silence slot to shorten a grown jitter delay.
                 self.delay -= duration
@@ -906,22 +946,24 @@ class _RxPlayoutBuffer:
         if self._paced_source and self._source_rate_deficit > _CLOCK_EPSILON:
             return False  # The source deficit provides silence slots for decay.
         duration = datagram.duration
-        # Paced lag tracks the source clock. Only unpaced waits can be undone
-        # by consuming buffered media during calm playout.
-        repayable_lag = 0.0 if self._paced_source else self._lag
-        reduction = self.delay - _RX_MIN_DELAY + repayable_lag
+        # Media that waits longer than the delay even in the latest packets can
+        # be consumed during calm playout.
+        repayable_lag = max(0.0, -self._source_offset() - _RX_BLOCK)
+        needed = min(self.delay, self._needed(now))
+        reduction = self.delay - needed + repayable_lag
+        if reduction <= _CLOCK_EPSILON:
+            # Calm time spent at the needed delay must not pay for a sudden
+            # drop when the excursion that needed it leaves the window.
+            self._decay_at = now
+            return False
         budget = self._decay_budget(now)
         successor = self._buffer.get(next_seq)
-        if (
-            successor is None
-            or reduction <= _CLOCK_EPSILON
-            or budget + _CLOCK_EPSILON < min(duration, reduction)
-        ):
+        if successor is None or budget + _CLOCK_EPSILON < min(duration, reduction):
             return False
         if reduction < duration:
             self._media_at -= repayable_lag
             self._lag -= repayable_lag
-            self.delay = _RX_MIN_DELAY
+            self.delay = needed
             return False
         if self._frame_bytes:
             data = datagram.packet.data
@@ -930,12 +972,55 @@ class _RxPlayoutBuffer:
                 self._silence_byte
             ) != len(data):
                 return False
+        self._crossfade_successor(datagram.packet.data, next_seq)
         repaid = min(duration, repayable_lag)
         self._media_at -= repaid
         self._lag -= repaid
         self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
+
+    def _crossfade_successor(self, dropped: bytes, next_seq: int) -> None:
+        """Fade the successor head from the dropped head (~3 ms, PCM only)."""
+        successor = self._buffer.get(next_seq) if self._sample_width else None
+        if successor is None:
+            return  # u-law and Opus keep the hard cut
+        width = self._sample_width or 1
+        data = successor.packet.data
+        rate = self._bytes_per_second // self._frame_bytes
+        frames = min(
+            round(rate * 0.003),
+            len(dropped) // self._frame_bytes,
+            len(data) // self._frame_bytes,
+        )
+        if frames <= 0:
+            return
+        channels = self._frame_bytes // width
+        head = bytearray()
+        for frame in range(frames):
+            weight = frame / max(1, frames - 1)
+            for channel in range(channels):
+                offset = (frame * channels + channel) * width
+                if width == 2:
+                    old = int.from_bytes(
+                        dropped[offset : offset + 2], "little", signed=True
+                    )
+                    new = int.from_bytes(
+                        data[offset : offset + 2], "little", signed=True
+                    )
+                    head += round(old + (new - old) * weight).to_bytes(
+                        2, "little", signed=True
+                    )
+                else:
+                    head.append(
+                        round(
+                            dropped[offset] + (data[offset] - dropped[offset]) * weight
+                        )
+                    )
+        self._buffer[next_seq] = replace(
+            successor,
+            packet=replace(successor.packet, data=bytes(head) + data[len(head) :]),
+        )
 
 
 class AudioStream:
@@ -1289,13 +1374,16 @@ class AudioStream:
 
         Can be called while already receiving (full-duplex).
 
+        The packet numbers go on from the previous transmission: the radio's
+        session does, and the Xiegu G7250 plays nothing for a number it has
+        already seen (LIVE 2026-12-24, MOR-6522).
+
         Raises:
             AudioAlreadyStartedError: If already transmitting.
         """
         if self._state == AudioState.TRANSMITTING:
             raise AudioAlreadyStartedError("Already transmitting")
         self._state = AudioState.TRANSMITTING
-        self._tx_seq = 0
         self._tx_packets_sent = 0
         self._last_tx_frame_monotonic = None
         logger.info("Audio TX started")

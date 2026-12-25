@@ -102,6 +102,7 @@ from rigplane.cli._diagnose import (  # noqa: E402
 from rigplane.cli._instance_guard import (  # noqa: E402
     RESIDENT_COMMANDS,
     ResidentAlreadyRunningError,
+    ResidentLock,
     acquire_resident_lock,
     guards_backend,
     radio_lock_identity,
@@ -2567,7 +2568,8 @@ def _unconfirmed_unkey(
 
 async def _shutdown_managed_tx_composition(
     composition: ManagedTxCompositionPort,
-) -> None:
+) -> bool:
+    """Shut managed TX down; whether it ended with no release of ours owed."""
     session = composition.authority.snapshot_nowait().state.intent.owner_token
     termination = asyncio.Event()
     shutdown = asyncio.create_task(composition.shutdown(termination))
@@ -2588,7 +2590,7 @@ async def _shutdown_managed_tx_composition(
                 _unconfirmed_unkey(composition, session),
                 _MANAGED_TX_SHUTDOWN_SETTLE_S,
             )
-            return
+            return False
     if result is ShutdownResult.TERMINATED:
         logger.error(
             "managed TX shutdown: unkey not confirmed within %.1fs, the rig may"
@@ -2596,6 +2598,7 @@ async def _shutdown_managed_tx_composition(
             _MANAGED_TX_SHUTDOWN_DRAIN_S,
             _unconfirmed_unkey(composition, session),
         )
+    return result is ShutdownResult.DRAINED
 
 
 class _ManagedTxRadioSession:
@@ -2604,11 +2607,13 @@ class _ManagedTxRadioSession:
         radio: Any,
         composition: ManagedTxCompositionPort,
         backstop: _ShutdownBackstop | None = None,
+        on_clean_exit: Callable[[], None] | None = None,
     ) -> None:
+        self._on_clean_exit = on_clean_exit
         self._radio = radio
         self._composition = composition
         self._backstop = backstop
-        self._shutdown_task: asyncio.Task[None] | None = None
+        self._shutdown_task: asyncio.Task[bool] | None = None
         if backstop is not None:
             backstop.set_first_signal_release(self.begin_shutdown)
 
@@ -2635,7 +2640,7 @@ class _ManagedTxRadioSession:
             await self._composition.transport_ready(entered)
         return entered
 
-    def begin_shutdown(self) -> asyncio.Task[None]:
+    def begin_shutdown(self) -> asyncio.Task[bool]:
         task = self._shutdown_task
         if task is None:
             self._composition.authority.close_ingress_for_shutdown()
@@ -2649,15 +2654,17 @@ class _ManagedTxRadioSession:
                 )
         return task
 
-    async def shutdown(self) -> None:
-        await asyncio.shield(self.begin_shutdown())
+    async def shutdown(self) -> bool:
+        return await asyncio.shield(self.begin_shutdown())
 
     async def __aexit__(self, *exc: object) -> bool:
         result = False
         try:
-            await self.shutdown()
+            clean = await self.shutdown()
         finally:
             result = bool(await self._radio.__aexit__(*exc))
+        if clean and self._on_clean_exit is not None:
+            self._on_clean_exit()
         return result
 
 
@@ -2922,9 +2929,10 @@ async def _run_with_startup_output(
     # second token does not prevent it — so a refused one-shot never
     # reaches the radio. A resident start refused while a one-shot holds
     # the lock keeps the resident message (accepted cost).
+    lock: ResidentLock | None = None
     if guards_backend(config):
         try:
-            acquire_resident_lock(radio_lock_identity(config))
+            lock = acquire_resident_lock(radio_lock_identity(config))
         except ResidentAlreadyRunningError as exc:
             if args.command in RESIDENT_COMMANDS:
                 print(f"Error: {exc}", file=sys.stderr)
@@ -3008,8 +3016,8 @@ async def _run_with_startup_output(
             return 1
 
     managed_tx_composition: ManagedTxCompositionPort | None = None
+    candidate_composition: ManagedTxComposition | None = None
     if args.command in ("web", "station"):
-        candidate_composition: ManagedTxComposition | None = None
         try:
             import platformdirs
 
@@ -3021,6 +3029,10 @@ async def _run_with_startup_output(
                 config_path=(
                     Path(platformdirs.user_config_path("rigplane")) / "managed-tx.json"
                 ),
+                # rigctld has no lock, so no record of the last exit. Its
+                # PTT reading proves no fresh read either, so a start that
+                # finds it transmitting only warns.
+                previous_exit_clean=lock is not None and lock.previous_exit_clean,
             )
             install_managed_tx_composition(radio, candidate_composition)
             managed_tx_composition = candidate_composition
@@ -3034,10 +3046,22 @@ async def _run_with_startup_output(
     shutdown_task = asyncio.current_task()
     if args.command in ("web", "station") and shutdown_task is not None:
         backstop = _ShutdownBackstop(shutdown_task, _first_signal_shutdown_bound_s())
+
+    def mark_clean_exit() -> None:
+        # Not by a run that never learned whether the last one left a key.
+        if (
+            lock is not None
+            and candidate_composition is not None
+            and candidate_composition.startup_settled
+        ):
+            lock.mark_clean_exit()
+
     session = (
         radio
         if managed_tx_composition is None
-        else _ManagedTxRadioSession(radio, managed_tx_composition, backstop)
+        else _ManagedTxRadioSession(
+            radio, managed_tx_composition, backstop, mark_clean_exit
+        )
     )
     try:
         if args.command in ("web", "station") and (

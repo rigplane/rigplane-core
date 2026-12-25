@@ -41,7 +41,14 @@ from ...runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
-from .transport import _MODE_NAME, RigctldCommandError, RigctldTransport
+from .transport import (
+    _MODE_NAME,
+    RigctldCommandError,
+    RigctldControlSupport,
+    RigctldTransport,
+    parse_dump_state_control_support,
+    parse_dump_state_preamp_values,
+)
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -258,10 +265,23 @@ class RigctldClientObservationPoller:
         # ``authority_unavailable`` until the operator reconnects, while
         # a release (``force_off``) never needs the provider and keeps
         # working throughout.
+        # MOR-6232 review: a new connection also means a new preamp
+        # statement -- forget the previous daemon's values and read them
+        # again through the same shared step ``connect()`` uses (a
+        # release that is owed still goes first, and a read that retires
+        # the link reopens once without asking again instead of re-asking
+        # on every poll cycle). The mode list keeps the MOR-6175 rule:
+        # the same address is the same daemon, so this reconnect neither
+        # forgets it nor asks ``M ?`` again.
         try:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
             logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
+        if self._stop_requested:
+            # Python 3.11's ``wait_for`` drops a cancellation that meets a
+            # finished connect, so ``stop()`` would wait for these reads.
+            return
+        await self._radio._forget_and_read_daemon_statement()  # noqa: SLF001
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -357,10 +377,12 @@ class RigctldClientObservationPoller:
         )
         # MOR-6175: the mode list, if connect() has not read it: one
         # ordinary read, made when the link is up and nothing is owed --
-        # never ahead of a queued command.
+        # never ahead of a queued command. MOR-6232 reads the preamp
+        # values the same way, in the same gap.
         queue = self._command_queue
         if not (self._stop_requested or (queue is not None and queue.has_commands)):
             await self._radio._read_modes_once()  # noqa: SLF001
+            await self._radio._read_preamp_lists_once()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -888,6 +910,19 @@ class RigctldClientRadio:
         # address is the same daemon.
         self._modes: tuple[str, ...] = ()
         self._modes_asked = False
+        # MOR-6232: the daemon's preamp values in daemon order, read with
+        # ``+\dump_state`` next to the mode list. RigPlane level ``i``
+        # selects ``values[i - 1]``; level 0 is off. Empty until the
+        # daemon answered, and forgotten on every new connection
+        # (explicit or automatic): the same address may serve another
+        # radio now. Kept while disconnected.
+        self._preamp_db_values: tuple[int, ...] = ()
+        # MOR-181: which of the six gated controls the daemon's mask
+        # lines list for both directions, read from the same block.
+        # ``None`` until a block parsed: missing information must not
+        # remove controls, so nothing is withdrawn on it.
+        self._control_support: RigctldControlSupport | None = None
+        self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -937,8 +972,65 @@ class RigctldClientRadio:
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
         # A page fetches the capabilities once per connection epoch, so the
-        # list must be there before connect() returns, not one poll later.
+        # lists must be there before connect() returns, not one poll later.
+        await self._forget_and_read_daemon_statement()
+
+    def _forget_daemon_statements(self) -> None:
+        """Forget the daemon's capability statement, before reading it again.
+
+        MOR-6232 review. Every new connection -- the explicit
+        ``connect()`` and the poller's own ``_reconnect_transport`` --
+        starts from no preamp values, so a daemon that now serves
+        another radio never offers the previous radio's levels. MOR-181:
+        the control masks are forgotten with them -- a daemon that
+        refuses ``+\\dump_state`` after a reconnect leaves support
+        unknown (``None``), so all six tags stay declared, instead of
+        keeping the previous radio's answer. The mode list is
+        deliberately not forgotten (MOR-6175): the client's own
+        reconnect is the same address and the same daemon, so it keeps
+        the list and never asks ``M ?`` again -- only an explicit
+        ``connect()`` resets ``_modes_asked`` itself. A release that is
+        owed still goes first: the once-reads below keep their own
+        ``release_required`` guard.
+        """
+        self._preamp_db_values = ()
+        self._preamp_lists_asked = False
+        self._control_support = None
+
+    async def _forget_and_read_daemon_statement(self) -> None:
+        """Forget the daemon's preamp statement and read the lists on this connection.
+
+        MOR-6232 review. The one path the explicit ``connect()`` and the
+        poller's own ``_reconnect_transport`` share: the preamp values
+        are forgotten and read again on every new connection, so a
+        daemon that now serves another radio never offers the previous
+        radio's levels. The mode list keeps the MOR-6175 rule instead:
+        only an explicit ``connect()`` re-arms ``_modes_asked``, so the
+        poller's own reconnect keeps the list and the once-read below
+        short-circuits without asking ``M ?`` again. A capability read
+        that retired the link (a silent ``+\\dump_state``) is followed
+        by exactly one reopen that asks nothing again on the new
+        connection (the asked flags are already set) -- web startup
+        waits for readiness before it creates the poller that could
+        reconnect, so a daemon that served ``f``, ``m`` and ``t`` must
+        still connect. No retry loop: if the reopen fails the link
+        stays down and the next poll cycle tries again through this same
+        path. After a reopen the managed-TX command path is published
+        for the live connection; the callers publish it before the
+        reads.
+        """
+        self._forget_daemon_statements()
         await self._read_modes_once()
+        await self._read_preamp_lists_once()
+        if not self._intentional_disconnect and not self._transport.connected:
+            try:
+                await self._transport.connect()
+            except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+                logger.info(
+                    "rigctld-client reopen after capability read failed: %s", exc
+                )
+                return
+            await self._publish_managed_tx_command_path()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -983,8 +1075,26 @@ class RigctldClientRadio:
         return self._transport.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        """Whether a safety-critical read went unanswered past the attempt limit.
+
+        MOR-6327: the shared serial-family marker the web health branch
+        reads — any critical path (frequency, mode) whose consecutive
+        unanswered tally reached ``_CRITICAL_READ_TIMEOUT_ATTEMPTS``
+        (transport timeouts or the daemon's own ``RPRT -5``/``-6``). The first
+        real answer on that path clears it.
+        """
+
+        from .observations import _CRITICAL_READ_TIMEOUT_ATTEMPTS
+
+        return any(
+            count >= _CRITICAL_READ_TIMEOUT_ATTEMPTS
+            for count in self._critical_read_timeouts.values()
+        )
+
+    @property
     def radio_ready(self) -> bool:
-        return self.connected
+        return self.connected and not self.serial_no_reply
 
     @property
     def radio_state(self) -> RadioState:
@@ -1008,7 +1118,8 @@ class RigctldClientRadio:
         from .observations import build_external_rigctld_acquisition_profile
 
         return build_external_rigctld_acquisition_profile(
-            vfo_supported=self._vfo_supported
+            vfo_supported=self._vfo_supported,
+            control_support=self._control_support,
         )
 
     @property
@@ -1020,6 +1131,17 @@ class RigctldClientRadio:
         Empty until the daemon answered; kept while disconnected.
         """
         return self._modes
+
+    @property
+    def provider_preamp_values(self) -> tuple[int, ...]:
+        """The daemon's preamp values in daemon order.
+
+        MOR-6232. Read with ``+\\dump_state`` and kept exactly as the
+        daemon listed them: the values ``l PREAMP`` answers and
+        ``L PREAMP <value>`` accepts back. Empty until the daemon
+        answered; kept while disconnected.
+        """
+        return self._preamp_db_values
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1069,7 +1191,25 @@ class RigctldClientRadio:
         # acquisition contract (``_declared_read_side_tags``), the rule the
         # profile loader applies to a profile-backed radio, so a reading and
         # the tag that announces it cannot drift apart.
+        # MOR-181: the six control tags are declared only when the
+        # daemon's mask lines list the control for both directions
+        # (``_control_support``); with no block parsed the set stays as
+        # today, since missing information must not remove controls.
         caps = {"tx", "rf_gain", "af_level", "preamp", "attenuator", "nb", "nr"}
+        support = self._control_support
+        if support is not None:
+            if not support.preamp:
+                caps.discard("preamp")
+            if not support.attenuator:
+                caps.discard("attenuator")
+            if not support.rf_gain:
+                caps.discard("rf_gain")
+            if not support.af_level:
+                caps.discard("af_level")
+            if not support.nb:
+                caps.discard("nb")
+            if not support.nr:
+                caps.discard("nr")
         if self._vfo_supported:
             caps.add("vfo")
         caps |= _declared_read_side_tags(self.provider_acquisition_profile())
@@ -1485,13 +1625,15 @@ class RigctldClientRadio:
             "l PREAMP",
             response_lines=1,
             decode=lambda lines: _preamp_db_to_level(
-                _parse_int_level(lines[0], "preamp")
+                _parse_int_level(lines[0], "preamp"), self._preamp_db_values
             ),
         )
 
     async def set_preamp(self, level: int, receiver: int = 0) -> None:
         self._require_main_receiver(receiver, "set_preamp")
-        await self._transport.command(f"L PREAMP {_preamp_level_to_db(level)}")
+        await self._transport.command(
+            f"L PREAMP {_preamp_level_to_db(level, self._preamp_db_values)}"
+        )
 
     async def get_attenuator(self, receiver: int = 0) -> bool:
         self._require_main_receiver(receiver, "get_attenuator")
@@ -1568,6 +1710,47 @@ class RigctldClientRadio:
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client mode list unavailable: %s", exc)
 
+    async def _read_preamp_lists_once(self) -> None:
+        """Ask the daemon for its preamp values, once per connection.
+
+        MOR-6232. ``+\\dump_state`` is read-only: rigctld answers it from
+        its own capability block and touches nothing on the radio. Like
+        the mode list it waits while a transmit release is owed, and the
+        wait is bounded by the transport's own read timeout. A refusal,
+        an unsupported command or an unparsable block leaves the
+        forgotten values empty (an empty list then allows only level 0);
+        a truncated reply retires the connection like any other failed
+        read and the reconnect heals it. Transports without the
+        capability read (test doubles) are simply skipped.
+
+        MOR-181 reads the six control mask lines from the same block:
+        an unparsable tail leaves the support unknown (``None``), so the
+        six tags stay declared as today.
+        """
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            self._preamp_lists_asked
+            or self._intentional_disconnect
+            or not self._transport.connected
+            or (composition is not None and composition.release_required)
+        ):
+            return
+        self._preamp_lists_asked = True
+        query_dump_state = getattr(self._transport, "query_dump_state", None)
+        if query_dump_state is None:
+            return
+        try:
+            block = await query_dump_state()
+            values = parse_dump_state_preamp_values(block)
+            support = parse_dump_state_control_support(block)
+        except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+            logger.info("rigctld-client preamp list unavailable: %s", exc)
+            return
+        if values is not None:
+            self._preamp_db_values = values
+        if support is not None:
+            self._control_support = support
+
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
         if receiver != 0:
@@ -1587,6 +1770,15 @@ def _decode_frequency(lines: list[str]) -> int:
     if freq < 0:
         raise CommandError(
             f"External rigctld returned invalid negative frequency: {freq}."
+        )
+    # MOR-6327: a frequency of 0 Hz is no reading -- a SmartSDR radio
+    # with no open slice answers ``f`` with ``0``. It raises the
+    # transport's own unanswered-read timeout (never ``CommandError``),
+    # so it counts in the existing tally, is never written to state and
+    # is never published; the first real frequency clears the tally.
+    if freq == 0:
+        raise RadioTimeoutError(
+            "External rigctld returned frequency 0: the radio has no open slice."
         )
     return freq
 
@@ -1675,25 +1867,40 @@ def _parse_func(line: str, name: str) -> bool:
     return stripped == "1"
 
 
-def _preamp_level_to_db(level: int) -> str:
-    """Map a RigPlane preamp level (0/1/2) to a rigctl dB string.
+def _preamp_level_to_db(level: int, values: Sequence[int]) -> str:
+    """Map a RigPlane preamp level to the daemon value it selects.
 
-    Raises ``ValueError`` for any other level. This backend talks to an
-    already-running external rigctld daemon and has no ``RigProfile`` to
-    validate against (unlike ``IcomRadio``/``YaesuCatRadio``, MOR-1522/
-    MOR-1523) — an unrecognized level must fail loud, not be silently
+    Level 0 is off; level ``i`` sends ``values[i - 1]`` -- the daemon's
+    own ``+\\dump_state`` list in daemon order, never a hardcoded dB
+    number (MOR-6232: an IC-7300 daemon rejects the old ``10``/``20``
+    with ``RPRT -1`` and accepts ``1``/``2``).
+
+    Raises ``ValueError`` for any level the daemon does not list, before
+    anything is written. This backend talks to an already-running
+    external rigctld daemon and has no ``RigProfile`` to validate
+    against (unlike ``IcomRadio``/``YaesuCatRadio``, MOR-1522/MOR-1523)
+    — an unrecognized level must fail loud, not be silently
     misrepresented on the wire as "preamp off" (MOR-1529).
     """
-    table = {0: "0", 1: "10", 2: "20"}
-    if int(level) not in table:
-        raise ValueError(f"preamp level must be one of {sorted(table)}, got {level}")
-    return table[int(level)]
+    allowed = list(range(len(values) + 1))
+    if int(level) not in allowed:
+        raise ValueError(f"preamp level must be one of {allowed}, got {level}")
+    if int(level) == 0:
+        return "0"
+    return str(values[int(level) - 1])
 
 
-def _preamp_db_to_level(db: int) -> int:
-    """Map a rigctl preamp dB reading to a RigPlane preamp level (0/1/2)."""
+def _preamp_db_to_level(db: int, values: Sequence[int]) -> int:
+    """Map a rigctl preamp reading to a RigPlane preamp level.
+
+    The inverse of :func:`_preamp_level_to_db`: a listed value maps back
+    to its position, anything else off the list is a malformed reading.
+    """
     if db <= 0:
         return 0
-    if db <= 15:
-        return 1
-    return 2
+    try:
+        return list(values).index(db) + 1
+    except ValueError as exc:
+        raise CommandError(
+            f"External rigctld returned unknown preamp value: {db}."
+        ) from exc

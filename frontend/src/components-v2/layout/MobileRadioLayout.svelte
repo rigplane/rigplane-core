@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
   import { getHostUi } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
@@ -45,6 +45,7 @@
   import MobileChipBar from './mobile-chip-bar.svelte';
   import EssentialsPanel from '../panels/EssentialsPanel.svelte';
   import PttFab from '../controls/PttFab.svelte';
+  import { pttKeyLabel } from '../controls/ptt-key-label';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
   import { ValueControl } from '../controls/value-control';
   import { rfPowerDisplay, validRfPowerScale } from '../../primitives/scalar/value-control-core';
@@ -85,7 +86,7 @@
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { projectHeaderFrequency } from '$lib/runtime/adapters/tx-capabilities';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
-  import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
+  import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
   import { onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
@@ -508,8 +509,9 @@
 
   let owned = $derived(txState.intent === 'momentary');
   // MOR-5457: a retained (stale) claim carries no intent; a stale snapshot
-  // from any other source must not read as latched either — it would hide
-  // the landscape PTT and route a new press to force-off.
+  // from any other source must not read as latched either — MOR-6429 keeps
+  // the landscape PTT mounted while locked, so a stale latch would read
+  // TX LOCK and route a new press to force-off instead of keying.
   let latched = $derived(txState.fresh && txState.intent === 'latched');
   // The server projection is the only displayed RF truth; stale never means RX.
   let managedTxRf: 'on' | 'off' | 'unknown' = $derived(
@@ -568,16 +570,22 @@
     cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   });
   const pttHold = createPttHold({
-    press: () => { vibrate('tap'); pttGesture.down(); },
-    release: () => pttGesture.up(),
+    press: (at?: number) => { vibrate('tap'); pttGesture.down(at); },
+    release: (at?: number) => pttGesture.up(at),
     abort: () => pttGesture.abort(),
   });
   const pttButton = pttHold.attach;
+  // MOR-5766: every stop control sends on the pointer's way
+  // down, through the one shared `createUnkeyPress` rule next to
+  // `createPttHold` — the element may be gone by release. The buttons keep
+  // their labels, titles, focus and tab order.
+  const unkeyPress = createUnkeyPress({ stop: () => { void txCtl.forceOff(); } });
+  const unkeyButton = unkeyPress.attach;
   // Losing TX capability ends the transmission even while the finger is down.
   $effect(() => {
     if (!txCapable) { pttHold.abort(); pttGesture.abort(); }
   });
-  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); });
+  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); unkeyPress.destroy(); });
 
   // ── ATU (long-press = tune) ──
   let atuTimer: ReturnType<typeof setTimeout> | null = null;
@@ -748,6 +756,24 @@
       },
     };
   }
+  // MOR-6531: the live height of the notice above the tuning strip, 0 while
+  // none shows, as `--m-mod-notice-height` on the document element: the
+  // collapsed extension buttons float above the strip outside this layout and
+  // must stay above the notice too, or they would cover its close button.
+  function modNoticeHeight(host: HTMLElement) {
+    const root = document.documentElement;
+    const sync = () => root.style.setProperty('--m-mod-notice-height', `${host.getBoundingClientRect().height}px`);
+    // Absent in the component-test DOM, as above.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
+    resize?.observe(host);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        root.style.removeProperty('--m-mod-notice-height');
+      },
+    };
+  }
 </script>
 
 <!-- MOR-6056: the ONE definition of a status line — the link-loss line or
@@ -798,6 +824,10 @@
        tuning, UNKEY and PTT — never moves when a line shows or hides. -->
   <div class="m-ls-overlay" use:overlayColumnBottom>
     <div class="m-ls-bar">
+    <!-- MOR-6431: the readings and the mode keys share one wrapping box, so
+         on a phone too narrow for one row they go under each other instead
+         of over each other; the control keys beside it keep their place. -->
+    <div class="m-ls-info">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
@@ -827,6 +857,7 @@
       <span class="m-ls-dbm">{formatDbmDisplay(meter.signal)}</span>
     </div>
     {/if}
+    </div>
     <div class="m-ls-controls">
       <button class="m-ls-step-btn" onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
@@ -844,26 +875,39 @@
              cleared the live capability view. -->
         <button
           type="button"
+          {...{ [UNKEY_ATTRIBUTE]: '' }}
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
           title="Unkey transmitter"
-          onclick={() => txCtl.forceOff()}
+          use:unkeyButton
         >UNKEY</button>
-        {#if txCapable && !latched && pttFabClaim !== 'owed-on-air'}
+        {#if txCapable && pttFabClaim !== 'owed-on-air'}
           <!-- MOR-6189: a release that is only owed or unconfirmed (claim
                'owed' — the radio does NOT report transmit) keeps PTT in
-               this row and working, with UNKEY beside it; only while the
-               radio itself REPORTS transmit (claim 'owed-on-air') does
-               UNKEY take PTT's place. The same ONE `txClaim` rule the
-               portrait control reads. -->
+               this row and working, with UNKEY beside it. MOR-6429: a
+               locked transmission keeps it too — the latch's second tap
+               must land on this same key (the portrait FAB never leaves
+               its place either), so the PTT stays mounted while locked.
+               The text is the shared `pttKeyLabel` rule, so the locked key
+               reads TX LOCK / TX… LOCK / KEYING… exactly like the FAB.
+               While locked the key only releases (title names the UNKEY
+               action; the text names the key, so no aria-label), and like
+               the FAB it carries no capability gate — Unkey is never
+               gated. Only while a release is still owed and the radio
+               itself REPORTS transmit (claim 'owed-on-air') does UNKEY
+               take PTT's place. The same ONE `txClaim` rule the portrait
+               control reads. -->
           <button
+            type="button"
             class="m-ls-ptt"
-            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
             class:m-ptt-held={owned}
+            class:m-ptt-latched={latched}
             use:pttButton
-            title={t('core.mobile.tx.pushToTalk')}
+            title={latched ? t('core.mobile.tx.unkey') : t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
+            {pttKeyLabel(pttMode, pttFabClaim)}
           </button>
         {/if}
       {/if}
@@ -1271,8 +1315,8 @@
   </main>
   <!-- ═══ TX SETTINGS MODAL ═══ -->
   <BottomSheet bind:open={txSettingsOpen} title={t('core.mobile.sheet.txSettings')}>
-          <!-- MOR-1245 — while this sheet is open, the fixed overlay below
-               stays the one banner: TxPanel's inline copy is suppressed. -->
+          <!-- MOR-1245 — while this sheet is open, the layout's own notice
+               floats above it and stays the one banner: TxPanel's inline copy is suppressed. -->
           <TxPanel showManagedTotControl={true} suppressModInputTxWarning
             scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
           <!-- One home for the microphone controls on the phone: inline in this
@@ -1287,6 +1331,20 @@
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
+
+  <!-- MOR-617 / MOR-6531: the MOD-input TX notice, in the page flow between
+       the scrolling keys and the strip: the key area gets shorter and
+       scrolls, no key lies under the notice, and PTT keeps its place under
+       the finger that has just brought the notice up. Outside the scroller,
+       so an operator cannot scroll past it while keying (MOR-1094). While
+       the TX settings sheet is open it floats above that sheet instead: the
+       sheet has its own PTT, covers this row, and carries no notice of its
+       own (MOR-1245). -->
+  {#if txCapable}
+    <div class="m-mod-input-warning" class:m-mod-input-flow={!txSettingsOpen} use:modNoticeHeight>
+      <ModInputTxWarning />
+    </div>
+  {/if}
 
   <!-- ═══ TUNING STRIP ═══ -->
   <nav class="m-tuning-strip" data-bottom-bar>
@@ -1356,11 +1414,12 @@
            forceOff path; it never keys. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-strip-unkey"
         aria-label="Unkey transmitter"
         title={t('core.mobile.tx.unkey')}
         data-testid="ptt-strip-unkey"
-        onclick={() => txCtl.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {/if}
     {#if pttFabClaim === 'owed-on-air'}
@@ -1372,11 +1431,12 @@
            transmit. Ungated, as above. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-portrait-unkey"
         aria-label="Unkey transmitter"
         title="Unkey transmitter"
         data-testid="ptt-fab-unkey"
-        onclick={() => txCtl.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {:else if txCapable}
       <PttFab
@@ -1488,11 +1548,12 @@
 <!-- Global feedback / power-health / TX indication are hosted by
      AppGlobalHost at the App composition root (MOR-1059). -->
 
-<!-- MOR-617: floating MOD-input TX warning — keying happens via the FAB or
-     the landscape strip, so the banner must be visible outside the TX
-     settings sheet (where TxPanel renders its inline copy). The wrapper is
-     pointer-transparent; the banner itself stays clickable. -->
-{#if txCapable}
+<!-- MOR-617: floating MOD-input TX warning, landscape only (MOR-6531: the
+     portrait one stands in the page flow above). Landscape has no flow to
+     stand in — a full-screen panorama under the bar — so it floats over the
+     waterfall, clear of the bar's keys. The wrapper is pointer-transparent;
+     the banner itself stays clickable. -->
+{#if txCapable && isLandscape}
   <div class="m-mod-input-warning">
     <ModInputTxWarning />
   </div>
@@ -1525,16 +1586,28 @@
     bottom: calc(96px + env(safe-area-inset-bottom, 0px));
     z-index: 9000;
     pointer-events: none;
+    /* MOR-6531: the shared banner only tints what is behind it; on the phone
+       this opaque box is behind it, never the page. */
+    border-radius: 4px;
+    background: var(--v2-bg-card, #111);
   }
 
   .m-mod-input-warning > :global(*) {
     pointer-events: auto;
   }
 
-  @media (orientation: portrait) {
-    .m-mod-input-warning {
-      right: max(96px, calc(84px + env(safe-area-inset-right, 0px)));
-    }
+  /* MOR-6531: portrait — a plain row of the page. The spacing sits on the
+     banner, so the row has no height while there is none. */
+  .m-mod-input-warning.m-mod-input-flow {
+    position: static;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    border-radius: 0;
+  }
+
+  .m-mod-input-flow > :global(*) {
+    margin: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
   }
 
   /* ── Landscape layout ── */
@@ -1615,16 +1688,35 @@
     background: rgb(0, 0, 0);
   }
 
+  /* MOR-6431: wraps by content, not at a breakpoint — safe-area insets, a
+     longer step label or a fourth mode key change what fits. While it all
+     fits in one row (844 px and wider) the row is what it was. */
+  .m-ls-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
   .m-ls-vfo {
     display: flex;
     align-items: baseline;
     gap: 8px;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
   }
 
   .m-ls-vfo > :global(:first-child) {
     flex-shrink: 0;
+  }
+
+  /* The memory tag takes the room that is left and asks for none, so it
+     gives way (MOR-5853) before anything wraps. */
+  .m-ls-vfo > .m-vfo-memory {
+    flex: 1 1 0;
+    width: 0;
   }
 
   .m-ls-quick-modes {
@@ -1717,6 +1809,10 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    /* MOR-6431: full size and at the top right, however many lines the
+       readings beside it take: PTT and UNKEY never move or shrink. */
+    flex-shrink: 0;
+    align-self: flex-start;
   }
 
   .m-ls-step-btn {
@@ -1755,8 +1851,12 @@
     font-family: 'Roboto Mono', monospace;
     font-size: 11px;
     font-weight: 700;
-    min-width: 52px;
-    min-height: 44px;
+    /* MOR-6429: one fixed box in every state (PTT, TX, TX…, TX LOCK,
+       TX… LOCK, KEYING…) — the idle 52×44 box is unchanged, so UNKEY
+       and the bar keep their place; never narrower, never taller. */
+    width: 52px;
+    height: 44px;
+    flex-shrink: 0;
     padding: 4px 10px;
     border-radius: 4px;
     border: 2px solid var(--v2-accent-red, #ef4444);
@@ -1831,6 +1931,23 @@
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
+  }
+
+  /* MOR-6429: the locked key wears the portrait latch colours (the dark
+     red of `.ptt-fab-latched`), so locked and held differ as they do on
+     the FAB. The locked labels wrap to two lines in the same 52×44 box —
+     the padding shrinks instead of the box, so TX LOCK, TX… LOCK and
+     KEYING… all fit; the idle look does not change by a pixel. */
+  .m-ls-ptt.m-ptt-latched {
+    background: #991b1b;
+    border-color: #7f1d1d;
+    color: #fff;
+    font-size: 10px;
+    line-height: 1.2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    padding: 2px 4px;
   }
 
   .m-ls-step-picker {

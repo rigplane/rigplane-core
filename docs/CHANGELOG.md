@@ -11,18 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- After a network cut of up to about 80 seconds a LAN radio is usable again about a second after the network returns: RigPlane resumes the session the radio still holds instead of logging in again. (MOR-6378)
-- Pressing Connect while RigPlane is reconnecting makes it try at once instead of answering with an error. (MOR-6378)
-- A restart no longer waits an extra 30 seconds when the radio ignores the first search for it, and such a radio is no longer reported as in use. (MOR-6463)
-- A radio that is in use no longer changes the audio codec of a running setup from stereo to mono, and a refused login is always given back to the radio. (MOR-6438)
-- Recovery waits 30 seconds, instead of retrying at once, when the radio refuses the login itself as busy. (MOR-6439)
-
-### Changed
-
-- `POST /api/v1/radio/connect` answers `{"status":"reconnecting"}` instead of 409 `backend_recovering` while the backend reconnects, and 409 `radio_session_busy` when the radio is in use. (MOR-6440)
-
 ## [3.6.9] - 2026-12-23
 
 ### Fixed

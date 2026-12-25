@@ -676,6 +676,7 @@ async def test_a_silent_radio_is_not_reported_in_use() -> None:
         assert payload["connection"]["session"] == {
             "busy": False,
             "retryInSeconds": None,
+            "operatorStop": None,
         }
 
         _status, payload = await _get_json(server, "/api/v1/runtime")

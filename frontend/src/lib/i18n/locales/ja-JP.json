@@ -605,6 +605,7 @@
   "core.disabledReason.mutuallyExclusiveControl": "無効: 別の制御がアクティブです",
   "core.disabledReason.receiverLacksControl": "このレシーバーでは使用できません",
   "core.disabledReason.aboveFrequency": "{limit}を超えると使用できません",
+  "core.disabledReason.xitOnTransmittingSide": "XITは送信する側で動作します。先にその側を選択してください。",
   "glossary.callsign": "コールサイン",
   "glossary.squelch": "スケルチ",
   "glossary.bandPlan": "バンドプラン",

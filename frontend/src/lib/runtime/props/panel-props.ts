@@ -27,7 +27,9 @@ import {
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
-import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
+import {
+  getFieldAvailabilityMessage, getFieldStatus, isFieldAvailable, isFieldFreshlyObserved, isFieldRead,
+} from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
 import { FULL_RF_POWER_SCALE, type RfPowerScale } from '../../../primitives/scalar/value-control-core';
 import { modInputStateKey } from '$lib/radio/mod-input';
@@ -799,6 +801,9 @@ export interface RitXitProps {
    *  the confirmed state and stay disabled until observed (MOR-2979). */
   ritKnown: boolean;
   xitKnown: boolean;
+  /** The profile's reason while XIT has no effect in the radio's present state
+   *  (MOR-6307): the key stays, greyed, and says why. */
+  xitUnavailableReason?: string;
   /** Exact RIT control contract, when supplied by a normalized capability payload. */
   ritDomain: ControlDomain | null | undefined;
 }
@@ -832,13 +837,16 @@ export function toRitXitProps(
   const ritOnAvailable = topFieldAvailable(state, 'ritOn');
   const ritFreqAvailable = topFieldAvailable(state, 'ritFreq');
   const ritTxAvailable = topFieldAvailable(state, 'ritTx');
+  const xitUnavailableReason = !ritTxAvailable && getFieldStatus(state, 'ritTx')?.unavailableReason
+    ? getFieldAvailabilityMessage(state, 'ritTx') ?? undefined : undefined;
   const props = {
     ritActive: state?.ritOn ?? false,
     ritOffset: ritFreqAvailable ? (state?.ritFreq ?? Number.NaN) : Number.NaN,
     xitActive: state?.ritTx ?? false,
     xitOffset: ritFreqAvailable ? (state?.ritFreq ?? Number.NaN) : Number.NaN,
     hasRit: hasCap(caps, 'rit') && ritOnAvailable,
-    hasXit: hasCap(caps, 'xit') && ritTxAvailable,
+    hasXit: hasCap(caps, 'xit') && (ritTxAvailable || xitUnavailableReason !== undefined),
+    ...(xitUnavailableReason === undefined ? {} : { xitUnavailableReason }),
     // MOR-2979: the keys stay rendered while `hasRit`/`hasXit` hold, so the
     // props must carry knownness — available AND present, never the
     // collapsed `?? false`.

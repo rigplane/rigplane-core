@@ -580,6 +580,7 @@
   "core.disabledReason.mutuallyExclusiveControl": "Disabled: another control is active",
   "core.disabledReason.receiverLacksControl": "Not available on this receiver",
   "core.disabledReason.aboveFrequency": "Not available above {limit}",
+  "core.disabledReason.xitOnTransmittingSide": "XIT works on the side that transmits. Select that side first.",
   "core.txGuard.modInputNotLan": "MOD input is {source}, not LAN — your voice from the web will not be transmitted (TX).",
   "core.txGuard.modInputNotLanUnknown": "MOD input is not LAN — your voice from the web will not be transmitted (TX).",
   "core.txGuard.setLan": "Set LAN",
