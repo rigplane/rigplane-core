@@ -80,6 +80,13 @@ async function watchRetainedCarrier(page: Page) {
     const gl = WebGL2RenderingContext.prototype;
     const uploads = new WeakMap<WebGL2RenderingContext, number>();
     const pendingPaint = new WeakMap<WebGL2RenderingContext, WaterfallFrame>();
+    // A blocking readPixels waits for every queued GPU command: on a slow, software-rendered page
+    // that held the main thread for 20 s, the controller heartbeat stopped, the server dropped the
+    // session and the reconnect lost the zoom (MOR-5976). Read into a buffer and collect it once
+    // the GPU is done, one read at a time.
+    // The first draw of another view is read even while one is pending: waiting it out would let
+    // the retained row scroll out of the history.
+    const reading = new WeakMap<WebGL2RenderingContext, number>();
     const upload = gl.texSubImage2D;
     const draw = gl.drawArrays;
     gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: unknown[]) {
@@ -95,34 +102,55 @@ async function watchRetainedCarrier(page: Page) {
       const canvas = this.canvas;
       if (!root().zoomCarrier || !(canvas instanceof HTMLCanvasElement) || !canvas.closest('.waterfall-history')) return;
       const { drawingBufferWidth: width, drawingBufferHeight: height } = this;
-      const pixels = new Uint8Array(width * height * 4);
-      this.readPixels(0, 0, width, height, this.RGBA, this.UNSIGNED_BYTE, pixels);
-      const rows: CarrierRow[] = [];
-      // A retained row's upload number stays the same as its age increases.
+      const pending = pendingPaint.get(this);
+      const span = pending ? pending.view[1]! - pending.view[0]! : undefined;
+      if (reading.has(this) && (span === undefined || reading.get(this) === span)) return;
+      reading.set(this, span ?? 0);
+      const buffer = this.createBuffer();
+      this.bindBuffer(this.PIXEL_PACK_BUFFER, buffer);
+      this.bufferData(this.PIXEL_PACK_BUFFER, width * height * 4, this.STREAM_READ);
+      this.readPixels(0, 0, width, height, this.RGBA, this.UNSIGNED_BYTE, 0);
+      this.bindBuffer(this.PIXEL_PACK_BUFFER, null);
+      const sync = this.fenceSync(this.SYNC_GPU_COMMANDS_COMPLETE, 0)!;
+      this.flush();
+      // What the canvas holds at this draw: a retained row's upload number stays the same as
+      // its age increases, and the frame is the one uploaded last.
       const newest = uploads.get(this) ?? 0;
-      for (let y = height - 1; y >= 0; y--) {
-        let first = -1;
-        let last = -1;
-        for (let x = 0; x < width; x++) {
-          if (pixels[(y * width + x) * 4]! < 200) continue;
-          if (first === -1) first = x;
-          last = x;
-        }
-        if (first !== -1) rows.push({ row: newest - (height - 1 - y), column: (first + last) / 2, width });
-      }
-      canvas.dataset.carrierRows = JSON.stringify(rows);
-      // The waterfall coalesces incoming frames before uploading new rows. A
-      // view-only draw does not upload a row and cannot release the wait.
       const frame = pendingPaint.get(this);
-      if (frame) {
-        pendingPaint.delete(this);
-        canvas.dataset.carrierView = JSON.stringify(frame.view);
-        if (frame.hz !== undefined && canvas === document.querySelector('.waterfall-history canvas')) {
-          canvas.dispatchEvent(new CustomEvent<CarrierFrame>('zoom-carrier-painted', {
-            detail: { view: frame.view, hz: frame.hz }, bubbles: true,
-          }));
+      pendingPaint.delete(this);
+      const collect = () => {
+        if (this.clientWaitSync(sync, 0, 0) === this.TIMEOUT_EXPIRED) { setTimeout(collect, 50); return; }
+        this.deleteSync(sync);
+        const pixels = new Uint8Array(width * height * 4);
+        this.bindBuffer(this.PIXEL_PACK_BUFFER, buffer);
+        this.getBufferSubData(this.PIXEL_PACK_BUFFER, 0, pixels);
+        this.bindBuffer(this.PIXEL_PACK_BUFFER, null);
+        this.deleteBuffer(buffer);
+        reading.delete(this);
+        const rows: CarrierRow[] = [];
+        for (let y = height - 1; y >= 0; y--) {
+          let first = -1;
+          let last = -1;
+          for (let x = 0; x < width; x++) {
+            if (pixels[(y * width + x) * 4]! < 200) continue;
+            if (first === -1) first = x;
+            last = x;
+          }
+          if (first !== -1) rows.push({ row: newest - (height - 1 - y), column: (first + last) / 2, width });
         }
-      }
+        canvas.dataset.carrierRows = JSON.stringify(rows);
+        // The waterfall coalesces incoming frames before uploading new rows. A
+        // view-only draw does not upload a row and cannot release the wait.
+        if (frame) {
+          canvas.dataset.carrierView = JSON.stringify(frame.view);
+          if (frame.hz !== undefined && canvas === document.querySelector('.waterfall-history canvas')) {
+            canvas.dispatchEvent(new CustomEvent<CarrierFrame>('zoom-carrier-painted', {
+              detail: { view: frame.view, hz: frame.hz }, bubbles: true,
+            }));
+          }
+        }
+      };
+      setTimeout(collect, 0);
     };
   }
   await page.addInitScript(`(${install.toString()})(${parseCurrentScopeFrame.toString()});`);
@@ -219,6 +247,8 @@ test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view (MOR-4386)', as
     const original = matched!;
     await page.getByTestId('scope-zoom-out').first().click({ timeout: 10_000 });
     let widerView: number[] | undefined;
+    // The probe's next read lands when the GPU gets to it, seconds later on a
+    // software-rendered page: wait for it, bounded by the test timeout.
     await expect.poll(async () => {
       const { rows, view } = await canvas.evaluate(element => ({
         rows: JSON.parse(element.dataset.carrierRows ?? '[]') as CarrierRow[],
@@ -228,7 +258,7 @@ test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view (MOR-4386)', as
       if (!retained || !view || view[1]! - view[0]! !== before) return Infinity;
       widerView = view;
       return Math.abs(retained.column - projected(retained.width, hz, view));
-    }).toBeLessThanOrEqual(1);
+    }, { message: 'zoom-out did not show the retained carrier row in the wider view', timeout: 0 }).toBeLessThanOrEqual(1);
     expect(Math.abs(original.column - projected(original.width, hz, widerView!))).toBeGreaterThan(1);
     await page.evaluate(() => { delete document.documentElement.dataset.zoomCarrier; });
 

@@ -1817,7 +1817,11 @@ async def test_soft_reconnect_rebuilds_on_already_open_stalled(
     radio._control_phase._connect_once = fake_connect  # type: ignore[method-assign]
     radio._read_lan_identity_payload = AsyncMock(return_value=b"\x98")
 
-    await radio.soft_reconnect()
+    # The stubbed login has no CI-V pump to make the link ready.
+    with patch(
+        "rigplane.runtime._control_phase.wait_for_radio_startup_ready", new=AsyncMock()
+    ):
+        await radio.soft_reconnect()
 
     assert force_cleanup_called == [True], (
         "already_open_stalled must tear down the stalled transport, not freeze"

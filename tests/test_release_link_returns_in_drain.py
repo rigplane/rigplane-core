@@ -15,9 +15,11 @@ FAKE RADIOS ONLY: nothing here can key a real radio.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +41,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -79,6 +81,10 @@ class _Rig:
     stop_after_try_s: float
     #: When the link returns, into the 3 s drain.
     link_back_s: float = 2.0
+    #: Drive the shutdown drain on the virtual clock. Only the in-process
+    #: serial fake qualifies: its answers are loop callbacks, never kernel
+    #: I/O, so nothing real has to arrive while loop time is virtual.
+    virtual_drain: bool = False
     #: Loop time and outcome of every try to open the link.
     opens: list[tuple[float, bool]] = field(default_factory=list)
     radio: Any = None
@@ -190,13 +196,18 @@ async def _icom_serial_rig(
         close,
         widened_s=3.5,
         stop_after_try_s=0.0,
+        virtual_drain=True,
     )
     return rig
 
 
-async def _yaesu_rig() -> _Rig:
+async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
     fakes = [FakeCatRadio()]
     await fakes[0].start()
+    # MOR-6619: the returned link listens from the start, like a real radio,
+    # so restore() only repoints at it without yielding inside the drain.
+    spare = returned_radio if returned_radio is not None else FakeCatRadio()
+    await spare.start()
 
     def new_radio() -> YaesuCatRadio:
         radio = YaesuCatRadio(
@@ -206,15 +217,14 @@ async def _yaesu_rig() -> _Rig:
         return radio
 
     async def restore() -> None:
-        fake = FakeCatRadio()
-        await fake.start()
-        fake._ptt = fakes[-1].ptt  # the same radio, as the loss left it
-        fakes.append(fake)
-        rig.radio._transport._device = fake.device_url
+        spare._ptt = fakes[-1].ptt  # the same radio, as the loss left it
+        fakes.append(spare)
+        rig.radio._transport._device = spare.device_url
 
     async def close() -> None:
         for fake in fakes:
             await fake.stop()
+        await spare.stop()
 
     def seen(command: str) -> int:
         return sum(fake.commands.count(command) for fake in fakes)
@@ -333,10 +343,8 @@ async def _end(rig: _Rig) -> None:
         await rig.radio.disconnect()
 
 
-@pytest.fixture(params=list(_RIGS))
-async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_Rig]:
-    build = _lan_icom_rig if request.param == "ic7610-lan" else _RIGS[request.param]
-    built = await build()
+@asynccontextmanager
+async def _running_rig(built: _Rig, tmp_path: Path) -> AsyncIterator[_Rig]:
     try:
         await _start(built, tmp_path / "tx.json", previous_exit_clean=True)
         yield built
@@ -348,6 +356,13 @@ async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_
                 await _end(built)
             finally:
                 await built.close()
+
+
+@pytest.fixture(params=list(_RIGS))
+async def rig(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[_Rig]:
+    build = _lan_icom_rig if request.param == "ic7610-lan" else _RIGS[request.param]
+    async with _running_rig(await build(), tmp_path) as built:
+        yield built
 
 
 async def _key(rig: _Rig) -> None:
@@ -371,23 +386,74 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
     await asyncio.sleep(rig.stop_after_try_s)
 
     stopped = loop.time()
-    draining = asyncio.create_task(_quit(rig))
-    await asyncio.sleep(rig.link_back_s)
-    assert not draining.done(), "SETUP: the drain ended before the link was back"
-    assert rig.composition.release_required, "SETUP: no release is owed"
-    assert rig.keyed(), "SETUP: the radio is not keyed any more"
-    back = loop.time() - stopped
-    await rig.restore()
-    clean = await draining
+    async with (
+        VirtualClock.on_running_loop()
+        if rig.virtual_drain
+        else contextlib.nullcontext()
+    ) as clock:
+        draining = asyncio.create_task(_quit(rig))
+        if clock is not None:
+            await clock.elapse(rig.link_back_s)
+        else:
+            await asyncio.sleep(rig.link_back_s)
+        assert not draining.done(), "SETUP: the drain ended before the link was back"
+        assert rig.composition.release_required, "SETUP: no release is owed"
+        assert rig.keyed(), "SETUP: the radio is not keyed any more"
+        back = loop.time() - stopped
+        await rig.restore()
+        if clock is not None:
+            await clock.elapse_until(
+                draining.done, limit=10.0, description="the drain to finish"
+            )
+        clean = await draining
+        drained_s = loop.time() - stopped
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
     assert not rig.keyed(), (
         f"RADIO LEFT KEYED: link lost {stopped - lost:.1f} s before the stop, back "
-        f"{back:.2f} s after it, drain over at {loop.time() - stopped:.2f} s; "
+        f"{back:.2f} s after it, drain over at {drained_s:.2f} s; "
         f"tries to open the link, seconds from the stop: {tries}"
     )
     assert clean, f"released, but the exit is not clean; tries: {tries}"
     assert rig.ons() == ons, "a key was sent on the returned link"
+
+
+class _SlowCatRadio(FakeCatRadio):
+    async def _send(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        await asyncio.sleep(0.02)
+        if not writer.is_closing():
+            await super()._send(writer, data)
+
+
+async def test_yaesu_drain_unkeys_a_slow_returned_radio_before_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    returned_radio = _SlowCatRadio()
+    async with _running_rig(await _yaesu_rig(returned_radio), tmp_path) as rig:
+        await _key(rig)
+        await rig.lose_link()
+        assert rig.composition.release_required, "SETUP: no release is owed"
+
+        reopen = rig.radio.reopen_release_link
+        restored = False
+
+        async def restore_during_drain() -> None:
+            nonlocal restored
+            if not restored:
+                await rig.restore()
+                restored = True
+            await reopen()
+
+        monkeypatch.setattr(rig.radio, "reopen_release_link", restore_during_drain)
+        clean = await _quit(rig)
+
+        assert restored, "SETUP: the drain did not request a reopen"
+        # The serial reopen sends no CAT commands. The first reply proves the
+        # link, then the release must get the wire before any poll reads.
+        assert returned_radio.commands[:2] == ("TX;", "TX0;")
+        assert "TX1;" not in returned_radio.commands
+        assert not rig.keyed()
+        assert clean
 
 
 async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> None:

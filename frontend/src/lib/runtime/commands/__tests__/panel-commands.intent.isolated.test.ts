@@ -848,6 +848,47 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(h.patchRadioState).not.toHaveBeenCalled();
   });
 
+  it('sends on:false for an unknown RX-ANT bit and keeps a known true bit, on both ports', () => {
+    h.unavailable.add('rxAntenna1');
+    h.unavailable.add('rxAntenna2');
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: false }],
+      ['set_antenna_2', { on: false }],
+    ]);
+    expectIntentTransport();
+
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    h.unavailable.clear();
+    h.state = {
+      ...state(),
+      rxAntenna1: true,
+      rxAntenna2: true,
+    } as unknown as ServerState;
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: true }],
+      ['set_antenna_2', { on: true }],
+    ]);
+    expectIntentTransport();
+  });
+
+  it('sends no antenna select command with fewer than 2 antennas', () => {
+    h.caps = { ...(h.caps as Record<string, unknown>), antennas: 1 };
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(getCommandLifecycles()).toHaveLength(0);
+  });
+
   it('dispatches all explicit scan commands with scan capability and no observed scan state', () => {
     h.state = null;
     const scan = makeScanHandlers();

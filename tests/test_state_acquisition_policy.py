@@ -1180,6 +1180,7 @@ def test_fit_to_budget_reproduces_the_design_ic7610_lan_receive_figure() -> None
     stretches anything: setting stays at its 10 s nominal.
     The MOR-4795 squelch-open read adds one setting to this historical
     class fold. Its explicit cadence is covered by test_acquisition_budget_fit.
+    The MOR-4876 antenna read adds one more field to the same fold.
     """
 
     acquisition = get_radio_profile("IC-7610").state_acquisition
@@ -1209,7 +1210,7 @@ def test_fit_to_budget_reproduces_the_design_ic7610_lan_receive_figure() -> None
     assert fit.effective_cadence_seconds[AcquisitionClass.SETTING] == (
         pytest.approx(10.0)
     )
-    assert fit.demand_hz == pytest.approx(23.8)
+    assert fit.demand_hz == pytest.approx(23.9)
 
 
 # --- MOR-2574 step 2: the loader-era class fallback --------------------------

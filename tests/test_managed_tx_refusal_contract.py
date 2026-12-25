@@ -294,6 +294,37 @@ async def test_ws_missing_authority_has_typed_reason() -> None:
         await _release(stack.authority)
 
 
+@pytest.mark.parametrize(
+    "error",
+    (TimeoutError(), RuntimeError("managed TX provider is retiring")),
+    ids=("expired", "retiring"),
+)
+async def test_ws_queue_failure_logs_what_failed(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6600: both answer ``authority_unavailable``; only the log tells them apart."""
+    stack = _QueueStack()
+    ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+    handler = stack.handler("b", ws=ws)
+
+    async def fail(**kwargs: object) -> None:
+        pending = kwargs["submission"]
+        assert isinstance(pending, asyncio.Task)
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        raise error
+
+    handler._server.enqueue_managed_positive_tx = fail
+    try:
+        with caplog.at_level("WARNING", logger="rigplane.web.handlers.control"):
+            await handler._dispatch_command("refusal-1", "ptt_on", {})
+        body = decode_json(ws.send_text.await_args.args[0])
+        assert body["code"] == "authority_unavailable"
+        assert f"control: command 'ptt_on' refused on {error!r}" in caplog.messages
+    finally:
+        await _release(stack.authority)
+
+
 @pytest.mark.parametrize("read_only", (False, True), ids=("controller", "read-only"))
 async def test_ws_permission_refusals_carry_code(read_only: bool) -> None:
     stack = _QueueStack()

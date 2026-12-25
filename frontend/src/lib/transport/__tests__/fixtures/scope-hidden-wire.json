@@ -1553,7 +1553,7 @@
      "storePath": "global.slow_state.tuning_step"
     },
     "txAntenna": {
-     "availability": "undeclared",
+     "availability": "missing",
      "freshness": "unknown",
      "observed": false,
      "storePath": "global.operator_controls.tx_antenna"

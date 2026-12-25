@@ -65,6 +65,7 @@ def _owner_lifecycle_double(radio: IcomRadio, *, connect: object) -> AsyncMock:
         radio._conn_state = RadioConnectionState.DISCONNECTED
 
     lifecycle = AsyncMock()
+    lifecycle.recovery_in_flight = lambda: False
     lifecycle.connect.side_effect = connect
     lifecycle.disconnect.side_effect = _idle_disconnect
     radio._session_lifecycle = lifecycle
