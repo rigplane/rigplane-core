@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.ws import WS_OP_CLOSE, WebSocketConnection, make_frame
 
@@ -81,6 +82,7 @@ async def _reply(
     ok: bool | None = True,
     code: str = "other",
     superseded: bool = False,
+    result: dict[str, Any] | None = None,
 ) -> None:
     response = await client._until(lambda msg: msg.get("type") == "response")  # noqa: SLF001
     assert response["id"] == command_id, response
@@ -91,6 +93,8 @@ async def _reply(
         assert response["code"] == code
     if superseded:
         assert response["result"] == {"superseded": True}
+    if result is not None:
+        assert response["result"] == result
 
 
 async def _hold_poller(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Event:
@@ -189,9 +193,12 @@ async def test_pending_press_never_keys(
             await _send(
                 client, "release", end, {"state": False} if end == "ptt" else {}
             )
-            # Authority keeps its existing RX/no-holder reply even when
-            # the release revokes a queued positive submission.
-            await _reply(client, "release", ok=False)
+            # Both releases read while the press is pending get the normal
+            # release reply when their authority receipts show RX.
+            result = {"state": False} if end == "ptt" else {}
+            await _reply(client, "release", result=result)
+            await _send(client, "release-again", end, result)
+            await _reply(client, "release-again", result=result)
 
         assert not completion.done()
         gate.set()
@@ -263,7 +270,8 @@ async def test_press_release_press_keeps_only_the_new_press(
         await submitted.next(None)
         await _send(client, "release", "ptt_off")
         await _send(client, "second", "ptt", {"state": True})
-        await _reply(client, "release", ok=False)
+        # The release ACKs in RX while the first press is still pending.
+        await _reply(client, "release", result={})
         assert not stack.sim.ptt_on
         gate.set()
         await _reply(client, "first", superseded=True)
@@ -276,6 +284,66 @@ async def test_press_release_press_keeps_only_the_new_press(
         await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
     finally:
         gate.set()
+
+
+@pytest.mark.parametrize("name", ["ptt_off", "ptt"])
+async def test_release_without_pending_press_still_refused(
+    station: tuple[_Stack, _WsKeyClient], name: str
+) -> None:
+    _, client = station
+    await _send(client, "release", name, {"state": False} if name == "ptt" else {})
+    await _reply(client, "release", ok=False)
+
+
+async def test_release_with_pending_press_still_refused_during_latched_transmit(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack, client = station
+    authority = stack.composition.authority
+    try:
+        assert await authority.transmit_on() is ManagedTxOutcome.ACCEPTED
+        await _wait_ptt(stack.sim, True, _KEY_DEADLINE_S)
+        snapshot = await authority.snapshot()
+        assert snapshot.state.intent.kind is ManagedTxIntentKind.TRANSMIT
+        submitted = _Submissions(stack, monkeypatch)
+        gate = await _hold_poller(stack, monkeypatch)
+        try:
+            # The FIFO keeps the press pending while the release reaches authority.
+            await _send(client, "set", "set_split_freq", _SPLIT)
+            completion = await submitted.next("set")
+            await _send(client, "press", "ptt", {"state": True})
+            await _send(client, "release", "ptt_off")
+            await _reply(client, "release", ok=False)
+            assert not completion.done()
+            assert stack.sim.ptt_on
+            gate.set()
+            await _reply(client, "set", ok=None)
+            await _reply(client, "press", ok=None)
+        finally:
+            gate.set()
+    finally:
+        await authority.force_off()
+
+
+async def test_release_after_failed_press_still_refused(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack, client = station
+
+    def fail_before_submission() -> int:
+        raise RuntimeError("test queue failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            stack.web.command_queue,
+            "capture_connection_generation",
+            fail_before_submission,
+        )
+        await _send(client, "press", "ptt_on")
+        await _reply(client, "press", ok=False, code="authority_unavailable")
+
+    await _send(client, "release", "ptt_off")
+    await _reply(client, "release", ok=False)
 
 
 async def test_healthy_press_stays_keyed_until_release(

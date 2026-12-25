@@ -826,7 +826,13 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
     return memory
 
 
-_PendingControlCommand = tuple[dict[str, Any], asyncio.Task[ManagedTxSubmission] | None]
+@dataclass(frozen=True, slots=True)
+class _PttRelease:
+    submission: asyncio.Task[ManagedTxSubmission]
+    press_pending: bool
+
+
+_PendingControlCommand = tuple[dict[str, Any], _PttRelease | None, bool]
 
 
 class ControlHandler:
@@ -1085,7 +1091,8 @@ class ControlHandler:
         self._session_attached = tx_owner is not None
         self._last_ptt_on = False
         # The FIFO stamps a press with the release most recently read.
-        self._ptt_release: asyncio.Task[ManagedTxSubmission] | None = None
+        self._ptt_release: _PttRelease | None = None
+        self._pending_ptt_presses = 0
         self._managed_tx_authority = managed_tx_authority
         self._subscribed_streams: set[str] = set()
         self._event_queue: BoundedQueue[dict[str, Any]] = BoundedQueue(
@@ -1239,6 +1246,8 @@ class ControlHandler:
                     *stopping, *pending_flushes, *in_flight, return_exceptions=True
                 )
             finally:
+                # A stopped worker can leave unread entries in its FIFO.
+                self._pending_ptt_presses = 0
                 # Keep session liveness until the FIFO and active flushes settle.
                 controller = getattr(self._radio, "_controller_authority", None)
                 if isinstance(controller, ControllerAuthority):
@@ -1305,8 +1314,12 @@ class ControlHandler:
                 if pending_flushes:
                     await asyncio.gather(*pending_flushes, return_exceptions=True)
                 return
-            msg, ptt_release = item
-            await self._handle_message(msg, ptt_release=ptt_release)
+            msg, ptt_release, is_press = item
+            try:
+                await self._handle_message(msg, ptt_release=ptt_release)
+            finally:
+                if is_press:
+                    self._pending_ptt_presses -= 1
 
     async def _event_sender_loop(self) -> None:
         """Drain event queue and forward events to WebSocket."""
@@ -1454,6 +1467,7 @@ class ControlHandler:
             await self._handle_message(msg)
             return
 
+        is_press = False
         if msg.get("type") == "cmd":
             name, params = msg.get("name"), msg.get("params")
             if params is None:
@@ -1473,13 +1487,20 @@ class ControlHandler:
                     release_reply_failed=release_reply_failed,
                 )
                 return
-        commands.put_nowait((msg, self._ptt_release))
+            is_press = name == "ptt_on" or (
+                name == "ptt"
+                and isinstance(params, dict)
+                and params.get("state") is True
+            )
+        commands.put_nowait((msg, self._ptt_release, is_press))
+        if is_press:
+            self._pending_ptt_presses += 1
 
     async def _handle_message(
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
     ) -> None:
         msg_type = msg.get("type")
         if msg_type == "subscribe":
@@ -1634,7 +1655,7 @@ class ControlHandler:
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
     ) -> None:
         cmd_id = msg.get("id", "")
         name = msg.get("name", "")
@@ -1892,7 +1913,7 @@ class ControlHandler:
         name: str,
         params: dict[str, Any],
         *,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
         release_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         """Validate, enqueue, and ACK a single command.
@@ -1927,7 +1948,10 @@ class ControlHandler:
             ):
                 # Install the authority's same-owner cancellation before the
                 # reader yields, even if the poller can run on its next turn.
-                ptt_release = authority.start_ptt_submission(False, self._tx_owner)
+                ptt_release = _PttRelease(
+                    authority.start_ptt_submission(False, self._tx_owner),
+                    press_pending=self._pending_ptt_presses > 0,
+                )
                 self._ptt_release = ptt_release
                 self._last_ptt_on = False
             task = asyncio.create_task(
@@ -1965,7 +1989,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         recall_queued: asyncio.Event | None = None,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
     ) -> None:
         if self._radio is None:
             await self._send_direct(
@@ -2189,7 +2213,7 @@ class ControlHandler:
         command_id: str | None = None,
         source: CommandSource = "websocket",
         recall_queued: asyncio.Event | None = None,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
@@ -2268,7 +2292,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         source: CommandSource,
-        ptt_release: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
         if self._read_only:
             raise PermissionError(f"read-only mode: {name} rejected")
@@ -2298,10 +2322,10 @@ class ControlHandler:
                 if (
                     ptt_release is not None
                     and ptt_release is self._ptt_release
-                    and not ptt_release.done()
+                    and not ptt_release.submission.done()
                 ):
                     # A new press follows the previous release's admission.
-                    await asyncio.wait((ptt_release,))
+                    await asyncio.wait((ptt_release.submission,))
                 loop = asyncio.get_running_loop()
                 ready: asyncio.Future[None] = loop.create_future()
                 expires_at = loop.time() + 10.0
@@ -2331,7 +2355,7 @@ class ControlHandler:
                 submission = await authority.submit_ptt(False, self._tx_owner)
             else:
                 # Cancelling the reply task must leave the release in flight.
-                submission = await asyncio.shield(ptt_release)
+                submission = await asyncio.shield(ptt_release.submission)
         except (CommandError, RuntimeError, TimeoutError) as exc:
             if isinstance(exc, ManagedTxActuationRefused):
                 raise _ManagedPttRefused(
@@ -2391,7 +2415,15 @@ class ControlHandler:
                 and ptt_release is not self._ptt_release
             ):
                 return {"superseded": True}
-            raise _ManagedPttRefused("managed PTT admission rejected", reason)
+            if not (
+                not on
+                and ptt_release is not None
+                and ptt_release.press_pending
+                and submission.outcome is ManagedTxOutcome.REJECTED
+                and reason is ManagedTxRefusalReason.OTHER
+                and submission.transition.state.intent.kind is ManagedTxIntentKind.RX
+            ):
+                raise _ManagedPttRefused("managed PTT admission rejected", reason)
         server, radio = self._server, self._radio
         if (
             on

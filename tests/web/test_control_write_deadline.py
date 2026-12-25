@@ -233,12 +233,14 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
                     )
                     in writer.outbound.buffer
                 )
-                # PttUp in RX reports a refusal even when it supersedes a press.
+                # A release read during the pending press ACKs in RX.
+                result = b'{"state":false}' if name == "ptt" else b"{}"
                 assert (
                     make_frame(
                         WS_OP_TEXT,
-                        b'{"type":"response","id":"unkey","ok":false,"error":"radio_nak",'
-                        b'"message":"managed PTT admission rejected","code":"other"}',
+                        b'{"type":"response","id":"unkey","ok":true,"result":'
+                        + result
+                        + b"}",
                     )
                     in writer.outbound.buffer
                 )
