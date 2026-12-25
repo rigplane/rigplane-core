@@ -1358,7 +1358,7 @@
   .vfo-role { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); min-width: var(--vfo-role-width); white-space: nowrap; }
   .vfo-role-measure { position: absolute; visibility: hidden; pointer-events: none; white-space: nowrap; }
   /* MOR-6630: the panel label's own font, for the measured --vfo-panel-label-width. */
-  .vfo-label-measure { font-size: 14px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
+  .vfo-label-measure { font-family: 'Roboto Mono', monospace; font-size: 14px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
   .vfo-role-unlit { color: var(--dl-vfo-unlit-text, var(--v2-text-muted, #5a6875)); }
   /* MOR-2655 — an unread frequency/mode draws nothing in a reserved box. The
      reservation is in `ch` (the tile font is monospace), sized from the
