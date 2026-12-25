@@ -149,12 +149,13 @@ export async function startJourneyServer(
     async kill(): Promise<void> {
       if (killed) return;
       killed = true;
-      noteLoad('stop');
       try {
         process.kill(-child.pid!, 'SIGKILL');
       } catch (error) {
         if ((error as { code?: unknown }).code !== 'ESRCH') throw error;
       }
+      // After the signal: a failed write must not leave the server running.
+      noteLoad('stop');
       const closed = await until(Date.now() + KILL_TIMEOUT_MS, async () => !(await portAcceptsConnections(port)));
       if (!closed) {
         throw new Error(`port ${port} still accepts connections ${KILL_TIMEOUT_MS} ms after SIGKILL`);
