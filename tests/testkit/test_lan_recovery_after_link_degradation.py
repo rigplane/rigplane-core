@@ -34,7 +34,11 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until,
+    await_until_released,
+)
 from rigplane.web import server as web_server_module
 from rigplane.web.runtime_helpers import classify_radio_health
 from rigplane.web.server import WebConfig, WebServer
@@ -1331,8 +1335,11 @@ async def tx_station(
         bind.result()
         attach_managed_tx_composition(server, composition)
         start = asyncio.create_task(server.start())
-        # Start and stop can wait on worker threads: a real deadline (MOR-6378).
-        await await_until(start.done, timeout=30.0, description="web server start")
+        # Start and stop wait on worker threads (a real deadline) and on CI-V
+        # send pacing (virtual time, released by the wait itself).
+        await await_until_released(
+            start.done, virtual_clock, timeout=30.0, description="web server start"
+        )
         start.result()
         station = _TxStation(running, server, composition)
         await _await_provider(station, present=True)
@@ -1342,9 +1349,11 @@ async def tx_station(
         try:
             if server is not None:
                 stop = asyncio.create_task(server.stop())
-                # Start and stop can wait on worker threads: a real deadline (MOR-6378).
-                await await_until(
-                    stop.done, timeout=30.0, description="web server stop"
+                await await_until_released(
+                    stop.done,
+                    virtual_clock,
+                    timeout=30.0,
+                    description="web server stop",
                 )
                 stop.result()
             if poll is not None:
