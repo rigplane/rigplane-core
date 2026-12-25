@@ -113,6 +113,9 @@ _LEVEL_COMMAND_REQUIREMENTS = {
 #: width in Hz, and no passband is 1..3 Hz wide.
 _FILTER_NUMBER_MAX = 3
 
+#: MOR-6250: rigctld can echo an ``F`` from its cache before reading the radio.
+_FREQUENCY_ECHO_WINDOW_S = 1.0
+
 #: MOR-6177: Hamlib's ``STRENGTH`` unit is dB relative to S9, 6 dB per
 #: S-unit -- the same table serves every Hamlib radio. ``raw`` is display
 #: geometry only; the state value is already the ``actual`` dB.
@@ -163,6 +166,7 @@ class _FrequencyCheck:
     entry: "CommandQueueEntry"
     requested: int
     kept: frozenset[int]
+    written_at_monotonic: float
     seen_unchanged: bool = False
 
 
@@ -560,7 +564,10 @@ class RigctldClientObservationPoller:
         if previous is not None:
             kept |= {previous.requested, *previous.kept}
         self._frequency_check = _FrequencyCheck(
-            entry=entry, requested=entry.command.freq, kept=frozenset(kept)
+            entry=entry,
+            requested=entry.command.freq,
+            kept=frozenset(kept),
+            written_at_monotonic=self._clock(),
         )
 
     def _check_frequency_was_accepted(
@@ -576,12 +583,23 @@ class RigctldClientObservationPoller:
         first read before it has finished moving.
         """
         check = self._frequency_check
-        observed = next(
-            (item.value for item in observations if item.path.name == "freq_hz"), None
+        frequency = next(
+            (item for item in observations if item.path.name == "freq_hz"), None
         )
-        if check is None or observed is None:
+        if check is None or frequency is None or frequency.value is None:
             return
-        if observed == check.requested or observed not in check.kept:
+        observed = frequency.value
+        if observed == check.requested:
+            # Later reads in this poll may have run past the echo window.
+            if (
+                frequency.timestamp_monotonic - check.written_at_monotonic
+                < _FREQUENCY_ECHO_WINDOW_S
+            ):
+                self._frequency_check = replace(check, seen_unchanged=False)
+            else:
+                self._frequency_check = None
+            return
+        if observed not in check.kept:
             self._frequency_check = None
             return
         if not check.seen_unchanged:

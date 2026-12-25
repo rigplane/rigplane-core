@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import pytest
 
-from fake_rigctld import FakeRigctldServer, FakeRigctldState
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane._poller_types import CommandQueue, SelectVfo, SetFreq
 from rigplane.backends.rigctld_client import RigctldClientRadio
+from rigplane.backends.rigctld_client.radio import RigctldClientObservationPoller
 from rigplane.core.command_service import (
     CommandExecutionResult,
     CommandService,
@@ -18,6 +19,7 @@ from rigplane.core.command_service import (
 )
 from rigplane.core.state_pipeline_contracts import CommandIntent, CommandLifecycleEvent
 from rigplane.core.state_store import StateStore
+from rigplane.testing.timing import ManualClock
 
 _START = 145_500_000
 _REFUSED = 175_000_000
@@ -32,12 +34,19 @@ class _Queued:
 class _Rig:
     """The production poller and command service over a fake daemon."""
 
-    def __init__(self, server: FakeRigctldServer) -> None:
+    def __init__(
+        self, server: FakeRigctldServer, clock: ManualClock | None = None
+    ) -> None:
         self.radio = RigctldClientRadio(host=server.host, port=server.port)
         self.service = CommandService(executor=_Queued(), state_store=StateStore())
         self.queue = CommandQueue()
-        self.poller = self.radio.create_observation_poller(
-            callback=lambda _: None, command_queue=self.queue
+        self.poller = RigctldClientObservationPoller(
+            self.radio,
+            callback=lambda _: None,
+            command_queue=self.queue,
+            medium_interval=2.0,
+            slow_interval=30.0,
+            clock=clock if clock is not None else ManualClock(),
         )
 
     async def set_freq(self, command_id: str, freq: int) -> None:
@@ -65,16 +74,26 @@ class _Rig:
         return [e for e in self.service.lifecycle_events() if e.state == "failed"]
 
 
-async def test_a_frequency_the_radio_refused_is_reported_to_its_sender() -> None:
+@pytest.mark.parametrize("echo_s", (0.0, 0.75), ids=("direct", "daemon-echo"))
+async def test_a_frequency_the_radio_refused_is_reported_to_its_sender(
+    echo_s: float,
+) -> None:
     state = FakeRigctldState(
         frequency_hz=_START, silently_refused_hz=frozenset({_REFUSED})
     )
-    async with FakeRigctldServer(state=state) as server:
-        rig = _Rig(server)
+    clock = ManualClock()
+    behavior = FakeRigctldBehavior(frequency_echo_s=echo_s)
+    async with FakeRigctldServer(state=state, behavior=behavior, clock=clock) as server:
+        rig = _Rig(server, clock)
         await rig.radio.connect()
         try:
             await rig.poll()
             await rig.set_freq("refused", _REFUSED)
+            if echo_s:
+                await rig.poll()
+                assert rig.radio.radio_state.main.freq == _REFUSED
+                assert rig.failures() == []
+                clock.advance(1.125)
             await rig.poll()
             assert rig.failures() == []  # one read may be early
             await rig.poll()
@@ -125,6 +144,70 @@ async def test_an_accepted_or_rounded_frequency_is_not_a_refusal(landed: int) ->
             await rig.poll()
             await rig.poll()
             assert rig.failures() == []
+        finally:
+            await rig.radio.disconnect()
+
+
+async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second() -> None:
+    requested = 146_000_000
+    state = FakeRigctldState(frequency_hz=_START)
+    clock = ManualClock()
+    behavior = FakeRigctldBehavior(frequency_echo_s=0.75)
+    async with FakeRigctldServer(state=state, behavior=behavior, clock=clock) as server:
+        rig = _Rig(server, clock)
+        await rig.radio.connect()
+        try:
+            await rig.poll()
+            await rig.set_freq("accepted", requested)
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == requested
+            clock.advance(1.0)
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == requested
+            # A later tune on the radio must not be attributed to the write.
+            state.frequency_hz = _START
+            await rig.poll()
+            await rig.poll()
+            assert rig.failures() == []
+        finally:
+            await rig.radio.disconnect()
+
+
+async def test_a_newer_write_restarts_the_echo_window() -> None:
+    newer = _REFUSED + 1_000
+    state = FakeRigctldState(
+        frequency_hz=_START, silently_refused_hz=frozenset({_REFUSED, newer})
+    )
+    clock = ManualClock()
+    behavior = FakeRigctldBehavior(frequency_echo_s=0.75)
+    async with FakeRigctldServer(state=state, behavior=behavior, clock=clock) as server:
+        rig = _Rig(server, clock)
+        await rig.radio.connect()
+        try:
+            await rig.poll()
+            await rig.set_freq("first", _REFUSED)
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == _REFUSED
+            clock.advance(0.625)
+            await rig.set_freq("newer", newer)
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == newer
+            clock.advance(0.5)  # Past the first window, inside the newer one.
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == newer
+            assert rig.failures() == []
+            clock.advance(0.625)
+            await rig.poll()
+            assert rig.radio.radio_state.main.freq == _START
+            assert rig.failures() == []
+            await rig.poll()
+            await rig.poll()
+            (failure,) = rig.failures()
+            assert failure.command_id == "newer"
+            assert failure.details == {
+                "session_id": "page",
+                **FrequencyRefusal(newer, _START).to_details(),
+            }
         finally:
             await rig.radio.disconnect()
 
