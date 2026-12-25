@@ -12,15 +12,16 @@ search apply. The window names everything the file cannot carry before you save.
 | Column | From the channel |
 |--------|------------------|
 | `Location` | Channel number |
-| `Name` | Name; a name that starts with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula |
+| `Name` | Name; a name that starts with `'`, `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet does not run it as a formula; reading the file back removes it |
 | `Frequency` | Receive frequency, MHz |
 | `Duplex` | Blank, `+`, `-` or `split` |
 | `Offset` | Shift in MHz; with `split`, the transmit frequency itself |
 | `Tone` | Blank, `Tone`, `TSQL` or `DTCS` |
 | `rToneFreq`, `cToneFreq` | Transmit tone and tone squelch, Hz |
 | `DtcsCode`, `DtcsPolarity` | DTCS code; `NN`, `NR`, `RN` or `RR`, transmit first |
-| `Mode` | Mode; `CW-R`, `RTTY-R`, `FM-N`, `AM-N` and `C4FM-DN` are written `CWR`, `RTTYR`, `NFM`, `NAM` and `DN`; a mode CHIRP does not know is written as the nearest one |
+| `Mode` | Mode; `CW-R`, `RTTY-R`, `FM-N`, `AM-N` and `C4FM-DN` are written `CWR`, `RTTYR`, `NFM`, `NAM` and `DN`; a mode CHIRP does not know is written as the nearest one, which is what other programs see |
 | `Comment` | The radio's own group and channel, when it has groups; a shift or tone whose value the radio does not report; the real mode when `Mode` holds the nearest one |
+| `RigPlane mode` | The real mode, written last and only when some row's mode has no CHIRP spelling; CHIRP may warn about the unknown column; the same leading-`'` guard as `Name` applies |
 
 `Skip`, `URCALL`, `RPT1CALL`, `RPT2CALL` and `DVCODE` are always blank.
 `RxDtcsCode`, `CrossMode`, `TStep` and `Power` are not written, because a channel
@@ -32,8 +33,9 @@ while `Tone` is blank. Import reads files with or without these columns.
 
 - The filter, the data mode mark, and the transmit mode and tone of a split
   channel have no column.
-- Importing the file back gives the written mode, not the one in `Comment`: a
-  `DATA-U` channel comes back as `USB`. The window says so before you save.
+- Reading the file back restores the real mode as long as the `Mode` cell was
+  not changed: a `DATA-U` channel written as `USB` comes back as `DATA-U`. The
+  window says so before you save.
 - When two groups hold the same channel number, the channels are numbered from 1.
 - The FTX-1 does not report the shift size or the tone frequency of a channel.
   CHIRP would fill a missing value with its own default, so `Duplex` and `Tone`

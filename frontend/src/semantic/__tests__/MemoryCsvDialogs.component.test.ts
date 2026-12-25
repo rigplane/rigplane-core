@@ -225,12 +225,12 @@ describe('CSV export dialog', () => {
     ]);
   });
 
-  it('says before saving that importing the file back gives the written mode, with each pair once', () => {
+  it('says before saving that reading the file back restores the real mode, with each pair once', () => {
     const row = (channel: number, mode: string) => localRow(channel, { freq: 14_074_000, mode, name: 'D' });
     render('export', { shown: [row(1, 'DATA-U'), row(2, 'DATA-U'), row(3, 'CW-L'), row(4, 'USB')] });
     expect([...(at('mc-export-losses')?.querySelectorAll('li') ?? [])].map((item) => item.textContent)).toEqual([
-      'Channels written with the nearest mode, the real one is in Comment. Importing this file back gives '
-      + 'the written mode (USB instead of DATA-U, CWR instead of CW-L): 3',
+      'Channels written with the nearest mode for other programs. Reading this file back restores '
+      + 'the real mode (USB instead of DATA-U, CWR instead of CW-L) unless Mode was changed: 3',
     ]);
   });
 

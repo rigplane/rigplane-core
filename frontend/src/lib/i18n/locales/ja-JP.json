@@ -576,7 +576,7 @@
   "core.memory.csv.loss.data": "データモードの印: {count}",
   "core.memory.csv.loss.failed": "周波数またはトーンが無効なため除外: {count}",
   "core.memory.csv.loss.filter": "フィルター: {count}",
-  "core.memory.csv.loss.mode": "最も近いモードで書いたチャンネル(元のモードは Comment に記載)。このファイルを読み戻すと、書かれたモードになります ({pairs}): {count}",
+  "core.memory.csv.loss.mode": "最も近いモードで書いたチャンネル(他のプログラムはその表示)。Mode を変えなければ、読み戻すと元のモードに戻ります ({pairs}): {count}",
   "core.memory.csv.loss.name": "表計算ソフトで数式にならないよう変更した名前: {count}",
   "core.memory.csv.loss.renumbered": "番号を振り直し、元の番号は Comment に記載: {count}",
   "core.memory.csv.loss.shiftUnknown": "シフトが不明なチャンネル(Comment に注記): {count}",
