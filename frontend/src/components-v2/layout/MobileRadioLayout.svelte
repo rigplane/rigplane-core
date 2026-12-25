@@ -824,6 +824,10 @@
        tuning, UNKEY and PTT — never moves when a line shows or hides. -->
   <div class="m-ls-overlay" use:overlayColumnBottom>
     <div class="m-ls-bar">
+    <!-- MOR-6431: the readings and the mode keys share one wrapping box, so
+         on a phone too narrow for one row they go under each other instead
+         of over each other; the control keys beside it keep their place. -->
+    <div class="m-ls-info">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
@@ -853,6 +857,7 @@
       <span class="m-ls-dbm">{formatDbmDisplay(meter.signal)}</span>
     </div>
     {/if}
+    </div>
     <div class="m-ls-controls">
       <button class="m-ls-step-btn" onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
@@ -1683,16 +1688,35 @@
     background: rgb(0, 0, 0);
   }
 
+  /* MOR-6431: wraps by content, not at a breakpoint — safe-area insets, a
+     longer step label or a fourth mode key change what fits. While it all
+     fits in one row (844 px and wider) the row is what it was. */
+  .m-ls-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
   .m-ls-vfo {
     display: flex;
     align-items: baseline;
     gap: 8px;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
   }
 
   .m-ls-vfo > :global(:first-child) {
     flex-shrink: 0;
+  }
+
+  /* The memory tag takes the room that is left and asks for none, so it
+     gives way (MOR-5853) before anything wraps. */
+  .m-ls-vfo > .m-vfo-memory {
+    flex: 1 1 0;
+    width: 0;
   }
 
   .m-ls-quick-modes {
@@ -1785,6 +1809,10 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    /* MOR-6431: full size and at the top right, however many lines the
+       readings beside it take: PTT and UNKEY never move or shrink. */
+    flex-shrink: 0;
+    align-self: flex-start;
   }
 
   .m-ls-step-btn {
