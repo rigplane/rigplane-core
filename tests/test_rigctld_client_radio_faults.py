@@ -268,6 +268,50 @@ async def test_a_newer_write_restarts_the_echo_window() -> None:
             await rig.radio.disconnect()
 
 
+async def test_continuous_tuning_never_publishes_an_older_frequency() -> None:
+    steps = (
+        ("wheel-1", 145_501_000),
+        ("wheel-2", 145_502_000),
+        ("wheel-3", 145_503_000),
+    )
+    last_command_id, last_frequency = steps[-1]
+    state = FakeRigctldState(frequency_hz=_START)
+    clock = ManualClock()
+    behavior = FakeRigctldBehavior(frequency_echo_s=0.75)
+    async with FakeRigctldServer(state=state, behavior=behavior, clock=clock) as server:
+        rig = _Rig(server, clock)
+        await rig.radio.connect()
+        try:
+            await rig.poll()
+            assert rig.frequencies == [_START]
+            for command_id, frequency in steps:
+                clock.advance(0.25)
+                before_poll = len(rig.frequency_observations)
+                await rig.set_freq(command_id, frequency)
+                await rig.poll()
+                assert state.frequency_hz == frequency
+                assert len(rig.frequency_observations) > before_poll
+                rig.assert_early_echo(frequency)
+
+            clock.advance(0.375)  # The daemon is still echoing the last write.
+            await rig.poll()
+            clock.advance(0.5)  # Past the daemon cache, inside the guard window.
+            await rig.poll()
+            assert rig.reconciled() == []
+
+            clock.advance(0.25)  # Past the guard for the last write.
+            await rig.poll()
+            assert rig.frequency_observations[-1].correlation_id == last_command_id
+            await rig.poll()
+
+            assert set(rig.frequencies[before_poll:]) == {last_frequency}
+            assert rig.reconciled() == [last_command_id]
+            assert rig.failures() == []
+            assert rig.radio.radio_state.main.freq == last_frequency
+        finally:
+            await rig.radio.disconnect()
+
+
 async def test_a_new_provider_generation_does_not_inherit_the_echo_window() -> None:
     requested = 146_000_000
     state = FakeRigctldState(frequency_hz=_START)
