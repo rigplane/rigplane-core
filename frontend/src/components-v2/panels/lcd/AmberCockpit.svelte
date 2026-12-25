@@ -302,15 +302,15 @@
       }] : []),
       ...(hasCap('nb') && rxAvailable(rxKey, 'nb') ? [{
         id: 'nb' as const,
-        label: (rxState?.nb ?? false) || (rxState?.nbLevel ?? 0) > 0
+        label: (rxState?.nb ?? false)
           ? `NB ${rxState?.nbLevel ?? 0}` : 'NB',
-        active: (rxState?.nb ?? false) || (rxState?.nbLevel ?? 0) > 0,
+        active: (rxState?.nb ?? false),
       }] : []),
       ...(hasCap('nr') && rxAvailable(rxKey, 'nr') ? [{
         id: 'nr' as const,
-        label: (rxState?.nr ?? false) || (rxState?.nrLevel ?? 0) > 0
+        label: (rxState?.nr ?? false)
           ? `NR ${rxState?.nrLevel ?? 0}` : 'NR',
-        active: (rxState?.nr ?? false) || (rxState?.nrLevel ?? 0) > 0,
+        active: (rxState?.nr ?? false),
       }] : []),
       ...(hasCap('contour') && rxAvailable(rxKey, 'contour') ? [{
         id: 'cont' as const, label: 'CONT',
