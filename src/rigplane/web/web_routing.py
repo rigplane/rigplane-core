@@ -394,8 +394,9 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
     control and remote HTTP route gates. Unclassifiable bodies pass
     through to the shared dispatch for its own checks. Covers single
     commands, every batch step (typed and raw), raw CI-V transactions, and
-    managed ``transmit_on``. Dedicated CW send, ``force_off`` and the exact
-    transmission-end frames pass.
+    managed ``transmit_on``. Dedicated CW send passes here, and the shared
+    gate then requires a live controller key for it on this channel.
+    ``force_off`` and the exact transmission-end frames pass.
     """
     if method != "POST":
         return None
