@@ -81,7 +81,6 @@ from unittest.mock import Mock
 import pytest
 import aiohttp
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
-from _soak_helpers import reconnect_at_least_once
 from serial_stub import SerialMockRadio
 
 from rigplane.audio.session import AudioSessionState
@@ -537,6 +536,7 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
     assert all(sample["asyncioTasks"] is not None for sample in samples)
 
 
+@pytest.mark.realtime(reason="a real server and radio link cross a real run deadline")
 async def test_soak_completes_when_reconnect_cycle_outlives_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -549,22 +549,44 @@ async def test_soak_completes_when_reconnect_cycle_outlives_the_run(
     could never finish and no report was produced (reproduced on the
     test host: a 20 s run with ``fault_drop=1.0`` and a 25 s budget
     never returned and was killed externally). Here a real connect runs
-    under ``fault_drop=1.0`` with the cycle starting before and ending
-    after the 8 s deadline; the run must complete inside the bound.
+    under ``fault_drop=1.0``. The deadline counts from the moment the
+    stack is ready, and the cycle starts with the periodic loops and waits
+    for the deadline itself, so a stalled host cannot end the run before
+    the cycle crosses it.
     """
-    reconnect_at_least_once(monkeypatch)
+    duration_s = 8.0
+    crossed: list[tuple[float, float]] = []
+    wait_ready = soak_driver.SoakDriver._wait_ready
+    inner = soak_driver.SoakDriver._reconnect_cycle_inner
+
+    async def ready_then_count(driver: soak_driver.SoakDriver, *args: Any) -> bool:
+        ready = await wait_ready(driver, *args)
+        driver._t0 = time.monotonic()
+        return ready
+
+    async def cycle_at_once(driver: soak_driver.SoakDriver) -> None:
+        async with driver._exclusive:
+            await driver._reconnect_cycle()
+
+    async def past_the_deadline(driver: soak_driver.SoakDriver) -> None:
+        started_s = driver._elapsed()
+        await asyncio.sleep(max(0.0, duration_s - started_s))
+        await inner(driver)
+        crossed.append((started_s, driver._elapsed()))
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_wait_ready", ready_then_count)
+    monkeypatch.setattr(soak_driver.SoakDriver, "_reconnect_loop", cycle_at_once)
+    monkeypatch.setattr(
+        soak_driver.SoakDriver, "_reconnect_cycle_inner", past_the_deadline
+    )
     report = await asyncio.wait_for(
-        soak_driver.run_soak(
-            _smoke_config(
-                duration_s=8.0,
-                reconnect_interval_s=4.0,
-                fault_drop=1.0,
-            )
-        ),
+        soak_driver.run_soak(_smoke_config(duration_s=duration_s, fault_drop=1.0)),
         timeout=90.0,
     )
 
-    assert report["counts"]["forcedReconnects"] >= 1
+    [(started_s, finished_s)] = crossed
+    assert started_s < duration_s <= finished_s
+    assert report["counts"]["forcedReconnects"] == 1
     assert report["verdict"] in ("PASS", "FAIL", soak_driver.VERDICT_INCOMPLETE)
 
 

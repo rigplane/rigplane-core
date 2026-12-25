@@ -1274,19 +1274,21 @@ class TestScopeReceiverSelector:
 
 
 def _make_poll_due(scheduler, path) -> None:
-    """Forget the poll clock of ``path``'s group, so the next pass reads it.
+    """Bring the next poll of ``path``'s group forward to now.
 
-    A clock that is set must be within the field's 30 s, so a schedule that
-    stopped coming back is not hidden by the reset.
+    The schedule entry stays, so a sweep that keeps postponing it is not
+    hidden. Its deadline must be within the field's 30 s.
     """
     keys = [
         key for key, paths in scheduler._poll_cadence_groups().items() if path in paths
     ]
     assert keys, f"{path} is not a polled field"
+    now = time.monotonic()
     for key in keys:
-        state = scheduler._cadence_by_key.pop(key, None)
+        state = scheduler._cadence_by_key.get(key)
         if state is not None:
-            assert state.next_due_monotonic <= time.monotonic() + 30
+            assert state.next_due_monotonic <= now + 30
+            scheduler._cadence_by_key[key] = replace(state, next_due_monotonic=now)
 
 
 class TestScopeFixedEdgeSlot:
