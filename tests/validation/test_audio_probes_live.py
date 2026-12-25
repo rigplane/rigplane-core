@@ -36,16 +36,18 @@ from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBack
 from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import AudioPacket
 from rigplane.audio.session import AudioSession
-from rigplane.audio.usb_driver import UsbAudioDriver
+from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError, UsbAudioDriver
 from rigplane.backends.config import YaesuCatBackendConfig
 from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.cli import _validate
 from rigplane.cli._validate import (
     _AUDIO_PROBE_TARGET_FRAMES,
     _capture_rx_audio_probe,
+    _RxCaptureNotStarted,
 )
 from rigplane.core.radio_protocol import AudioCapable
 from rigplane.core.types import AudioCodec
+from rigplane.testing.timing import VirtualClock
 from rigplane.validation.audio_checks import (
     PROBE_FRAME_BYTES,
     PROBE_SAMPLES_PER_FRAME,
@@ -192,6 +194,30 @@ class _SessionProbeRadio:
 
     async def get_audio_stats(self):  # pragma: no cover
         return {}
+
+
+class _SlowOpenProbeRadio(_SessionProbeRadio):
+    """A radio whose RX leg takes a while to open; frames follow the open."""
+
+    def __init__(self, frames: list[bytes | None], *, open_seconds: float) -> None:
+        super().__init__(frames)
+        self._open_seconds = open_seconds
+
+    async def start_rx(self, callback) -> None:
+        await asyncio.sleep(self._open_seconds)
+        self.rx_started = True
+        self._callback = callback
+        loop = asyncio.get_running_loop()
+        for index, frame in enumerate(self._frames):
+            packet = None if frame is None else AudioPacket(0x0001, index, frame)
+            loop.call_later(0.02 * (index + 1), callback, packet)
+
+
+class _OpenTimeoutProbeRadio(_SessionProbeRadio):
+    """A radio whose sound device does not open within the driver's limit."""
+
+    async def start_rx(self, callback) -> None:
+        raise AudioCaptureOpenTimeoutError("capture open did not finish")
 
 
 def _usb_codec_device() -> FakeAudioBackend:
@@ -378,13 +404,26 @@ async def test_capture_decodes_ulaw_to_pcm_via_negotiated_codec() -> None:
     assert result.status is CheckStatus.PASS
 
 
-async def test_capture_error_tears_down_and_returns_empty() -> None:
-    """A start failure is contained: empty window, no leaked demand."""
+async def test_capture_start_failure_is_named_and_leaves_no_demand() -> None:
+    """An RX leg that does not start is reported as that, not as silence."""
     radio = _SessionProbeRadio([_TONE], fail_start=True)
-    captured = await _capture_rx_audio_probe(radio)
-    # subscribe_rx unwinds the failed RX arm itself; the probe surfaces an empty
-    # window (probes turn it into a FAIL) and leaves no leaked session demand.
-    assert captured == []
+    with pytest.raises(_RxCaptureNotStarted) as failure:
+        await _capture_rx_audio_probe(radio)
+    assert failure.value.reason == "other"
+    # subscribe_rx unwinds the failed RX arm itself: no leaked session demand.
+    assert radio.audio_session.rx_demand == 0
+
+
+@pytest.mark.timeout(10)
+async def test_capture_window_starts_after_a_slow_device_open(
+    virtual_clock: VirtualClock,
+) -> None:
+    """Opening may outlast the window; the window is not spent on it (MOR-6423)."""
+    window = [_TONE] * _AUDIO_PROBE_TARGET_FRAMES
+    radio = _SlowOpenProbeRadio(window, open_seconds=3.4)
+    capture = asyncio.create_task(_capture_rx_audio_probe(radio))
+    await virtual_clock.elapse(3.4 + 1.0)
+    assert await capture == window
     assert radio.audio_session.rx_demand == 0
 
 
@@ -682,6 +721,28 @@ def test_validate_declares_a_missing_microphone_permission_only_on_request() -> 
     assert declared.no_microphone_permission is True
 
 
+async def _hardware_checks_on(
+    monkeypatch: pytest.MonkeyPatch,
+    radio: _SessionProbeRadio,
+    **overrides: object,
+) -> dict:
+    """Run the CLI hardware path on ``radio`` and return its checks by id."""
+    config = YaesuCatBackendConfig(device="/dev/ttyUSB-fake", model="FTX-1")
+
+    async def fake_build_backend_config(_args: object) -> YaesuCatBackendConfig:
+        return config
+
+    monkeypatch.setattr("rigplane.cli._build_backend_config", fake_build_backend_config)
+    monkeypatch.setattr("rigplane.backends.factory.create_radio", lambda _cfg: radio)
+
+    exit_code, artifact = await _validate._run_hardware(
+        _hardware_args(**overrides), _probe_template(), _safety()
+    )
+
+    assert exit_code == 0
+    return _flatten(artifact.levels)
+
+
 @pytest.mark.parametrize(
     ("declared", "local_capture", "expected"),
     [
@@ -704,22 +765,10 @@ async def test_run_hardware_skips_a_zero_capture_only_when_declared_and_local(
     """
     radio_cls = _UsbCaptureProbeRadio if local_capture else _SessionProbeRadio
     radio = radio_cls([_SILENCE] * _AUDIO_PROBE_TARGET_FRAMES)
-    config = YaesuCatBackendConfig(device="/dev/ttyUSB-fake", model="FTX-1")
 
-    async def fake_build_backend_config(_args: object) -> YaesuCatBackendConfig:
-        return config
-
-    monkeypatch.setattr("rigplane.cli._build_backend_config", fake_build_backend_config)
-    monkeypatch.setattr("rigplane.backends.factory.create_radio", lambda _cfg: radio)
-
-    exit_code, artifact = await _validate._run_hardware(
-        _hardware_args(no_microphone_permission=declared),
-        _probe_template(),
-        _safety(),
+    checks = await _hardware_checks_on(
+        monkeypatch, radio, no_microphone_permission=declared
     )
-
-    assert exit_code == 0
-    checks = _flatten(artifact.levels)
     rms = checks["audio.rx.rms"]
     assert rms.status is expected
     if expected is CheckStatus.SKIP:
@@ -730,3 +779,30 @@ async def test_run_hardware_skips_a_zero_capture_only_when_declared_and_local(
         assert rms.error is not None
     # The capture was released on every path.
     assert radio.audio_session.rx_demand == 0
+
+
+async def test_run_hardware_says_the_device_did_not_open_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither probe calls a device that never opened "silent" (MOR-6423)."""
+    radio = _OpenTimeoutProbeRadio([])
+
+    checks = await _hardware_checks_on(monkeypatch, radio)
+
+    for check_id in ("audio.rx.rms", "scope.fft.presence"):
+        check = checks[check_id]
+        assert check.status is CheckStatus.FAIL
+        assert check.evidence["capture_start_failure"] == "open_timeout"
+        assert check.error is not None
+        assert "did not open in time" in check.error
+        assert "silent" not in check.error
+    assert radio.audio_session.rx_demand == 0
+
+
+async def test_an_empty_window_that_did_start_is_reported_as_silent() -> None:
+    result = await run_rx_rms_check_on_frames([])
+    assert result.status is CheckStatus.FAIL
+    assert result.error is not None
+    assert "capture started" in result.error
+    assert "did not open" not in result.error
+    assert "capture_start_failure" not in result.evidence
