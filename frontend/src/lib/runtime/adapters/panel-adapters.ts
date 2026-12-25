@@ -26,6 +26,10 @@ import {
   makeKeyboardHandlers, makeSystemHandlers, makeRepeaterHandlers, isTuningBurstObservation, holdTuningGesture,
 } from '../commands/panel-commands';
 export { holdTuningGesture, isTuningBurstObservation, memoryTagLeave } from '../commands/panel-commands';
+// MOR-6205: the new memory window's Store/Clear — the wiring root imports
+// these through the adapter binder, never the command facade directly
+// (semantic-surface-handler-binder.isolated.test.ts).
+export { getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore } from '../commands/panel-commands';
 import { toRadioViewModel } from './radio-view-model-adapter';
 import {
   getManagedAppTxController, type ManagedAppTxController,

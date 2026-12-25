@@ -54,7 +54,8 @@ const h = vi.hoisted(() => ({
 }));
 const surfaceEffects = vi.hoisted(() => ({ next: 0, runs: new Map<number, number>() }));
 const realUserEffect = svelteClient.user_effect;
-function observeSurfaceEffects() { vi.spyOn(svelteClient, 'user_effect').mockImplementation((fn: () => void) => {
+// Takes a source-mapped stack trace per effect, so only the test that reads the counts installs it.
+function observeSurfaceEffects() { surfaceEffects.next = 0; surfaceEffects.runs.clear(); vi.spyOn(svelteClient, 'user_effect').mockImplementation((fn: () => void) => {
   const caller = new Error().stack?.split('\n').find(line => line.includes('.svelte:')) ?? '';
   if (!caller.includes('SemanticRadioSurfaces.svelte')) return realUserEffect(fn);
   const id = ++surfaceEffects.next;
@@ -241,9 +242,7 @@ function draw(): void {
   flushSync();
 }
 
-beforeEach(() => {
-  observeSurfaceEffects();
-  surfaceEffects.next = 0; surfaceEffects.runs.clear();
+function setUp(): void {
   vi.useFakeTimers();
   rafCallbacks = new Map(); rafId = 0;
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { rafCallbacks.set(++rafId, callback); return rafId; });
@@ -272,15 +271,27 @@ beforeEach(() => {
   h.resources = new PresentationResourceHost('test');
   h.resources.configure('hardware-scope', { available: true, selected: true, driver: h.scope.hardwareScopeDriver });
   fixture(); region = undefined; component = null; legacyComponent = null;
-});
-afterEach(async () => {
+}
+async function tearDown(): Promise<void> {
   try {
     if (component) await unmount(component); legacyComponent?.$destroy(); flushSync(); await h.resources.teardown();
     expect(h.listeners.size).toBe(0); expect(h.authoritySubscribers.size).toBe(0); expect(tx.trace()).toEqual([]);
   } finally {
     document.body.innerHTML = ''; resetRadioState(); clearCapabilities(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
   }
-});
+}
+beforeEach(setUp);
+afterEach(tearDown);
+
+// MOR-6401: the first build of the whole layout in this file takes about three times as long as
+// a later one. Build it once here, while the file loads, so that one-off cost is not charged to
+// the time limit of whichever test runs first.
+setUp();
+try {
+  await render(); draw();
+} finally {
+  await tearDown();
+}
 
 describe('one managed scope owner through the real region and panel', () => {
   it.each([
@@ -375,6 +386,7 @@ describe('one managed scope owner through the real region and panel', () => {
     expect(overlay()).toBeNull();
   });
   it('runs no surface effects for 100 pixel-only deliveries and once at most per geometry change', async () => {
+    observeSurfaceEffects();
     await render(false);
     expect(surfaceEffects.runs.size).toBeGreaterThan(0);
     const initial = new Map(surfaceEffects.runs);

@@ -162,6 +162,9 @@ async function boot(page: Page, layout: string, width: number, known: boolean, l
     // `designLanguage` is dropped on read, never migrated.
     localStorage.setItem('rigplane:workspace', JSON.stringify({ version: 2, layout,
       designLanguageBySkin: { 'desktop-v2': language }, theme }));
+    // MOR-6565: sdr-test is hidden in the shipped build; this opt-in
+    // (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts) keeps it mounted for these rows.
+    localStorage.setItem('rigplane:show-hidden-layouts', '1');
     localStorage.setItem('rigplane.i18n.locale', locale);
     const commands: unknown[] = [];
     Object.assign(window, { geometryCommands: commands });

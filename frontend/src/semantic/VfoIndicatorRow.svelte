@@ -71,6 +71,7 @@
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
+  import { sMeterStopTitle } from './s-meter-stop-text';
   import type { MeterContinuitySession } from '../primitives/meters/meter-ballistics.svelte';
   import { formatKnownLevel, levelFormatsBelowMax } from './format-level';
   import { RF_FRONT_END_LEVELS } from './rf-front-end-instruments';
@@ -265,7 +266,8 @@
         {/if}
       </header>
 
-  <div class="s-meter" data-testid="receiver-s-meter" data-receiver={indicator.receiver}>
+  <div class="s-meter" data-testid="receiver-s-meter" data-receiver={indicator.receiver}
+    title={sMeterStopTitle(indicator.sMeter.stoppedBy)}>
     {#if finiteValue(readingValue(indicator.sMeter)) !== null}
       {@const sMeterValue = finiteValue(readingValue(indicator.sMeter))}
       {#if sMeter}

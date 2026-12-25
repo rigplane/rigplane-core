@@ -4,12 +4,15 @@ import {
   managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
+import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
+import { ControllerClientError } from '$lib/transport/controller-client';
 import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
 import {
-  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage, sendCommand,
+  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage,
+  reportRadioLinkRefusal, sendCommand,
   type CommandDeliveryEvent, type ControlSessionTransition,
 } from '$lib/transport/ws-client';
 import { LocalTxRefusal, type ManagedTxDependencies, type PttOperation } from './managed-controller';
@@ -114,6 +117,13 @@ export function createManagedBrowserDependencies() {
   // gesture routing or PTT admission.
   let retainedClaim = false;
   let claimSuppressed = false;
+  // MOR-5766: own key with no readable answer yet — uncertain while stale.
+  // No document ends it while the answer is missing; after the answer only
+  // a receive applied later ends it. A refusal, or an explicit clear, ends
+  // it at once.
+  let keyUnconfirmed = false;
+  let keyAnswered = false;
+  let keyAnsweredAt = 0;
   const dependencies: ManagedTxDependencies = {
     snapshot: () => {
       const document = managedTransmitSnapshot();
@@ -130,18 +140,47 @@ export function createManagedBrowserDependencies() {
         const managed = document.managedTransmit;
         const observedPtt = document.txObservation.observedPtt;
         const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
-        const positiveRx = managed.intent.kind === 'rx' && observedPtt === 'off' && !managed.releaseRequired;
+        // A radio without TX readback never observes 'off': there a fresh
+        // receive with no release owed ends the key claim too, as the
+        // projection itself reads such a document (see projectManagedTx).
+        const settlingRx = managed.intent.kind === 'rx' && !managed.releaseRequired
+          && (observedPtt === 'off' || (managed.txReadback ?? 'supported') === 'unsupported');
         if (stale) {
           if (owed) retainedClaim = true;
-        } else if (positiveRx) {
+        } else if (settlingRx) {
           retainedClaim = false;
+          if (keyAnswered && managedTransmitAppliedRevision() > keyAnsweredAt) keyUnconfirmed = false;
         }
       }
       return projectManagedTx(
-        document, stale, managedTransmitRemainingMs(), retainedClaim,
+        document, stale, managedTransmitRemainingMs(), retainedClaim, keyUnconfirmed,
       );
     },
-    clearClaim: () => { retainedClaim = false; claimSuppressed = true; },
+    clearClaim: () => {
+      retainedClaim = false;
+      keyUnconfirmed = false;
+      keyAnswered = false;
+      claimSuppressed = true;
+    },
+    noteKeySent: () => {
+      keyUnconfirmed = true;
+      keyAnswered = false;
+    },
+    noteKeyAnswered: () => {
+      keyUnconfirmed = true;
+      keyAnswered = true;
+      keyAnsweredAt = managedTransmitAppliedRevision();
+    },
+    clearKeyClaim: () => { keyUnconfirmed = false; keyAnswered = false; },
+    // A refusal is the station's own denial below 500, or a local refusal
+    // with nothing sent — never an unreadable failure (502/504 may have keyed).
+    isRefusal: (error: unknown): boolean =>
+      error instanceof LocalTxRefusal
+      || error instanceof ControllerClientError
+      || (error instanceof ManagedTransmitError && error.status < 500),
+    // MOR-6111: the same liveness `sendCommand` gates a hold on, inert while
+    // the control session is down (then the transport's own policy owns it).
+    isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(true),
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
@@ -165,6 +204,13 @@ export function createManagedBrowserDependencies() {
       const toastCode = managedTxRefusalToastCode(code);
       emitLocalNotification('error', messageFromReasonCode(toastCode), toastCode);
     },
+    onStopFailed: (error) => {
+      const code = error instanceof ManagedTransmitError || error instanceof LocalTxRefusal ? error.code
+        : error === undefined ? 'tx_request_rejected' : 'tx_request_failed';
+      console.warn(`[tx] Stop request failed: ${code}`);
+      emitLocalNotification('error', messageFromReasonCode('txStopFailed'), 'txStopFailed');
+    },
+    onRadioLinkRefusal: (operation) => reportRadioLinkRefusal(operation),
     setTot: setManagedTransmitTot,
     onPresentationTick,
     onAuthorityChanged: (handler) => disposed

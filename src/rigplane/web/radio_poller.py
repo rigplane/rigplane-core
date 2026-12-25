@@ -1696,6 +1696,30 @@ class RadioPoller:
             command_service=command_service,
             provider_generation=generation,
         )
+        for twin in self._mod_inputs_on_the_setting_of(name):
+            if self._radio_state is not None:
+                setattr(self._radio_state, twin, value)
+            self._apply_global_control_observation(
+                twin, value, family="slow_state", provider_generation=generation
+            )
+
+    def _mod_inputs_on_the_setting_of(self, name: str) -> tuple[str, ...]:
+        """The other DATA groups whose source is the same setting in the radio.
+
+        One setting serves DATA off and on in the G7250, so its answer holds
+        for both groups.
+        """
+        commands = getattr(getattr(self._radio, "profile", None), "command_map", None)
+        if not isinstance(commands, CommandMap) or not commands.has(f"get_{name}"):
+            return ()
+        setting = commands.get(f"get_{name}")
+        return tuple(
+            other
+            for other in _MOD_INPUT_FIELDS
+            if other != name
+            and commands.has(f"get_{other}")
+            and commands.get(f"get_{other}") == setting
+        )
 
     async def _fetch_mod_inputs(self) -> None:
         """Readback of the per-DATA-group MOD-input sources (MOR-615).
@@ -1882,14 +1906,13 @@ class RadioPoller:
                         ):
                             continue
                     else:
-                        await asyncio.sleep(_backoff)
+                        await self._pace_link_errors(_backoff)
                     # Still try one query to detect reconnection
                     try:
                         await self._send_query()
                         if (
                             not self._transport_open_for_acquisition()
-                            or getattr(self._radio, "connected", False) is not True
-                            or getattr(self._radio, "radio_ready", False) is not True
+                            or not self._link_ready()
                         ):
                             _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
                             continue
@@ -3214,9 +3237,9 @@ class RadioPoller:
                         await radio.set_memory_mode(channel)
                     else:
                         await radio.set_memory_mode(channel, group=group)
-            case MemoryWrite():
+            case MemoryWrite(channel=channel, group=group):
                 if isinstance(radio, MemoryCapable):
-                    await radio.memory_write()
+                    await radio.memory_write(channel, group)
             case MemoryToVfo(channel=channel):
                 if isinstance(radio, MemoryCapable):
                     await radio.memory_to_vfo(channel)
@@ -3619,6 +3642,29 @@ class RadioPoller:
             paths=[str(path) for path in paths],
             pending_request_count=pending_request_count,
         )
+
+    def _link_ready(self) -> bool:
+        return (
+            getattr(self._radio, "connected", False) is True
+            and getattr(self._radio, "radio_ready", False) is True
+        )
+
+    async def _pace_link_errors(self, delay: float) -> None:
+        """Pause after a link error, but no longer than the link is down.
+
+        Queued commands wait behind this pause, and a key that waits longer
+        than rigctld's command timeout is refused (MOR-6447). An error on a
+        link that is up is paced for the whole ``delay``.
+        """
+        if self._link_ready():
+            await asyncio.sleep(delay)
+            return
+        # Counted in slept time, not against a deadline, so the pause also ends
+        # when ``asyncio.sleep`` returns at once.
+        while delay > 0 and not self._link_ready():
+            step = min(self._fast_interval, delay)
+            await asyncio.sleep(step)
+            delay -= step
 
     def _transport_open_for_acquisition(self) -> bool:
         """Apply the closed-control-transport pause only to serial backends."""

@@ -10,6 +10,7 @@ the sequence asserted on a rebuilt transport is read from the header bytes
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import struct
 from collections.abc import Awaitable, Callable, Iterator
@@ -21,7 +22,11 @@ import pytest
 
 from rigplane.core.exceptions import ConnectionError, TimeoutError
 from rigplane.radio import IcomRadio
+from rigplane.runtime import _control_phase as _control_phase_module
+from rigplane.runtime import radio as _radio_module
+from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._control_phase import OPENCLOSE_SIZE
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.transport import CONTROL_SIZE, ConnectionState, IcomTransport
 
 from test_radio_connect import ConnectMockTransport, _build_conninfo, _ConnectOnceStubs
@@ -139,13 +144,24 @@ def _kept_session_radio() -> IcomRadio:
 @contextmanager
 def _rebuild_stubs(
     radio: IcomRadio, transport_cls: type[IcomTransport] = _OfflineCivTransport
-) -> Iterator[None]:
+) -> Iterator[tuple[AsyncMock, AsyncMock]]:
     """Let ``soft_reconnect`` rebuild CI-V over an offline transport."""
+    wait_ready = AsyncMock()
+    after_reconnect = AsyncMock()
     with ExitStack() as stack:
         stack.enter_context(patch("rigplane.transport.IcomCivTransport", transport_cls))
         stack.enter_context(
             patch.object(
-                radio._control_phase, "_after_reconnect_parts", new=AsyncMock()
+                radio._control_phase, "_after_reconnect_parts", new=after_reconnect
+            )
+        )
+        # The offline transport runs no pump, so no CI-V data can arrive:
+        # stub the soft reconnect's readiness wait (MOR-6378), as the
+        # connect tests stub the full login's.
+        stack.enter_context(
+            patch(
+                "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+                new=wait_ready,
             )
         )
         for name in (
@@ -155,7 +171,7 @@ def _rebuild_stubs(
             "start_data_watchdog",
         ):
             stack.enter_context(patch.object(radio._civ_runtime, name))
-        yield
+        yield wait_ready, after_reconnect
 
 
 async def _no_prior_teardown(radio: IcomRadio) -> None:
@@ -444,3 +460,106 @@ async def test_a_rebuild_failing_before_an_endpoint_is_left_unclosed() -> None:
         assert failed.disconnect_calls == 0
         assert radio._civ_transport is None
         assert radio._civ_resume_seq == _CARRIED_SEQ
+
+
+def _use_clock(clock: VirtualClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the readiness age of "last data" on ``clock``."""
+    for module in (_control_phase_module, _radio_module):
+        clock.scope_to(monkeypatch, module)
+        monkeypatch.setattr(module, "asyncio", asyncio)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancelled"])
+@virtual_clock
+async def test_interrupted_readiness_wait_retires_stream_before_retry(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    _use_clock(clock, monkeypatch)
+    radio = _kept_session_radio()
+    phase = radio._control_phase
+    with _rebuild_stubs(radio) as (wait_ready, after_reconnect):
+        failed: IcomTransport | None = None
+
+        async def interrupt_wait(*_args: object, **_kwargs: object) -> None:
+            nonlocal failed
+            failed = radio._civ_transport
+            if cancel:
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+                await asyncio.sleep(0)
+            raise RuntimeError("no CI-V data")
+
+        try:
+            wait_ready.side_effect = interrupt_wait
+            error = asyncio.CancelledError if cancel else ConnectionError
+            with pytest.raises(error):
+                await asyncio.create_task(phase.soft_reconnect())
+
+            assert failed is not None
+            assert failed._udp_transport is None
+            assert radio._civ_transport is None
+            assert radio._civ_resume_seq == failed.send_seq
+            assert radio.conn_state is RadioConnectionState.RECONNECTING
+            assert radio.control_connected and not radio.radio_ready
+            after_reconnect.assert_not_awaited()
+
+            # A fresh receive timestamp could have sent a surviving transport
+            # down the no-op path on the next attempt.
+            radio._last_civ_data_received = clock()
+            wait_ready.side_effect = None
+            await phase.soft_reconnect()
+            assert radio._civ_transport is not failed
+            assert wait_ready.await_count == 2
+            after_reconnect.assert_awaited_once()
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+async def test_full_connect_recovery_waits_and_owns_the_only_completion(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_clock(clock, monkeypatch)
+    radio = _kept_session_radio()
+    radio._ctrl_transport.state = ConnectionState.DISCONNECTED
+    phase = radio._control_phase
+    after_reconnect = AsyncMock()
+    complete_connect = AsyncMock()
+
+    async def login() -> None:
+        radio._ctrl_transport.state = ConnectionState.CONNECTED
+        radio._civ_transport = ConnectMockTransport()
+        assert not await radio.probe_connection_identity()
+        assert radio._connect_tail_pending
+
+    async def receive_data(*_args: object, **_kwargs: object) -> None:
+        assert radio.connected and not radio.radio_ready
+        after_reconnect.assert_not_awaited()
+        radio._last_civ_data_received = clock()
+        radio._civ_stream_ready = True
+        await asyncio.sleep(0)  # Let any uncancelled deferred tail run.
+        complete_connect.assert_not_awaited()
+
+    with (
+        patch.object(phase, "_connect_once", new=login),
+        patch.object(phase, "_after_reconnect_parts", new=after_reconnect),
+        patch.object(radio, "_complete_connect", new=complete_connect),
+        patch.object(
+            radio, "_read_identity_attempt", new=AsyncMock(return_value=False)
+        ),
+        patch(
+            "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+            new=AsyncMock(side_effect=receive_data),
+        ) as wait_ready,
+    ):
+        try:
+            await phase.soft_reconnect()
+            wait_ready.assert_awaited_once()
+            after_reconnect.assert_awaited_once()
+            assert radio.radio_ready
+        finally:
+            await radio.disconnect()

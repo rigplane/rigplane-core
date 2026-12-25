@@ -1817,7 +1817,11 @@ async def test_soft_reconnect_rebuilds_on_already_open_stalled(
     radio._control_phase._connect_once = fake_connect  # type: ignore[method-assign]
     radio._read_lan_identity_payload = AsyncMock(return_value=b"\x98")
 
-    await radio.soft_reconnect()
+    # The stubbed login has no CI-V pump to make the link ready.
+    with patch(
+        "rigplane.runtime._control_phase.wait_for_radio_startup_ready", new=AsyncMock()
+    ):
+        await radio.soft_reconnect()
 
     assert force_cleanup_called == [True], (
         "already_open_stalled must tear down the stalled transport, not freeze"
@@ -6219,7 +6223,7 @@ def test_civ_expects_response_scope_set(
     assert radio_with_state._civ_runtime._civ_expects_response(frame) is False
 
 
-def test_civ_expects_response_main_sub_band_read_vs_set() -> None:
+def test_civ_expects_response_main_sub_band_read_vs_set(radio: IcomRadio) -> None:
     """07 D2 is the active-receiver read; 07 D2 with a payload byte is a write (ACK only).
 
     Classified as a write, the read's fire-and-forget ACK sink is never
@@ -6228,12 +6232,11 @@ def test_civ_expects_response_main_sub_band_read_vs_set() -> None:
     settle UNCERTAIN on an IC-9700 polling the active receiver.
     """
     from rigplane.commands._frame import parse_civ_frame
-    from rigplane.runtime._civ_rx import CivRuntime
 
     read = parse_civ_frame(bytes.fromhex("fefea2e007d2fd"))
     write_like = parse_civ_frame(bytes.fromhex("fefea2e007d201fd"))
-    assert CivRuntime._civ_expects_response(read) is True
-    assert CivRuntime._civ_expects_response(write_like) is False
+    assert radio._civ_runtime._civ_expects_response(read) is True
+    assert radio._civ_runtime._civ_expects_response(write_like) is False
 
 
 def test_update_radio_state_exception_suppressed(radio_with_state: IcomRadio) -> None:

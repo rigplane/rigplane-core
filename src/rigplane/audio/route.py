@@ -161,6 +161,18 @@ def profile_data_mode_count(radio: "Radio") -> int:
     return count if isinstance(count, int) and count > 0 else 1
 
 
+def mod_input_source_named(profile: object, name: str) -> int | None:
+    """The value the profile's ``[data_mode].inputs`` gives the input *name*.
+
+    The numbers differ per radio (LAN is 5 on the IC-7610, 3 on the G7250),
+    so every consumer goes by name.
+    """
+    for value, label in getattr(profile, "data_mode_inputs", None) or ():
+        if label == name:
+            return int(value)
+    return None
+
+
 async def apply_wsjtx_data_mod_input(
     radio: "Radio",
     *,

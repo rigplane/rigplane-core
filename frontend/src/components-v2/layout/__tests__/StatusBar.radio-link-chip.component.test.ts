@@ -157,6 +157,17 @@ describe('StatusBar radio indicator title carries the health reason', () => {
     expect(radioTitle()).toBe(expected);
   });
 
+  it.each([
+    ['radio_not_responding', 'stalled', 'radio not responding'],
+    ['radio_powered_off_likely', 'stalled', 'radio appears powered off or unreachable'],
+    ['radio_not_responding', 'delayed', undefined],
+    ['unknown', 'ready', undefined],
+  ] as const)('writes the reason out next to the icon: %s (%s)', (cause, readiness, expected) => {
+    vi.mocked(getRadioHealth).mockReturnValue(health(cause, readiness));
+    radioTitle();
+    expect(target!.querySelector('[data-testid="radio-reason"]')?.textContent).toBe(expected);
+  });
+
   it.each([true, null])('shows an idle operator disconnect as disconnected/red with power %s', (powerOn) => {
     vi.mocked(getRadioHealth).mockReturnValue({
       ...health('operator_disconnected', 'idle'), radioLink: 'disconnected',

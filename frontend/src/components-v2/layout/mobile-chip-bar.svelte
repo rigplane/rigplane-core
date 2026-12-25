@@ -5,12 +5,12 @@
    */
   import { t } from '$lib/i18n';
 
-  type ChipItem = { id: string; label: string };
+  type ChipItem = { id: string; label: string; dialog?: boolean };
 
   interface Props {
     chips: ChipItem[];
     activeId: string;
-    onSelect: (id: string) => void;
+    onSelect: (id: string, opener: HTMLElement) => void;
   }
 
   let { chips, activeId, onSelect }: Props = $props();
@@ -18,14 +18,18 @@
 
 <div class="m-chip-bar" role="tablist" aria-label={t('core.mobile.chips.label')}>
   {#each chips as chip (chip.id)}
+    <!-- MOR-6204: a `dialog` chip (MEMORY) opens its window directly — it is
+         not a tab: never selected, no panel it controls, so closing the
+         window always leaves the operator on the previous tab. -->
     <button
       type="button"
-      role="tab"
+      role={chip.dialog ? undefined : 'tab'}
       class="m-chip"
-      class:m-chip-active={chip.id === activeId}
-      aria-selected={chip.id === activeId}
-      aria-controls="m-chip-panel-{chip.id}"
-      onclick={() => onSelect(chip.id)}
+      class:m-chip-active={!chip.dialog && chip.id === activeId}
+      aria-selected={chip.dialog ? undefined : chip.id === activeId}
+      aria-controls={chip.dialog ? undefined : `m-chip-panel-${chip.id}`}
+      aria-haspopup={chip.dialog ? 'dialog' : undefined}
+      onclick={(event) => onSelect(chip.id, event.currentTarget)}
     >
       {chip.label}
     </button>

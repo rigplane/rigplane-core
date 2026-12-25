@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -144,18 +146,18 @@ def radio(mock_transport: MockTransport):
     r._connected = False  # reset _conn_state so __del__ stays quiet
 
 
-def _verified_lan_identity(radio: IcomRadio) -> patch:
-    """Answer the MOR-3064 ``19 00`` identity read with IC-7610's native
-    token ``0x98`` — the token ``rigs/ic7610.toml`` ``[identity]`` expects.
-
-    The soft-reconnect tests that use this stub the CI-V rebuild itself, so
-    no rx pump runs on the fake transports and no queued reply could ever
-    route back. Only the payload read is answered: classification, the gate
-    verdict, ``connected`` and readiness stay real.
-    """
-    return patch.object(
-        radio, "_read_lan_identity_payload", new=AsyncMock(return_value=b"\x98")
-    )
+@contextmanager
+def _recovery_with_stubbed_civ(radio: IcomRadio) -> Iterator[None]:
+    """Stub readiness and answer the IC-7610 identity read without a pump."""
+    with (
+        patch.object(
+            radio, "_read_lan_identity_payload", new=AsyncMock(return_value=b"\x98")
+        ),
+        patch.object(
+            _control_phase_module, "wait_for_radio_startup_ready", new=AsyncMock()
+        ),
+    ):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +306,8 @@ async def test_soft_reconnect_noops_when_open_transport_is_receiving_data(
     radio._conn_state = RadioConnectionState.RECONNECTING
     radio._civ_stream_ready = False
     radio._civ_recovering = True
-    radio._last_civ_data_received = clock()
+    radio._last_civ_data_received = stamp = clock()
+    clock.advance(1.0)
 
     with caplog.at_level(logging.INFO, logger="rigplane.runtime._control_phase"):
         await radio.soft_reconnect()
@@ -312,6 +315,8 @@ async def test_soft_reconnect_noops_when_open_transport_is_receiving_data(
     assert radio._conn_state == RadioConnectionState.CONNECTED
     assert radio._civ_stream_ready is True
     assert radio._civ_recovering is False
+    # Only received CI-V stamps "last data" (MOR-6378).
+    assert radio._last_civ_data_received == stamp
     assert any(r.message == "civ.soft_reconnect.noop" for r in caplog.records)
     assert not any("already open" in r.message for r in caplog.records)
 
@@ -362,7 +367,7 @@ async def test_soft_reconnect_already_open_stalled_rebuilds_not_frozen(
         # ctrl-dead rebuild branch now does a single full-connect via
         # ``_connect_once`` (the lifecycle owns retry).
         patch.object(radio._control_phase, "_connect_once", new=rebuilt),
-        _verified_lan_identity(radio),
+        _recovery_with_stubbed_civ(radio),
     ):
         await radio.soft_reconnect()
 
@@ -403,7 +408,7 @@ async def test_soft_reconnect_does_full_connect_when_ctrl_dead(
     with (
         patch.object(radio._control_phase, "_connect_once", side_effect=connect_mock),
         patch.object(radio._civ_runtime, "start_data_watchdog"),
-        _verified_lan_identity(radio),
+        _recovery_with_stubbed_civ(radio),
     ):
         await radio.soft_reconnect()
 
@@ -1760,7 +1765,7 @@ async def test_soft_reconnect_reconnects_civ_when_ctrl_alive(
         patch.object(radio._civ_runtime, "start_pump"),
         patch.object(radio._civ_runtime, "start_worker"),
         patch.object(radio._civ_runtime, "start_data_watchdog"),
-        _verified_lan_identity(radio),
+        _recovery_with_stubbed_civ(radio),
     ):
         await radio.soft_reconnect()
 
@@ -1796,7 +1801,7 @@ async def test_soft_reconnect_calls_on_reconnect_callback(
         patch.object(radio._civ_runtime, "start_pump"),
         patch.object(radio._civ_runtime, "start_worker"),
         patch.object(radio._civ_runtime, "start_data_watchdog"),
-        _verified_lan_identity(radio),
+        _recovery_with_stubbed_civ(radio),
     ):
         await radio.soft_reconnect()
 
@@ -1878,7 +1883,7 @@ async def test_soft_reconnect_retries_saved_local_port_when_busy(
         patch.object(radio._civ_runtime, "start_pump"),
         patch.object(radio._civ_runtime, "start_worker"),
         patch.object(radio._civ_runtime, "start_data_watchdog"),
-        _verified_lan_identity(radio),
+        _recovery_with_stubbed_civ(radio),
     ):
         await radio.soft_reconnect()
 

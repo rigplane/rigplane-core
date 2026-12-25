@@ -63,6 +63,32 @@ class ManagedTxActuator(Protocol):
     ) -> ActuationResult: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseLinkTiming:
+    """How a backend's lost link is retried while a release is owed."""
+
+    retry_s: float  # pause between tries
+    attempt_s: float  # one try is cut off after this
+
+
+@runtime_checkable
+class ReleaseLinkReopenable(Protocol):
+    """Optional actuator surface: bring a lost link back for an owed release.
+
+    MOR-6465: only the managed-TX shutdown calls it, never the backend. A try
+    joins the backend's own reconnect, leaves an operator's disconnect alone,
+    may be cancelled, and hands a returned link to ``transport_ready``.
+    """
+
+    @property
+    def release_link_timing(self) -> ReleaseLinkTiming: ...
+
+    @property
+    def release_link_up(self) -> bool: ...
+
+    async def reopen_release_link(self) -> None: ...
+
+
 @runtime_checkable
 class AbortApplicability(Protocol):
     """Optional actuator surface declaring which abort operations apply.

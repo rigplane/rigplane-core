@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from rigplane.core import transport
+from rigplane.core import civ as civ_module, transport
 from rigplane.core.exceptions import RigplaneError
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime import (
@@ -37,7 +37,7 @@ from rigplane.runtime import (
 )
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until, await_until_released
 from rigplane_testkit.icom import MockIcomRadio, simulator
 from testkit.ic7610_fakes import ic7610_lan_fake
 
@@ -60,9 +60,13 @@ async def held_radio(
     ``running_radio`` fixture in
     ``test_lan_recovery_after_link_degradation.py``.
     """
+    # The CI-V tracker stamps waiters with time.monotonic() while _civ_rx
+    # prunes them on the virtual clock, so both sides need the one clock.
+    # (civ has a plain `import asyncio`, so the rebind below is harmless.)
     for module in (
         _civ_rx,
         _control_phase,
+        civ_module,
         _dual_rx_runtime,
         radio_module,
         radio_reconnect,
@@ -84,11 +88,22 @@ async def held_radio(
         password="testpass",
         profile=resolve_radio_profile(model="IC-7610"),
         auto_reconnect=True,
+        # A timed-out read must count as lost, not be answered from the cache.
+        cache_ttl_s={"freq": 0.0},
     )
     connect = asyncio.create_task(radio.connect())
     try:
-        await virtual_clock.elapse(20.0)
-        assert connect.done(), "initial LAN connection did not complete"
+        # The replies cross real UDP sockets. A jump of 20 virtual seconds
+        # spends the login deadline while a late reply is still in the kernel,
+        # so the clock is given out at about the pace of real time instead.
+        await await_until_released(
+            connect.done,
+            virtual_clock,
+            timeout=60.0,
+            step=0.01,
+            interval=0.01,
+            description="the initial LAN connection",
+        )
         connect.result()
         token = sim.token
         started_at = virtual_clock()
@@ -116,9 +131,28 @@ async def test_live_session_survives_three_token_renewals(held_radio) -> None:
     # total below. A healthy session answers every poll.
     reads = 0
     steps = int(_THREE_MINUTES_S / _POLL_STEP_S)
-    for _ in range(steps):
+    for step_index in range(steps):
+        # The poll parks on virtual timers (the pacing gap, the answer
+        # window) while this body holds the clock: release virtual time
+        # until it lands, for every poll, so no poll waits on a clock
+        # nobody moves, at about the pace of real time, so a late reply is
+        # not taken for a lost one. The wait is bounded in real time.
+        poll = asyncio.create_task(radio.get_freq(bypass_cache=True))
         try:
-            hz = await radio.get_freq(bypass_cache=True)
+            await await_until_released(
+                poll.done,
+                clock,
+                timeout=30.0,
+                step=0.01,
+                interval=0.01,
+                description=f"the CI-V poll {step_index + 1}/{steps} answering",
+            )
+        except AssertionError:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+            raise
+        try:
+            hz = await poll
         except (ConnectionError, TimeoutError, OSError, RigplaneError):
             hz = None
         reads += hz == _FREQUENCY_HZ
@@ -139,6 +173,13 @@ async def test_live_session_survives_three_token_renewals(held_radio) -> None:
     # answer is at least as fresh as the last send.
     sent = phase._renewal_sent_at
     assert sent is not None, "no token renewal was sent in three minutes"
+    # The last renewal may have left during the last step: its reply is still
+    # on the socket, so wait for it with the clock held.
+    await await_until(
+        lambda: (phase._renewal_answered_at or -1.0) >= sent,
+        timeout=60.0,
+        description="the answer to the last token renewal",
+    )
     assert sent - started_at >= 2 * phase.TOKEN_RENEWAL_INTERVAL, (
         f"fewer than two renewal intervals elapsed (sent_at={sent - started_at:.1f}s)"
     )

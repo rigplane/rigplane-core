@@ -81,6 +81,9 @@ async def _prepare(monkeypatch: pytest.MonkeyPatch, peer: _PortPeer) -> CoreRadi
     monkeypatch.setattr(radio._civ_runtime, "start_pump", lambda: None)
     monkeypatch.setattr(radio._civ_runtime, "start_worker", lambda: None)
     monkeypatch.setattr(radio._civ_runtime, "start_data_watchdog", lambda: None)
+    monkeypatch.setattr(
+        "rigplane.runtime._control_phase.wait_for_radio_startup_ready", AsyncMock()
+    )
     monkeypatch.setattr(radio._control_phase, "_after_reconnect_parts", AsyncMock())
     return radio
 
