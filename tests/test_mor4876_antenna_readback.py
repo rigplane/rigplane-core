@@ -31,7 +31,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any, ClassVar
 
@@ -50,8 +49,10 @@ from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     build_state_queries,
 )
+from rigplane.runtime._civ_rx import CIV_HEADER_SIZE
 from rigplane.runtime.radio import IcomRadio
 from rigplane.startup_abort import StartupAbortReason
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -85,7 +86,6 @@ _EXPECTED_FLIPPED = {
 
 _STARTUP_DEADLINE_S = 60.0
 _CHANGE_DEADLINE_S = 120.0
-_POLL_STEP_S = 0.5
 
 _REALTIME = pytest.mark.realtime(
     reason="real simulator sockets and the production poller"
@@ -136,6 +136,8 @@ class _SilentTransport:
 
     #: The LAN transport's ingress-order contract (MOR-4209).
     ordered_ingress: ClassVar[bool] = IcomCivTransport.ordered_ingress
+    my_id: ClassVar[int] = 1
+    remote_id: ClassVar[int] = 2
 
     def __init__(self) -> None:
         self.sent: list[bytes] = []
@@ -175,7 +177,7 @@ async def test_bare_read_roundtrip_fills_tx_antenna_and_rx_ant(model: str) -> No
         f"FEFE{radio._radio_addr:02X}E012FD"  # noqa: SLF001
     )
     await radio._civ_runtime._execute_civ_raw(request, wait_response=False)  # noqa: SLF001
-    assert transport.sent == [request]
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent] == [request]
 
     selected, rx_ant = _START_STATE[model]
     reply = build_civ_frame(
@@ -232,9 +234,8 @@ async def test_nak_of_the_bare_read_leaves_startup_unblocked(
         detail="simulated bench NAK",
         reason_code=StartupAbortReason.DECLARED_READ_REFUSED,
     )
-    now = time.monotonic()
-    scheduler.record_read_refusal((_TX_ANTENNA,), now=now, failure=defect)
-    scheduler.record_read_refusal((_TX_ANTENNA,), now=now + 1.0, failure=defect)
+    scheduler.record_read_refusal((_TX_ANTENNA,), now=1.0, failure=defect)
+    scheduler.record_read_refusal((_TX_ANTENNA,), now=2.0, failure=defect)
     warnings = [
         record
         for record in caplog.records
@@ -256,7 +257,7 @@ async def test_silence_on_the_bare_read_leaves_startup_unblocked(
 ) -> None:
     """An unanswered antenna read is held the same way, without an error."""
     _, scheduler, _ = _radio("IC-7610")
-    scheduler.record_read_timeout((_TX_ANTENNA,), now=time.monotonic())
+    scheduler.record_read_timeout((_TX_ANTENNA,), now=1.0)
     assert _TX_ANTENNA not in set(scheduler.unobserved_startup_paths(()))
     assert scheduler.startup_defect is None
     assert [
@@ -332,26 +333,11 @@ async def _stack(
 _MISSING = object()
 
 
-async def _wait_for_store(
-    radio: IcomRadio,
-    path: FieldPath,
-    predicate: Callable[[Any], bool],
-    *,
-    deadline_s: float,
-    what: str,
-) -> Any:
-    """Wait until the radio's state store holds a matching value for path."""
-    deadline = time.monotonic() + deadline_s
-    while True:
-        try:
-            value = radio._state_store.snapshot().field(path).value  # noqa: SLF001
-        except KeyError:
-            value = _MISSING
-        if predicate(value):
-            return value
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"timed out after {deadline_s}s waiting for: {what}")
-        await asyncio.sleep(_POLL_STEP_S)
+def _stored(radio: IcomRadio, path: FieldPath) -> Any:
+    try:
+        return radio._state_store.snapshot().field(path).value  # noqa: SLF001
+    except KeyError:
+        return _MISSING
 
 
 def _bare_antenna_reads(sim: MockIcomRadio) -> list[bytes]:
@@ -385,19 +371,15 @@ async def test_start_reads_tx_antenna_and_a_later_poll_sees_the_change(
     """
     async with _stack(model, antenna_state=_START_STATE[model]) as (_, sim, radio):
         expected_tx, expected_rx_path, _ = _EXPECTED_START[model]
-        await _wait_for_store(
-            radio,
-            _TX_ANTENNA,
-            lambda value: value == expected_tx,
-            deadline_s=_STARTUP_DEADLINE_S,
-            what=f"{model} tx_antenna {expected_tx} at start",
+        await await_until(
+            lambda: _stored(radio, _TX_ANTENNA) == expected_tx,
+            timeout=_STARTUP_DEADLINE_S,
+            description=f"{model} tx_antenna {expected_tx} at start",
         )
-        await _wait_for_store(
-            radio,
-            expected_rx_path,
-            lambda value: value is True,
-            deadline_s=_STARTUP_DEADLINE_S,
-            what=f"{model} {expected_rx_path} True at start",
+        await await_until(
+            lambda: _stored(radio, expected_rx_path) is True,
+            timeout=_STARTUP_DEADLINE_S,
+            description=f"{model} {expected_rx_path} True at start",
         )
         assert _bare_antenna_reads(sim), "the sweep sent no bare 0x12 read"
 
@@ -406,19 +388,15 @@ async def test_start_reads_tx_antenna_and_a_later_poll_sees_the_change(
         sim._antenna_rx = [0, 0]  # noqa: SLF001
         sim._antenna_rx[flipped_selected] = flipped_rx  # noqa: SLF001
         flipped_tx, flipped_rx_path, flipped_rx_value = _EXPECTED_FLIPPED[model]
-        await _wait_for_store(
-            radio,
-            _TX_ANTENNA,
-            lambda value: value == flipped_tx,
-            deadline_s=_CHANGE_DEADLINE_S,
-            what=f"{model} tx_antenna {flipped_tx} after the radio-side flip",
+        await await_until(
+            lambda: _stored(radio, _TX_ANTENNA) == flipped_tx,
+            timeout=_CHANGE_DEADLINE_S,
+            description=f"{model} tx_antenna {flipped_tx} after the radio-side flip",
         )
-        await _wait_for_store(
-            radio,
-            flipped_rx_path,
-            lambda value: value is flipped_rx_value,
-            deadline_s=_CHANGE_DEADLINE_S,
-            what=f"{model} {flipped_rx_path} {flipped_rx_value} after the flip",
+        await await_until(
+            lambda: _stored(radio, flipped_rx_path) is flipped_rx_value,
+            timeout=_CHANGE_DEADLINE_S,
+            description=f"{model} {flipped_rx_path} {flipped_rx_value} after the flip",
         )
         assert _bare_antenna_reads(sim)
 
