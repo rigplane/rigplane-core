@@ -2732,6 +2732,8 @@ _MEMORY_KEYS = frozenset(
         "offset_10mhz_groups",
         "frequency_ranges",
         "write_layout",
+        "other_vfo_readable",
+        "return_restores_vfo",
     }
 )
 _MEMORY_ADDRESSING = frozenset({"group_channel", "band_channel", "channel"})
@@ -2939,6 +2941,12 @@ def _parse_memory(
             f"{filename}: [memory].recall is only implemented for group_channel "
             "and channel addressing"
         )
+    mode_facts: dict[str, bool] = {}
+    for key in ("other_vfo_readable", "return_restores_vfo"):
+        fact = raw.get(key, True)
+        if not isinstance(fact, bool):
+            raise RigLoadError(f"{filename}: [memory].{key} must be a boolean")
+        mode_facts[key] = fact
     groups: dict[str, tuple[int, ...]] = {}
     for key in ("dd_groups", "offset_10mhz_groups"):
         values = raw.get(key, [])
@@ -3000,6 +3008,7 @@ def _parse_memory(
         frequency_ranges=tuple(frequency_ranges),
         **bounds,
         **groups,
+        **mode_facts,
     )
 
 

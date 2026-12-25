@@ -73,20 +73,47 @@ def test_request_key_ignores_data_for_non_selector_commands() -> None:
 
 
 @pytest.mark.parametrize(
+    ("address_len", "data", "prefix"),
+    [
+        (2, b"\x00\x99", b"\x00\x99"),  # channel-addressed read (IC-7300/IC-7610)
+        (3, b"\x02\x00\x01", b"\x02\x00\x01"),  # band-addressed read (IC-9700)
+        (4, b"\x00\x00\x00\x04", b"\x00\x00\x00\x04"),  # group read (IC-705)
+        (2, b"\x00\xff", b""),  # an address-length frame ending in FF is a clear
+        (2, b"\x02\x00\x01", b""),  # a longer address is not this profile's read
+        (4, b"\x00\x99", b""),  # a shorter address is not this profile's read
+        (2, b"\x00" * 114, b""),  # write: address + record
+        (2, b"\x00\x99\xff", b""),  # clear: address + FF
+        (4, b"\x00" * 115, b""),  # write: address + record
+        (4, b"\x00\x00\x00\x04\xff", b""),  # clear: address + FF
+    ],
+)
+def test_request_key_prefixes_only_address_only_memory_reads(
+    address_len: int, data: bytes, prefix: bytes
+) -> None:
+    frame = CivFrame(0xA4, 0xE0, 0x1A, sub=0x00, data=data)
+    assert (
+        request_key_from_frame(frame, memory_address_len=address_len).data_prefix
+        == prefix
+    )
+
+
+@pytest.mark.parametrize(
     ("sub", "data", "prefix"),
     [
         (0x00, b"\x02\x00\x01", b"\x02\x00\x01"),
         (0x00, b"\x00\x00\x00\x04", b"\x00\x00\x00\x04"),
-        (0x00, b"\x00" * 114, b""),
-        (0x00, b"\x00\x01", b""),
-        (0x00, b"\x00" * 5, b""),
+        (0x00, b"\x00\x99", b""),
         (0x01, b"\x02\x00\x01", b""),
         (0x05, b"\x00\x00\x00\x04", b""),
     ],
 )
-def test_request_key_prefixes_only_address_only_memory_reads(
+def test_request_key_memory_read_without_profile_keeps_lengths_3_and_4(
     sub: int, data: bytes, prefix: bytes
 ) -> None:
+    """Callers with no profile keep the historical fixed decision: a 3- or
+    4-byte ``1A 00`` frame carries its data as the match prefix (MOR-6205
+    review: the profiled ``memory_address_len`` path must not change what
+    external callers relied on when the argument is absent)."""
     frame = CivFrame(0xA4, 0xE0, 0x1A, sub=sub, data=data)
     assert request_key_from_frame(frame).data_prefix == prefix
 

@@ -854,7 +854,7 @@ list adds no frequency restriction. See `rig_loader.py: _parse_memory` and
 accepted for the profile, as a field table (MOR-3644): `clear` names the
 channel-clear wire form (`"1a00_ff"` = the manuals' `1A 00` + the radio's
 own address form + `FF`, `"0b_channel"` = the legacy `0x0B` + 2-byte BCD
-channel the IC-7610 keeps), `record_length` the bytes after the memory
+channel the IC-7610 declares; a clear in that form is refused, MOR-2055), `record_length` the bytes after the memory
 address in ONE copy of the record, `copies` (default 1, at most 2) how
 many times the channel-data block — the fields between a leading
 `select` byte and the name field — appears on the wire (the sourced

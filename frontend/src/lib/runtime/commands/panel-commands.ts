@@ -27,11 +27,12 @@ import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { t } from '$lib/i18n';
 import type { MemoryTagLeave } from '../../../primitives/memory-tag/memory-tag';
-import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection } from '../props/panel-props';
+import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection, tuningSourceView } from '../props/panel-props';
 import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import type { MemoryEntryDto } from '$lib/types/memory-list';
 import { modInputCommand, modInputStateKey, requiredLanSource } from '$lib/radio/mod-input';
 import {
   mapIfShiftToPbt, measuredPbtHzToRaw, measuredPbtRawToHz, pbtRangeFromCaps,
@@ -45,7 +46,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycle, getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -206,14 +207,15 @@ function activePbtLattice(): { filterWidthHz: number; stepHz: number } | null {
 
 /* ── Memory Handlers ─────────────────────────────────────────────── */
 
-type MemorySnapshot = { frequencyHz: number | null; mode: string | null };
+export interface MemoryActionState {
+  blockedReason: 'core.memory.window.connectionLost' | 'core.memory.window.receiverUnknown' | null;
+  reading: { frequencyHz: number; mode: string } | null;
+}
 
 /**
  * Fresh-only, deliberately — the one such gate MOR-2425/R40 does not widen.
- * This predicate resolves the identity a command is DISPATCHED against
- * (which receiver is active, which slot, its frequency and mode), never a
- * value the web paints. MOR-1601 pins the refusal: the "toggles only a
- * fresh observed active receiver" case in
+ * This predicate resolves current observations for commands. MOR-1601
+ * pins the refusal in the "toggles only a fresh observed active receiver" case in
  * `__tests__/panel-commands.intent.isolated.test.ts` sets
  * `fieldStatus.active.freshness` to `'stale'` and requires no command.
  */
@@ -226,7 +228,12 @@ function observedAvailableField(
     && status.availability === 'available';
 }
 
-function currentMemorySnapshot(): MemorySnapshot | null {
+/** MOR-4853: channel commands need a receiver, but no A/B slot. Only Store
+ * needs a reading. Without a reported slot it uses the receiver readout. */
+export function getMemoryActionState(): MemoryActionState {
+  if (runtime.controlSession.state !== 'connected') {
+    return { blockedReason: 'core.memory.window.connectionLost', reading: null };
+  }
   const context = currentA03cContext();
   // MOR-1423: same single-receiver `active` bypass as knownActiveReceiver
   // (MOR-1418) — on a one-receiver radio, active is tautologically MAIN
@@ -237,38 +244,48 @@ function currentMemorySnapshot(): MemorySnapshot | null {
     && (activeObserved ? context.state.active : singleReceiver ? 'MAIN' : undefined);
   if (!context
     || (active !== 'MAIN' && active !== 'SUB')
-    || knownA03cReceiver(context, active) === null) return null;
+    || knownA03cReceiver(context, active) === null) {
+    return { blockedReason: 'core.memory.window.receiverUnknown', reading: null };
+  }
 
   const receiverKey = active === 'SUB' ? 'sub' : 'main';
   const receiver = context.state[receiverKey];
-  if (!receiver) return null;
-
-  let source: { freqHz?: number | null; mode?: string | null } = receiver;
-  let base = `${receiverKey}.`;
-  const relative = context.caps.vfoScheme === 'ab'
-    && relativeVfoIdentityUnknown(context.state, context.caps, receiverKey);
+  const slot = receiver.activeSlot;
   const unslotted = context.caps.vfoScheme === 'single'
     || context.caps.vfoScheme === 'ab_shared';
-  if (!relative && !unslotted) {
-    const slot = receiver.activeSlot;
-    if (!observedAvailableField(context.state, `${receiverKey}.activeSlot`)
-      || (slot !== 'A' && slot !== 'B')) return null;
-    const slotKey = slot === 'A' ? 'vfoA' : 'vfoB';
-    const slotted = receiver[slotKey];
-    if (!slotted) return null;
-    source = slotted;
-    base = `${receiverKey}.${slotKey}.`;
-  }
+  const slotKey = !unslotted
+    && (slot === 'A' || slot === 'B')
+    && observedAvailableField(context.state, `${receiverKey}.activeSlot`)
+    ? (slot === 'A' ? 'vfoA' : 'vfoB') : null;
+  const source = slotKey === null ? receiver : receiver[slotKey];
+  const base = slotKey === null ? receiverKey : `${receiverKey}.${slotKey}`;
+  const frequencyHz = source?.freqHz;
+  const mode = source?.mode;
+  const reading = typeof frequencyHz === 'number' && Number.isSafeInteger(frequencyHz) && frequencyHz > 0
+    && typeof mode === 'string' && mode !== '' && mode !== 'UNKNOWN'
+    && observedAvailableField(context.state, `${base}.freqHz`)
+    && observedAvailableField(context.state, `${base}.mode`)
+    ? { frequencyHz, mode } : null;
+  return { blockedReason: null, reading };
+}
 
-  const frequencyHz = source.freqHz;
-  const mode = source.mode;
-  return {
-    frequencyHz: observedAvailableField(context.state, `${base}freqHz`)
-      && Number.isSafeInteger(frequencyHz) && (frequencyHz as number) > 0
-      ? frequencyHz as number : null,
-    mode: observedAvailableField(context.state, `${base}mode`)
-      && typeof mode === 'string' && mode.length > 0 ? mode : null,
-  };
+export type LocalTuneBlockedReason =
+  | 'core.memory.window.receiverUnknown' | 'core.memory.window.storeReadingUnknown';
+
+/**
+ * MOR-6388: why a RigPlane-list channel cannot tune `receiver` (the view
+ * model's active receiver), or null when it can. Tuning sends a frequency and
+ * a mode; `makeVfoHandlers` drops either one whose receiver field is unread,
+ * so the row must be off, with this reason, in exactly those cases.
+ */
+export function getLocalTuneBlockedReason(receiver: 'MAIN' | 'SUB' | null): LocalTuneBlockedReason | null {
+  const context = currentA03cContext();
+  if (!context || receiver === null || knownA03cReceiver(context, receiver) === null) {
+    return 'core.memory.window.receiverUnknown';
+  }
+  return knownA03cReceiver(context, receiver, 'freqHz') === null
+    || knownA03cReceiver(context, receiver, 'mode') === null
+    ? 'core.memory.window.storeReadingUnknown' : null;
 }
 
 function validMemoryChannel(channel: number): boolean {
@@ -315,7 +332,7 @@ export function makeMemoryHandlers() {
   return {
     fetchPage: (...args: Parameters<typeof runtime.fetchMemoryPage>) => runtime.fetchMemoryPage(...args),
     onRecall: (channel: number): boolean => {
-      if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
+      if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       if (serverRecalls()) {
         // MOR-5724: `recall: true` is what puts the radio on the channel in
         // the Memory mode. `{channel}` alone is the select a Store writes
@@ -331,7 +348,8 @@ export function makeMemoryHandlers() {
     /** Recall of a channel listed from the radio itself (MOR-3627); an explicit click, never automatic. */
     onRecallListed: (group: number, channel: number): boolean => {
       if (!hasCapability('memory_read') || !Number.isSafeInteger(group) || group < 0
-        || !Number.isSafeInteger(channel) || channel < 0) return false;
+        || !Number.isSafeInteger(channel) || channel < 0
+        || getMemoryActionState().blockedReason !== null) return false;
       // MOR-5724: with `recall` the server answers with the radio's outcome,
       // so a refused or unanswered recall is reported as one.
       const params = serverRecalls() ? { channel, group, recall: true } : { channel, group };
@@ -343,7 +361,7 @@ export function makeMemoryHandlers() {
     /** MOR-5872: the memory tag's way back to the VFO. */
     onReturnToVfo: (): boolean => selectTuningSource('vfo'),
     onToggleTuningSource: (): boolean => {
-      const current = getRadioState()?.tuningSource;
+      const current = tuningSourceView(getRadioState())?.source;
       if (current !== 'memory' && current !== 'vfo') return false;
       const pending = pendingTuningSource;
       let from = current;
@@ -361,16 +379,15 @@ export function makeMemoryHandlers() {
       return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
     onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
-      const snapshot = currentMemorySnapshot();
-      if (!validMemoryChannel(channel) || !snapshot || snapshot.frequencyHz === null
-        || snapshot.mode === null || frequencyHz !== snapshot.frequencyHz
+      const { reading: snapshot } = getMemoryActionState();
+      if (!validMemoryChannel(channel) || !snapshot || frequencyHz !== snapshot.frequencyHz
         || mode !== snapshot.mode) return false;
       dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
       dispatchRadioIntent({ name: 'memory_write', params: {} });
       return true;
     },
     onClear: (channel: number): boolean => {
-      if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
+      if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       dispatchRadioIntent({ name: 'memory_clear', params: { channel } });
       return true;
     },
@@ -386,6 +403,232 @@ export function makeMemoryHandlers() {
 export function memoryTagLeave(): MemoryTagLeave | null {
   if (!hasCapability(TUNING_SOURCE_TAG)) return null;
   return { label: t('core.memory.returnToVfo'), run: makeMemoryHandlers().onReturnToVfo };
+}
+
+/* ── Radio memory writes (new Memory window, MOR-6205) ───────────── */
+
+/**
+ * A slot the window chose. `group: null` is a channel-listed radio (or a
+ * radio with no memory section at all, e.g. the IC-905): the bare select
+ * the old window sends. Any other radio carries the group the window
+ * chose, so the write lands in the chosen slot instead of whatever group
+ * the radio happens to have selected.
+ */
+export interface RadioMemorySlot {
+  group: number | null;
+  channel: number;
+}
+
+export interface RadioStoreRequest extends RadioMemorySlot {
+  /** The VFO reading the Store dialog showed; re-checked at send time. */
+  frequencyHz: number;
+  mode: string;
+}
+
+export type RadioClearRequest = RadioMemorySlot;
+
+/**
+ * One read-back attempt the window supplies (its book's fetchPage for the slot).
+ * `group: null` is a channel-addressed radio (IC-7300 and others with the
+ * write record): the server defaults it to the profile's first group — the
+ * same single read the pre-write probe makes (MOR-6205).
+ */
+export type ReadMemorySlot = (
+  group: number | null,
+  channel: number,
+) => Promise<MemoryEntryDto | null>;
+
+export type RadioMemoryOutcome =
+  | 'stored' | 'not-stored' | 'mismatch'
+  | 'cleared' | 'still-stored'
+  | 'unread' | 'sent' | 'refused' | 'timed-out';
+
+export interface RadioMemoryResult {
+  outcome: RadioMemoryOutcome;
+  group: number | null;
+  channel: number;
+  /** The read-back entry that settled it (readable radios); null otherwise. */
+  entry: MemoryEntryDto | null;
+  /** The compared VFO snapshot (Store); the window names it on mismatch. */
+  frequencyHz: number | null;
+  mode: string | null;
+  /** Refusal text for `refused`: the server's message, or the stale reading. */
+  message: string | null;
+  errorCode?: string;
+  /** A timeout can be confirmed by one delayed read of the slot. */
+  confirmation?: Promise<RadioMemoryResult | null>;
+}
+
+type MemoryCommandAck = {
+  outcome: 'acknowledged' | 'refused' | 'timed-out';
+  message: string | null;
+  errorCode?: string;
+};
+
+/**
+ * `memory_write` and `memory_clear` are ok-after-drain (control.py:
+ * `_confirm_memory_command`), so an ack means the radio took the command.
+ * After a timeout the server may still finish a command already executing.
+ */
+function awaitCommandAck(id: string, originalEpoch: number): Promise<MemoryCommandAck> {
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      const current = getCommandLifecycle(id, originalEpoch);
+      if (!current) {
+        clearInterval(timer);
+        resolve({ outcome: 'refused', message: null });
+        return;
+      }
+      if (current.status === 'pending') return;
+      clearInterval(timer);
+      if (current.status === 'acknowledged') resolve({ outcome: 'acknowledged', message: null });
+      else if (current.status === 'timed-out' || current.errorCode === 'command_timeout') {
+        resolve({ outcome: 'timed-out', message: null });
+      } else {
+        resolve({ outcome: 'refused', message: current.error ?? current.status, errorCode: current.errorCode });
+      }
+    }, 25);
+  });
+}
+
+/**
+ * Whether the read-back failed because the radio cannot be read at all
+ * (MOR-6205): the server answers the single read with 404 "no memory
+ * listing" (`web/server.py: _serve_memories`). `fetchMemoryPage`
+ * (transport/http-client.ts) throws `fetchMemoryPage: <status>` on any
+ * non-2xx answer, so a 404 in that shape is that answer — every other
+ * status, and every other failure, is a failed read-back, never "sent".
+ */
+function isNoMemoryListing(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /fetchMemoryPage:\s*404\b/.test(message);
+}
+
+type MemoryResultFacts = Omit<RadioMemoryResult, 'outcome' | 'errorCode' | 'confirmation'>;
+
+async function verifyMemoryMutation(
+  base: MemoryResultFacts,
+  readSlot: ReadMemorySlot,
+  action: 'store' | 'clear',
+): Promise<RadioMemoryResult> {
+  let entry: MemoryEntryDto | null;
+  try {
+    entry = await readSlot(base.group, base.channel);
+  } catch (error) {
+    return { ...base, outcome: isNoMemoryListing(error) ? 'sent' : 'unread' };
+  }
+  if (!entry || entry.channel !== base.channel || (base.group !== null && entry.group !== base.group)) {
+    return { ...base, outcome: 'unread' };
+  }
+  const status = entry.status === undefined ? (entry.empty ? 'empty' : 'stored') : entry.status;
+  if (action === 'clear') {
+    if (status === 'empty') return { ...base, outcome: 'cleared', entry };
+    if (status === 'stored') return { ...base, outcome: 'still-stored', entry };
+  } else {
+    if (status === 'empty') return { ...base, outcome: 'not-stored', entry };
+    if (status === 'stored') {
+      const matches = entry.frequencyHz === base.frequencyHz && entry.mode === base.mode;
+      return { ...base, outcome: matches ? 'stored' : 'mismatch', entry };
+    }
+  }
+  return { ...base, outcome: 'unread', entry };
+}
+
+function settleMemoryMutation(
+  base: MemoryResultFacts,
+  ack: MemoryCommandAck,
+  readSlot: ReadMemorySlot,
+  action: 'store' | 'clear',
+): RadioMemoryResult | Promise<RadioMemoryResult> {
+  if (ack.outcome === 'refused') return { ...base, ...ack, outcome: 'refused' };
+  if (ack.outcome === 'acknowledged') return verifyMemoryMutation(base, readSlot, action);
+
+  // The 5 s client deadline can precede the server's 10 s wait for the queue.
+  const confirmation = new Promise<void>((resolve) => setTimeout(resolve, 6_000))
+    .then(() => verifyMemoryMutation(base, readSlot, action))
+    .then((result) => result.outcome === 'stored' || result.outcome === 'cleared' ? result : null);
+  return { ...base, outcome: 'timed-out', confirmation };
+}
+
+/**
+ * Store the CURRENT frequency and mode into the chosen slot (MOR-6205) and
+ * read it back: the same single-channel read on every radio, grouped or
+ * channel-addressed. The store is ONE addressed `memory_write` — `{channel}`
+ * on a radio without groups, `{channel, group}` on a grouped one — with no
+ * `set_memory_mode` select: the server answers ok only when the radio
+ * acknowledged. A refusal keeps the command's message. A radio with no memory
+ * listing (404 on the single-channel read) keeps the "sent" message.
+ */
+export async function requestRadioStore(
+  request: RadioStoreRequest,
+  readSlot: ReadMemorySlot,
+): Promise<RadioMemoryResult> {
+  const base = {
+    group: request.group,
+    channel: request.channel,
+    entry: null as MemoryEntryDto | null,
+    frequencyHz: request.frequencyHz,
+    mode: request.mode,
+    message: null as string | null,
+  };
+  // The VFO may have moved since the dialog opened (the dial, another tab):
+  // store only what the dialog showed, never a reading nobody saw.
+  const { blockedReason, reading } = getMemoryActionState();
+  if (blockedReason !== null || reading === null) {
+    return { ...base, outcome: 'refused', message: t(blockedReason ?? 'core.memory.window.storeReadingUnknown') };
+  }
+  if (reading.frequencyHz !== request.frequencyHz || reading.mode !== request.mode) {
+    return { ...base, outcome: 'refused', message: t('core.memory.window.writeStale') };
+  }
+  // Literal intents (`name:` first): the completeness ledger parses this
+  // file's source for them (panel-commands-completeness.test.ts).
+  let writeLifecycle: CommandLifecycle;
+  try {
+    writeLifecycle = request.group === null
+      ? dispatchRadioIntent({ name: 'memory_write', params: { channel: request.channel } })
+      : dispatchRadioIntent({ name: 'memory_write', params: { channel: request.channel, group: request.group } });
+  } catch (error) {
+    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
+  }
+  const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
+  return settleMemoryMutation(base, written, readSlot, 'store');
+}
+
+/**
+ * Clear the chosen slot (MOR-6205) and read it back: the same
+ * single-channel read as the Store path, on every radio. `memory_clear`
+ * carries the group the window chose on a grouped radio (the server
+ * refuses a group-less clear there) and the bare channel elsewhere — the
+ * old window's verb. Uses the same acknowledgement rules as `requestRadioStore`.
+ */
+export async function requestRadioClear(
+  request: RadioClearRequest,
+  readSlot: ReadMemorySlot,
+): Promise<RadioMemoryResult> {
+  const base = {
+    group: request.group,
+    channel: request.channel,
+    entry: null as MemoryEntryDto | null,
+    frequencyHz: null as number | null,
+    mode: null as string | null,
+    message: null as string | null,
+  };
+  const { blockedReason } = getMemoryActionState();
+  if (blockedReason !== null) {
+    return { ...base, outcome: 'refused', message: t(blockedReason) };
+  }
+  // Literal intents (`name:` first): the completeness ledger parses this
+  // file's source for them (panel-commands-completeness.test.ts).
+  let cleared: MemoryCommandAck;
+  try {
+    const lifecycle = request.group === null
+      ? dispatchRadioIntent({ name: 'memory_clear', params: { channel: request.channel } })
+      : dispatchRadioIntent({ name: 'memory_clear', params: { channel: request.channel, group: request.group } });
+    cleared = await awaitCommandAck(lifecycle.id, lifecycle.originalEpoch);
+  } catch (error) {
+    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
+  }
+  return settleMemoryMutation(base, cleared, readSlot, 'clear');
 }
 
 /* ── AGC Handlers ────────────────────────────────────────────────── */

@@ -323,6 +323,20 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", step)
         self.assertIn("npm run check", step)
 
+        # Every step of every workflow that type-checks the frontend: full.yml
+        # ran out of memory at Node's default limit (MOR-6597).
+        checking = []
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            for chunk in text.split("\n      - "):
+                lines = {line.strip() for line in chunk.splitlines()}
+                if not lines & {"npm run check", "run: npm run check"}:
+                    continue
+                checking.append(workflow.name)
+                with self.subTest(workflow=workflow.name):
+                    self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", lines)
+        self.assertLessEqual({"full.yml", "publish.yml", "quick.yml"}, set(checking))
+
     def test_release_gate_changes_select_the_route_that_runs_receipt_tests(
         self,
     ) -> None:

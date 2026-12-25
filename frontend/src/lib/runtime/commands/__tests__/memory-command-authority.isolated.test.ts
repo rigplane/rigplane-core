@@ -33,14 +33,19 @@ vi.mock('$lib/transport/ws-client', () => ({
     return true;
   },
 }));
-vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {} }));
+vi.mock('$lib/runtime/frontend-runtime', () => ({
+  runtime: { controlSession: { state: 'connected', epoch: 7 } },
+}));
 vi.mock('$lib/audio/audio-manager', () => ({ audioManager: {} }));
 vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 // MOR-5872: `memoryTagLeave()` resolves its label through the i18n runtime;
 // the key itself is what this file pins.
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
-import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave, resetTuningSourceToggleForTests } from '../panel-commands';
+import {
+  dispatchKeyboardRadioAction, getMemoryActionState, makeMemoryHandlers, memoryTagLeave,
+  resetTuningSourceToggleForTests,
+} from '../panel-commands';
 import { failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
@@ -63,9 +68,15 @@ function caps(scheme: Capabilities['vfoScheme']): Capabilities {
 
 describe('MOR-1409 A05a memory command authority', () => {
   beforeEach(() => { h.calls.length = 0; h.throwOnCall = 0; h.state = state(); h.caps = caps('main_sub'); });
-  afterEach(() => resetCommandLifecycle());
+  afterEach(() => {
+    resetCommandLifecycle();
+    vi.useRealTimers();
+  });
 
   it('uses strict observed state and starts ordered non-optimistic intents with distinct lifecycle ids', () => {
+    // The fresh slot wins when the receiver-level reading is different.
+    h.state!.main.freqHz = 7_100_000;
+    h.state!.main.mode = 'LSB';
     const handlers = makeMemoryHandlers();
     expect(handlers.onRecall(1)).toBe(true);
     expect(handlers.onStore(2, 14_074_000, 'USB')).toBe(true);
@@ -159,15 +170,19 @@ describe('MOR-1409 A05a memory command authority', () => {
     ]);
   });
 
-  it('still requires observed active on dual-receiver radios for recall/store/clear (no regression, MOR-1423)', () => {
-    delete (h.state!.fieldStatus as Record<string, unknown>).active;
+  it.each([undefined, { ...fresh, freshness: 'stale' }])(
+    'still requires fresh, observed active on dual-receiver radios (%j)', (status) => {
+      (h.state!.fieldStatus as Record<string, unknown>).active = status;
+      h.caps = { ...caps('main_sub'), capabilities: ['dual_rx', 'memory_read'] };
 
-    const handlers = makeMemoryHandlers();
-    expect(handlers.onRecall(1)).toBe(false);
-    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
-    expect(handlers.onClear(1)).toBe(false);
-    expect(h.calls).toHaveLength(0);
-  });
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onRecall(1)).toBe(false);
+      expect(handlers.onRecallListed(0, 1)).toBe(false);
+      expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
+      expect(handlers.onClear(1)).toBe(false);
+      expect(h.calls).toHaveLength(0);
+    },
+  );
 
   it('rejects absent active identity, generation drift, and impossible physical topology before dispatch', () => {
     const handlers = makeMemoryHandlers();
@@ -179,11 +194,22 @@ describe('MOR-1409 A05a memory command authority', () => {
     h.caps = { ...caps('main_sub'), capabilities: [] };
     h.state = { ...state(), active: 'SUB' };
     expect(handlers.onRecall(1)).toBe(false);
-    h.state = state();
-    h.caps = caps('main_sub');
-    delete (h.state.fieldStatus as Record<string, unknown>)['main.activeSlot'];
-    expect(handlers.onRecall(1)).toBe(false);
     expect(h.calls).toHaveLength(0);
+  });
+
+  it('blocks only Store when the receiver reading without a slot is stale or unobserved', () => {
+    const statuses = h.state!.fieldStatus as Record<string, unknown>;
+    delete statuses['main.activeSlot'];
+    statuses['main.freqHz'] = { ...fresh, freshness: 'stale' };
+    const handlers = makeMemoryHandlers();
+    expect(getMemoryActionState()).toEqual({ blockedReason: null, reading: null });
+    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
+    statuses['main.freqHz'] = fresh;
+    delete statuses['main.mode'];
+    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
+    expect(handlers.onRecall(1)).toBe(true);
+    expect(handlers.onClear(1)).toBe(true);
+    expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode', 'memory_to_vfo', 'memory_clear']);
   });
 
   it('propagates member exceptions without false success or a rollback transaction', () => {
@@ -207,7 +233,6 @@ describe('MOR-1409 A05a memory command authority', () => {
     const frames = () => h.calls.map(({ name, params }) => ({ name, params }));
 
     beforeEach(() => resetTuningSourceToggleForTests());
-    afterEach(() => vi.useRealTimers());
 
     it('reverses the pending target on a second distinct press before readback', () => {
       h.caps = { ...caps('main_sub'), capabilities: [TAG] };
@@ -275,6 +300,16 @@ describe('MOR-1409 A05a memory command authority', () => {
       h.calls.length = 0;
       leave!.run();
       expect(frames()).toEqual([{ name: 'set_memory_mode', params: { source: 'vfo' } }]);
+    });
+
+    it.each([
+      ['memory', 'vfo'],
+      ['vfo', 'memory'],
+    ] as const)('the V/M key on an Icom, which reports no source, switches from the last selected %s to %s', (last, next) => {
+      h.caps = { ...caps('main_sub'), capabilities: ['dual_rx', TAG] } as Capabilities;
+      h.state = { ...state(), tuningSource: null, lastCommandedSource: last, lastRecalledChannel: 5 } as ServerState;
+      expect(dispatchKeyboardRadioAction({ action: 'toggle_tuning_source' })).toBe(true);
+      expect(frames()).toEqual([{ name: 'set_memory_mode', params: { source: next } }]);
     });
 
     it("toggles to the source opposite the one the radio reports, and sends nothing while it reports none", () => {

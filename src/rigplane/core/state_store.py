@@ -638,6 +638,20 @@ class StateStore:
         retention.expires_at = None
         return self.discard(self._relative_vfo_session_paths(retention))
 
+    def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
+        """Forget the unselected VFO's readings and their bound A/B alias."""
+
+        paths: list[FieldPath] = []
+        for name in ("freq_hz", "mode", "filter_num", "data_mode"):
+            path = FieldPath.unselected(receiver_id, "freq_mode", name)
+            paths.append(path)
+            alias = self._bound_relative_vfo_alias_path(path)
+            if alias is not None:
+                paths.append(alias)
+            if self._relative_vfo_retention is not None:
+                self._relative_vfo_retention.pending.pop(path, None)
+        return self.discard(paths)
+
     def apply_relative_vfo_observations(
         self,
         observations: Iterable[Observation],

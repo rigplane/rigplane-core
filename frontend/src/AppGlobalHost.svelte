@@ -19,6 +19,7 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createUnkeyPress } from './components-v2/wiring/managed-tx-gesture';
   import { faultMessage, txClaim } from './semantic/rx-tx-surface';
+  import { modalDialogOpen } from './components-v2/ui/modal-count.svelte';
   import { t } from '$lib/i18n';
 
   let {
@@ -61,6 +62,20 @@
   let retainedClaim = $derived(!txState.fresh && (claim === 'owed' || claim === 'owed-on-air' || claim === 'unconfirmed'));
   let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim));
 
+  // MOR-6204 SAFETY: the fixed force-off UNKEY shows as before (a retained
+  // release claim) and additionally ONLY while a modal dialog (the Memory
+  // window's dialog) covers the layout and the radio transmits — the dialog's
+  // backdrop covers the desktop UNKEY button then. The outstanding "keying"
+  // state counts too: a latch PTT pressed just before the window opened, not
+  // yet confirmed by the radio, must still leave an UNKEY above the dialog.
+  // A normal transmit on the desktop or phone with no dialog open adds no
+  // button.
+  let modalCoversLayout = $derived(modalDialogOpen());
+  let showForceOff = $derived(
+    (retainedClaim && (claim === 'owed' || claim === 'owed-on-air'))
+      || (modalCoversLayout && (txIndication !== null || claim === 'keying')),
+  );
+
   // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
   // fault badge — all `position: fixed` at the top centre, z-index 10001)
   // covers the right-anchored toast stack (z-index 9999). The host publishes
@@ -76,7 +91,7 @@
   // so the toast fallback keeps today's position.
   // MOR-6431: the edges count from `--global-tx-top`, the stack's one origin
   // (the styles below), so they follow it under the landscape phone bar.
-  let hasUnkey = $derived(showLamp && retainedClaim && (claim === 'owed' || claim === 'owed-on-air'));
+  let hasUnkey = $derived(showForceOff);
   let hasFault = $derived(!!(txState.fault || txState.notice));
   let txBottomEdge = $derived(
     hasUnkey
@@ -209,15 +224,25 @@
       <span class="global-tx-lamp" class:hollow={txIndication === 'uncertain'} aria-hidden="true"></span>
       <span>TX</span>
     </div>
-    {#if retainedClaim && (claim === 'owed' || claim === 'owed-on-air')}
-      <!-- Unkey is never gated: the retained claim's release action. -->
-      <button
-        {...{ [UNKEY_ATTRIBUTE]: '' }}
-        type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
-        aria-label="Unkey transmitter" title="Unkey transmitter"
-        use:unkeyButton
-      >UNKEY</button>
-    {/if}
+  {/if}
+
+  {#if showForceOff}
+    <!-- Unkey is never gated. MOR-6204 SAFETY: while a modal window (the
+         Memory window's dialog) covers the desktop UNKEY button and traps
+         the keyboard, the operator must still be able to UNKEY at once.
+         This fixed control sits above every dialog backdrop (z-index),
+         is pressed through `use:unkeyButton` (the stop leaves on
+         pointerdown, and on keyboard click too), and carries
+         `data-tx-force-off` so a modal dialog's key swallow leaves its
+         keys — and the Tab cycle into it — alone. It is never a way to
+         KEY. -->
+    <button
+      {...{ [UNKEY_ATTRIBUTE]: '' }}
+      type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
+      data-tx-force-off
+      aria-label="Unkey transmitter" title="Unkey transmitter"
+      use:unkeyButton
+    >UNKEY</button>
   {/if}
 
   {#if txState.fault || txState.notice}

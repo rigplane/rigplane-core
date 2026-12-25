@@ -2586,8 +2586,15 @@ class MemoryCapable(Protocol):
         """Select a memory channel (1-101); with ``group``, a listed one (profile-bounded)."""
         ...
 
-    async def memory_write(self) -> None:
-        """Write the current VFO state to the selected memory channel."""
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
+        """Write the current VFO state to a memory channel.
+
+        Without a channel this stores into the selected slot. With a
+        channel (and a group where the addressing names one) the slot is
+        selected first and the write follows as one operation.
+        """
         ...
 
     async def memory_to_vfo(self, channel: int) -> None:
