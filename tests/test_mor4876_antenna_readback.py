@@ -18,6 +18,8 @@ radios):
 - the path is ``startup_optional``, so neither a NAK nor silence on the
   read holds the startup gate, and repeated NAKs warn once;
 - the scheduler asks again later and the new answer replaces the old one;
+- the reply to the sub-less read retires it, so a later refusal is charged
+  to the next command;
 - end to end against the simulator: the sweep fills the store at start,
   every ``0x12`` byte on the wire is the bare read, and a radio that NAKs
   the read still starts up with no antenna fact.
@@ -34,6 +36,15 @@ from typing import Any, ClassVar
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.core.civ import (
+    CivEvent,
+    CivEventType,
+    CivRequestKey,
+    CivRequestTracker,
+    civ_response_matches,
+    read_identity_from_frame,
+    request_key_from_frame,
+)
 from rigplane.core.acquisition_scheduler import (
     AcquisitionQuery,
     AcquisitionScheduler,
@@ -41,6 +52,7 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.core.state_pipeline_contracts import ChangeSet, FieldPath
 from rigplane.core.transport import IcomCivTransport
+from rigplane.core.types import CivFrame
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -48,6 +60,7 @@ from rigplane.runtime._state_queries import (
 )
 from rigplane.runtime._civ_rx import CIV_HEADER_SIZE
 from rigplane.runtime.radio import IcomRadio
+from rigplane.runtime.radios import IC_7610_ADDR
 from rigplane.startup_abort import StartupAbortReason
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
@@ -301,6 +314,63 @@ async def test_a_later_poll_asks_again_and_publishes_the_change(model: str) -> N
     expected_tx, expected_rx_path, expected_rx = _EXPECTED_FLIPPED[model]
     assert _stored(radio, _TX_ANTENNA) == expected_tx
     assert _stored(radio, expected_rx_path) is expected_rx
+
+
+def _key_for(wire: bytes) -> CivRequestKey:
+    return request_key_from_frame(parse_civ_frame(wire))
+
+
+def _from_radio(command: int, sub: int | None = None, data: bytes = b"") -> CivFrame:
+    return parse_civ_frame(
+        build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, command, sub=sub, data=data)
+    )
+
+
+@pytest.mark.parametrize(
+    ("sub", "matches"), [(0x00, True), (0x01, True), (0x02, False)]
+)
+def test_the_bare_antenna_read_matches_either_antenna_reply(
+    sub: int, matches: bool
+) -> None:
+    key = _key_for(build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x12))
+    assert (
+        civ_response_matches(key, _from_radio(0x12, sub=sub, data=b"\x01")) is matches
+    )
+
+
+def test_other_keys_without_a_sub_command_still_need_an_equal_sub() -> None:
+    key = CivRequestKey(command=0x14, sub=None)
+    assert not civ_response_matches(key, _from_radio(0x14, sub=0x01))
+
+
+def test_a_set_antenna_key_still_needs_its_own_sub() -> None:
+    key = CivRequestKey(command=0x12, sub=0x00)
+    assert not civ_response_matches(key, _from_radio(0x12, sub=0x01, data=b"\x00"))
+
+
+@pytest.mark.parametrize("sub", [0x00, 0x01])
+def test_the_reply_retires_the_read_so_a_later_refusal_goes_to_the_next(
+    sub: int,
+) -> None:
+    tracker = CivRequestTracker()
+    antenna = parse_civ_frame(build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x12))
+    level = parse_civ_frame(
+        build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x14, sub=0x01)
+    )
+    for order, sent in enumerate((antenna, level)):
+        token = tracker.register_ack(
+            wait=False,
+            response_key=request_key_from_frame(sent),
+            refused_read=read_identity_from_frame(sent),
+        )
+        assert isinstance(token, int)
+        tracker.mark_sent(float(order), token=token)
+
+    reply = _from_radio(0x12, sub=sub, data=b"\x01")
+    assert tracker.resolve(CivEvent(CivEventType.RESPONSE, frame=reply))
+    assert tracker.resolve(CivEvent(CivEventType.NAK, frame=_from_radio(0xFA)))
+
+    assert tracker.take_refused_reads() == (read_identity_from_frame(level),)
 
 
 @contextlib.asynccontextmanager
