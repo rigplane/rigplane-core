@@ -225,7 +225,9 @@ def parse_args() -> argparse.Namespace:
             "rigConnected=false state update and the 'Radio disconnected' notification. "
             "When the file disappears again the link is restored the same way. A file "
             "holding the word 'refuse' keeps the link up instead and makes the radio "
-            "refuse every request, as one switched off by its button does (MOR-5777)."
+            "refuse every request, as one switched off by its button does (MOR-5777). "
+            "An existing but empty file is read again on the next tick instead of "
+            "dropping the link, because writers create the file before the word lands."
         ),
     )
     return parser.parse_args()
@@ -238,7 +240,14 @@ async def _rig_link_seam(
     dropped = False
     while True:
         present = drop_file.exists()
-        refusing = present and drop_file.read_text().strip() == "refuse"
+        text = drop_file.read_text().strip() if present else ""
+        if present and not text:
+            # A writer creates the file before the word lands (Playwright's
+            # writeFile), so an empty file means "not written yet": leave the
+            # link alone and read the file again on the next tick.
+            await asyncio.sleep(0.1)
+            continue
+        refusing = text == "refuse"
         if refusing is not radio.radio_refusing:
             radio.radio_refusing = refusing
             server._on_radio_state_change("liveness", {})
