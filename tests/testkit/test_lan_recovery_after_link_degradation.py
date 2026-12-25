@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR
-from rigplane.core import civ, transport
+from rigplane.core import civ as civ_module, transport
 from rigplane.core.exceptions import DiscoveryTimeout, RigplaneError
 from rigplane.core.types import PacketType
 from rigplane.profiles import resolve_radio_profile
@@ -337,7 +337,7 @@ async def running_radio(
     # both must read the same clock (MOR-6648).
     for module in (
         _civ_rx,
-        civ,
+        civ_module,
         _control_phase,
         _dual_rx_runtime,
         radio_module,
@@ -1438,7 +1438,7 @@ async def tx_station(
     # both must read the same clock (MOR-6648).
     for module in (
         _civ_rx,
-        civ,
+        civ_module,
         _control_phase,
         _dual_rx_runtime,
         radio_module,
