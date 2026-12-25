@@ -124,7 +124,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
           invalid = false;
           const document = mode === 'remote' ? hostWire.controllerGrantRemote : hostWire.controllerGrant;
           const grant = { ...document, controller_key: posts === 1 ? KEY1 : KEY2,
-            generation: document.generation + posts - 1 };
+            generation: mode === 'remote' ? document.generation + posts - 1 : document.generation };
           ControllerSocket.generations.set(token(grant.controller_key), grant.generation);
           return reply(grant, 201);
         }

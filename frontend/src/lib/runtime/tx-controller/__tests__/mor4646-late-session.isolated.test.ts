@@ -23,7 +23,8 @@ vi.mock('$lib/runtime/adapters/tx-adapter', () => ({
 
 const KEY = 'c'.repeat(64);
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-const grant = () => reply({ controller_key: KEY, generation: 1, ttl_ms: 6000, heartbeat_ms: 2000 }, 201);
+const grant = () => reply({ controller_key: KEY, generation, ttl_ms: 6000, heartbeat_ms: 2000 }, 201);
+const controllerStatus = () => reply({ protocol_version: 1, mode, state: 'idle', generation });
 const settle = () => vi.advanceTimersByTimeAsync(1);
 const tick = () => vi.advanceTimersByTimeAsync(2000);
 
@@ -39,7 +40,9 @@ let posts: number;
 let deletes: string[];
 /** The station's answers to the session requests after the failed one; then it grants. */
 let answers: Array<(signal?: AbortSignal | null) => Promise<Response>>;
+let statusAnswers: Array<() => Response | Promise<Response>>;
 let mode: 'local' | 'remote' | 'hanging';
+let generation: number;
 
 function key(name: string): void {
   commands.push(name);
@@ -114,6 +117,7 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
     vi.resetModules(); vi.useFakeTimers();
     instances.length = 0; h.contexts.clear(); h.startMic.mockReset().mockResolvedValue(null);
     air = RX; commands = []; posts = 0; deletes = []; answers = []; mode = 'local';
+    statusAnswers = []; generation = 1;
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubGlobal('WebSocket', StationSocket);
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
@@ -125,10 +129,13 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
         if (init?.method === 'POST') {
           posts += 1;
           if (posts === 1) throw new TypeError('Failed to fetch');
+          if (mode === 'remote') generation += 1; // an exclusive grant advances the generation
           return (answers.shift() ?? (async () => grant()))(init.signal);
         }
+        const answer = statusAnswers.shift();
+        if (answer) return answer();
         if (mode === 'hanging') return hang(init?.signal);
-        return reply({ protocol_version: 1, mode, state: 'idle' });
+        return controllerStatus();
       }
       if (path === '/api/v1/managed-transmit') return reply(document());
       if (path === '/api/v1/managed-transmit/command') {
@@ -236,6 +243,44 @@ describe('a session that comes late never disturbs a transmission (MOR-4646)', (
     await vi.advanceTimersByTimeAsync(10_000);
     expect(posts).toBe(1);
     page.expectUndisturbed();
+    page.host.dispose();
+  });
+
+  it('MOR-4646 a mode switched to remote between the read and the claim: the grant is handed back', async () => {
+    const page = await loadWithoutSession();
+    statusAnswers.push(() => {
+      const local = controllerStatus();
+      mode = 'remote';
+      generation += 1;
+      return local;
+    });
+    await tick();
+    page.expectUndisturbed();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(2);
+    expect(deletes).toEqual([KEY]);
+    const reads = vi.mocked(fetch).mock.calls.filter(([path, init]) =>
+      path === '/api/v1/controller' && !init?.method);
+    expect(reads).toHaveLength(3); // initial status, pre-claim status, post-grant status
+    page.expectUndisturbed();
+    expect(instances.flatMap((socket) => socket.sent)).not.toContain('{"type":"controller_heartbeat"}');
+    page.host.dispose();
+  });
+
+  it('MOR-4646 disconnect while the status read is pending: no session request is sent', async () => {
+    const page = await loadWithoutSession();
+    const { systemController } = await import('$lib/runtime/system-controller');
+    let land!: (response: Response) => void;
+    statusAnswers.push(() => new Promise((resolve) => { land = resolve; }));
+    await tick();
+    expect(land).toBeTypeOf('function');
+    expect(posts).toBe(1);
+    await systemController.disconnect();
+    land(controllerStatus());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posts).toBe(1);
+    expect(page.controllerClient.session).toBe(false);
+    expect(deletes).toEqual([]);
     page.host.dispose();
   });
 

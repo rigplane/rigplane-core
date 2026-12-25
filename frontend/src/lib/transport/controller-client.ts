@@ -507,6 +507,17 @@ export class ControllerClient {
     else if (this.primaryReady) this.sendHeartbeat();
   }
 
+  private async readClaimStatus(signal: AbortSignal): Promise<{
+    mode: 'local' | 'remote'; generation: unknown;
+  } | null> {
+    const response = await apiFetch('/api/v1/controller', { signal, redirect: 'error', cache: 'no-store' });
+    if (!response.ok) return null;
+    const status: unknown = await response.json();
+    if (!record(status) || status.protocol_version !== 1
+      || (status.mode !== 'local' && status.mode !== 'remote')) return null;
+    return { mode: status.mode, generation: status.generation };
+  }
+
   /**
    * MOR-4646: ask for the owed local session beside the live state; nothing
    * on the page changes until the grant is here. Adopting it re-attaches the
@@ -521,22 +532,28 @@ export class ControllerClient {
     this.claim = claim;
     let grant: Grant | null = null;
     let refused = false;
+    let confirmedLocal = false;
     try {
-      const status: unknown = await (await apiFetch('/api/v1/controller', { signal, redirect: 'error' })).json();
-      // Switched to remote mode meanwhile, the station would answer the same
-      // claim with its one exclusive grant.
-      refused = record(status) && status.mode === 'remote';
-      if (!refused) {
+      const status = await this.readClaimStatus(signal);
+      refused = status?.mode === 'remote';
+      if (status?.mode === 'local' && !signal.aborted && this.lateSessionGate?.()) {
         const granted = await this.postBrowser(signal);
         if (granted.status === 201) grant = this.decodeGrant(granted.value);
-        refused = grant === null && !canPass(granted.status);
+        if (grant === null) {
+          refused = !canPass(granted.status);
+        } else if (!signal.aborted) {
+          // Both grant kinds have the same fields; a mode change advances the generation.
+          const confirmed = await this.readClaimStatus(signal);
+          refused = confirmed?.mode === 'remote';
+          confirmedLocal = confirmed?.mode === 'local' && confirmed.generation === grant.generation;
+        }
       }
     } catch { /* no answer: still owed */ }
     this.claim = null;
-    const owed = this.#grant === null && this.timer !== null;
-    if (grant === null) {
-      if (owed && refused) this.stopTimer();
-    } else if (!owed || !this.lateSessionGate?.()) {
+    const owed = !signal.aborted && this.#grant === null && this.timer !== null;
+    if (owed && refused) this.stopTimer();
+    if (grant === null) return;
+    if (!owed || !confirmedLocal || !this.lateSessionGate?.()) {
       await this.handBack(grant).catch(() => { /* the server TTL reaps it */ });
     } else {
       this.adopt(grant);
