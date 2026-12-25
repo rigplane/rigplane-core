@@ -80,6 +80,7 @@ from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
     MemoryStoreRejectedError,
+    RadioSessionBusyError,
     RadioSessionHeldError,
     ReceiverNotSelectedError,
     VfoNotRestoredError,
@@ -2164,14 +2165,16 @@ class WebServer:
         Read through the radio's public busy surface only; a radio
         without it is never busy. The retry number is the live cooldown
         remainder while one runs, else the hold's cooldown between two
-        busy passes.
+        busy passes. A hold without a number is a radio that has not
+        answered discovery yet (MOR-6463): nothing said "in use", so it is
+        not reported as busy.
         """
         event = getattr(self._radio, "startup_busy_hold_event", None)
         if not isinstance(event, asyncio.Event) or not event.is_set():
             return False, None
         retry = getattr(self._radio, "startup_busy_hold_retry_in_seconds", None)
         if isinstance(retry, bool) or not isinstance(retry, (int, float)):
-            return True, None
+            return False, None
         return True, float(retry)
 
     def _connection_identity_payload(self) -> ConnectionIdentityRecord | None:
@@ -5196,20 +5199,17 @@ class WebServer:
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
         ready = self._radio_ready()
-        busy, retry = self._startup_busy_hold()
-        if busy and not ready:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None and not ready:
             # MOR-3391 part 2: the first connect is waiting out a busy
             # reject while HTTP already serves. Every other not-ready body
             # stays exactly {"status": "not_ready", "radioReady": false}.
-            # The 0.0 is unreachable with the production radio (its event
-            # is set only with a live cooldown); it guards doubles that
-            # set the event without a retry number.
             body = json.dumps(
                 {
                     "status": "not_ready",
                     "radioReady": False,
                     "reason": "session_busy",
-                    "retryInSeconds": retry if retry is not None else 0.0,
+                    "retryInSeconds": retry,
                 },
                 separators=(",", ":"),
             ).encode()
@@ -5276,19 +5276,13 @@ class WebServer:
         backend = getattr(radio, "backend_id", None) if radio is not None else None
         radio_payload = self._radio_runtime_payload()
         health = self._build_radio_health()
-        busy, retry = self._startup_busy_hold()
-        if busy:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None:
             readiness = "radio_session_busy"
-            if retry is not None:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    f"reconnecting in {retry:.0f} s."
-                )
-            else:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    "reconnecting automatically."
-                )
+            message = (
+                "The radio may still be closing the previous session; "
+                f"reconnecting in {retry:.0f} s."
+            )
         elif self._operator_disconnect_active():
             readiness = "operator_disconnected"
             message = "Disconnected by the operator."
@@ -8211,10 +8205,9 @@ class WebServer:
         radio = self._radio
 
         async def refuse_while_recovering() -> None:
-            # MOR-2876: refuse a manual connect while the backend owns
-            # recovery (the only connect entry point since MOR-3777). On a
-            # serial port the recovery loop is retrying, a failed ``connect()``
-            # rests the radio DISCONNECTED, which the watchdog never retries.
+            # MOR-2876: refuse a power-on while the port has never opened. The
+            # recovery loop is retrying it; a failed ``connect()`` would rest
+            # the radio DISCONNECTED, which the watchdog never retries.
             await self._send_json(
                 writer,
                 409,
@@ -8251,31 +8244,36 @@ class WebServer:
                 self.note_operator_disconnect()
                 resp = {"status": "disconnected"}
             elif path == "/api/v1/radio/connect":
-                if self._control_handler_for()._backend_recovering():  # noqa: SLF001
-                    await refuse_while_recovering()
-                    return
                 # MOR-3452: the operator asked back in — clear the
                 # disconnect mark when the connect starts, not after it
                 # returns, so an in-flight or failed connect never reads
                 # as an operator disconnect. A later operator disconnect
                 # sets the mark again, so the last action still wins.
-                poller = self._radio_poller
-                generation = (
-                    poller._vfo_connection_generation()
-                    if isinstance(poller, RadioPoller)
-                    else None
-                )
-                await self._operator_connect(radio)
-                if self._served_with_startup_busy_hold:
-                    # The stop ended the start-up connect whose late
-                    # completion would have run this (MOR-6437).
-                    self._spawn(self.finish_startup_busy_hold())
-                elif (
-                    isinstance(poller, RadioPoller)
-                    and generation != poller._vfo_connection_generation()
-                ):
-                    self._on_radio_reconnect()
-                resp = {"status": "connecting"}
+                wake_recovery = getattr(radio, "wake_recovery", None)
+                woken = callable(wake_recovery) and wake_recovery() is True
+                if woken or self._control_handler_for()._backend_recovering():  # noqa: SLF001
+                    # MOR-6378: the backend is already reconnecting. Never a
+                    # refusal and never a second ``connect()`` beside it.
+                    self.note_operator_connect()
+                    resp = {"status": "reconnecting"}
+                else:
+                    poller = self._radio_poller
+                    generation = (
+                        poller._vfo_connection_generation()
+                        if isinstance(poller, RadioPoller)
+                        else None
+                    )
+                    await self._operator_connect(radio)
+                    if self._served_with_startup_busy_hold:
+                        # The stop ended the start-up connect whose late
+                        # completion would have run this (MOR-6437).
+                        self._spawn(self.finish_startup_busy_hold())
+                    elif (
+                        isinstance(poller, RadioPoller)
+                        and generation != poller._vfo_connection_generation()
+                    ):
+                        self._on_radio_reconnect()
+                    resp = {"status": "connecting"}
             elif path == "/api/v1/radio/power":
                 # Read JSON body for power state
                 body_bytes = b""
@@ -8477,6 +8475,14 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "invalid_request", "message": str(exc)},
+            )
+            return
+        except RadioSessionBusyError as exc:
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {"error": "radio_session_busy", "message": str(exc)},
             )
             return
         except RuntimeError as exc:

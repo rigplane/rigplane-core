@@ -21,7 +21,12 @@ from rigplane.core.auth import (
 from ._connection_state import RadioConnectionState
 from ._civ_rx import CivRuntime
 from .managed_tx_composition import release_managed_tx_before_retirement
-from rigplane.core.exceptions import AuthenticationError, ConnectionError, TimeoutError
+from rigplane.core.exceptions import (
+    AuthenticationError,
+    ConnectionError,
+    RadioSessionBusyError,
+    TimeoutError,
+)
 from ._audio_recovery import AudioRecoveryState
 from .startup_checks import wait_for_radio_startup_ready
 from rigplane.core.transport import ConnectionState, IcomTransport
@@ -63,12 +68,10 @@ class _DataPortDiscoveryCooldown(Exception):
 class _StatusBusyReject(Exception):
     """Status-stage busy reject (civ_port=0).
 
-    Same-computer 0xFFFFFFFF on a first connect or an automatic
-    reconnect (MOR-6378) with a profile- or default-selected (never
-    operator-forced) codec, mono or stereo, or
-    foreign-holder 0xFDFFFFFF on any codec path. Raised by
-    ``_connect_once`` so ``connect_attempt`` can surface it as the
-    transient ``AttemptOutcome.SESSION_BUSY_REJECT``: the lifecycle then
+    Same-computer 0xFFFFFFFF, except on a first connect with an
+    operator-forced codec, or foreign-holder 0xFDFFFFFF on any codec
+    path. Raised by ``_connect_once`` so ``connect_attempt`` can surface
+    it as the transient ``AttemptOutcome.SESSION_BUSY_REJECT``: the lifecycle then
     releases the busy-issued token and retries with a fresh login
     instead of re-sending conninfo on the rejected token.
     """
@@ -140,10 +143,14 @@ class ControlPhaseRuntime:
     # attempt that STARTS at or after first-busy + this threshold proves a
     # LIVE session holds the radio — retrying would fight it. Sizing bench
     # (2026-10-12): (70.7, 85.9] s with separate client ports; about 71 s
-    # in proxy-recorded windows.
+    # in proxy-recorded windows. The data-path recovery uses the same bound:
+    # until this long after our own last packet the radio may still hold our
+    # session, so recovery resumes it instead of logging in (MOR-6378).
     STARTUP_BUSY_LIVE_HOLDER_AFTER_S: float = 90.0
-    # Unanswered-first-discovery retries: the bench saw 1-in-3 restarts answer no first discovery.
-    STARTUP_DISCOVERY_RETRIES: int = 2
+    # Unanswered-first-discovery retries: the bench saw 1-in-3 restarts
+    # answer no first discovery. Nine discoveries of 10 s each, back to back
+    # (MOR-6463), give a slow radio 90 s to answer.
+    STARTUP_DISCOVERY_RETRIES: int = 8
     # Token-renewal probe of a held session (``probe_control_session``). An
     # answer counts only with reply flag 0x02 at 0x14, request type 0x05 and
     # our token at 0x1C; the u32 at ``_RENEWAL_RESPONSE_OFFSET`` is the verdict.
@@ -199,9 +206,6 @@ class ControlPhaseRuntime:
                     pass
                 setattr(h, attr, None)
 
-    # Set around the data-path recovery's full connect (MOR-6378).
-    _automatic_full_connect = False
-
     async def _connect_once(self) -> None:
         """Open connection to the radio and authenticate."""
         h = self._host
@@ -222,16 +226,6 @@ class ControlPhaseRuntime:
         h._local_bind_host = local_bind_host
 
         _reconnect = getattr(h, "_has_connected_once", False)
-        # MOR-6378: automatic recovery takes the release-and-fresh-login
-        # busy path; a user Connect keeps the immediate failure it had —
-        # except after an owner stop (MOR-6437), where the lifecycle ends the
-        # connect on the first busy refusal and so needs the same typed signal.
-        lifecycle = getattr(h, "_session_lifecycle", None)
-        automatic_reconnect = (
-            self._automatic_full_connect
-            or bool(getattr(lifecycle, "_reconnect_loop_caller", False))
-            or bool(getattr(lifecycle, "_after_owner_stop", False))
-        )
         try:
             if _reconnect:
                 await h._ctrl_transport.reconnect(
@@ -335,39 +329,27 @@ class ControlPhaseRuntime:
                 )
                 h._civ_port = civ_port
             elif civ_port == 0:
-                # Fail fast on immediate session rejection (error=0xFFFFFFFF).
-                # Stereo rejection: downgrade to mono and retry once (#797).
-                # A first-connect reject with a profile- or
-                # default-selected codec is a busy session (MOR-5490) — the
-                # shared hold waits it out, and an automatic reconnect
-                # releases the login and logs in afresh (MOR-6378). An
-                # operator-forced codec, or a user Connect outside the hold
-                # scope, still raises immediately.
+                # Immediate session rejection. 0xFFFFFFFF once this host has
+                # connected is a held session, whoever asks and whoever chose
+                # the codec: that codec is known to work (MOR-6438). On the
+                # first connect a profile- or default-selected codec is a
+                # busy session too (MOR-5490), except that a global-default
+                # stereo is first downgraded to mono and retried once (#797);
+                # an operator-forced codec is reported at once.
                 # A foreign-holder reject (error=0xFDFFFFFF: another
                 # computer holds the radio's LAN session) is transient
                 # busy on every codec path — profile, global, explicit,
-                # or mono — never a codec question. Raise into the
-                # existing busy classification without fallback and
-                # without a conninfo retry on the busy-issued token.
+                # or mono — never a codec question.
+                # A busy-issued token is unusable after the hold (MOR-3391
+                # bench 2026-10-12): never re-send conninfo on it.
                 if getattr(h, "_last_status_error", 0) == 0xFDFFFFFF:
                     raise _StatusBusyReject("status busy reject (foreign holder)")
                 if getattr(h, "_last_status_error", 0) == 0xFFFFFFFF:
                     codec_source = h._audio_stream_contract.rx_codec_source
-                    # A codec the operator forced (CLI flag / explicit
-                    # constructor choice) keeps today's behaviour: the
-                    # reject is reported at once, never held. Anything
-                    # else — profile or default, stereo or mono — is a
-                    # busy session on the first connect (MOR-5490) and on
-                    # an automatic reconnect (MOR-6378): the shared
-                    # release-and-fresh-login path takes it.
-                    user_forced_codec = codec_source is AudioConfigSource.EXPLICIT
                     allow_stereo_fallback = (
-                        h._audio_codec in _STEREO_CODECS
+                        not _reconnect
+                        and h._audio_codec in _STEREO_CODECS
                         and codec_source is AudioConfigSource.GLOBAL_DEFAULT
-                    )
-                    profile_selected_stereo = (
-                        h._audio_codec in _STEREO_CODECS
-                        and codec_source is AudioConfigSource.PROFILE_DEFAULT
                     )
                     if allow_stereo_fallback:
                         # Single-RX firmwares (IC-7300/IC-705, possibly IC-9700)
@@ -406,74 +388,33 @@ class ControlPhaseRuntime:
                                 "after stereo fallback"
                             )
                         elif getattr(h, "_last_status_error", 0) == 0xFFFFFFFF:
-                            if not _reconnect or automatic_reconnect:
-                                # MOR-5490/MOR-6378: the mono came from the
-                                # global default, not from the operator — a
-                                # second busy reject is a held session, not
-                                # proof mono failed. Surface the transient
-                                # busy reject; the lifecycle releases the
-                                # token and logs in again.
-                                raise _StatusBusyReject(
-                                    "status busy reject on first connect (stereo+mono)"
-                                )
-                            # A user Connect on a later session keeps the
-                            # dual-codec failure.
-                            self._close_pending_sockets()
-                            await h._ctrl_transport.disconnect()
-                            h._conn_state = RadioConnectionState.DISCONNECTED
-                            error_val = getattr(h, "_last_status_error", 0)
-                            raise ConnectionError(
-                                f"Radio rejected session allocation with both "
-                                f"stereo and mono rx_codec "
-                                f"(final error=0x{error_val:08X}). "
-                                f"{_session_reject_hint(error_val)}"
+                            # MOR-5490: the mono came from the global
+                            # default, not from the operator — a second busy
+                            # reject is a held session, not proof mono
+                            # failed.
+                            raise _StatusBusyReject(
+                                "status busy reject on first connect (stereo+mono)"
                             )
                         # else: civ_port=0 without 0xFFFFFFFF — session still
                         # warming up after fallback. Fall through to the
-                        # busy-retry loop with the now-mono codec.
-                    elif (
-                        not _reconnect or automatic_reconnect
-                    ) and not user_forced_codec:
-                        # MOR-5490/MOR-6378: a profile- or default-selected
-                        # codec (any channels) on the first connect or an
-                        # automatic reconnect. The busy-issued token is
-                        # unusable after the hold (MOR-3391 bench
-                        # 2026-10-12), so never re-send conninfo on it.
-                        raise _StatusBusyReject("status busy reject on first connect")
-                    elif profile_selected_stereo:
-                        # A user Connect on a later session: the
-                        # first-connect hold is out of scope, so the
-                        # resident path keeps its inline cooldown/retry
-                        # loop below with the profile codec.
-                        logger.warning(
-                            "Status rejected session (error=0xFFFFFFFF) with "
-                            "profile-selected stereo rx_codec=%s; preserving profile "
-                            "codec and entering session cooldown/retry path",
-                            h._audio_codec.name,
-                        )
+                        # not-ready loop with the now-mono codec.
+                    elif _reconnect or codec_source is not AudioConfigSource.EXPLICIT:
+                        raise _StatusBusyReject("status busy reject")
                     else:
-                        self._close_pending_sockets()
-                        await h._ctrl_transport.disconnect()
-                        h._conn_state = RadioConnectionState.DISCONNECTED
+                        # The release returns the login before it closes the
+                        # control socket.
+                        await self.release()
                         raise ConnectionError(
                             f"Radio rejected session allocation (civ_port=0, "
                             f"error=0x{h._last_status_error:08X}). "
                             f"{_session_reject_hint(h._last_status_error)}"
                         )
 
-                # Within-attempt retry loop — runs when:
-                #   (a) first status was civ_port=0 without 0xFFFFFFFF, or
-                #   (b) mono fallback above produced civ_port=0 without
-                #       0xFFFFFFFF, or
-                #   (c) a user Connect's profile-selected stereo codec was
-                #       busy-rejected (0xFFFFFFFF) above.
-                # A first-connect or automatic-reconnect busy reject never
-                # reaches here — it raises ``_StatusBusyReject`` above so
-                # the retry logs in again with a fresh token instead of
-                # re-sending conninfo on the rejected one. What remains is
-                # a fixed three attempts.
+                # Within-attempt retry loop for a session that is not ready:
+                # civ_port=0 without a busy error, first or after the mono
+                # fallback above. Three attempts; a busy answer ends it.
                 if civ_port == 0:
-                    retry_pause = self._status_retry_pause()
+                    retry_pause = self._STATUS_RETRY_PAUSE
                     status_error = getattr(h, "_last_status_error", 0)
                     logger.warning(
                         "Status returned civ_port=0 (error=0x%08X) — the radio "
@@ -486,10 +427,8 @@ class ControlPhaseRuntime:
                     attempts = 0
                     while True:
                         if attempts >= 3:
-                            self._close_pending_sockets()
-                            await h._ctrl_transport.disconnect()
-                            h._conn_state = RadioConnectionState.DISCONNECTED
                             error_val = getattr(h, "_last_status_error", 0)
+                            await self.release()
                             raise ConnectionError(
                                 f"Radio rejected session allocation (civ_port=0, "
                                 f"error=0x{error_val:08X}) after retries. "
@@ -511,13 +450,7 @@ class ControlPhaseRuntime:
                                 raise _StatusBusyReject(
                                     "status busy reject (foreign holder)"
                                 )
-                            if (
-                                getattr(h, "_last_status_error", 0) == 0xFFFFFFFF
-                                and automatic_reconnect
-                            ):
-                                # Automatic reconnect: never another
-                                # conninfo retry on the rejected token
-                                # (MOR-6378).
+                            if getattr(h, "_last_status_error", 0) == 0xFFFFFFFF:
                                 raise _StatusBusyReject("status busy reject")
                             if civ_port > 0:
                                 logger.info("Radio now reports civ_port=%d", civ_port)
@@ -806,12 +739,8 @@ class ControlPhaseRuntime:
           mirrors the removed legacy ``connect()`` wrapper, which retried
           exactly this case (its ``_DATA_PORT_COOLDOWN_RETRIES`` loop) and
           let every other failure propagate.
-        * :class:`_StatusBusyReject` (status-stage busy reject:
-          first-connect or automatic-reconnect (MOR-6378) 0xFFFFFFFF
-          with a profile- or default-selected
-          (never operator-forced) codec, mono or stereo, or 0xFDFFFFFF
-          foreign-holder on any codec path, including after a stereo
-          fallback) → ``SESSION_BUSY_REJECT``.  The lifecycle releases
+        * :class:`_StatusBusyReject` (status-stage busy reject: 0xFFFFFFFF
+          or foreign-holder 0xFDFFFFFF; see that class) → ``SESSION_BUSY_REJECT``.  The lifecycle releases
           the rejected attempt's token and logs in again instead of
           re-sending conninfo on it.
         * **Note 1 (auth over-hard-fail fix):** ``_connect_once`` raises
@@ -945,6 +874,32 @@ class ControlPhaseRuntime:
         if pump_cancelled:
             raise asyncio.CancelledError
 
+    def _control_session_kept(self) -> bool:
+        """Whether an established control session is still there to reuse.
+
+        ``IcomTransport.connect``/``reconnect`` leave the transport
+        CONNECTING until ``_connect_once`` marks it, so an open UDP socket
+        alone is no session.  Transport doubles without a ``state``
+        attribute count as established.
+        """
+        ctrl = self._host._ctrl_transport
+        return (
+            ctrl is not None
+            and getattr(ctrl, "_udp_transport", None) is not None
+            and getattr(ctrl, "state", ConnectionState.CONNECTED)
+            is ConnectionState.CONNECTED
+        )
+
+    def last_control_packet_at(self) -> float | None:
+        """Monotonic time of the kept control session's last packet.
+
+        ``None`` when no control session is kept.
+        """
+        if not self._control_session_kept():
+            return None
+        last = getattr(self._host._ctrl_transport, "last_rx_monotonic", None)
+        return last if isinstance(last, float) else None
+
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using existing control session."""
         h = self._host
@@ -963,19 +918,12 @@ class ControlPhaseRuntime:
             # marked CONNECTED by ``_connect_once``) a no-op would report
             # the radio connected and ready with no control session and
             # nothing repairing it. Same gate as the full-connect branch
-            # below; transport doubles without a ``state`` attribute keep
-            # the pre-gate behaviour.
-            control_live = (
-                h._ctrl_transport is not None
-                and getattr(h._ctrl_transport, "_udp_transport", None) is not None
-                and getattr(h._ctrl_transport, "state", ConnectionState.CONNECTED)
-                is ConnectionState.CONNECTED
-            )
+            # below.
+            control_live = self._control_session_kept()
             if transport_open and data_flowing and control_live:
                 h._conn_state = RadioConnectionState.CONNECTED
                 h._civ_stream_ready = True
                 h._civ_recovering = False
-                h._last_civ_data_received = now
                 # ``data_flowing`` being True implies ``last_data`` is numeric;
                 # re-narrow for mypy so ``float(last_data)`` type-checks.
                 assert isinstance(last_data, (int, float))
@@ -1012,17 +960,7 @@ class ControlPhaseRuntime:
                 # Defensive: _force_cleanup_civ normally nulls the transport.
                 # If a subclass/mock left it set, do not loop forever — bail.
                 return
-        # A control transport that ``_connect_once`` never marked CONNECTED is
-        # no session to reuse: ``IcomTransport.connect``/``reconnect`` leave it
-        # CONNECTING, so an open UDP socket alone must not select the
-        # CI-V-rebuild branch.  Transport doubles without a ``state`` attribute
-        # keep the pre-gate behaviour.
-        if (
-            not h._ctrl_transport
-            or not getattr(h._ctrl_transport, "_udp_transport", None)
-            or getattr(h._ctrl_transport, "state", ConnectionState.CONNECTED)
-            is not ConnectionState.CONNECTED
-        ):
+        if not self._control_session_kept():
             logger.info(
                 "soft_reconnect: control session not established, doing full connect"
             )
@@ -1045,29 +983,36 @@ class ControlPhaseRuntime:
                 # endpoint on this transport without closing this one.
                 with _suppress(Exception):
                     await h._ctrl_transport.disconnect()
-            self._automatic_full_connect = True
-            try:
-                await self._connect_once()
-            except _StatusBusyReject as exc:
+            from rigplane.runtime.session_lifecycle import AttemptOutcome
+
+            outcome = (await self.connect_attempt()).outcome
+            if outcome is AttemptOutcome.SESSION_BUSY_REJECT:
                 # MOR-6378: release the refused login, sockets and token
-                # and fail this attempt with the busy-reject error, so the
+                # and fail this attempt with the busy error, so the
                 # recovery loop paces the fresh login with the busy
                 # cooldown instead of the recovery backoff.
-                from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
-
+                error_val = h._last_status_error or h._last_auth_error
                 await self.release()
                 # The wait that follows must read as recovery, not as the
-                # release's DISCONNECTED, or the web guard would let a
-                # user Connect open a second login loop on the same link.
+                # release's DISCONNECTED: a user Connect then joins it.
                 h._conn_state = RadioConnectionState.RECONNECTING
-                error_val = getattr(h, "_last_status_error", 0)
-                raise _RecoveryBusyReject(
+                raise RadioSessionBusyError(
                     f"Radio rejected session allocation during recovery "
                     f"(error=0x{error_val:08X}). "
                     f"{_session_reject_hint(error_val)}"
-                ) from exc
-            finally:
-                self._automatic_full_connect = False
+                )
+            if outcome is AttemptOutcome.AUTH_CREDENTIALS:
+                raise AuthenticationError(
+                    f"Authentication failed (error=0x{h._last_auth_error:08X})"
+                )
+            if outcome is not AttemptOutcome.CONNECTED:
+                raise ConnectionError("Radio session not ready during recovery")
+            # A quiet login may have queued the normal connect tail. Take
+            # ownership before yielding so only the recovery tail publishes.
+            cancel_connect_tail = getattr(h, "_cancel_connect_tail", None)
+            if cancel_connect_tail is not None:
+                cancel_connect_tail()
+            await self._wait_for_reconnect_ready()
             await self._after_reconnect_parts(audio_runtime, audio_snapshot)
             return
 
@@ -1157,7 +1102,6 @@ class ControlPhaseRuntime:
             h._start_civ_rx_pump()
         h._conn_state = RadioConnectionState.CONNECTED
         setattr(h._civ_transport, "_udp_error_count", 0)
-        h._last_civ_data_received = time.monotonic()
         self._start_token_renewal()
         if h._auto_reconnect:
             self._start_watchdog()
@@ -1167,8 +1111,43 @@ class ControlPhaseRuntime:
         else:
             h._start_civ_worker()
             h._start_civ_data_watchdog()
+        # Start the identity read that wakes the rebuilt CI-V stream.
+        start_identity_read = getattr(h, "_start_identity_read", None)
+        if start_identity_read is not None:
+            start_identity_read()
+        await self._wait_for_reconnect_ready()
         logger.info("Soft reconnect to %s (civ=%d)", h._host, h._civ_port)
         await self._after_reconnect_parts(audio_runtime, audio_snapshot)
+
+    async def _wait_for_reconnect_ready(self) -> None:
+        """Require real CI-V data before running the recovery tail."""
+        h = self._host
+        if getattr(h, "radio_ready", None) is None:
+            return
+        try:
+            await wait_for_radio_startup_ready(
+                h,  # type: ignore[arg-type]
+                timeout=getattr(h, "_timeout", 5.0),
+                component="soft reconnect",
+                # A switched-off radio still answers, with refusals.
+                any_reply=True,
+            )
+        except (RuntimeError, asyncio.CancelledError) as exc:
+            cancel_identity_read = getattr(h, "_cancel_identity_read", None)
+            if cancel_identity_read is not None:
+                cancel_identity_read()
+            # A late reply on this stream could send the next attempt down
+            # the no-op branch and skip the tail that re-arms managed TX.
+            transport = h._civ_transport
+            async with release_managed_tx_before_retirement(
+                h,
+                transport,
+                eligible=getattr(transport, "_udp_transport", None) is not None,
+            ):
+                await h._force_cleanup_civ()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise ConnectionError(str(exc)) from exc
 
     async def _after_reconnect_parts(
         self, audio_runtime: object, audio_snapshot: object
@@ -1499,14 +1478,6 @@ class ControlPhaseRuntime:
                 continue
         return civ_port
 
-    def _status_retry_pause(self) -> float:
-        if getattr(self._host, "_last_status_error", 0) in (
-            0xFFFFFFFF,
-            0xFDFFFFFF,
-        ):
-            return self._STATUS_REJECT_COOLDOWN
-        return self._STATUS_RETRY_PAUSE
-
     async def _send_open_close(self, *, open_stream: bool) -> None:
         h = self._host
         if h._civ_transport is None:
@@ -1760,6 +1731,9 @@ class ControlPhaseSessionMechanism:
         if shutdown is None:
             return
         await shutdown()
+
+    def last_control_packet_at(self) -> float | None:
+        return self._cp.last_control_packet_at()
 
     async def soft_reconnect_once(self) -> None:
         await self._cp.soft_reconnect()

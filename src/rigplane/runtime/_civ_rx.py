@@ -1676,7 +1676,8 @@ class CivRuntime:
         The retry/backoff/exhaustion LADDER no longer lives here: it moved to
         the unified lifecycle RECOVERING loop
         (``CoreRadioSessionLifecycle._run_recover``), which owns the attempt
-        count (``_MAX_RECONNECTS``), the backoff (``_RECONNECT_BACKOFF``), and
+        count (``_MAX_RECONNECTS``, attempts on a silent link excepted while
+        the radio may still hold the session), the backoff (``_RECONNECT_BACKOFF``), and
         exhaustion → CLOSING + full release. The detached handoff drives
         ``host.soft_reconnect()`` (now routed to that lifecycle loop) ONCE per
         detected stall episode and then unconditionally re-arms this watchdog in
@@ -1983,7 +1984,8 @@ class CivRuntime:
 
         ``host.soft_reconnect()`` is the unified lifecycle RECOVERING loop and
         is the SINGLE owner of the retry/backoff/exhaustion policy now: it
-        performs ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF`` and,
+        resumes the session while the radio may still hold it (otherwise
+        ``_MAX_RECONNECTS`` attempts with ``_RECONNECT_BACKOFF``) and,
         on exhaustion, routes through CLOSING + full release (after which the
         control session is gone and re-arming below correctly no-ops).
 
@@ -4864,6 +4866,10 @@ class CivRuntime:
     async def _await_fast_soft_reconnect(self, deadline: float) -> None:
         """Run one fast soft_reconnect bounded by ``deadline`` (MOR-2083).
 
+        Returns as soon as CI-V is usable again: the shared recovery goes on
+        with its tail (state fetch, audio re-arm, up to 10 s for a silent audio
+        port), which a waiting command does not need (MOR-6378).
+
         The poller's own wait must never cancel the recovery:
         ``host.soft_reconnect()`` coalesces onto the lifecycle's shared
         ``_recover_task`` (also awaited by the watchdog's detached
@@ -4881,9 +4887,15 @@ class CivRuntime:
         if remaining <= 0:
             raise TimeoutError("CI-V transport recovery timed out")
         task = self._get_or_start_fast_reconnect_task()
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if not done:
-            raise TimeoutError("CI-V transport recovery timed out")
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=min(0.2, remaining))
+            if done:
+                break
+            if self._host._civ_transport is not None and self._host._connected:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CI-V transport recovery timed out")
         try:
             task.result()
         except (ConnectionError, TimeoutError, OSError) as exc:

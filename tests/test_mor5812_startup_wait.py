@@ -24,6 +24,7 @@ from rigplane.web import web_startup
 
 class _StartupRadio(SimpleNamespace):
     radio_ready = radio_module.IcomRadio.radio_ready
+    _civ_link_ready = radio_module.IcomRadio._civ_link_ready
 
     @property
     def _last_civ_data_received(self) -> float:
