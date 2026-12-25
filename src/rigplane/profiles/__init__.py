@@ -816,9 +816,10 @@ class RadioProfile:
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
     # The value of the ``[data_mode].inputs`` entry carrying
     # ``role = "network"`` (the input fed by network sound, labelled "LAN"
-    # or "WLAN" depending on the radio). Every consumer that means "the
-    # network input" reads this field; nobody matches the label. ``None``
-    # when the profile declares no network input.
+    # or "WLAN" depending on the radio). ``None`` when the profile declares
+    # no network role; consumers that mean "the network input" read
+    # ``audio.route.network_mod_input_source``, which adds the legacy "LAN"
+    # label fallback for profiles declared before the role.
     network_mod_input_source: int | None = field(default=None, kw_only=True)
     # MOR-4036: ``[data_mode].modes`` — names as written in the rig TOML
     # ``[modes].list`` of the modes that can carry the DATA flag. The 0x26

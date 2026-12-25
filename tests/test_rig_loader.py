@@ -993,28 +993,6 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
         assert rig.network_mod_input_source == expected
         assert rig.to_profile().network_mod_input_source == expected
 
-    def test_legacy_lan_input_without_role_is_the_network_input(self, tmp_path):
-        text = TEMPLATE_PATH.read_text()
-        legacy = text.replace(
-            '{ value = 5, name = "LAN", role = "network" }',
-            '{ value = 5, name = "LAN" }',
-        )
-        path = tmp_path / "legacy-lan.toml"
-        path.write_text(legacy)
-        rig = load_rig(path)
-        assert rig.network_mod_input_source == 5
-        assert rig.to_profile().network_mod_input_source == 5
-
-        role_wins = legacy.replace(
-            '{ value = 3, name = "USB" }',
-            '{ value = 3, name = "USB", role = "network" }',
-        )
-        path = tmp_path / "role-wins.toml"
-        path.write_text(role_wins)
-        rig = load_rig(path)
-        assert rig.network_mod_input_source == 3
-        assert rig.to_profile().network_mod_input_source == 3
-
     @pytest.mark.parametrize(
         ("name", "expected"),
         [

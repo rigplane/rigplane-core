@@ -960,9 +960,9 @@ class RigConfig:
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
-    # Value of the ``[data_mode].inputs`` entry with ``role = "network"``;
-    # legacy profiles predate the role, so with no declared role the first
-    # input named exactly "LAN" counts instead. ``None`` when neither exists.
+    # Value of the ``[data_mode].inputs`` entry with ``role = "network"``.
+    # ``None`` when the profile declares no such role; the legacy "LAN"
+    # label fallback lives in ``audio.route.network_mod_input_source``.
     network_mod_input_source: int | None = None
     # MOR-4036: ``[data_mode].modes`` — names from ``[modes].list`` of the
     # modes that can carry the DATA flag. ``None`` = undeclared (the runtime
@@ -4667,13 +4667,6 @@ def load_rig(path: Path) -> RigConfig:
                 raise RigLoadError(
                     f"{filename}: [data_mode].inputs values must be unique"
                 )
-            if network_mod_input_source is None:
-                # Legacy profiles predate role = "network": the network
-                # input was the input named exactly "LAN".
-                for value, name in parsed_inputs:
-                    if name == "LAN":
-                        network_mod_input_source = value
-                        break
             data_mode_inputs = tuple(parsed_inputs)
         else:
             data_mode_inputs = None

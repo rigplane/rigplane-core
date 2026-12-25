@@ -163,14 +163,18 @@ def profile_data_mode_count(radio: "Radio") -> int:
 
 
 def network_mod_input_source(profile: object) -> int | None:
-    """The profile's network sound input, if it declares one.
+    """The profile's network sound input, typed role first, legacy label next.
 
     The value of the ``[data_mode].inputs`` entry carrying
-    ``role = "network"`` (labelled "LAN" or "WLAN" depending on the radio),
-    ``None`` when the profile declares none. Every consumer that means
-    "the network input" reads this; nobody matches the label.
+    ``role = "network"`` (``0`` is a valid source). Profiles declared
+    before the role carry no typed value, so those fall back to the input
+    named exactly ``"LAN"``. ``None`` when neither exists. Every consumer
+    that means "the network input" reads this; nobody matches the label.
     """
-    return getattr(profile, "network_mod_input_source", None)
+    typed = getattr(profile, "network_mod_input_source", None)
+    if typed is not None:
+        return typed
+    return mod_input_source_named(profile, "LAN")
 
 
 def mod_input_source_named(profile: object, name: str) -> int | None:
