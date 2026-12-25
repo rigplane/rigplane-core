@@ -226,16 +226,22 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
                 assert radio._ptt is False
                 assert authority.tx_holder_nowait() is None
                 assert not srv.command_queue.has_commands
-                assert make_frame(
-                    WS_OP_TEXT,
-                    b'{"type":"response","id":"key","ok":true,"result":{"superseded":true}}',
-                ) in writer.outbound.buffer
+                assert (
+                    make_frame(
+                        WS_OP_TEXT,
+                        b'{"type":"response","id":"key","ok":true,"result":{"superseded":true}}',
+                    )
+                    in writer.outbound.buffer
+                )
                 # PttUp in RX reports a refusal even when it supersedes a press.
-                assert make_frame(
-                    WS_OP_TEXT,
-                    b'{"type":"response","id":"unkey","ok":false,"error":"radio_nak",'
-                    b'"message":"managed PTT admission rejected","code":"other"}',
-                ) in writer.outbound.buffer
+                assert (
+                    make_frame(
+                        WS_OP_TEXT,
+                        b'{"type":"response","id":"unkey","ok":false,"error":"radio_nak",'
+                        b'"message":"managed PTT admission rejected","code":"other"}',
+                    )
+                    in writer.outbound.buffer
+                )
             elif blocked_write == "ack":
                 assert writer.drain_parked.is_set()
                 assert b'"id":"unkey"' not in writer.outbound.buffer
