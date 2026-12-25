@@ -773,6 +773,11 @@ class ManagedTxComposition:
                         await actuator.reopen_release_link()
                 except Exception:
                     logger.debug("managed TX release link still down", exc_info=True)
+                # MOR-6600: a connect can answer a cancel with its own error
+                # (Python 3.11's ``wait_for``), which the clause above catches.
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
             await asyncio.sleep(timing.retry_s)
 
     async def _complete_shutdown(self, termination: asyncio.Event) -> ShutdownResult:

@@ -381,3 +381,44 @@ async def test_only_an_owed_release_reopens_a_lost_link(
         terminated = asyncio.Event()
         terminated.set()
         await composition.shutdown(terminated)
+
+
+class CancelLosingActuator(LostLinkActuator):
+    """The first reopen answers a cancel with a connect error.
+
+    What Python 3.11's ``wait_for`` does when the cancel meets a connect that
+    has just failed.
+    """
+
+    async def reopen_release_link(self) -> None:
+        self.tries += 1
+        if self.tries > 1:
+            return
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise OSError("the connect failed as the cancel arrived") from None
+
+
+@pytest.mark.timeout(30)
+async def test_the_link_retry_ends_when_a_reopen_loses_its_cancel(
+    virtual_clock: VirtualClock, tmp_path
+) -> None:
+    """MOR-6600: one cancel ends the retry, or the loop's final cancel hangs."""
+    actuator = CancelLosingActuator()
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    await composition.authority.submit_force_off()
+    restoring = asyncio.create_task(composition._restore_release_link())
+    try:
+        await virtual_clock.elapse(0.1)
+        assert actuator.tries == 1
+        restoring.cancel()
+        await virtual_clock.elapse(2.0)
+        assert restoring.done()
+        assert actuator.tries == 1
+    finally:
+        restoring.cancel()
+        await asyncio.gather(restoring, return_exceptions=True)
+        terminated = asyncio.Event()
+        terminated.set()
+        await composition.shutdown(terminated)
