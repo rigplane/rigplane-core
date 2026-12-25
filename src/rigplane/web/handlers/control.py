@@ -1232,6 +1232,10 @@ class ControlHandler:
         finally:
             # Release before waiting for any in-flight command or reply.
             close_ingress()
+            # Flushes still running hold back session liveness, not the controller lease.
+            controller = getattr(self._radio, "_controller_authority", None)
+            if isinstance(controller, ControllerAuthority):
+                controller.disconnect_control(self._session_id)
             pending_flushes = self._cancel_pending_command_flushes()
             stopping = (receive_task, event_task, *self._recall_response_tasks)
             in_flight = (command_task, *self._active_command_flushes)
@@ -1249,9 +1253,6 @@ class ControlHandler:
                 # A stopped worker can leave unread entries in its FIFO.
                 self._pending_ptt_presses = 0
                 # Keep session liveness until the FIFO and active flushes settle.
-                controller = getattr(self._radio, "_controller_authority", None)
-                if isinstance(controller, ControllerAuthority):
-                    controller.disconnect_control(self._session_id)
                 self._publish_session_liveness(live=False)
                 try:
                     if self._server is not None:
