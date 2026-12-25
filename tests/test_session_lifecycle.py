@@ -36,6 +36,8 @@ from rigplane.core.exceptions import (
     RadioSessionBusyError,
     TimeoutError,
 )
+from rigplane.core.transport import DISCOVERY_TIMEOUT
+from rigplane.runtime import session_lifecycle
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
     AttemptResult,
@@ -45,6 +47,7 @@ from rigplane.runtime.session_lifecycle import (
     LifecycleState,
     RadioPresence,
 )
+from rigplane.testing.timing import VirtualClock
 
 pytestmark = pytest.mark.asyncio
 
@@ -1661,37 +1664,48 @@ async def test_recovery_resumes_the_held_session_when_the_link_returns(
     )
 
 
-async def _endless_pause() -> None:
-    await asyncio.Event().wait()
+@pytest.mark.timeout(10)
+async def test_a_wake_ends_only_the_pause_between_attempts(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    virtual_clock.scope_to(monkeypatch, session_lifecycle)
+    lc, mech, _events = make_lifecycle()
+    mech.last_packet_at = virtual_clock.now
+    mech.set_soft_reconnect_failures(2)
+
+    async with asyncio.TaskGroup() as tasks:
+        recovery = tasks.create_task(lc.soft_reconnect())
+        await virtual_clock.elapse(0)
+        assert mech.soft_reconnect_calls == 1
+
+        lc.wake_recovery()
+        await virtual_clock.elapse(0)
+        assert mech.soft_reconnect_calls == 2
+        assert not recovery.done()
+
+        await virtual_clock.elapse(DISCOVERY_TIMEOUT)
+        assert mech.soft_reconnect_calls == 3
+        assert recovery.result() is None
+        assert lc.state is LifecycleState.CONNECTED
 
 
-async def test_a_wake_ends_only_the_pause_between_attempts() -> None:
+@pytest.mark.timeout(10)
+async def test_a_wake_never_shortens_the_wait_after_a_busy_answer(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    virtual_clock.scope_to(monkeypatch, session_lifecycle)
     lc, _mech, _events = make_lifecycle()
-    pause = asyncio.ensure_future(lc.recovery_pause(_endless_pause()))
-    await asyncio.sleep(0)
-    assert not pause.done()
-    lc.wake_recovery()
-    await asyncio.wait_for(pause, timeout=10.0)
+    async with asyncio.TaskGroup() as tasks:
+        wait = tasks.create_task(lc._busy_cooldown_wait(30.0))
+        await virtual_clock.elapse(0)
+        assert lc.startup_busy_hold_event.is_set()
 
-    # Consumed: the next pause is a real one again.
-    pause = asyncio.ensure_future(lc.recovery_pause(_endless_pause()))
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not pause.done()
-    pause.cancel()
-    await asyncio.gather(pause, return_exceptions=True)
+        lc.wake_recovery()
+        await virtual_clock.elapse(29.0)
+        assert not wait.done()
 
-
-async def test_a_wake_never_shortens_the_wait_after_a_busy_answer() -> None:
-    lc, _mech, _events = make_lifecycle()
-    wait = asyncio.ensure_future(lc._busy_cooldown_wait(3600.0))
-    await asyncio.sleep(0)
-    lc.wake_recovery()
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not wait.done()
-    wait.cancel()
-    await asyncio.gather(wait, return_exceptions=True)
+        await virtual_clock.elapse(1.0)
+        assert wait.result() is None
 
 
 async def test_recovery_attempts_the_radio_answers_stay_counted(

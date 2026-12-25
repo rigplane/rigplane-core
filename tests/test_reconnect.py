@@ -227,6 +227,34 @@ class TestReconnect:
         assert radio._reconnect_task.done()
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_connect_ends_reconnect_task_backoff(
+        self,
+        radio: IcomRadio,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+    ) -> None:
+        radio._conn_state = RadioConnectionState.RECONNECTING
+        lifecycle = radio._session_lifecycle
+        login = AsyncMock(
+            side_effect=[OSError("radio gone"), ValueError("stop retrying")]
+        )
+        monkeypatch.setattr(lifecycle, "connect", login)
+        monkeypatch.setattr(lifecycle, "disconnect", AsyncMock())
+
+        async with asyncio.TaskGroup() as tasks:
+            reconnect = tasks.create_task(radio._reconnect_loop())
+            radio._reconnect_task = reconnect
+            await virtual_clock.elapse(0)
+            assert login.await_count == 1 and not reconnect.done()
+
+            await radio.connect()
+            assert login.await_count == 1
+
+            await virtual_clock.elapse(0)
+            assert login.await_count == 2 and reconnect.done()
+
+    @pytest.mark.asyncio
     async def test_reconnect_increments_delay(
         self, radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
     ) -> None:
