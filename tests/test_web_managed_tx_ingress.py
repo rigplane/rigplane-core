@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -19,9 +18,10 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
+from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import handlers as web_handlers
 from rigplane.web.channel_attach import ClientChannelParams
 from rigplane.web.handlers.control import ControlHandler
@@ -29,6 +29,7 @@ from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
+from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_http_route import _Writer, _reader
 from test_webrtc_split_channel import _FakeChannel
 
@@ -82,6 +83,9 @@ class _Authority:
     async def submit_force_off(self) -> _Submission:
         self.force_off_calls += 1
         return _Submission(self.next_outcome)
+
+    def cancel_pending_ptt(self, owner: str) -> None:
+        pass
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
         self.disconnect_calls.append(owner)
@@ -316,8 +320,10 @@ async def test_disconnect_is_owner_scoped_and_preserves_transmit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_drain", [False, True], ids=["receiving", "draining"])
 async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release(
     monkeypatch: pytest.MonkeyPatch,
+    during_drain: bool,
 ) -> None:
     authority = _Authority()
     authority.intent = "ptt:websocket-test"
@@ -325,11 +331,31 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
     recv_gate = asyncio.Event()
     recv_started = asyncio.Event()
     sender_cancelled = asyncio.Event()
+    command_started = asyncio.Event()
+    command_cancelled = asyncio.Event()
+    frames = iter(
+        (
+            b'{"type":"cmd","id":"setting","name":"set_split_freq"}',
+            b'{"type":"cmd","id":"press","name":"ptt_on"}',
+        )
+    )
 
     async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
         recv_started.set()
         await recv_gate.wait()
         raise EOFError
+
+    async def enqueue(name: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        assert name == "set_split_freq"
+        command_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            command_cancelled.set()
+        raise AssertionError("the held command must be cancelled")
 
     async def event_sender() -> None:
         try:
@@ -348,16 +374,23 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         "unregister failed"
     )
     monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
+    enqueue_command = AsyncMock(side_effect=enqueue)
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue_command)
     pending_flush = asyncio.create_task(asyncio.Event().wait())
     handler._cmd_flush_tasks["pending"] = pending_flush  # noqa: SLF001
     handler._cmd_pending["pending"] = ("id", "set_freq", {})  # noqa: SLF001
     task = asyncio.create_task(handler.run())
     try:
         await recv_started.wait()
+        await command_started.wait()
         assert queue.session_is_live("websocket-test")
+        if during_drain:
+            recv_gate.set()
+            await await_until(
+                sender_cancelled.is_set, timeout=1.0, description="FIFO drain started"
+            )
         task.cancel()
-        await authority.disconnect_started.wait()
-        task.cancel()
+        await await_until(task.done, timeout=1.0, description="handler cancelled once")
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not queue.session_is_live("websocket-test")
@@ -366,11 +399,14 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
             session_id="websocket-test",
         )
         assert sender_cancelled.is_set()
+        assert command_cancelled.is_set()
+        enqueue_command.assert_awaited_once()
         assert not handler._cmd_flush_tasks  # noqa: SLF001
         assert not handler._cmd_pending  # noqa: SLF001
         assert pending_flush.cancelling()
         assert server.retained
         release_task = next(iter(server.retained))
+        assert authority.disconnect_started.is_set()
         assert not release_task.cancelled()
         authority.disconnect_gate.set()
         await release_task
@@ -378,12 +414,195 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         assert authority.intent == "rx"
     finally:
         authority.disconnect_gate.set()
-        task.cancel()
-        pending_flush.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        if not task.done() and not task.cancelling():
+            task.cancel()
+        if not pending_flush.done():
+            pending_flush.cancel()
+        await asyncio.gather(task, pending_flush, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_receive_reset_propagates_after_running_command_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = _Authority()
+    reset = ConnectionResetError("connection reset")
+    command_started, finish_command = asyncio.Event(), asyncio.Event()
+    command_finished, sender_cancelled = asyncio.Event(), asyncio.Event()
+    frames = iter((b'{"type":"cmd","id":"setting","name":"set_split_freq"}',))
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
+        await command_started.wait()
+        raise reset
+
+    async def enqueue(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        command_started.set()
+        await finish_command.wait()
+        command_finished.set()
+        return {}
+
+    async def event_sender() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            sender_cancelled.set()
+
+    handler, server, _ = _handler(
+        authority,
+        ws=SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=recv),
+    )
+    server.command_queue = CommandQueue()
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue)
+    monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
+    task = asyncio.create_task(handler.run())
+    try:
+        await await_until(
+            lambda: sender_cancelled.is_set() and authority.disconnect_started.is_set(),
+            timeout=1.0,
+            description="receive reset closed ingress during the command",
+        )
+        finish_command.set()
+        await await_until(
+            task.done, timeout=1.0, description="receive reset propagated"
+        )
+        with pytest.raises(ConnectionResetError) as raised:
             await task
-        with contextlib.suppress(asyncio.CancelledError):
-            await pending_flush
+        assert raised.value is reset
+        server.unregister_control_event_queue.assert_called_once()
+        assert command_finished.is_set()
+    finally:
+        finish_command.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_eof_disconnects_controller_while_coalesced_flush_is_running(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    flush_started, finish_flush = asyncio.Event(), asyncio.Event()
+    close_socket = asyncio.Event()
+    controller = MagicMock(spec=ControllerAuthority)
+    frames = iter(
+        (
+            b'{"type":"cmd","id":"a","name":"set_freq","params":{"freq":14000000}}',
+            b'{"type":"cmd","id":"b","name":"set_freq","params":{"freq":14000001}}',
+        )
+    )
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
+        await close_socket.wait()
+        raise EOFError
+
+    async def enqueue(
+        _name: str, params: dict[str, Any], *_args: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        if params["freq"] == 14000001:
+            flush_started.set()
+            await finish_flush.wait()
+        return {}
+
+    handler, server, radio = _handler(
+        _Authority(),
+        ws=SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=recv),
+    )
+    server.command_queue = CommandQueue()
+    monkeypatch.setattr(handler, "_clock", virtual_clock)
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue)
+    task = asyncio.create_task(handler.run())
+    try:
+        await await_until(
+            lambda: bool(handler._cmd_flush_tasks),  # noqa: SLF001
+            timeout=1.0,
+            description="second frame coalesced",
+        )
+        await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)  # noqa: SLF001
+        await await_until(flush_started.is_set, timeout=1.0, description="flush")
+        radio._controller_authority = controller  # noqa: SLF001
+        close_socket.set()
+        await await_until(
+            lambda: controller.disconnect_control.called,
+            timeout=1.0,
+            description="controller disconnected during the flush",
+        )
+        assert not task.done()
+        finish_flush.set()
+        await await_until(task.done, timeout=1.0, description="handler finished")
+        await task
+        controller.disconnect_control.assert_called_once_with("websocket-test")
+    finally:
+        close_socket.set()
+        finish_flush.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_eof_disconnects_controller_after_commands_already_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, finish, sender_cancelled = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    order: list[str] = []
+    controller = MagicMock(spec=ControllerAuthority)
+    controller.disconnect_control.side_effect = lambda _id: order.append("lease-end")
+    frames = iter(
+        (
+            b'{"type":"cmd","id":"a","name":"set_split_freq"}',
+            b'{"type":"cmd","id":"b","name":"set_split_mode"}',
+        )
+    )
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
+        await started.wait()
+        raise EOFError
+
+    async def enqueue(name: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        started.set()
+        await finish.wait()
+        order.append(name)
+        return {}
+
+    async def event_sender() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            sender_cancelled.set()
+
+    handler, server, radio = _handler(
+        _Authority(),
+        ws=SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=recv),
+    )
+    server.command_queue = CommandQueue()
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue)
+    monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
+    monkeypatch.setattr(handler, "_validate_controller_command", lambda *_a, **_k: None)
+    radio._controller_authority = controller  # noqa: SLF001
+    task = asyncio.create_task(handler.run())
+    try:
+        await await_until(sender_cancelled.is_set, timeout=1.0, description="EOF read")
+        assert order == []
+        finish.set()
+        await await_until(task.done, timeout=1.0, description="handler finished")
+        await task
+        assert order == ["set_split_freq", "set_split_mode", "lease-end"]
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -445,10 +445,15 @@ async def test_canonical_readback_waits_for_successful_write(
 async def test_control_run_admits_next_off_while_level_write_is_unsettled(path):
     incoming = asyncio.Queue()
     entered, release, off_ack = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def accept_release():
+        return SimpleNamespace(outcome=ManagedTxOutcome.ACCEPTED)
+
     authority = SimpleNamespace(
-        submit_ptt=AsyncMock(
-            return_value=SimpleNamespace(outcome=ManagedTxOutcome.ACCEPTED)
+        start_ptt_submission=MagicMock(
+            side_effect=lambda _on, _owner: asyncio.create_task(accept_release())
         ),
+        cancel_pending_ptt=MagicMock(),
         owner_disconnect=AsyncMock(return_value=ManagedTxOutcome.REJECTED),
     )
     path.server._production_managed_tx_port = SimpleNamespace(authority=authority)
@@ -500,7 +505,7 @@ async def test_control_run_admits_next_off_while_level_write_is_unsettled(path):
             description="ptt_off acknowledged while the level write is held",
         )
         assert path.server.command_queue.drain_entries() == []
-        authority.submit_ptt.assert_awaited_once_with(False, "levels-session")
+        authority.start_ptt_submission.assert_called_once_with(False, "levels-session")
         assert ws.recv.await_count >= 2 and not drain.done()
         path.write.assert_awaited_once_with("AG0073;")
     finally:
