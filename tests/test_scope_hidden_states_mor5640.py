@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import runpy
+from collections.abc import AsyncGenerator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -141,6 +142,23 @@ def test_enable_control_codecs_match_shared_golden() -> None:
         )
     generator = runpy.run_path(str(ENABLE_GOLDEN.parent / "generate.py"))
     assert generator["enable_documents"]() == documents
+
+
+@pytest.fixture
+async def virtual_clock() -> AsyncGenerator[VirtualClock, None]:
+    """The suite's ``virtual_clock``, started on a fixed whole second (MOR-6611).
+
+    These rows assert ages at exact window boundaries. The shared fixture starts
+    at the host's uptime, from where ``(start + 10) - start`` can round above 10,
+    so a row then fails on some hosts only.
+    """
+    clock = VirtualClock(start=1000.0)
+    loop = asyncio.get_running_loop()
+    clock.install(loop)
+    try:
+        yield clock
+    finally:
+        clock.uninstall(loop)
 
 
 @pytest.mark.parametrize(
