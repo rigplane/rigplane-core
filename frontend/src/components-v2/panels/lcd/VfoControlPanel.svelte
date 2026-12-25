@@ -59,7 +59,8 @@
     <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.split.id }} class:active={vfoOps.splitActive} title={controlTooltip('split')} onclick={vfoHandlers.onSplitToggle}>SPLIT</button>
   {/if}
   {#if p.hasRit}
-    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} class:active={ritXit.xitActive} title={controlTooltip('xitToggle')} onclick={ritXitHandlers.onXitToggle}>XIT</button>
+    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} class:active={ritXit.xitActive}
+      disabled={ritXit.xitUnavailableReason !== undefined} title={controlTooltip('xitToggle', ritXit.xitUnavailableReason)} onclick={ritXitHandlers.onXitToggle}>XIT</button>
     <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} title={controlTooltip('ritXitClear')} onclick={ritXitHandlers.onClear}>CLR</button>
   {/if}
   {#if p.hasTuner}

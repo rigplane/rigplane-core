@@ -94,6 +94,7 @@ vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
   applyModeDefault: vi.fn(),
 }));
 vi.mock('$lib/stores/connection.svelte', () => ({
+  isLiveRadioAvailable: vi.fn(() => true),
   getConnectionStatus: vi.fn(() => ({ connected: false })),
   getWsConnected: vi.fn(() => false),
   hasEverConnected: vi.fn(() => false),
@@ -2627,6 +2628,14 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
         .not.toBeNull();
     }
     expect(t.querySelectorAll('[data-panel-id="semantic-tx-aux"]')).toHaveLength(0);
+
+    // The Memory opener follows RX AUDIO (with the AF level, kept in
+    // view) and precedes DSP and CW (it may still need a scroll on a
+    // short window).
+    const persisted = JSON.parse(localStorage.getItem('rigplane:right-panel-order') ?? '[]') as string[];
+    expect(persisted).toContain('semantic-memory');
+    expect(persisted.indexOf('semantic-memory')).toBeGreaterThan(persisted.indexOf('semantic-rx-audio'));
+    expect(persisted.indexOf('semantic-memory')).toBeLessThan(persisted.indexOf('semantic-dsp'));
     const txPanel = t.querySelector('[data-panel-id="semantic-rx-tx"]')!;
     expect(txPanel.querySelector('[data-testid="tx-aux-surface"]')).toBeNull();
     expect(txPanel.querySelector('[data-testid="rx-tx-state"]')?.classList.contains('sr-only')).toBe(true);

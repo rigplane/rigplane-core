@@ -327,15 +327,23 @@ describe('controller loss through the real producers', () => {
     socket.simulateClose();
     await settle();
 
-    // One localized toast per producer: ws-client's onLoss and
-    // frontend-runtime's teardown catch. Reverting either conversion makes
-    // its toast resolve `core.toast.unknown` and fails this assertion.
-    expect(errorMessages()).toEqual([CONTROLLER_LOST_EN, CONTROLLER_LOST_EN]);
+    // MOR-6352: the second identical notice replaces the first instead of
+    // stacking — the replaced node leaves only after its 150 ms outro, so
+    // wait it out before counting, the way the component tests pin it.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    flushSync();
+
+    // Both producers still emit — ws-client's onLoss and frontend-runtime's
+    // teardown catch — but MOR-6352 shows one notice for two identical ones:
+    // the second replaces the first instead of stacking. Reverting either
+    // conversion makes its toast resolve `core.toast.unknown`, which no
+    // longer collapses with the other one and fails this assertion.
+    expect(errorMessages()).toEqual([CONTROLLER_LOST_EN]);
     expect(errorMessages()).not.toContain(UNKNOWN);
 
     setLocale('ru-RU');
     flushSync();
-    expect(errorMessages()).toEqual([CONTROLLER_LOST_RU, CONTROLLER_LOST_RU]);
+    expect(errorMessages()).toEqual([CONTROLLER_LOST_RU]);
   });
 });
 

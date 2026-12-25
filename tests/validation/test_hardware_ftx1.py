@@ -411,8 +411,8 @@ async def test_nb_bool_getter_icom_unchanged():
 # The fix: a profile declaring at most one non-zero value (FTX-1's [0, 1]
 # included) makes the boolean form exactly equivalent to the level form, so
 # the check stays on get_attenuator/set_attenuator and never calls the
-# level API at all. Only a profile declaring more than one non-zero value
-# (IC-7610's 3..45 dB steps, always Icom-backed) moves onto the level API.
+# level API at all. More than one non-zero step in the profile or, for a
+# profile-less radio, in its published steps selects the level API.
 # ---------------------------------------------------------------------------
 
 
@@ -455,6 +455,19 @@ async def test_attenuator_ftx1_stays_on_boolean_path():
     assert check.evidence["changed"] is True
     assert check.evidence["readback"] is True
     assert store["on"] is False  # restored
+    radio.get_attenuator_level.assert_not_awaited()
+
+
+async def test_attenuator_without_profile_single_step_stays_on_boolean_path():
+    radio, store = _ftx1_attenuator_mock(on=False)
+    del radio.profile
+    radio.attenuator_db_steps = MagicMock(return_value=(0, 6))
+
+    check = await _run(radio, check_id="attenuator.set", capability="attenuator")
+
+    assert check.status is CheckStatus.PASS
+    assert check.evidence["changed"] is True
+    assert store["on"] is False
     radio.get_attenuator_level.assert_not_awaited()
 
 

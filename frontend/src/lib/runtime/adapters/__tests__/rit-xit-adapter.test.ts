@@ -187,3 +187,45 @@ describe('ritXit honesty gate — absent raw values never fabricate', () => {
     expect(view.ritXit!.ritActive.reading).toEqual({ status: 'unknown' });
   });
 });
+
+// MOR-6307: the server withholds `ritTx` with a reason while the transmitting
+// side is not the selected one. XIT stays, greyed, and says why; RIT stays usable.
+describe('XIT while the other side transmits (MOR-6307)', () => {
+  const reason = 'XIT works on the side that transmits. Select that side first.';
+  const splitAway = (): ServerState => bareState({
+    ritOn: true, ritFreq: 150, ritTx: null, split: true,
+    fieldStatus: {
+      ...bareState().fieldStatus, ritOn: fresh, ritFreq: fresh,
+      ritTx: {
+        storePath: 'global.tx_state.rit_tx', observed: false, freshness: 'unknown',
+        availability: 'unavailable', unavailableReason: { code: 'xitOnTransmittingSide', limitHz: null },
+      },
+    },
+  });
+  const both = caps({ capabilities: ['rit', 'xit'] });
+
+  it('keeps the semantic XIT key present but unavailable, with the reason', () => {
+    const { ritXit } = model(splitAway(), both);
+    expect(ritXit?.xitActive).toEqual({
+      reading: { status: 'unknown' },
+      availability: { structural: true, operational: false, message: reason },
+    });
+    expect(ritXit?.ritActive.availability.operational).toBe(true);
+    expect(ritXit?.ritOffset.reading).toEqual({ status: 'known', value: 150 });
+  });
+
+  it('gives the panel props the same answer', () => {
+    expect(toRitXitProps(splitAway(), both)).toMatchObject({
+      hasRit: true, ritKnown: true, hasXit: true, xitKnown: false, xitActive: false,
+      xitUnavailableReason: reason,
+    });
+  });
+
+  it('adds no reason to a merely unread XIT', () => {
+    const state = splitAway();
+    state.fieldStatus!.ritTx = { ...state.fieldStatus!.ritTx, availability: 'missing', unavailableReason: null };
+    const props = toRitXitProps(state, both);
+    expect(props.hasXit).toBe(false);
+    expect(props).not.toHaveProperty('xitUnavailableReason');
+  });
+});

@@ -4,7 +4,6 @@
   import { onDestroy, onMount, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
-  import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { ValueControl } from '../components-v2/controls/value-control';
   import { getShortcutHint } from '../components-v2/layout/shortcut-hints';
@@ -101,6 +100,7 @@
   let stop: (() => void) | null = null;
   let rx = $derived(presentation.rxAudio);
   let modInputChoices = $derived(rx?.modInputChoices ?? []);
+  let offersLan = $derived(modInputChoices.some((option) => option.label === 'LAN'));
   let modInputReadingValue = $derived(
     rx?.modInputSource.reading.status === 'known' ? rx.modInputSource.reading.value : undefined,
   );
@@ -224,10 +224,10 @@
   function setLanInput(): AvailabilityActionRendererInput {
     return {
       context: rendererContext ?? null, label: 'Set LAN',
-      availability: rx === undefined || !modInputChoices.some(option => option.value === LAN_MOD_INPUT_SOURCE)
+      availability: rx === undefined || !offersLan
         ? undefined : { structural: true, operational: true },
       blocked: rx?.modInputReadiness.status !== 'mismatch'
-        || !modInputChoices.some(option => option.value === LAN_MOD_INPUT_SOURCE),
+        || !offersLan,
       invoke: () => onSetModInputLan?.(),
     };
   }
@@ -699,7 +699,7 @@
 
 {#snippet setModInputLan()}
   {#if rx?.modInputReadiness.status === 'mismatch'
-    && modInputChoices.some(option => option.value === LAN_MOD_INPUT_SOURCE)}
+    && offersLan}
     {#if finiteAppearance}
       {#key rendererContext}{#key finiteAppearance.action}<ControlInstrumentRendererHost
         seat={setLanSeat} renderer={finiteAppearance.action}

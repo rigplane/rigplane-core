@@ -32,6 +32,7 @@
   // until observed (`toRitXitProps`), same seam as #3927's choice keys.
   let ritKnown = $derived(p.ritKnown ?? true);
   let xitKnown = $derived(p.xitKnown ?? true);
+  let xitUnavailableReason = $derived(p.xitUnavailableReason);
   let ritDomain = $derived(p.ritDomain);
   const onRitToggle = handlers.onRitToggle;
   const onXitToggle = handlers.onXitToggle;
@@ -127,7 +128,7 @@
       {/if}
       {#if hasXit}
         <div class="row">
-          <HardwareButton indicator="dot" active={xitActive} pressed={xitKnown ? xitActive : undefined} disabled={!xitKnown} color="orange" onclick={onXitToggle} shortcutHint={xitShortcut} title={controlTooltip('xitToggle', null, xitShortcut)}>XIT</HardwareButton>
+          <HardwareButton indicator="dot" active={xitActive} pressed={xitKnown ? xitActive : undefined} disabled={!xitKnown} color="orange" onclick={onXitToggle} shortcutHint={xitShortcut} title={controlTooltip('xitToggle', xitUnavailableReason, xitShortcut)}>XIT</HardwareButton>
           <span class="offset" class:active={xitActive}>{formatOffsetDisplay(xitOffset)}</span>
         </div>
       {/if}

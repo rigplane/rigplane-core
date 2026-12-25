@@ -2,6 +2,14 @@
   "domains": [
     {
       "rig": "yaesu_ft991a",
+      "control": "break_in_delay",
+      "domain": {"display_max":"3000","display_min":"30","display_origin":"30","display_step":"10","display_unit":"ms","mapping":"identity","quantization":"reject","raw_max":3000,"raw_min":30,"raw_origin":30,"raw_step":10,"restoration":"exact"},
+      "decode": [[30,"30"],[770,"770"],[1510,"1510"],[2260,"2260"],[3000,"3000"]],
+      "encode": [["30",30],["770",770],["1510",1510],["2260",2260],["3000",3000],["35",null],["3010",null]],
+      "quantize": [["nearest_ties_down","35","30"],["nearest_ties_down","32.5","30"],["nearest_ties_up","35","40"],["nearest_ties_up","32.5","30"],["floor","35","30"],["floor","32.5","30"],["ceil","35","40"],["ceil","32.5","40"],["reject","35",null],["reject","32.5",null],["reject","30","30"]]
+    },
+    {
+      "rig": "yaesu_ft991a",
       "control": "cw_pitch",
       "domain": {"display_max":"1050","display_min":"300","display_origin":"300","display_step":"10","display_unit":"Hz","mapping":"identity","quantization":"reject","raw_max":1050,"raw_min":300,"raw_origin":300,"raw_step":10,"restoration":"exact"},
       "decode": [[300,"300"],[490,"490"],[680,"680"],[860,"860"],[1050,"1050"]],

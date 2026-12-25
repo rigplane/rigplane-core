@@ -122,7 +122,9 @@ async def test_missing_memory_tag_is_not_a_transport_error() -> None:
 
 def test_the_shipped_profile_declares_a_numbered_channel_list() -> None:
     profile = get_radio_profile("FTX-1")
-    assert profile.memory == MemoryProfile("channel", 0, 0, 1, 99, recall=True)
+    assert profile.memory == MemoryProfile(
+        "channel", 0, 0, 1, 99, recall=True, return_restores_vfo=False
+    )
     assert "memory_read" in profile.capabilities
     assert isinstance(_radio({}), MemoryReadCapable)
 

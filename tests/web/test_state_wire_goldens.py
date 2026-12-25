@@ -159,8 +159,8 @@ def test_ftx1_mic_gain_replay_publishes_refusal_and_recovery() -> None:
             "att",
             "aboveFrequency",
             75_000_000,
-            432_000_000,
-            14_074_000,
+            76_000_000,
+            70_000_000,
             id="ftx1-att",
         ),
         pytest.param(

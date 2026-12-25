@@ -276,7 +276,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     h.unavailable.clear();
     h.caps = {
       capabilities: [
-        'pbt', 'agc', 'rit', 'xit', 'nr', 'nb', 'notch', 'af_level',
+        'pbt', 'agc', 'rit', 'xit', 'nr', 'nb', 'notch', 'af_level', 'data_mode',
         'tx', 'tuner', 'vox', 'compressor', 'monitor', 'drive_gain', 'audio',
         'cw', 'break_in', 'apf', 'twin_peak', 'rx_antenna',
         'split', 'dual_rx', 'dual_watch', 'main_sub_tracking',
@@ -1961,6 +1961,13 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(h.sendCommand).not.toHaveBeenCalled();
     expect(h.setAudioConfig).not.toHaveBeenCalled();
     expect(getCommandLifecycles()).toHaveLength(0);
+  });
+
+  it('sends no DATA from the keyboard on a link that does not offer it', () => {
+    const tags = h.caps!.capabilities as string[];
+    h.caps = { ...h.caps!, capabilities: tags.filter((tag) => tag !== 'data_mode') };
+    expect(dispatchKeyboardRadioAction({ action: 'cycle_data_mode' })).toBe(true);
+    expect(h.sendCommand).not.toHaveBeenCalled();
   });
 
   it('delegates exactly the A03d1a keyboard radio families through typed non-optimistic intent', () => {

@@ -22,6 +22,9 @@
     <span data-testid="band-entry-range">{entry.rangeText}</span>
     <button type="button" data-testid="band-entry-set" disabled={!entry.submitAvailable}
       onclick={() => lease.submit()}>Set</button>
+    {#if entry.rejectedReason}
+      <span data-testid="band-entry-rejected">{entry.rejectedReason}</span>
+    {/if}
     {#if entry.unavailableReason}
       <span data-testid="band-entry-reason">{entry.unavailableReason}</span>
     {/if}

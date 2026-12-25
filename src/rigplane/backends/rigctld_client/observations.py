@@ -31,7 +31,7 @@ from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason
 
-from .transport import RigctldCommandError
+from .transport import RigctldCommandError, RigctldControlSupport, RigctldLevelSupport
 
 Clock = Callable[[], float]
 _T = TypeVar("_T")
@@ -46,6 +46,12 @@ _T = TypeVar("_T")
 #: import the web layer, so the owner's number is spelled out here with
 #: this cross-reference.
 _CRITICAL_READ_TIMEOUT_ATTEMPTS = 3
+
+#: MOR-6327: ``RPRT`` codes that mean the radio never answered (``-5``:
+#: timeout waiting for the radio, what rigctld 4.7.2 answers for a silent
+#: serial FT-991; ``-6``: I/O error talking to it). They count as unanswered
+#: reads of the path in the existing tally; every other code is an answer.
+_UNANSWERED_RPRT_CODES = frozenset({-5, -6})
 
 __all__ = [
     "RigctldClientObservationAdapter",
@@ -65,6 +71,12 @@ _ATT = FieldPath.receiver("main", "operator_controls", "att")
 _NB = FieldPath.receiver("main", "operator_toggles", "nb")
 _NR = FieldPath.receiver("main", "operator_toggles", "nr")
 _POWER = FieldPath.global_("tx_state", "power_on")
+# MOR-6177: the meter paths and the output power setting. The S-meter is a
+# receiver reading; the power and SWR meters are radio-global TX readings.
+_S_METER = FieldPath.receiver("main", "meters", "s_meter")
+_POWER_METER = FieldPath.global_("meters", "power")
+_SWR_METER = FieldPath.global_("meters", "swr")
+_POWER_LEVEL = FieldPath.global_("operator_controls", "power_level")
 _NORMALIZED_LEVEL_PATHS = frozenset({_RF_GAIN, _AF_LEVEL})
 _SLOW_CONTROL_POLICY = AcquisitionPolicy(
     cadence_seconds=30.0,
@@ -77,6 +89,13 @@ _SLOW_CONTROL_POLICY = AcquisitionPolicy(
 _MEDIUM_READ_POLICY = AcquisitionPolicy(
     cadence_seconds=2.0,
     freshness_ttl_seconds=8.0,
+)
+#: MOR-6177: TX meters ride the medium tier, read only while transmitting;
+#: ``tx_only`` keeps them out of the startup gate's unobserved-path set.
+_TX_METER_POLICY = AcquisitionPolicy(
+    cadence_seconds=2.0,
+    freshness_ttl_seconds=8.0,
+    tx_only=True,
 )
 
 
@@ -103,11 +122,83 @@ class RigctldObservationRadio(Protocol):
 
     async def get_vfo_slot(self, receiver: int = 0) -> str: ...
 
+    async def get_s_meter(self, receiver: int = 0) -> int: ...
+
+    async def get_power_meter(self) -> int: ...
+
+    async def get_swr(self) -> float: ...
+
+    async def get_rf_power(self) -> int: ...
+
 
 def build_external_rigctld_acquisition_profile(
     *,
     vfo_supported: bool,
+    control_support: RigctldControlSupport | None = None,
+    level_support: RigctldLevelSupport | None = None,
 ) -> RadioAcquisitionProfile:
+    """Describe the reads the external rigctld provider can perform.
+
+    MOR-181: *control_support* carries the daemon's mask statement for
+    the six gated controls (``None`` when no block parsed -- missing
+    information must not remove controls, so every control stays
+    declared as today). A control the statement does not list is
+    declared UNSUPPORTED, so it is neither polled nor advertised -- nor
+    required at startup, since a control the daemon cannot read can
+    never be observed.
+
+    MOR-6177: *level_support* is the same block's meter/power statement --
+    a path exists ONLY once the daemon lists the level.
+    """
+
+    def _control_capability(
+        path: FieldPath,
+        *,
+        supported: bool,
+        supported_controls: tuple[str, ...],
+    ) -> FieldCapability:
+        if control_support is not None and not supported:
+            return FieldCapability(
+                path=path,
+                availability=FieldAvailability.UNSUPPORTED,
+                # MOR-181: a control the daemon does not list can never be
+                # observed, so startup must not wait for it.
+                startup_required=False,
+                diagnostic=(
+                    f"External rigctld does not expose {path.name.replace('_', ' ')}"
+                ),
+            )
+        return FieldCapability(
+            path=path,
+            polling=True,
+            command_response_observable=True,
+            supported_controls=supported_controls,
+        )
+
+    def _level_capability(
+        path: FieldPath,
+        *,
+        listed: bool,
+        level: str,
+        supported_controls: tuple[str, ...] = (),
+    ) -> FieldCapability:
+        if not listed:
+            return FieldCapability(
+                path=path,
+                availability=FieldAvailability.UNSUPPORTED,
+                # MOR-6177: a level the daemon does not list can never be
+                # observed, so startup must not wait for it -- the same
+                # rule MOR-181's ``_control_capability`` applies.
+                startup_required=False,
+                diagnostic=f"External rigctld does not list the {level} level",
+            )
+        return FieldCapability(
+            path=path,
+            polling=True,
+            command_response_observable=False,
+            supported_controls=supported_controls,
+        )
+
     capabilities = [
         FieldCapability(
             path=_FREQ,
@@ -138,40 +229,34 @@ def build_external_rigctld_acquisition_profile(
             supported_controls=("set_ptt",),
         ),
         FieldCapability(path=OBSERVED_PTT_PATH, polling=True),
-        FieldCapability(
-            path=_RF_GAIN,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _RF_GAIN,
+            supported=control_support is None or control_support.rf_gain,
             supported_controls=("set_rf_gain",),
         ),
-        FieldCapability(
-            path=_AF_LEVEL,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _AF_LEVEL,
+            supported=control_support is None or control_support.af_level,
             supported_controls=("set_af_level",),
         ),
-        FieldCapability(
-            path=_PREAMP,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _PREAMP,
+            supported=control_support is None or control_support.preamp,
             supported_controls=("set_preamp",),
         ),
-        FieldCapability(
-            path=_ATT,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _ATT,
+            supported=control_support is None or control_support.attenuator,
             supported_controls=("set_attenuator", "set_attenuator_level"),
         ),
-        FieldCapability(
-            path=_NB,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _NB,
+            supported=control_support is None or control_support.nb,
             supported_controls=("set_nb",),
         ),
-        FieldCapability(
-            path=_NR,
-            polling=True,
-            command_response_observable=True,
+        _control_capability(
+            _NR,
+            supported=control_support is None or control_support.nr,
             supported_controls=("set_nr",),
         ),
         FieldCapability(
@@ -183,6 +268,9 @@ def build_external_rigctld_acquisition_profile(
             ),
             polling=vfo_supported,
             command_response_observable=vfo_supported,
+            # MOR-181: without VFO slot commands the slot can never be
+            # observed, so startup must not wait for it.
+            startup_required=vfo_supported,
             supported_controls=("set_vfo_slot",) if vfo_supported else (),
             diagnostic=(
                 ""
@@ -193,9 +281,65 @@ def build_external_rigctld_acquisition_profile(
         FieldCapability(
             path=_POWER,
             availability=FieldAvailability.UNSUPPORTED,
+            # MOR-181: no power-state read exists, so startup must not
+            # wait for it.
+            startup_required=False,
             diagnostic="External rigctld does not expose power state",
         ),
     ]
+    if level_support is not None:
+        capabilities.extend(
+            (
+                _level_capability(
+                    _S_METER, listed=level_support.strength, level="STRENGTH"
+                ),
+                _level_capability(
+                    _POWER_METER,
+                    listed=level_support.power_meter,
+                    level="RFPOWER_METER",
+                ),
+                _level_capability(_SWR_METER, listed=level_support.swr, level="SWR"),
+                _level_capability(
+                    _POWER_LEVEL,
+                    # MOR-181: a control exists only when the daemon
+                    # lists both reading and setting it -- a get-only
+                    # RFPOWER publishes no powerLevel, so the web UI
+                    # offers no slider whose write would fail.
+                    listed=level_support.rfpower_get and level_support.rfpower_set,
+                    level="RFPOWER",
+                    supported_controls=("set_rf_power",),
+                ),
+            )
+        )
+    field_policies = {
+        _FREQ: _MEDIUM_READ_POLICY,
+        _MODE: _MEDIUM_READ_POLICY,
+        _FILTER: _MEDIUM_READ_POLICY,
+        _PTT: _MEDIUM_READ_POLICY,
+        OBSERVED_PTT_PATH: _MEDIUM_READ_POLICY,
+        _ACTIVE_VFO: _MEDIUM_READ_POLICY,
+        _RF_GAIN: _SLOW_CONTROL_POLICY,
+        _AF_LEVEL: _SLOW_CONTROL_POLICY,
+        _PREAMP: _SLOW_CONTROL_POLICY,
+        _ATT: _SLOW_CONTROL_POLICY,
+        _NB: _SLOW_CONTROL_POLICY,
+        _NR: _SLOW_CONTROL_POLICY,
+    }
+    # MOR-6177: a meter/power path gets a policy exactly when the daemon
+    # listed the level (the same condition its capability carries).
+    # ``AcquisitionScheduler.unobserved_startup_paths`` waits on every
+    # ``field_policies`` key whose capability is startup-required, so a
+    # policy without the daemon's listing would hold startup for a path
+    # that can never be observed.
+    if level_support is not None:
+        if level_support.strength:
+            field_policies[_S_METER] = _MEDIUM_READ_POLICY
+        if level_support.power_meter:
+            field_policies[_POWER_METER] = _TX_METER_POLICY
+        if level_support.swr:
+            field_policies[_SWR_METER] = _TX_METER_POLICY
+        if level_support.rfpower_get and level_support.rfpower_set:
+            field_policies[_POWER_LEVEL] = _SLOW_CONTROL_POLICY
     return RadioAcquisitionProfile(
         provider="external_rigctld",
         capabilities=tuple(capabilities),
@@ -203,20 +347,7 @@ def build_external_rigctld_acquisition_profile(
             cadence_seconds=2.0,
             freshness_ttl_seconds=8.0,
         ),
-        field_policies={
-            _FREQ: _MEDIUM_READ_POLICY,
-            _MODE: _MEDIUM_READ_POLICY,
-            _FILTER: _MEDIUM_READ_POLICY,
-            _PTT: _MEDIUM_READ_POLICY,
-            OBSERVED_PTT_PATH: _MEDIUM_READ_POLICY,
-            _ACTIVE_VFO: _MEDIUM_READ_POLICY,
-            _RF_GAIN: _SLOW_CONTROL_POLICY,
-            _AF_LEVEL: _SLOW_CONTROL_POLICY,
-            _PREAMP: _SLOW_CONTROL_POLICY,
-            _ATT: _SLOW_CONTROL_POLICY,
-            _NB: _SLOW_CONTROL_POLICY,
-            _NR: _SLOW_CONTROL_POLICY,
-        },
+        field_policies=field_policies,
     )
 
 
@@ -258,9 +389,18 @@ class RigctldClientObservationAdapter:
         clock: Clock = time.monotonic,
     ) -> None:
         self.radio = radio
-        self.profile = profile or build_external_rigctld_acquisition_profile(
-            vfo_supported=bool(getattr(radio, "_vfo_supported", True))
-        )
+        if profile is None:
+            provider_profile = getattr(radio, "provider_acquisition_profile", None)
+            if callable(provider_profile):
+                # MOR-181: the radio's own contract -- it carries the
+                # daemon's mask statement once connect() read the block,
+                # so an undeclared control is not polled either.
+                profile = provider_profile()
+            else:
+                profile = build_external_rigctld_acquisition_profile(
+                    vfo_supported=bool(getattr(radio, "_vfo_supported", True))
+                )
+        self.profile = profile
         self.clock = clock
 
     async def read_freq_mode_controls(self) -> tuple[Observation, ...]:
@@ -375,6 +515,67 @@ class RigctldClientObservationAdapter:
             native_id="u NR",
         )
 
+    async def read_s_meter(self) -> Observation:
+        """STRENGTH in dB re S9 -- the state field's engineering unit."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _S_METER,
+            await radio.get_s_meter(),
+            native_id="l STRENGTH",
+            quality=("confirmed", "calibrated"),
+        )
+
+    async def read_power_meter(self) -> Observation:
+        """RFPOWER_METER is relative 0..1: the neutral raw domain, no watts."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _POWER_METER,
+            await radio.get_power_meter(),
+            native_id="l RFPOWER_METER",
+            quality=("confirmed", "uncalibrated"),
+        )
+
+    async def read_swr_meter(self) -> Observation:
+        """SWR is already a calibrated ratio in Hamlib's contract."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _SWR_METER,
+            await radio.get_swr(),
+            native_id="l SWR",
+            quality=("confirmed", "calibrated"),
+        )
+
+    async def read_power_level(self) -> Observation:
+        """The RFPOWER setting, normalized 0..1 like every backend's."""
+        radio = self._require_radio()
+        return self._adapter().observation(
+            _POWER_LEVEL,
+            _normalize_level_255(await radio.get_rf_power()),
+            native_id="l RFPOWER",
+        )
+
+    async def read_meters(self, *, transmitting: bool) -> tuple[Observation, ...]:
+        """Medium-tier meter reads for the current RF state (MOR-6177).
+
+        S-meter in receive, power/SWR only while transmitting, all on the
+        shared refusal ledger -- never the silent-radio tally.
+        """
+        reads: tuple[tuple[FieldPath, str, Callable[[], Awaitable[Observation]]], ...]
+        if transmitting:
+            reads = (
+                (_POWER_METER, "l RFPOWER_METER", self.read_power_meter),
+                (_SWR_METER, "l SWR", self.read_swr_meter),
+            )
+        else:
+            reads = ((_S_METER, "l STRENGTH", self.read_s_meter),)
+        return await self._optional_controls(reads)
+
+    async def read_power_level_observations(self) -> tuple[Observation, ...]:
+        """The slow-lane read of the output power setting (MOR-6177)."""
+        return await self._optional_controls(
+            ((_POWER_LEVEL, "l RFPOWER", self.read_power_level),)
+        )
+
     async def read_slow_controls(self) -> tuple[Observation, ...]:
         return await self._optional_controls(
             (
@@ -400,6 +601,10 @@ class RigctldClientObservationAdapter:
         observations = []
         for path, command, read in reads:
             now = self.clock()
+            if not self.profile.capability_for(path).can_poll:
+                # MOR-181: a control the daemon does not list is not
+                # polled either -- the existing capability path decides.
+                continue
             if scheduler.declared_read_deferred((path,), now=now):
                 continue
             try:
@@ -514,7 +719,11 @@ class RigctldClientObservationAdapter:
         query rigctld never answered — counts toward that path's
         consecutive-unread tally (any answer resets it), so the 3rd
         unanswered read records the declared-command defect that ends
-        startup. A
+        startup. MOR-6327: the daemon's own silence report counts the
+        same way — ``RPRT -5``/``-6`` is the radio never answering, not
+        an answer — and so does a frequency of 0 Hz (a SmartSDR radio
+        with no open slice, raised as the same timeout by the
+        frequency decoder before anything is written or published). A
         ``RadioConnectionError`` never counts: link quality — the
         connection a timeout closes, or a plain drop such as rigctld
         restarting — reaches the backend as a transport error and must not
@@ -531,6 +740,9 @@ class RigctldClientObservationAdapter:
         try:
             value = await read()
         except RigctldCommandError as exc:
+            if exc.code in _UNANSWERED_RPRT_CODES:
+                self._count_unanswered_critical_reads(label, exc, path, command=command)
+                raise
             self._note_critical_read_answers(path)
             if isinstance(scheduler, AcquisitionScheduler) and startup_critical_path(
                 path

@@ -841,6 +841,21 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
     } finally { r.dispose(); }
   });
 
+  it('keeps the confirmed delay after a failed request for a delay off the list (MOR-6306)', () => {
+    const r = render(base(), {
+      breakInDelaySteps: tableSteps(),
+      breakInDelayFeedback: feedback('failed', {
+        confirmed: 200, requestedTarget: 120,
+        transitionId: '[1,"command","failed"]', outcome: { phase: 'failed' },
+      }),
+    });
+    try {
+      expect(r.input('breakInDelay')!.disabled).toBe(false);
+      expect(r.input('breakInDelay')!.value).toBe('4');
+      expect(r.text('breakInDelay-value')).toContain('200 ms');
+    } finally { r.dispose(); }
+  });
+
   it('renders the confirmed table value with its unit after confirmation', () => {
     const r = render(base(), {
       breakInDelaySteps: tableSteps(),

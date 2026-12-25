@@ -1,0 +1,40 @@
+/**
+ * UiTextField clear-control seat (MOR-6208): the clear affordance is a
+ * small circle with a cross inside the field on the right — never a bare
+ * cross. The button itself carries no frame (no border, no background
+ * wash, not even on hover: hover only brightens the disc); the round disc
+ * is painted from the --ui-* tokens and the cross is cut in the field
+ * colour. The 32x32 hit area lives here, not in the field layout.
+ *
+ * This lives in its own stylesheet, imported once as a side effect from
+ * `UiTextField.svelte`, so tests can load the REAL rule off disk and
+ * inject it as a literal `<style>` element: jsdom does not apply a
+ * mounted Svelte component's scoped `<style>` block, but a plain
+ * `<style>` tag IS matched by jsdom's CSSOM (precedent:
+ * `ui-menu.css`, asserted from `UiMenu.component.test.ts`). A deleted
+ * rule or a wrong value here fails the UiTextField clear test too —
+ * this file is never copied into a test by hand.
+ */
+.ui-clear {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  background: transparent;
+}
+
+.ui-clear svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ui-clear-disc {
+  fill: currentColor;
+  stroke: none;
+}
+
+.ui-clear-cross {
+  fill: none;
+  stroke: var(--ui-field);
+  stroke-width: 2;
+  stroke-linecap: round;
+}

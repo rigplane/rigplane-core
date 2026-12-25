@@ -79,8 +79,11 @@
       && feedback.outcome === null;
     if (feedback.phase === 'idle') return feedback.target === null
       && feedback.requestedTarget === null && feedback.outcome === null;
+    // MOR-6306: a finished request may name a delay the radio does not offer
+    // (that is why it failed); the confirmed delay still stands.
     return TERMINAL_DELAY_PHASES.has(feedback.phase) && feedback.target === null
-      && validDelay(feedback.requestedTarget) && feedback.outcome?.phase === feedback.phase;
+      && Number.isSafeInteger(feedback.requestedTarget)
+      && feedback.outcome?.phase === feedback.phase;
   }
   let candidateBreakInDelayFeedback = $derived(getBreakInDelayControlFeedback());
   let breakInDelayFeedback = $derived(validDelayFeedback(candidateBreakInDelayFeedback)

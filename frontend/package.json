@@ -21,7 +21,7 @@
     "verify:component-kit-api": "node component-kit-api/verify-package.mjs",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json && tsc -p tsconfig.harness.json",
-    "lint": "eslint src/",
+    "lint": "eslint src/ && node scripts/theme-token-check.mjs",
     "lint:boundaries": "eslint src/components-v2/panels/ src/components-v2/layout/ src/presentation/",
     "i18n:check": "node scripts/i18n-check.mjs",
     "test": "vitest run",
