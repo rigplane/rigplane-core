@@ -39,6 +39,7 @@ vi.mock('$lib/transport/ws-client', () => ({
 }));
 import { createManagedBrowserDependencies } from '../browser-dependencies';
 import { ManagedTxController } from '../managed-controller';
+import { setRadioHealth } from '$lib/stores/connection.svelte';
 import { ManagedTransmitClient, ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 const emit = (event: CommandDeliveryEvent) => [...h.deliveries].forEach((fn) => fn(event));
 const emitMessage = (message: { type?: string; name?: string; data?: unknown }) => {
@@ -53,6 +54,22 @@ beforeEach(() => {
   h.refresh.mockClear();
 });
 describe('managed browser TX dependencies', () => {
+  it.each([
+    ['radio_powered_off_likely', true],
+    ['radio_not_responding', false],
+  ] as const)('a key press on an open link with cause %s goes out: %s (MOR-5777)', (likelyCause, goesOut) => {
+    h.sessionState = 'connected';
+    const browser = createManagedBrowserDependencies();
+    setRadioHealth({
+      serverReachable: true, radioLink: 'connected', readiness: 'stalled', likelyCause, sinceMs: 0, lastError: null,
+    });
+    try {
+      expect(browser.dependencies.isLiveRadioAvailable?.()).toBe(goesOut);
+    } finally {
+      setRadioHealth(null); browser.dispose();
+    }
+  });
+
   it('reports a stale press and refreshes once without sending or replaying the key', async () => {
     let finishRefresh!: () => void;
     const refreshed = new Promise<void>((resolve) => { finishRefresh = resolve; });
@@ -259,6 +276,36 @@ describe('managed browser TX dependencies', () => {
     off?.();
     emitMessage({ type: 'event', name: 'managed_transmit_changed', data: {} });
     expect(signals.length).toBe(2);
+  });
+
+  it('reports a failed stop through the txStopFailed toast code', () => {
+    const browser = createManagedBrowserDependencies();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      browser.dependencies.onStopFailed?.();
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+        'error',
+        'The station has not confirmed that transmission stopped. If the radio is still transmitting, try again or stop it on the radio.',
+        'txStopFailed',
+      );
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Stop request failed: tx_request_rejected');
+    } finally {
+      browser.dispose();
+      warn.mockRestore();
+    }
+  });
+
+  it('traces a failed stop with the refusal code (MOR-6352)', () => {
+    const browser = createManagedBrowserDependencies();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      browser.dependencies.onStopFailed?.(new ManagedTransmitError('tx_held_by_other', 409));
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txStopFailed');
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Stop request failed: tx_held_by_other');
+    } finally {
+      browser.dispose();
+      warn.mockRestore();
+    }
   });
 
   it('releases the authority signal subscription on dispose', () => {

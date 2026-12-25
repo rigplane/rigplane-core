@@ -42,6 +42,7 @@ from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 
 from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
+from test_web_server_coverage import _FakeWriter, _response_json
 from test_yaesu_audio import FakeAudioDriver
 
 
@@ -184,7 +185,10 @@ async def _route_serial_response(radio: Any, response: bytes | None) -> None:
     except ValueError:
         return
     await radio._civ_runtime._route_civ_frame(
-        frame, generation=radio._civ_epoch, record_response=record_response
+        frame,
+        generation=radio._civ_epoch,
+        record_response=record_response,
+        record_refusal=response.record_refusal,
     )
 
 
@@ -379,6 +383,86 @@ async def test_serial_loss_reaches_public_state_and_recovers(
             await _finish(clock, server.stop())
         finally:
             await _finish(clock, radio.disconnect())
+
+
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
+@pytest.mark.parametrize("personality", ["icom", "yaesu"])
+async def test_no_serial_reopen_follows_an_operator_stop(
+    clock: VirtualClock, personality: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6437: the port comes back, but only Try again opens it."""
+    _patch_serial_monotonic(clock, monkeypatch)
+    cable, radio, link, server = _silent_radio(personality, monkeypatch)
+
+    async def post(action: str) -> tuple[int, dict[str, Any]]:
+        writer = _FakeWriter()
+        await _finish(
+            clock,
+            server._handle_radio_control(f"/api/v1/radio/{action}", writer),  # type: ignore[arg-type]
+        )
+        return _response_json(writer)
+
+    async def operator_stop() -> str | None:
+        info = await _api_json(server)
+        return info["connection"]["session"]["operatorStop"]
+
+    try:
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
+        cable.present = False
+        cable.reader.set_exception(OSError("serial read failed: cable removed"))
+        await clock.elapse(5.0)
+        if personality == "yaesu":
+            # The error streak the poller reconnects on outlives the close.
+            for _ in range(10):
+                link._stats.record_error("cable removed")
+
+        assert (await post("disconnect"))[0] == 200
+        opens = cable.opens
+        cable.present = True
+        await clock.elapse(60.0)
+        assert cable.opens == opens
+        assert await operator_stop() == "stopped"
+
+        cable.present = False
+        assert (await post("connect"))[0] == 500
+        cable.present = True
+        await clock.elapse(60.0)
+        assert cable.opens == opens
+        assert await operator_stop() == "stopped"
+
+        assert (await post("connect"))[0] == 200
+        assert cable.opens > opens
+        assert radio.connected
+        assert await operator_stop() is None
+    finally:
+        try:
+            await _finish(clock, server.stop())
+        finally:
+            await _finish(clock, radio.disconnect())
+
+
+async def test_a_stop_during_a_cat_reopen_leaves_the_port_closed(
+    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6437: the poller is inside its reopen when the operator stops."""
+    cable, radio, link, _server = _silent_radio("yaesu", monkeypatch)
+    await _finish(serial_clock, radio.connect())
+    poller = YaesuCatPoller(radio)
+    link._link_health.record_failure()
+    reopen = asyncio.create_task(poller._try_reconnect())
+    try:
+        await serial_clock.elapse(0.1)
+        assert not reopen.done()
+        await _finish(serial_clock, radio.disconnect())
+        await serial_clock.elapse(5.0)
+        assert reopen.done()
+        assert not link.connected
+    finally:
+        reopen.cancel()
+        await asyncio.gather(reopen, return_exceptions=True)
+        await _finish(serial_clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
@@ -1744,6 +1828,74 @@ async def test_shared_silence_latch_survives_open_and_requires_reply(
     health.end_session()
     assert health.responding
     assert health.response_count == 1
+
+
+def test_refusals_prove_the_link_and_not_the_radio() -> None:
+    health = SerialLinkHealth()
+    limit = SerialLinkHealth.silence_limit_s(2.0, 0.0)
+    health.record_refusal(10.0, 2.0)
+    health.record_refusal(10.0 + limit - 0.1, 2.0)
+    assert health.responding
+    health.record_refusal(10.0 + limit, 2.0)
+    assert health.refusing and not health.responding
+    assert health.link_alive
+    assert health.response_count == 0
+
+    health.record_response()
+    assert health.responding and not health.refusing
+
+
+def test_two_refusals_are_not_every_request() -> None:
+    health = SerialLinkHealth()
+    health.record_refusal(10.0, 2.0)
+    health.record_refusal(100.0, 2.0)
+    assert health.responding
+
+
+@pytest.mark.parametrize("ending", ["record_response", "end_refusals", "end_session"])
+def test_anything_but_a_refusal_ends_the_refused_run(ending: str) -> None:
+    health = SerialLinkHealth()
+    for step in range(100):
+        health.record_refusal(float(step), 2.0)
+        if step % 3 == 2:
+            getattr(health, ending)()
+        assert health.responding
+
+
+@pytest.mark.parametrize("loss", ["silence", "write_failure"])
+def test_a_refusal_after_a_loss_does_not_read_as_an_answer(loss: str) -> None:
+    health = SerialLinkHealth()
+    if loss == "write_failure":
+        health.record_failure()
+    else:
+        health.observe_poll(
+            now=1.0,
+            pending=False,
+            timeout_delta=SerialLinkHealth.TIMEOUT_THRESHOLD,
+            answer_window=2.0,
+            watchdog_interval=0.2,
+        )
+    assert not health.link_alive
+    health.record_refusal(2.0, 2.0)
+    assert health.link_alive
+    assert not health.responding
+    health.record_response()
+    assert health.responding
+
+
+def test_silence_after_refusals_is_silence() -> None:
+    health = SerialLinkHealth()
+    for now in (0.0, 2.0, 4.0):
+        health.record_refusal(now, 2.0)
+    assert health.refusing
+    health.observe_poll(
+        now=11.0,
+        pending=False,
+        timeout_delta=SerialLinkHealth.TIMEOUT_THRESHOLD,
+        answer_window=2.0,
+        watchdog_interval=0.2,
+    )
+    assert health.no_reply and not health.refusing
 
 
 @pytest.mark.asyncio

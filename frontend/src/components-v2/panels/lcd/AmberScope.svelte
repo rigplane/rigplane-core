@@ -19,6 +19,8 @@
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { projectAgcReadback } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../../semantic/s-meter-stop-text';
   import { isFieldAvailable } from '$lib/state/field-status';
   import { levelFormatsBelowMax } from '../../../semantic/format-level';
   import { RF_FRONT_END_LEVELS } from '../../../semantic/rf-front-end-instruments';
@@ -392,7 +394,7 @@
       <AmberIndStrip zone="global" tokens={globalTokens} />
     </div>
 
-    <div class="lcd-meter-row" style:grid-area="meter">
+    <div class="lcd-meter-row" style:grid-area="meter" title={sMeterStopTitle(sMeterStop(caps, rx))}>
       <AmberSmeter value={finiteValue(rx?.sMeter)} source="S" />
     </div>
 

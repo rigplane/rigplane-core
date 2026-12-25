@@ -27,8 +27,6 @@ export const FACEPLATE_INVARIANT_KEYS = [
   // Power toggle button text (the literal printed state of the button).
   'core.statusbar.power.labelOn',
   'core.statusbar.power.labelOff',
-  // Now-playing "LIVE" marker — protocol/ecosystem glossary token.
-  'core.statusbar.nowPlaying.live',
   // Mobile nav tabs / section chips that ARE the bare control token.
   'core.mobile.nav.tab.vfo',
   'core.mobile.nav.tab.tx',

@@ -64,6 +64,7 @@ from .tx_safety import TxOwner, TxReleaseReason, TxTransition
 from .types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 
 if TYPE_CHECKING:
+    from .types import MeterCalibrationPoint
     from ._state_cache import StateCache
     from .acquisition_scheduler import AcquisitionPriority, EnsureFreshResult
     from .state_acquisition_policy import RadioAcquisitionProfile
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Radio",
     "ReplyObservable",
+    "RefusalObservable",
     "VfoSlotState",
     "AudioCapable",
     "RxAudioCapable",
@@ -107,6 +109,7 @@ __all__ = [
     "AntennaControlCapable",
     "AttenuatorObservationProjectable",
     "AttenuatorStepsCapable",
+    "attenuator_steps",
     "CwControlCapable",
     "VoiceControlCapable",
     "SystemControlCapable",
@@ -139,6 +142,9 @@ __all__ = [
     "ProviderOwnedStateCapable",
     "ProviderAcquisitionProfileCapable",
     "ModeCatalogCapable",
+    "PreampCatalogCapable",
+    "MeterCalibrationCapable",
+    "provider_meter_calibrations",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -337,6 +343,14 @@ class ReplyObservable(Protocol):
     def last_reply_monotonic(self) -> float | None:
         """Latest reply time, or ``None`` until one arrives in this generation."""
         ...
+
+
+@runtime_checkable
+class RefusalObservable(Protocol):
+    """Optional evidence that the radio is refusing every request."""
+
+    @property
+    def radio_refusing(self) -> bool: ...
 
 
 @runtime_checkable
@@ -1564,6 +1578,110 @@ class ModeCatalogCapable(Protocol):
 
 
 @runtime_checkable
+class PreampCatalogCapable(Protocol):
+    """A provider-owned backend names the preamp values its radio accepts.
+
+    MOR-6232. The preamp twin of :class:`ModeCatalogCapable`: a backend
+    that serves with no profile states its own list here, read from the
+    radio itself -- the external rigctld client asks the daemon
+    ``\\dump_state`` once after an explicit connect. The values are the
+    daemon's own units in daemon order, exactly what ``L PREAMP`` accepts
+    back: RigPlane level ``i`` selects ``values[i - 1]``, level 0 is off,
+    and no per-model table sits behind them. The tuple is empty while the
+    backend knows none, and stays while the connection is away.
+    """
+
+    @property
+    def provider_preamp_values(self) -> tuple[int, ...]:
+        """The preamp values the backend accepts, in daemon order."""
+        ...
+
+
+def provider_preamp_values(radio: object) -> tuple[int, ...] | None:
+    """The preamp values a provider-owned backend names for its own radio.
+
+    MOR-6232. The preamp twin of :func:`provider_mode_catalog`: one
+    typed lookup that answers for every radio class. ``None`` -- a radio
+    that states no list, which is every profile-backed backend and every
+    test double -- leaves the web layer serving the profile's catalog.
+    The list is stated through :attr:`PreampCatalogCapable.provider_preamp_values`
+    and held to its contract by ``isinstance``, never by truthiness: an
+    empty tuple is a provider that lists no values and is served as such.
+    """
+    if getattr_static(radio, "provider_preamp_values", None) is None:
+        return None
+    stated: object = cast(PreampCatalogCapable, radio).provider_preamp_values
+    if not isinstance(stated, tuple) or not all(
+        isinstance(value, int) and not isinstance(value, bool) for value in stated
+    ):
+        return None
+    return stated
+
+
+@runtime_checkable
+class MeterCalibrationCapable(Protocol):
+    """A provider-owned backend publishes its meters' scale geometry.
+
+    MOR-6177. The meter twin of :class:`PreampCatalogCapable`: a backend
+    that serves with no profile states its own calibration tables here --
+    the external rigctld client states Hamlib's value-domain geometry
+    (dB re S9 for STRENGTH, a true ratio for SWR), keyed the way the
+    ``meterCalibrations`` document keys them. A level the daemon never
+    listed has no table. The points in each list follow
+    :class:`rigplane.core.types.MeterCalibrationPoint`.
+    """
+
+    @property
+    def provider_meter_calibrations(self) -> dict[str, list[MeterCalibrationPoint]]:
+        """The meter calibration tables the backend publishes."""
+        ...
+
+
+def _is_meter_calibration_list(value: object) -> bool:
+    """Whether ``value`` is a list of calibration points."""
+    if not isinstance(value, list):
+        return False
+    return all(
+        isinstance(point, dict)
+        and isinstance(point.get("raw"), int)
+        and not isinstance(point.get("raw"), bool)
+        and isinstance(point.get("actual"), (int, float))
+        and not isinstance(point.get("actual"), bool)
+        and isinstance(point.get("label"), str)
+        for point in value
+    )
+
+
+def provider_meter_calibrations(
+    radio: object,
+) -> dict[str, list[MeterCalibrationPoint]] | None:
+    """The meter calibrations a provider-owned backend states, or ``None``.
+
+    MOR-6177. The meter twin of :func:`provider_preamp_values`: one
+    typed lookup that answers for every radio class. ``None`` -- a radio
+    that states no tables, which is every profile-backed backend and
+    every test double -- leaves the web layer serving the profile's
+    tables. The tables are stated through
+    :attr:`MeterCalibrationCapable.provider_meter_calibrations` and held
+    to their contract by ``isinstance``, never by truthiness: an empty
+    dict is a provider that publishes no tables and is served as such.
+    """
+    if getattr_static(radio, "provider_meter_calibrations", None) is None:
+        return None
+    stated: object = cast(MeterCalibrationCapable, radio).provider_meter_calibrations
+    if not isinstance(stated, dict) or not all(
+        isinstance(key, str) and _is_meter_calibration_list(value)
+        for key, value in stated.items()
+    ):
+        return None
+    # No ``cast`` on the way out: ``MeterCalibrationPoint`` is imported
+    # under ``TYPE_CHECKING``, and ``cast`` evaluates a subscripted
+    # generic at run time. The isinstance checks above are the contract;
+    # ``provider_preamp_values`` returns its validated value the same way.
+    return stated
+
+
+@runtime_checkable
 class CivCommandCapable(Protocol):
     """Radio exposes low-level CI-V command injection for background pollers."""
 
@@ -2133,6 +2251,23 @@ class AttenuatorStepsCapable(Protocol):
         ...
 
 
+def attenuator_steps(radio: object) -> tuple[int, ...] | None:
+    """The attenuator steps a radio publishes, or ``None``.
+
+    One typed lookup of :class:`AttenuatorStepsCapable` for every radio
+    class. Anything that is not a non-empty sequence of plain ints (a radio
+    that publishes nothing, a test double) is ``None``.
+    """
+    if getattr_static(radio, "attenuator_db_steps", None) is None:
+        return None
+    steps: object = cast(AttenuatorStepsCapable, radio).attenuator_db_steps()
+    if not isinstance(steps, (tuple, list)) or not steps:
+        return None
+    if any(isinstance(step, bool) or not isinstance(step, int) for step in steps):
+        return None
+    return tuple(steps)
+
+
 @runtime_checkable
 class AntennaControlCapable(Protocol):
     """Attenuator, preamp, and antenna selection (ANT1/2, RX ANT)."""
@@ -2460,8 +2595,15 @@ class MemoryCapable(Protocol):
         """Select a memory channel (1-101); with ``group``, a listed one (profile-bounded)."""
         ...
 
-    async def memory_write(self) -> None:
-        """Write the current VFO state to the selected memory channel."""
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
+        """Write the current VFO state to a memory channel.
+
+        Without a channel this stores into the selected slot. With a
+        channel (and a group where the addressing names one) the slot is
+        selected first and the write follows as one operation.
+        """
         ...
 
     async def memory_to_vfo(self, channel: int) -> None:

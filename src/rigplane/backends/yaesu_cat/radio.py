@@ -12,7 +12,8 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Mapping
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
 
@@ -40,6 +41,7 @@ from ...exceptions import (
     CommandNotSupportedError,
     CommandRejectedError,
     ModeReadbackError,
+    VfoNotRestoredError,
 )
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...profiles.control_domain import (
@@ -57,9 +59,11 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.frequency_readback import FrequencyReadback
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
+from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -233,6 +237,25 @@ class TuningStateReading:
     memory_channel_name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _VfoBeforeMemory:
+    """MAIN's VFO settings a return from memory mode puts back.
+
+    Read just before a command enters memory mode, or ``observed`` by the
+    state polls while the radio said it was on the VFO: the memory may be
+    entered at the radio. ``None`` marks a setting that is not known. The
+    return says so for the frequency and mode, and for any setting of an
+    observed VFO; a direct read that failed was refused by the radio.
+    """
+
+    freq: int | None = None
+    mode: str | None = None
+    sql_type: int | None = None
+    tone_index: int | None = None
+    shift: int | None = None
+    observed: bool = False
+
+
 class CatReadParseError(CatParseError):
     """A parse error with the actual CAT command that got the bad reply."""
 
@@ -323,6 +346,9 @@ class YaesuCatRadio:
         self._tuner_provider_generation: Callable[[], int] | None = None
         self._device = device
         self._serial_open_lock = asyncio.Lock()
+        # Set by ``disconnect()``: the poller must not reopen the port
+        # (MOR-6437; the ``RigctldClientRadio`` idiom).
+        self._intentional_disconnect = False
         self._waiting_for_serial_port = False
         self.last_error: str | None = None
         # MOR-4207: the baud the caller passed (``--serial-baud``, a saved
@@ -350,6 +376,8 @@ class YaesuCatRadio:
             reply_heads=frozenset(reply_heads),
             on_link_retired=self._invalidate_usb_tree,
         )
+        #: The wait between the poller's reconnect tries.
+        self.reconnect_pause = ReconnectPause()
         self._state = RadioState()
         # MOR-5759 A2: the memory-tag (MT) read rides the tuning-state poll
         # only when the selected channel changes — this caches the channel
@@ -358,6 +386,13 @@ class YaesuCatRadio:
         # poll).
         self._tuning_tag_channel: str | None = None
         self._tuning_tag_name: str | None = None
+        # MOR-6430: what a return from memory mode puts back on the VFO.
+        self._vfo_before_memory: _VfoBeforeMemory | None = None
+        # Tone and shift reads since the last IF; that named the source: they
+        # are the VFO's only if the IF; before and the one after say VFO.
+        self._read_since_source: dict[str, Any] = {}
+        self._source_was_vfo = False
+        self._switching_source = False
         self._mode_write_evidence = ModeWriteEvidence(self.profile.radio_owned_modes)
         self._audio_bus: AudioBus | None = None
         self._audio_session: AudioSession | None = None
@@ -536,6 +571,7 @@ class YaesuCatRadio:
                 await self._transport.close()
                 return
             self._waiting_for_serial_port = False
+            self._intentional_disconnect = False
             self.last_error = None
         self._connection_identity = RadioIdentity(
             status=RadioIdentityStatus.CHECKING,
@@ -599,6 +635,7 @@ class YaesuCatRadio:
         async with release_managed_tx_before_retirement(
             self, eligible=self._transport.io_available
         ):
+            self._intentional_disconnect = True
             self._waiting_for_serial_port = False
             self.last_error = None
             self._transport.last_valid_frame_monotonic = None
@@ -626,6 +663,9 @@ class YaesuCatRadio:
 
     def _advance_identity_generation(self) -> None:
         self._identity_generation += 1
+        self._vfo_before_memory = None
+        self._read_since_source = {}
+        self._source_was_vfo = False
         self._invalidate_usb_tree()
 
     def _invalidate_usb_tree(self) -> None:
@@ -659,6 +699,17 @@ class YaesuCatRadio:
     def control_connected(self) -> bool:
         return self._transport.connected
 
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+
+    @property
+    def release_link_up(self) -> bool:
+        return self._transport.connected
+
+    async def reopen_release_link(self) -> None:
+        """Have the poller, which owns the reconnect, try now (MOR-6465)."""
+        self._transport.end_reconnect_cooldown()
+        self.reconnect_pause.cut()
+
     @property
     def serial_no_reply(self) -> bool:
         return getattr(self._transport, "no_reply", False) is True
@@ -670,7 +721,12 @@ class YaesuCatRadio:
     @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
-        return self.connected
+        return self.connected and self._transport.responding
+
+    @property
+    def radio_refusing(self) -> bool:
+        """The port is open and the radio refuses every request (MOR-5777)."""
+        return getattr(self._transport, "refusing", False) is True
 
     @property
     def conn_state(self) -> RadioConnectionState | None:
@@ -1829,6 +1885,15 @@ class YaesuCatRadio:
             self._mode_name(result["mode"])
         elif cmd_name in {"get_agc", "get_agc_sub"}:
             int(result["mode"])
+        elif cmd_name == "get_break_in_delay":
+            # MOR-6306: a code the profile's table does not hold is a bad
+            # frame; the error names the command and the frame.
+            try:
+                self._break_in_delay_ms_from_code(int(result["delay"]))
+            except ValueError as exc:
+                raise CatReadParseError(
+                    read_cmd, CatParseError(parser.template, raw + ";", str(exc))
+                ) from exc
         elif cmd_name == "get_id":
             value = result.get("model")
             if isinstance(value, str):
@@ -1959,6 +2024,34 @@ class YaesuCatRadio:
             "vfo": vfo,
         }
 
+    def _observe_vfo(self, status: Mapping[str, Any]) -> None:
+        """Keep what the VFO holds, for a memory entered at the radio (MOR-6430).
+
+        One ``IF;`` answer carries the source with the frequency and mode, so
+        they are never a channel's. Tone and shift come from the polls' own
+        reads and count only between two answers that both say VFO: after a
+        press on the radio the polls read the channel before ``IF;`` says so.
+        """
+        if self._restores_vfo_itself() or self._switching_source:
+            return
+        code = str(status["vfo"])
+        read, self._read_since_source = self._read_since_source, {}
+        was_vfo, self._source_was_vfo = self._source_was_vfo, code == "0"
+        if code == "1":
+            return
+        if code != "0":
+            # Neither VFO nor memory (split): what was seen before is outdated.
+            self._vfo_before_memory = None
+            return
+        known = (self._vfo_before_memory if was_vfo else None) or _VfoBeforeMemory()
+        self._vfo_before_memory = replace(
+            known,
+            **(read if was_vfo else {}),
+            freq=int(status["freq"]),
+            mode=self._code_to_mode.get(str(status["mode"])),
+            observed=True,
+        )
+
     async def read_tuning_state(self) -> TuningStateReading:
         """Read the VFO/memory tuning state without mutating legacy state.
 
@@ -1972,7 +2065,10 @@ class YaesuCatRadio:
         A P7 code with no known VFO/memory meaning yields
         ``tuning_source=None`` — unknown, never guessed.
         """
+        identity = self._identity_generation
         status = await self._query("get_if_status")
+        if identity == self._identity_generation:
+            self._observe_vfo(status)
         code = str(status["vfo"])
         if code == "0":
             self._tuning_tag_channel = None
@@ -3003,7 +3099,9 @@ class YaesuCatRadio:
         ``self._state`` mirror, which the observation adapter does not
         write and which can therefore be stale (the MOR-507 rule for the
         filter-width mode). The one resolver serves the poll, ``get`` and
-        ``set``; a caller never chooses the group.
+        ``set``; a caller never chooses the group. The caller holds
+        ``_mode_lock`` across this read and its own ``PA`` exchange, so a
+        retune from another client cannot land between them (MOR-6284).
 
         Raises:
             CommandError: No declared group covers the tuned frequency.
@@ -3032,8 +3130,9 @@ class YaesuCatRadio:
         if not self.profile.pre_band_groups:
             result = await self._query("get_preamp")
             return int(result["value"])
-        band_group = await self._preamp_band_group(receiver)
-        result = await self._query("get_preamp", band=band_group.group)
+        async with self._mode_lock:
+            band_group = await self._preamp_band_group(receiver)
+            result = await self._query("get_preamp", band=band_group.group)
         if result["band"] != str(band_group.group):
             raise CatReplyValidationError(
                 "preamp band group mismatch: requested "
@@ -3074,8 +3173,10 @@ class YaesuCatRadio:
                 f"Preamp level must be one of {sorted(pre_values)} for "
                 f"{self._config.model!r}, got {level}"
             )
-        band = 0
-        if self.profile.pre_band_groups:
+        if not self.profile.pre_band_groups:
+            await self._write("set_preamp", band="0", value=str(level))
+            return
+        async with self._mode_lock:
             band_group = await self._preamp_band_group(receiver)
             if level not in band_group.values:
                 raise CommandError(
@@ -3084,8 +3185,9 @@ class YaesuCatRadio:
                     f"{band_group.group} ({band_group.min_hz}-"
                     f"{band_group.max_hz} Hz), got {level}"
                 )
-            band = band_group.group
-        await self._write("set_preamp", band=str(band), value=str(level))
+            await self._write(
+                "set_preamp", band=str(band_group.group), value=str(level)
+            )
 
     # -- D3: DSP (NB/NR/Notch) ----------------------------------------------
 
@@ -3175,9 +3277,8 @@ class YaesuCatRadio:
         Returns:
             Tuple of (enabled: bool, freq_index: int).
         """
-        state_result = await self._query("get_manual_notch")
-        freq_result = await self._query("get_manual_notch_freq")
-        return bool(state_result["state"]), freq_result["freq"]
+        enabled = await self.read_manual_notch(receiver)
+        return enabled, await self.read_manual_notch_freq(receiver)
 
     async def set_manual_notch(self, state: bool, receiver: int = 0) -> None:
         """Set manual notch ON/OFF."""
@@ -4107,17 +4208,63 @@ class YaesuCatRadio:
 
     # -- D8: Clarifier (RIT/XIT) --------------------------------------------
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
-        """Read clarifier state (CF000) without mutating legacy state.
+    # A profile whose CF templates carry ``{receiver}`` has a clarifier per
+    # side; RIT/XIT then mean the SELECTED side's (MOR-6307). Without the
+    # placeholder the radio has one shared clarifier.
+
+    async def _clarifier_receiver(self, receiver: int | None) -> int | None:
+        """The side a clarifier exchange addresses; ``None`` = one shared one.
+
+        ``receiver=None`` means the selected side, read fresh from the radio
+        (``VS``): the operator also changes it at the front panel, and the
+        legacy ``self._state`` mirror does not follow that. An unanswered
+        selection read raises, so no side is guessed.
+        """
+        spec = self._config.commands.get("get_clarifier")
+        if not isinstance(spec, CatCommandSpec) or "{receiver}" not in (
+            spec.read or ""
+        ):
+            return None
+        if receiver is None:
+            receiver = await self.read_vfo_select()
+        return self._validate_receiver(receiver)
+
+    async def _query_clarifier(
+        self, command: str, receiver: int | None
+    ) -> dict[str, Any]:
+        side = await self._clarifier_receiver(receiver)
+        if side is None:
+            return await self._query(command)
+        result = await self._query(command, receiver=side)
+        if result["receiver"] != side:
+            raise CatReplyValidationError(
+                f"clarifier receiver mismatch: requested {side}, "
+                f"received {result['receiver']}"
+            )
+        return result
+
+    async def _write_clarifier(
+        self, command: str, receiver: int | None, **params: Any
+    ) -> None:
+        side = await self._clarifier_receiver(receiver)
+        if side is not None:
+            params["receiver"] = side
+        await self._write(command, **params)
+
+    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
+        """Read clarifier state (CF P3=0) without mutating legacy state.
+
+        ``receiver=None`` reads the selected side (see
+        :meth:`_clarifier_receiver`).
 
         Returns:
             Tuple of (rx_clar: bool, tx_clar: bool).
         """
-        result = await self._query("get_clarifier")
+        result = await self._query_clarifier("get_clarifier", receiver)
         return result["rx"] == "1", result["tx"] == "1"
 
-    async def get_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
-        """Get clarifier state (CF000).
+    async def get_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
+        """Get clarifier state (CF P3=0).
 
         Returns:
             Tuple of (rx_clar: bool, tx_clar: bool).
@@ -4125,38 +4272,44 @@ class YaesuCatRadio:
         return await self.read_clarifier(receiver)
 
     async def set_clarifier(
-        self, rx_clar: bool, tx_clar: bool, receiver: int = 0
+        self, rx_clar: bool, tx_clar: bool, receiver: int | None = None
     ) -> None:
-        """Set clarifier RX/TX state (CF000)."""
-        await self._write(
+        """Set clarifier RX/TX state (CF P3=0)."""
+        await self._write_clarifier(
             "set_clarifier",
+            receiver,
             rx="1" if rx_clar else "0",
             tx="1" if tx_clar else "0",
             pad=0,
         )
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int:
-        """Read clarifier offset frequency in Hz (signed, CF001).
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int:
+        """Read clarifier offset frequency in Hz (signed, CF P3=1).
 
         Pure CAT read: returns the signed offset without mutating legacy state.
         """
-        result = await self._query("get_clarifier_freq")
+        result = await self._query_clarifier("get_clarifier_freq", receiver)
         offset: int = result["offset"]
         return -offset if result["sign"] == "-" else offset
 
-    async def get_clarifier_freq(self, receiver: int = 0) -> int:
-        """Get clarifier offset frequency in Hz (signed, CF001)."""
+    async def get_clarifier_freq(self, receiver: int | None = None) -> int:
+        """Get clarifier offset frequency in Hz (signed, CF P3=1)."""
         return await self.read_clarifier_freq(receiver)
 
-    async def set_clarifier_freq(self, offset: int, receiver: int = 0) -> None:
-        """Set clarifier offset frequency in Hz (signed, CF001)."""
+    async def set_clarifier_freq(
+        self, offset: int, receiver: int | None = None
+    ) -> None:
+        """Set clarifier offset frequency in Hz (signed, CF P3=1)."""
         sign = "+" if offset >= 0 else "-"
-        await self._write("set_clarifier_freq", sign=sign, offset=abs(offset))
+        await self._write_clarifier(
+            "set_clarifier_freq", receiver, sign=sign, offset=abs(offset)
+        )
 
     # -- Canonical RIT/XIT surface (RitXitCapable) --------------------------
     # Cross-vendor names that delegate to the *_clarifier* CAT helpers.
-    # set_rit_status / set_rit_tx_status do read-modify-write on CF000 so a
-    # single-bit setter does not clobber the other bit (P1-02 fix).
+    # set_rit_status / set_rit_tx_status do read-modify-write on CF P3=0 so a
+    # single-bit setter does not clobber the other bit (P1-02 fix); the side
+    # is resolved once, so the read and the write address the same one.
 
     async def get_rit_frequency(self) -> int:
         """Get RIT frequency offset in Hz (signed)."""
@@ -4173,8 +4326,9 @@ class YaesuCatRadio:
 
     async def set_rit_status(self, on: bool) -> None:
         """Set RIT (RX clarifier) on/off — preserves XIT bit (read-modify-write)."""
-        _rx_clar, tx_clar = await self.get_clarifier()
-        await self.set_clarifier(rx_clar=on, tx_clar=tx_clar)
+        side = await self._clarifier_receiver(None)
+        _rx_clar, tx_clar = await self.get_clarifier(side)
+        await self.set_clarifier(rx_clar=on, tx_clar=tx_clar, receiver=side)
 
     async def get_rit_tx_status(self) -> bool:
         """Get RIT TX / XIT (TX clarifier) on/off status."""
@@ -4183,8 +4337,9 @@ class YaesuCatRadio:
 
     async def set_rit_tx_status(self, on: bool) -> None:
         """Set RIT TX / XIT on/off — preserves RIT bit (read-modify-write)."""
-        rx_clar, _tx_clar = await self.get_clarifier()
-        await self.set_clarifier(rx_clar=rx_clar, tx_clar=on)
+        side = await self._clarifier_receiver(None)
+        rx_clar, _tx_clar = await self.get_clarifier(side)
+        await self.set_clarifier(rx_clar=rx_clar, tx_clar=on, receiver=side)
 
     # -- D9: Tone/TSQL ------------------------------------------------------
 
@@ -4204,6 +4359,8 @@ class YaesuCatRadio:
                 "sql type receiver mismatch: "
                 f"requested {receiver}, received {result['receiver']}"
             )
+        if receiver == 0:
+            self._read_since_source["sql_type"] = int(result["type"])
         return int(result["type"])
 
     async def get_sql_type(self, receiver: int = 0) -> int:
@@ -4231,6 +4388,8 @@ class YaesuCatRadio:
                 "ctcss tone receiver mismatch: "
                 f"requested {receiver}, received {result['receiver']}"
             )
+        if receiver == 0:
+            self._read_since_source["tone_index"] = int(result["code"])
         return int(result["code"])
 
     async def get_tone_freq(self, receiver: int = 0) -> int:
@@ -4432,11 +4591,14 @@ class YaesuCatRadio:
                 f"requested {receiver}, received {result['receiver']}"
             )
         try:
-            return int(RepeaterShiftDirection(int(result["shift"])))
+            shift = int(RepeaterShiftDirection(int(result["shift"])))
         except (TypeError, ValueError) as exc:
             raise CatReplyValidationError(
                 f"invalid repeater shift direction in answer: {result['shift']!r}"
             ) from exc
+        if receiver == 0:
+            self._read_since_source["shift"] = shift
+        return shift
 
     async def get_repeater_shift(self, receiver: int = 0) -> RepeaterShiftDirection:
         """Get one receiver's repeater shift direction (OS command)."""
@@ -4560,7 +4722,8 @@ class YaesuCatRadio:
         async def write(is_current: Callable[[], bool]) -> None:
             await self._write("set_tuner", is_current=is_current, **params)
 
-        await self._local_tx_work.run(write)
+        # The internal tuner's ON keys nothing; any other type or state may.
+        await self._local_tx_work.run(write, keys_radio=(typ, state) != (0, 1))
 
     # -- Contour / S-DX (CO) -----------------------------------------------
 
@@ -4835,7 +4998,8 @@ class YaesuCatRadio:
         if value == 0 or self._local_tx_work is None:
             await write(lambda: True)
         else:
-            await self._local_tx_work.run(write)
+            # Only tune transmits; ON stays under the fence but keys nothing.
+            await self._local_tx_work.run(write, keys_radio=value != 1)
 
     async def send_cw_text(self, text: str) -> None:
         """Send CW text by writing a keyer memory and playing it (MOR-3678).
@@ -5272,7 +5436,179 @@ class YaesuCatRadio:
         async with memory_slot_operation(self):
             await self._select_tuning_source(source)
 
+    def _restores_vfo_itself(self) -> bool:
+        memory = self.profile.memory
+        return memory is None or memory.return_restores_vfo
+
+    async def _read_vfo_before_memory(self) -> _VfoBeforeMemory | None:
+        """Read what a later return must put back (MOR-6430).
+
+        A radio already in memory mode keeps what was read when it entered:
+        its VFO is not what it reports now.
+        """
+        if self._restores_vfo_itself():
+            return None
+        # A failed read here must not cost the operator the recall itself.
+        try:
+            if str((await self._query("get_if_status"))["vfo"]) != "0":
+                return self._vfo_before_memory
+            return await self._read_tuning_settings()
+        except (CatTransportError, CatParseError) as exc:
+            logger.warning(
+                "%s: the VFO could not be read before a memory recall: %s",
+                self.model,
+                exc,
+            )
+            return self._vfo_before_memory or _VfoBeforeMemory()
+
+    async def _read_tuning_settings(self) -> _VfoBeforeMemory:
+        """MAIN's frequency, mode, shift and tones as the radio reports them now."""
+
+        async def optional(read: Callable[[], Awaitable[int]]) -> int | None:
+            try:
+                return await read()
+            except (CommandError, CatTransportError, CatParseError):
+                return None
+
+        freq = await self.read_freq()
+        mode, _ = await self.read_mode(require_assigned=True)
+        return _VfoBeforeMemory(
+            freq=freq,
+            mode=mode,
+            sql_type=await optional(self.read_sql_type),
+            tone_index=await optional(self.read_ctcss_tone_index),
+            shift=await optional(self.read_repeater_shift),
+        )
+
+    async def _restore_vfo_before_memory(self, saved: _VfoBeforeMemory) -> None:
+        """Put the VFO back after a return that kept the memory's settings.
+
+        Every setting is attempted. Shift, tone and tone squelch are written
+        only where they differ, so a radio that refuses them in the current
+        mode is not asked without need.
+        """
+
+        async def write_if_changed(
+            read: Callable[[], Awaitable[int]],
+            write: Callable[[int], Awaitable[None]],
+            wanted: int,
+        ) -> None:
+            if await read() != wanted:
+                await write(wanted)
+
+        async def write_tone(index: int) -> None:
+            await self._write("set_ctcss_tone", receiver=0, code=index)
+
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        failed: list[str] = []
+        if saved.freq is None:
+            failed.append("frequency")
+        else:
+            steps.append(("frequency", partial(self.set_freq, saved.freq)))
+        if saved.mode is None:
+            failed.append("mode")
+        else:
+            steps.append(("mode", partial(self.set_mode, saved.mode)))
+        for label, read, write, wanted in (
+            (
+                "repeater shift",
+                self.read_repeater_shift,
+                self.set_repeater_shift,
+                saved.shift,
+            ),
+            ("tone", self.read_ctcss_tone_index, write_tone, saved.tone_index),
+            ("tone squelch", self.read_sql_type, self.set_sql_type, saved.sql_type),
+        ):
+            if wanted is not None:
+                steps.append((label, partial(write_if_changed, read, write, wanted)))
+            elif saved.observed:
+                failed.append(label)
+        for label, step in steps:
+            try:
+                await step()
+            except (CommandError, CatTransportError, CatParseError) as exc:
+                logger.warning(
+                    "%s: %s not restored on return to VFO: %s", self.model, label, exc
+                )
+                failed.append(label)
+        if failed:
+            raise VfoNotRestoredError(
+                "The radio is back on the VFO, but these settings were not "
+                f"restored: {', '.join(failed)}"
+            )
+
+    async def _read_channel_being_left(self) -> _VfoBeforeMemory | None:
+        """The settings of the memory a return is about to leave.
+
+        Read only when no VFO is known to put back: the radio was in memory
+        mode before this connection. ``None`` when it is not in memory mode;
+        empty when it could not be read.
+        """
+        try:
+            if str((await self._query("get_if_status"))["vfo"]) != "1":
+                return None
+            return await self._read_tuning_settings()
+        except (CommandError, CatTransportError, CatParseError):
+            return _VfoBeforeMemory()
+
+    async def _report_a_kept_channel(self, channel: _VfoBeforeMemory) -> None:
+        """Say so when the VFO still carries the settings of the memory it left."""
+        try:
+            vfo = await self._read_tuning_settings()
+        except (CommandError, CatTransportError, CatParseError):
+            vfo = _VfoBeforeMemory()
+        pairs = zip(astuple(channel), astuple(vfo), strict=True)
+        if all(old is None or new is None or old == new for old, new in pairs):
+            raise VfoNotRestoredError(
+                "The radio is back on the VFO with the memory channel's "
+                "settings: its earlier settings are not known"
+            )
+
     async def _select_tuning_source(
+        self, source: TuningSource, *, chan: str | None = None
+    ) -> None:
+        # A poll during the switch sees a VFO that still has the channel's
+        # settings; it must not pass for the operator's.
+        self._switching_source = True
+        try:
+            await self._change_tuning_source(source, chan=chan)
+        finally:
+            self._switching_source = False
+            self._read_since_source = {}
+            self._source_was_vfo = False
+
+    async def _change_tuning_source(
+        self, source: TuningSource, *, chan: str | None = None
+    ) -> None:
+        if source is TuningSource.MEMORY:
+            saved = await self._read_vfo_before_memory()
+            identity = self._identity_generation
+            try:
+                await self._switch_tuning_source(source, chan=chan)
+            finally:
+                # Also when only the confirmation was lost: the radio may be
+                # in the memory already.
+                if identity == self._identity_generation:
+                    self._vfo_before_memory = saved
+            return
+        restore = self._vfo_before_memory
+        left: _VfoBeforeMemory | None = None
+        if restore is None and not self._restores_vfo_itself():
+            left = await self._read_channel_being_left()
+        if (
+            restore is not None
+            and str((await self._query("get_if_status"))["vfo"]) != "1"
+        ):
+            # The memory was left at the radio: its VFO is the operator's.
+            restore = None
+        await self._switch_tuning_source(source)
+        self._vfo_before_memory = None
+        if restore is not None:
+            await self._restore_vfo_before_memory(restore)
+        elif left is not None:
+            await self._report_a_kept_channel(left)
+
+    async def _switch_tuning_source(
         self, source: TuningSource, *, chan: str | None = None
     ) -> None:
         command = (
@@ -5336,7 +5672,9 @@ class YaesuCatRadio:
             # selects the channel AND enters memory mode; MOR-5759).
             await self._select_tuning_source(TuningSource.MEMORY, chan=f"{channel:05d}")
 
-    async def memory_write(self) -> None:
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
         raise NotImplementedError("Memory write not supported on this radio")
 
     async def memory_to_vfo(self, channel: int) -> None:

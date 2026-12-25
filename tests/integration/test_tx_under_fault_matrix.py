@@ -83,7 +83,7 @@ from rigplane.web.web_startup import (  # noqa: E402
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
-from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio  # noqa: E402
 from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
@@ -202,6 +202,8 @@ class _WsKeyClient:
         self._path = path
         self._writer: Any = None
         self._reader: Any = None
+        self._frames: asyncio.Queue[Any] | None = None
+        self._drain: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
         if self.controller_key is None:
@@ -229,10 +231,32 @@ class _WsKeyClient:
             assert response.startswith(b"HTTP/1.1 101 "), response[:200]
         if self._path.startswith("/api/v1/ws"):
             await _ws_skip_handshake(self._reader)
+            # The server drops a client whose socket stays full for 3 s, and a
+            # test waits on the radio longer than that: keep reading, as a
+            # browser does.
+            self._frames = asyncio.Queue()
+            self._drain = asyncio.ensure_future(self._keep_reading(self._frames))
+
+    async def _keep_reading(self, frames: asyncio.Queue[Any]) -> None:
+        try:
+            while True:
+                # No timer: a test that swaps the loop's clock would fire one
+                # armed inside its window as soon as it swaps the clock back.
+                frames.put_nowait(await _ws_recv_frame(self._reader, timeout=None))
+        except Exception as exc:  # handed to the next read of the test
+            frames.put_nowait(exc)
+
+    async def _next_frame(self) -> tuple[int, bytes]:
+        if self._frames is None:
+            return await _ws_recv_frame(self._reader, timeout=10.0)
+        frame = await asyncio.wait_for(self._frames.get(), timeout=10.0)
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
 
     async def _until(self, matches: Any) -> dict[str, Any]:
         while True:
-            opcode, payload = await _ws_recv_frame(self._reader, timeout=10.0)
+            opcode, payload = await self._next_frame()
             if opcode != 0x1:
                 continue  # RX audio frames on the audio channel
             message = json.loads(payload)
@@ -281,11 +305,15 @@ class _WsKeyClient:
         await self._writer.drain()
 
     def kill(self) -> None:
+        if self._drain is not None:
+            self._drain.cancel()
         if self._writer is not None:
             self._writer.close()
 
     async def close(self) -> None:
         self.kill()
+        if self._drain is not None:
+            await asyncio.gather(self._drain, return_exceptions=True)
 
 
 class _RigctldKeyClient:
@@ -723,6 +751,66 @@ async def test_tx_under_fault_matrix(
 
 
 # ---------------------------------------------------------------------------
+# MOR-6378: a cut link resumes the held session — the owed OFF comes first
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+async def test_a_cut_link_sends_the_owed_off_first_and_nothing_keys(
+    tmp_path: Path,
+) -> None:
+    """Keyed when the link is cut, and the radio stays keyed meanwhile.
+
+    A key pressed during the hold is refused and is not replayed later. When
+    the link returns, recovery resumes the same session without a login and
+    the first PTT write on it is the owed OFF.
+    """
+    stack = await _stand_up_stack(
+        tmp_path,
+        loss="hold",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+    )
+    sim, radio = stack.sim, stack.radio
+    # Production idle watchdog: the data watchdog finds the cut first.
+    radio._watchdog_timeout = 30.0
+    client = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+    try:
+        await client.connect()
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        assert await client.key(), "the lane refused the key"
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        logins, writes = sim.login_count, len(sim.ptt_set_writes)
+
+        sim.fault_plan = FaultPlan(
+            control_to_client=FaultRule(drop_probability=1.0),
+            control_from_client=FaultRule(drop_probability=1.0),
+            civ_to_client=FaultRule(drop_probability=1.0),
+            civ_from_client=FaultRule(drop_probability=1.0),
+        )
+        await await_until(
+            radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        assert not await client.key(), "a key was accepted on a dead link"
+        assert sim.ptt_on and len(sim.ptt_set_writes) == writes
+
+        sim.fault_plan = None
+        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), f"PTT writes after the return: {after}"
+        assert not sim.ptt_on
+        assert sim.login_count == logins
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
 # MOR-2855: the published managed TX document during a silent session loss
 # ---------------------------------------------------------------------------
 
@@ -1073,6 +1161,7 @@ async def _wait_rf(web: WebServer, expected: RfState, deadline_s: float) -> None
 async def _wait_released(
     composition: ManagedTxComposition,
     detail: Callable[[], str] | None = None,
+    grace_s: float = _RELEASE_DEBT_GRACE_S,
 ) -> None:
     """Wait until Core holds and owes no TX (see _RELEASE_DEBT_GRACE_S).
 
@@ -1080,7 +1169,7 @@ async def _wait_released(
     (MOR-5596): the simulator's PTT state, the OFF writes that reached
     the wire, the readback seen and the clients still attached.
     """
-    end = time.monotonic() + _RELEASE_DEBT_GRACE_S
+    end = time.monotonic() + grace_s
     while True:
         state = (await composition.authority.snapshot()).state
         if state.intent.kind is ManagedTxIntentKind.RX and not state.release_required:

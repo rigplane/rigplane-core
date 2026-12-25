@@ -1,5 +1,5 @@
 // MOR-5710 producer replay:
-// tests/web/test_state_wire_goldens.py::test_ftx1_att_http_replay_publishes_reason_and_recovery
+// tests/web/test_state_wire_goldens.py::test_profile_http_replay_publishes_reason_and_recovery
 // validates attAboveLimit/attRecovered against the real WebServer HTTP handler
 // with the shipped FTX-1 profile and fake CAT radio. The replies below pass
 // through the real ws-client, stores, adapter and rendered ATT instrument.
@@ -897,7 +897,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
 
   /**
    * MOR-5710 (reasons): a field greyed by an `available_when` PROFILE
-   * condition (FTX-1 ATT above 60 MHz) shows the profile-supplied message
+   * condition (FTX-1 ATT above 75 MHz) shows the profile-supplied message
    * in the same visible note a coded reason uses — no coded
    * `DisabledReason` involved.
    */
@@ -935,7 +935,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
         return toRadioViewModel(state, caps)!;
       };
       const r = renderFinite(replay(attAboveLimit));
-      expect(getRadioState()?.main.freqHz).toBe(432_000_000);
+      expect(getRadioState()?.main.freqHz).toBe(76_000_000);
       const choices = () => r.el('attenuator')!.querySelectorAll<HTMLButtonElement>('button');
       expect(choices().length).toBeGreaterThan(0);
       expect([...choices()].every(button => button.disabled)).toBe(true);
@@ -946,7 +946,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
 
       r.props.view = replay(attRecovered);
       flushSync();
-      expect(getRadioState()?.main.freqHz).toBe(14_074_000);
+      expect(getRadioState()?.main.freqHz).toBe(70_000_000);
       expect(choices().length).toBeGreaterThan(0);
       expect([...choices()].every(button => !button.disabled)).toBe(true);
       expect(r.el('attenuator-mutex-reason')).toBeNull();

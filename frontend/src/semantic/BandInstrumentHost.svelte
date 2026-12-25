@@ -16,7 +16,7 @@
   import BandFrequencyEntry from './BandFrequencyEntry.svelte';
   import {
     defaultPermitLabel, defaultPermitPrefix, defaultPermitStatus,
-    interpretFrequencyEntry, mhz, PERMIT_STATUS_TEXTS,
+    formatTuneRanges, interpretFrequencyEntry, mhz, PERMIT_STATUS_TEXTS,
     type BandInstrumentHandles,
   } from './band-instruments';
   import type { RadioViewModel } from './radio-view-model';
@@ -53,9 +53,13 @@
   let entryAuthorityAvailable = $derived(entryRendererContext !== null);
   let entryText = $state('');
   let bandWasPresent = $state<boolean | undefined>(undefined);
+  // MOR-6382: the draft is validated against the declared range PAIRS, not
+  // just the outer envelope — a value in a gap between ranges parses to
+  // nothing, so the entry shows it as rejected (kept, with the range text)
+  // instead of clearing it on a commit that would send nothing.
   let interpretedHz = $derived(
     boundsKnown && band?.tuneMinHz != null && band?.tuneMaxHz != null
-      ? interpretFrequencyEntry(entryText, band.tuneMinHz, band.tuneMaxHz) : null,
+      ? interpretFrequencyEntry(entryText, band.tuneMinHz, band.tuneMaxHz, band.tuneRanges) : null,
   );
   let entryReady = $derived(
     entryAuthorityAvailable && frequencyEntryEnabled && receiverKnown && boundsKnown && interpretedHz !== null,
@@ -66,11 +70,20 @@
         : interpretedHz === null ? 'rejected' as const : 'accepted' as const,
   );
   let entryHint = $derived(entryReady && interpretedHz !== null ? `→ ${mhz(interpretedHz)}` : '');
+  // MOR-6382: the text names each declared pair, so a gap between ranges is
+  // never presented as tunable. One pair renders exactly like the old
+  // envelope text.
   let entryRangeText = $derived(boundsKnown && band?.tuneMinHz != null && band?.tuneMaxHz != null
-    ? `${mhz(band.tuneMinHz)} … ${mhz(band.tuneMaxHz)}` : '');
+    ? formatTuneRanges(band.tuneRanges) : '');
   let entryUnavailableReason = $derived(frequencyEntryUnavailableReason ?? (!boundsKnown
     ? t('core.band.entry.reason.boundsUnknown')
     : !receiverKnown ? t('core.band.entry.reason.receiverUnconfirmed') : undefined));
+  // MOR-6382: a rejected draft stays in the field (only a commit or Cancel
+  // clears it), so the reason it parses to nothing renders next to it —
+  // a grey Set never stands unexplained. 'rejected' implies known bounds,
+  // so the range text it names is never empty here.
+  let entryRejectedReason = $derived(entryValidation === 'rejected'
+    ? t('core.band.entry.reason.rejected', { range: entryRangeText }) : undefined);
 
   $effect(() => {
     const present = band !== undefined;
@@ -134,6 +147,7 @@
       submitAvailable: entryReady,
       hint: entryHint, rangeText: entryRangeText,
       ...(entryUnavailableReason === undefined ? {} : { unavailableReason: entryUnavailableReason }),
+      ...(entryRejectedReason === undefined ? {} : { rejectedReason: entryRejectedReason }),
     },
     setDraft: (raw) => { if (entryIsAvailable()) entryText = raw; },
     submit: commitFrequency,
@@ -155,8 +169,15 @@
   function commitFrequency(): void {
     const currentBand = view?.band;
     if (!entryIsAvailable() || currentBand?.tuneMinHz == null || currentBand.tuneMaxHz == null) return;
-    const currentHz = interpretFrequencyEntry(entryText, currentBand.tuneMinHz, currentBand.tuneMaxHz);
-    if (currentHz !== null) onEnterFrequency?.(currentHz);
+    const currentHz = interpretFrequencyEntry(entryText, currentBand.tuneMinHz, currentBand.tuneMaxHz, currentBand.tuneRanges);
+    if (currentHz === null) return;
+    onEnterFrequency?.(currentHz);
+    // MOR-6382: a committed draft clears like Cancel, so the next open
+    // starts empty instead of appending to the old number — and the draft
+    // only reaches this line when a command is actually sent. A draft that
+    // parses to nothing (out of envelope, or in a gap between ranges) is
+    // kept — now with its reason — so it can be corrected.
+    entryText = '';
   }
 
   function cancelEntry(): void {

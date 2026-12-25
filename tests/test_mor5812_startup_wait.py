@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 
 from rigplane.audio.session import AudioSession
+from rigplane.core.serial_health import SerialLinkHealth
 from rigplane.radio_state import RadioState
 from rigplane.rigctld import server as rigctld_module
 from rigplane.rigctld.contract import RigctldConfig
@@ -23,6 +24,7 @@ from rigplane.web import web_startup
 
 class _StartupRadio(SimpleNamespace):
     radio_ready = radio_module.IcomRadio.radio_ready
+    _civ_link_ready = radio_module.IcomRadio._civ_link_ready
 
     @property
     def _last_civ_data_received(self) -> float:
@@ -36,12 +38,15 @@ def startup_case(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     clock = VirtualClock(100.0)
     clock.scope_to(monkeypatch, startup_checks)
     clock.scope_to(monkeypatch, radio_module)
+    reply_health = SerialLinkHealth()
+    reply_health.record_reply(clock())
     radio = _StartupRadio(
         connected=True,
         control_connected=True,
         capabilities=frozenset(),
         _civ_recovering=False,
         _civ_stream_ready=True,
+        _civ_runtime=SimpleNamespace(reply_health=reply_health),
         _civ_transport=None,
         clock=clock,
         receive_at=None,

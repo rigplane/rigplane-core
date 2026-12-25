@@ -1,0 +1,91 @@
+/**
+ * RigPlane shared window elements — single source of colours and sizes.
+ *
+ * MOR-6208. Every colour and size the window components
+ * (frontend/src/components-v2/ui/) use lives here as a `--ui-*` custom
+ * property. `:root` is the dark theme; each light theme overrides the
+ * colours only. The special lcd-blue/lcd-warm themes are dark-backed, so
+ * they take the dark values (no override block). Touch sizes follow the
+ * pointer, not the theme.
+ *
+ * Values: MOR-6181 shared-elements spec v2 (teal palette), from the
+ * approved memory look.
+ */
+:root {
+  color-scheme: dark;
+
+  /* ── Colours: surfaces ─────────────────────────────── */
+  --ui-surface: #222833;
+  --ui-surface-soft: #262c38;
+  --ui-field: #1d222b;
+  --ui-button: #363f4f;
+  --ui-hover: #2e3644;
+
+  /* ── Colours: lines ────────────────────────────────── */
+  --ui-line: #3b4454;
+  --ui-line-thin: #313948;
+  --ui-edge: #667285;
+
+  /* ── Colours: text and accents ─────────────────────── */
+  --ui-text: #eef3f6;
+  --ui-text-soft: #b6c1ca;
+  --ui-accent: #88c0d0;
+  --ui-solid: #88c0d0;
+  --ui-on-solid: #10212a;
+  --ui-selected: #2f4650;
+  --ui-danger: #ffaaa1;
+
+  /* ── Colours: elevation ────────────────────────────── */
+  --ui-shadow: 0 12px 34px #0003;
+  --ui-backdrop: #0005;
+
+  /* ── Sizes: desktop ────────────────────────────────── */
+  --ui-control-height: 36px;
+  --ui-field-height: 36px;
+  --ui-icon-button: 36px;
+  --ui-radius: 7px;
+  --ui-radius-window: 13px;
+  --ui-gap: 10px;
+  --ui-gap-section: 14px;
+  --ui-pad: 20px;
+}
+
+/* Light themes take the same light values (one block, all five names);
+   sizes are inherited from :root. Split per theme if they ever differ. */
+:root[data-theme="solarized-light"],
+:root[data-theme="catppuccin-latte"],
+:root[data-theme="nord-light"],
+:root[data-theme="gruvbox-light"],
+:root[data-theme="github-light"] {
+  color-scheme: light;
+  --ui-surface: #fbfcfd;
+  --ui-surface-soft: #f3f6f8;
+  --ui-field: #fff;
+  --ui-button: #fff;
+  --ui-hover: #eaf1f2;
+  --ui-line: #d7dee5;
+  --ui-line-thin: #e4e9ee;
+  --ui-edge: #7d8996;
+  --ui-text: #151b22;
+  --ui-text-soft: #53606c;
+  --ui-accent: #0f6f62;
+  --ui-solid: #0f7a6c;
+  --ui-on-solid: #fff;
+  --ui-selected: #dff4f0;
+  --ui-danger: #a12018;
+  --ui-shadow: 0 10px 32px #17171712;
+  --ui-backdrop: #0005;
+}
+
+/* A chosen menu item carries no left bar or bracket: chosen is --ui-selected
+   fill + --ui-accent text. The live-channel bar in the channel table stays. */
+
+/* Phone / touch: bigger hit areas, tighter sides. */
+@media (hover: none), (pointer: coarse) {
+  :root {
+    --ui-control-height: 44px;
+    --ui-field-height: 44px;
+    --ui-pad: 12px;
+    --ui-radius-window: 12px;
+  }
+}

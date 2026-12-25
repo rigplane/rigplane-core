@@ -642,6 +642,18 @@ modes = [0, 1, 2, 3, 4]
         with pytest.raises(RigLoadError, match=error):
             load_rig(p)
 
+    def test_agc_s_meter_stops_mode_is_declared_per_radio(self, tmp_path):
+        agc = '\n[agc]\nmodes = [0, 1]\nlabels = { "0" = "OFF", "1" = "FAST" }\n'
+        rig = load_rig(_write_toml(tmp_path, _MINIMAL_TOML + agc))
+        assert rig.to_profile().agc_s_meter_stops_mode is None
+        declared = _MINIMAL_TOML + agc + "s_meter_stops_mode = 0\n"
+        rig = load_rig(_write_toml(tmp_path, declared))
+        assert rig.to_profile().agc_s_meter_stops_mode == 0
+        for bad in ("2", "false", '"0"'):
+            broken = _MINIMAL_TOML + agc + f"s_meter_stops_mode = {bad}\n"
+            with pytest.raises(RigLoadError, match="s_meter_stops_mode"):
+                load_rig(_write_toml(tmp_path, broken))
+
     def test_agc_auto_speed_labels_reject_settable_non_auto_code(self, tmp_path):
         p = _write_toml(
             tmp_path,
@@ -1954,7 +1966,7 @@ choices = [
     # exact validated form (the legacy raw_center shape fail-closes the
     # RIT/XIT control in the MOR-1730 frontend contract).
     _EXACT_DOMAIN_REGISTER = {
-        # MOR-4433: FT-991A declares three exact domains; unlike the FTX-1
+        # MOR-4433/MOR-6305: FT-991A declares four exact domains; unlike the FTX-1
         # it has no [controls.rit] table (RIT/XIT ride the RT/XT/RU/RD/RC
         # commands with no exact domain), so "rit" is absent here, and
         # NB/NR are omitted from v1 (no [controls.nb*]/[controls.nr*]).
@@ -1962,6 +1974,7 @@ choices = [
             "manual_notch_freq",
             "if_shift",
             "cw_pitch",
+            "break_in_delay",
         },
         "ftx1.toml": {
             "rit",
@@ -4022,6 +4035,15 @@ class TestHamlibModelId:
         assert rig.hamlib_model_id is None
         assert rig.to_profile().hamlib_model_id is None
 
+    @pytest.mark.parametrize("raw", ["true", "1051.9", '"1051"', "0", "-1"])
+    def test_malformed_number_is_refused(self, tmp_path, raw):
+        """MOR-6248: ``int()`` made ``true`` Hamlib's Dummy and cut 1051.9."""
+        text = _MINIMAL_TOML.replace(
+            "[radio]\n", f"[radio]\nhamlib_model_id = {raw}\n", 1
+        )
+        with pytest.raises(RigLoadError, match=r"\[radio\]\.hamlib_model_id"):
+            load_rig(_write_toml(tmp_path, text))
+
 
 # ── Preamp domain declaration, table-driven over every shipped profile ───
 # (MOR-1523, mirrors MOR-1522's AGC table above). Reuses _SHIPPED_RIG_TOMLS.
@@ -4079,6 +4101,31 @@ class TestPreampDomainDeclaredOrCapabilityAbsent:
                 f"{toml_path.name}: level {level} did not encode to the "
                 f"expected 0x16 0x02 {level:#04x} wire command"
             )
+
+    def test_hamlib_db_names_numbers_per_step(self, tmp_path):
+        """MOR-3879: loaded per step; a profile without the table has none."""
+        assert load_rig(RIGS_DIR / "ic9700.toml").to_profile().pre_hamlib_db == {
+            1: 12,
+            2: 20,
+        }
+        assert load_rig(RIGS_DIR / "ftx1.toml").to_profile().pre_hamlib_db is None
+
+    @pytest.mark.parametrize(
+        ("table", "message"),
+        [
+            ('{ "3" = 30 }', "not a non-zero step"),
+            ('{ "0" = 5 }', "not a non-zero step"),
+            ('{ "1" = 0 }', "positive integers"),
+            ('{ "1" = true }', "positive integers"),
+            ('{ "1" = 12, "2" = 12 }', "distinct"),
+            ("{}", "non-empty table"),
+            ("[12, 20]", "non-empty table"),
+        ],
+    )
+    def test_malformed_hamlib_db_is_refused(self, tmp_path, table, message):
+        text = _MINIMAL_TOML + f"\n[preamp]\nvalues = [0, 1, 2]\nhamlib_db = {table}\n"
+        with pytest.raises(RigLoadError, match=message):
+            load_rig(_write_toml(tmp_path, text))
 
     def test_ic7300_declares_off_amp1_amp2(self):
         """IC-7300 P.AMP: 0=OFF, 1=P.AMP1, 2=P.AMP2 (CI-V 0x16 0x02, per

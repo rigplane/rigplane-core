@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from rigplane.core.hamlib_identity import is_no_hamlib_model_placeholder
 from rigplane.exceptions import CommandError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
@@ -102,12 +103,23 @@ class ProbeOptions:
 
     Probing is disabled by default. When disabled, callers must receive an empty
     result without constructing transports or touching any target.
+
+    ``command_timeout`` bounds the connect and each answer. ``f``, ``m`` and,
+    for some backends, ``\\get_info`` wait for the radio, and one unanswered
+    command costs the connection and with it the model number. Hamlib 4.7.2
+    gives a serial radio up to 3.0 s for one read (FT-817/818), and an FT-747
+    needs 0.8 s of 4800 baud line time for ``f`` alone. 5.0 s covers these and
+    equals the ``rigctld`` backend's own default, so the probe never gives up
+    on an endpoint that the backend would work with.
+
+    ``target_timeout`` leaves room for the connect and all four reads at that
+    limit. A silent endpoint ends at the first missed answer, long before it.
     """
 
     enabled: bool = False
     max_concurrency: int = 2
-    command_timeout: float = 0.25
-    target_timeout: float = 1.0
+    command_timeout: float = 5.0
+    target_timeout: float = 25.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,11 +135,19 @@ class ProbeAuditRecord:
 
 @dataclass(frozen=True, slots=True)
 class ProbeResult:
-    """Read-only probe outcome for one redacted target."""
+    """Read-only probe outcome for one redacted target.
+
+    ``reported_model_id`` is the model number the endpoint gave on line 2 of
+    its ``\\dump_state`` reply, as given: also when the catalog cannot name
+    it, because ranking is not the only consumer. ``None`` when the endpoint
+    gave no usable number, which includes the placeholder RigPlane's own
+    server sends for a radio without a Hamlib number.
+    """
 
     target_ref: str
     candidates: list[DiscoveryCandidate]
     audit: list[ProbeAuditRecord] = field(default_factory=list)
+    reported_model_id: int | None = None
 
 
 async def probe_hamlib_rigctld_targets(
@@ -191,6 +211,7 @@ async def _probe_one_with_limits(
     async with semaphore:
         lock = _lock_for(target)
         async with lock:
+            partial_audit: list[ProbeAuditRecord] = []
             try:
                 return await asyncio.wait_for(
                     _probe_one(
@@ -199,18 +220,24 @@ async def _probe_one_with_limits(
                         catalog=catalog,
                         target_ref=target_ref,
                         transport_factory=transport_factory,
+                        audit=partial_audit,
                     ),
                     timeout=options.target_timeout,
                 )
             except TimeoutError:
                 audit = [
+                    record
+                    for record in partial_audit
+                    if record.operation != "probe_target"
+                ]
+                audit.append(
                     ProbeAuditRecord(
                         target_ref=target_ref,
                         operation="probe_target",
                         status="timeout",
                         duration_ms=int(options.target_timeout * 1000),
                     )
-                ]
+                )
                 candidates = rank_hamlib_probe(target=target, catalog=catalog)
                 return ProbeResult(
                     target_ref=target_ref,
@@ -226,8 +253,9 @@ async def _probe_one(
     catalog: HamlibModelCatalog,
     target_ref: str,
     transport_factory: Any,
+    audit: list[ProbeAuditRecord] | None = None,
 ) -> ProbeResult:
-    audit: list[ProbeAuditRecord] = []
+    audit_records: list[ProbeAuditRecord] = audit if audit is not None else []
     transport = transport_factory(
         host=target.host,
         port=target.port,
@@ -241,21 +269,26 @@ async def _probe_one(
 
     try:
         await asyncio.wait_for(transport.connect(), timeout=options.command_timeout)
-        info_text = await _query_info(transport, options, target_ref, audit)
+        info_text = await _query_info(transport, options, target_ref, audit_records)
         frequency_readable = await _query_frequency(
             transport,
             options,
             target_ref,
-            audit,
+            audit_records,
         )
-        mode_readable = await _query_mode(transport, options, target_ref, audit)
+        mode_readable = await _query_mode(transport, options, target_ref, audit_records)
         # Last: the reply is a variable-length block and only its first two
         # lines are read, so the unread tail cannot shift a later command.
         dump_state_model_id = await _query_dump_state_model(
-            transport, options, target_ref, audit
+            transport, options, target_ref, audit_records
         )
+        if dump_state_model_id is not None and is_no_hamlib_model_placeholder(
+            info_text, dump_state_model_id
+        ):
+            # Not a model number: it must not confirm Hamlib's Dummy rig.
+            dump_state_model_id = None
     except asyncio.CancelledError:
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="probe_target",
@@ -265,7 +298,7 @@ async def _probe_one(
         )
         raise
     except (RadioTimeoutError, TimeoutError):
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="connect",
@@ -275,7 +308,7 @@ async def _probe_one(
             )
         )
     except (CommandError, RadioConnectionError, OSError, RuntimeError):
-        audit.append(
+        audit_records.append(
             ProbeAuditRecord(
                 target_ref=target_ref,
                 operation="connect",
@@ -294,7 +327,12 @@ async def _probe_one(
         mode_readable=mode_readable,
         dump_state_model_id=dump_state_model_id,
     )
-    return ProbeResult(target_ref=target_ref, candidates=candidates, audit=audit)
+    return ProbeResult(
+        target_ref=target_ref,
+        candidates=candidates,
+        audit=audit_records,
+        reported_model_id=dump_state_model_id,
+    )
 
 
 async def _query_info(

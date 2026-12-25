@@ -16,10 +16,10 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  * link, which is the "clears on connection restored" arm of the ticket.
  *
  * Per layout the spec records four moments: connected, immediately after the
- * drop, settled (past the staleness threshold) and restored — screenshots plus
- * a JSON report with the radio chip's title, the StatusBar bad-link chip, the
- * layout root's data-link-fault attribute (the MOR-2425 link-fault veil) and
- * the phone layout's radio-link line.
+ * drop, settled (past the staleness threshold) and restored — a JSON report
+ * with the radio chip's title, the StatusBar bad-link chip, the layout root's
+ * data-link-fault attribute (the MOR-2425 link-fault veil) and the phone
+ * layout's radio-link line.
  *
  * The layouts are the workspace layout ids (presentation/workspace/contract.ts:
  * LAYOUT_MANIFEST_ID), each seeded through the workspace store's localStorage
@@ -30,19 +30,6 @@ const DROP_PORT = journeyPort(18769);
 const DROP_URL = `http://127.0.0.1:${DROP_PORT}`;
 // connection.svelte.ts trips staleness at 5 s; give it margin.
 const STALENESS_WAIT_MS = 6_500;
-
-// The live scope canvas can keep the headless compositor busy enough that the
-// high-level screenshot call stalls on this host; the CDP path does not wait.
-async function snap(page: Page, filePath: string): Promise<void> {
-  try {
-    await page.screenshot({ path: filePath, timeout: 15_000 });
-  } catch {
-    const cdp = await page.context().newCDPSession(page);
-    const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    await writeFile(filePath, Buffer.from(data, 'base64'));
-    await cdp.detach();
-  }
-}
 
 const DESKTOP_LAYOUTS = [
   'standard',
@@ -72,6 +59,9 @@ const observations: LayoutObservation[] = [];
 let outputDir: string | undefined;
 
 async function seedWorkspaceLayout(page: Page, layout: string): Promise<void> {
+  // MOR-6565: hidden layouts stay reachable in the production build only
+  // with this opt-in (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts).
+  await page.addInitScript(() => localStorage.setItem('rigplane:show-hidden-layouts', '1'));
   await page.addInitScript(
     ([key, value]) => window.localStorage.setItem(key, value),
     [
@@ -126,7 +116,6 @@ for (const layout of DESKTOP_LAYOUTS) {
       await expect
         .poll(async () => (await (await page.request.get(`${DROP_URL}/api/v1/state`)).json()))
         .toMatchObject({ connection: { rigConnected: true } });
-      await snap(page, testInfo.outputPath(`${layout}-1-connected.png`));
 
       // Rig link lost.
       await writeFile(dropFile, 'drop');
@@ -138,7 +127,6 @@ for (const layout of DESKTOP_LAYOUTS) {
       await page.waitForTimeout(1_000);
       const chipTitleImmediate = await firstMatchingTitle(page);
       const linkFaultImmediate = await linkFaultOf(page);
-      await snap(page, testInfo.outputPath(`${layout}-2-link-lost-immediate.png`));
 
       // Settled: past the staleness threshold, whatever main does has done it.
       await page.waitForTimeout(STALENESS_WAIT_MS);
@@ -146,7 +134,6 @@ for (const layout of DESKTOP_LAYOUTS) {
       const badLinkChipSettled = (await page.getByTestId('bad-link-chip').count()) > 0;
       const linkFaultSettled = await linkFaultOf(page);
       const mobileLinkLineSettled = await mobileLinkLineOf(page);
-      await snap(page, testInfo.outputPath(`${layout}-3-link-lost-settled.png`));
 
       // Restored: the indicators clear.
       await rm(dropFile);
@@ -157,7 +144,6 @@ for (const layout of DESKTOP_LAYOUTS) {
       const chipTitleRestored = await firstMatchingTitle(page);
       const linkFaultRestored = await linkFaultOf(page);
       const mobileLinkLineRestored = await mobileLinkLineOf(page);
-      await snap(page, testInfo.outputPath(`${layout}-4-restored.png`));
 
       observations.push({
         layout,
@@ -205,7 +191,6 @@ test('link loss in layout: phone', async ({ page }, testInfo) => {
     await expect
       .poll(async () => (await (await page.request.get(`${DROP_URL}/api/v1/state`)).json()))
       .toMatchObject({ connection: { rigConnected: true } });
-    await snap(page, testInfo.outputPath('phone-1-connected.png'));
 
     await writeFile(dropFile, 'drop');
     await expect
@@ -214,12 +199,10 @@ test('link loss in layout: phone', async ({ page }, testInfo) => {
     await page.waitForTimeout(1_000);
     const linkFaultImmediate = await linkFaultOf(page);
     const mobileLineImmediate = await mobileLinkLineOf(page);
-    await snap(page, testInfo.outputPath('phone-2-link-lost-immediate.png'));
 
     await page.waitForTimeout(STALENESS_WAIT_MS);
     const linkFaultSettled = await linkFaultOf(page);
     const mobileLinkLineSettled = await mobileLinkLineOf(page);
-    await snap(page, testInfo.outputPath('phone-3-link-lost-settled.png'));
 
     await rm(dropFile);
     await expect
@@ -228,7 +211,6 @@ test('link loss in layout: phone', async ({ page }, testInfo) => {
     await page.waitForTimeout(1_500);
     const linkFaultRestored = await linkFaultOf(page);
     const mobileLinkLineRestored = await mobileLinkLineOf(page);
-    await snap(page, testInfo.outputPath('phone-4-restored.png'));
 
     observations.push({
       layout: 'phone',

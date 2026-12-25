@@ -4,6 +4,7 @@ import {
   MOD_INPUT_SOURCES,
   modInputCommand,
   modInputSourceLabel,
+  requiredLanSource,
   modInputStateKey,
 } from './mod-input';
 
@@ -21,16 +22,29 @@ describe('MOD_INPUT_SOURCES (MOR-616)', () => {
   });
 });
 
+describe('requiredLanSource', () => {
+  it('is the published number on the LAN route only', () => {
+    expect(requiredLanSource({ audioTxRoute: 'lan', audioTxRequiredModInputSource: 3 })).toBe(3);
+    expect(requiredLanSource({ audioTxRoute: 'lan', audioTxRequiredModInputSource: null })).toBeNull();
+    expect(requiredLanSource({ audioTxRoute: 'usb', audioTxRequiredModInputSource: null })).toBeNull();
+    expect(requiredLanSource(null)).toBeNull();
+  });
+});
+
 describe('modInputSourceLabel', () => {
   it('maps enum values to human labels', () => {
-    expect(modInputSourceLabel(0)).toBe('MIC');
-    expect(modInputSourceLabel(5)).toBe('LAN');
+    expect(modInputSourceLabel(0, MOD_INPUT_SOURCES)).toBe('MIC');
+    expect(modInputSourceLabel(5, MOD_INPUT_SOURCES)).toBe('LAN');
+  });
+
+  it('goes by the inputs of this radio', () => {
+    expect(modInputSourceLabel(3, [{ value: 0, label: 'MIC' }, { value: 3, label: 'LAN' }])).toBe('LAN');
   });
 
   it('returns null for unknown or unread values', () => {
-    expect(modInputSourceLabel(null)).toBeNull();
-    expect(modInputSourceLabel(undefined)).toBeNull();
-    expect(modInputSourceLabel(99)).toBeNull();
+    expect(modInputSourceLabel(null, MOD_INPUT_SOURCES)).toBeNull();
+    expect(modInputSourceLabel(undefined, MOD_INPUT_SOURCES)).toBeNull();
+    expect(modInputSourceLabel(99, MOD_INPUT_SOURCES)).toBeNull();
   });
 });
 

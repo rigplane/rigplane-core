@@ -264,7 +264,7 @@ Both receipts must be produced against the tagged commit before the draft is pub
 
 1. **Build the wheel from the tag** — `git worktree add / checkout vNEW` (or reuse the current checkout, which IS the tag after Step 7) and `uv build`; this is the artifact `publish.yml` will rebuild and upload.
 2. **RX smoke** — run the existing RX-only smoke procedure; it writes `radio-smoke-rx.json` (`kind: "rx"`, `core_version: NEW`, `git_sha: SHA`, `verdict: "PASS"`, non-empty all-PASS `radios`).
-3. **TX smoke** — in the **rigplane-pro** repo, `qa/bench/dogfood/tx_smoke.py`: keys the IC-705 into the dummy load on the bench mini through the five pinned sequences. See `qa/bench/dogfood/README.md` there for the commands — do not copy code here. With `--release-fragment radio-smoke-tx.json --core-version NEW --git-sha SHA` it writes the TX receipt.
+3. **TX smoke** — in the **rigplane-pro** repo, `qa/bench/dogfood/tx_smoke.py`: keys the owner-approved radio (checked against `~/bench/no-key.toml` on the bench host; today that means `--profile ftx1`) through the five pinned sequences. See `qa/bench/dogfood/README.md` there for the commands — do not copy code here. The tool default is `--profile ic705`, so pass `--profile` explicitly. With `--release-fragment radio-smoke-tx.json --core-version NEW --git-sha SHA` it writes the TX receipt. A PASS proves the five sequences each reached PASS with no stuck TX, no release debt and a fresh radio-sourced RX close; it does not prove load, antenna, band or audio (the tool sends no audio and records HTTP launch times, never RF transitions).
 4. **Local pre-check** (same checker the workflow runs):
 
 ```bash

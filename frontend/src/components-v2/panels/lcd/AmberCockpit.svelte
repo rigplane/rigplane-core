@@ -25,6 +25,8 @@
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { projectAgcReadback } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../../semantic/s-meter-stop-text';
   import { isFieldAvailable } from '$lib/state/field-status';
   import { levelFormatsBelowMax } from '../../../semantic/format-level';
   import { RF_FRONT_END_LEVELS } from '../../../semantic/rf-front-end-instruments';
@@ -527,10 +529,12 @@
       </div>
 
       <!-- Meter A (main receiver) -->
-      <div class="lcd-meter-row">
+      <div class="lcd-meter-row" title={mainMeterSource === 'S'
+        ? sMeterStopTitle(sMeterStop(caps, vfoAActive ? rx : radioState?.main)) : undefined}>
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <button class="lcd-meter-src-btn" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <!-- The row's AGC-off note belongs to the meter, not to this key. -->
+          <button class="lcd-meter-src-btn" title="" onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 
@@ -572,7 +576,7 @@
         </div>
 
         <!-- Meter B (sub receiver — full-size, same as A) -->
-        <div class="lcd-meter-row">
+        <div class="lcd-meter-row" title={sMeterStopTitle(sMeterStop(caps, radioState?.sub))}>
           {#if !managedTxActive}
             <AmberSmeter value={subSValue} source="S" />
           {/if}

@@ -338,6 +338,9 @@ export interface Capabilities {
   preBandGroups?: PreampBandGroup[];
   agcModes?: number[];    // AGC mode values (e.g. [1,2,3] = FAST/MID/SLOW)
   agcLabels?: Record<string, string>;  // AGC mode labels (e.g. {"1":"FAST","2":"MID","3":"SLOW"})
+  /** MOR-6252: the AGC mode in which this radio's S-meter can stop moving;
+   *  absent when the profile declares none. */
+  agcSMeterStopsMode?: number;
   scanTypeValues?: number[];    // Profile-declared scan start types
   scanTypeLabels?: Record<string, string>;
   scanResumeValues?: number[];  // Profile-declared scan resume modes

@@ -383,6 +383,9 @@ class AudioBus:
             rx_stats = self._rx_stats()
             for key in ("playout_delay_ms", "playout_target_ms"):
                 stats[key] = rx_stats.get(key, 0.0)
+            stats["late_playout_packets_dropped"] = rx_stats.get(
+                "late_playout_packets_dropped", 0
+            )
         return stats
 
     def subscribe(

@@ -360,13 +360,16 @@ class ConnectionSessionPublic(_Strict):
     ``GET /api/v1/info`` and pushed on the control WS inside the state
     payload's ``connection`` object (MOR-4279).
 
-    Always ``{"busy": false, "retryInSeconds": null}`` outside a hold;
-    produced by the one producer ``_startup_busy_session_payload``.
-    Optional here: only the web server injects it.
+    ``busy`` is false and ``retryInSeconds`` null outside a hold;
+    ``operatorStop`` is null while no operator stop is in force (MOR-6437,
+    ``api_contract.OperatorStop``). Produced by the one producer
+    ``_startup_busy_session_payload``. Optional here: only the web server
+    injects it.
     """
 
     busy: bool
     retryInSeconds: float | None = None
+    operatorStop: Literal["stopped", "connecting", "still_busy"] | None = None
 
 
 class ConnectionPublic(_Strict):
@@ -843,10 +846,12 @@ class ServerStatePublic(_Strict):
     memoryChannelName: str | None = None
     # What we last commanded (MOR-5759 A2), the radio's ACK of our own
     # select/recall — never the radio's reported mode. ``lastCommandedSource``
-    # is the source of the last ACKed select/recall; ``lastRecalledChannel``
-    # is the channel of the last ACKed recall (``None`` after a VFO or bare
-    # memory select). A front-panel change can silently invalidate both.
+    # is the source of the last ACKed select/recall; ``lastRecalledGroup`` /
+    # ``lastRecalledChannel`` name the slot of the last ACKed recall
+    # (``None`` after a VFO or bare memory select). They go back to ``None``
+    # on a panel change Core can see (MOR-5861).
     lastCommandedSource: str | None = None
+    lastRecalledGroup: int | None = None
     lastRecalledChannel: int | None = None
     # Opaque compatibility only; generic controls must not treat it as truth.
     yaesu: dict[str, int | None] | None = None
