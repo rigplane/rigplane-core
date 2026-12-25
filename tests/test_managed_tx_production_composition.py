@@ -461,6 +461,15 @@ async def _composition_with_pending_release(
     return composition, clock, store
 
 
+async def _run_release_check(
+    managed: ManagedTxAuthority, clock: FreshnessClock, released_at: float
+) -> None:
+    clock.advance(released_at + RELEASE_CHECK_DELAY_S - clock.now())
+    # The check armed by the accepted key is due first, even after release.
+    await managed._process_due()
+    await managed._process_due()
+
+
 @pytest.mark.asyncio
 async def test_local_key_closes_the_pending_release_check(tmp_path: Path) -> None:
     composition, clock, store = await _composition_with_pending_release(tmp_path)
@@ -483,8 +492,7 @@ async def test_local_key_closes_the_pending_release_check(tmp_path: Path) -> Non
         _observe_release_readback(store, clock.now(), tx=True)
         assert composition.radio_tx_since(released_at)
 
-        clock.advance(released_at + RELEASE_CHECK_DELAY_S - clock.now())
-        await managed._process_due()
+        await _run_release_check(managed, clock, released_at)
         assert managed.snapshot_nowait().last_release == record
     finally:
         await composition.shutdown(asyncio.Event())
@@ -516,8 +524,7 @@ async def test_release_readback_is_bound_to_the_releasing_provider(
 
         _observe_release_readback(store, clock.advance(0.2), tx=False)
         assert composition.radio_rx_since(released_at)
-        clock.advance(released_at + RELEASE_CHECK_DELAY_S - clock.now())
-        await managed._process_due()
+        await _run_release_check(managed, clock, released_at)
         record = managed.snapshot_nowait().last_release
         assert record is not None
         assert (record.reading, record.verdict) == (
