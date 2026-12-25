@@ -15,10 +15,10 @@ const goldens = goldenFile as unknown as Record<string, Golden>;
 const caps = (model: string) => validateCapabilities(structuredClone(goldens[model].capabilities));
 const receiving = { radioTx: 'off', txRisk: 'confirmed-off' } as const;
 
-function view(model: string, agc: number, sMeter: number) {
+function view(model: string, agc: number, sMeter: number, tx: typeof receiving = receiving) {
   const state = structuredClone(goldens[model].allObserved.data);
   state.main = { ...state.main, agc, sMeter };
-  const projected = toRadioViewModel(state, caps(model), receiving as never);
+  const projected = toRadioViewModel(state, caps(model), tx as never);
   return validateRadioViewModel(structuredClone(projected));
 }
 
@@ -51,6 +51,31 @@ describe('the view model', () => {
     expect(running.meters?.signal.stoppedBy).toBeUndefined();
     expect(running.receiverIndicators?.some((item) => item.sMeter.stoppedBy !== undefined))
       .toBe(false);
+  });
+
+  it('says nothing on the station meter while transmitting (MOR-6475)', () => {
+    const stopped = view('FTX-1', 0, -54, { radioTx: 'on', txRisk: 'confirmed-on' } as never);
+    expect(stopped.meters?.signal.stoppedBy).toBeUndefined();
+  });
+
+  it('says nothing when the S-meter reading is no longer live (MOR-6475)', () => {
+    const state = structuredClone(goldens['FTX-1'].allObserved.data);
+    state.main = { ...state.main, agc: 0, sMeter: -54 };
+    const statuses = state.fieldStatus!;
+    statuses['main.sMeter'] = { ...statuses['main.sMeter'], observed: false };
+    const projected = toRadioViewModel(state, caps('FTX-1'), receiving as never);
+    const stopped = validateRadioViewModel(structuredClone(projected));
+    expect(stopped.meters?.signal.stoppedBy).toBeUndefined();
+  });
+
+  it('keeps the note on a stale-but-retained reading (MOR-6475)', () => {
+    const state = structuredClone(goldens['FTX-1'].allObserved.data);
+    state.main = { ...state.main, agc: 0, sMeter: -54 };
+    const statuses = state.fieldStatus!;
+    statuses['main.sMeter'] = { ...statuses['main.sMeter'], freshness: 'stale' };
+    const projected = toRadioViewModel(state, caps('FTX-1'), receiving as never);
+    const stopped = validateRadioViewModel(structuredClone(projected));
+    expect(stopped.meters?.signal.stoppedBy).toBe('agc-off');
   });
 
   it('refuses an unknown reason', () => {

@@ -456,6 +456,16 @@ function meterPresence(state: ServerState, path: MeterSourcePath): NonNullable<M
   return status.availability === 'unavailable' ? 'unavailable' : 'present';
 }
 
+/**
+ * MOR-6475: one retained-observation gate for both S-meter `stoppedBy`
+ * seats. The meters group and the receiver indicators ask the same
+ * question — does this S-meter reading still describe the radio — so
+ * they share this predicate instead of stating it twice.
+ */
+function sMeterObservationRetained(observation: DisplayObservation<number>): boolean {
+  return observation.state === 'current' || observation.state === 'stale';
+}
+
 function deriveMeters(
   state: ServerState | null, caps: Capabilities | null, tx: MetersTxAuthority | null | undefined,
   activeId: ReceiverId | null,
@@ -502,8 +512,15 @@ function deriveMeters(
       state, caps, receiver: activeId, path: `${RECEIVER_KEY[activeId]}.sMeter`,
       structural: signalStructural, value: numOrUndef(signalRaw),
     });
-  const signalStop = activeId === null
-    ? undefined : sMeterStop(caps, state[RECEIVER_KEY[activeId]]);
+  // MOR-6475: the "AGC off" note explains a live received-signal reading
+  // only — never a transmit meter, and never an unobserved one. The
+  // retained/operational half is the shared gate above (the same one the
+  // receiver indicators use); the transmit half is this group's own `onTx`.
+  const signalStop = !onTx && activeId !== null
+    && operationalReceivers.includes(activeId)
+    && sMeterObservationRetained(signalObservation)
+    ? sMeterStop(caps, state[RECEIVER_KEY[activeId]])
+    : undefined;
   const compressionStructural = compressionPresence !== 'absent';
   const compressionObservation = qualifyRadioDisplayObservation({
     state, caps, path: 'compMeter', structural: compressionStructural,
@@ -1216,7 +1233,7 @@ function deriveReceiverIndicators(
       state, caps, receiver, path: path('sMeter'), structural: true,
       value: numOrUndef(rx?.sMeter),
     });
-    const sMeterRetained = sMeterObservation.state === 'current' || sMeterObservation.state === 'stale';
+    const sMeterRetained = sMeterObservationRetained(sMeterObservation);
     const sMeterOperational = receiverOperational && sMeterRetained;
     const providerGeneration = state?.providerGeneration;
     const stoppedBy = sMeterOperational ? sMeterStop(caps, rx) : undefined;

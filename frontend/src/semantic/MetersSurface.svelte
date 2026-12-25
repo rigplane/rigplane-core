@@ -211,7 +211,7 @@
           class="meter-tile" data-meter-tile data-meter={present(field) ? "signal" : "swr"} data-testid={present(field) ? "meter-signal" : "meter-swr"}
           data-relevant={field.relevant} data-observed={observed(field)}
           role="group" aria-label={present(field) ? "S meter" : "SWR meter"}
-          title={sMeterStopTitle(field.stoppedBy)}
+          title={present(field) ? sMeterStopTitle(field.stoppedBy) : undefined}
           {...signalDisplay?.attributes ?? {}}
         >
           {#if present(field)}
