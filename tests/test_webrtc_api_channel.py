@@ -2105,9 +2105,10 @@ async def test_api_cw_send_uses_live_remote_grant_and_primary_owner(
     try:
         dead_key = str(controller.acquire("browser")["controller_key"])
         await controller.release(dead_key)
-        await controller.set_mode("remote")
+        # HTTP signalling carries no key, so it happens before remote mode.
         await client.connect(stack.web.port)
         await client.attach(None)
+        await controller.set_mode("remote")
         await control.connect(stack.web)
         grant = await client.request(
             1,
