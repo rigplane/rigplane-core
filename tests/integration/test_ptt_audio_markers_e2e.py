@@ -572,11 +572,15 @@ async def _rig(
             audio.session = stack.radio.audio_session
             audio.caught_up = _lan_caught_up(backend.radio, stack, client)
             audio.playout = lambda: getattr(
-                stack.radio._audio_stream, "_jitter_buffer", None  # noqa: SLF001
+                stack.radio._audio_stream,
+                "_jitter_buffer",
+                None,  # noqa: SLF001
             )
         yield _Rig(backend, audio, stack, client)
         if ignored is not None:
-            assert ignored.is_set(), "the PTT-on write never reached the simulated radio"
+            assert ignored.is_set(), (
+                "the PTT-on write never reached the simulated radio"
+            )
         if fault == "tx_lost":
             if isinstance(audio, _LanAudio):
                 assert audio.dropped_tx, "no TX data reached the drop while keyed"
@@ -664,7 +668,9 @@ async def _run_scenario(
                 break
         aired = audio.on_air()
         if aired:
-            tx_spec = MarkerSpec(**{**vars(tx_spec), "sample_rate": audio.tx_sink_rate()})
+            tx_spec = MarkerSpec(
+                **{**vars(tx_spec), "sample_rate": audio.tx_sink_rate()}
+            )
 
         # Back to receive. The PTT-ignored control never keys.
         if keyed or rig.transmitting():
@@ -694,6 +700,9 @@ async def _run_scenario(
     return problems
 
 
+@pytest.mark.realtime(
+    reason="PTT off must land before Core's wall-clock link-fault TOT unkeys by itself"
+)
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("radio_id", _RADIOS)
 async def test_ptt_with_marked_audio_both_ways(
@@ -702,6 +711,9 @@ async def test_ptt_with_marked_audio_both_ways(
     assert await _run_scenario(radio_id, None, tmp_path, monkeypatch) == {}
 
 
+@pytest.mark.realtime(
+    reason="PTT off must land before Core's wall-clock link-fault TOT unkeys by itself"
+)
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize(
     ("fault", "failed_legs"),

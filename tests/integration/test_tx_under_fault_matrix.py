@@ -216,9 +216,7 @@ class _WsKeyClient:
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
         )
         if self.controller_key is not None:
-            request += (
-                f"Sec-WebSocket-Protocol: rigplane-controller-v1.{self.controller_key}\r\n"
-            )
+            request += f"Sec-WebSocket-Protocol: rigplane-controller-v1.{self.controller_key}\r\n"
         try:
             self._writer.write((request + "\r\n").encode())
             await self._writer.drain()
