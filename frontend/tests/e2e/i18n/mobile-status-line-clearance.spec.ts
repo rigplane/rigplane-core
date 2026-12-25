@@ -341,6 +341,15 @@ async function prepare(
 
 async function settled(page: Page): Promise<void> {
   await expect(page.locator('.m-layout, .m-landscape')).toBeVisible();
+  // MOR-6591: the page is drawn twice while it loads — without the radio's
+  // capabilities, then with them: keys appear (the mode keys, the TX chip,
+  // PTT), the panorama too, and everything else moves. Anything read from the
+  // first drawing is of the wrong screen, or null for a node that just went.
+  // Only the second drawing has these: the portrait TX chip (whichever chip is
+  // open) and the landscape mode keys.
+  const portrait = page.locator('.m-layout .m-chip[aria-controls="m-chip-panel-tx"]');
+  const landscape = page.locator('.m-ls-bar button').filter({ hasText: /^\s*USB\s*$/ });
+  await expect(portrait.or(landscape)).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
 }
 
@@ -905,14 +914,18 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   await expect(page.getByTestId('radio-link-line')).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/link-loss');
+});
 
-  // The owed-release variants (MOR-6189): while the radio itself REPORTS
-  // transmit ('owed-on-air') UNKEY takes the FAB's place (`ptt-fab-unkey`,
-  // no idle PTT); a release that is only owed ('owed') keeps PTT with
-  // UNKEY beside it in the strip (`ptt-strip-unkey`). In each state the
-  // restoring line still moves nothing — neither the UNKEY key, nor the
-  // kept PTT, nor the tuning keys.
-  for (const owed of owedVariants) {
+// The owed-release variants (MOR-6189): while the radio itself REPORTS
+// transmit ('owed-on-air') UNKEY takes the FAB's place (`ptt-fab-unkey`,
+// no idle PTT); a release that is only owed ('owed') keeps PTT with
+// UNKEY beside it in the strip (`ptt-strip-unkey`). In each state the
+// restoring line still moves nothing — neither the UNKEY key, nor the
+// kept PTT, nor the tuning keys.
+for (const owed of owedVariants) {
+  test(`portrait, ${owed.name} release: the restoring line moves no key`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: 390, height: 844 });
     prepared.setManaged(owed.managed);
     prepared.setState(mockState);
     await page.goto('/');
@@ -935,8 +948,8 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
     expectBoxesUnmoved(variantBaseline, await measureKeys(page, variantKeys), `portrait/${owed.name}-restoring`);
     await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
-  }
-});
+  });
+}
 
 test('landscape: the status lines never move the bar or its keys', async ({ page }) => {
   const prepared = await prepare(page);
@@ -1122,11 +1135,12 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
     await expectLineStickyAtTop(page, viewport, 'radio-link-line', `portrait ${viewport.width}/link-loss-scrolled`);
   });
 
-  test(`portrait ${viewport.width}x${viewport.height}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
-    const prepared = await prepare(page);
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
-
-    for (const divider of ['default', 'bottom', 'top'] as const) {
+  // One test per divider position: each walks six page loads, and all three in
+  // one test ran past its time limit on a busy runner.
+  for (const divider of ['default', 'bottom', 'top'] as const) {
+    test(`portrait ${viewport.width}x${viewport.height}, divider at ${divider}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
+      const prepared = await prepare(page);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
       const at = `portrait ${viewport.width}/divider-${divider}`;
       // A panorama message WITHOUT a button (the disconnected message the
       // stub's missing stream draws), with each of the three lines.
@@ -1187,8 +1201,8 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       if ((await page.getByTestId('scope-turn-on').count()) > 0) {
         await expectTurnOnClear(page, 'radio-link-line', `${at}/button-link-loss`);
       }
-    }
-  });
+    });
+  }
 }
 
 test('portrait: no status line covers a button or the frequency', async ({ page }) => {
@@ -1236,13 +1250,17 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
   await expect(page.locator('.m-layout'))
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
   await expectNoControlCovered(page, 'radio-link-line', baseline, 'portrait/link-loss', { veil: true });
+});
 
-  // The owed-release variants (MOR-6189): 'owed-on-air' shows UNKEY in
-  // the FAB's place, 'owed' beside a kept PTT in the strip. Each variant
-  // collects its own no-line baseline — the UNKEY key and the kept PTT
-  // join the collected controls like any other — and the restoring line
-  // must cover nothing in either.
-  for (const owed of owedVariants) {
+// The owed-release variants (MOR-6189): 'owed-on-air' shows UNKEY in
+// the FAB's place, 'owed' beside a kept PTT in the strip. Each variant
+// collects its own no-line baseline — the UNKEY key and the kept PTT
+// join the collected controls like any other — and the restoring line
+// must cover nothing in either.
+for (const owed of owedVariants) {
+  test(`portrait, ${owed.name} release: no status line covers a button or the frequency`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: 390, height: 844 });
     prepared.setState(mockState);
     prepared.setManaged(owed.managed);
     await page.goto('/');
@@ -1257,8 +1275,8 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
     await expectNoControlCovered(page, 'rx-audio-restoring', variantBaseline, `portrait/${owed.name}-restoring`);
     await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
-  }
-});
+  });
+}
 
 test('landscape: no status line covers a button or the frequency', async ({ page }) => {
   const prepared = await prepare(page);
@@ -1303,6 +1321,11 @@ test('landscape: no status line covers a button or the frequency', async ({ page
   await expect(page.locator('.m-landscape'))
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
   await expectNoControlCovered(page, 'radio-link-line', baseline, 'landscape/link-loss', { veil: true });
+});
+
+test('landscape: no status line covers the scope message button', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
 
   // A scope message with a button — the radio keeps its panorama off
   // (MOR-5640). The message's own "resume"-class button is a control like
