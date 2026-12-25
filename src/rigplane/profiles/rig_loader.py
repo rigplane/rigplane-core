@@ -4631,10 +4631,11 @@ def load_rig(path: Path) -> RigConfig:
             parsed_inputs: list[tuple[int, str]] = []
             network_mod_input_source: int | None = None
             for index, item in enumerate(raw_inputs):
-                if (
-                    not isinstance(item, dict)
-                    or not {"value", "name"} <= set(item) <= {"value", "name", "role"}
-                ):
+                if not isinstance(item, dict) or not {"value", "name"} <= set(item) <= {
+                    "value",
+                    "name",
+                    "role",
+                }:
                     raise RigLoadError(
                         f"{filename}: [data_mode].inputs[{index}] must contain value and name (optional role)"
                     )
