@@ -55,6 +55,7 @@ from rigplane.core.radio_protocol import (
     SystemControlCapable,
     TransmitStateReadable,
     UsbAudioCapable,
+    attenuator_steps,
 )
 from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource, TxTransition
 from rigplane.core.types import AgcMode
@@ -2111,9 +2112,8 @@ async def _check_preamp_set(
 
 
 def _attenuator_probe_value(values: tuple[int, ...], *, avoid: int | None) -> int:
-    """An attenuator dB probe value from *values* (a profile's declared
-    ``[attenuator] values`` domain, MOR-2086) that differs from ``avoid``,
-    preferring a non-zero candidate -- never a hardcoded constant. Prefers
+    """An attenuator dB probe value from the declared *values* (MOR-2086)
+    that differs from ``avoid``, preferring a non-zero candidate. Prefers
     non-zero for the same reason ``_agc_probe_value`` does: the meaningful
     RMVR probe is "turn the control on", not "turn it off" -- but with only
     one non-zero value declared and ``avoid`` equal to it, the only
@@ -2151,19 +2151,9 @@ async def _check_attenuator_set(
     the same downgrade shape MOR-499 already fixed once for ``nb.set``/
     ``nr.set`` (see ``tests/validation/test_hardware_ftx1.py``).
 
-    A profile declaring more than one non-zero value (IC-7610's 3..45 dB
-    steps -- the only shipped profile shaped this way, and always
-    Icom/``CoreRadio``-backed, where ``get_attenuator_level`` is real) has
-    no such equivalence, so only that case moves onto
-    ``get_attenuator_level``/``set_attenuator_level``, the same resolution
-    ``runtime/radio.py: CoreRadio.set_attenuator`` itself performs. A
-    profile consulted but declaring no attenuator values at all is refused
-    (SKIP), never a guess. A radio with no RigPlane profile at all
-    (external Hamlib rigctld, e.g. ``RigctldClientRadio``, which never
-    defines ``.profile`` -- the same duck-typed test ``_resolve_level_range``
-    above already uses) keeps the boolean path unconditionally: there is
-    no profile to consult, and non_zero is always empty for it, so it
-    never reaches the level branch below.
+    An empty profile domain yields SKIP. Without a profile, use the radio's
+    published steps. More than one non-zero step requires the level API.
+    Zero or one non-zero step uses the boolean API.
     """
     gate = _write_gate(radio, entry, allow_writes=allow_writes)
     if gate is not None:
@@ -2171,7 +2161,9 @@ async def _check_attenuator_set(
     antenna = cast(AntennaControlCapable, radio)
     profile = getattr(radio, "profile", None)
     values = (
-        tuple(getattr(profile, "att_values", None) or ()) if profile is not None else ()
+        tuple(getattr(profile, "att_values", None) or ())
+        if profile is not None
+        else (attenuator_steps(radio) or ())
     )
     if profile is not None and not values:
         # Data-driven only, same as CoreRadio.set_attenuator (MOR-2086): a
