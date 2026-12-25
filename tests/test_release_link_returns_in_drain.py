@@ -198,6 +198,10 @@ async def _icom_serial_rig(
 async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
     fakes = [FakeCatRadio()]
     await fakes[0].start()
+    # MOR-6619: the returned link listens from the start, like a real radio,
+    # so restore() only repoints at it without yielding inside the drain.
+    spare = returned_radio if returned_radio is not None else FakeCatRadio()
+    await spare.start()
 
     def new_radio() -> YaesuCatRadio:
         radio = YaesuCatRadio(
@@ -207,15 +211,14 @@ async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
         return radio
 
     async def restore() -> None:
-        fake = returned_radio if returned_radio is not None else FakeCatRadio()
-        await fake.start()
-        fake._ptt = fakes[-1].ptt  # the same radio, as the loss left it
-        fakes.append(fake)
-        rig.radio._transport._device = fake.device_url
+        spare._ptt = fakes[-1].ptt  # the same radio, as the loss left it
+        fakes.append(spare)
+        rig.radio._transport._device = spare.device_url
 
     async def close() -> None:
         for fake in fakes:
             await fake.stop()
+        await spare.stop()
 
     def seen(command: str) -> int:
         return sum(fake.commands.count(command) for fake in fakes)
