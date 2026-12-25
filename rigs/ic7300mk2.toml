@@ -232,6 +232,10 @@ polling_only = [
     "scope_controls.global.display.vbw_narrow",
     "scope_controls.global.display.fixed_edge",
 ]
+# MOR-4876: a radio that stays silent on 0x12 must not hold the listener.
+startup_optional = [
+    "global.operator_controls.tx_antenna",
+]
 stream_like_meters = [
     "receiver.main.meters.s_meter",
 ]

@@ -340,6 +340,8 @@ startup_optional = [
     # holds the listener; both stay in polling_only above.
     "receiver.main.operator_controls.filter_shape",
     "receiver.sub.operator_controls.filter_shape",
+    # MOR-4876: a radio that stays silent on 0x12 must not hold the listener.
+    "global.operator_controls.tx_antenna",
 ]
 stream_like_meters = [
     "receiver.main.meters.s_meter",

@@ -1,10 +1,8 @@
 """MOR-4876: the selected antenna is read back from the radio (CI-V 0x12).
 
-The web antenna panel keeps ANT1/ANT2 and RX ANT disabled while
-``global.operator_controls.tx_antenna`` is unknown. The state field is
-decoded in ``runtime/_civ_rx.py`` whenever a ``0x12`` frame arrives, but
-nothing ever asked the radio, so on a real radio the buttons stayed
-disabled.
+The state field is decoded in ``runtime/_civ_rx.py`` whenever a ``0x12``
+frame arrives; these profiles poll it so the web window learns which
+antenna is in use.
 
 These tests pin the read side through the production pieces (no MagicMock
 radios):
@@ -17,13 +15,12 @@ radios):
 - the bare read round-trips through a real ``IcomRadio`` over the mock
   transport and fills ``tx_antenna`` plus the answering connector's
   RX-ANT value in the state store;
-- a NAK (``record_read_refusal``) or silence (``record_read_timeout``) on
-  that optional read warns at most once and drops the path from the
-  startup gate instead of blocking readiness;
+- the path is ``startup_optional``, so neither a NAK nor silence on the
+  read holds the startup gate, and repeated NAKs warn once;
+- the scheduler asks again later and the new answer replaces the old one;
 - end to end against the simulator: the sweep fills the store at start,
-  every ``0x12`` byte on the wire is the bare read, a radio-side change
-  (simulator state flipped, no web command) shows up on a later poll, and
-  a personality that NAKs the read still starts up with no antenna fact.
+  every ``0x12`` byte on the wire is the bare read, and a radio that NAKs
+  the read still starts up with no antenna fact.
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ from rigplane.core.acquisition_scheduler import (
     AcquisitionScheduler,
     DeclaredCommandDefect,
 )
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import ChangeSet, FieldPath
 from rigplane.core.transport import IcomCivTransport
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime._state_queries import (
@@ -64,9 +61,9 @@ _RX_ANTENNA_2 = FieldPath.global_("slow_state", "rx_antenna_2")
 _BARE_ANTENNA_READ = AcquisitionQuery(0x12, sub=None, data=b"")
 
 # Per-model radio-side state: (selected antenna index, that connector's
-# RX-ANT byte) held by the simulator at start, then after the flip, with
-# the store values the flip must publish. The IC-7300MK2 has a single
-# antenna connector, so it stays on ANT1 and only its RX-ANT byte flips.
+# RX-ANT byte) at start, then after a change on the radio, with the store
+# values each must publish. The IC-7300MK2 has a single antenna connector,
+# so it stays on ANT1 and only its RX-ANT byte flips.
 _START_STATE = {
     "IC-7610": (1, 1),
     "IC-7300MK2": (0, 1),
@@ -84,8 +81,7 @@ _EXPECTED_FLIPPED = {
     "IC-7300MK2": (1, _RX_ANTENNA_1, False),
 }
 
-_STARTUP_DEADLINE_S = 60.0
-_CHANGE_DEADLINE_S = 120.0
+_STARTUP_DEADLINE_S = 10.0
 
 _REALTIME = pytest.mark.realtime(
     reason="real simulator sockets and the production poller"
@@ -148,7 +144,7 @@ class _SilentTransport:
         self.sent.append(data)
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        await asyncio.sleep(3600)
+        await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
 
@@ -217,11 +213,9 @@ async def test_nak_of_the_bare_read_leaves_startup_unblocked(
 ) -> None:
     """A refused antenna read neither warns repeatedly nor holds the gate."""
     radio, scheduler, _ = _radio("IC-7610")
-    assert _TX_ANTENNA in set(scheduler.unobserved_startup_paths(()))
 
     await _refuse_bare_antenna_read(radio)
     assert scheduler.consecutive_refusals(_TX_ANTENNA) == 1
-    assert _TX_ANTENNA not in set(scheduler.unobserved_startup_paths(()))
 
     # The lane-backend shape carries the defect (one WARNING); repeating
     # the refusal must not log it again, so a radio that keeps NAKing
@@ -245,28 +239,68 @@ async def test_nak_of_the_bare_read_leaves_startup_unblocked(
     ]
     assert len(warnings) == 1
 
-    # An answer ends the mark: the path is outstanding again, not lost.
+    # An answer ends the mark.
     scheduler.end_refusals((_TX_ANTENNA,))
     assert scheduler.consecutive_refusals(_TX_ANTENNA) == 0
-    assert _TX_ANTENNA in set(scheduler.unobserved_startup_paths(()))
+
+
+@pytest.mark.parametrize("model", ["IC-7610", "IC-7300MK2"])
+def test_the_antenna_read_does_not_hold_the_startup_gate(model: str) -> None:
+    """With nothing answered at all, the gate does not wait for the antenna."""
+    _, scheduler, _ = _radio(model)
+    outstanding = set(scheduler.unobserved_startup_paths(()))
+    assert outstanding
+    assert _TX_ANTENNA not in outstanding
+
+
+def _ask_and_complete(scheduler: AcquisitionScheduler, now: float) -> bool:
+    """Run one scheduler pass; True when it asked for the antenna."""
+    asked = False
+    for request in scheduler.due_requests(now=now):
+        asked = asked or _TX_ANTENNA in request.paths
+        scheduler.record_dispatch(request.id, paths=request.paths, now=now)
+        scheduler.record_acquisition_result(
+            request,
+            ChangeSet(
+                revision=1,
+                freshness_revision=1,
+                observation_seq=1,
+                changes=(),
+                timestamp_monotonic=now,
+                sources=(),
+                observed_paths=request.paths,
+            ),
+        )
+    return asked
 
 
 @pytest.mark.asyncio
-async def test_silence_on_the_bare_read_leaves_startup_unblocked(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """An unanswered antenna read is held the same way, without an error."""
-    _, scheduler, _ = _radio("IC-7610")
-    scheduler.record_read_timeout((_TX_ANTENNA,), now=1.0)
-    assert _TX_ANTENNA not in set(scheduler.unobserved_startup_paths(()))
-    assert scheduler.startup_defect is None
-    assert [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and "tx_antenna" in record.getMessage()
-    ] == []
-    scheduler.end_refusals((_TX_ANTENNA,))
-    assert _TX_ANTENNA in set(scheduler.unobserved_startup_paths(()))
+@pytest.mark.parametrize("model", ["IC-7610", "IC-7300MK2"])
+async def test_a_later_poll_asks_again_and_publishes_the_change(model: str) -> None:
+    """The antenna is polled again, not read once, and the answer lands."""
+    radio, scheduler, _ = _radio(model)
+
+    async def answer(state: tuple[int, int]) -> None:
+        reply = build_civ_frame(
+            CONTROLLER_ADDR,
+            radio._radio_addr,  # noqa: SLF001
+            0x12,
+            data=bytes(state),
+        )
+        await radio._civ_runtime._route_civ_frame(  # noqa: SLF001
+            parse_civ_frame(reply),
+            generation=radio._civ_epoch,  # noqa: SLF001
+        )
+
+    assert _ask_and_complete(scheduler, now=0.0)
+    await answer(_START_STATE[model])
+    assert not _ask_and_complete(scheduler, now=1.0)
+    assert _ask_and_complete(scheduler, now=30.0)
+    await answer(_FLIPPED_STATE[model])
+
+    expected_tx, expected_rx_path, expected_rx = _EXPECTED_FLIPPED[model]
+    assert _stored(radio, _TX_ANTENNA) == expected_tx
+    assert _stored(radio, expected_rx_path) is expected_rx
 
 
 @contextlib.asynccontextmanager
@@ -357,17 +391,14 @@ def _bare_antenna_reads(sim: MockIcomRadio) -> list[bytes]:
 @_REALTIME
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["IC-7610", "IC-7300MK2"])
-async def test_start_reads_tx_antenna_and_a_later_poll_sees_the_change(
+async def test_start_reads_tx_antenna_end_to_end(
     model: str,
 ) -> None:
-    """The sweep fills the antenna state; a later poll sees a flip.
+    """The connect sweep publishes what the radio holds, by the bare read only.
 
-    The simulator holds the start state before connect, so the connect
-    sweep must publish ``tx_antenna`` and the answering connector's
-    RX-ANT byte. Flipping the simulator state afterwards (no web command)
-    must appear in the store once the production poller re-reads — and
-    every ``0x12`` frame the radio ever received is the bare read, never
-    a selective ``12 00`` / ``12 01``.
+    The simulator holds the start state before connect, so the sweep must
+    publish ``tx_antenna`` and the answering connector's RX-ANT byte, and
+    every ``0x12`` frame it received must be the bare read.
     """
     async with _stack(model, antenna_state=_START_STATE[model]) as (_, sim, radio):
         expected_tx, expected_rx_path, _ = _EXPECTED_START[model]
@@ -382,23 +413,6 @@ async def test_start_reads_tx_antenna_and_a_later_poll_sees_the_change(
             description=f"{model} {expected_rx_path} True at start",
         )
         assert _bare_antenna_reads(sim), "the sweep sent no bare 0x12 read"
-
-        flipped_selected, flipped_rx = _FLIPPED_STATE[model]
-        sim._antenna_selected = flipped_selected  # noqa: SLF001
-        sim._antenna_rx = [0, 0]  # noqa: SLF001
-        sim._antenna_rx[flipped_selected] = flipped_rx  # noqa: SLF001
-        flipped_tx, flipped_rx_path, flipped_rx_value = _EXPECTED_FLIPPED[model]
-        await await_until(
-            lambda: _stored(radio, _TX_ANTENNA) == flipped_tx,
-            timeout=_CHANGE_DEADLINE_S,
-            description=f"{model} tx_antenna {flipped_tx} after the radio-side flip",
-        )
-        await await_until(
-            lambda: _stored(radio, flipped_rx_path) is flipped_rx_value,
-            timeout=_CHANGE_DEADLINE_S,
-            description=f"{model} {flipped_rx_path} {flipped_rx_value} after the flip",
-        )
-        assert _bare_antenna_reads(sim)
 
 
 @_REALTIME
