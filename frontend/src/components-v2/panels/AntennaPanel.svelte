@@ -1,8 +1,13 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { HardwareButton } from '$lib/Button';
   import { deriveAntennaProps, getAntennaHandlers } from '$lib/runtime/adapters/panel-adapters';
+  import { runtime } from '$lib/runtime';
+  import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+  import { antennaBlockedTitle, antennaSwitchBlocks } from '../../semantic/AntennaInstrumentHost.svelte';
 
   const handlers = getAntennaHandlers();
   let p = $derived(deriveAntennaProps());
@@ -18,6 +23,17 @@
   const onSelectAnt1 = handlers.onSelectAnt1;
   const onSelectAnt2 = handlers.onSelectAnt2;
   const onToggleRxAnt = handlers.onToggleRxAnt;
+
+  // MOR-4876: the main face's switch gate, over the same state, caps and TX snapshot.
+  const tx = getManagedAppTxController();
+  let txState = $state.raw(tx.snapshot());
+  onDestroy(tx.subscribe((next) => { txState = next; }));
+  let blocks = $derived.by(() => {
+    const view = toRadioViewModel(runtime.state, runtime.caps, txState);
+    return view === null ? [] : antennaSwitchBlocks(view, txState);
+  });
+  let switchClosed = $derived(blocks.length > 0);
+  let blockedReason = $derived(antennaBlockedTitle(blocks));
 </script>
 
 {#if antennaCount > 1}
@@ -28,10 +44,10 @@
         <HardwareButton
           active={txAntenna === 1}
           pressed={txAntenna === null ? undefined : txAntenna === 1}
-          disabled={!txKnown}
+          disabled={!txKnown || switchClosed}
+          title={controlTooltip('txAntenna', blockedReason)}
           indicator="edge-left"
           color="cyan"
-          title={controlTooltip('txAntenna')}
           onclick={onSelectAnt1}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txAntenna.id }}
         >
@@ -40,10 +56,10 @@
         <HardwareButton
           active={txAntenna === 2}
           pressed={txAntenna === null ? undefined : txAntenna === 2}
-          disabled={!txKnown}
+          disabled={!txKnown || switchClosed}
+          title={controlTooltip('txAntenna', blockedReason)}
           indicator="edge-left"
           color="cyan"
-          title={controlTooltip('txAntenna')}
           onclick={onSelectAnt2}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txAntenna.id }}
         >
@@ -59,10 +75,10 @@
           <HardwareButton
             active={rxAnt ?? false}
             pressed={rxAnt ?? undefined}
-            disabled={!rxKnown}
+            disabled={!rxKnown || switchClosed}
+            title={controlTooltip('rxAntenna', blockedReason)}
             indicator="edge-left"
             color="green"
-            title={controlTooltip('rxAntenna')}
             onclick={onToggleRxAnt}
           >
             RX ANT

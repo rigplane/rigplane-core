@@ -50,6 +50,8 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import StatusBar from './StatusBar.svelte';
   import MetersDockPanel from '../panels/MetersDockPanel.svelte';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../semantic/s-meter-stop-text';
   import { t } from '$lib/i18n';
   import {
     parseVfoLayoutScaleOverrides,
@@ -999,6 +1001,7 @@
            drawn — never a fabricated zero. -->
       <MetersDockPanel
         sValue={(radioState?.active === 'SUB' ? radioState?.sub?.sMeter : radioState?.main?.sMeter) ?? undefined}
+        sTitle={sMeterStopTitle(sMeterStop(caps, radioState?.active === 'SUB' ? radioState?.sub : radioState?.main))}
         powerMeter={radioState?.powerMeter ?? undefined}
         swrMeter={radioState?.swrMeter ?? undefined}
         alcMeter={radioState?.alcMeter ?? undefined}

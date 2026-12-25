@@ -130,6 +130,10 @@ class FakeCatTransport:
         return self._link_health.responding
 
     @property
+    def refusing(self) -> bool:
+        return self._link_health.refusing
+
+    @property
     def no_reply(self) -> bool:
         return self._link_health.no_reply
 

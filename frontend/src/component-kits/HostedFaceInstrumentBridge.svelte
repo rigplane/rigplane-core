@@ -19,6 +19,7 @@
   import type { TxAuxScalarHandles } from '../semantic/tx-aux-scalar';
   import type { VfoOperationHandles } from '../semantic/VfoOperationSeatHost.svelte';
   import MeterRendererSeat from './MeterRendererSeat.svelte';
+  import { sMeterStopTitle } from '../semantic/s-meter-stop-text';
 
   let {
     component: Face,
@@ -117,9 +118,11 @@
          structural, so `signalFrame !== null` does not mean this radio has an
          S meter. `selectedPresent` carries that structural fact, and
          `MeterRendererSeat` renders no signal appearance when it is false. -->
-    <MeterRendererSeat frame={signalFrame.motion} {reading} domain={facts.domain}
-      relevant={facts.relevant} selectedPresent={facts.availability.structural}
-      signalRenderer={meterAppearance.signal} />
+    <div class="signal-seat" title={sMeterStopTitle(facts.stoppedBy)}>
+      <MeterRendererSeat frame={signalFrame.motion} {reading} domain={facts.domain}
+        relevant={facts.relevant} selectedPresent={facts.availability.structural}
+        signalRenderer={meterAppearance.signal} />
+    </div>
   {/if}
 {/snippet}
 {#snippet stationSignal()}{@render stationMeters.signal(stationSignalMeter)}{/snippet}
@@ -151,3 +154,8 @@
     compression: stationCompression,
   } : null,
 } satisfies HostedInstrumentFamiliesV1} />
+
+<style>
+  /* The seat only carries the tooltip; the meter keeps its parent's layout. */
+  .signal-seat { display: contents; }
+</style>

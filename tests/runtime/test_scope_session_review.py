@@ -2553,3 +2553,54 @@ async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monke
             description="the fixture's controller heartbeats reached the server",
         )
         assert len(beats) >= 20
+
+
+async def test_journey_seam_rereads_an_empty_drop_file(tmp_path, monkeypatch):
+    """MOR-6639: Playwright's writeFile creates the seam file empty before the
+    word lands, so the seam must leave the link alone on that tick and read
+    the file again; a 'refuse' arriving a moment later still lands on a
+    connected radio instead of a cable-pulled one."""
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "e2e"))
+    import journey_web_server
+
+    drop_file = tmp_path / "drop"
+    radio = journey_web_server.JourneyRadio(model="IC-7610")
+    await radio.connect()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    await server.start()
+    polls = 0
+    real_exists = Path.exists
+
+    def counting_exists(self):
+        nonlocal polls
+        if self == drop_file:
+            polls += 1
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", counting_exists)
+    seam = asyncio.create_task(
+        journey_web_server._rig_link_seam(radio, server, drop_file)
+    )
+    try:
+        drop_file.write_text("")
+        # No fixed sleep: the generous bound only ends a stuck run, while the
+        # wait itself ends once the seam has polled the empty file three
+        # times without touching the link.
+        await await_until(
+            lambda: polls >= 3,
+            description="the seam polled the empty drop file three times",
+        )
+        assert radio.connected
+        assert not radio.radio_refusing
+        drop_file.write_text("refuse")
+        await await_until(
+            lambda: radio.radio_refusing,
+            description="the seam read 'refuse' from the drop file",
+        )
+        assert radio.connected
+    finally:
+        seam.cancel()
+        await asyncio.gather(seam, return_exceptions=True)
+        await server.stop()

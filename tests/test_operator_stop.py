@@ -83,6 +83,9 @@ class _LanLogins:
 
     async def _login(self) -> None:
         self.attempts += 1
+        # The real ``_connect_once`` resets both before anything can raise.
+        self.radio._last_status_error = 0
+        self.radio._last_auth_error = 0
         self.radio._conn_state = RadioConnectionState.CONNECTING
         await self.answer()
 

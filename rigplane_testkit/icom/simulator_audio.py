@@ -221,7 +221,9 @@ class AudioPortMixin:
         from rigplane_testkit.icom.simulator import _MockProtocol
 
         loop = asyncio.get_running_loop()
-        hint = self._actual_civ_port + 1 if self._actual_civ_port else 0
+        # The CI-V port can be the last one (65535 is inside the macOS ephemeral
+        # range), and there is no next port to try.
+        hint = self._actual_civ_port + 1 if 0 < self._actual_civ_port < 65535 else 0
         try:
             transport, proto = await loop.create_datagram_endpoint(
                 lambda: _MockProtocol(self, "audio"),

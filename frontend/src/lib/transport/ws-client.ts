@@ -1494,8 +1494,9 @@ export function sendCommand(
   // request-driven values across a disconnect — this `_ctrl.isConnected()`
   // guard is what keeps the two policies from double-judging the same
   // command.)
-  if (_ctrl.isConnected() && !isLiveRadioAvailable() && pttIntent(name, params) !== 'off') {
-    if (pttIntent(name, params) === null) {
+  const intent = pttIntent(name, params);
+  if (_ctrl.isConnected() && !isLiveRadioAvailable(intent === 'on') && intent !== 'off') {
+    if (intent === null) {
       _ctrl.rejectNonPtt(commandId, 'radio health is degraded');
     }
     reportRadioLinkRefusal(name);
