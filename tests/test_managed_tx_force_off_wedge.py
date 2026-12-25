@@ -114,7 +114,6 @@ def _assert_wire_order(writes, never_wire=False):
 
 async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
     authority = composition.authority
-    second_key = None
     try:
         await _command(web, "transmit_on")
         await await_until(ptt, description="the first ON to key")
@@ -123,8 +122,15 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
             lambda: _clean(authority) and not ptt(),
             description="the first force_off to settle",
         )
-        second_key = asyncio.create_task(
-            _http_json(web.port, "POST", _PATH, {"operation": "transmit_on"})
+        # The gate holds this ON past the attempt budget, so the key is refused (MOR-6617).
+        status, body = await _http_json(
+            web.port, "POST", _PATH, {"operation": "transmit_on"}
+        )
+        assert status == 409 and body == dict(
+            ok=False,
+            operation="transmit_on",
+            result="rejected",
+            code=ManagedTxRefusalReason.OTHER,
         )
         if gate.prewire:
             await await_until(
@@ -144,13 +150,6 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
         generation = authority.snapshot_nowait().provider_generation
         await _command(web, "force_off")
         pending = authority.snapshot_nowait().state.pending_effect
-        status, body = await second_key
-        assert status == 409 and body == dict(
-            ok=False,
-            operation="transmit_on",
-            result="rejected",
-            code=ManagedTxRefusalReason.OTHER,
-        )
         gate.release.set()
         if not gate.prewire:
             await await_until(
@@ -177,9 +176,6 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
         _assert_wire_order(gate.frames)
     finally:
         gate.release.set()
-        if second_key is not None:
-            second_key.cancel()
-            await asyncio.gather(second_key, return_exceptions=True)
         try:
             if gate.delivery is not None:
                 await asyncio.wait_for(gate.delivery, 1)
@@ -190,7 +186,6 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
                 )
 
 
-@pytest.mark.realtime(reason="real HTTP sockets and timed CI-V wire gates")
 @pytest.mark.parametrize("gap_ms", (*_GAPS_MS, "never-wire"))
 async def test_serial_force_off_survives_superseded_on(tmp_path, monkeypatch, gap_ms):
     fake = ic705_usb_fake()
@@ -246,7 +241,6 @@ async def test_serial_force_off_survives_superseded_on(tmp_path, monkeypatch, ga
 
 
 @pytest.mark.mock_integration
-@pytest.mark.realtime(reason="real HTTP and UDP sockets with timed CI-V wire gates")
 @pytest.mark.parametrize("gap_ms", (*_GAPS_MS, "never-wire", "pending"))
 async def test_lan_force_off_survives_superseded_on(tmp_path, monkeypatch, gap_ms):
     stack = await _stand_up_stack(

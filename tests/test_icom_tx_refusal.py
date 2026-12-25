@@ -141,13 +141,28 @@ async def test_simulator_key_reply_is_the_typed_write_result(
         assert radio.radio_state.ptt is False
 
 
-@pytest.mark.parametrize("result", [None, *ActuationResult])
-async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(result):
+@pytest.mark.parametrize(
+    "result,superseded,expected_refusal",
+    [
+        (None, False, None),
+        (ActuationResult.ACCEPTED, False, None),
+        (ActuationResult.REJECTED, False, ManagedTxRefusalReason.RADIO_REFUSED),
+        (ActuationResult.REJECTED, True, ManagedTxRefusalReason.RADIO_REFUSED),
+        (ActuationResult.UNCERTAIN, False, ManagedTxRefusalReason.OTHER),
+        (ActuationResult.UNCERTAIN, True, None),
+    ],
+)
+async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(
+    result, superseded, expected_refusal
+):
     settlement = (
         None
         if result is None
         else ActuationSettled(
-            EffectToken(1, 1, "shared-key"), ActuationOperation.PTT_ON, result
+            EffectToken(1, 1, "shared-key"),
+            ActuationOperation.PTT_ON,
+            result,
+            superseded=superseded,
         )
     )
     transition = ManagedTxTransition(ManagedTxState(), ManagedTxOutcome.ACCEPTED)
@@ -168,10 +183,6 @@ async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(result
         command=None, positive_tx_ready=ready, positive_tx_submission=submission
     )
     try:
-        expected_refusal = {
-            ActuationResult.REJECTED: ManagedTxRefusalReason.RADIO_REFUSED,
-            ActuationResult.UNCERTAIN: ManagedTxRefusalReason.OTHER,
-        }.get(result)
         if expected_refusal is not None:
             with pytest.raises(ManagedTxActuationRefused) as refused:
                 await execute_positive_tx_queue_entry(entry)
@@ -993,3 +1004,101 @@ async def test_release_after_a_lost_key_ack_goes_out_within_the_ack_bound(
             await clock.elapse(10.0)
             assert shutdown.done()
             await shutdown
+
+
+@pytest.mark.parametrize("release_after", [0.0, 0.05])
+@virtual_clock
+async def test_quick_release_before_the_key_ack_is_not_a_refusal(
+    clock, monkeypatch, tmp_path, release_after
+):
+    async with (
+        _lost_key_ack_radio(clock, monkeypatch) as (radio, transport),
+        _managed_virtual_server(radio, clock, tmp_path) as (server, composition),
+    ):
+        transport.emitted.clear()
+        ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+        handler = ControlHandler(
+            ws,
+            radio,
+            "test",
+            radio.model,
+            server=server,
+            managed_tx_authority=composition.authority,
+            session_id="quick-tap",
+        )
+        handler._publish_session_liveness(live=True)
+        key = asyncio.create_task(handler._dispatch_command("key", "ptt_on", {}))
+        off = None
+        try:
+            await clock.elapse(release_after)
+            assert transport.ptt_on
+            assert not key.done()
+            off = asyncio.create_task(handler._dispatch_command("off", "ptt_off", {}))
+            await clock.elapse(authority_module.ATTEMPT_TIMEOUT_S)
+            assert key.done() and off.done()
+            await asyncio.gather(key, off)
+            replies = [decode_json(c.args[0]) for c in ws.send_text.await_args_list]
+            assert {r["id"]: r["ok"] for r in replies} == {"key": True, "off": True}
+            assert [
+                frame.data
+                for _, frame in transport.emitted
+                if frame.command == 0x1C and frame.sub == 0 and frame.data
+            ] == [b"\x01", b"\x00"]
+            assert not transport.ptt_on
+            assert (
+                composition.authority.snapshot_nowait().state.intent.kind
+                is ManagedTxIntentKind.RX
+            )
+        finally:
+            tasks = (key,) if off is None else (key, off)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@virtual_clock
+async def test_http_key_succeeds_when_force_off_displaces_written_key(
+    clock, monkeypatch, tmp_path
+):
+    async with (
+        _lost_key_ack_radio(clock, monkeypatch) as (radio, transport),
+        _managed_virtual_server(radio, clock, tmp_path) as (server, composition),
+    ):
+        transport.emitted.clear()
+        key_writer, off_writer = _Writer(), _Writer()
+        key = asyncio.create_task(_http_key(server, key_writer))
+        off = None
+        try:
+            await clock.elapse(0)
+            assert transport.ptt_on
+            assert not key.done()
+            reader, headers = _reader({"operation": "force_off"})
+            off = asyncio.create_task(
+                server._handle_http(
+                    off_writer,
+                    "POST",
+                    "/api/v1/managed-transmit/command",
+                    headers=headers,
+                    reader=reader,
+                )
+            )
+            await clock.elapse(authority_module.ATTEMPT_TIMEOUT_S)
+            assert key.done() and off.done()
+            await asyncio.gather(key, off)
+            assert key_writer.status == off_writer.status == 202
+            assert key_writer.payload["ok"] is True
+            assert [
+                frame.data
+                for _, frame in transport.emitted
+                if frame.command == 0x1C and frame.sub == 0 and frame.data
+            ][:2] == [b"\x01", b"\x00"]
+            assert not transport.ptt_on
+            assert (
+                composition.authority.snapshot_nowait().state.intent.kind
+                is ManagedTxIntentKind.RX
+            )
+        finally:
+            tasks = (key,) if off is None else (key, off)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

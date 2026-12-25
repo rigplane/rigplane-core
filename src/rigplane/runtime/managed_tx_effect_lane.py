@@ -113,6 +113,7 @@ class _Outcome:
     error: str | None
     timed_out: bool = False
     refusal_reason: ManagedTxRefusalReason | None = None
+    superseded: bool = False
 
 
 @dataclass(slots=True)
@@ -175,6 +176,7 @@ class ManagedTxEffectLane:
             outcome.result,
             outcome.error,
             outcome.refusal_reason,
+            superseded=outcome.superseded,
         )
 
     async def settle_abort(
@@ -257,7 +259,7 @@ class ManagedTxEffectLane:
                         active_scope < scope
                         and active.operation is not ActuationOperation.FORCE_RECEIVE
                     ):
-                        self._displace_locked(active)
+                        self._displace_locked(active, superseded=True)
             slot = _slot(operation)
             if not stale_release:
                 if slot in self._slots or not self._bind_family_locked(
@@ -276,7 +278,7 @@ class ManagedTxEffectLane:
                 )
                 claim.isolation = tuple(self._displaced)
                 for active in active_ons:
-                    if barrier := self._displace_locked(active):
+                    if barrier := self._displace_locked(active, superseded=True):
                         claim.isolation += (barrier,)
                 if self._isolation is not None:
                     _, task, _ = self._isolation
@@ -443,19 +445,11 @@ class ManagedTxEffectLane:
     async def _cancel_waiter(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not claim.result.done():
-                self._displace_locked(
-                    claim,
-                    before="attempt cancelled before dispatch",
-                    after="attempt cancelled after dispatch",
-                )
+                self._displace_locked(claim, superseded=False)
             return claim.result.result()
 
     def _displace_locked(
-        self,
-        claim: _Claim,
-        *,
-        before: str = "superseded before dispatch",
-        after: str = "superseded after dispatch",
+        self, claim: _Claim, *, superseded: bool
     ) -> asyncio.Task[None] | None:
         if claim.result.done():
             return None
@@ -468,7 +462,11 @@ class ManagedTxEffectLane:
         result = (
             ActuationResult.UNCERTAIN if claim.started else ActuationResult.REJECTED
         )
-        claim.result.set_result(_Outcome(result, after if claim.started else before))
+        reason = "superseded" if superseded else "attempt cancelled"
+        phase = "after dispatch" if claim.started else "before dispatch"
+        claim.result.set_result(
+            _Outcome(result, f"{reason} {phase}", superseded=superseded)
+        )
         if claim.started and claim.operation in _ON_OPERATIONS:
             return self._isolate_locked(claim, poison=False)
         return None

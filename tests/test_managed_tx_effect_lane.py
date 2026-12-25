@@ -178,6 +178,7 @@ async def test_started_timeout_is_uncertain_and_poisons_generation_once() -> Non
     settled = await settle(lane, effect(), 0.01)
     assert started.is_set() and settled.result is ActuationResult.UNCERTAIN
     assert settled.error == "attempt deadline expired"
+    assert not settled.superseded
     await asyncio.wait_for(ignored_cancel.wait(), 0.2)
     await asyncio.sleep(0)
     assert poisoned == [7]
@@ -231,6 +232,7 @@ async def test_provider_failure_is_uncertain(
     settled = await settle(lane, effect())
     await asyncio.sleep(0)
     assert settled.result is ActuationResult.UNCERTAIN
+    assert not settled.superseded
     assert poisoned == []
 
 
@@ -263,6 +265,7 @@ async def test_force_receive_cancels_and_joins_inflight_on_without_poison() -> N
     assert forced.result is ActuationResult.ACCEPTED
     assert displaced.result is ActuationResult.UNCERTAIN
     assert displaced.error == "superseded after dispatch"
+    assert displaced.superseded
     assert actuator.calls[-2:] == [(force.token, force.operation)] * 2
     await asyncio.sleep(0)
     assert poisoned == []
@@ -403,6 +406,7 @@ async def test_force_receive_rejects_queued_on_without_dispatch_or_poison() -> N
     queued_result = await queued
     assert queued_result.result is ActuationResult.REJECTED
     assert queued_result.error == "superseded before dispatch"
+    assert queued_result.superseded
     assert queued_effect.token not in [token for token, _ in actuator.calls]
     await asyncio.sleep(0)
     assert poisoned == []
@@ -557,7 +561,10 @@ async def test_live_claim_currency_blocks_resistant_write(edge: str) -> None:
             now[0] = 103
         else:
             task.cancel()
-            await asyncio.wait_for(task, 1)
+            cancelled_settlement = await asyncio.wait_for(task, 1)
+            assert cancelled_settlement is not None
+            assert cancelled_settlement.result is ActuationResult.UNCERTAIN
+            assert not cancelled_settlement.superseded
             await asyncio.wait_for(cancelled.wait(), 1)
         assert not guard(), f"{edge} left the old pre-write callback current"
         release.set()

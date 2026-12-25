@@ -1208,7 +1208,11 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     settlement = await receipt.wait_settlement()
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
-    if settlement is not None and settlement.result is ActuationResult.UNCERTAIN:
+    if (
+        settlement is not None
+        and settlement.result is ActuationResult.UNCERTAIN
+        and not settlement.superseded
+    ):
         raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
 
 
