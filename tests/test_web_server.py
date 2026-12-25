@@ -205,7 +205,7 @@ async def _ws_send_text(writer: asyncio.StreamWriter, text: str) -> None:
 
 async def _ws_recv_frame(
     reader: asyncio.StreamReader,
-    timeout: float = 10.0,
+    timeout: float | None = 10.0,
 ) -> tuple[int, bytes]:
     """Read one (unmasked) server→client WebSocket frame, skipping ping/pong."""
     while True:

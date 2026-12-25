@@ -143,6 +143,7 @@ __all__ = [
     "ModeCatalogCapable",
     "PreampCatalogCapable",
     "MeterCalibrationCapable",
+    "provider_meter_calibrations",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1617,7 +1618,7 @@ class MeterCalibrationCapable(Protocol):
     the external rigctld client states Hamlib's value-domain geometry
     (dB re S9 for STRENGTH, a true ratio for SWR), keyed the way the
     ``meterCalibrations`` document keys them. A level the daemon never
-    listed has no table. The tuple of points per key follows
+    listed has no table. The points in each list follow
     :class:`rigplane.core.types.MeterCalibrationPoint`.
     """
 

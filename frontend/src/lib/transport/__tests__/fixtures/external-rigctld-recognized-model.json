@@ -1437,6 +1437,7 @@
           "rigConnected": true,
           "session": {
             "busy": false,
+            "operatorStop": null,
             "retryInSeconds": null
           }
         },
@@ -4556,6 +4557,7 @@
           "rigConnected": true,
           "session": {
             "busy": false,
+            "operatorStop": null,
             "retryInSeconds": null
           }
         },

@@ -2185,8 +2185,30 @@ _ACQUISITION_POLICY_KEYS = frozenset(
 
 #: Operator keys an ``available_when`` clause may carry; a clause must use
 #: exactly one of them alongside its ``field``.
-_AVAILABILITY_OPERATOR_KEYS = ("in", "not_in", "min", "max", "equals")
-_AVAILABILITY_CLAUSE_KEYS = frozenset({"field", *_AVAILABILITY_OPERATOR_KEYS})
+_AVAILABILITY_OPERATOR_KEYS = (
+    "in",
+    "not_in",
+    "min",
+    "max",
+    "equals",
+    "same_receiver_as",
+)
+_AVAILABILITY_CLAUSE_KEYS = frozenset(
+    {"field", "only_while", *_AVAILABILITY_OPERATOR_KEYS}
+)
+
+
+def _clause_field_path(
+    filename: str, label: str, raw_clause: dict[str, Any], key: str
+) -> FieldPath:
+    if not isinstance(raw_clause.get(key), str):
+        raise RigLoadError(f"{filename}: {label}.{key} must be a field path string")
+    try:
+        return FieldPath.parse(raw_clause[key])
+    except ValueError as exc:
+        raise RigLoadError(
+            f"{filename}: {label}.{key} is not a field path: {exc}"
+        ) from exc
 
 
 def _parse_available_when(
@@ -2204,14 +2226,7 @@ def _parse_available_when(
         if not isinstance(raw_clause, dict):
             raise RigLoadError(f"{filename}: {label} must be a table")
         _reject_unknown_keys(filename, label, raw_clause, _AVAILABILITY_CLAUSE_KEYS)
-        if not isinstance(raw_clause.get("field"), str):
-            raise RigLoadError(f"{filename}: {label}.field must be a field path string")
-        try:
-            path = FieldPath.parse(raw_clause["field"])
-        except ValueError as exc:
-            raise RigLoadError(
-                f"{filename}: {label}.field is not a field path: {exc}"
-            ) from exc
+        path = _clause_field_path(filename, label, raw_clause, "field")
         present = [key for key in _AVAILABILITY_OPERATOR_KEYS if key in raw_clause]
         if len(present) != 1:
             raise RigLoadError(
@@ -2224,9 +2239,21 @@ def _parse_available_when(
             raise RigLoadError(f"{filename}: {label}.{operator} must be a list")
         if operator in ("min", "max"):
             operand = _strict_policy_float(filename, label, operator, operand)
+        if operator == "same_receiver_as":
+            operand = _clause_field_path(filename, label, raw_clause, operator)
+        only_while = (
+            _clause_field_path(filename, label, raw_clause, "only_while")
+            if "only_while" in raw_clause
+            else None
+        )
         try:
             clauses.append(
-                AvailabilityClause(field=path, operator=operator, value=operand)
+                AvailabilityClause(
+                    field=path,
+                    operator=operator,
+                    value=operand,
+                    only_while=only_while,
+                )
             )
         except ValueError as exc:
             raise RigLoadError(f"{filename}: {label} invalid: {exc}") from exc

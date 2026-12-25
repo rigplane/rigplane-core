@@ -30,7 +30,8 @@
   Part of #840 / epic #818 mobile IA followup.
 -->
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
+  import { pttKeyLabel } from './ptt-key-label';
   import { Mic, MicOff } from 'lucide-svelte';
   import type { PttHold } from '../wiring/managed-tx-gesture';
   import type { ManagedTxClaim } from '../../semantic/rx-tx-surface';
@@ -47,6 +48,9 @@
   let { mode, hold, claim = 'none' }: Props = $props();
 
   // Latched mode skips the guard so a tap unlatches at once.
+  // MOR-6429: the text is the shared `pttKeyLabel` rule — the same mode
+  // and claim the landscape key reads — icons and look below are untouched.
+  let label = $derived(pttKeyLabel(mode, claim));
   const guard = () => (mode === 'latched' ? null : { delayMs: 50, moveCancelPx: 8 });
   const holdButton = (node: HTMLElement) => hold.attach(node, { guard });
 </script>
@@ -54,31 +58,21 @@
 <!-- Unkey is never gated: in latched mode this button only releases TX. -->
 <button
   {...{ [CAPABILITY_ATTRIBUTE]: mode === 'latched' ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+  {...{ [UNKEY_ATTRIBUTE]: mode === 'latched' ? '' : undefined }}
   class="ptt-fab"
   class:ptt-fab-held={mode === 'held'}
   class:ptt-fab-latched={mode === 'latched'}
   use:holdButton
   aria-label={mode === 'latched' ? 'Release TX lock' : 'Push to talk'}
 >
-  {#if mode === 'latched' && claim === 'on-air'}
+  {#if mode === 'latched'}
     <MicOff size={28} />
-    <span class="ptt-fab-label">TX LOCK</span>
-  {:else if mode === 'latched' && claim === 'unconfirmed'}
-    <MicOff size={28} />
-    <span class="ptt-fab-label">TX… LOCK</span>
-  {:else if mode === 'latched'}
-    <MicOff size={28} />
-    <span class="ptt-fab-label">KEYING…</span>
-  {:else if mode === 'held' && claim === 'on-air'}
-    <span class="ptt-fab-tx">TX</span>
-  {:else if mode === 'held' && claim === 'unconfirmed'}
-    <span class="ptt-fab-tx">TX…</span>
-  {:else if mode === 'held'}
-    <Mic size={28} />
-    <span class="ptt-fab-label">PTT</span>
+    <span class="ptt-fab-label">{label}</span>
+  {:else if mode === 'held' && (claim === 'on-air' || claim === 'unconfirmed')}
+    <span class="ptt-fab-tx">{label}</span>
   {:else}
     <Mic size={28} />
-    <span class="ptt-fab-label">PTT</span>
+    <span class="ptt-fab-label">{label}</span>
   {/if}
 </button>
 

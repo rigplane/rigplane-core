@@ -19,7 +19,8 @@ from ..profiles import RadioProfile
 __all__ = [
     "attenuator_wire_steps",
     "dump_state_with_radio_facts",
-    "preamp_wire_steps",
+    "preamp_step_to_wire",
+    "preamp_wire_to_step",
 ]
 
 #: Hamlib keeps a level list in 8 slots (``HAMLIB_MAXDBLSTSIZ``) and the
@@ -31,7 +32,7 @@ _PREAMP_LINE = 17
 _ATTENUATOR_LINE = 18
 
 
-def preamp_wire_steps(radio: object, profile: object) -> dict[int, int] | None:
+def _preamp_wire_steps(radio: object, profile: object) -> dict[int, int] | None:
     """Native preamp step -> number on the rigctld wire, "off" left out.
 
     A provider-owned backend names its daemon's values; otherwise the
@@ -49,6 +50,30 @@ def preamp_wire_steps(radio: object, profile: object) -> dict[int, int] | None:
     return {step: step for step in profile.pre_values if step != 0}
 
 
+def preamp_step_to_wire(radio: object, profile: object, step: object) -> int | None:
+    """Return the wire number for a native preamp step, if it has one."""
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        return None
+    steps = _preamp_wire_steps(radio, profile)
+    if step == 0 or steps is None:
+        return step
+    return steps.get(step)
+
+
+def preamp_wire_to_step(radio: object, profile: object, value: float) -> int:
+    """Return the native step nearest to the requested wire number."""
+    number = round(value)
+    steps = _preamp_wire_steps(radio, profile)
+    if steps is None:
+        return number
+    if not steps and number > 0:
+        raise ValueError("the radio names no preamp step")
+    return min(
+        (0, *sorted(steps)),
+        key=lambda step: abs(steps.get(step, 0) - number),
+    )
+
+
 def attenuator_wire_steps(radio: object, profile: object) -> tuple[int, ...] | None:
     """Attenuator values of the rigctld wire, "off" included.
 
@@ -57,7 +82,7 @@ def attenuator_wire_steps(radio: object, profile: object) -> tuple[int, ...] | N
     """
     steps = attenuator_steps(radio)
     if steps is None and isinstance(profile, RadioProfile):
-        steps = profile.att_values
+        steps = profile.att_values or None
     return steps
 
 
@@ -84,7 +109,7 @@ def dump_state_with_radio_facts(
         NO_HAMLIB_MODEL_PLACEHOLDER if hamlib_model_id is None else hamlib_model_id
     )
     lines[_PREAMP_LINE] = _level_list(
-        (preamp_wire_steps(radio, profile) or {}).values()
+        (_preamp_wire_steps(radio, profile) or {}).values()
     )
     lines[_ATTENUATOR_LINE] = _level_list(attenuator_wire_steps(radio, profile) or ())
     return lines

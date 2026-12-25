@@ -41,6 +41,7 @@ from rigplane.core.acquisition_scheduler import (
 from rigplane.core.state_diagnostics import StateDiagnosticsRecorder
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.radio_state import RadioState
+from rigplane.rigctld.contract import RigctldConfig
 from rigplane.web.radio_poller import CommandQueue, PttOff, RadioPoller, SetPower
 from rigplane.web.runtime_helpers import classify_radio_health
 from rigplane.web.server import WebServer
@@ -182,6 +183,53 @@ async def test_lan_poll_loop_keeps_acquiring_without_serial_transport(
         await virtual_clock.elapse(0.3)
         send_query.assert_awaited_once()
         assert probe.await_count >= 3
+    finally:
+        task.cancel()
+        await await_until(task.done, timeout=2.0, description="poller shutdown")
+        await task
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7610"])
+async def test_lan_link_restored_ends_the_error_backoff(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+) -> None:
+    """MOR-6447: a command right after a reconnect waited out the old backoff.
+
+    The pause grows to 5 s while the link is down, and rigctld refuses a key
+    that is not taken within its command timeout.
+    """
+    radio = _make_radio(model=model)
+    radio.backend_id = "rigplane"
+    radio.connected = False
+    radio.radio_ready = False
+    poller, _ = _poller_with_counted_wire(radio)
+
+    async def query() -> None:
+        if not radio.connected:
+            raise ConnectionError("Not connected to radio")
+
+    probe = AsyncMock(side_effect=query)
+    monkeypatch.setattr(poller, "_send_query", probe)
+    monkeypatch.setattr(poller, "_fetch_nb_controls", AsyncMock())
+    monkeypatch.setattr(poller, "_fetch_mod_inputs", AsyncMock())
+    task = asyncio.create_task(poller._run())  # noqa: SLF001
+    try:
+        # 0.5 s, 1.0 s, ... between the probes of a link that stays down.
+        await virtual_clock.elapse(30.0)
+        assert probe.await_count <= 12
+        sent = probe.await_count
+        await virtual_clock.elapse(4.0)
+        assert probe.await_count <= sent + 1
+
+        radio.connected = True
+        radio.radio_ready = True
+        done = asyncio.get_running_loop().create_future()
+        poller._queue.put_ordered(SetPower(50), future=done)  # noqa: SLF001
+        await virtual_clock.elapse(RigctldConfig().command_timeout / 2)
+        assert done.done()
     finally:
         task.cancel()
         await await_until(task.done, timeout=2.0, description="poller shutdown")

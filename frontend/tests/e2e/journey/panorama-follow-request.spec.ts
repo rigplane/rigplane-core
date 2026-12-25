@@ -623,6 +623,9 @@ test('IC-705: rotating the phone after a chosen 200 kHz window writes no span an
  * subscription carries requestSeq 0 through the shared surface mechanism.
  */
 test('IC-705: switching to the dual-sdr-face presentation after a chosen span writes no span', async ({ page }, info) => {
+  // MOR-6565: dual-sdr-face is hidden in the shipped build; this opt-in
+  // (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts) keeps the selector offering it.
+  await page.addInitScript(() => localStorage.setItem('rigplane:show-hidden-layouts', '1'));
   const h = await boot(page, info, Number(process.env.PANORAMA_SWAP_PORT_PANADAPTER ?? 22346));
   try {
     await chooseSpan(page, h, 20_000);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -26,6 +27,8 @@ from ...core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ...core.tx_observation import TxStateReading
+from ...core.types import MeterCalibrationPoint
+from ...profiles import attenuator_on_step
 from ...radio_state import RadioState
 from ...runtime._poller_types import (
     canonicalize_level_command,
@@ -52,7 +55,6 @@ from .transport import (
     parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
-from ...profiles import MeterCalibrationPoint, attenuator_on_step
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -1064,15 +1066,14 @@ class RigctldClientRadio:
         the control masks are forgotten with them -- a daemon that
         refuses ``+\\dump_state`` after a reconnect leaves support
         unknown (``None``), so all six tags stay declared, instead of
-        keeping the previous radio's answer. MOR-6177: the meter and
-        power level masks join the same forget -- a reconnect starts
-        with no meters and no power control, never the previous radio's
-        listing. The mode list is deliberately not forgotten (MOR-6175):
-        the client's own reconnect is the same address and the same
-        daemon, so it keeps the list and never asks ``M ?`` again -- only
-        an explicit ``connect()`` resets ``_modes_asked`` itself. A
-        release that is owed still goes first: the once-reads below keep
-        their own ``release_required`` guard.
+        keeping the previous radio's answer. The attenuator list and
+        meter/power masks are also connection-scoped. The mode list is
+        deliberately not forgotten (MOR-6175): the client's own
+        reconnect is the same address and the same daemon, so it keeps
+        the list and never asks ``M ?`` again -- only an explicit
+        ``connect()`` resets ``_modes_asked`` itself. A release that is
+        owed still goes first: the once-reads below keep their own
+        ``release_required`` guard.
         """
         self._preamp_db_values = ()
         self._attenuator_db_values = ()
@@ -2059,17 +2060,17 @@ def _float_to_level_255(value: float) -> int:
 def _parse_level_255(line: str, name: str) -> int:
     try:
         value = float(line)
-    except ValueError as exc:
+        return _float_to_level_255(value)
+    except (ValueError, OverflowError) as exc:
         raise CommandError(
             f"External rigctld returned malformed {name}: {line!r}."
         ) from exc
-    return _float_to_level_255(value)
 
 
 def _parse_int_level(line: str, name: str) -> int:
     try:
         return int(float(line))
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise CommandError(
             f"External rigctld returned malformed {name}: {line!r}."
         ) from exc
@@ -2089,7 +2090,7 @@ def _parse_swr(line: str) -> float:
         raise CommandError(
             f"External rigctld returned malformed SWR: {line!r}."
         ) from exc
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise CommandError(f"External rigctld returned invalid SWR: {value}.")
     return value
 

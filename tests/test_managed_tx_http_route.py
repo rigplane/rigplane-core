@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -21,6 +25,10 @@ from rigplane.runtime.managed_tx_state import (
     ReleasePlan,
 )
 from rigplane.web.server import WebConfig, WebServer
+from test_web_command_batch_http import (
+    _post_json,
+    _radio,
+)
 
 
 class _Writer:
@@ -433,3 +441,293 @@ async def test_command_body_accepts_only_latched_transmit_and_force_off(
     assert writer.status == 400
     assert writer.payload["error"] == "invalid_request"
     assert authority.calls == []
+
+
+def _local_plain_server() -> WebServer:
+    """Local-mode server with its real controller, a fake radio, no managed port."""
+    radio = _radio()
+    radio.send_civ_transaction = AsyncMock(
+        return_value=SimpleNamespace(status="sent", frame=None, frame_bytes=None)
+    )
+    return WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+
+
+async def _grant_then_end_session(server: WebServer) -> str:
+    """Grant a local controller session, then end it; return the dead key."""
+    grant = server._controller.acquire("browser")  # noqa: SLF001
+    key = grant["controller_key"]
+    assert isinstance(key, str)
+    server._controller.revoke()  # noqa: SLF001
+    await server._controller.settle()  # noqa: SLF001
+    return key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_kind",
+    ("ended", "unknown", "malformed"),
+    ids=("ended-session-key", "unknown-well-formed-key", "malformed-key"),
+)
+async def test_dead_key_force_off_reaches_authority_like_no_key(
+    key_kind: str,
+) -> None:
+    """A refused key still ends a transmission (MOR-6352).
+
+    An ended session key — like an unknown well-formed or a malformed
+    key — is refused by ``controller.credential``, yet a body that only
+    ends the transmission is dispatched exactly as the same keyless
+    request, with one ``submit_force_off`` on the authority.
+    """
+    authority = _Authority()
+    server = _server(authority)
+    if key_kind == "ended":
+        key = await _grant_then_end_session(server)
+    elif key_kind == "unknown":
+        key = secrets.token_hex(32)
+    else:
+        key = "not-a-key"
+    reader, headers = _reader({"operation": "force_off"})
+    headers["x-rigplane-controller"] = key
+    writer = _Writer()
+
+    await server._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/managed-transmit/command",
+        headers=headers,
+        reader=reader,
+    )
+
+    assert writer.status == 202
+    assert writer.payload == {
+        "ok": True,
+        "operation": "force_off",
+        "result": "accepted",
+    }
+    assert authority.calls == ["force_off"]
+
+
+@pytest.mark.asyncio
+async def test_dead_key_transmit_on_keeps_todays_refusal() -> None:
+    """A dead key that would key the transmitter stays 403, byte for byte."""
+    authority = _Authority()
+    server = _server(authority)
+    key = await _grant_then_end_session(server)
+    reader, headers = _reader({"operation": "transmit_on"})
+    headers["x-rigplane-controller"] = key
+    writer = _Writer()
+
+    await server._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/managed-transmit/command",
+        headers=headers,
+        reader=reader,
+    )
+
+    assert writer.status == 403
+    assert writer.payload == {
+        "error": "controller_invalid",
+        "code": "controller_refused",
+    }
+    assert authority.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dead_key_force_off_with_extra_key_keeps_refusal() -> None:
+    """Only exactly ``{"operation": "force_off"}`` ends on a dead key."""
+    authority = _Authority()
+    server = _server(authority)
+    key = await _grant_then_end_session(server)
+    reader, headers = _reader({"operation": "force_off", "x": 1})
+    headers["x-rigplane-controller"] = key
+    writer = _Writer()
+
+    await server._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/managed-transmit/command",
+        headers=headers,
+        reader=reader,
+    )
+
+    assert writer.status == 403
+    assert writer.payload == {
+        "error": "controller_invalid",
+        "code": "controller_refused",
+    }
+    assert authority.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    (
+        ("/api/v1/commands", {"name": "ptt_off", "params": {}}),
+        ("/api/v1/commands", {"name": "ptt", "params": {"state": False}}),
+    ),
+    ids=("ptt-off", "ptt-state-false"),
+)
+async def test_dead_key_typed_end_matches_keyless_request(
+    path: str, payload: dict[str, Any]
+) -> None:
+    """A dead key on a typed end reaches the handler like no key does."""
+    server = _local_plain_server()
+    try:
+        key = await _grant_then_end_session(server)
+        keyless = await _post_json(server, path, dict(payload))
+        keyed = await _post_json(
+            server, path, dict(payload), headers={"x-rigplane-controller": key}
+        )
+        assert keyless.response_status != 403
+        assert keyed.response_status == keyless.response_status
+        assert keyed.response_body == keyless.response_body
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_dead_key_end_only_batch_matches_keyless_request() -> None:
+    """A dead key on an end-only batch reaches the handler like no key does."""
+    server = _local_plain_server()
+    payload = {
+        "steps": [
+            {"name": "ptt_off", "params": {}},
+            {
+                "type": "raw_civ_transaction",
+                "command": 0x28,
+                "sub": 0x00,
+                "data": "00",
+                "expect": "none",
+            },
+        ]
+    }
+    try:
+        key = await _grant_then_end_session(server)
+        keyless = await _post_json(server, "/api/v1/commands/batch", dict(payload))
+        keyed = await _post_json(
+            server,
+            "/api/v1/commands/batch",
+            dict(payload),
+            headers={"x-rigplane-controller": key},
+        )
+        assert keyless.response_status != 403
+        assert keyed.response_status == keyless.response_status
+        assert keyed.response_body == keyless.response_body
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_dead_key_raw_end_frame_reaches_radio() -> None:
+    """A dead key on a raw end frame executes, like the keyless request."""
+    server = _local_plain_server()
+    payload = {"command": 0x1C, "sub": 0x00, "data": "00", "expect": "none"}
+    try:
+        key = await _grant_then_end_session(server)
+        keyless = await _post_json(
+            server,
+            "/api/v1/civ/transaction",
+            dict(payload),
+        )
+        keyed = await _post_json(
+            server,
+            "/api/v1/civ/transaction",
+            dict(payload),
+            headers={"x-rigplane-controller": key},
+        )
+        assert keyless.response_status == 200
+        assert keyed.response_status == 200
+        assert keyed.response_body == keyless.response_body
+        assert keyless.response_body["ok"] is True
+        assert server._radio.send_civ_transaction.await_count == 2
+        server._radio.send_civ_transaction.assert_awaited_with(
+            0x1C,
+            sub=0x00,
+            data=b"\x00",
+            expect="none",
+            timeout=None,
+        )
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    (
+        (
+            "/api/v1/commands/batch",
+            {
+                "steps": [
+                    {"name": "ptt_off", "params": {}},
+                    {"name": "set_freq", "params": {"freq": 14_074_000}},
+                ]
+            },
+        ),
+        ("/api/v1/commands", {"name": "set_freq", "params": {"freq": 14_074_000}}),
+        ("/api/v1/commands", {"name": "ptt_on", "params": {}}),
+        ("/api/v1/civ/transaction", {"command": 0x03, "expect": "none"}),
+    ),
+    ids=("mixed-batch", "set-freq", "ptt-on", "freq-read"),
+)
+async def test_dead_key_non_end_body_keeps_credential_refusal(
+    path: str, payload: dict[str, Any]
+) -> None:
+    """A dead key on anything but a transmission end stays 403, handler cold."""
+    server = _local_plain_server()
+    try:
+        key = await _grant_then_end_session(server)
+        writer = await _post_json(
+            server, path, dict(payload), headers={"x-rigplane-controller": key}
+        )
+        assert writer.response_status == 403
+        assert writer.response_body == {"error": "controller_invalid"}
+        assert server.command_queue.drain() == []
+        server._radio.send_civ_transaction.assert_not_awaited()
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_key", (False, True), ids=("no-key", "live-key"))
+async def test_gate_reads_no_body_for_live_key_or_no_key(
+    with_key: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate never peeks the body for a live key or no key (MOR-6352)."""
+
+    def _boom(
+        headers: dict[str, str] | None,
+        reader: Any,
+        is_exempt: Any,
+    ) -> Any:
+        raise AssertionError("the gate must not read the body")
+
+    monkeypatch.setattr("rigplane.web.web_routing._peek_http_body", _boom)
+    server = _local_plain_server()
+    try:
+        headers = None
+        if with_key:
+            grant = server._controller.acquire("browser")  # noqa: SLF001
+            live_key = grant["controller_key"]
+            assert isinstance(live_key, str)
+            headers = {"x-rigplane-controller": live_key}
+        writer = await _post_json(
+            server,
+            "/api/v1/commands",
+            {"name": "ptt_off", "params": {}},
+            headers=headers,
+        )
+        # The typed ptt_off passes the gate; HTTP still refuses momentary
+        # PTT without a stable WebSocket owner — read by the handler, not
+        # the gate, so the exploding peek above never fires.
+        assert writer.response_status == 409
+        assert writer.response_body["ok"] is False
+        assert writer.response_body["error"] == "unsupported_command"
+    finally:
+        server._controller.revoke()  # noqa: SLF001
+        await server._controller.settle()  # noqa: SLF001

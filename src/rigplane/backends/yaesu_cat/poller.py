@@ -25,6 +25,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -639,7 +640,7 @@ class YaesuCatPoller:
         reconnect is in progress.
         """
         transport = getattr(self._radio, "_transport", None)
-        if transport is None:
+        if transport is None or self._operator_stopped():
             return
         waiting_for_port = isinstance(
             getattr(self._radio, "serial_open_error", None), str
@@ -677,7 +678,13 @@ class YaesuCatPoller:
                 # identity gate and state seed before handing it to the poller.
                 await self._radio.connect()
             else:
-                await transport.reconnect()
+                # ``disconnect()`` closes under the same lock, so a stop
+                # either prevents this reopen or closes what it opened.
+                lock = getattr(self._radio, "_serial_open_lock", None)
+                async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                    if self._operator_stopped():
+                        return
+                    await transport.reconnect()
                 # The returned link starts a new repair episode (MOR-6056).
                 session = getattr(self._radio, "_audio_session", None)
                 if getattr(session, "_rx_repair", None) is not None:
@@ -710,6 +717,9 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
+
+    def _operator_stopped(self) -> bool:
+        return getattr(self._radio, "_intentional_disconnect", False) is True
 
     async def _restore_reopened_provider(self) -> None:
         pending = self._reopened_provider

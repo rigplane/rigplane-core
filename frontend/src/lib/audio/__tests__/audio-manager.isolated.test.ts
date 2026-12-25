@@ -493,22 +493,25 @@ describe('remote TX audio admission before managed PTT', () => {
     audioManager.startRx();
     const socket = FakeWebSocket.instances[0];
     socket.open();
-    let keyed = false;
+    let intent: 'momentary' | 'latched' | null = null;
     const sendPtt = vi.fn(async (operation: 'ptt_on' | 'ptt_off') => {
-      keyed = operation === 'ptt_on';
+      intent = operation === 'ptt_on' ? 'momentary' : null;
       return 'accepted' as const;
     });
     const submit = vi.fn(async (operation: 'transmit_on' | 'force_off') => {
-      keyed = operation === 'transmit_on';
+      intent = operation === 'transmit_on' ? 'latched' : null;
       return 'accepted' as const;
     });
     const controller = new ManagedTxController({
-      snapshot: () => ({
-        phase: keyed ? 'active' : 'idle', intent: keyed ? 'momentary' : null,
-        radioTx: keyed ? 'on' : 'off', txRisk: keyed ? 'confirmed-on' : 'none', fault: null,
-        faultDetail: null, fresh: true, releaseRequired: false,
-        configuredSeconds: 180, remainingMs: null, lastOperation: null,
-      }),
+      snapshot: () => {
+        const keyed = intent !== null;
+        return {
+          phase: keyed ? 'active' : 'idle', intent,
+          radioTx: keyed ? 'on' : 'off', txRisk: keyed ? 'confirmed-on' : 'none', fault: null,
+          faultDetail: null, fresh: true, releaseRequired: false,
+          configuredSeconds: 180, remainingMs: null, lastOperation: null,
+        };
+      },
       refresh: async () => {}, invalidate: vi.fn(), setTot: async () => {},
       sendPtt, submit, startAudio: () => audioManager.startTx(),
       stopLocalAudio: () => audioManager.stopTx(),
@@ -539,7 +542,7 @@ describe('remote TX audio admission before managed PTT', () => {
   });
 
   it.each(['controller_audio_busy', 'controller_invalid', 'audio_start: TX audio unavailable'])(
-    'stops refused capture through managed force_off without keying or replay: %s', async (message) => {
+    'stops refused capture without sending TX commands or replaying the start: %s', async (message) => {
       const r = await rig();
       r.controller.pttOn();
       await vi.advanceTimersByTimeAsync(0);
@@ -548,16 +551,16 @@ describe('remote TX audio admission before managed PTT', () => {
       expect(r.audioManager.txEnabled).toBe(false);
       expect(txStop).toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+      expect(r.submit).not.toHaveBeenCalled();
       serverText(r.socket, { type: 'error', message });
       serverText(r.socket, ack);
       await vi.advanceTimersByTimeAsync(0);
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledTimes(1);
+      expect(r.submit).not.toHaveBeenCalled();
     },
   );
 
-  it('settles unknown-codec admission through managed force_off without keying or replay', async () => {
+  it('settles unknown-codec admission without sending TX commands or replaying the start', async () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
@@ -581,7 +584,7 @@ describe('remote TX audio admission before managed PTT', () => {
       expect(txStop).toHaveBeenCalled();
       expect(txApplyServerCodec).not.toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+      expect(r.submit).not.toHaveBeenCalled();
       txSend?.(new ArrayBuffer(4));
       expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
 
@@ -589,7 +592,7 @@ describe('remote TX audio admission before managed PTT', () => {
       serverText(r.socket, ack);
       await vi.advanceTimersByTimeAsync(0);
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledTimes(1);
+      expect(r.submit).not.toHaveBeenCalled();
       expect(settled).toHaveBeenCalledTimes(1);
       expect(txApplyServerCodec).not.toHaveBeenCalled();
     } finally {
@@ -653,7 +656,8 @@ describe('remote TX audio admission before managed PTT', () => {
     await expect(starting).resolves.not.toBeNull();
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
-    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(r.sendPtt).not.toHaveBeenCalled();
+    expect(r.submit).not.toHaveBeenCalled();
   });
 
   it('does not release a pending positive after authority loss and a late acknowledgement', async () => {
@@ -668,7 +672,7 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.audioManager.txEnabled).toBe(false);
   });
 
-  it('uses managed force_off for a controller refusal after admission too', async () => {
+  it('releases held PTT with ptt_off for a controller refusal after admission', async () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
@@ -678,15 +682,15 @@ describe('remote TX audio admission before managed PTT', () => {
     serverText(r.socket, { type: 'error', message: 'controller_audio_busy' });
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
-    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(r.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    expect(r.submit).not.toHaveBeenCalled();
   });
 
   it('ends the transmission when the station reports its TX device missing mid-stream', async () => {
     // MOR-6241: the acknowledgement named Opus, the radio keyed, then the
     // first microphone frame found no playback device on the station
-    // computer. The server refuses on the open socket; the page ends this
-    // transmission (PTT off through the managed force_off) with the
-    // station-device text, and receive is untouched.
+    // computer. The server refuses on the open socket. The page releases its
+    // PTT with ptt_off, shows the station-device error, and keeps receive on.
     const r = await rig();
     const notify = vi.fn();
     r.audioManager.setOperatorNotifier(notify);
@@ -703,8 +707,8 @@ describe('remote TX audio admission before managed PTT', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
     expect(txStop).toHaveBeenCalled();
-    expect(r.sendPtt).not.toHaveBeenCalledWith('ptt_off');
-    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(r.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    expect(r.submit).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(
       'error',
       expect.stringContaining('transmit sound device was not found'),

@@ -164,6 +164,8 @@ en-US value:
 `core.vfo.state.unknown`, `core.vfo.txTarget.label` (ru-RU also needed the
 two power labels; ja-JP already had those two correct, which is what
 confirmed the intended policy rather than a judgment call).
+MOR-6492 replaced `core.statusbar.nowPlaying.live` with the localized
+`core.statusbar.nowPlaying.bySchedule`.
 
 ### Round 2 (independent review + follow-up owner rulings)
 

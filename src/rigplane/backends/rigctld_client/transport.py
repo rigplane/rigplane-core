@@ -155,6 +155,22 @@ _RIG_LEVEL_STRENGTH = 1 << 30
 _RIG_LEVEL_RFPOWER_METER = 1 << 32
 
 
+def _dump_state_masks(block: DumpStateBlock) -> tuple[int, int, int, int] | None:
+    """Validate the six mask lines and return the function and level masks."""
+    if block.preamp_index < 0:
+        return None
+    first = block.preamp_index + 2
+    if first + 6 > len(block.lines):
+        return None
+    try:
+        get_func, set_func, get_level, set_level, _get_parm, _set_parm = (
+            int(line.strip(), 16) for line in block.lines[first : first + 6]
+        )
+    except ValueError:
+        return None
+    return get_func, set_func, get_level, set_level
+
+
 @dataclass(frozen=True, slots=True)
 class RigctldControlSupport:
     """Which of the six gated controls a daemon lists for both directions.
@@ -188,17 +204,10 @@ def parse_dump_state_control_support(
     declaring the six tags as today.
     """
 
-    if block.preamp_index < 0:
+    masks = _dump_state_masks(block)
+    if masks is None:
         return None
-    first = block.preamp_index + 2
-    if first + 6 > len(block.lines):
-        return None
-    try:
-        get_func, set_func, get_level, set_level, _get_parm, _set_parm = (
-            int(block.lines[index].strip(), 16) for index in range(first, first + 6)
-        )
-    except ValueError:
-        return None
+    get_func, set_func, get_level, set_level = masks
     return RigctldControlSupport(
         preamp=bool(get_level & _RIG_LEVEL_PREAMP and set_level & _RIG_LEVEL_PREAMP),
         attenuator=bool(get_level & _RIG_LEVEL_ATT and set_level & _RIG_LEVEL_ATT),
@@ -232,17 +241,10 @@ def parse_dump_state_level_support(
     MOR-6177: no masks to read is no statement, as in control support.
     """
 
-    if block.preamp_index < 0:
+    masks = _dump_state_masks(block)
+    if masks is None:
         return None
-    first = block.preamp_index + 2
-    if first + 6 > len(block.lines):
-        return None
-    try:
-        _get_func, _set_func, get_level, set_level, _get_parm, _set_parm = (
-            int(block.lines[index].strip(), 16) for index in range(first, first + 6)
-        )
-    except ValueError:
-        return None
+    _, _, get_level, set_level = masks
     return RigctldLevelSupport(
         strength=bool(get_level & _RIG_LEVEL_STRENGTH),
         power_meter=bool(get_level & _RIG_LEVEL_RFPOWER_METER),

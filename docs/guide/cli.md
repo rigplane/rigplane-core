@@ -755,7 +755,7 @@ includes:
 | `modeReadable` | Whether the current mode was read successfully |
 | `identityEvidence` | `available` when `\get_info` answered or a model number was read, else `unconfirmed` |
 | `audit` | Redacted per-operation status and duration |
-| `reportedModel` | The model number the endpoint gave in `\dump_state`, as `{"modelId": <number>, "name": <catalog name or null>}`, or `null` when it gave no usable number (RigPlane's own `rigctld` server sends the placeholder `1` for a radio Hamlib does not know, which is not a number). Reported as given: also when it differs from `--hamlib-model-id`, is not in the catalog, or no catalog is loaded |
+| `reportedModel` | The model number the endpoint gave in `\dump_state`, as `{"modelId": <number>, "name": <catalog name or null>}`. Returns `null` for a missing number or RigPlane's placeholder `1` for a radio Hamlib does not list. A usable number is reported even when it differs from `--hamlib-model-id`, is absent from the catalog, or no catalog is loaded. |
 | `answered` | `true` when at least one read (info, frequency, mode, or model) succeeded; `false` when nothing is listening or nothing answered |
 
 The JSON payload also reports current platform limitations:

@@ -71,10 +71,36 @@ class RadioConnectionFacts(TypedDict):
     link_loss_episodes: int | None
 
 
+class ReleaseReport(TypedDict):
+    """How the last release ended (MOR-6459); ``reading`` is ``None`` when a
+    new key came before the check."""
+
+    verdict: str
+    command: str
+    reading: str | None
+
+
 class ManagedTransmitReport(TypedDict):
     release_required: bool
     last_error: str | None
     notice: str | None
+    last_release: ReleaseReport | None
+
+
+def _parse_release_report(value: object) -> ReleaseReport | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("last_release must be an object")
+    verdict, command = value.get("verdict"), value.get("command")
+    reading = value.get("reading")
+    if (
+        not isinstance(verdict, str)
+        or not isinstance(command, str)
+        or (reading is not None and not isinstance(reading, str))
+    ):
+        raise ValueError("invalid last_release report")
+    return {"verdict": verdict, "command": command, "reading": reading}
 
 
 def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
@@ -84,7 +110,7 @@ def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
     last_error = value.get("last_error")
     notice = value.get("notice")
     if (
-        set(value) != {"release_required", "last_error", "notice"}
+        not {"release_required", "last_error", "notice"} <= set(value)
         or type(release_required) is not bool
         or (last_error is not None and not isinstance(last_error, str))
         or (notice is not None and not isinstance(notice, str))
@@ -94,6 +120,8 @@ def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
         "release_required": release_required,
         "last_error": last_error,
         "notice": notice,
+        # Absent from reports written before MOR-6459.
+        "last_release": _parse_release_report(value.get("last_release")),
     }
 
 
@@ -182,11 +210,21 @@ class RadioContributor:
             }
         composition = _safe_attr(radio, "_managed_tx_composition")
         if composition is not None:
-            state = composition.authority.snapshot_nowait().state
+            projection = composition.authority.snapshot_nowait()
+            state, release = projection.state, projection.last_release
             managed_transmit: ManagedTransmitReport = {
                 "release_required": state.release_required,
                 "last_error": _redact(state.last_error),
                 "notice": _redact(state.notice),
+                "last_release": None
+                if release is None
+                else {
+                    "verdict": release.verdict.value,
+                    "command": release.result.value,
+                    "reading": None
+                    if release.reading is None
+                    else release.reading.value,
+                },
             }
             payload["managed_transmit"] = managed_transmit
         text = json.dumps(payload, indent=2, sort_keys=True)

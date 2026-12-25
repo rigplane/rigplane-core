@@ -507,6 +507,36 @@ describe('band tuning envelope (MOR-1294)', () => {
     expect(view.band!.tuneMinHz).toBe(30000);
     expect(view.band!.tuneMaxHz).toBe(54000000);
   });
+
+  // MOR-6382: the same ranges un-summarized — the entry validates a typed
+  // frequency against these pairs, in capability order.
+  it('merges overlapping and touching ranges into one tuneRanges pair', () => {
+    const view = model(bareState(), caps({
+      freqRanges: [
+        { start: 74800000, end: 108000000, label: 'WFM' },
+        { start: 30000, end: 60000000, label: 'general' },
+        { start: 50000000, end: 54000000, label: '6m' },
+        { start: 108000000, end: 137000000, label: 'AIR' },
+      ],
+    }));
+    expect(view.band!.tuneRanges).toEqual([
+      { startHz: 30000, endHz: 60000000 },
+      { startHz: 74800000, endHz: 137000000 },
+    ]);
+  });
+
+  it('reports disjoint ranges as separate tuneRanges pairs', () => {
+    const view = model(bareState(), caps({
+      freqRanges: [
+        { start: 30000, end: 200000000, label: 'HF/VHF' },
+        { start: 400000000, end: 470000000, label: 'UHF' },
+      ],
+    }));
+    expect(view.band!.tuneRanges).toEqual([
+      { startHz: 30000, endHz: 200000000 },
+      { startHz: 400000000, endHz: 470000000 },
+    ]);
+  });
 });
 
 /**
