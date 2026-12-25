@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from rigplane.core.exceptions import RadioSessionBusyError
 from rigplane.exceptions import (
     ConnectionError,
     TimeoutError,
@@ -184,9 +185,7 @@ def _busy_hold_patch_stack(
     virtual seam. Use as ``with _busy_hold_patch_stack(...)``.
     """
     stack = ExitStack()
-    stack.enter_context(
-        patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0)
-    )
+    stack.enter_context(patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0))
     stack.enter_context(
         patch("rigplane.runtime._control_phase.time.monotonic", new=clock.monotonic)
     )
@@ -663,19 +662,6 @@ class TestReceiveCivPort:
         assert port == 0
         assert getattr(radio, "_last_status_error", 0) == 0xFFFFFFFF
 
-    def test_status_retry_pause_uses_reject_cooldown(self) -> None:
-        radio = IcomRadio("192.168.1.100", model="IC-7610")
-        radio._last_status_error = 0xFFFFFFFF
-        assert (
-            radio._control_phase._status_retry_pause()
-            == radio._control_phase._STATUS_REJECT_COOLDOWN
-        )
-        radio._last_status_error = 0
-        assert (
-            radio._control_phase._status_retry_pause()
-            == radio._control_phase._STATUS_RETRY_PAUSE
-        )
-
     @pytest.mark.asyncio
     async def test_fd_error_with_positive_port_returns_zero_and_records(self) -> None:
         """A foreign-holder reject must not accept the advertised port.
@@ -691,15 +677,6 @@ class TestReceiveCivPort:
         port = await radio._control_phase._receive_civ_port()
         assert port == 0
         assert getattr(radio, "_last_status_error", 0) == 0xFDFFFFFF
-
-    def test_status_retry_pause_uses_reject_cooldown_for_foreign_busy(self) -> None:
-        """0xFDFFFFFF rides the reject cooldown, never the short retry pause."""
-        radio = IcomRadio("192.168.1.100", model="IC-7610")
-        radio._last_status_error = 0xFDFFFFFF
-        assert (
-            radio._control_phase._status_retry_pause()
-            == radio._control_phase._STATUS_REJECT_COOLDOWN
-        )
 
 
 class TestSendOpenClose:
@@ -964,8 +941,8 @@ class TestConnectSessionRejection:
             ),
             patch.object(
                 radio._control_phase,
-                "_status_retry_pause",
-                return_value=0.0,
+                "_STATUS_RETRY_PAUSE",
+                0.0,
             ),
             patch.object(
                 radio._control_phase,
@@ -1058,7 +1035,7 @@ class TestConnectSessionRejection:
             codec_per_call.append(radio._audio_codec)
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1141,7 +1118,7 @@ class TestConnectSessionRejection:
         send_mock = AsyncMock()
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1199,7 +1176,7 @@ class TestConnectSessionRejection:
             codec_per_call.append(radio._audio_codec)
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1254,18 +1231,15 @@ class TestConnectSessionRejection:
         await radio.disconnect()
 
     @pytest.mark.asyncio
-    async def test_reconnect_stereo_fallback_second_reject_is_busy_not_dual_failure(
+    async def test_reconnect_busy_reject_keeps_global_stereo(
         self,
     ) -> None:
-        """Reconnect global-stereo rejected twice: transient busy, not hard.
+        """An automatic reconnect never downgrades a codec that worked.
 
-        MOR-6378: an automatic reconnect takes the first-connect path on a busy
-        refusal — the dual-codec hard failure after the fallback is gone.
-        The global-default stereo→mono fallback still runs exactly once
-        (#797); the second 0xFFFFFFFF then surfaces the transient busy
-        outcome, so the lifecycle releases the busy-issued token and logs
-        in again instead of re-sending conninfo on the refused login. The
-        once-performed mono selection stays untouched.
+        MOR-6438: the global-default stereo codec already connected once, so
+        0xFFFFFFFF is a held session: one conninfo with the unchanged codec,
+        then the transient busy outcome. The stereo-to-mono fallback (#797)
+        is a first-connect question.
         """
         radio = IcomRadio(
             "192.168.1.100",
@@ -1289,7 +1263,7 @@ class TestConnectSessionRejection:
             codec_per_call.append(radio._audio_codec)
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1321,14 +1295,12 @@ class TestConnectSessionRejection:
                 await radio._control_phase.release()
 
         assert result.outcome is AttemptOutcome.SESSION_BUSY_REJECT
-        # The fallback ran exactly once (stereo conninfo, then mono
-        # conninfo), then the busy path took over — no conninfo retry loop
-        # on the busy-issued token, no dual-codec hard failure.
-        assert codec_per_call == [
-            AudioCodec.PCM_2CH_16BIT,
-            AudioCodec.PCM_1CH_16BIT,
-        ]
-        assert radio._audio_codec == AudioCodec.PCM_1CH_16BIT
+        assert codec_per_call == [AudioCodec.PCM_2CH_16BIT]
+        assert radio._audio_codec == AudioCodec.PCM_2CH_16BIT
+        assert (
+            radio.audio_stream_contract.rx_codec_source
+            == AudioConfigSource.GLOBAL_DEFAULT
+        )
         assert mt.disconnected is True
 
     @pytest.mark.asyncio
@@ -1368,7 +1340,7 @@ class TestConnectSessionRejection:
         send_mock = AsyncMock()
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1444,7 +1416,7 @@ class TestConnectSessionRejection:
         send_mock = AsyncMock()
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1507,7 +1479,7 @@ class TestConnectSessionRejection:
             codec_per_call.append(radio._audio_codec)
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1589,7 +1561,7 @@ class TestConnectSessionRejection:
 
         send_mock = AsyncMock()
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1670,7 +1642,7 @@ class TestConnectSessionRejection:
             codec_per_call.append(radio._audio_codec)
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",
@@ -1979,7 +1951,7 @@ class TestStartupBusyHoldBudget:
             return 0
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch(
                 "rigplane.runtime._control_phase.time.monotonic", new=clock.monotonic
             ),
@@ -2125,17 +2097,14 @@ class TestStartupBusyHoldBudget:
         await radio.disconnect()
 
     @pytest.mark.asyncio
-    async def test_user_connect_busy_reject_keeps_base_behaviour(self) -> None:
-        """MOR-6378: a user Connect on a busy radio answers as at c15c4b6afd.
+    async def test_user_connect_busy_reject_answers_at_once(self) -> None:
+        """MOR-6440: a user Connect on a busy radio gets its reason at once.
 
-        The base answer, read from the base code: ONE login; conninfo
-        re-sent on the busy-issued token up to three times by the
-        within-attempt retry loop (its pauses patched to zero here);
-        then ConnectionError("after retries"). No fresh login, no
-        lifecycle busy cooldown, no hold signal — the
+        ONE login with ONE conninfo, given back, then the typed busy error.
+        No fresh login, no busy cooldown, no hold signal — the
         release-and-fresh-login path is automatic-reconnect-only.
         """
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         radio._has_connected_once = True
         radio._session_lifecycle._connected_once = True
         mt = ConnectMockTransport()
@@ -2165,12 +2134,10 @@ class TestStartupBusyHoldBudget:
                 "rigplane.runtime.session_lifecycle.asyncio.sleep", new=AsyncMock()
             ) as pauses,
         ):
-            with pytest.raises(ConnectionError, match="after retries"):
+            with pytest.raises(RadioSessionBusyError, match="in use"):
                 await radio.connect()
 
-        # One login, four conninfo sends on the SAME busy-issued token,
-        # then the hard failure: exactly the base behaviour.
-        assert conninfo_tokens == [tokens[0]] * 4
+        assert conninfo_tokens == tokens[:1]
         assert [c.args[0] for c in pauses.await_args_list if c.args[0]] == []
         logins_sent = [p for p in mt.sent_packets if len(p) == 0x80]
         assert len(logins_sent) == 1
@@ -2204,7 +2171,7 @@ class TestSoftReconnectFullConnectBusy:
 
         from rigplane.web.handlers.control import ControlHandler
 
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         clock = _VirtualMonotonic()
@@ -2291,6 +2258,56 @@ class TestSoftReconnectFullConnectBusy:
         assert radio.startup_busy_hold_retry_in_seconds is None
         await radio.disconnect()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_error", "waits"),
+        [(0xFFFFFFFF, [30.0] * 3), (0xFEFFFFFF, [0.0] * 2)],
+        ids=["busy", "credentials"],
+    )
+    async def test_login_stage_refusal_waits_only_when_busy(
+        self, auth_error: int, waits: list[float]
+    ) -> None:
+        """MOR-6439: a busy answer to the login itself waits like any busy one.
+
+        A credential refusal (0xFEFFFFFF) is not a busy radio and keeps the
+        plain recovery backoff.
+        """
+        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        mt = ConnectMockTransport()
+        radio._ctrl_transport = mt
+        refused = bytearray(_build_login_response())
+        struct.pack_into("<I", refused, 0x30, auth_error)
+        states: list[RadioConnectionState] = []
+
+        async def _granted() -> int:
+            return 50001
+
+        async def _record_wait(_seconds: float) -> None:
+            states.append(radio.conn_state)
+
+        with _busy_hold_patch_stack(
+            radio,
+            _VirtualMonotonic(),
+            login_responses=[_build_login_response(), *[bytes(refused)] * 3],
+            status_flow=_granted,
+            send_mock=AsyncMock(),
+        ):
+            await radio.connect()
+            mt.state = ConnectionState.DISCONNECTED
+            radio._civ_transport = None
+            with patch(
+                "rigplane.runtime.session_lifecycle.asyncio.sleep",
+                new=AsyncMock(side_effect=_record_wait),
+            ) as pauses:
+                with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+                    await radio.soft_reconnect()
+
+        assert [c.args[0] for c in pauses.await_args_list] == waits
+        if auth_error == 0xFFFFFFFF:
+            assert states == [RadioConnectionState.RECONNECTING] * 3
+        assert len([p for p in mt.sent_packets if len(p) == 0x80]) == 4
+        await radio.disconnect()
+
 
 class TestSoftReconnectControlGate:
     """MOR-6385: the soft-reconnect no-op requires a live control session.
@@ -2305,8 +2322,9 @@ class TestSoftReconnectControlGate:
     """
 
     @pytest.mark.asyncio
-    async def test_noop_requires_live_control_session(self) -> None:
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+    @pytest.mark.parametrize("control_loss", ["socket-closed", "not-connected"])
+    async def test_noop_requires_live_control_session(self, control_loss: str) -> None:
+        radio = IcomRadio("192.0.2.1", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         clock = _VirtualMonotonic()
@@ -2333,10 +2351,17 @@ class TestSoftReconnectControlGate:
             civ_before = radio._civ_transport
             assert civ_before is not None
             # The CI-V transport looks healthy — open and receiving — but
-            # the control session is gone (never marked CONNECTED).
+            # the control session is gone: its socket is closed while the
+            # state still reads CONNECTED (``IcomTransport.disconnect``
+            # drops the socket first), or it is not CONNECTED at all.
             civ_before._udp_transport = object()  # type: ignore[attr-defined]
             radio._last_civ_data_received = clock.monotonic()
-            mt.state = ConnectionState.DISCONNECTED
+            if control_loss == "socket-closed":
+                mt.state = ConnectionState.CONNECTED
+                mt._udp_transport = None  # type: ignore[attr-defined]
+            else:
+                mt._udp_transport = object()  # type: ignore[attr-defined]
+                mt.state = ConnectionState.DISCONNECTED
             with (
                 patch.object(radio, "_start_identity_read"),
                 patch.object(radio, "rearm_managed_tx", new=AsyncMock()),
@@ -2698,7 +2723,7 @@ class TestSessionRejectHint:
             return 0
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch(
                 "rigplane.runtime._control_phase.time.monotonic", new=clock.monotonic
             ),
@@ -2835,14 +2860,8 @@ class TestStartupBusyHoldSignal:
         await radio.disconnect()
 
     @pytest.mark.asyncio
-    async def test_reconnect_busy_reject_never_sets_the_busy_signal(self) -> None:
-        """A reconnect keeps the immediate attempts: no hold signal.
-
-        Drives the lifecycle directly: a lifecycle that already connected
-        once treats a SESSION_BUSY_REJECT (the transient the auth-stage
-        0xFFFFFFFF mapping produces) as an ordinary immediate retry, so
-        the start-up hold event stays clear through every attempt.
-        """
+    async def test_user_reconnect_busy_reject_never_sets_the_busy_signal(self) -> None:
+        """A user's later Connect fails on the first busy answer: no hold signal."""
 
         mech = FakeMechanism()
         lifecycle = CoreRadioSessionLifecycle(
@@ -2854,8 +2873,7 @@ class TestStartupBusyHoldSignal:
             first_connect_busy_budget_s=600.0,
         )
         lifecycle._connected_once = True
-        for _ in range(3):
-            mech.queue_busy_reject()
+        mech.queue_busy_reject()
         # Sampled at each attempt's start: the terminal DISCONNECTED
         # clears the event, so only per-attempt samples prove the
         # reconnect path never raised it mid-loop.
@@ -2867,12 +2885,12 @@ class TestStartupBusyHoldSignal:
             return await original_attempt()
 
         mech.connect_attempt = _probing_attempt  # type: ignore[method-assign]
-        with pytest.raises(ConnectionError, match="never became ready"):
+        with pytest.raises(RadioSessionBusyError):
             await lifecycle.connect()
 
-        assert mech.connect_calls == 3
-        assert mech.release_calls == 3
-        assert seen == [False, False, False]
+        assert mech.connect_calls == 1
+        assert mech.release_calls == 1
+        assert seen == [False]
         assert lifecycle.startup_busy_hold_event.is_set() is False
         assert lifecycle.startup_busy_hold_retry_in_seconds is None
 
@@ -3214,7 +3232,7 @@ class TestWifiBindBehavior:
             return 0
 
         with (
-            patch.object(radio._control_phase, "_status_retry_pause", return_value=0.0),
+            patch.object(radio._control_phase, "_STATUS_RETRY_PAUSE", 0.0),
             patch.object(
                 radio._control_phase,
                 "_wait_for_packet",

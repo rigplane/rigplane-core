@@ -122,6 +122,7 @@ class _SerialPropertiesRadio:
     connected = _IcomSerialRadioBase.connected
     control_connected = _IcomSerialRadioBase.control_connected
     radio_ready = CoreRadio.radio_ready
+    _civ_link_ready = CoreRadio._civ_link_ready
 
     def __init__(self) -> None:
         self.delegate = _absent_serial_radio()

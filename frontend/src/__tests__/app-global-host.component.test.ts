@@ -157,7 +157,7 @@ vi.mock('../lib/local-extensions/LocalExtensionsHost.svelte', async () => {
 import App from '../App.svelte';
 import AppGlobalHost from '../AppGlobalHost.svelte';
 import LayoutStub from './LayoutStub.svelte';
-import { bindHostUi } from '$lib/local-extensions/host-ui';
+import { bindHostUi, getHostSnapshot, publishHostSnapshot, subscribeHostSnapshot } from '$lib/local-extensions/host-ui';
 
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
 
@@ -182,12 +182,12 @@ function emitTx(next: ManagedAppTxServerSnapshot): void {
   flushSync();
 }
 
-function mountAt(component: typeof App | typeof AppGlobalHost) {
+function mountAt(component: typeof App | typeof AppGlobalHost, props: { isMobile?: boolean } = {}) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   // App carries an optional remote-teardown prop (MOR-4712 C1); both
   // components mount prop-less here, so the empty props object is explicit.
-  const instance = mount(component, { target, props: {} });
+  const instance = mount(component as typeof AppGlobalHost, { target, props });
   flushSync();
   return instance;
 }
@@ -271,7 +271,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     h.powerOn.mockResolvedValue(undefined);
     const instance = mountAt(AppGlobalHost);
     const request = vi.fn(() => true);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -290,7 +290,7 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     vi.stubGlobal('alert', alertSpy);
     const instance = mountAt(AppGlobalHost);
     const request = vi.fn(() => false);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -372,14 +372,109 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     unmount(instance);
   });
 
-  // Normal RX must stay overlay-free even while the not-answering cause
-  // lingers: powerOn was observed true, so the radio had answered — the
-  // cause alone, whatever the link state, must not bring the overlay back.
-  it('does not show the not-answering overlay when power is observed on, whatever the link state', () => {
+  it('does not show the not-answering overlay when power was observed on and the link is reconnecting', () => {
     h.radioPowerOn = true;
     h.radioHealth = { radioLink: 'reconnecting', likelyCause: 'radio_powered_off_likely' };
     const instance = mountAt(AppGlobalHost);
     expect(powerEl()).toBeNull();
+    unmount(instance);
+  });
+
+  // MOR-5777: a radio switched off by its own button never reports powerOn
+  // false, so the server's cause wins over the powerOn read before that.
+  it('covers the old values although power was last read as on', () => {
+    h.radioPowerOn = true;
+    h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
+    const instance = mountAt(AppGlobalHost);
+    expect(powerEl()?.getAttribute('data-state')).toBe('not-answering');
+    expect(powerEl()?.querySelector('.power-on-btn')).not.toBeNull();
+
+    h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_not_responding' };
+    h.notifyRuntime();
+    flushSync();
+    expect(powerEl()).toBeNull();
+    unmount(instance);
+  });
+
+  // MOR-5777: the overlay covers the phone's whole page and the phone has no
+  // top bar, so every variant of it offers a way to stop the radio connection.
+  const SWITCHED_OFF = [
+    ['powered-off', false, null, true],
+    ['not-answering', true, { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' }, true],
+    ['not-connected', null, { radioLink: 'reconnecting', likelyCause: 'radio_not_connected' }, false],
+  ] as const;
+  const disconnectEl = () => powerEl()?.querySelector<HTMLButtonElement>('.disconnect-btn') ?? null;
+
+  it.each(SWITCHED_OFF)('the phone can disconnect from the %s screen', (state, power, health, powerOnShown) => {
+    h.radioPowerOn = power;
+    h.radioHealth = health;
+    const instance = mountAt(AppGlobalHost, { isMobile: true });
+    const disconnect = vi.fn(() => true);
+    const disconnectRadio = vi.fn(() => true);
+    const setRadioPower = vi.fn(() => true);
+    const release = bindHostUi({ connect: () => false, disconnect, disconnectRadio, setRadioPower, openRadioControls: () => false });
+    try {
+      expect(powerEl()?.getAttribute('data-state')).toBe(state);
+      expect(disconnectEl()?.textContent?.trim()).toBe('core.statusbar.connection.actionDisconnect');
+      const powerOn = powerEl()?.querySelector('.power-on-btn') ?? null;
+      expect(powerOn !== null).toBe(powerOnShown);
+      if (powerOn) expect(powerOn.nextElementSibling).toBe(disconnectEl());
+
+      disconnectEl()!.click();
+      expect(disconnectRadio).toHaveBeenCalledTimes(1);
+      // The page's own channels stay open: closing them would leave dead controls.
+      expect(disconnect).not.toHaveBeenCalled();
+      expect(setRadioPower).not.toHaveBeenCalled();
+      expect(txHarness.trace()).toEqual([]);
+
+      // What the server then serves: no health verdict about the radio, the stop.
+      h.radioPowerOn = false;
+      h.radioHealth = { radioLink: 'disconnected', likelyCause: 'operator_disconnected' };
+      h.session = { busy: false, retryInSeconds: null, operatorStop: 'stopped' };
+      h.notifyRuntime();
+      flushSync();
+      expect(powerEl()).toBeNull();
+      h.radioPowerOn = null;
+      h.notifyRuntime();
+      flushSync();
+      expect(powerEl()).toBeNull();
+      expect(document.querySelector('[data-testid="session-hold-status"] button')?.textContent)
+        .toBe('Try again');
+    } finally {
+      release();
+      unmount(instance);
+    }
+  });
+
+  it.each(SWITCHED_OFF)('the computer keeps Disconnect in its top bar only: %s', (state, power, health) => {
+    h.radioPowerOn = power;
+    h.radioHealth = health;
+    const instance = mountAt(AppGlobalHost);
+    expect(powerEl()?.getAttribute('data-state')).toBe(state);
+    expect(disconnectEl()).toBeNull();
+    unmount(instance);
+  });
+
+  it('a dropped link keeps the switched-off screen, without a Disconnect that could do nothing', () => {
+    h.radioPowerOn = false;
+    h.wsConnected = false;
+    const instance = mountAt(AppGlobalHost, { isMobile: true });
+    expect(powerEl()).not.toBeNull();
+    expect(disconnectEl()).toBeNull();
+    unmount(instance);
+  });
+
+  it('App gives the switched-off screen its phone/computer switch', async () => {
+    h.radioPowerOn = false;
+    const instance = mountAt(App);
+    await settle();
+    flushSync();
+    expect(powerEl()).not.toBeNull();
+    expect(disconnectEl()).toBeNull();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    window.dispatchEvent(new Event('resize'));
+    flushSync();
+    expect(disconnectEl()).not.toBeNull();
     unmount(instance);
   });
 
@@ -946,7 +1041,7 @@ describe('MOR-1240 — the powered-off overlay leaves the desktop status bar usa
     h.powerOn.mockResolvedValue(undefined);
     const instance = mountHost();
     const request = vi.fn(() => true);
-    const release = bindHostUi({ connect: () => false, disconnect: () => false,
+    const release = bindHostUi({ connect: () => false, disconnect: () => false, disconnectRadio: () => false,
       setRadioPower: request, openRadioControls: () => false });
 
     powerEl()?.querySelector<HTMLButtonElement>('.power-on-btn')?.click();
@@ -1094,6 +1189,90 @@ describe('MOR-2997 — the phone power overlay label is centred with a side marg
       key: 'core.overlay.poweredOff.notConnectedLabel',
       length: 55,
     });
+  });
+});
+
+describe('the extension host learns which radio-link message is shown (MOR-5777)', () => {
+  const notice = () => getHostSnapshot().radioLinkNotice;
+  const change = (next: () => void) => { next(); h.notifyRuntime(); flushSync(); };
+
+  it.each([
+    ['powered_off', 'powered-off', () => { h.radioPowerOn = false; }],
+    ['switched_off', 'not-answering', () => {
+      h.radioPowerOn = true;
+      h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
+    }],
+    ['not_connected', 'not-connected', () => {
+      h.radioPowerOn = null;
+      h.radioHealth = { radioLink: 'reconnecting', likelyCause: 'radio_not_connected' };
+    }],
+  ] as const)('%s while its screen shows, null once the radio is back', (value, state, off) => {
+    const instance = mountAt(AppGlobalHost);
+    const seen: unknown[] = [];
+    const stop = subscribeHostSnapshot((snapshot) => { seen.push(snapshot.radioLinkNotice); });
+    const back = () => { h.radioPowerOn = true; h.radioHealth = null; };
+    try {
+      expect(notice()).toBeNull();
+      change(off);
+      expect(powerEl()?.getAttribute('data-state')).toBe(state);
+      expect(notice()).toBe(value);
+
+      change(back);
+      expect(powerEl()).toBeNull();
+      expect(notice()).toBeNull();
+
+      expect(seen).toEqual([null, value, null]);
+    } finally {
+      stop();
+      unmount(instance);
+    }
+  });
+
+  it.each([
+    ['stopped', 'operator_stop'],
+    ['connecting', 'operator_stop'],
+    ['still_busy', 'operator_stop'],
+    ['later-core-state', null],
+  ] as const)('a served stop of %s publishes %s; a screen over the page wins', (operatorStop, value) => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop };
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="session-hold-status"]') !== null).toBe(value !== null);
+      expect(notice()).toBe(value);
+      change(() => { h.radioPowerOn = false; });
+      expect(notice()).toBe('powered_off');
+      change(() => { h.radioPowerOn = null; });
+      expect(notice()).toBe(value);
+      change(() => { h.session = { busy: false, retryInSeconds: null, operatorStop: null }; });
+      expect(notice()).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('radio_busy while the line counts down; a screen over the page wins; unmounted says nothing', () => {
+    h.session = { busy: true, retryInSeconds: 30 };
+    const instance = mountAt(AppGlobalHost);
+    expect(document.querySelector('[data-testid="session-hold-status"]')).not.toBeNull();
+    expect(notice()).toBe('radio_busy');
+
+    change(() => { h.radioPowerOn = false; });
+    expect(notice()).toBe('powered_off');
+    change(() => { h.radioPowerOn = null; });
+    expect(notice()).toBe('radio_busy');
+
+    // The other publisher of the same snapshot leaves the message alone.
+    publishHostSnapshot({ connected: true, power: null, powerSupported: false, layout: 'auto', theme: 'nord' });
+    expect(getHostSnapshot()).toMatchObject({ theme: 'nord', radioLinkNotice: 'radio_busy' });
+
+    change(() => { h.session = { busy: false, retryInSeconds: null }; });
+    expect(document.querySelector('[data-testid="session-hold-status"]')).toBeNull();
+    expect(notice()).toBeNull();
+
+    change(() => { h.radioPowerOn = false; });
+    expect(notice()).toBe('powered_off');
+    unmount(instance);
+    expect(notice()).toBeNull();
   });
 });
 
@@ -1271,6 +1450,7 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
   const LAMP_EDGE = 'calc(var(--global-tx-top) + 24px)';
   const UNKEY_EDGE = 'calc(var(--global-tx-top) + 64px)';
   const FAULT_EDGE = 'calc(var(--global-tx-top) + 50px)';
+  const UNKEY_AND_FAULT_EDGE = 'calc(var(--global-tx-top) + 90px)';
   const edge = () => (hostEl() as HTMLElement | null)?.style.getPropertyValue(PROP) ?? '';
 
   it('publishes the lamp edge for lamp only', () => {
@@ -1286,15 +1466,21 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
     }
   });
 
-  it('publishes the UNKEY edge for lamp plus UNKEY', () => {
-    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+  // MOR-5777: the fault badge used to lie on the UNKEY label (28px against
+  // 30px top); it now sits below the button and the edge follows it.
+  it.each([
+    ['no fault', null, UNKEY_EDGE],
+    ['a fault below it', 'release failed', UNKEY_AND_FAULT_EDGE],
+  ])('publishes the UNKEY edge for lamp plus UNKEY with %s', (_name, lastError, expected) => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError });
     const instance = mountAt(AppGlobalHost);
     try {
       txHarness.emitStale();
       flushSync();
       expect(txEl()).not.toBeNull();
       expect(document.querySelector('[data-testid="global-tx-unkey"]')).not.toBeNull();
-      expect(edge()).toBe(UNKEY_EDGE);
+      expect(faultEl()?.classList.contains('below-unkey') ?? false).toBe(lastError !== null);
+      expect(edge()).toBe(expected);
     } finally {
       unmount(instance);
     }
@@ -1343,6 +1529,84 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
       unmount(instance);
     }
   });
+});
+
+// ── MOR-5777: the overlay covers the layout's PTT and UNKEY ─────────────────
+//
+// The control socket is open and the data are fresh, so only the overlay
+// itself makes this host the last resort. What lies under the pointer is
+// measured in the browser row (radio-switched-off.spec.ts): jsdom has no
+// layout.
+describe('TX lamp and UNKEY while the power overlay covers the layout (MOR-5777)', () => {
+  const unkeyEl = () => document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+  const OVERLAYS = {
+    'switched off by its button': () => {
+      h.radioPowerOn = true;
+      h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
+    },
+    'reported off': () => { h.radioPowerOn = false; },
+  };
+  const CLAIMS: ReadonlyArray<[string, ManagedAppTxServerSnapshot, string]> = [
+    ['on-air', { intent: 'transmit', observedPtt: 'on' }, 'on'],
+    ['owed', { intent: 'rx', observedPtt: 'unknown', releaseRequired: true }, 'uncertain'],
+    ['owed-on-air', { intent: 'rx', observedPtt: 'on', releaseRequired: true }, 'on'],
+    // The held key whose readback the refusing radio no longer gives.
+    ['unconfirmed', { intent: 'transmit', observedPtt: 'unknown' }, 'uncertain'],
+  ];
+  const mountHost = (showTxIndication: boolean) => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(AppGlobalHost, { target, props: { showTxIndication } });
+    flushSync();
+    return instance;
+  };
+
+  for (const [cause, cover] of Object.entries(OVERLAYS)) {
+    for (const showTxIndication of [false, true]) {
+      it.each(CLAIMS)(
+        `${cause}, layout lamp ${showTxIndication ? 'here' : 'its own'}: %s shows the lamp and one press on UNKEY releases`,
+        (_claim, snapshot, look) => {
+          emitTx(snapshot);
+          const instance = mountHost(showTxIndication);
+          try {
+            // Before the overlay the layout's own UNKEY serves.
+            expect(powerEl()).toBeNull();
+            expect(unkeyEl()).toBeNull();
+
+            cover();
+            h.notifyRuntime();
+            flushSync();
+            expect(powerEl()).not.toBeNull();
+            expect(txEl()?.getAttribute('data-tx')).toBe(look);
+            const unkey = unkeyEl()!;
+            expect(unkey).not.toBeNull();
+            // Outside the dialog, so the dialog must not claim to be modal.
+            expect(powerEl()!.contains(unkey)).toBe(false);
+            expect(powerEl()!.hasAttribute('aria-modal')).toBe(false);
+            unkey.focus();
+            expect(document.activeElement).toBe(unkey);
+            unkey.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+            expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+          } finally {
+            unmount(instance);
+          }
+        },
+      );
+
+      it(`${cause}, layout lamp ${showTxIndication ? 'here' : 'its own'}: plain receive shows no lamp and no UNKEY`, () => {
+        emitTx({ observedPtt: 'off' });
+        cover();
+        const instance = mountHost(showTxIndication);
+        try {
+          expect(powerEl()?.getAttribute('aria-modal')).toBe('true');
+          expect(txEl()).toBeNull();
+          expect(unkeyEl()).toBeNull();
+        } finally {
+          unmount(instance);
+        }
+      });
+    }
+  }
 });
 
 // ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────

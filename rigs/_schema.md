@@ -393,6 +393,7 @@ Optional section. Defines available AGC modes and their display labels.
 |----------|---------------------|----------|-------------------------------------------------|
 | `modes`  | int[]               | yes      | Available AGC mode values (e.g. `[1, 2, 3]`)   |
 | `labels` | table (string→string) | yes    | Map of mode value to display label              |
+| `s_meter_stops_mode` | int     | no       | The entry of `modes` in which the S-meter can stay at zero (AGC off); the UI then explains a zero reading |
 
 Example:
 

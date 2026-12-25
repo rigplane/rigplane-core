@@ -285,7 +285,7 @@ def test_ic7610_serial_receive_explicit_demand_under_the_budget_does_not_stretch
     """IC-7610 over USB, receive: 40 q/s leaves the classes at their start.
 
     Explicit demand is under the 30 q/s limit, and so is the whole window
-    at nominal cadences (28.6 q/s), so nothing stretches and the window
+    at nominal cadences (28.7 q/s), so nothing stretches and the window
     stays under the 40 q/s transport budget.
     """
 
@@ -299,9 +299,10 @@ def test_ic7610_serial_receive_explicit_demand_under_the_budget_does_not_stretch
     for path, (cadence, start, _ceiling) in class_derived.items():
         assert cadence == pytest.approx(start), path
     demand = sum(1.0 / cadence for cadence in cadences.values())
-    # MOR-4795: 26.1 q/s plus one 400 ms squelch-open read.
+    # MOR-4795: 26.1 q/s plus one 400 ms squelch-open read; MOR-4876: plus
+    # one 10 s antenna read.
     assert cadences[_DCD] == pytest.approx(0.4)
-    assert demand == pytest.approx(28.6)
+    assert demand == pytest.approx(28.7)
     assert demand < ACQUISITION_BUDGET_MARGIN * _SERIAL_BUDGET_HZ
 
 

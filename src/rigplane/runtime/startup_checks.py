@@ -101,8 +101,14 @@ async def wait_for_radio_startup_ready(
     *,
     timeout: float = 5.0,
     component: str = "startup",
+    any_reply: bool = False,
 ) -> None:
-    """Wait until a radio is fully ready for connect/startup flows."""
+    """Wait until a radio is fully ready for connect/startup flows.
+
+    ``any_reply`` is the reconnect rule for a LAN radio: the CI-V link
+    delivers (``_civ_link_ready``) and the radio answered on this CI-V
+    generation, a refusal included. Echoes of our own frames are no answer.
+    """
     if radio is None:
         return
 
@@ -111,6 +117,8 @@ async def wait_for_radio_startup_ready(
 
     while True:
         connected, ready, control_connected = _radio_details(radio)
+        if any_reply and getattr(radio, "_civ_link_ready", None) is True:
+            ready = getattr(radio, "last_reply_monotonic", None) is not None
         if connected and ready and control_connected is not False:
             return
         if time.monotonic() >= deadline:

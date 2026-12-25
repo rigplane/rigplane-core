@@ -583,32 +583,31 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
 
 
 async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
-    sim: MockIcomRadio,
+    sim: MockIcomRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A busy window spanning several reconnect rounds still recovers.
+    """A busy window spanning several refused logins still recovers.
 
     The reconnect task is pinned to be the SAME task object across the
     busy window: a per-attempt release that stopped the loop would end
     reconnecting inside the window instead of recovering after it.
 
-    Two deliberate differences from the bench shape, both forced by this
-    simulator's model:
-    ``down_for`` is 3.0 s, not 0.5 s — the simulator answers control pings
-    from any client outside the down window, so a 0.5 s outage (0.5 s of
-    ping silence) never trips the 1.5 s packet watchdog and no reconnect
-    happens at all; and the client passes an explicit rx codec — with the
-    profile-selected stereo codec a status-stage busy reject enters
-    ``_connect_once``'s busy-retry loop with the 30 s
-    ``_STATUS_REJECT_COOLDOWN`` pause, which parks the first connect()
-    and cannot meet the 20 s deadline. The explicit codec makes each
-    busy connect() fail fast, so what is pinned here is the reconnect
-    loop's own retry policy: several rounds inside the busy window, then
-    a clean recovery.
+    ``down_for`` is 3.0 s, not the bench's 0.5 s: the simulator answers
+    control pings from any client outside the down window, so a 0.5 s outage
+    (0.5 s of ping silence) never trips the 1.5 s packet watchdog and no
+    reconnect happens at all.
+
+    The rx codec is operator-forced: it connected once, so a busy answer is
+    a held session for it too (MOR-6438). Each refused login is released and
+    followed by a fresh one after the busy cooldown, shortened here from 30 s
+    to fit several into the window, and the codec stays.
     """
     radio = _client(
         sim,
         audio_codec=AudioCodec.PCM_2CH_16BIT,
         audio_codec_explicit=True,
+    )
+    monkeypatch.setattr(
+        _control_phase.ControlPhaseRuntime, "_STATUS_REJECT_COOLDOWN", 1.0
     )
     statuses: list[dict] = []
     radio.set_reconnect_status_callback(statuses.append)
@@ -617,21 +616,19 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
         try:
             old_token = radio._token
             assert old_token == sim.token
+            logins = sim.login_count
 
             sim.reboot(at=0.1, down_for=3.0, busy_for=4.0)
 
-            # Capture the resident loop's task when the second attempt
-            # announces itself — the first attempt's release has already
-            # run by then, so the handle is only non-None if that release
-            # preserved it.
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline and not any(
-                s["state"] == "reconnecting" and s["attempt"] >= 2 for s in statuses
-            ):
-                await asyncio.sleep(0.02)
-            assert any(
-                s["state"] == "reconnecting" and s["attempt"] >= 2 for s in statuses
-            ), statuses
+            # Capture the resident loop's task at the second refusal: the
+            # release of the first refused login has already run by then, so
+            # the handle is only non-None if that release preserved it.
+            await await_until(
+                lambda: sim.busy_rejects >= 2,
+                timeout=20.0,
+                description="a second refused login",
+            )
+            assert any(s["state"] == "reconnecting" for s in statuses), statuses
             loop_task = radio._reconnect_task
             assert loop_task is not None
             assert not loop_task.done()
@@ -648,9 +645,8 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
             assert radio._reconnect_task is loop_task
             await asyncio.wait_for(loop_task, timeout=5.0)
             assert sim.busy_rejects >= 2, sim.busy_rejects
-            assert sum(1 for s in statuses if s["state"] == "reconnecting") >= 2, (
-                statuses
-            )
+            assert sim.login_count == logins + sim.busy_rejects + 1
+            assert radio.audio_stream_contract.rx_codec is AudioCodec.PCM_2CH_16BIT
             assert statuses[-1]["state"] == "connected", statuses
             await _wait_usable(radio, 5.0)
             assert radio.connected

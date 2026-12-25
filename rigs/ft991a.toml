@@ -790,6 +790,9 @@ modes = [0, 1, 2, 3, 4]
 readback_modes = [0, 1, 2, 3, 4, 5, 6]
 auto_mode = 4
 auto_speed_labels = { "4" = "FAST", "5" = "MID", "6" = "SLOW" }
+# FT-991A operating manual, AGC (p.61): the S-meter no longer deflects with
+# AGC off. Not measured on a radio.
+s_meter_stops_mode = 0
 
 [agc.labels]
 "0" = "OFF"

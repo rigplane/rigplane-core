@@ -1,0 +1,68 @@
+// MOR-6252: an S-meter that stands still because AGC is off, from the served
+// FTX-1 capability document to the view model and the LCD display model.
+import { describe, expect, it } from 'vitest';
+import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
+import { sMeterStop } from '$lib/radio/s-meter-stop';
+import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
+import { projectPeerSplitDisplay } from '../../../../semantic/radio-display-model';
+import { validateRadioViewModel } from '../../../../semantic/radio-view-model';
+import { sMeterStopTitle } from '../../../../semantic/s-meter-stop-text';
+import { toRadioViewModel } from '../radio-view-model-adapter';
+
+type Golden = { capabilities: Capabilities; allObserved: { data: ServerState } };
+const goldens = goldenFile as unknown as Record<string, Golden>;
+const caps = (model: string) => validateCapabilities(structuredClone(goldens[model].capabilities));
+const receiving = { radioTx: 'off', txRisk: 'confirmed-off' } as const;
+
+function view(model: string, agc: number, sMeter: number) {
+  const state = structuredClone(goldens[model].allObserved.data);
+  state.main = { ...state.main, agc, sMeter };
+  const projected = toRadioViewModel(state, caps(model), receiving as never);
+  return validateRadioViewModel(structuredClone(projected));
+}
+
+describe('sMeterStop', () => {
+  it('names AGC off only on a radio that declares it, at the lowest reading', () => {
+    expect(sMeterStop(caps('FTX-1'), { agc: 0, sMeter: -54 })).toBe('agc-off');
+    expect(sMeterStop(caps('FTX-1'), { agc: 0, sMeter: -53 })).toBeUndefined();
+    expect(sMeterStop(caps('FTX-1'), { agc: 2, sMeter: -54 })).toBeUndefined();
+    expect(sMeterStop(caps('FTX-1'), { agc: 0, sMeter: null })).toBeUndefined();
+    expect(sMeterStop(caps('FT-991A'), { agc: 0, sMeter: 0 })).toBe('agc-off');
+    expect(sMeterStop(caps('IC-7300'), { agc: 0, sMeter: -54 })).toBeUndefined();
+    expect(sMeterStop(null, { agc: 0, sMeter: -54 })).toBeUndefined();
+  });
+});
+
+describe('the view model', () => {
+  it('carries the reason on the receiver, the station meter and the LCD', () => {
+    const stopped = view('FTX-1', 0, -54);
+    const main = stopped.receiverIndicators?.find((item) => item.receiver === 'MAIN');
+    const sub = stopped.receiverIndicators?.find((item) => item.receiver === 'SUB');
+    expect(main?.sMeter.stoppedBy).toBe('agc-off');
+    expect(sub?.sMeter.stoppedBy).toBeUndefined();
+    expect(stopped.meters?.signal.stoppedBy).toBe('agc-off');
+    expect(projectPeerSplitDisplay(stopped).receivers
+      .find((item) => item.receiver === 'MAIN')?.sMeter.stoppedBy).toBe('agc-off');
+  });
+
+  it('says nothing while AGC is on', () => {
+    const running = view('FTX-1', 2, -54);
+    expect(running.meters?.signal.stoppedBy).toBeUndefined();
+    expect(running.receiverIndicators?.some((item) => item.sMeter.stoppedBy !== undefined))
+      .toBe(false);
+  });
+
+  it('refuses an unknown reason', () => {
+    const broken = structuredClone(view('FTX-1', 0, -54)) as unknown as {
+      meters: { signal: { stoppedBy: string } };
+    };
+    broken.meters.signal.stoppedBy = 'squelch';
+    expect(() => validateRadioViewModel(broken)).toThrow(/stoppedBy/);
+  });
+});
+
+it('has a tooltip text for the reason and none without one', () => {
+  expect(sMeterStopTitle('agc-off')).toContain('AGC off');
+  expect(sMeterStopTitle(undefined)).toBeUndefined();
+});

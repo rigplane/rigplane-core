@@ -721,7 +721,12 @@ class YaesuCatRadio:
     @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
-        return self.connected
+        return self.connected and self._transport.responding
+
+    @property
+    def radio_refusing(self) -> bool:
+        """The port is open and the radio refuses every request (MOR-5777)."""
+        return getattr(self._transport, "refusing", False) is True
 
     @property
     def conn_state(self) -> RadioConnectionState | None:

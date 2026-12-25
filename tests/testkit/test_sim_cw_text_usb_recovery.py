@@ -415,3 +415,86 @@ async def test_local_cw_issued_during_usb_identity_recovery_never_plays_after_re
                     if not sending.done():
                         sending.cancel()
                     await asyncio.gather(sending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(150)
+async def test_tx_press_right_after_serial_return_is_refused_or_keys(
+    tmp_path: Path,
+) -> None:
+    """MOR-6378, serial row of the LAN reboot/hold press tests.
+
+    Cut the serial link, let it return, and press ``transmit_on`` at once
+    through the real managed-transmit web handler: the answer is either
+    not 202, or the simulated radio keys within 5 s. An accepted press
+    no radio hears is the defect. (The LAN rows live in
+    ``test_lan_recovery_after_link_degradation.py``; this file hosts the
+    serial fixtures, so the serial row lives here.)
+    """
+    async with _managed_serial_web(tmp_path) as s:
+
+        def provider() -> int | None:
+            return s.composition.authority.snapshot_nowait().provider_generation
+
+        await await_until(
+            lambda: provider() is not None,
+            timeout=30.0,
+            description="managed serial provider never became available",
+        )
+        s.fake.usb_vanish()
+        await await_until(
+            lambda: provider() is None,
+            timeout=60.0,
+            description="serial cut never revoked TX admission",
+        )
+        s.fake.usb_reappear()
+        await await_until(
+            lambda: provider() is not None,
+            timeout=60.0,
+            description="TX admission never came back after the serial return",
+        )
+        at_press = {
+            "civ_epoch": s.radio._civ_epoch,
+            "provider_generation": provider(),
+            "connection_identity": s.radio.connection_identity,
+        }
+        status, body = await _request(
+            s.port,
+            "POST",
+            "/api/v1/managed-transmit/command",
+            {"operation": "transmit_on"},
+        )
+        keyed = False
+        if status == 202:
+            keyed = await _ptt_within(s.fake, 5.0)
+        assert status != 202 or keyed, (
+            f"http_status={status}, http_body={body!r}, "
+            f"radio_ready={s.radio.radio_ready}, "
+            f"conn_state={s.radio.conn_state.value}, "
+            f"fake_ptt={s.fake.ptt}, at_press={at_press!r}"
+        )
+        if keyed:
+            status, body = await _request(
+                s.port,
+                "POST",
+                "/api/v1/managed-transmit/command",
+                {"operation": "force_off"},
+            )
+            assert status == 202, body
+            await await_until(
+                lambda: s.fake.ptt is not True,
+                timeout=5.0,
+                description="serial release never unkeyed the radio",
+            )
+
+
+async def _ptt_within(fake: CivSerialFake, timeout: float) -> bool:
+    try:
+        await await_until(
+            lambda: fake.ptt is True,
+            timeout=timeout,
+            description="simulated serial radio keyed",
+        )
+    except AssertionError:
+        return False
+    return True
