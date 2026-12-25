@@ -406,4 +406,18 @@ describe('installed host API v3 with production UI handlers', () => {
     }
     expect(getLayoutOptions(false).map(x => x.value)).not.toContain('dual-sdr-face');
   });
+
+  // MOR-6575: the three display-only segmentline layouts are hidden behind
+  // the same development filter — the shipped extension API neither lists
+  // them nor accepts them, while lcd-cockpit stays offered.
+  it('refuses the display-only segmentline layouts through the shipped extension API', async () => {
+    vi.stubEnv('DEV', false);
+    await start(2);
+    for (const layout of ['peer-split', 'unified-instrument', 'panadapter-first'] as const) {
+      expect(host().getLayouts().map(x => x.value)).not.toContain(layout);
+      expect(host().setLayout(layout)).toBe(false);
+    }
+    expect(host().getLayouts().map(x => x.value)).toContain('lcd-cockpit');
+    expect(host().setLayout('lcd-cockpit')).toBe(true);
+  }, 30_000);
 });
