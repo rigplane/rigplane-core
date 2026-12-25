@@ -314,6 +314,7 @@
   );
   let relativeSelectionPending = $state(false);
   const relativeSelectionHelp = 'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
+  const ABSOLUTE_SELECT_IDS = ['A', 'B'] as const;
 
   /** MOR-1481: this instance's id prefix for disabled-reason
    *  `aria-describedby` targets (mirrors `TxAuxSurface`'s `reasonIdPrefix`). */
@@ -443,18 +444,27 @@
     ...ACTIVE_ROLE_CATALOGS.map((catalog) => String(catalog[ACTIVE_ROLE_KEY] ?? '')).filter(Boolean),
   ];
   let roleMeasure: HTMLSpanElement | undefined = $state();
+  let labelMeasure: HTMLSpanElement | undefined = $state();
   let roleWidth = $state('0px');
+  let labelWidth = $state('0px');
   $effect(() => {
     const node = roleMeasure;
-    if (!node) return;
+    const labelNode = labelMeasure;
+    if (!node || !labelNode) return;
     const widest = Math.max(...ROLE_TEXTS.map((text) => {
       node.textContent = text;
       return node.getBoundingClientRect().width;
     }));
+    const widestLabel = Math.max(...ROLE_TEXTS.map((text) => {
+      labelNode.textContent = text;
+      return labelNode.getBoundingClientRect().width;
+    }));
     // The measure node is aria-hidden and must stay empty (DualReceiverCockpit
     // pins a degraded view with no stray receiver string in textContent).
     node.textContent = '';
+    labelNode.textContent = '';
     roleWidth = `${Math.ceil(widest)}px`;
+    labelWidth = `${Math.ceil(widestLabel)}px`;
   });
 
   /**
@@ -883,8 +893,9 @@
 
 </script>
 
-<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth}>
+<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth} style:--vfo-panel-label-width={labelWidth}>
   <span class="vfo-role-measure" bind:this={roleMeasure} aria-hidden="true"></span>
+  <span class="vfo-role-measure vfo-label-measure" bind:this={labelMeasure} aria-hidden="true"></span>
   {#snippet activeReceiverStatus()}
   {#if showRadioWideFacts && hasDualReceiver}
     <p
@@ -1132,8 +1143,20 @@
         >{slot}</HardwareButton>
       {/each}
     </div>
-    {:else}
-      {@render identitySelectors()}
+    {:else if !suppressIdentitySelectors && relativeReceiver !== null}
+      {@const absoluteReason = disabled ? t('core.vfo.select.receiverUnavailableReason') : relativeSelectionPending ? t('core.vfo.select.pendingReason') : undefined}
+      {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
+      <div class="standard-vfo-selectors" aria-label="Select VFO">
+        {#each ABSOLUTE_SELECT_IDS as id (id)}
+          <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
+            title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)}
+            describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
+            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
+            onclick={() => selectAbsoluteSlot(id)}
+          >{id}</HardwareButton>
+        {/each}
+      </div>
+      {#if absoluteReason !== undefined}<span id={absoluteReasonId} class="sr-only">{absoluteReason}</span>{/if}
     {/if}
   {/snippet}
 
@@ -1334,6 +1357,8 @@
   .vfo-role, .vfo-role-measure { font-weight: 700; font-variant-numeric: tabular-nums; }
   .vfo-role { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); min-width: var(--vfo-role-width); white-space: nowrap; }
   .vfo-role-measure { position: absolute; visibility: hidden; pointer-events: none; white-space: nowrap; }
+  /* MOR-6630: the panel label's own font, for the measured --vfo-panel-label-width. */
+  .vfo-label-measure { font-size: 14px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
   .vfo-role-unlit { color: var(--dl-vfo-unlit-text, var(--v2-text-muted, #5a6875)); }
   /* MOR-2655 — an unread frequency/mode draws nothing in a reserved box. The
      reservation is in `ch` (the tile font is monospace), sized from the

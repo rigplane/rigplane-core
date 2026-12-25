@@ -2947,6 +2947,62 @@ describe('MOR-2342 historical instrument presentations', () => {
     relative.querySelector<HTMLElement>('.panel-header')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onSelectVfo).not.toHaveBeenCalled();
   });
+
+  it('keeps the A and B keys in place while the letters are unknown (MOR-6630)', () => {
+    const onSelectVfo = vi.fn();
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', onSelectVfo });
+    const keys = root.querySelectorAll<HTMLButtonElement>('[data-standard-select-vfo]');
+    expect(keys).toHaveLength(2);
+    expect(keys[0].getAttribute('data-vfo-select-absolute')).toBe('A');
+    expect(keys[1].getAttribute('data-vfo-select-absolute')).toBe('B');
+    for (const key of keys) {
+      expect(key.getAttribute('data-active')).toBe('false');
+      expect(key.title).toBe(
+        'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.',
+      );
+    }
+    keys[1].click();
+    expect(onSelectVfo).toHaveBeenCalledExactlyOnceWith({ receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' } });
+  });
+
+  it('still withholds the unknown-identity keys when the Standard face suppresses them', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', suppressIdentitySelectors: true });
+    expect(root.querySelectorAll('[data-standard-select-vfo]')).toHaveLength(0);
+    expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(0);
+  });
+
+  it('reserves the Standard header label place while the label is empty (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard' });
+    expect(root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width');
+    for (const label of root.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
+      expect(label.getAttribute('style')).toBe('min-width: var(--vfo-panel-label-width);');
+    }
+  });
 });
 
 
