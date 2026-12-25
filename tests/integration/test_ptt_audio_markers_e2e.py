@@ -560,6 +560,15 @@ async def _rig(
             )
         stack = await _serve_radio(backend, create_radio(config), config_path)
         cleanup.push_async_callback(stack.cleanup.aclose)
+        # The CLI's quit order (``_ManagedTxRadioSession.__aexit__``): managed
+        # TX first, while the radio is connected. The stack's own cleanup
+        # disconnects the radio before it gets to managed TX.
+        cleanup.push_async_callback(
+            lambda: asyncio.wait_for(
+                stack.composition.shutdown(termination=asyncio.Event()),
+                _GATE_TIMEOUT_S,
+            )
+        )
         port = stack.web.port
         client = _Client(
             _WsKeyClient("127.0.0.1", port),
