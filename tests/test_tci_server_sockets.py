@@ -90,12 +90,12 @@ def tci_allow(headers: dict[str, str]) -> UpgradeDecline | None:
 def make_server(handler: FakeHandler, port: int = 0, **kwargs: object) -> TciServer:
     import time
 
+    kwargs.setdefault("clock", time.monotonic)
     return TciServer(
         lambda: handler,  # type: ignore[return-value]
         host="127.0.0.1",
         port=port,
         allow=tci_allow,  # type: ignore[arg-type]
-        clock=time.monotonic,
         **kwargs,  # type: ignore[arg-type]
     )
 
@@ -934,7 +934,10 @@ async def test_gated_handlers_survive_while_client_pongs(
             await super().on_binary(payload)
 
     handler = _GatedHandler()
-    server = make_server(handler, deadline=0.4, ping_interval=0.05)
+    # The server's clock moves only when the test moves it, so a stalled host
+    # cannot expire the answering client.
+    now = 0.0
+    server = make_server(handler, deadline=0.4, ping_interval=0.05, clock=lambda: now)
     await server.start()
     pump: asyncio.Task[None] | None = None
     pump_stop = asyncio.Event()
@@ -971,7 +974,13 @@ async def test_gated_handlers_survive_while_client_pongs(
             await entered_text.wait()
         # Several deadlines pass with the command parked; the answered
         # pongs must keep the session alive.
-        await asyncio.sleep(1.2)
+        session = server.sessions[0]
+        for _ in range(12):
+            now += 0.1
+            async with asyncio.timeout(5.0):
+                while session._conn.last_activity < now:
+                    await asyncio.sleep(0.005)
+            assert not await session.check_deadline(now)
         assert handler.disconnect_calls == 0
         assert len(server.sessions) == 1
         gate_text.set()
