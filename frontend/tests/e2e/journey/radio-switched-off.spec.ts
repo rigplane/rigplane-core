@@ -14,7 +14,7 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  * the last values as current, on a computer and on a phone.
  *
  * The journey fake (tests/e2e/journey_web_server.py: --rig-drop-file) refuses
- * while the file holds the word 'refuse'. Each row leaves three pictures.
+ * while the file holds the word 'refuse'.
  *
  * The keyed rows need a radio whose transmit state is observable, so they run
  * against the IC-7610 LAN simulator of tests/e2e/remote_web_server.py
@@ -34,10 +34,8 @@ const VIEWS = [
 test.use({ locale: 'ru-RU' });
 
 for (const view of VIEWS) {
-  test(`radio switched off by its button: ${view.name}`, async ({ page }, testInfo) => {
+  test(`radio switched off by its button: ${view.name}`, async ({ page }) => {
     test.setTimeout(90_000);
-    const snap = (step: string) =>
-      page.screenshot({ path: testInfo.outputPath(`${view.name}-${step}.png`), timeout: 15_000 });
     await page.setViewportSize({ width: view.width, height: view.height });
     const dir = await mkdtemp(path.join(tmpdir(), 'rig-refuse-'));
     const seam = path.join(dir, 'seam');
@@ -50,7 +48,6 @@ for (const view of VIEWS) {
         .poll(async () => (await (await page.request.get(`${URL}/api/v1/state`)).json()))
         .toMatchObject({ connection: { radioReady: true } });
       await expect(overlay).toHaveCount(0);
-      await snap('1-on');
 
       await writeFile(seam, 'refuse');
       await expect(overlay).toBeVisible();
@@ -65,12 +62,10 @@ for (const view of VIEWS) {
         'button', { name: ru['core.statusbar.connection.actionDisconnect'] },
       );
       await expect(disconnect).toHaveCount(view.name === 'computer' ? 0 : 1);
-      await snap('2-switched-off');
 
       await rm(seam);
       await expect(overlay).toHaveCount(0);
       await expect(page.getByTestId('radio-reason')).toHaveCount(0);
-      await snap('3-on-again');
 
       if (view.name !== 'computer') {
         await writeFile(seam, 'refuse');
@@ -87,7 +82,6 @@ for (const view of VIEWS) {
         await expect.poll(state).toMatchObject({
           connection: { rigConnected: false }, wsClients: { control: 1 },
         });
-        await snap('4-disconnected');
 
         await rm(seam);
         await banner.getByRole('button', { name: ru['core.app.radioTryAgain'] }).click({ timeout: 10_000 });
@@ -112,10 +106,8 @@ for (const view of VIEWS) {
 // Switched off while transmitting: the overlay covers the layout's PTT and
 // UNKEY, so the page's own lamp and UNKEY must lie above it.
 for (const view of VIEWS) {
-  test(`keyed radio switched off by its button: ${view.name}`, async ({ page }, testInfo) => {
+  test(`keyed radio switched off by its button: ${view.name}`, async ({ page }) => {
     test.setTimeout(120_000);
-    const snap = (step: string) =>
-      page.screenshot({ path: testInfo.outputPath(`${view.name}-${step}.png`), timeout: 15_000 });
     await page.setViewportSize({ width: view.width, height: view.height });
     let releases = 0;
     page.on('request', (request) => {
@@ -150,7 +142,6 @@ for (const view of VIEWS) {
       await expect(overlay).toBeVisible({ timeout: 20_000 });
       await expect(page.getByTestId('global-tx-indication')).toBeVisible();
       await expect(unkey).toBeVisible();
-      await snap('4-keyed-switched-off');
 
       const underTheFinger = async () => {
         const box = (await unkey.boundingBox())!;
@@ -174,7 +165,6 @@ for (const view of VIEWS) {
         .toMatchObject({ intent: { kind: 'rx' }, releaseRequired: true });
       await expect(overlay).toBeVisible();
       expect((await underTheFinger()).testId).toBe('global-tx-unkey');
-      await snap('5-release-refused');
       await unkey.focus();
       await page.keyboard.press('Enter');
       await expect.poll(() => releases).toBe(2);
