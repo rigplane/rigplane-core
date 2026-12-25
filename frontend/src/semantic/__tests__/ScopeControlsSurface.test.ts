@@ -77,6 +77,8 @@ const withSc = (over: Partial<ScopeControlsViewModel>): RadioViewModel => {
 };
 
 let target: HTMLDivElement;
+const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+
 beforeEach(() => { target = document.createElement('div'); document.body.appendChild(target); });
 afterEach(() => { resetRetainedInvocations(); vi.restoreAllMocks(); target.remove(); });
 
@@ -583,11 +585,24 @@ describe('the More panel ([MORE ▾])', () => {
     }
   });
 
-  it('closes when the page outside the panel scrolls', () => {
+  it('stays open when a scroll made before it opened is delivered late (MOR-6564)', async () => {
+    const r = render(base());
+    try {
+      r.openMore();
+      document.body.dispatchEvent(new Event('scroll'));
+      flushSync();
+      expect(r.el('scope-more-panel')).not.toBeNull();
+    } finally {
+      r.dispose();
+    }
+  });
+
+  it('closes when the page outside the panel scrolls', async () => {
     const r = render(base());
     try {
       r.openMore();
       expect(r.el('scope-more-panel')).not.toBeNull();
+      await nextFrame();
       document.body.dispatchEvent(new Event('scroll'));
       flushSync();
       expect(r.el('scope-more-panel')).toBeNull();
@@ -705,9 +720,10 @@ describe('the More panel ([MORE ▾])', () => {
     }
   });
 
-  it('keeps the panel open when scrolling its own contents', () => {
+  it('keeps the panel open when scrolling its own contents', async () => {
     const r = render(base());
     r.openMore();
+    await nextFrame();
     const panel = r.el('scope-more-panel')!;
     panel.dispatchEvent(new Event('scroll'));
     flushSync();
@@ -718,7 +734,7 @@ describe('the More panel ([MORE ▾])', () => {
     r.dispose();
   });
 
-  it('registers its window keydown/resize/scroll listeners only while open (MOR-2514 keeps its Esc)', () => {
+  it('registers its window keydown/resize/scroll listeners only while open (MOR-2514 keeps its Esc)', async () => {
     const add = vi.spyOn(window, 'addEventListener');
     const remove = vi.spyOn(window, 'removeEventListener');
     const count = (spy: typeof add, type: string) => spy.mock.calls.filter(([t]) => t === type).length;
@@ -726,6 +742,7 @@ describe('the More panel ([MORE ▾])', () => {
     for (const type of ['keydown', 'resize', 'scroll']) expect(count(add, type), type).toBe(0); // closed: no listeners at all — Esc stays with MOR-2514
     r.openMore();
     for (const type of ['keydown', 'resize']) expect(count(add, type), type).toBe(1);
+    await nextFrame();
     expect(add.mock.calls.filter(([t]) => t === 'scroll')[0]![2]).toBe(true); // capture: scrolling outside closes
     pressEscape();
     expect(r.el('scope-more-panel')).toBeNull();
