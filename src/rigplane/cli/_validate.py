@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from rigplane.audio.usb_driver import AudioStartFailureReason
     from rigplane.backends.hamlib_models import HamlibCaps
 
 from rigplane import __version__
@@ -777,8 +778,18 @@ def _transport_failure_levels(
 # uLaw → PCM16) exactly like the web relay loop.
 # Number of decoded PCM frames to collect (each ~20 ms → ~0.5 s of audio).
 _AUDIO_PROBE_TARGET_FRAMES = 25
-# Hard wall-clock ceiling so a silent/dead RX path can never hang the run.
+# Hard wall-clock ceiling on the window, so a silent/dead RX path can never hang
+# the run. It starts when the RX leg is running: opening it is bounded by the
+# audio driver (MOR-6423).
 _AUDIO_PROBE_CAPTURE_TIMEOUT = 3.0
+
+
+class _RxCaptureNotStarted(Exception):
+    """The RX leg never started, so the probe window measured nothing."""
+
+    def __init__(self, reason: AudioStartFailureReason) -> None:
+        super().__init__(reason)
+        self.reason: AudioStartFailureReason = reason
 
 
 def _decode_probe_frame(data: bytes, codec: Any) -> bytes:
@@ -818,10 +829,13 @@ async def _capture_rx_audio_probe(radio: Any) -> list[bytes | None] | None:
     opens a TX path, never transmits.
 
     The RX subscription is ALWAYS released in a ``finally`` even if capture
-    raises or times out, so no stream/task leaks. Any capture error degrades to
-    an EMPTY captured window (``[]``), which the probes turn into a clean FAIL
-    with the reason in evidence rather than aborting the run.
+    raises or times out, so no stream/task leaks. An error after the start keeps
+    what was captured, which the probes turn into a clean verdict rather than
+    aborting the run. An RX leg that does not start raises
+    :class:`_RxCaptureNotStarted` with the classified reason (the session has
+    already unwound the subscription).
     """
+    from rigplane.audio.usb_driver import classify_audio_start_failure
     from rigplane.core.radio_protocol import AudioCapable
 
     if not isinstance(radio, AudioCapable):
@@ -835,11 +849,17 @@ async def _capture_rx_audio_probe(radio: Any) -> list[bytes | None] | None:
     frames: list[bytes | None] = []
     codec = getattr(radio, "audio_codec", None)
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _AUDIO_PROBE_CAPTURE_TIMEOUT
-    subscription = None
     try:
         # RX demand through the session arms the radio's negotiated RX leg.
         subscription = await session.subscribe_rx("validate-rx-probe")
+    except Exception as exc:  # noqa: BLE001 — any start error → named probe FAIL.
+        print(
+            f"Warning: live RX-audio probe capture did not start: {exc}",
+            file=sys.stderr,
+        )
+        raise _RxCaptureNotStarted(classify_audio_start_failure(exc).reason) from exc
+    deadline = loop.time() + _AUDIO_PROBE_CAPTURE_TIMEOUT
+    try:
         while len(frames) < _AUDIO_PROBE_TARGET_FRAMES:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -859,14 +879,13 @@ async def _capture_rx_audio_probe(radio: Any) -> list[bytes | None] | None:
             file=sys.stderr,
         )
     finally:
-        if subscription is not None:
-            try:
-                await subscription.release()
-            except Exception as exc:  # noqa: BLE001 — teardown must never raise.
-                print(
-                    f"Warning: live RX-audio probe teardown failed: {exc}",
-                    file=sys.stderr,
-                )
+        try:
+            await subscription.release()
+        except Exception as exc:  # noqa: BLE001 — teardown must never raise.
+            print(
+                f"Warning: live RX-audio probe teardown failed: {exc}",
+                file=sys.stderr,
+            )
     return frames
 
 
@@ -951,7 +970,11 @@ async def _run_hardware(
             # scope.fft.presence probes run for real on hardware. RX-only; the
             # session is always torn down inside the helper's finally. A
             # non-AudioCapable radio returns None → probes stay MANUAL_REQUIRED.
-            audio_probe_frames = await _capture_rx_audio_probe(radio)
+            capture_start_failure: AudioStartFailureReason | None = None
+            try:
+                audio_probe_frames = await _capture_rx_audio_probe(radio)
+            except _RxCaptureNotStarted as exc:
+                audio_probe_frames, capture_start_failure = [], exc.reason
             levels = await execute_hardware_checks(
                 radio,
                 template,
@@ -963,6 +986,7 @@ async def _run_hardware(
                 prompter=_build_prompter(args),
                 tx_actuate=_tx_actuate_enabled(args),
                 audio_probe_frames=audio_probe_frames,
+                audio_probe_start_failure=capture_start_failure,
                 unpermitted_local_capture=_rx_capture_unpermitted(
                     radio, bool(getattr(args, "no_microphone_permission", False))
                 ),
