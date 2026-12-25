@@ -148,7 +148,9 @@ async def test_an_accepted_or_rounded_frequency_is_not_a_refusal(landed: int) ->
             await rig.radio.disconnect()
 
 
-async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second() -> None:
+async def test_an_accepted_frequency_with_an_echo_is_confirmed_after_one_second() -> (
+    None
+):
     requested = 146_000_000
     state = FakeRigctldState(frequency_hz=_START)
     clock = ManualClock()
