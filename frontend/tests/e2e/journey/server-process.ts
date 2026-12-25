@@ -1,3 +1,4 @@
+import { test } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { connect } from 'node:net';
@@ -92,60 +93,63 @@ export async function startJourneyServer(
   if (await portAcceptsConnections(port)) {
     throw new Error(`something already listens on port ${port}; not starting a journey server on it`);
   }
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'journey-server-'));
-  const logFile = path.join(logDir, 'output.log');
+  // Kept in the test's output directory, which a failed CI job uploads: the
+  // server's output and the host load at start and stop (MOR-5791).
+  const logFile = test.info().outputPath(`journey-server-${port}.log`);
+  const noteLoad = (when: string) => {
+    const load = os.loadavg().map((value) => value.toFixed(2)).join(' ');
+    fs.appendFileSync(logFile, `--- host load at ${when}: ${load} on ${os.cpus().length} CPUs, ${new Date().toISOString()} ---\n`);
+  };
+  noteLoad('start');
   let child: ReturnType<typeof spawn>;
+  const fd = fs.openSync(logFile, 'a');
   try {
-    const fd = fs.openSync(logFile, 'a');
-    try {
-      child = spawn(
-        'uv',
-        [
-          'run', 'python', script,
-          '--port', String(port),
-          // null: a script (the remote station) that takes no --freq flag.
-          ...(freqHz === null ? [] : ['--freq', String(freqHz)]),
-          ...extraArgs,
-        ],
-        { cwd: REPO_ROOT, detached: true, stdio: ['ignore', fd, fd] },
-      );
-    } finally {
-      fs.closeSync(fd);
-    }
-    const output = () => `\n--- journey server output (last 4 KiB) ---\n${logTail(logFile)}`;
-    if (child.pid === undefined) {
-      throw new Error(`failed to spawn uv for the journey server on port ${port}${output()}`);
-    }
-    child.unref();
-    const apiUrl = `http://127.0.0.1:${port}/api/v1/state`;
-    const exited = () => child.exitCode !== null;
-    const answered = async () => {
-      try {
-        return (await fetch(apiUrl)).ok;
-      } catch {
-        return false;
-      }
-    };
-    const ready = await until(Date.now() + START_TIMEOUT_MS, async () => exited() || (await answered()));
-    if (exited()) {
-      throw new Error(`journey server on port ${port} exited with code ${child.exitCode} before ${apiUrl} answered${output()}`);
-    }
-    if (!ready) {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch (error) {
-        if ((error as { code?: unknown }).code !== 'ESRCH') throw error;
-      }
-      throw new Error(`${apiUrl} did not answer within ${START_TIMEOUT_MS} ms${output()}`);
-    }
+    child = spawn(
+      'uv',
+      [
+        'run', 'python', script,
+        '--port', String(port),
+        // null: a script (the remote station) that takes no --freq flag.
+        ...(freqHz === null ? [] : ['--freq', String(freqHz)]),
+        ...extraArgs,
+      ],
+      { cwd: REPO_ROOT, detached: true, stdio: ['ignore', fd, fd] },
+    );
   } finally {
-    fs.rmSync(logDir, { recursive: true, force: true });
+    fs.closeSync(fd);
+  }
+  const output = () => `\n--- journey server output (last 4 KiB) ---\n${logTail(logFile)}`;
+  if (child.pid === undefined) {
+    throw new Error(`failed to spawn uv for the journey server on port ${port}${output()}`);
+  }
+  child.unref();
+  const apiUrl = `http://127.0.0.1:${port}/api/v1/state`;
+  const exited = () => child.exitCode !== null;
+  const answered = async () => {
+    try {
+      return (await fetch(apiUrl)).ok;
+    } catch {
+      return false;
+    }
+  };
+  const ready = await until(Date.now() + START_TIMEOUT_MS, async () => exited() || (await answered()));
+  if (exited()) {
+    throw new Error(`journey server on port ${port} exited with code ${child.exitCode} before ${apiUrl} answered${output()}`);
+  }
+  if (!ready) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 'ESRCH') throw error;
+    }
+    throw new Error(`${apiUrl} did not answer within ${START_TIMEOUT_MS} ms${output()}`);
   }
   let killed = false;
   return {
     async kill(): Promise<void> {
       if (killed) return;
       killed = true;
+      noteLoad('stop');
       try {
         process.kill(-child.pid!, 'SIGKILL');
       } catch (error) {
