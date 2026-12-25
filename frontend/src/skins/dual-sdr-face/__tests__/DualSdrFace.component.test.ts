@@ -100,6 +100,7 @@ function modeFilterView(): RadioViewModel {
       currentBandTx: 'denied',
       tuneMinHz: null,
       tuneMaxHz: 30_000_000,
+      tuneRanges: [],
     },
   } as unknown as RadioViewModel;
 }

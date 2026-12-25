@@ -203,6 +203,10 @@ async def test_api_capabilities_serves_200_without_profile_derived_keys() -> Non
     assert payload["modeFamilies"] == {}
     assert payload["filters"] == []
     assert payload["txBands"] is None
+    # MOR-6232: the provider states its own preamp choices -- level 0
+    # (off) while its daemon named no values -- the same way MOR-6175
+    # serves its mode list here. Provider-stated, not profile content.
+    assert payload["preValues"] == [0]
     # The server's own declared contract, with its one documented exception:
     # ``cwText`` is absent when no profile is resolved (docs/api/web.md).
     required = set(RESPONSE_FIELD_CONTRACTS["/api/v1/capabilities"]["required"])
@@ -211,7 +215,6 @@ async def test_api_capabilities_serves_200_without_profile_derived_keys() -> Non
     for key in (
         "vfoReadback",
         "attValues",
-        "preValues",
         "agcModes",
         "keyboard",
         "cwText",

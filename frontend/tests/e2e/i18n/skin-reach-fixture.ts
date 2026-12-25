@@ -85,6 +85,9 @@ export async function bootSkinReach(page: Page, boot: SkinReachBoot): Promise<vo
   await page.addInitScript(({ state, layout }) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify({ version: 2, layout,
       designLanguageBySkin: {}, theme: 'nord' }));
+    // MOR-6565: hidden layouts stay reachable in the production build only
+    // with this opt-in (`HIDDEN_LAYOUT_OPT_IN_KEY` in host-ui.ts).
+    localStorage.setItem('rigplane:show-hidden-layouts', '1');
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
     const frames: unknown[] = [];
     Object.assign(window, { skinReachFrames: frames });

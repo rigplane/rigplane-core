@@ -91,6 +91,7 @@ function view(): RadioViewModel {
       receiverBands: { main: known('20m'), sub: unknown() },
       bandChoices: [], currentBandTx: 'allowed',
       tuneMinHz: 30_000, tuneMaxHz: 74_800_000,
+      tuneRanges: [{ startHz: 30_000, endHz: 74_800_000 }],
     },
     filterPassband: {
       dataModeChoices: [],

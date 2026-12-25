@@ -39,7 +39,7 @@ state payloads are left out to keep the committed file small.
 - ``connectedLan`` / ``connectedLanCapabilities`` (MOR-5172, G7250): the
   capabilities body and the ``full`` envelope a LAN-connected server builds
   around a real ``IcomRadio`` after the radio's own CI-V receive path
-  ingests the selected-receiver, selected frequency/mode and LAN width
+  ingests the selected-receiver, selected frequency/mode, DATA and LAN width
   replies (only the hardware is faked, at the frame boundary). The
   no-radio capabilities body publishes no tags, so the
   ``filter_width_readback`` and ``scope`` tags and the observed width exist
@@ -534,8 +534,8 @@ def _build_connected_g7250_scenario(
         radio._update_state_cache_from_frame(frame)
 
     # The 0x07 0xD2 selected-receiver answer the connect flow asks for
-    # (MAIN selected), then the selected-VFO frequency/mode reads and the
-    # LAN width read — the exact replies a connected G7250 gives its
+    # (MAIN selected), then the selected-VFO frequency/mode reads, the DATA
+    # read and the LAN width read — the exact replies a connected G7250 gives its
     # poller, in poll order.
     clock = VirtualClock(start=_PINNED_MONOTONIC)
     with pytest.MonkeyPatch.context() as patch:
@@ -557,6 +557,7 @@ def _build_connected_g7250_scenario(
                 ),
             )
         ingest(0x04, None, bytes([1, 2]))  # USB, FIL2
+        ingest(0x1A, 0x06, bytes([0, 0]))  # DATA off (LIVE reply 2026-12-24)
         ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
         connected = _full_envelope(server, pin_observations=False)
         # The next width poll arrives one second after the baseline.

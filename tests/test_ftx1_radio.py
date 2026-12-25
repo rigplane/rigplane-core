@@ -2093,18 +2093,25 @@ async def test_get_cw_spot(connected_radio):
 # ---------------------------------------------------------------------------
 
 
+def _main_selected(reply: str = "") -> AsyncMock:
+    """Answers ``VS;`` with MAIN selected and every other read with *reply*."""
+    return AsyncMock(
+        side_effect=lambda command, *a, **k: "VS0" if command == "VS;" else reply
+    )
+
+
 @pytest.mark.asyncio
 async def test_get_clarifier_both_off(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF00000000")
+    connected_radio._transport.query = _main_selected("CF00000000")
     rx, tx = await connected_radio.get_clarifier()
     assert rx is False
     assert tx is False
-    connected_radio._transport.query.assert_called_once_with("CF000;")
+    connected_radio._transport.query.assert_called_with("CF000;")
 
 
 @pytest.mark.asyncio
 async def test_get_clarifier_rx_on(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF00010000")
+    connected_radio._transport.query = _main_selected("CF00010000")
     rx, tx = await connected_radio.get_clarifier()
     assert rx is True
     assert tx is False
@@ -2112,6 +2119,7 @@ async def test_get_clarifier_rx_on(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_clarifier(connected_radio):
+    connected_radio._transport.query = _main_selected()
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_clarifier(True, False)
     connected_radio._transport.write.assert_called_once_with("CF00010000;")
@@ -2119,19 +2127,20 @@ async def test_set_clarifier(connected_radio):
 
 @pytest.mark.asyncio
 async def test_get_clarifier_freq_positive(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF001+0600")
+    connected_radio._transport.query = _main_selected("CF001+0600")
     assert await connected_radio.get_clarifier_freq() == 600
-    connected_radio._transport.query.assert_called_once_with("CF001;")
+    connected_radio._transport.query.assert_called_with("CF001;")
 
 
 @pytest.mark.asyncio
 async def test_get_clarifier_freq_negative(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF001-0400")
+    connected_radio._transport.query = _main_selected("CF001-0400")
     assert await connected_radio.get_clarifier_freq() == -400
 
 
 @pytest.mark.asyncio
 async def test_set_clarifier_freq(connected_radio):
+    connected_radio._transport.query = _main_selected()
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_clarifier_freq(-250)
     connected_radio._transport.write.assert_called_once_with("CF001-0250;")
@@ -2158,12 +2167,13 @@ async def test_reset_clarifier_is_undeclared_before_transport(
 
 @pytest.mark.asyncio
 async def test_get_rit_frequency_delegates(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF001-0250")
+    connected_radio._transport.query = _main_selected("CF001-0250")
     assert await connected_radio.get_rit_frequency() == -250
 
 
 @pytest.mark.asyncio
 async def test_set_rit_frequency_delegates(connected_radio):
+    connected_radio._transport.query = _main_selected()
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_rit_frequency(600)
     connected_radio._transport.write.assert_called_once_with("CF001+0600;")
@@ -2171,14 +2181,14 @@ async def test_set_rit_frequency_delegates(connected_radio):
 
 @pytest.mark.asyncio
 async def test_get_rit_status_returns_rx_bit(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="CF00010000")
+    connected_radio._transport.query = _main_selected("CF00010000")
     assert await connected_radio.get_rit_status() is True
 
 
 @pytest.mark.asyncio
 async def test_get_rit_tx_status_returns_tx_bit(connected_radio):
     # CF000 layout: CF000 + {rx:1d} + {tx:1d} + {pad:03d}
-    connected_radio._transport.query = AsyncMock(return_value="CF00001000")
+    connected_radio._transport.query = _main_selected("CF00001000")
     assert await connected_radio.get_rit_tx_status() is True
 
 
@@ -2186,7 +2196,7 @@ async def test_get_rit_tx_status_returns_tx_bit(connected_radio):
 async def test_set_rit_status_preserves_xit(connected_radio):
     """P1-02 fix: enabling RIT must not clobber an active XIT bit."""
     # Rig currently reports RIT=off, XIT=on (CF000 = 0 1 000).
-    connected_radio._transport.query = AsyncMock(return_value="CF00001000")
+    connected_radio._transport.query = _main_selected("CF00001000")
     connected_radio._transport.write = AsyncMock()
 
     await connected_radio.set_rit_status(True)
@@ -2199,7 +2209,7 @@ async def test_set_rit_status_preserves_xit(connected_radio):
 async def test_set_rit_tx_status_preserves_rit(connected_radio):
     """P1-02 fix: enabling XIT must not clobber an active RIT bit."""
     # Rig currently reports RIT=on, XIT=off (CF000 = 1 0 000).
-    connected_radio._transport.query = AsyncMock(return_value="CF00010000")
+    connected_radio._transport.query = _main_selected("CF00010000")
     connected_radio._transport.write = AsyncMock()
 
     await connected_radio.set_rit_tx_status(True)
@@ -2212,7 +2222,7 @@ async def test_set_rit_tx_status_preserves_rit(connected_radio):
 async def test_set_rit_status_off_preserves_xit(connected_radio):
     """RMW symmetry: turning RIT off must not flip XIT off too."""
     # Rig currently reports RIT=on, XIT=on (CF000 = 1 1 000).
-    connected_radio._transport.query = AsyncMock(return_value="CF00011000")
+    connected_radio._transport.query = _main_selected("CF00011000")
     connected_radio._transport.write = AsyncMock()
 
     await connected_radio.set_rit_status(False)

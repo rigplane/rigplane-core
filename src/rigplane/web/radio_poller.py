@@ -1882,14 +1882,13 @@ class RadioPoller:
                         ):
                             continue
                     else:
-                        await asyncio.sleep(_backoff)
+                        await self._pace_link_errors(_backoff)
                     # Still try one query to detect reconnection
                     try:
                         await self._send_query()
                         if (
                             not self._transport_open_for_acquisition()
-                            or getattr(self._radio, "connected", False) is not True
-                            or getattr(self._radio, "radio_ready", False) is not True
+                            or not self._link_ready()
                         ):
                             _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
                             continue
@@ -3619,6 +3618,29 @@ class RadioPoller:
             paths=[str(path) for path in paths],
             pending_request_count=pending_request_count,
         )
+
+    def _link_ready(self) -> bool:
+        return (
+            getattr(self._radio, "connected", False) is True
+            and getattr(self._radio, "radio_ready", False) is True
+        )
+
+    async def _pace_link_errors(self, delay: float) -> None:
+        """Pause after a link error, but no longer than the link is down.
+
+        Queued commands wait behind this pause, and a key that waits longer
+        than rigctld's command timeout is refused (MOR-6447). An error on a
+        link that is up is paced for the whole ``delay``.
+        """
+        if self._link_ready():
+            await asyncio.sleep(delay)
+            return
+        # Counted in slept time, not against a deadline, so the pause also ends
+        # when ``asyncio.sleep`` returns at once.
+        while delay > 0 and not self._link_ready():
+            step = min(self._fast_interval, delay)
+            await asyncio.sleep(step)
+            delay -= step
 
     def _transport_open_for_acquisition(self) -> bool:
         """Apply the closed-control-transport pause only to serial backends."""

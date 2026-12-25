@@ -1387,6 +1387,21 @@ function bandReadingAt(
   return txAuxField(structural, observed, name, fieldMessage(state, `${base}freqHz`));
 }
 
+function mergeTuneRanges(
+  freqRanges: readonly { readonly start: number; readonly end: number }[],
+): { startHz: number; endHz: number }[] {
+  const merged: { startHz: number; endHz: number }[] = [];
+  const finite = freqRanges
+    .filter((range) => Number.isFinite(range.start) && Number.isFinite(range.end))
+    .sort((a, b) => a.start - b.start);
+  for (const range of finite) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && range.start <= last.endHz) last.endHz = Math.max(last.endHz, range.end);
+    else merged.push({ startHz: range.start, endHz: range.end });
+  }
+  return merged;
+}
+
 /**
  * Band facts (MOR-1262 decomposition slice 7A, MOR-1294): current band, the
  * capability-derived band choice set with its per-band TX permits, and the
@@ -1516,6 +1531,12 @@ function deriveBand(
     currentBandTx,
     tuneMinHz: starts.length > 0 ? Math.min(...starts) : null,
     tuneMaxHz: ends.length > 0 ? Math.max(...ends) : null,
+    // MOR-6382: the SAME ranges as a union — the entry validates a typed
+    // frequency against these pairs, so a value in a gap between ranges is
+    // rejected up front instead of silently refused at dispatch. Profiles
+    // overlap ranges (a band inside general coverage); the entry names each
+    // pair to the user, so overlapping and touching pairs are one.
+    tuneRanges: mergeTuneRanges(freqRanges),
   };
 }
 

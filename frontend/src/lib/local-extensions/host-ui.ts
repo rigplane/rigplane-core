@@ -125,6 +125,43 @@ const skinOptions: Array<{ value: CanonicalLayoutMode; label: string }> = [
   { value: 'sdr-test', label: 'SDR Screen (test)' },
   { value: 'dual-sdr-face', label: 'Dual SDR Face' },
 ];
+
+/**
+ * MOR-6565 — layouts hidden from the shipped selector. The skin code, its
+ * tests and its fixtures stay (the entries above are still declared); only
+ * the menu, the settings panel and the extension API stop offering them.
+ * Dual SDR Face joins sdr-test here: it is display-only (its controls are
+ * disabled and it sends no command), so the owner ordered it hidden from
+ * the menu with the SAME development filter — no second list, no second
+ * hard-coded check elsewhere.
+ */
+const HIDDEN_LAYOUT_VALUES: ReadonlySet<CanonicalLayoutMode> = new Set(['sdr-test', 'dual-sdr-face']);
+
+/**
+ * MOR-6565 — the one explicit opt-in that re-offers hidden layouts in a
+ * shipped (production) build. Set only by the e2e specs' `addInitScript`
+ * (the specs run the production build, where `import.meta.env.DEV` is
+ * false); nothing else in the product sets this key.
+ */
+export const HIDDEN_LAYOUT_OPT_IN_KEY = 'rigplane:show-hidden-layouts';
+
+export function hasHiddenLayoutOptIn(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(HIDDEN_LAYOUT_OPT_IN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `value` is offered by `getLayoutOptions` under the same terms. */
+export function isLayoutOffered(value: unknown, development = import.meta.env.DEV): value is CanonicalLayoutMode {
+  if (typeof value !== 'string') return false;
+  if (!skinOptions.some(option => option.value === value)) return false;
+  if (!development && !hasHiddenLayoutOptIn()
+    && HIDDEN_LAYOUT_VALUES.has(value as CanonicalLayoutMode)) return false;
+  return true;
+}
+
 export function getLayoutOptions(development = import.meta.env.DEV) {
-  return skinOptions.filter(option => development || option.value !== 'sdr-test').map(option => ({ ...option }));
+  return skinOptions.filter(option => isLayoutOffered(option.value, development)).map(option => ({ ...option }));
 }

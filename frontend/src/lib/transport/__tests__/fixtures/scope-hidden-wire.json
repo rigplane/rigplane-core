@@ -153,6 +153,7 @@
     "rigConnected": true,
     "session": {
      "busy": false,
+     "operatorStop": null,
      "retryInSeconds": null
     }
    },
