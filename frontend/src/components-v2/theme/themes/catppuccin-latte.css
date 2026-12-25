@@ -51,6 +51,9 @@
   --v2-text-lcd-amber: var(--v2-meter-source-power-text);
   --v2-text-popover: var(--v2-text-primary);
   --v2-text-popover-muted: var(--v2-text-secondary);
+  /* "By schedule" mark (MOR-6436): dim is 2.56:1 on the input surface here,
+   * so the mark reads the secondary text instead (4.59:1). */
+  --v2-text-schedule: var(--v2-text-secondary);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;

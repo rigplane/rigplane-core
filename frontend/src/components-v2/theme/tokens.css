@@ -74,6 +74,10 @@
   /* Amber text (MOR-6436): the reason lines of the scope "More" panel. Light
    * themes override it with their own dark amber. */
   --v2-text-amber: #c9a14a;
+  /* "By schedule" mark in the status bar (MOR-6436): dim text on an input
+   * surface. Light themes that fall below 4.5:1 override it with their own
+   * secondary text; the dark default stays the dim colour. */
+  --v2-text-schedule: var(--v2-text-dim);
 
   /* ── Typography ──────────────────────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;

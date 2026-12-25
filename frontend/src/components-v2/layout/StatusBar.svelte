@@ -913,7 +913,7 @@
   .np-schedule {
     font-size: 8px;
     font-weight: 700;
-    color: var(--v2-text-dim, #888);
+    color: var(--v2-text-schedule);
     background: var(--v2-bg-input, #1a1a2e);
     padding: 1px 4px;
     border-radius: 2px;

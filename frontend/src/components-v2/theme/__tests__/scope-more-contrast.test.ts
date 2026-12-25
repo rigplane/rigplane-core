@@ -157,6 +157,12 @@ const SOLARIZED: Array<[string, string, string[]]> = [
   ['idle key', 'var(--v2-text-subdued)', ['var(--v2-bg-card)']],
 ];
 
+/** The dim "by schedule" mark on its input chip in the status bar. */
+const SCHEDULE: Array<[string, string, string[]]> = [
+  ['by-schedule mark', declared(rule(status, '.np-schedule'), 'color'),
+    [declared(rule(status, '.np-schedule'), 'background')]],
+];
+
 /** Accent colours written as text, on every surface of the theme. */
 const ACCENTS = ['cyan', 'green'].flatMap((name) => ['app', 'card', 'panel', 'darkest'].map((bg): [string, string, string[]] =>
   [`accent ${name} on ${bg}`, ref('--v2-accent-' + name), [ref('--v2-bg-' + bg)]]));
@@ -232,6 +238,14 @@ describe('MOR-6436: pale palettes', () => {
   });
 });
 
+describe('MOR-6436: by-schedule mark', () => {
+  for (const { id, tokens } of light) {
+    it(`${id}: mark is at least 4.5:1 on its chip`, () => {
+      expect(weakest(SCHEDULE, tokens)).toEqual([]);
+    });
+  }
+});
+
 describe('MOR-6436: dark themes keep the colours they had', () => {
   for (const { id, own, tokens } of dark) {
     it(`${id}: the changed places are painted as before`, () => {
@@ -247,6 +261,9 @@ describe('MOR-6436: dark themes keep the colours they had', () => {
       expect(now(settings, '.close-btn:hover')).toEqual([230, 237, 243, 1]);
       expect(now(toolbar, '.gear-label')).toEqual([139, 148, 158, 1]);
       expect(now(confirm, '.btn-primary')).toEqual([10, 10, 15, 1]);
+      expect(own).not.toHaveProperty('--v2-text-schedule');
+      expect(literal(declared(rule(status, '.np-schedule'), 'color'), tokens))
+        .toBe(literal('var(--v2-text-dim)', tokens));
       expect(own).not.toHaveProperty('--btn-on-accent-text');
       expect(base['--v2-vfo-main-freq-selected-text']).toBe('var(--btn-on-accent-text, var(--v2-text-white))');
       expect(own).not.toHaveProperty('--btn-disabled-text');
