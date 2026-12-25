@@ -955,7 +955,10 @@ class ObservationPollable(Protocol):
         callback: Callable[[Sequence["Observation"]], None],
         command_queue: "CommandQueue | None" = None,
     ) -> ObservationPoller:
-        """Construct an observation poller bound to this radio."""
+        """Construct an observation poller bound to this radio.
+
+        An empty batch can signal changed link evidence without a field read.
+        """
         ...
 
 
