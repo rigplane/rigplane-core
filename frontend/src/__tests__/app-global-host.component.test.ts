@@ -624,6 +624,8 @@ describe('AppGlobalHost — authoritative TX source', () => {
     const target = document.createElement('div');
     document.body.appendChild(target);
     const instance = mount(AppGlobalHost, { target, props: { showTxIndication: false } });
+    // `use:unkeyButton` attaches in an effect, not at template creation.
+    flushSync();
     try {
       expect(txEl()).toBeNull();
       const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
