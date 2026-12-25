@@ -274,8 +274,8 @@
 
   /**
    * Keep every panel without a saved place off the PTT and UNKEY buttons
-   * (MOR-6412): move it to a clear place or, where there is none, collapse it
-   * unless the user opened it in this session.
+   * (MOR-6412): move it to a clear place or collapse it on narrow screens
+   * or where there is no clear place, unless the user opened it in this session.
    */
   function keepTransmitButtonsVisible(): void {
     // Moving one panel shifts the rest of the default stack, so look again.
@@ -291,7 +291,8 @@
           .filter((button) => !host.contains(button))
           .map((button) => visibleRect(button, host.getBoundingClientRect()))
           .filter((rect) => rect !== null);
-        if (!buttons.some((button) => localExtensionRectsOverlap(covers, button))) {
+        if (!buttons.length || ((viewport.width >= FREE_PLACEMENT_MIN_WIDTH || openedByUser.has(id))
+          && !buttons.some((button) => localExtensionRectsOverlap(covers, button)))) {
           continue;
         }
         const others = renderedExtensions

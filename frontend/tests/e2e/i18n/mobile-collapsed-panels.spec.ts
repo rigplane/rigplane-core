@@ -213,6 +213,10 @@ for (const { width, height, landscape, mode } of [
     });
     await page.setViewportSize({ width, height });
     await page.goto('/');
+    if (width < 761 && mode === 'floating') {
+      await settled(page, 2, landscape ? '.m-landscape' : '.m-layout');
+      await page.getByRole('button', { name: 'Restore ASSISTANT' }).click();
+    }
     await settled(page, 1, landscape ? '.m-landscape' : '.m-layout');
     const panel = page.locator(`.local-extension-panel[data-local-extension-dock-mode="${mode}"]`);
     await expect(panel.locator('.local-extension-content > div')).toHaveCount(1);
