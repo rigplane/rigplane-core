@@ -67,12 +67,6 @@
       "reason": "Plain Close button with a visible word"
     }
   },
-  "../../components-v2/panels/MemoryPanel.svelte": {
-    "button Cancel": {
-      "count": 1,
-      "reason": "Plain Cancel button with a visible word"
-    }
-  },
   "../../components-v2/panels/ModePanel.svelte": {
     "HardwareButton DATA": {
       "count": 1,
@@ -123,6 +117,24 @@
     "button data-testid={`band-choice-${choice.name}`}": {
       "count": 1,
       "reason": "Band key: the visible label names the band"
+    }
+  },
+  "../../components-v2/ui/UiMenu.svelte": {
+    "button onclick={() => choose(item)}": {
+      "count": 1,
+      "reason": "Menu row: the visible label names the action"
+    }
+  },
+  "../../semantic/MemoryCsvImportDialog.svelte": {
+    "input data-testid=\"mc-file\"": {
+      "count": 1,
+      "reason": "Hidden file input; the visible button beside it opens it."
+    }
+  },
+  "../../semantic/MemoryEditDialog.svelte": {
+    "summary {t('core.memory.edit.more')}": {
+      "count": 1,
+      "reason": "Unfolds the rest of the fields; the word says it."
     }
   }
 }

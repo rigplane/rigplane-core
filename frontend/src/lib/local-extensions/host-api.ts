@@ -17,7 +17,7 @@ import {
   capturePanoramaSnapshot, type PanoramaSnapshot, type PanoramaSnapshotOptions,
 } from '../canvas/panorama-snapshot';
 export type { PanoramaSnapshot, PanoramaSnapshotOptions } from '../canvas/panorama-snapshot';
-export type { HostSnapshot, ListeningSnapshot, LocalExtensionHostDeclaration } from './host-ui';
+export type { HostSnapshot, ListeningSnapshot, LocalExtensionHostDeclaration, RadioLinkNotice } from './host-ui';
 import {
   resetLocalExtensionKeyboardScope,
   setLocalExtensionKeyboardScope,

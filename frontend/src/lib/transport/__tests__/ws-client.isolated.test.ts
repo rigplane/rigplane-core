@@ -525,6 +525,78 @@ describe('WsChannel', () => {
     },
   );
 
+  it('tells the operator in their language that the VFO was not put back (MOR-6430)', async () => {
+    const { WsChannel } = await import('../ws-client');
+    const { t } = await import('$lib/i18n');
+    const ch = new WsChannel();
+    const received: WsIncoming[] = [];
+    ch.onMessage((m) => received.push(m));
+
+    ch.connect('ws://test');
+    instances[0].simulateOpen();
+    ch.send({ type: 'cmd', name: 'set_memory_mode', id: 'vm-2', params: { source: 'vfo' } });
+    instances[0].simulateMessage(JSON.stringify({
+      type: 'response', id: 'vm-2', ok: false, error: 'vfo_not_restored', message: 'not restored: tone',
+    }));
+
+    expect(received.at(-1)).toMatchObject({
+      type: 'notification', level: 'error', code: 'vfoNotRestored',
+      message: t('core.toast.vfoNotRestored'),
+    });
+  });
+
+  describe('a failure claimed by the surface that shows it (MOR-6318)', () => {
+    const failure = (shape: Record<string, unknown>) => ({
+      id: 'memory-1', error: 'radio_nak', message: 'Radio rejected memory write', ...shape,
+    });
+    const shapes = [
+      ['response', { type: 'response', ok: false }],
+      ['error', { type: 'error' }],
+      ['status', { status: 'error' }],
+    ] as const;
+
+    async function answer(shape: Record<string, unknown>, claimed: boolean) {
+      const { WsChannel } = await import('../ws-client');
+      const { claimCommandFailure } = await import('../../stores/command-failure-claim');
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const warnLog = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const claim = vi.fn(() => claimed);
+      const release = claimCommandFailure(claim);
+      const ch = new WsChannel();
+      const received: WsIncoming[] = [];
+      const deliver = vi.fn();
+      ch.onMessage((m) => received.push(m));
+      ch.onCommandDelivery(deliver);
+      ch.connect('ws://test');
+      instances[0].simulateOpen();
+      ch.send({ type: 'cmd', name: 'memory_write', id: 'memory-1', params: { channel: 5 } });
+      instances[0].simulateMessage(JSON.stringify(failure(shape)));
+      release();
+      const logged = { errors: errorLog.mock.calls.length, warnings: warnLog.mock.calls.flat().join(' ') };
+      errorLog.mockRestore();
+      warnLog.mockRestore();
+      return { received, deliver, claim, logged };
+    }
+
+    it.each(shapes)('raises no general notice for a claimed %s failure and logs its text', async (_name, shape) => {
+      const { received, deliver, claim, logged } = await answer(shape, true);
+      expect(claim).toHaveBeenCalledWith({ name: 'memory_write', params: { channel: 5 }, code: 'radio_nak' });
+      expect(deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+        commandId: 'memory-1', error: 'Radio rejected memory write', errorCode: 'radio_nak',
+      }));
+      expect(received.filter((m) => m.type === 'notification')).toEqual([]);
+      expect(logged.errors).toBe(0);
+      expect(logged.warnings).toContain('Radio rejected memory write');
+    });
+
+    it.each([shapes[0], shapes[2]])('raises the general notice for an unclaimed %s failure', async (_name, shape) => {
+      const { received } = await answer(shape, false);
+      expect(received.filter((m) => m.type === 'notification')).toEqual([expect.objectContaining({
+        level: 'error', message: 'Radio rejected memory write',
+      })]);
+    });
+  });
+
   it('drops binary frames from a replaced socket while delivering the current socket', async () => {
     const { WsChannel } = await import('../ws-client');
     const ch = new WsChannel();
@@ -1770,6 +1842,20 @@ describe('control channel singleton', () => {
     }]);
     expect(instances[0].sent.map((frame) => JSON.parse(frame))).toEqual([]);
     unsubscribe();
+  });
+
+  it('asks the health gate for a key press as a key press (MOR-5777)', async () => {
+    // The real gate answers a key differently from any other command:
+    // connection.test.ts pins that half.
+    vi.mocked(isLiveRadioAvailable).mockImplementation((forKey = false) => forKey);
+    const { connect, sendCommand } = await import('../ws-client');
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+    expect(sendCommand('set_freq', { freq: 14_074_000 }, 'off-freq')).toBe(false);
+    expect(sendCommand('ptt_on', {}, 'off-key')).toBe(true);
+    expect(instances[0].sent.map((frame) => JSON.parse(frame))).toMatchObject([
+      { type: 'cmd', name: 'ptt_on', id: 'off-key' },
+    ]);
   });
 
   it('queues idempotent offline dispatch under the transport policy even while health facts are reset (MOR-1526 R2)', async () => {

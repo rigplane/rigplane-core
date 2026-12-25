@@ -1,7 +1,7 @@
 <script lang="ts">
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
-  import { getHostUi } from '$lib/local-extensions/host-ui';
+  import { getHostUi, subscribeHostSnapshot, type RadioLinkNotice } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
   import { isStackedTraceEnabled, isStackedTraceUnavailable, setStackedTraceEnabled } from '$lib/stores/stacked-trace.svelte';
   import { hasTx, hasDualReceiver, hasAnyScope, hasSpectrum, hasCapability, receiverLabel } from '$lib/stores/capabilities.svelte';
@@ -61,6 +61,7 @@
   import { getTxPermit } from '$lib/utils/tx-permit';
   import { getStepsForMode, formatStep, formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
   import { isSmeterCalibrated } from '../meters/smeter-scale';
+  import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
   // MOR-1409 A13a: reads come from the A11/A12-hardened canonical projections
   // and commands from the sanctioned adapter layer. The retired state-adapter
   // twin under components-v2 is the stale side of a 15-of-15 divergence (it
@@ -100,6 +101,9 @@
   let radioPowerOn = $derived(getRadioPowerOn());
   let powerLabel = $derived(t(radioPowerOn === true ? 'core.statusbar.power.labelOff'
     : radioPowerOn === false ? 'core.statusbar.power.labelOn' : 'core.statusbar.power.labelUnknown'));
+  // The global host already gives the reason while its link notice is visible.
+  let radioLinkNotice = $state<RadioLinkNotice | null>(null);
+  onDestroy(subscribeHostSnapshot((snapshot) => { radioLinkNotice = snapshot.radioLinkNotice; }));
   // The reason text the desktop status bar adds to its radio indicator's
   // title; '' while no reason applies, which hides the line. While
   // `runtime.state` is null (no state has arrived) no reason is shown.
@@ -291,12 +295,14 @@
     // spectrum — the same `hasSpectrum()` gate as the panorama itself.
     ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope') }] : []),
     { id: 'scan', label: t('core.mobile.chip.scan') },
-    // MOR-4299 (item 3): the MEMORY chip carries the desktop's semantic
-    // Memory instrument (same controller/handlers/dialog). Ungated, like
-    // the desktop: the surface's own radio-side list keeps the
-    // `memory_read` gate (`memoryReadable` in SemanticRadioSurfaces), so a
-    // radio without it (e.g. IC-7300) still gets the memory channels here.
-    { id: 'memory', label: t('core.mobile.chip.memory') },
+    // MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the
+    // one Memory window directly instead of switching to a dead page. It
+    // never becomes the selected tab, so closing the window leaves the
+    // operator on the previous tab. Ungated, like the desktop: the window's
+    // own radio place keeps the `memory_read` gate (`memoryReadable` in
+    // SemanticRadioSurfaces), so a radio without it (e.g. IC-7300) still
+    // gets the number grid and the local channels.
+    { id: 'memory', label: t('core.mobile.chip.memory'), dialog: true },
     { id: 'rf', label: t('core.mobile.chip.rf') },
     // DSP chip carries the level/threshold controls that ESSENTIALS exposes
     // only as on/off toggles (codex P2 on PR #925 — removing the SETUP
@@ -313,6 +319,21 @@
       activeChipId = 'essentials';
     }
   });
+
+  /**
+   * MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the one
+   * Memory window directly instead of switching to a page. The selected tab
+   * never changes, so closing the window leaves the operator on the previous
+   * tab. The chip keeps focus so the dialog returns it here on close.
+   */
+  function selectChip(id: string, opener: HTMLElement): void {
+    if (id === 'memory') {
+      opener.focus();
+      openMemoryWindow();
+      return;
+    }
+    activeChipId = id;
+  }
 
   // ── Tuning strip ──
   // MOR-1486 ruling B: `tuningStep` here is local `$state`, disconnected
@@ -784,7 +805,9 @@
      from either branch. -->
 {#snippet statusLine()}
   {#if radioLinkLine}
-    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {#if !radioLinkNotice}
+      <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {/if}
   {:else}
     <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   {/if}
@@ -1110,7 +1133,7 @@
     <MobileChipBar
       chips={mobileChips}
       activeId={activeChipId}
-      onSelect={(id) => (activeChipId = id)}
+      onSelect={selectChip}
     />
 
     <!-- Active-chip content area (single panel mounted at a time) -->
@@ -1207,19 +1230,6 @@
         <CollapsiblePanel title="SCAN" panelId="m-scan" collapsible={false}>
           <ScanPanel />
         </CollapsiblePanel>
-      </section>
-    {:else if activeChipId === 'memory'}
-      <section class="m-section" id="m-chip-panel-memory" role="tabpanel">
-        <!-- MOR-4299 (item 3): the desktop's semantic Memory instrument —
-             the same MemoryListController, the same getMemoryHandlers()
-             intents, the same dialog (SemanticRadioSurfaces' memorySurface
-             snippet); its SemanticControlPanel frame carries the MEMORY
-             title, so no panel wrapper of this layout's own. The explicit
-             `true` (allowBare) is the MOR-2895 SCOPE-tab precedent: the
-             mobile manifest declares no `memory` zone, and the hosted
-             mount's allowBareSurfaces is false, so without it `zoned()`
-             rendered NOTHING here. -->
-        {@render instruments.memory(true)}
       </section>
     {:else if activeChipId === 'rf'}
       <section class="m-section" id="m-chip-panel-rf" role="tabpanel">

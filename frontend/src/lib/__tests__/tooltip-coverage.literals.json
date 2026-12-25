@@ -49,28 +49,6 @@
       "reason": "Untranslated tooltip string"
     }
   },
-  "../../components-v2/panels/MemoryPanel.svelte": {
-    "Clear channel": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Click to edit name": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Recall to VFO": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Store VFO to this channel": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "VFO identity is unknown": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components-v2/panels/lcd/AmberMemoryStrip.svelte": {
     "MHz": {
       "count": 1,

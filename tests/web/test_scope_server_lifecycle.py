@@ -380,10 +380,15 @@ async def test_server_shutdown_retires_real_radio_subscription_after_poller_stop
         restore = AsyncMock(wraps=poller.restore_scope_after_shutdown)
         monkeypatch.setattr(poller, "restore_scope_after_shutdown", restore)
         stopping = asyncio.create_task(server.stop())
-        done, _ = await asyncio.wait({stopping}, timeout=3)
-        assert stopping in done, (
-            "shutdown waited forever on the stopped scope-command consumer"
+        # The poller is stopped, so shutdown must not queue a command and wait for
+        # its future: nobody would complete it. That is the verdict. The time
+        # limit only ends a hung run: a stalled host is slow, not wrong.
+        await await_until(
+            lambda: stopping.done() or bool(futures),
+            timeout=15,
+            description="server shutdown to finish",
         )
+        assert not futures, "shutdown queued a command for the stopped poller"
         await stopping
         if closing is not None:
             await await_until(closing.done, timeout=1)

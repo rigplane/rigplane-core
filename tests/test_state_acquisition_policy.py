@@ -71,6 +71,7 @@ _UNPRIMABLE_COMMAND_RESPONSE_EXEMPTIONS: dict[str, frozenset[FieldPath]] = {
             FieldPath.active("sub", "freq_mode", "freq_hz"),
             FieldPath.active("sub", "freq_mode", "mode"),
             FieldPath.global_("vfo", "last_commanded_source"),
+            FieldPath.global_("vfo", "last_recalled_group"),
             FieldPath.global_("vfo", "last_recalled_channel"),
         }
     ),
@@ -81,6 +82,7 @@ _UNPRIMABLE_COMMAND_RESPONSE_EXEMPTIONS: dict[str, frozenset[FieldPath]] = {
         model: frozenset(
             {
                 FieldPath.global_("vfo", "last_commanded_source"),
+                FieldPath.global_("vfo", "last_recalled_group"),
                 FieldPath.global_("vfo", "last_recalled_channel"),
             }
         )

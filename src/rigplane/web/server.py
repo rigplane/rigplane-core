@@ -78,9 +78,11 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
     RadioSessionBusyError,
     RadioSessionHeldError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
 from ..profiles import MemoryWriteUnverifiedError, RadioProfile
@@ -112,6 +114,7 @@ from ..runtime.controller_authority import (
     without_controller_ticket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
+from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
@@ -607,8 +610,15 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-        # MOR-3644 / MOR-3591: stable refusal code carried on the exception.
+    if isinstance(
+        exc,
+        (
+            MemoryStoreRejectedError,
+            MemoryWriteUnverifiedError,
+            ReceiverNotSelectedError,
+            VfoNotRestoredError,
+        ),
+    ):
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):
         return "unsupported_command"
@@ -1840,6 +1850,7 @@ class WebServer:
         self._managed_tx_rebind_lock: asyncio.Lock = asyncio.Lock()
         # Unsubscribes the managed TX authority invalidation listener on stop.
         self._managed_tx_change_unsubscribe: Callable[[], None] | None = None
+        self._managed_tx_publication_unsubscribe: Callable[[], None] | None = None
         self._scope_hidden_published: bool | None = None
         # MOR-5640: the published cause behind the hidden verdict (None =
         # never published or published-clear, both reading "no cause leaf").
@@ -2065,6 +2076,13 @@ class WebServer:
     def _radio_ready(self) -> bool:
         """Backend view of radio readiness (CI-V healthy)."""
         return bool(radio_ready(self._radio))
+
+    def _managed_tx_publication_pending(self) -> bool:
+        port = self._production_managed_tx_port
+        return (
+            isinstance(port, ManagedTxPublicationObservable)
+            and port.provider_publication_pending is True
+        )
 
     def attach_rigctl_channel(self, open_channel: OpenRigctlChannel) -> None:
         """Serve ``/api/v1/rigctl`` through the bundled rigctld server (MOR-3536)."""
@@ -3209,7 +3227,7 @@ class WebServer:
                 (FieldPath.parse("connection.connection.connected"), connected),
                 (
                     FieldPath.parse("connection.connection.radio_ready"),
-                    radio_ready(radio),
+                    radio_ready(radio) and not self._managed_tx_publication_pending(),
                 ),
                 (
                     FieldPath.parse("connection.connection.control_connected"),
@@ -3469,6 +3487,8 @@ class WebServer:
             # held session is a bounded wait, so the verdict is the
             # ``recovering`` readiness literal, never ``stalled``.
             health["likelyCause"] = "radio_session_busy"
+            health["readiness"] = "recovering"
+        elif health["readiness"] == "ready" and self._managed_tx_publication_pending():
             health["readiness"] = "recovering"
         signature = (
             health.get("serverReachable"),
@@ -4457,6 +4477,13 @@ class WebServer:
             self._detach_audio_session_listener()
             self._detach_reconnect_status_listener()
             return
+        port = self._production_managed_tx_port
+        if isinstance(port, ManagedTxPublicationObservable):
+            self._managed_tx_publication_unsubscribe = (
+                port.subscribe_provider_publication(self._broadcast_state_update)
+            )
+            if self._control_event_queues:
+                self._broadcast_state_update()
         if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
@@ -4676,6 +4703,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._managed_tx_publication_unsubscribe
+        self._managed_tx_publication_unsubscribe = None
         if unsubscribe is not None:
             unsubscribe()
         unsubscribe = self._unsubscribe_reconnect_attempts
@@ -5232,6 +5263,12 @@ class WebServer:
         elif radio is None:
             readiness = "requires_configuration_or_auth"
             message = "Start the station server with a configured radio target."
+        elif (
+            backend in {"icom_serial", "yaesu_cat"}
+            and health.get("likelyCause") == "radio_powered_off_likely"
+        ):
+            readiness = "radio_powered_off_or_unreachable"
+            message = "The radio looks switched off. Switch it on."
         elif backend in {"icom_serial", "yaesu_cat"}:
             readiness = "no_usb_radio_connected"
             message = "Connect the radio by USB and confirm serial permissions."
@@ -6140,6 +6177,7 @@ class WebServer:
         """
         from rigplane.core.radio_protocol import MemoryReadCapable
 
+        from ..commands._memory_layout import layout_decode_available
         from .memory_api import page_payload, parse_memory_query  # noqa: TID251
 
         radio = self._radio
@@ -6151,11 +6189,20 @@ class WebServer:
                 {"error": "no_radio", "message": "No radio configured"},
             )
             return
+        caps = self._projected_runtime_capabilities()
         memory = None
-        if "memory_read" in self._projected_runtime_capabilities() and isinstance(
-            radio, MemoryReadCapable
-        ):
+        if "memory_read" in caps and isinstance(radio, MemoryReadCapable):
             memory = getattr(self._resolve_profile_if_identified(), "memory", None)
+        elif isinstance(radio, MemoryReadCapable):
+            # MOR-6205 single-channel probe: a profile with the data to
+            # decode one channel answers ``count=1`` without the
+            # ``memory_read`` capability (no list sweep, no number-grid
+            # change). An unidentified radio stays unsupported, not a 500.
+            try:
+                profile = self._resolve_profile_if_identified()
+            except ValueError:
+                profile = None
+            memory = getattr(profile, "memory", None)
         if memory is None:
             await self._send_json(
                 writer,
@@ -6172,6 +6219,19 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "bad_request", "message": str(exc)},
+            )
+            return
+        if "memory_read" not in caps and (
+            len(channels) != 1 or not layout_decode_available(memory)
+        ):
+            # No list without the capability: only the single-channel
+            # probe a decodable profile answers. A radio with no way to
+            # read (no [memory] section, no layout) stays 404 here.
+            await self._send_json(
+                writer,
+                404,
+                "Not Found",
+                {"error": "unsupported", "message": "Radio has no memory listing"},
             )
             return
         try:
@@ -7372,7 +7432,7 @@ class WebServer:
             code = _command_error_code(exc)
             if code == "command_timeout":
                 status, reason = 504, "Gateway Timeout"
-            elif code in {
+            elif isinstance(exc, MemoryStoreRejectedError) or code in {
                 "unsupported_command",
                 "radio_nak",
                 "memory_write_unverified",

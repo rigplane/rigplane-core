@@ -855,6 +855,12 @@ class MemoryProfile:
     bounds limit the group number (or band code) and the channel, and
     ``recall`` says the profile's select commands recall a channel (the
     group+channel and channel-only shapes; MOR-4219).
+
+    ``other_vfo_readable`` is False on a radio that answers the other VFO's
+    read with a wrong value while it is in memory mode (MOR-5861).
+    ``return_restores_vfo`` is False on a radio that stays on the memory's
+    frequency, mode and tone when a command returns it to the VFO, so the
+    backend puts back what the VFO held before the recall (MOR-6430).
     """
 
     addressing: MemoryAddressing
@@ -875,6 +881,8 @@ class MemoryProfile:
     # refused before any byte reaches the wire. Declaring the read-side
     # fields alone proves nothing about the write layout.
     write_layout: MemoryWriteLayout | None = field(default=None, kw_only=True)
+    other_vfo_readable: bool = field(default=True, kw_only=True)
+    return_restores_vfo: bool = field(default=True, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

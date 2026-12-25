@@ -18,6 +18,7 @@ const conn = vi.hoisted(() => ({
 }));
 
 const sys = vi.hoisted(() => ({
+  disconnectRadio: vi.fn(),
   disconnect: vi.fn(),
   connect: vi.fn(),
 }));
@@ -63,6 +64,7 @@ vi.mock('$lib/runtime', () => ({
       frameSeen: false,
     },
     system: {
+      disconnectRadio: sys.disconnectRadio,
       disconnect: sys.disconnect,
       connect: sys.connect,
       powerOn: vi.fn(async () => {}),
@@ -74,6 +76,7 @@ vi.mock('$lib/runtime', () => ({
 
 import StatusBar from '../StatusBar.svelte';
 import LocalExtensionsHost from '$lib/local-extensions/LocalExtensionsHost.svelte';
+import { getHostUi } from '$lib/local-extensions/host-ui';
 
 describe('StatusBar connection toggle (in-page confirm)', () => {
   let target: HTMLElement | null = null;
@@ -85,6 +88,7 @@ describe('StatusBar connection toggle (in-page confirm)', () => {
   beforeEach(() => {
     conn.status = 'connected';
     sys.disconnect.mockReset();
+    sys.disconnectRadio.mockReset();
     sys.connect.mockReset();
     confirmSpy = vi.fn(() => true);
     alertSpy = vi.fn();
@@ -156,6 +160,20 @@ describe('StatusBar connection toggle (in-page confirm)', () => {
     expect(dialog(host)).toBeNull();
     // Focus returns to the button that opened the dialog.
     expect(document.activeElement).toBe(btn);
+  });
+
+  // MOR-5777: the phone's switched-off screen. Same question, but it stops the
+  // server's radio connection and leaves the page connected.
+  it('the radio disconnect asks first, then stops the radio and not the page', async () => {
+    const host = render();
+    expect(getHostUi()!.disconnectRadio()).toBe(true);
+    await tick();
+    expect(dialog(host)?.textContent).toContain('Disconnect?');
+    expect(sys.disconnectRadio).not.toHaveBeenCalled();
+
+    dialogButton(host, 'confirm-dialog-confirm').click();
+    await vi.waitFor(() => expect(sys.disconnectRadio).toHaveBeenCalledTimes(1));
+    expect(sys.disconnect).not.toHaveBeenCalled();
   });
 
   it('connected: cancel never disconnects', async () => {

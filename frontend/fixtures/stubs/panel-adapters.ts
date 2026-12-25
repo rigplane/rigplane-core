@@ -271,6 +271,36 @@ const memoryHandlers = Object.freeze({
   onClear: (_channel: number): boolean => false,
 });
 export function getMemoryHandlers() { return memoryHandlers; }
+export function getMemoryActionState() {
+  return { blockedReason: 'core.memory.window.connectionLost', reading: null } as const;
+}
+// MOR-6388: offline, no receiver is ever read, so a RigPlane-list row cannot tune.
+export function getLocalTuneBlockedReason(_receiver: 'MAIN' | 'SUB' | null) {
+  return 'core.memory.window.receiverUnknown' as const;
+}
 
 export function getAfLevelControlFeedback() { return unavailableScalarFeedback('af-level'); }
 export function getRfPowerControlFeedback() { return unavailableScalarFeedback('rf-power'); }
+
+/**
+ * MOR-6205 — `SemanticRadioSurfaces.svelte` now also imports
+ * `requestRadioStore`/`requestRadioClear` from the real `panel-adapters`
+ * module. Per this file's own MOR-1271/MOR-1320 lesson, an export missing
+ * here fails at MODULE RESOLUTION and takes the whole fixture harness dark,
+ * not merely degraded — so the stub always needs them, even though the
+ * deterministic offline harness never dispatches a real Store/Clear. The
+ * offline fixture has no radio to store to or clear, so the honest answer is
+ * the same refused shape the real command returns when it sends nothing.
+ */
+export async function requestRadioStore(_request: { group: number | null; channel: number }) {
+  return Object.freeze({
+    outcome: 'refused' as const, group: _request.group ?? null, channel: _request.channel,
+    entry: null, frequencyHz: null, mode: null, message: null,
+  });
+}
+export async function requestRadioClear(_request: { group: number | null; channel: number }) {
+  return Object.freeze({
+    outcome: 'refused' as const, group: _request.group ?? null, channel: _request.channel,
+    entry: null, frequencyHz: null, mode: null, message: null,
+  });
+}

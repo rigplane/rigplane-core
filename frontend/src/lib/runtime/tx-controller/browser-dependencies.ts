@@ -180,7 +180,7 @@ export function createManagedBrowserDependencies() {
       || (error instanceof ManagedTransmitError && error.status < 500),
     // MOR-6111: the same liveness `sendCommand` gates a hold on, inert while
     // the control session is down (then the transport's own policy owns it).
-    isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(),
+    isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(true),
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,

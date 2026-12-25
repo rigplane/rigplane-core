@@ -278,6 +278,16 @@ the same workspace/theme writers as the UI; invalid IDs return `false`.
 Release layout lists exclude the test layout (`sdr-test`) and the display-only
 `dual-sdr-face`, and `setLayout` returns `false` for them; development retains both.
 
+**Added in 3.6.10 (not yet released).** The host snapshot also carries
+`radioLinkNotice`: the message about the radio link that the page itself shows
+right now, so that an extension does not repeat it. `null` means none is
+visible. `switched_off`: the radio looks switched off; `powered_off`: the radio
+reports that it is off; `not_connected`: its port did not open; `radio_busy`:
+the radio is in use and the page counts down to the next attempt;
+`operator_stop`: the operator stopped the attempts (also while "Try again" is
+under way). Treat an unknown value as a visible message, and a missing field as an
+older version.
+
 Listening snapshots expose `mode` (`local`, `live`, `mute`), `level` (normalized
 radio AF or browser gain, `null` when unobserved), `target` (`radio` or
 `playback`), `enabled`, and `maxLevel`. Setters use the existing RX audio UI
