@@ -195,34 +195,6 @@ async function mountHost(layout = true, skinId: 'desktop-v2' | 'sdr-test' = 'des
 async function render(layout = true, skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2') {
   await mountHost(layout, skinId); wire.connected(); wire.frame();
 }
-/** The connected G7250 with an SDR scope source and its host mounted: where every SDR status row starts. */
-async function openSdrHost() {
-  const entry = (goldenFile as unknown as Record<string, {
-    connectedLan: { data: Record<string, unknown>; transportSeq: number };
-    connectedLanCapabilities: Capabilities;
-  }>)['G7250'];
-  clearCapabilities();
-  resetRadioState();
-  expect(setCapabilities(validateCapabilities({
-    ...structuredClone(entry.connectedLanCapabilities), scopeSource: 'sdr',
-    scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft',
-  }))).toBe(true);
-  const caps = getCapabilities()!;
-  h.scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
-  instances.length = 0;
-  vi.stubGlobal('WebSocket', MockWebSocket);
-  setRadioReady(true); setRadioHealth(null);
-  controlTransport.connect('ws://station.test/api/v1/ws');
-  const socket = instances[0]; socket.simulateOpen();
-  socket.simulateMessage(JSON.stringify({ type: 'state_update', data: entry.connectedLan }));
-  flushSync(); publishAuthority();
-  await mountHost();
-  return { entry, socket };
-}
-function closeSdrHost(): void {
-  controlTransport.disconnect(); resetCommandLifecycle();
-  setRadioReady(false); setRadioHealth(null);
-}
 function toggle() {
   // MOR-2545 PR2: on a hosted toolbar (desktop-v2 / sdr-test with a hardware
   // scope) VIEW lives in the More payload, not the closed row — open the
@@ -314,11 +286,11 @@ afterEach(tearDown);
 // MOR-6401: the first mount of the hosted layout in a file also warms the whole
 // component tree and jsdom; it costs about three times a later mount, and on a
 // loaded runner that ran the first row past its 5 s. It is paid here, once.
+// No connection is opened, so no connection state is left for the rows.
 beforeAll(async () => {
   setUp();
   try {
-    await openSdrHost();
-    closeSdrHost();
+    await mountHost();
   } finally {
     await tearDown();
   }
@@ -335,11 +307,30 @@ describe('one managed scope owner through the real region and panel', () => {
   ] as const)('projects the %s SDR wire document through the real control client and host', async (name, testId, text) => {
     const previousLocale = getLocale();
     setLocale('en-US');
+    const entry = (goldenFile as unknown as Record<string, {
+      connectedLan: { data: Record<string, unknown>; transportSeq: number };
+      connectedLanCapabilities: Capabilities;
+    }>)['G7250'];
     const status = name === 'future_failure'
       ? { ...sdrStatusDocuments.no_device, reasonCode: 'future_failure', lastError: 'SUPPORT-ONLY DETAIL' }
       : structuredClone(sdrStatusDocuments[name]);
-    const { entry, socket } = await openSdrHost();
+    clearCapabilities();
+    resetRadioState();
+    expect(setCapabilities(validateCapabilities({
+      ...structuredClone(entry.connectedLanCapabilities), scopeSource: 'sdr',
+      scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft',
+    }))).toBe(true);
+    const caps = getCapabilities()!;
+    h.scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    setRadioReady(true); setRadioHealth(null);
+    controlTransport.connect('ws://station.test/api/v1/ws');
+    const socket = instances[0]; socket.simulateOpen();
     try {
+      socket.simulateMessage(JSON.stringify({ type: 'state_update', data: entry.connectedLan }));
+      flushSync(); publishAuthority();
+      await mountHost();
       expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
       const envelope = structuredClone(entry.connectedLan);
       envelope.data.sdr = status;
@@ -380,7 +371,8 @@ describe('one managed scope owner through the real region and panel', () => {
         expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
       }
     } finally {
-      closeSdrHost();
+      controlTransport.disconnect(); resetCommandLifecycle();
+      setRadioReady(false); setRadioHealth(null);
       setLocale(previousLocale);
     }
   });
