@@ -36,6 +36,11 @@ class FakeRigctldState:
     silently_refused_hz: frozenset[int] = frozenset()
     mode: str = "USB"
     passband_hz: int = 2400
+    # Tuning resolution in Hz the generated ``\dump_state`` block
+    # advertises (``0x1ff`` line) and ``F`` rounds to (MOR-6471): a write
+    # the radio cannot move to leaves it where it was, like a real
+    # coarse-stepped rig. ``1`` keeps every earlier behavior bit for bit.
+    tuning_step_hz: int = 1
     ptt: int = 0
     vfo: str = "VFOA"
     info: str = "Fake rigctld"
@@ -297,6 +302,9 @@ class FakeRigctldServer:
             except ValueError:
                 return _error(HamlibError.EINVAL)
             if frequency_hz not in self.state.silently_refused_hz:
+                step = self.state.tuning_step_hz
+                if step > 1:
+                    frequency_hz = (frequency_hz + step // 2) // step * step
                 self.state.frequency_hz = frequency_hz
             return _ok()
 
@@ -362,6 +370,7 @@ class FakeRigctldServer:
                     model_id if model_id is not None else 1,
                     self.state.preamp_db_values,
                     self.state.attenuator_db_values,
+                    tuning_step_hz=self.state.tuning_step_hz,
                     version=self.state.dump_state_version,
                     get_level=self.state.dump_state_get_level,
                     set_level=self.state.dump_state_set_level,
@@ -456,6 +465,7 @@ def _dump_state_block(
     model_id: int,
     preamp_db_values: tuple[int, ...] = (10, 20),
     attenuator_db_values: tuple[int, ...] = (6, 12, 18),
+    tuning_step_hz: int = 1,
     version: str = "1",
     get_level: str = "0xfffffffff7ffffff",
     set_level: str = "0xfffeff7083ffffff",
@@ -480,7 +490,7 @@ def _dump_state_block(
         "0 0 0 0 0 0 0",
         "150000.000000 1500000000.000000 0x1ff 5000 100000 0x17e00007 0x1f",
         "0 0 0 0 0 0 0",
-        "0x1ff 1",
+        f"0x1ff {tuning_step_hz}",
         "0 0",
         "0x1ff 2400",
         "0 0",

@@ -112,6 +112,42 @@ def parse_dump_state_attenuator_values(block: DumpStateBlock) -> tuple[int, ...]
     return _parse_dump_state_db_list(block.lines[block.preamp_index + 1])
 
 
+def parse_dump_state_tuning_steps(
+    block: DumpStateBlock,
+) -> tuple[tuple[int, int], ...] | None:
+    """(mode mask, step Hz) pairs of a capability block's tuning-step section.
+
+    MOR-6471. Hamlib's ``+\\dump_state`` lists one ``"<mask> <step>"``
+    line per mode group after the two range sections, closed by ``"0 0"``
+    (the recorded replies in ``tests/fixtures/rigctld_dump_state_*`` pin
+    the shape; the bundled server emits the same section). A section that
+    never closes, or a line that is not two integers, is not a table:
+    ``None``, and the caller keeps today's behavior.
+    """
+
+    lines = block.lines
+    index = 3  # protocol version, rig model, ITU region
+    for _ in range(2):
+        while index < len(lines) and lines[index].strip() != "0 0 0 0 0 0 0":
+            index += 1
+        if index >= len(lines):
+            return None
+        index += 1
+    steps: list[tuple[int, int]] = []
+    while index < len(lines) and lines[index].strip() != "0 0":
+        tokens = lines[index].split()
+        if len(tokens) != 2:
+            return None
+        try:
+            steps.append((int(tokens[0], 0), int(tokens[1], 0)))
+        except ValueError:
+            return None
+        index += 1
+    if index >= len(lines):
+        return None
+    return tuple(steps)
+
+
 def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
     """Parse one ``\\dump_state`` preamp or attenuator line into dB values.
 
@@ -307,6 +343,7 @@ class RigctldTransport:
         self.timeout = timeout
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._tuning_steps: tuple[tuple[int, int], ...] | None = None
         self._exchange_gate = PriorityExchangeGate()
         self._lifecycle_lock = asyncio.Lock()
         self._provider_generation_advance: Callable[[], int] | None = None
@@ -592,6 +629,10 @@ class RigctldTransport:
         break connecting or control).
         """
         command = r"+\dump_state"
+        # A new attempt invalidates the retained table first: a refused
+        # or malformed re-read after a reconnect must not keep serving
+        # the previous connection's radio steps.
+        self._tuning_steps = None
         async with self._exchange() as (reader, writer):
             await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
@@ -629,10 +670,15 @@ class RigctldTransport:
                             f"version line {lines[0]!r}."
                         )
                     preamp_index = _dump_state_preamp_index(lines)
-                    return DumpStateBlock(
+                    block = DumpStateBlock(
                         lines=tuple(lines),
                         preamp_index=preamp_index if preamp_index is not None else -1,
                     )
+                    # MOR-6471: retain the daemon's own tuning-step table
+                    # for the frequency-acceptance check; a block without
+                    # one leaves today's behavior (no step) unchanged.
+                    self._tuning_steps = parse_dump_state_tuning_steps(block)
+                    return block
                 lines.append(line)
             # No status behind a whole page of lines: the reply has no end
             # the next command could be synced to, so the connection goes.
@@ -641,6 +687,22 @@ class RigctldTransport:
                 f"External rigctld returned more than {_DUMP_STATE_LINES_MAX} "
                 f"lines for query {command!r} without a status line."
             )
+
+    def min_tuning_step_hz(self) -> int | None:
+        """Finest nonzero tuning step the daemon's capability block named.
+
+        MOR-6471. The table is per mode group and this client carries no
+        mode-bit map, so the finest step over every group is the honest
+        join-free bound: a change smaller than it moves the radio in no
+        mode and is never evidence of a refusal. ``None`` when no block
+        was read yet, or the block named no usable step — the caller
+        keeps today's behavior.
+        """
+
+        if not self._tuning_steps:
+            return None
+        steps = [step for _, step in self._tuning_steps if step > 0]
+        return min(steps) if steps else None
 
     async def query_decoded(
         self,

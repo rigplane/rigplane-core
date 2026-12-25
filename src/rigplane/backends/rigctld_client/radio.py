@@ -157,13 +157,15 @@ class _FrequencyCheck:
 
     ``kept`` holds the frequencies the radio may have stood on when the
     write went out: the last one read, and the earlier writes no read has
-    confirmed yet.
+    confirmed yet. ``step_hz`` is the finest tuning resolution the daemon
+    advertised for this radio (MOR-6471), when it advertised one.
     """
 
     entry: "CommandQueueEntry"
     requested: int
     kept: frozenset[int]
     seen_unchanged: bool = False
+    step_hz: int | None = None
 
 
 class RigctldClientObservationPoller:
@@ -559,8 +561,16 @@ class RigctldClientObservationPoller:
         previous = self._frequency_check
         if previous is not None:
             kept |= {previous.requested, *previous.kept}
+        # MOR-6471: the radio's own tuning resolution, from the daemon's
+        # capability block. A stub transport without the accessor, or a
+        # block with no usable step, leaves today's behavior (no step).
+        min_step = getattr(self._radio._transport, "min_tuning_step_hz", None)
+        step_hz = min_step() if callable(min_step) else None
         self._frequency_check = _FrequencyCheck(
-            entry=entry, requested=entry.command.freq, kept=frozenset(kept)
+            entry=entry,
+            requested=entry.command.freq,
+            kept=frozenset(kept),
+            step_hz=step_hz if isinstance(step_hz, int) and step_hz > 0 else None,
         )
 
     def _check_frequency_was_accepted(
@@ -573,7 +583,9 @@ class RigctldClientObservationPoller:
         Refused means the radio still stands where it stood before the
         write; a value rounded to the radio's own step is not a refusal.
         Two polls in a row must say so, because a radio may answer the
-        first read before it has finished moving.
+        first read before it has finished moving. MOR-6471: a requested
+        change smaller than the radio's own tuning step is not a refusal
+        either — the radio cannot move it — when the daemon named a step.
         """
         check = self._frequency_check
         observed = next(
@@ -582,6 +594,17 @@ class RigctldClientObservationPoller:
         if check is None or observed is None:
             return
         if observed == check.requested or observed not in check.kept:
+            self._frequency_check = None
+            return
+        if (
+            check.step_hz is not None
+            and abs(check.requested - observed) < check.step_hz
+        ):
+            # MOR-6471: a change smaller than the radio's own tuning
+            # resolution leaves it standing where it was — the 1 Hz
+            # scroll on a 10 Hz radio — and is not a refusal. Equal to
+            # the step or larger still reports: a radio that cannot move
+            # one of its own steps is genuinely stuck.
             self._frequency_check = None
             return
         if not check.seen_unchanged:

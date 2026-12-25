@@ -720,4 +720,23 @@ describe('controlDisplaySteps (MOR-6305, MOR-6306)', () => {
   it('is null for a radio that publishes no domain', () => {
     expect(steps({})).toBeNull();
   });
+
+  it('returns the same list for the same capabilities object (MOR-6471)', () => {
+    const caps = {
+      capabilities: [], receivers: 1, controls: wireGoldens['FT-991A'].capabilities.controls,
+    } as unknown as Capabilities;
+    const first = controlDisplaySteps(caps, 'break_in_delay');
+    expect(first).toHaveLength(298);
+    expect(controlDisplaySteps(caps, 'break_in_delay')).toBe(first);
+  });
+
+  it('caches each key separately on one capabilities object (MOR-6471)', () => {
+    const caps = {
+      capabilities: [], receivers: 1, controls: wireGoldens['FT-991A'].capabilities.controls,
+    } as unknown as Capabilities;
+    expect(controlDisplaySteps(caps, 'nr_level')).toBe(controlDisplaySteps(caps, 'nr_level'));
+    expect(controlDisplaySteps(caps, 'nr_level')).not.toBe(
+      controlDisplaySteps(caps, 'break_in_delay'),
+    );
+  });
 });

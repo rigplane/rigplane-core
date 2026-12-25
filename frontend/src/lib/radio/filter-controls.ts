@@ -529,11 +529,37 @@ export function resolveControlContract(
   }
 }
 
+/** Display step lists memoized per capabilities object and control key
+ *  (MOR-6471). A long list — break-in delay walks 298 values — rebuilds
+ *  BigInt decode/encode per value on every state update, and the fresh array
+ *  reference re-runs the CW panel's derived values. Capabilities objects are
+ *  replaced, never mutated, when the radio's declaration changes, so object
+ *  identity is the cache key: a new declaration computes once. */
+const displayStepsCache = new WeakMap<object, Map<ControlDomainKey, number[] | null>>();
+
 /** Every display value of a published control, smallest first, for a control
  *  whose slider runs over the positions in this list. The codes are walked by
  *  the published raw step, and may run against the display values. `null` when
  *  the radio publishes nothing usable. */
 export function controlDisplaySteps(
+  caps: Capabilities | null | undefined,
+  key: ControlDomainKey,
+): number[] | null {
+  if (typeof caps === 'object' && caps !== null) {
+    let perCaps = displayStepsCache.get(caps);
+    if (perCaps?.has(key)) return perCaps.get(key) ?? null;
+    const steps = computeControlDisplaySteps(caps, key);
+    if (perCaps === undefined) {
+      perCaps = new Map<ControlDomainKey, number[] | null>();
+      displayStepsCache.set(caps, perCaps);
+    }
+    perCaps.set(key, steps);
+    return steps;
+  }
+  return computeControlDisplaySteps(caps, key);
+}
+
+function computeControlDisplaySteps(
   caps: Capabilities | null | undefined,
   key: ControlDomainKey,
 ): number[] | null {
