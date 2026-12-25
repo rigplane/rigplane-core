@@ -464,7 +464,7 @@
   "core.agcPanel.pendingAnnouncement": "В ожидании, ещё не подтверждено",
   "core.rfFrontEnd.att.pendingAnnouncement": "В ожидании, ещё не подтверждено",
   "core.dsp.notch.pendingAnnouncement": "В ожидании, ещё не подтверждено",
-  "core.meters.sMeterStopped.agcOff": "AGC выключен. Пока AGC выключен, S-метр этого радио может стоять на нуле.",
+  "core.meters.sMeterStopped.agcOff": "AGC выключен. Пока AGC выключен, S-meter этого радио может стоять на нуле.",
   "core.vfo.groupLabel": "VFO",
   "core.vfo.receiverGroupLabel": "Приёмник {receiver}",
   "core.vfo.radioWideGroupLabel": "Общие органы управления",
