@@ -416,8 +416,15 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
   });
 
   test(`${model}: FIX crop follows click-tune and drag-to-tune (MOR-4387)`, async ({ page }, info) => {
-    await fixCropRow(page, info, model, journeyPort(18941 + index * 2), async ({ commands, check }) => {
+    await fixCropRow(page, info, model, journeyPort(18941 + index * 2), async ({ radioState, commands, check }) => {
+      // The click lands on a crop that a wheel step has already retuned.
       let box = await awaitRenderPipeline(page);
+      const beforeWheelHz = (await radioState()).main.freqHz;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.7);
+      await page.mouse.wheel(0, -120);
+      await expect.poll(async () => (await radioState()).main.freqHz).toBeGreaterThan(beforeWheelHz);
+      await check();
+      box = await awaitRenderPipeline(page);
       await page.mouse.click(box.x + box.width * 0.7, box.y + box.height * 0.7);
       await expectPassbandProbeReady(page, 1);
       await check();
