@@ -340,18 +340,24 @@ async function importWorkspaceJson(page: Page, json: string) {
     const fileInput = settings.getByTestId('workspace-import-file');
     const fileName = settings.getByTestId('workspace-import-file-name');
     const rejection = settings.getByTestId('workspace-import-rejected');
+    // A successful import shows nothing, so wait for the read that carries it:
+    // 'loadend' fires after the panel's 'load' handler has imported the text.
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsText;
+      document.documentElement.dataset.workspaceImport = 'pending';
+      FileReader.prototype.readAsText = function (blob: Blob, encoding?: string) {
+        FileReader.prototype.readAsText = read;
+        this.addEventListener('loadend', () => { document.documentElement.dataset.workspaceImport = 'read'; });
+        read.call(this, blob, encoding);
+      };
+    });
     await fileInput.setInputFiles({
       name: 'workspace.json', mimeType: 'application/json', buffer: Buffer.from(json),
     });
 
-    // The change handler names the chosen file synchronously; the FileReader
-    // import lands a tick later.
-    await expect.poll(() => fileName.inputValue(), { timeout: 10_000 }).toBe('workspace.json');
+    await expect(page.locator('html')).toHaveAttribute('data-workspace-import', 'read', { timeout: 10_000 });
+    await expect(fileName).toHaveValue('workspace.json');
     await pageAnswers(page);
-    await expect.poll(async () => {
-      if (await rejection.isVisible()) return 'rejected';
-      return 'imported';
-    }, { timeout: 10_000 }).not.toBe('pending');
     if (await rejection.isVisible()) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
 
     await page.keyboard.press('Escape');
