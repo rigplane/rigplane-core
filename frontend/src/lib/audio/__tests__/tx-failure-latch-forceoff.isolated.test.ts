@@ -156,7 +156,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
     const controller = new ManagedTxController({
       snapshot: () => ({
         phase: keyed ? 'active' : 'idle',
-        intent: keyed ? 'momentary' : null,
+        intent: keyed ? 'latched' : null,
         radioTx: keyed ? 'on' : 'off',
         txRisk: keyed ? 'confirmed-on' : 'none',
         fault: null,
