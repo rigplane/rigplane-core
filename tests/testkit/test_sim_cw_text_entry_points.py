@@ -158,6 +158,19 @@ async def _cli(device: str, *argv: str, model: tuple[str, ...] = ()) -> int:
 # ── Enabled profile without the cw tag: all three entry points send ──
 
 
+async def _plays(model: object, expected: tuple) -> None:
+    """The keyer plays the simulator records, once it has read them all.
+
+    A ``KY`` write gets no reply, so the user's answer can come first.
+    """
+    await await_until(
+        lambda: len(model.keyer_play_requests) >= len(expected),  # type: ignore[attr-defined]
+        timeout=10,
+        description="the simulator recorded the keyer plays",
+    )
+    assert model.keyer_play_requests == expected  # type: ignore[attr-defined]
+
+
 @pytest.mark.asyncio
 async def test_http_sends_without_cw_tag(tmp_path: Path) -> None:
     async with _web(_rigs_dir(tmp_path, ENABLED, cw_tag=False)) as s:
@@ -168,9 +181,8 @@ async def test_http_sends_without_cw_tag(tmp_path: Path) -> None:
             s.port, "POST", "/api/v1/radio/cw/send", {"text": "CQ"}
         )
         assert (status, body) == (200, {"text": "CQ"})
-        await _settle()
+        await _plays(s.model, ((0, 5),))
         assert s.model.keying_memory == {5: "CQ"}
-        assert s.model.keyer_play_requests == ((0, 5),)
 
 
 @pytest.mark.asyncio
@@ -178,9 +190,8 @@ async def test_websocket_sends_without_cw_tag(tmp_path: Path) -> None:
     async with _web(_rigs_dir(tmp_path, ENABLED, cw_tag=False)) as s:
         response = await _ws_command(s.port, "send_cw_text", {"text": "CQ"})
         assert response["ok"] is True, response
-        await _settle()
+        await _plays(s.model, ((0, 5),))
         assert s.model.keying_memory == {5: "CQ"}
-        assert s.model.keyer_play_requests == ((0, 5),)
 
 
 @pytest.mark.asyncio
@@ -193,9 +204,8 @@ async def test_cli_sends_without_cw_tag(
     monkeypatch.setattr("rigplane.backends.yaesu_cat.radio._RIGS_DIR", rigs)
     async with _sim() as sim:
         assert await _cli(sim.device, "cw", "CQ") == 0
-        await _settle()
+        await _plays(sim.model, ((0, 5),))
         assert sim.model.keying_memory == {5: "CQ"}
-        assert sim.model.keyer_play_requests == ((0, 5),)
     assert "CW: CQ" in capsys.readouterr().out
 
 
@@ -344,8 +354,7 @@ async def test_http_stop_works_without_cw_tag(tmp_path: Path) -> None:
     async with _web(_rigs_dir(tmp_path, ENABLED, cw_tag=False)) as s:
         status, body = await _request(s.port, "POST", "/api/v1/radio/cw/stop")
         assert status == 200, body
-        await _settle()
-        assert s.model.keyer_play_requests == ((0, 0),)
+        await _plays(s.model, ((0, 0),))
 
 
 # ── Force-off through the production managed-TX composition ──
@@ -510,9 +519,8 @@ async def test_force_off_stops_the_keyer_memory_send_cw_text_plays(
             {"operation": "force_off"},
         )
         assert status == 202, body
-        await _settle()
+        await _plays(s.model, ((stop[0], 5), stop))
         assert s.model.keying_memory == {5: "CQ"}
-        assert s.model.keyer_play_requests == ((stop[0], 5), stop)
         assert s.sim.ptt is False
 
 
@@ -765,10 +773,9 @@ async def test_stop_ends_pending_sends_before_they_play(
         assert await asyncio.wait_for(first, 15) == expected
         assert await asyncio.wait_for(second, 15) == expected
         assert stopped[0] in (200, 202), stopped
-        await _settle()
         # Neither earlier send wrote its memory or played; only the stop.
+        await _plays(s.model, ((0, 0),))
         assert s.model.keying_memory == {}
-        assert s.model.keyer_play_requests == ((0, 0),)
         assert s.sim.ptt is False
         # The radio still sends after the stop.
         status, body = await _request(s.port, "POST", _SEND, {"text": "CQ"})
@@ -869,10 +876,19 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
         (radio,) = built
         async with _cat_exchange(radio):
             go.set()
-            await asyncio.sleep(0.05)
+            await await_until(
+                radio._cw_text_lock.locked,  # noqa: SLF001
+                timeout=10,
+                description="the CLI send parked behind the exchange slot",
+            )
             assert not cli.done()
+            generation = radio._cw_text_generation  # noqa: SLF001
             stop = asyncio.create_task(radio.stop_cw_text())
-            await asyncio.sleep(0.05)
+            await await_until(
+                lambda: radio._cw_text_generation > generation,  # noqa: SLF001
+                timeout=10,
+                description="the stop ended the CLI send",
+            )
         assert await asyncio.wait_for(cli, 15) == 1
         # The stop's own KY queues behind the send and may find the CLI
         # already disconnected; only the send's outcome matters here.
