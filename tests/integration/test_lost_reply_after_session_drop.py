@@ -169,6 +169,17 @@ async def dropped(
         assert radio._civ_runtime._ptt_reply_ledger.owed_count >= 1  # noqa: SLF001
         sim.drop_session(at=0.05, notice=True)
         await _wait_recovered(sim, radio, old_token, _BUDGETS["drop_notice"])
+        # MOR-6600: managed TX is re-armed after the link is back, and a key
+        # before that is refused.
+        authority = stack.composition.authority
+        await await_until(
+            lambda: (
+                radio.radio_ready
+                and authority.snapshot_nowait().provider_generation is not None
+            ),
+            timeout=_GATE_TIMEOUT_S,
+            description="managed TX to be re-armed",
+        )
         yield state
     except BaseException:
         print(f"[{lane}] TX release diagnostics: {state.diagnostics.dump()}")

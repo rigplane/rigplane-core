@@ -2174,6 +2174,10 @@ class ControlHandler:
                 and pending.exception() is None
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
+            if reason is ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE:
+                # MOR-6600: an expired wait in the command queue answers with
+                # the same code as a missing authority; the log says which.
+                logger.warning("control: command %r refused on %r", name, exc)
             raise _ManagedPttRefused(
                 "managed transmit authority unavailable", reason
             ) from exc
