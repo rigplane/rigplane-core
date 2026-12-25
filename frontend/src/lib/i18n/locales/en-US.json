@@ -95,7 +95,7 @@
   "core.settings.language.devLocaleSuffix": "developer pseudo-locale",
   "core.settings.workspace.title": "Workspace",
   "core.settings.workspace.layoutLabel": "Layout",
-  "core.settings.workspace.layoutHint": "How the main screen is arranged. Auto uses the standard layout.",
+  "core.settings.workspace.layoutHint": "Chooses how the main radio screen looks; the radio itself does not change. AUTO uses the standard layout. LCD Peer Split, LCD Unified Instrument and LCD Panadapter need a radio with two receivers; otherwise LCD Cockpit opens.",
   "core.settings.workspace.designLanguageLabel": "Design language",
   "core.settings.workspace.designLanguageHint": "The style of the keys, meters and frames in the current layout. Colours come from the theme.",
   "core.settings.workspace.themeLabel": "Theme",

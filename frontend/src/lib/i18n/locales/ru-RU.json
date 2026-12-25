@@ -95,7 +95,7 @@
   "core.settings.language.devLocaleSuffix": "псевдолокаль для разработчиков",
   "core.settings.workspace.title": "Рабочая область",
   "core.settings.workspace.layoutLabel": "Раскладка",
-  "core.settings.workspace.layoutHint": "Расположение элементов главного экрана. Auto — стандартная раскладка.",
+  "core.settings.workspace.layoutHint": "Как выглядит главный экран; само радио не меняется. AUTO — стандартная раскладка. LCD Peer Split, LCD Unified Instrument и LCD Panadapter работают только с радио с двумя приёмниками, иначе открывается LCD Cockpit.",
   "core.settings.workspace.designLanguageLabel": "Язык оформления",
   "core.settings.workspace.designLanguageHint": "Вид клавиш, шкал и рамок в текущей раскладке. Цвета задаёт тема.",
   "core.settings.workspace.themeLabel": "Тема",

@@ -122,7 +122,7 @@
   "core.settings.language.devLocaleSuffix": "開発者用擬似ロケール",
   "core.settings.workspace.title": "ワークスペース",
   "core.settings.workspace.layoutLabel": "レイアウト",
-  "core.settings.workspace.layoutHint": "メイン画面の配置です。Auto は標準レイアウトを使います。",
+  "core.settings.workspace.layoutHint": "メイン画面の表示方法を選びます。無線機の設定は変わりません。AUTO は標準レイアウトを使います。LCD Peer Split、LCD Unified Instrument、LCD Panadapter は受信機が2つある無線機が必要で、それ以外では LCD Cockpit が開きます。",
   "core.settings.workspace.designLanguageLabel": "デザイン言語",
   "core.settings.workspace.designLanguageHint": "現在のレイアウトでのキー、メーター、枠のスタイルです。色はテーマで決まります。",
   "core.settings.workspace.themeLabel": "テーマ",

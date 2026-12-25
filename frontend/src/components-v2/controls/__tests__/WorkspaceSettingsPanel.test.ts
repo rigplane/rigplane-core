@@ -19,6 +19,7 @@ import {
   DEFAULT_WORKSPACE, WORKSPACE_LAYOUT_IDS, WORKSPACE_SKIN_DESIGN_LANGUAGES, WORKSPACE_THEME_IDS,
 } from '../../../presentation/workspace/contract';
 import enUS from '$lib/i18n/locales/en-US.json' with { type: 'json' };
+import { getLayoutOptions } from '$lib/local-extensions/host-ui';
 
 class FakeStorage {
   readonly map = new Map<string, string>();
@@ -63,6 +64,17 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
     expect(Array.from(sel.options).map((o) => o.value)).toEqual([...WORKSPACE_LAYOUT_IDS]);
+    unmount(component);
+  });
+
+  it('MOR-6159: every layout option carries the getLayoutOptions() label for its value', () => {
+    const { target, component } = setup();
+    const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
+    const labels = new Map(getLayoutOptions().map((option) => [option.value, option.label]));
+    expect(sel.options.length).toBeGreaterThan(0);
+    for (const option of Array.from(sel.options)) {
+      expect(option.text, `label of ${option.value}`).toBe(labels.get(option.value));
+    }
     unmount(component);
   });
 

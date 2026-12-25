@@ -67,8 +67,13 @@
   }
 
   // MOR-6325: option lists for the shared selects (same ids the store accepts).
+  // MOR-6159: layout labels come from getLayoutOptions(), the same source as
+  // the status-bar list and the Pro menu — never humanize()d ids.
   const layoutOptions = $derived<UiSelectOption[]>(
-    visibleLayouts.map((id) => ({ value: id, label: humanize(id) })),
+    visibleLayouts.map((id) => ({
+      value: id,
+      label: getLayoutOptions().find((option) => option.value === id)?.label ?? humanize(id),
+    })),
   );
   const languageOptions = $derived<UiSelectOption[]>(
     declared ? declared.supported.map((id) => ({ value: id, label: humanize(id) })) : [],
