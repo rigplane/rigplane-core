@@ -17,7 +17,9 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -27,12 +29,14 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.core.tx_observation import TxStateReading
 from rigplane.runtime.managed_tx_authority import RETRY_DELAY_S
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
 from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
@@ -496,6 +500,77 @@ async def _station(
 
 def _key_and_unkey(model: str) -> tuple[bytes, bytes]:
     return (b"TX1", b"TX0") if model == "ftx1" else (_PTT_ON, _PTT_OFF)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "publication_fails", [False, True], ids=["published", "failed"]
+)
+async def test_public_readiness_tracks_managed_tx_publication(
+    publication_fails: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page gets both readiness transitions without radio or poller events."""
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+
+    async def read_transmit_state() -> TxStateReading:
+        reading.set()
+        await finish_read.wait()
+        return TxStateReading(value=False, verified_readback=True)
+
+    radio = SimpleNamespace(
+        model="IC-7300",
+        connected=True,
+        control_connected=True,
+        radio_ready=True,
+        set_ptt=AsyncMock(),
+        actuate=AsyncMock(side_effect=AssertionError("unexpected transmit actuation")),
+        read_transmit_state=read_transmit_state,
+    )
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    server = _server(radio)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    # Keep the real web subscription and delivery path, with no startup poller.
+    monkeypatch.setattr("rigplane.web.web_startup.start_web_server", AsyncMock())
+    if publication_fails:
+        monkeypatch.setattr(
+            composition.authority,
+            "provider_available",
+            AsyncMock(side_effect=RuntimeError("provider publication failed")),
+        )
+    await server.start()
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=8)
+    state = server.register_control_event_queue(queue)["data"]
+    assert state["radioHealth"]["readiness"] == "ready"
+    assert state["connection"]["radioReady"] is True
+    publication = asyncio.create_task(composition.transport_ready(object()))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=2.0)
+        event = await asyncio.wait_for(queue.get(), timeout=2.0)
+        assert event["type"] == "state_update"
+        state = apply_delta(state, event["data"])
+        assert state["radioHealth"]["readiness"] == "recovering"
+        assert state["connection"]["radioReady"] is False
+        assert radio.radio_ready is True
+
+        finish_read.set()
+        if publication_fails:
+            with pytest.raises(RuntimeError, match="provider publication failed"):
+                await publication
+        else:
+            await publication
+        event = await asyncio.wait_for(queue.get(), timeout=2.0)
+        assert event["type"] == "state_update"
+        state = apply_delta(state, event["data"])
+        assert state["radioHealth"]["readiness"] == "ready"
+        assert state["connection"]["radioReady"] is True
+    finally:
+        finish_read.set()
+        await asyncio.gather(publication, return_exceptions=True)
+        await server.stop()
+        await composition.shutdown(asyncio.Event())
 
 
 @virtual_clock

@@ -101,6 +101,18 @@ class ManagedTxCompositionPort(Protocol):
     async def shutdown(self, termination: asyncio.Event) -> ShutdownResult: ...
 
 
+@runtime_checkable
+class ManagedTxPublicationObservable(Protocol):
+    """Provider publication lifecycle for public readiness reporting."""
+
+    @property
+    def provider_publication_pending(self) -> bool: ...
+
+    def subscribe_provider_publication(
+        self, listener: Callable[[], None]
+    ) -> Callable[[], None]: ...
+
+
 class _LegacyManagedTxCutoverGate:
     def __init__(self, authority: ManagedTxAuthority) -> None:
         self._authority = authority
@@ -180,6 +192,8 @@ class ManagedTxComposition:
         self._retirement_deadline: tuple[object, float] | None = None
         self._stale_transport_identities: list[object] = []
         self._active_provider: _ProviderEvent | None = None
+        self._publishing_provider: _ProviderEvent | None = None
+        self._publication_listeners: set[Callable[[], None]] = set()
         self._events: dict[int, _ProviderEvent] = {}
         self._retired_generations: set[int] = set()
         self._next_provider_generation = 0
@@ -217,6 +231,29 @@ class ManagedTxComposition:
     @property
     def legacy_supervisor(self) -> ManagedTxSupervisor:
         return self._legacy_supervisor
+
+    @property
+    def provider_publication_pending(self) -> bool:
+        event = self._publishing_provider
+        return event is not None and self._candidate_is_current(event)
+
+    def subscribe_provider_publication(
+        self, listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Schedule a readiness refresh on the event loop at each edge."""
+        self._publication_listeners.add(listener)
+
+        def unsubscribe() -> None:
+            self._publication_listeners.discard(listener)
+
+        return unsubscribe
+
+    def _set_publishing_provider(self, event: _ProviderEvent | None) -> None:
+        if self._publishing_provider is event:
+            return
+        self._publishing_provider = event
+        for listener in self._publication_listeners:
+            asyncio.get_running_loop().call_soon(listener)
 
     async def bind_state_store(self, store: StateStore) -> None:
         if not isinstance(store, StateStore):
@@ -404,12 +441,16 @@ class ManagedTxComposition:
         event = _ProviderEvent(
             self._next_provider_generation, observation_generation, identity
         )
-        await self._prepare_provider(event)
-        if not self._candidate_is_current(event):
-            await self._retire_once(event)
-            return
-        self._events[event.provider_generation] = event
-        await self._publish_prepared_provider(event)
+        try:
+            self._set_publishing_provider(event)
+            await self._prepare_provider(event)
+            if not self._candidate_is_current(event):
+                await self._retire_once(event)
+                return
+            self._events[event.provider_generation] = event
+            await self._publish_prepared_provider(event)
+        finally:
+            self._set_publishing_provider(None)
 
     async def _publish_prepared_provider(self, event: _ProviderEvent) -> None:
         """Publish a prepared provider as one cancellation-joined unit.
@@ -650,6 +691,10 @@ class ManagedTxComposition:
         )
 
     def _poison_active(self) -> None:
+        # A superseded publication no longer owns the readiness hold, even
+        # while its task is still winding down.
+        if not self.provider_publication_pending:
+            self._set_publishing_provider(None)
         event = self._active_provider
         if event is None:
             return

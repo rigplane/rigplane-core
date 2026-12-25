@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Radio",
     "ReplyObservable",
+    "RefusalObservable",
     "VfoSlotState",
     "AudioCapable",
     "RxAudioCapable",
@@ -338,6 +339,14 @@ class ReplyObservable(Protocol):
     def last_reply_monotonic(self) -> float | None:
         """Latest reply time, or ``None`` until one arrives in this generation."""
         ...
+
+
+@runtime_checkable
+class RefusalObservable(Protocol):
+    """Optional evidence that the radio is refusing every request."""
+
+    @property
+    def radio_refusing(self) -> bool: ...
 
 
 @runtime_checkable

@@ -21,7 +21,11 @@ from ..core.state_store import (
     is_immutable_value,
     source_is_radio_answer,
 )
-from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
+from ..core.radio_protocol import (
+    RadioIdentityStatus,
+    RefusalObservable,
+    ReplyObservable,
+)
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
@@ -1158,7 +1162,11 @@ def classify_radio_health(
             **os_error_field,
         }
 
-    if control_connected and _bool_attr(radio, "radio_refusing"):
+    if (
+        control_connected
+        and isinstance(radio, RefusalObservable)
+        and radio.radio_refusing is True
+    ):
         return {
             "serverReachable": True,
             "radioLink": radio_link,
