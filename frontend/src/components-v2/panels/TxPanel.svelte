@@ -30,7 +30,7 @@
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
   import { faultMessage, txClaim } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
-  import { controlTooltip } from '$lib/i18n/control-tooltip';
+  import { controlTooltip, type ControlTooltipName } from '$lib/i18n/control-tooltip';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
   import ManagedTotControl from '../controls/ManagedTotControl.svelte';
 
@@ -231,7 +231,7 @@
   // MOR-6159: the key promises what the gesture really does — a double
   // tap latches unless the PTT style is momentary, so the latch-capable
   // style names the lock and the momentary style keeps the hold text.
-  let pttTooltip = $derived(
+  let pttTooltip: ControlTooltipName = $derived(
     latched ? 'unkey' : runtime.pttStyle === 'momentary' ? 'pttHold' : 'pttHoldLatch',
   );
   // MOR-6189: an owed release (`releasing`) no longer marks the key
