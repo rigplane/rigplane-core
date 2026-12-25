@@ -2085,7 +2085,11 @@ class RigctldClientRadio:
         if support is not None:
             self._control_support = support
         if level_support is not None:
-            self._level_support = level_support
+            # Hamlib #2240: reading RFPOWER can leave TX power at minimum.
+            # Restore the setting's read/write support when Hamlib fixes it.
+            self._level_support = replace(
+                level_support, rfpower_get=False, rfpower_set=False
+            )
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
