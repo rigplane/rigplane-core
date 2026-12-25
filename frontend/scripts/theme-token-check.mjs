@@ -107,20 +107,21 @@ function readNames(source) {
 // time: `style.setProperty('--v2-x', ...)`, a Svelte `style:--v2-x=...`
 // directive, or a scoped declaration inside a component <style> block.
 function buildDefinitionSet(sources) {
-  const defined = new Set(declaredNames(readFileSync(TOKENS_CSS, 'utf8')));
+  const defined = new Set(declaredNames(stripComments(readFileSync(TOKENS_CSS, 'utf8'))));
 
   // Known limit: a name counts as defined when ANY component declares it, so a
   // name declared in one component but only read in another still passes.
   for (const [file, source] of sources) {
     if (file.startsWith(THEMES_DIR)) continue; // per-theme overrides are not base definitions
-    for (const match of source.matchAll(/setProperty\(\s*['"`](--v2-[\w-]+)['"`]/g)) {
+    const code = stripComments(source);
+    for (const match of code.matchAll(/setProperty\(\s*['"`](--v2-[\w-]+)['"`]/g)) {
       defined.add(match[1]);
     }
-    for (const match of source.matchAll(/style:--v2-[\w-]+=/g)) {
+    for (const match of code.matchAll(/style:--v2-[\w-]+=/g)) {
       defined.add(match[0].slice('style:'.length, -1));
     }
     if (file.endsWith('.svelte') || file.endsWith('.ts')) {
-      for (const name of declaredNames(stripComments(source))) {
+      for (const name of declaredNames(code)) {
         defined.add(name);
       }
     }
@@ -141,7 +142,7 @@ function badgeColorNames() {
     .filter((f) => f.endsWith('.css'))
     .map((f) => join(THEMES_DIR, f))];
   for (const file of themeFiles) {
-    for (const match of readFileSync(file, 'utf8')
+    for (const match of stripComments(readFileSync(file, 'utf8'))
       .matchAll(/--v2-badge-[\w-]+-color:\s*([a-z]+)\b/g)) {
       values.add(match[1]);
     }
@@ -231,7 +232,7 @@ function checkLightThemes(sources) {
       fail(`light theme '${id}' has no ${id}.css in themes/`);
       continue;
     }
-    const themeDefined = new Set(declaredNames(themeSource));
+    const themeDefined = new Set(declaredNames(stripComments(themeSource)));
     const missing = [...usedSurfaceNames].filter((n) => !themeDefined.has(n));
     if (missing.length > 0) {
       fail(`light theme '${id}' does not define: ${missing.sort().join(', ')}`);
@@ -244,7 +245,7 @@ function checkLightThemes(sources) {
 function styleOf(path) {
   const source = readFileSync(path, 'utf8');
   return [...source.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)]
-    .map((m) => m[1])
+    .map((m) => stripComments(m[1]))
     .join('\n');
 }
 
@@ -292,7 +293,8 @@ function parseTokens(text) {
   const out = {};
   const re = /(--[\w-]+):\s*([^;]+);/g;
   let m;
-  while ((m = re.exec(text))) out[m[1]] = m[2].trim();
+  const code = stripComments(text);
+  while ((m = re.exec(code))) out[m[1]] = m[2].trim();
   return out;
 }
 

@@ -1280,7 +1280,8 @@
   .standard-tx-disclosure:hover,
   .standard-tx-settings-trigger[aria-expanded='true'],
   .standard-tx-disclosure[aria-expanded='true'] {
-    border-color: #4af; color: #4af;
+    /* #4af text is 2:1 on a light panel: light themes keep the rest colour. */
+    border-color: #4af; color: light-dark(var(--v2-text-primary), #4af);
   }
   .standard-tx-settings-popover {
     position: fixed; z-index: 1200; box-sizing: border-box;
