@@ -1161,9 +1161,10 @@ async def test_stalled_sender_bounded_outbox() -> None:
         await wait_for_frames(writer_b, len(BURST))
         for _ in range(MAX_QUEUED_OUTBOUND + 50):
             reader_a.feed_data(client_frame(WS_OP_TEXT, b"echo:1;"))
+        # ``finish()`` drops the session after ``on_disconnect`` has run: wait for
+        # the whole teardown, not for the callback.
         async with asyncio.timeout(5.0):
-            while handler.disconnect_calls == 0:
-                await asyncio.sleep(0.005)
+            await session_a._finished.wait()
         assert handler.disconnect_calls == 1
         assert session_a not in server.sessions
         assert session_a._done
@@ -2093,9 +2094,10 @@ async def test_overflowed_sender_observers_still_updated() -> None:
         # The accepted write overflows A's own reply queue: its
         # observer update must still reach healthy B, then A goes.
         reader_a.feed_data(client_frame(WS_OP_TEXT, b"f:1;"))
+        # ``finish()`` drops the session after ``on_disconnect`` has run: wait for
+        # the whole teardown, not for the callback.
         async with asyncio.timeout(5.0):
-            while handler.disconnect_calls == 0:
-                await asyncio.sleep(0.005)
+            await session_a._finished.wait()
         assert handler.disconnect_calls == 1
         assert session_a not in server.sessions
         frames_b = await wait_for_frames(writer_b, len(BURST) + 1)

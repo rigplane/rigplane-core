@@ -411,6 +411,10 @@ class YaesuCatModel:
             # answering "?;" here.
             self._handlers["NA"] = self._narrow_state
             self._handlers["SH"] = self._width_code
+            # SD (MOR-6306): the break-in delay in ms. The manual names no
+            # power-on value; 200 is this sim's own choice.
+            self._handlers["SD"] = self._break_in_delay
+            self._break_in_delay_ms = 200
             self._narrow = [False, False]
             self._width = [0, 0]
 
@@ -666,6 +670,16 @@ class YaesuCatModel:
             self._width[int(body[2])] = int(body[3:])
             return None
         return REFUSAL
+
+    def _break_in_delay(self, body: str) -> str | None:
+        """SD verb (MOR-6306), FT-991A CAT manual PDF p.17: 0030-3000 msec."""
+        digits = body[2:]
+        if not digits:
+            return f"SD{self._break_in_delay_ms:04d};"
+        if len(digits) != 4 or not digits.isdigit() or not 30 <= int(digits) <= 3000:
+            return REFUSAL
+        self._break_in_delay_ms = int(digits)
+        return None
 
     def _level(self, body: str, codec: _LevelCodec) -> str | None:
         rest = body[2:]

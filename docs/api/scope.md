@@ -463,8 +463,11 @@ Scope writes now await a CI-V acknowledgement for every completion policy:
 `fast` and `strict` do not wait for frames; `verify` additionally waits for
 scope activity. This changes the former fire-and-forget timing of `fast`.
 `disable_scope` releases SDK demand; the last SDK or web release restores the
-captured settings. The wire lifecycle is covered by
-`tests/runtime/test_scope_session_wire.py: test_last_release_restores_wire_snapshot_once`.
+settings the display changed. A mode, span, edge or fixed-edge slot applied
+through `set_scope_mode`, `set_scope_span`, `set_scope_edge` or
+`set_scope_fixed_edge` stays on the radio. The wire lifecycle is covered by
+`tests/runtime/test_scope_session_wire.py: test_last_release_restores_wire_snapshot_once`
+and `test_user_scope_settings_survive_the_last_release`.
 
 Implicit FIXED range selection in
 `src/rigplane/commands/scope.py: scope_set_fixed_edge` requires profile `ranges`;

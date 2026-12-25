@@ -54,7 +54,7 @@
 
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
-      if (value) {
+      if (value && !disabled) {
         // Esc clears first; the dialog sees only the next Esc.
         event.preventDefault();
         event.stopPropagation();
@@ -88,7 +88,7 @@
       {id}
       type="text"
       data-testid={testid}
-      data-ui-clear-first={clearable ? true : undefined}
+      data-ui-clear-first={clearable && !disabled ? true : undefined}
       bind:this={field}
       value={value}
       oninput={handleInput}
@@ -102,7 +102,7 @@
       readonly={disabled ? true : undefined}
       {title}
     />
-    {#if clearable && value}<button
+    {#if clearable && value && !disabled}<button
       type="button"
       class="ui-clear"
       data-testid="ui-field-clear"

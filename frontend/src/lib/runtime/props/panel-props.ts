@@ -27,10 +27,13 @@ import {
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
-import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
+import {
+  getFieldAvailabilityMessage, getFieldStatus, isFieldAvailable, isFieldFreshlyObserved, isFieldRead,
+} from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
 import { FULL_RF_POWER_SCALE, type RfPowerScale } from '../../../primitives/scalar/value-control-core';
-import { modInputStateKey } from '$lib/radio/mod-input';
+import { modInputStateKey, modInputsOffered } from '$lib/radio/mod-input';
+import { knownMemoryName } from '../memory-names.svelte';
 
 /* ── Private helpers ─────────────────────────────────────────── */
 
@@ -187,19 +190,66 @@ export function absoluteSlotFrequenciesObserved(
 // re-exported for the consumers of `VfoStateProps.memoryTag`.
 export type { MemoryChannelTag };
 
+type TuningState = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>
+  & Partial<Pick<ServerState,
+    'active' | 'lastCommandedSource' | 'lastRecalledGroup' | 'lastRecalledChannel'>>;
+
+export interface TuningSourceView {
+  source: 'vfo' | 'memory';
+  /** `radio`: its own report. `rigplane`: what we last selected on a radio
+   *  that has no such report. */
+  selectedBy: 'radio' | 'rigplane';
+  channel: number | null;
+  name: string | null;
+}
+
+const isTuningSource = (value: unknown): value is TuningSourceView['source'] =>
+  value === 'vfo' || value === 'memory';
+const channelNumber = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
 /**
- * MOR-5759: one derivation of the memory tag from the top-level
- * `tuningSource`/`memoryChannel`/`memoryChannelName` state, shared by every
- * layout that draws the main VFO. `null` in VFO mode, for an absent or
- * unknown `tuningSource`, and without a channel number.
+ * MOR-5861: one answer to "VFO or memory" for every reader. The radio's own
+ * report wins, and a report this client does not know stays unknown. Only a
+ * radio that reports nothing is answered from the last select it acknowledged.
+ * That select belongs to the receiver it was sent to, so it is not claimed
+ * while SUB is active: the tag is MAIN's.
  */
-export function memoryChannelTag(
-  state: Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'> | null,
-): MemoryChannelTag | null {
-  if (state?.tuningSource !== 'memory') return null;
-  const channel = state.memoryChannel;
-  if (typeof channel !== 'number' || !Number.isFinite(channel)) return null;
-  const name = state.memoryChannelName?.trim() || null;
+export function tuningSourceView(state: TuningState | null): TuningSourceView | null {
+  if (state === null) return null;
+  if (state.tuningSource != null) {
+    return isTuningSource(state.tuningSource) ? {
+      source: state.tuningSource,
+      selectedBy: 'radio',
+      channel: channelNumber(state.memoryChannel),
+      name: state.memoryChannelName?.trim() || null,
+    } : null;
+  }
+  if (!isTuningSource(state.lastCommandedSource) || state.active === 'SUB') return null;
+  const channel = channelNumber(state.lastRecalledChannel);
+  return {
+    source: state.lastCommandedSource,
+    selectedBy: 'rigplane',
+    channel,
+    name: knownMemoryName(channelNumber(state.lastRecalledGroup), channel),
+  };
+}
+
+/**
+ * MOR-5759: one derivation of the memory tag, shared by every layout that
+ * draws the main VFO. `null` in VFO mode, for an unknown source, and for a
+ * radio that reports the memory mode without a channel number. A memory mode
+ * RigPlane selected without naming a channel (the V/M key) is `MEM` alone.
+ */
+export function memoryChannelTag(state: TuningState | null): MemoryChannelTag | null {
+  const view = tuningSourceView(state);
+  if (view?.source !== 'memory') return null;
+  const { channel, name } = view;
+  const mark = view.selectedBy === 'rigplane' ? { selectedByRigPlane: true as const } : {};
+  if (channel === null) {
+    return view.selectedBy === 'radio' ? null
+      : { channel, name: null, text: 'MEM', forms: ['MEM'], ...mark };
+  }
   // MOR-5853: the forms are built here, in the one derivation — `MEM 25` and
   // `M25` are what a narrower box falls back to, so no face shortens a tag
   // its own way. Without a name the full form already is the medium one.
@@ -207,7 +257,7 @@ export function memoryChannelTag(
   const forms: MemoryChannelTag['forms'] = name
     ? [`MEM ${channel} · ${name}`, medium, `M${channel}`]
     : [medium, `M${channel}`];
-  return { channel, name, text: forms[0], forms };
+  return { channel, name, text: forms[0], forms, ...mark };
 }
 
 export interface VfoStateProps {
@@ -799,6 +849,9 @@ export interface RitXitProps {
    *  the confirmed state and stay disabled until observed (MOR-2979). */
   ritKnown: boolean;
   xitKnown: boolean;
+  /** The profile's reason while XIT has no effect in the radio's present state
+   *  (MOR-6307): the key stays, greyed, and says why. */
+  xitUnavailableReason?: string;
   /** Exact RIT control contract, when supplied by a normalized capability payload. */
   ritDomain: ControlDomain | null | undefined;
 }
@@ -832,13 +885,16 @@ export function toRitXitProps(
   const ritOnAvailable = topFieldAvailable(state, 'ritOn');
   const ritFreqAvailable = topFieldAvailable(state, 'ritFreq');
   const ritTxAvailable = topFieldAvailable(state, 'ritTx');
+  const xitUnavailableReason = !ritTxAvailable && getFieldStatus(state, 'ritTx')?.unavailableReason
+    ? getFieldAvailabilityMessage(state, 'ritTx') ?? undefined : undefined;
   const props = {
     ritActive: state?.ritOn ?? false,
     ritOffset: ritFreqAvailable ? (state?.ritFreq ?? Number.NaN) : Number.NaN,
     xitActive: state?.ritTx ?? false,
     xitOffset: ritFreqAvailable ? (state?.ritFreq ?? Number.NaN) : Number.NaN,
     hasRit: hasCap(caps, 'rit') && ritOnAvailable,
-    hasXit: hasCap(caps, 'xit') && ritTxAvailable,
+    hasXit: hasCap(caps, 'xit') && (ritTxAvailable || xitUnavailableReason !== undefined),
+    ...(xitUnavailableReason === undefined ? {} : { xitUnavailableReason }),
     // MOR-2979: the keys stay rendered while `hasRit`/`hasXit` hold, so the
     // props must carry knownness — available AND present, never the
     // collapsed `?? false`.
@@ -916,7 +972,7 @@ export function toModeProps(
       ? modInputSource : null,
     modInputChoices,
     hasModInput:
-      hasCap(caps, 'data_mode') && modInputChoices.length > 0 && modInputKey !== null
+      modInputsOffered(caps) && modInputChoices.length > 0 && modInputKey !== null
       && state !== null && isFieldRead(state, modInputKey),
   };
 }

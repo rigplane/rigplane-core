@@ -30,6 +30,11 @@ export class MemoryBookController {
   addressing = $state<MemoryAddressing>('channel');
   recall = $state(false);
   groups = $state<{ first: number; last: number } | null>(null);
+  /**
+   * MOR-6205: the channel span of THIS radio (uniform across groups, like
+   * the group span) — the Store picker's range. Null until the first page.
+   */
+  channels = $state<{ first: number; last: number } | null>(null);
   /** Slots read / slot span, for the progress line. */
   readSlots = $state(0);
   totalSlots = $state(0);
@@ -78,6 +83,7 @@ export class MemoryBookController {
     this.fields = undefined;
     this.recall = false;
     this.groups = null;
+    this.channels = null;
     this.readSlots = 0;
     this.totalSlots = 0;
     this.partial = false;
@@ -102,9 +108,7 @@ export class MemoryBookController {
 
   /**
    * MOR-6204: the window closes — stop asking but keep the rows and the
-   * queue. The reopen decides through `refresh()`: a paused re-read
-   * continues, any other paused book re-reads from the start so pages read
-   * before the close are asked again.
+   * queue. The reopen re-reads through `refresh()`.
    */
   pause(): void {
     if (this.status !== 'loading') return;
@@ -113,29 +117,22 @@ export class MemoryBookController {
     this.status = 'paused';
   }
 
-  /** Continues a paused read from the page it stopped on. */
-  resume(): void {
-    if (this.status !== 'paused') return;
-    void this.#run();
-  }
-
   /**
    * MOR-6204: the window REOPENED — the book is read again from the start,
    * the group the window shows first. Pages read before the close are asked
    * again: a channel stored or cleared on the radio's own front panel while
    * the window was closed must appear. The shown rows stay until each page
    * replaces them (upsert by group/channel, and a group whose re-read
-   * finished drops the rows the radio no longer reports). A re-read already
-   * in progress when the window closed (paused mid-refresh) simply
-   * continues — it IS a from-the-start pass. A read still running under the
-   * open window is left alone: no loop.
+   * finished drops the rows the radio no longer reports). A re-read stopped
+   * by the close starts a new pass at the group it stopped on and wraps
+   * around: the groups it had already re-read are asked again too, because
+   * their channels may have changed while the window was closed (MOR-6318).
+   * A read still running under the open window is left alone: no loop.
    */
   refresh(firstGroup?: number): void {
-    if (this.status === 'paused' && this.#refreshing && this.#queue.length > 0) {
-      this.resume();
-      return;
-    }
     if (this.status !== 'ready' && this.status !== 'paused') return;
+    const group = firstGroup
+      ?? (this.#refreshing && this.status === 'paused' ? this.#queue[0]?.group : undefined);
     this.#abort?.abort();
     this.#abort = null;
     this.error = null;
@@ -146,7 +143,7 @@ export class MemoryBookController {
     this.#failedRequests = [];
     this.failedGroups = [];
     this.readSlots = 0;
-    this.#queue = [firstGroup === undefined ? {} : { group: firstGroup }];
+    this.#queue = [group === undefined ? {} : { group }];
     void this.#run();
   }
 
@@ -173,10 +170,11 @@ export class MemoryBookController {
     this.status = 'idle';
     this.error = null;
     this.partial = false;
+    this.channels = null;
+    this.groups = null;
     this.entries = [];
     this.fields = undefined;
     this.recall = false;
-    this.groups = null;
     this.readSlots = 0;
     this.totalSlots = 0;
   }
@@ -280,6 +278,7 @@ export class MemoryBookController {
   #recordSpans(page: MemoryPageDto): void {
     this.addressing = page.addressing;
     this.groups = page.groups;
+    this.channels = page.channels;
     this.recall = page.recall;
     if (page.fields !== undefined) this.fields = page.fields;
     // The span is uniform across groups on the shipped profiles (the record

@@ -242,3 +242,60 @@ async def test_view_capture_does_not_retarget_the_shared_scope_receiver(monkeypa
         2,
         1,
     )
+
+
+@pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7610"])
+@pytest.mark.parametrize("display_first", [False, True])
+async def test_user_scope_settings_survive_the_last_release(
+    model, display_first, monkeypatch
+):
+    """MOR-6156: only what the display changed is written back."""
+    from rigplane.core.types import ScopeFixedEdge
+    from rigplane.radio import IcomRadio
+    from rigplane.runtime.scope_session import ScopeSession, ScopeState
+    from rigplane.scope.models import ScopeDemand
+
+    radio = IcomRadio("127.0.0.1", model=model)
+    observed = {"scope_on": True, "output_on": False, "mode": 1, "span": 2, "edge": 1}
+    slot = {}
+
+    async def read(receiver=0):
+        return ScopeState(**observed)
+
+    async def write(name, value, receiver):
+        (slot if name == "fixed_edge" else observed)[name] = value
+
+    async def read_fixed(range_index, edge):
+        return slot.get(
+            "fixed_edge", ScopeFixedEdge(range_index, edge, 14_000_000, 14_100_000)
+        )
+
+    session = ScopeSession(
+        read,
+        write,
+        read_fixed,
+        read_receiver=read,
+        spans=radio.profile.scope_span_presets_hz,
+        ready=True,
+        disable_grace_seconds=0,
+    )
+    monkeypatch.setattr(radio, "scope_session", lambda: session)
+    await session.set_demand(ScopeDemand(1, 1))
+    if display_first:
+        await session.set_center(14_050_000, radio.profile.scope_span_presets_hz[4], 0)
+        await session.set_fixed(ScopeFixedEdge(6, 2, 14_000_000, 14_050_000), 0)
+    await radio.set_scope_edge(3)
+    await radio.set_scope_fixed_edge(
+        edge=2, start_hz=14_200_000, end_hz=14_300_000, range_index=6
+    )
+    await radio.set_scope_mode(0)
+    await session.set_center(14_050_000, radio.profile.scope_span_presets_hz[5], 0)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert observed == {
+        "scope_on": True,
+        "output_on": False,
+        "mode": 0,
+        "span": 2,
+        "edge": 3,
+    }
+    assert slot["fixed_edge"] == ScopeFixedEdge(6, 2, 14_200_000, 14_300_000)

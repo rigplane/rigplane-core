@@ -28,7 +28,8 @@ capabilities.
 # Dry-run (no hardware): generate + plan the matrix from the profile
 uv run rigplane --model IC-7610 validate
 
-# Against real hardware, read-only (safe: all writes SKIP, only reads run)
+# Against real hardware, read-only (safe: write checks SKIP; closing the
+# connection may still send one PTT-off — see the --read-only row below)
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 uv run rigplane \
   --model IC-7610 validate --hardware --allow-hardware --read-only
 
@@ -108,7 +109,7 @@ Global (before the `validate` subcommand):
 | `--template <path>` | Optional. Use a hand-authored template instead of generating from `--model`. |
 | `--hardware` | Execute against the radio (otherwise a dry-run plan). |
 | `--allow-hardware` | Second gate; with `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`, permits hardware writes. |
-| `--read-only` | Run reads only; every write check is `SKIP`. |
+| `--read-only` | Change no settings: every write check is `SKIP` and the transmitter is not keyed by this option. Closing the connection may still send one "stop transmitting" (PTT off) command, which can end a transmission in progress — today RigPlane sends it for Icom-protocol radios over LAN; with the Hamlib provider, `rigctld` may send commands of its own. |
 | `--no-microphone-permission` | Declares that this process has no OS microphone permission (a job started without a GUI session on macOS, for example). Such a process is given digital zeros instead of audio when it captures a local audio device, so `audio.rx.rms` and `scope.fft.presence` then report `skip` with that reason instead of `fail`, and only when the capture came from a local audio device and the whole captured window is digital zeros. A non-zero window, an empty one, or audio that arrives over the network keeps its normal verdict. |
 | `--tx-allowed` / `--tuner-allowed` | Authorize the TX/tuner checks. On their own they key nothing: the checks stay operator-verified (`manual_required`). Actual keying additionally needs `--tx-actuate` and its gate stack — see below. |
 | `--tx-actuate` | **Transmits.** Actually exercises the TX checks instead of leaving them `manual_required`. Where the radio exposes RF-power control, `tx.ptt` sets minimum power first — and refuses to transmit if that cannot be confirmed — keys PTT for about a second, then unkeys and restores the original power; the read-back that follows can extend the key-down to about 6 s in total (about 1 s plus the per-check timeout, 5 s by default). A radio with no power-control API transmits at the power it is already set to. `tuner.tune` runs an antenna-tuner tune cycle. Takes effect only with the full gate stack below, including `--interactive` (see next row) and an interactive YES. With any gate missing, nothing is keyed. |

@@ -48,8 +48,17 @@ export function projectManagedTx(
   stale: boolean,
   remainingMs: number | null = null,
   retainedClaim = false,
+  // MOR-5766: the page sent its own key command and has no readable answer
+  // yet. Read as uncertain risk while the data are stale; fresh data are
+  // read by their own facts alone, so a key never changes a fresh look.
+  keyUnconfirmed = false,
 ): ManagedTxState {
-  if (document === null || document.managedTransmit.status !== 'available') return UNKNOWN;
+  if (document === null || document.managedTransmit.status !== 'available') {
+    // MOR-5766: the page sent its own key with no readable answer yet, and
+    // there is no document to read — the risk is uncertain: shown (lamp
+    // and UNKEY through `txClaim`), never confirmed, never hidden.
+    return keyUnconfirmed ? { ...UNKNOWN, txRisk: 'uncertain' as const } : UNKNOWN;
+  }
   const managed = document.managedTransmit;
   const observedPtt = document.txObservation.observedPtt;
   // MOR-5457: a stale document is the LAST server truth, not no truth.
@@ -80,7 +89,7 @@ export function projectManagedTx(
       ? 'latched'
       : managed.intent.kind === 'ptt' ? 'momentary' : null;
   const txRisk = stale
-    ? owed ? 'uncertain' : 'none'
+    ? owed || keyUnconfirmed ? 'uncertain' : 'none'
     : radioTx === 'on'
       ? 'confirmed-on'
       : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain'

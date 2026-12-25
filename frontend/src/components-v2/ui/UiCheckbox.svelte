@@ -180,4 +180,10 @@
   .ui-checkbox.is-switch input:checked + .ui-box::after {
     transform: translateX(20px);
   }
+
+  @media (hover: none), (pointer: coarse) {
+    .ui-checkbox label {
+      min-height: 44px;
+    }
+  }
 </style>

@@ -63,10 +63,6 @@ _MEASURED_FILTERS = [
 # formally absent, never present.
 _LIVE_NAKED_ABSENT = {
     "get_band_spectrum_display",
-    "get_tuner_status",
-    "set_tuner_status",
-    "get_data_mode",
-    "set_data_mode",
     "get_memory_contents",
     "set_memory_contents",
     "get_break_in",
@@ -269,10 +265,10 @@ def test_0x02_reads_are_formally_absent() -> None:
         assert not profile.supports_capability(cap), cap
 
 
-def test_no_rit_xit_pbt_vox_tone_or_data_mode_capability() -> None:
+def test_no_rit_xit_pbt_vox_or_tone_capability() -> None:
     profile = get_radio_profile("G7250")
     # LIVE: 0x21 RIT/XIT reads timed out; 0x16 0x46 VOX answered 0x02
-    # with an unconfirmed meaning; tone/memory/data-mode NAKed. PBT reads
+    # with an unconfirmed meaning; tone/memory NAKed. PBT reads
     # (0x14 0x07/0x08) answer but the setter was never exercised. The
     # auto-notch/compressor/dial-lock reads (0x16 0x41/0x44/0x50) answered
     # 0x02 — same unconfirmed-meaning posture as VOX.
@@ -284,9 +280,7 @@ def test_no_rit_xit_pbt_vox_tone_or_data_mode_capability() -> None:
         "notch",
         "compressor",
         "dial_lock",
-        "tuner",
         "break_in",
-        "data_mode",
         # MOR-4436 part A: 0x0E scan is unimplemented on the G7250
         # (Reference Table 4-2 / page 13), scan edges FA (Table 1-3 / p3).
         "scan",

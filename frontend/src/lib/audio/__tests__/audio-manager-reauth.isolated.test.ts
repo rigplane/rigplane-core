@@ -96,6 +96,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   let posts: number;
   let invalid: boolean;
   let refuseClaim: boolean;
+  let firstClaimLost: boolean;
   let cleanup: (() => Promise<void>) | undefined;
   let reads: string[];
   let mode: 'local' | 'remote';
@@ -106,7 +107,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   beforeEach(() => {
     vi.resetModules(); vi.clearAllMocks(); vi.useFakeTimers();
     mode = 'remote'; ControllerSocket.generations.clear();
-    instances.length = 0; posts = 0; invalid = false; refuseClaim = false; cleanup = undefined; reads = [];
+    instances.length = 0; posts = 0; invalid = false; refuseClaim = false; firstClaimLost = false; cleanup = undefined; reads = [];
     probes = 0; gateway = null;
     vi.stubGlobal('WebSocket', ControllerSocket);
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
@@ -118,17 +119,19 @@ describe('production runtime controller recovery (MOR-5728)', () => {
         }
         if (init?.method === 'POST') {
           posts += 1;
+          if (firstClaimLost && posts === 1) throw new TypeError('Failed to fetch');
           if (refuseClaim) return reply(hostWire.controllerBusyRefusal, 409);
           invalid = false;
           const document = mode === 'remote' ? hostWire.controllerGrantRemote : hostWire.controllerGrant;
           const grant = { ...document, controller_key: posts === 1 ? KEY1 : KEY2,
-            generation: document.generation + posts - 1 };
+            generation: mode === 'remote' ? document.generation + posts - 1 : document.generation };
           ControllerSocket.generations.set(token(grant.controller_key), grant.generation);
           return reply(grant, 201);
         }
         if (mode === 'local') return reply(hostWire.controllerStatus);
         if (new Headers(init?.headers).has('X-RigPlane-Controller')) {
-          return reply(invalid ? hostWire.controllerStatusRemoteIdle : {
+          // A remote station refuses a stale key here, as it does on an upgrade.
+          return invalid ? reply(hostWire.controllerInvalidRefusal, 403) : reply({
             ...hostWire.controllerStatusRemoteHeld, generation: hostWire.controllerGrantRemote.generation + posts - 1,
           });
         }
@@ -136,9 +139,14 @@ describe('production runtime controller recovery (MOR-5728)', () => {
       }
       if (path === '/api/v1/managed-transmit') {
         reads.push(new Headers(init?.headers).get('X-RigPlane-Controller') ?? '');
-        return invalid ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
+        // Only a local station checks the key on this read (MOR-5768): a remote
+        // one serves it, and refuses a stale key on the controller status read.
+        return invalid && mode === 'local' ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
       }
       if (path === '/api/v1/capabilities') return reply(caps());
+      // A remote station refuses a command that carries no live key, transmission-ending
+      // ones aside. Only the keyless row below sends a command, and it states that.
+      if (path === '/api/v1/commands' && invalid) return reply(hostWire.controllerInvalidRefusal, 403);
       return reply({});
     }));
   });
@@ -262,8 +270,16 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     expect(env.notices).toEqual([]);
   });
 
-  it.each(['local', 'remote'] as const)('retries a stale %s managed-transmit HTTP read once with the fresh credential, silently', async selectedMode => {
-    mode = selectedMode;
+  it('a remote station serves a managed-transmit read with a stale key: no claim, no notice', async () => {
+    const env = await rig();
+    const { apiFetch } = await import('../../api/api-fetch');
+    invalid = true;
+    expect((await apiFetch('/api/v1/managed-transmit')).status).toBe(200);
+    expect(reads).toEqual([KEY1]); expect(posts).toBe(1); expect(env.notices).toEqual([]);
+  });
+
+  it('retries a stale local managed-transmit HTTP read once with the fresh credential, silently', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
@@ -277,6 +293,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('reports only the final HTTP refusal, with one claim and one request retry', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     const { ControllerClientError } = await import('../../transport/controller-client');
@@ -290,6 +307,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('a failed HTTP claim reports its typed busy code once without retrying the read', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true; refuseClaim = true;
@@ -298,6 +316,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('concurrent HTTP and media refusals share one claim', async () => {
+    mode = 'local';
     const env = await demand('audio');
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
@@ -322,7 +341,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     const transport = await import('../../transport/ws-client');
     const { apiFetch } = await import('../../api/api-fetch');
     const notify = vi.fn(); transport.onMessage(notify); invalid = true;
-    expect((await apiFetch('/api/v1/managed-transmit')).status).toBe(403);
+    expect((await apiFetch('/api/v1/commands', { method: 'POST', body: '{}' })).status).toBe(403);
     expect(posts).toBe(0); expect(notify).not.toHaveBeenCalled();
   });
 
@@ -331,6 +350,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     new Headers({ 'X-RigPlane-Controller': KEY1 }),
     [['X-RigPlane-Controller', KEY1]] as [string, string][],
   ])('replaces the stale caller header on retry (%j)', async headers => {
+    mode = 'local';
     await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
@@ -381,6 +401,25 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     socket('audio').simulateClose(); await vi.advanceTimersByTimeAsync(1250);
     invalid = true; socket('audio').simulateClose(); await settle();
     expect(posts).toBe(3); expect(env.notices).toEqual([]);
+  });
+
+  it('a session that comes late reaches the audio opened without one (MOR-4646)', async () => {
+    mode = 'local'; firstClaimLost = true;
+    const env = await rig();
+    env.controllerClient.setLateSessionGate(() => true);
+    env.runtime.setRxLive(true);
+    await settle();
+    const keyless = socket('audio');
+    keyless.simulateOpen(); await settle();
+    expect(keyless.protocol).toBe('');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(posts).toBe(2);
+    expect(socket('ws').protocol).toBe(token(KEY2));
+    socket('ws').simulateOpen(); env.publish(); await settle();
+    expect(keyless.readyState).toBe(MockWebSocket.CLOSED);
+    expect(socket('audio').protocol).toBe(token(KEY2));
+    expect(env.runtime.rxEnabled).toBe(true);
+    expect(env.notices).toEqual([]);
   });
 
   // MOR-5837: an inconclusive probe is no licence to resend the retained key.

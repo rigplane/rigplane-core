@@ -37,6 +37,7 @@
   import { getLayoutOptions } from '$lib/local-extensions/host-ui';
   import UiSelect, { type UiSelectOption } from '../ui/UiSelect.svelte';
   import UiButton from '../ui/UiButton.svelte';
+  import { getLayoutMode } from '$lib/stores/layout.svelte';
   const visibleLayouts = WORKSPACE_LAYOUT_IDS.filter(id => getLayoutOptions().some(option => option.value === id));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
@@ -149,7 +150,7 @@
       <UiSelect
         ariaLabel={t('core.settings.workspace.layoutLabel')}
         options={layoutOptions}
-        value={workspace.layout}
+        value={getLayoutMode()}
         testid="workspace-layout-select"
         onchange={handleLayoutChange}
       />

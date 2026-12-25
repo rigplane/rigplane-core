@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -109,29 +109,22 @@ async def test_layoutless_profiles_refuse_memory_clear(model: str) -> None:
     assert transport.sent_packets == []
 
 
+@pytest.mark.realtime(reason="serves the route over a real localhost HTTP server")
 @pytest.mark.asyncio
-async def test_ic7300_write_side_memory_section_does_not_enable_the_read() -> None:
-    """IC-7300 declares ``[memory]`` for the WRITE layout only (MOR-3644
-    part 2): the 1A 00 read reply is not in the sourced manuals, so the
-    radio method refuses and the listing endpoint stays 404 (no
-    ``memory_read`` capability was added)."""
-    from rigplane.core.exceptions import CommandError
-
+async def test_ic7300_write_side_memory_section_does_not_enable_the_listing() -> None:
+    """IC-7300 declares ``[memory]`` for the WRITE layout (MOR-3644 part
+    2): one channel decodes from that record (MOR-6205), but the listing
+    endpoint stays 404 -- no ``memory_read`` capability was added."""
     transport = MockTransport()
     radio = _radio("IC-7300", transport)
+    web = await _serve(radio)
     try:
-        with pytest.raises(CommandError, match="no verified CI-V memory read layout"):
-            await radio.read_memory_entries(0, [1])
-        web = await _serve(radio)
-        try:
-            host, port = _addr(web)
-            status, _headers, _body = await _http_get(
-                host, port, "/api/v1/memories?group=0&start=1&count=3"
-            )
-        finally:
-            await _shutdown(web, radio)
+        host, port = _addr(web)
+        status, _headers, _body = await _http_get(
+            host, port, "/api/v1/memories?group=0&start=1&count=3"
+        )
     finally:
-        radio._connected = False
+        await _shutdown(web, radio)
     assert status == 404
     assert transport.sent_packets == []
 
@@ -170,19 +163,20 @@ async def test_ic7610_set_memory_contents_still_writes_the_record() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ic7610_memory_clear_still_writes() -> None:
+async def test_a_clear_form_the_guide_contradicts_is_refused(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    """The IC-7610 profile declares the 0x0B clear (MOR-2055): an SDK call
+    is refused like the page's button, and nothing is sent."""
+    _store_clock(monkeypatch, virtual_clock)
     transport = MockTransport()
-    radio = _radio("IC-7610", transport)
+    radio = _store_radio("IC-7610", transport, virtual_clock)
     try:
-        await radio.memory_clear(10)
+        with pytest.raises(MemoryWriteUnverifiedError, match="memory clear"):
+            await radio.memory_clear(10)
     finally:
         radio._connected = False
-    assert len(transport.sent_packets) == 1
-    # Complete-frame golden; the 2-byte channel payload itself is the
-    # open MOR-2055 question, unchanged by this fix on purpose.
-    assert transport.sent_packets[0][CIV_HEADER_SIZE:] == bytes.fromhex(
-        "fefe98e00b0010fd"
-    )
+    assert transport.sent_packets == []
 
 
 @pytest.mark.asyncio
@@ -281,12 +275,15 @@ async def test_sdk_supplied_junk_layout_members_refuse_not_crash(
 
 class TestHandlerWriteGate:
     def _handler(self, model: str) -> tuple[Any, Any]:
+        radio = _radio(model, MockTransport())
+        return self._handler_for(radio, model)
+
+    def _handler_for(self, radio: IcomRadio, model: str) -> tuple[Any, Any]:
         from rigplane.web.handlers import ControlHandler
         from rigplane.web.radio_poller import CommandQueue
 
         ws = MagicMock(outbound_progress=0)
         ws.send_text = AsyncMock()
-        radio = _radio(model, MockTransport())
         radio._connected = False  # refused before enqueue; never touched
         server = MagicMock()
         server.command_queue = CommandQueue()
@@ -338,8 +335,10 @@ class TestHandlerWriteGate:
 
         handler, queue = self._handler(model)
         mem = replace(_mem(), group=group, frequency_hz=frequency_hz)
+        # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
+        # ok-after-drain is pinned below.
         result = await handler._enqueue_command(
-            "memory_clear", {"channel": 5, "group": group}
+            "memory_clear", {"channel": 5, "group": group}, source="http"
         )
         assert result == {"channel": 5}
         assert queue.drain() == [MemoryClear(5, group)]
@@ -348,14 +347,19 @@ class TestHandlerWriteGate:
         assert queue.drain() == [SetMemoryContents(mem)]
 
     @pytest.mark.asyncio
-    async def test_ic7610_memory_clear_still_enqueues(self) -> None:
-        handler, queue = self._handler("IC-7610")
-        result = await handler._enqueue_command("memory_clear", {"channel": 10})
-        assert result == {"channel": 10}
-        from rigplane.web.radio_poller import MemoryClear
-
-        # A channel-list radio normalizes the omitted group to 0.
-        assert queue.drain() == [MemoryClear(10, 0)]
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("source", ["http", "websocket"])
+    async def test_a_contradicted_clear_form_is_refused_and_not_enqueued(
+        self, source: str, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        radio = _store_radio("IC-7610", MockTransport(), virtual_clock)
+        handler, queue = self._handler_for(radio, "IC-7610")
+        with pytest.raises(MemoryWriteUnverifiedError):
+            await handler._enqueue_command(
+                "memory_clear", {"channel": 10}, source=source
+            )
+        assert queue.drain() == []
 
     @pytest.mark.asyncio
     async def test_ws_response_carries_the_stable_error_code(self) -> None:
@@ -1017,15 +1021,15 @@ async def test_http_batch_refuses_layoutless_memory_writes_and_skips_the_rest() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "params", "wire"),
+    ("model", "name", "params", "wire"),
     [
-        ("memory_clear", {"channel": 5}, b"\x0b"),
-        ("set_memory_contents", _mem().__dict__, b"\x1a\x00"),
+        ("IC-7300", "memory_clear", {"channel": 5}, b"\x1a\x00\x00\x05\xff"),
+        ("IC-7610", "set_memory_contents", _mem().__dict__, b"\x1a\x00"),
     ],
     ids=["memory_clear", "set_memory_contents"],
 )
 async def test_memory_writes_from_the_http_api_defer_until_quiet_rx(
-    name: str, params: dict[str, Any], wire: bytes
+    model: str, name: str, params: dict[str, Any], wire: bytes
 ) -> None:
     """API to drain while keyed, through the production poller loop: the
     posted request enqueues, the loop's own staging holds it (no wire
@@ -1038,7 +1042,7 @@ async def test_memory_writes_from_the_http_api_defer_until_quiet_rx(
     )
 
     transport = MockTransport()
-    radio = _radio("IC-7610", transport)
+    radio = _radio(model, transport)
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
     # Keep the loop off the radio's poll surfaces: this test's wire
@@ -1273,3 +1277,640 @@ async def test_http_memory_write_refuses_invalid_dtcs_fields(
     assert match in body["message"]
     assert web.command_queue.pending_count == 0
     assert transport.sent_packets == []
+
+
+# ---------------------------------------------------------------------------
+# MOR-6205: the grouped recall and the ok-after-drain write path
+# ---------------------------------------------------------------------------
+
+
+class TestGroupedRecallAndConfirmedWrite:
+    """The Memory window's write path through the dispatch arm.
+
+    Store is ``memory_write`` (Clear is ``memory_clear``). Every WebSocket
+    reply answers after the radio drained the command, so the window's
+    read-back cannot race the write. HTTP ingress keeps the enqueue reply.
+    """
+
+    def _handler(self, model: str) -> tuple[Any, Any]:
+        return TestHandlerWriteGate()._handler(model)
+
+    @pytest.mark.asyncio
+    async def test_bare_grouped_address_still_recalls(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # No explicit recall: the pinned recall meaning is unchanged.
+        handler, queue = self._handler("IC-705")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5, "group": 7}, source="http"
+        )
+        assert result == {"group": 7, "channel": 5}
+        assert queue.drain() == [SetMemoryMode(5, 7)]
+
+    @pytest.mark.asyncio
+    async def test_select_without_a_memory_section_is_refused(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # IC-905 declares no [memory] section: the channel-only form stays
+        # open, but a grouped address has no bounds to check against.
+        handler, queue = self._handler("IC-905")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5}, source="http"
+        )
+        assert result == {"channel": 5}
+        assert queue.drain() == [SetMemoryMode(5)]
+        with pytest.raises(ValueError, match="no groups"):
+            await handler._enqueue_command(
+                "set_memory_mode",
+                {"channel": 5, "group": 0},
+                source="http",
+            )
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_select_holds_the_profile_bounds(self) -> None:
+        handler, queue = self._handler("IC-7610")
+        with pytest.raises(ValueError, match="group must be 0-0, got 1"):
+            await handler._enqueue_command(
+                "set_memory_mode",
+                {"channel": 5, "group": 1},
+                source="http",
+            )
+        assert queue.drain() == []
+
+    async def _drain_one(self, queue: Any) -> Any:
+        for _ in range(1_000):
+            entry = queue.take_entry()
+            if entry is not None:
+                return entry
+            await asyncio.sleep(0)
+        raise AssertionError("the command never reached the queue")
+
+    @pytest.mark.asyncio
+    async def test_bare_channel_only_select_still_only_enqueues(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # ``{channel}`` alone is the old window's verb: it only enqueues,
+        # with no future to wait on.
+        handler, queue = self._handler("IC-7610")
+        assert await handler._enqueue_command("set_memory_mode", {"channel": 5}) == {
+            "channel": 5
+        }
+        entry = await self._drain_one(queue)
+        assert entry.command == SetMemoryMode(5)
+        assert entry.future is None
+
+    @pytest.mark.asyncio
+    async def test_websocket_write_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(handler._enqueue_command("memory_write", {}))
+        try:
+            entry = await self._drain_one(queue)
+            assert isinstance(entry.command, MemoryWrite)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_write_failure_reaches_the_client(self) -> None:
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(handler._enqueue_command("memory_write", {}))
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.future is not None
+            entry.future.set_exception(CommandError("the radio refused the write"))
+            with pytest.raises(CommandError, match="refused the write"):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_clear_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import MemoryClear
+
+        handler, queue = self._handler("IC-705")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_clear", {"channel": 5, "group": 0})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryClear(5, 0)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_http_write_keeps_the_enqueue_reply(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-7610")
+        assert await handler._enqueue_command("memory_write", {}, source="http") == {}
+        assert queue.drain() == [MemoryWrite()]
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_names_its_slot_and_answers_after_drain(
+        self,
+    ) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-705")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5, "group": 7})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryWrite(5, 7)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_failure_reaches_the_client(self) -> None:
+        handler, queue = self._handler("IC-705")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5, "group": 7})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.future is not None
+            entry.future.set_exception(CommandError("the radio refused the write"))
+            with pytest.raises(CommandError, match="refused the write"):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_needs_a_channel_with_a_group(self) -> None:
+        handler, queue = self._handler("IC-705")
+        with pytest.raises(ValueError, match="channel is required"):
+            await handler._enqueue_command("memory_write", {"group": 7})
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_needs_a_group_on_a_grouped_radio(self) -> None:
+        handler, queue = self._handler("IC-705")
+        with pytest.raises(ValueError, match="group/band is required"):
+            await handler._enqueue_command("memory_write", {"channel": 5})
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_pins_group_zero_on_a_channel_radio(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryWrite(5, 0)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_store_without_a_memory_section(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        # IC-905 declares no [memory] section: the channel-only slot write
+        # stays open, but a named group has no bounds to check against.
+        handler, queue = self._handler("IC-905")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_write", {"channel": 5})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryWrite(5, None)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+        with pytest.raises(ValueError, match="no groups"):
+            await handler._enqueue_command("memory_write", {"channel": 5, "group": 0})
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_http_store_names_its_slot_and_enqueues(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-705")
+        assert await handler._enqueue_command(
+            "memory_write", {"channel": 5, "group": 7}, source="http"
+        ) == {"channel": 5}
+        assert queue.drain() == [MemoryWrite(5, 7)]
+
+    @pytest.mark.asyncio
+    async def test_ptt_off_is_answered_while_a_store_waits_for_the_radio(
+        self,
+    ) -> None:
+        """The receive loop keeps reading behind a draining Store (MOR-6205).
+
+        A ``memory_write`` waits on the radio for its ACK; a ``ptt_off``
+        arriving on the same socket in the meantime is dispatched and
+        answered at once instead of queuing behind the write.
+        """
+        handler, queue = self._handler("IC-7610")
+        store = {"id": "store", "name": "memory_write", "params": {"channel": 5}}
+        unkey = {"id": "unkey", "name": "ptt_off", "params": {}}
+        try:
+            await asyncio.wait_for(handler._handle_command(store), timeout=2)
+            handler._ws.send_text.assert_not_awaited()
+            entry = queue.take_entry()
+            assert entry is not None
+            assert entry.future is not None
+            assert not entry.future.done()
+
+            await asyncio.wait_for(handler._handle_command(unkey), timeout=2)
+            assert handler._ws.send_text.await_count == 1
+            reply = json.loads(handler._ws.send_text.await_args_list[-1].args[0])
+            assert reply["id"] == "unkey"
+
+            entry.future.set_result(None)
+            await asyncio.gather(*tuple(handler._recall_response_tasks))
+            assert handler._ws.send_text.await_count == 2
+            reply = json.loads(handler._ws.send_text.await_args_list[-1].args[0])
+            assert reply == {
+                "type": "response",
+                "id": "store",
+                "ok": True,
+                "result": {"channel": 5},
+            }
+        finally:
+            tasks = tuple(handler._recall_response_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class _StoreAckTransport(MockTransport):
+    """ACK/NAK the Store select (08) and write (09) frames, in order.
+
+    ``replies`` names the answer per select/write frame (``0xFB``/``0xFA``
+    frames past the list are ACKed. Silence is covered by stubbing
+    ``_send_civ_raw`` instead, so no wall-clock timeout is awaited.
+    """
+
+    def __init__(self, replies: Sequence[int] = ()) -> None:
+        super().__init__()
+        self._replies = list(replies)
+
+    async def send_tracked(self, data: bytes) -> None:
+        await super().send_tracked(data)
+        civ = data[CIV_HEADER_SIZE:]
+        if civ[4] in (0x08, 0x09):
+            code = self._replies.pop(0) if self._replies else 0xFB
+            self.queue_response(
+                wrap_civ_in_udp(build_civ_frame(CONTROLLER_ADDR, civ[2], code))
+            )
+
+
+def _store_radio(
+    model: str,
+    transport: MockTransport,
+    clock: VirtualClock,
+    freq_hz: int = 0,
+) -> IcomRadio:
+    """The layouts module's simulator double with a seeded MAIN frequency.
+
+    ``_sim_radio`` stamps the double from the virtual clock (no wall clock
+    is read — the realtime guard); the Store's band guard reads the MAIN
+    frequency back from that same state.
+    """
+    from test_memory_write_layouts import _sim_radio
+
+    radio = _sim_radio(model, transport, clock)
+    if freq_hz:
+        radio._radio_state.receiver("MAIN").freq = freq_hz
+    return radio
+
+
+def _store_clock(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    from test_memory_write_layouts import _scope_clock
+
+    _scope_clock(monkeypatch, clock)
+
+
+_STORE_DRIVE_STEP_S = 0.005
+_STORE_DRIVE_LIMIT_S = 5.0
+
+
+async def _drive_store(
+    task: asyncio.Task[Any], clock: VirtualClock, description: str
+) -> Any:
+    """Drive the virtual clock until a Store task settles (MOR-6205).
+
+    A Store sends one acknowledged frame after another with the CI-V
+    minimum interval between them, and that gap waits on the loop's
+    timers: a directly awaited Store stalls on a clock nobody moves. Run
+    the Store as a task and elapse the clock in small steps until it is
+    done (the in-process transports answer at once, so a healthy Store
+    settles in a step or two). A Store that never settles fails here
+    instead of hanging the run to the wall-clock limit. The task's own
+    result -- or its own error -- propagates to the caller unchanged.
+    """
+    try:
+        deadline = clock.now + _STORE_DRIVE_LIMIT_S
+        while not task.done() and clock.now < deadline:
+            await clock.elapse(_STORE_DRIVE_STEP_S)
+        assert task.done(), (
+            f"{description} did not finish in "
+            f"{_STORE_DRIVE_LIMIT_S:.0f}s of virtual time"
+        )
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+class TestStoreSelectAndWrite:
+    """The backend Store: one locked select+write, every frame ACKed.
+
+    With a channel the backend selects the slot first — the group frame
+    (``08 A0``) where the addressing has one, the channel frame
+    (``08`` + channel, never the bare ``08``) — then the write (``09``),
+    under the same memory-slot lock. A NAK or a silent frame answers an
+    error and no later frame is sent.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_group_channel_store_selects_group_then_channel_then_writes(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-705", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 7))
+        try:
+            await _drive_store(task, virtual_clock, "the group/channel Store")
+        finally:
+            radio._connected = False
+        sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
+        assert len(sent) == 3
+        assert sent[0][4:6] == b"\x08\xa0"  # the memory group
+        assert sent[1][4] == 0x08 and len(sent[1]) > 5  # the channel, not bare 08
+        assert sent[2][4] == 0x09  # the write
+        assert all(frame[-1:] == b"\xfd" for frame in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_channel_radio_store_selects_channel_then_writes(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-7610", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 0))
+        try:
+            await _drive_store(task, virtual_clock, "the channel Store")
+        finally:
+            radio._connected = False
+        sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
+        assert [frame[4] for frame in sent] == [0x08, 0x09]
+        assert all(len(frame) > 5 for frame in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize(
+        ("group", "freq_hz"), [(2, 446_000_000), (3, 1_296_000_000)]
+    )
+    async def test_matching_band_store_selects_channel_then_writes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+        group: int,
+        freq_hz: int,
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, freq_hz)
+        task = asyncio.create_task(radio.memory_write(7, group))
+        try:
+            await _drive_store(task, virtual_clock, "the matching-band Store")
+        finally:
+            radio._connected = False
+        sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
+        assert [frame[4] for frame in sent] == [0x08, 0x09]
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_select_nak_sends_no_later_frame(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        from rigplane.core.exceptions import CommandRejectedError
+
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport(replies=[0xFA])
+        radio = _store_radio("IC-705", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(5, 7))
+        try:
+            with pytest.raises(CommandRejectedError):
+                await _drive_store(task, virtual_clock, "the NAKed Store")
+        finally:
+            radio._connected = False
+        assert len(transport.sent_packets) == 1
+        assert transport.sent_packets[0][CIV_HEADER_SIZE:][4:6] == b"\x08\xa0"
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize(
+        "ack_count", [1, 2], ids=["channel-silent", "write-silent"]
+    )
+    async def test_silent_write_sends_no_later_frame(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+        ack_count: int,
+    ) -> None:
+        from rigplane.core.types import CivFrame
+
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-705", transport, virtual_clock)
+        ack = CivFrame(0xE0, 0xA4, 0xFB, None, b"", 0)
+        send = AsyncMock(side_effect=[ack] * ack_count + [None])
+        radio._send_civ_raw = send
+        task = asyncio.create_task(radio.memory_write(5, 7))
+        try:
+            with pytest.raises(CommandError, match="No response for memory write"):
+                await _drive_store(task, virtual_clock, "the silent Store")
+        finally:
+            radio._connected = False
+        sent = [call.args[0][4:-1] for call in send.await_args_list]
+        expected = [b"\x08\xa0\x00\x07", b"\x08\x00\x05", b"\x09"]
+        assert sent == expected[: ack_count + 1]
+
+
+class TestBandChannelGuard:
+    """A Store naming the wrong band never reaches the wire (MOR-6205).
+
+    IC-9700-type radios (``band_channel`` addressing) have no CI-V band
+    select: the write lands in the band the radio is on. The band comes
+    from the profile's ``[memory] frequency_ranges`` — never from a model
+    name — and an unknown current frequency refuses too.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("group", [1, 4], ids=["different-band", "out-of-range"])
+    async def test_store_in_a_foreign_band_is_refused_before_any_frame(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock, group: int
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        task = asyncio.create_task(radio.memory_write(7, group))
+        try:
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
+                await _drive_store(task, virtual_clock, "the foreign-band Store")
+        finally:
+            radio._connected = False
+        assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_store_refuses_if_band_changes_while_waiting_for_slot_lock(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        try:
+            async with radio._memory_select_lock:
+                task = asyncio.create_task(radio.memory_write(7, 2))
+                await virtual_clock.elapse(0)
+                radio._radio_state.receiver("MAIN").freq = 145_000_000
+            with pytest.raises(ValueError, match="frequency 145000000 Hz is in band 1"):
+                await _drive_store(task, virtual_clock, "the queued Store")
+        finally:
+            radio._connected = False
+        assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_store_with_an_unknown_frequency_is_refused_before_any_frame(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock)
+        task = asyncio.create_task(radio.memory_write(7, 2))
+        try:
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
+                await _drive_store(task, virtual_clock, "the unknown-frequency Store")
+        finally:
+            radio._connected = False
+        assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_store_outside_every_range_is_refused_before_any_frame(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 100_000_000)
+        task = asyncio.create_task(radio.memory_write(7, 1))
+        try:
+            with pytest.raises(ValueError, match="switch the radio to that band first"):
+                await _drive_store(task, virtual_clock, "the out-of-range Store")
+        finally:
+            radio._connected = False
+        assert transport.sent_packets == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_store_reads_the_active_receiver_not_main(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        """The band guard reads the ACTIVE receiver (MOR-6205).
+
+        MAIN sits on band 2 (446 MHz) while the active SUB sits on band 1
+        (145 MHz): storing into band 1 must succeed. Reading MAIN instead
+        would refuse it as a foreign band.
+        """
+        _store_clock(monkeypatch, virtual_clock)
+        transport = _StoreAckTransport()
+        radio = _store_radio("IC-9700", transport, virtual_clock, 446_000_000)
+        radio._radio_state.receiver("SUB").freq = 145_000_000
+        radio._radio_state.active = "SUB"
+        task = asyncio.create_task(radio.memory_write(7, 1))
+        try:
+            await _drive_store(task, virtual_clock, "the active-receiver Store")
+        finally:
+            radio._connected = False
+        sent = [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets]
+        assert [frame[4] for frame in sent] == [0x08, 0x09]
+
+
+# ---------------------------------------------------------------------------
+# Capability tags: the window's Store/Clear buttons follow these (MOR-6205)
+# ---------------------------------------------------------------------------
+
+
+class TestWriteTagMatrix:
+    """``projected_memory_write_tags`` per radio (MOR-6205).
+
+    The new Memory window offers Store exactly where the old window writes
+    (``set_memory_mode`` + ``memory_write``) and Clear where the profile
+    additionally passes the write-layout gate with the documented
+    ``"1a00_ff"`` clear form — derived from what the radio admits, never
+    from the model name. The FTX-1 (no channel write at all) and the
+    layout-less Xiegu pair publish nothing; the IC-905 (write, no clear)
+    and the IC-7610 (legacy ``"0b_channel"`` clear, MOR-2055) publish
+    ``memory_write`` only.
+    """
+
+    def _tags(self, model: str) -> frozenset[str]:
+        from rigplane.web.runtime_helpers import projected_memory_write_tags
+
+        if model == "FTX-1":
+            from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+
+            radio = YaesuCatRadio("/dev/null", profile="ftx1")
+        else:
+            # Clock-free like ``_radio`` but without its ``time.monotonic``
+            # stamp (the realtime guard): the tags never touch the
+            # transport, so no liveness stamp is needed.
+            radio = IcomRadio("192.168.1.100", timeout=2.0, model=model)
+            radio._civ_transport = radio._ctrl_transport = MockTransport()
+            radio._connected = True
+            radio._civ_stream_ready = True
+            radio._last_civ_data_received = 0.0
+        try:
+            return projected_memory_write_tags(radio)
+        finally:
+            radio._connected = False
+
+    @pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-9700"])
+    def test_store_and_clear_radios_publish_both_tags(self, model: str) -> None:
+        assert self._tags(model) == frozenset({"memory_write", "memory_clear"})
+
+    def test_ic905_publishes_store_only(self) -> None:
+        assert self._tags("IC-905") == frozenset({"memory_write"})
+
+    def test_legacy_clear_form_publishes_store_only(self) -> None:
+        assert self._tags("IC-7610") == frozenset({"memory_write"})
+
+    @pytest.mark.parametrize("model", ["FTX-1", "X6100", "X6200"])
+    def test_radios_without_the_write_publish_no_tag(self, model: str) -> None:
+        assert self._tags(model) == frozenset()

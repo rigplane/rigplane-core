@@ -42,6 +42,7 @@ import { ManagedTxController } from '$lib/runtime/tx-controller/managed-controll
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { validateManagedTransmitDocument } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
+import { setRadioReady } from '$lib/stores/connection.svelte';
 
 const documentFor = (lastError: string | null, observedPtt: 'off' | 'unknown') =>
   validateManagedTransmitDocument({
@@ -62,6 +63,7 @@ const STATES = [
 
 let target: HTMLDivElement;
 beforeEach(() => {
+  setRadioReady(true);
   target = document.createElement('div');
   document.body.appendChild(target);
   h.notify.mockReset();

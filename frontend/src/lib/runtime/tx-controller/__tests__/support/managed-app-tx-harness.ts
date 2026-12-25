@@ -91,7 +91,10 @@ export class ManagedAppTxHarness {
     this.controller = Object.freeze({
       snapshot: () => this.state,
       subscribe: (listener) => this.subscribe(listener),
-      pttOn: () => this.record('ws', 'ptt_on'),
+      pttOn: () => {
+        this.record('ws', 'ptt_on');
+        return true;
+      },
       pttOff: () => this.record('ws', 'ptt_off'),
       transmitOn: () => this.record('http', 'transmit_on'),
       forceOff: () => this.record('http', 'force_off'),

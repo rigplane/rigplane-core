@@ -1,7 +1,7 @@
 import { ESLint } from 'eslint';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { resolveModuleForPath } from '../../scripts/control-feedback-ownership-eslint-plugin.mjs';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
@@ -25,9 +25,10 @@ async function messages(code: string, filePath: string): Promise<readonly string
 
 // Warm the shared flat-config/plugin graph once outside the measured cases so
 // the first scheduled unit does not pay config load plus parsing (MOR-5276).
-beforeAll(async () => {
-  await messages(`import type { ServerState } from '$lib/types/state';`, FILES[0]);
-});
+// The load is setup, not the thing under test, so it runs at module scope like
+// an import: a hook would put a time limit on it, and on a starved CI runner the
+// load alone passed that limit (MOR-5297).
+await messages(`import type { ServerState } from '$lib/types/state';`, FILES[0]);
 
 const FORBIDDEN = [
   [`import value from '$lib/runtime/tx-controller/managed-controller';`, 'static import'],

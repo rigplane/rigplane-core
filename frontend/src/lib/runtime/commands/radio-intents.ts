@@ -8,8 +8,17 @@ type FieldSpec = FieldKind | `${FieldKind}?`;
 type IntentSpec = { names: readonly string[]; params: Readonly<Record<string, FieldSpec>> };
 
 const intentSpecs = [
-  { names: ['cw_auto_tune', 'memory_write', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
-  { names: ['memory_clear', 'memory_to_vfo'], params: { channel: 'integer' } },
+  { names: ['cw_auto_tune', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
+  // MOR-6205: a grouped radio clears the group AND the channel the window
+  // chose (the server refuses a group-less clear there); a channel-listed
+  // radio keeps the bare channel.
+  { names: ['memory_clear'], params: { channel: 'integer', group: 'integer?' } },
+  // MOR-6205: Store is ONE addressed write now — `{channel}` on a radio
+  // without groups, `{channel, group}` on a grouped one. The channel stays
+  // optional only for the old window's bare write; the new window always
+  // names the slot.
+  { names: ['memory_write'], params: { channel: 'integer?', group: 'integer?' } },
+  { names: ['memory_to_vfo'], params: { channel: 'integer' } },
   { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', recall: 'boolean?', source: 'tuning-source?' } },
   { names: [
     'set_antenna_1', 'set_antenna_2', 'set_compressor', 'set_dial_lock', 'set_dual_watch',
@@ -43,7 +52,7 @@ const intentSpecs = [
   { names: ['set_key_speed', 'set_scope_speed'], params: { speed: 'integer' } },
   { names: ['scan_start'], params: { type: 'integer' } },
   { names: ['set_attenuator'], params: { db: 'integer', receiver: 'receiver' } },
-  { names: ['set_band'], params: { band: 'integer' } },
+  { names: ['set_band'], params: { band: 'integer', receiver: 'receiver?' } },
   { names: ['set_dash_ratio'], params: { value: 'integer' } },
   { names: ['set_filter'], params: { filter: 'integer', receiver: 'receiver?' } },
   { names: ['set_filter_shape'], params: { shape: 'integer', receiver: 'receiver' } },
@@ -132,7 +141,7 @@ onCommandDelivery((event) => {
   else if (event.kind === 'ack') acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch);
   else if (event.kind === 'response-ok') {
     acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.admittedLevel, event.admittedWidth);
-  } else failCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.error);
+  } else failCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.error, event.errorCode);
 });
 if (Object.prototype.hasOwnProperty.call(controlTransport, 'onCommandLifecycleDelivery')) {
   controlTransport.onCommandLifecycleDelivery((event) => applyCommandLifecycleProjection(event, getControlSession().epoch));

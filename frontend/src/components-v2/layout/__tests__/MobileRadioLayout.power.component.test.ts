@@ -200,7 +200,10 @@ describe('MOR-4920 mobile RX audio restoration status', () => {
       expect(status()?.querySelector('button')?.textContent).toBe(retry);
       expect(status()?.getAttribute('role')).toBe('status');
       expect(phone.querySelectorAll('[data-testid="rx-audio-restore-failed"]')).toHaveLength(1);
-      expect(status()?.closest('.m-content, .m-sheet, .m-ls-overlay')).toBeNull();
+      // MOR-6056: in landscape the line lives in the .m-ls-overlay column
+      // directly under the bar row — never inside the bar row itself, the
+      // scrolling content or a sheet.
+      expect(status()?.closest('.m-content, .m-sheet, .m-ls-bar')).toBeNull();
 
       setViewport(!landscape);
       window.dispatchEvent(new Event('resize'));
@@ -239,7 +242,7 @@ describe('MOR-4920 mobile RX audio restoration status', () => {
       respond!({ type: 'response', id: send.mock.calls[0][2]!, ok: true, result: { accepted: false, reason: 'not_applicable' } });
       await tick();
       expect(retry.disabled).toBe(false);
-      expect(phone.textContent).toContain('Audio retry is not available in the current state.');
+      expect(phone.textContent).toContain('Retry is not available right now.');
       expect(remove).toHaveBeenCalledTimes(1);
       retry.click(); flushSync();
       expect(retry.disabled).toBe(true);
@@ -259,7 +262,7 @@ describe('MOR-4920 mobile RX audio restoration status', () => {
       };
       await tick();
       expect(phone.querySelector<HTMLButtonElement>('[data-testid="rx-audio-restore-failed"] button')?.disabled).toBe(false);
-      expect(phone.textContent).not.toContain('Audio retry is not supported.');
+      expect(phone.textContent).not.toContain('Retry is not supported.');
     });
   });
 });

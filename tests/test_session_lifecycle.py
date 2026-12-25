@@ -1423,3 +1423,292 @@ async def test_data_port_timeout_removes_token_before_control_close(
     assert host._conn_state is RadioConnectionState.DISCONNECTED
     assert not host._civ_stream_ready
     assert not host._civ_recovering
+
+
+# ---------------------------------------------------------------------------
+# MOR-6378 — automatic reconnect busy: paced, uncapped, signalled;
+# a user Connect keeps the base immediate retries
+# ---------------------------------------------------------------------------
+
+
+def _mor6378_lifecycle(
+    clock: _VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_recovery_attempts: int = 1,
+) -> tuple[CoreRadioSessionLifecycle, FakeMechanism, list[LifecycleEvent]]:
+    """Lifecycle with production later-connect wiring on a virtual clock.
+
+    User-Connect cooldowns are zero like production CoreRadio; the
+    recovery backoff is 45 s so a busy retry proves it replaces the
+    backoff rather than adding to it. The start-up busy policy is
+    constructed but inert here: every test below connects once first
+    (or marks the lifecycle used), and the later-connect rules own the
+    busy after that.
+    """
+    monkeypatch.setattr(
+        "rigplane.runtime.session_lifecycle.time.monotonic", clock.monotonic
+    )
+    monkeypatch.setattr("rigplane.runtime.session_lifecycle.asyncio.sleep", clock.sleep)
+    mech = FakeMechanism()
+    lc = CoreRadioSessionLifecycle(
+        mech,
+        not_ready_cooldown_s=0.0,
+        reject_cooldown_s=0.0,
+        max_connect_attempts=4,
+        max_recovery_attempts=max_recovery_attempts,
+        recovery_backoff_s=(45.0, 45.0, 45.0),
+        first_connect_busy_cooldown_s=30.0,
+        first_connect_busy_budget_s=600.0,
+        first_connect_busy_live_holder_after_s=90.0,
+    )
+    events: list[LifecycleEvent] = []
+    lc.add_event_listener(events.append)
+    return lc, mech, events
+
+
+async def test_reconnect_task_busy_refusals_paced_and_uncapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Busy refusals on the reconnect task wait 30 s and never hit the cap.
+
+    Six busy passes cross the four-attempt cap without counting against
+    it: every refused login is released, the fresh login lands exactly
+    one busy cooldown later, and the hold signal is up from the first
+    wait until the grant clears it.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch)
+    lc._connected_once = True
+    lc._reconnect_loop_caller = True
+    try:
+        for _ in range(6):
+            mech.queue_busy_reject()
+        mech.queue_ok()
+        seen: list[tuple[float, bool]] = []
+        original_attempt = mech.connect_attempt
+
+        async def _probing_attempt() -> AttemptResult:
+            seen.append((clock.now, lc.startup_busy_hold_event.is_set()))
+            return await original_attempt()
+
+        mech.connect_attempt = _probing_attempt  # type: ignore[method-assign]
+        await lc.connect()
+    finally:
+        lc._reconnect_loop_caller = False
+
+    assert lc.state is LifecycleState.CONNECTED
+    assert mech.connect_calls == 7
+    # Every refused login was released before the wait.
+    assert mech.release_calls == 6
+    times = [at for at, _hold in seen]
+    gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+    assert gaps == [30.0] * 6
+    assert [hold for _at, hold in seen] == [False] + [True] * 6
+    assert lc.startup_busy_hold_event.is_set() is False
+    assert lc.startup_busy_hold_retry_in_seconds is None
+
+
+async def test_disconnect_cancels_reconnect_task_busy_wait_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """disconnect() cancels the reconnect task's busy wait immediately.
+
+    The wait is parked on a sleep that never returns; disconnect() must
+    cancel it without waiting the 30 s cooldown out, ending DISCONNECTED
+    with the hold signal cleared and the refused login long released.
+    """
+    monkeypatch.setattr(
+        "rigplane.runtime.session_lifecycle.time.monotonic", _VirtualClock().monotonic
+    )
+    parked = asyncio.Event()
+
+    async def _parking_sleep(_delay: float) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "rigplane.runtime.session_lifecycle.asyncio.sleep", _parking_sleep
+    )
+    mech = FakeMechanism()
+    lc = CoreRadioSessionLifecycle(
+        mech,
+        not_ready_cooldown_s=0.0,
+        reject_cooldown_s=0.0,
+        max_connect_attempts=4,
+    )
+    lc._connected_once = True
+    lc._reconnect_loop_caller = True
+    mech.queue_busy_reject()
+    connect_task = asyncio.ensure_future(lc.connect())
+    await asyncio.wait_for(parked.wait(), timeout=10.0)
+    assert lc.state is LifecycleState.COOLDOWN
+    assert lc.startup_busy_hold_event.is_set() is True
+    assert mech.release_calls == 1
+
+    await asyncio.wait_for(lc.disconnect(), timeout=10.0)
+
+    assert lc.state is LifecycleState.DISCONNECTED
+    assert lc.startup_busy_hold_event.is_set() is False
+    assert connect_task.done()
+
+
+async def test_user_later_connect_busy_retries_immediately_then_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user Connect on a busy radio answers as at c15c4b6afd: at once.
+
+    Four busy refusals on a later connect retry back to back — the
+    refused logins are released, but no cooldown wait and no hold
+    signal — and the fourth raises "never became ready". The 30 s
+    release-and-fresh-login path is automatic-reconnect-only.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch)
+    lc._connected_once = True
+    for _ in range(4):
+        mech.queue_busy_reject()
+    before = clock.now
+    with pytest.raises(ConnectionError, match="never became ready after 4"):
+        await lc.connect()
+
+    assert clock.now == before
+    assert mech.connect_calls == 4
+    assert mech.release_calls == 4
+    assert lc.startup_busy_hold_event.is_set() is False
+    assert lc.startup_busy_hold_retry_in_seconds is None
+    assert lc.state is LifecycleState.DISCONNECTED
+
+
+async def test_recovery_busy_refusals_wait_the_busy_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Busy refusals on the soft full-connect route are paced by 30 s.
+
+    Each refused login was already released inside the soft route, so
+    the recovery loop waits the busy cooldown with the hold signal
+    raised — the wait REPLACES the 45 s recovery backoff — and the
+    fresh login lands a cooldown after the refused one. The grant
+    clears the signal.
+    """
+    from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
+
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    busy_left = [2]
+    seen: list[tuple[float, bool]] = []
+
+    async def _flaky_soft_reconnect() -> None:
+        seen.append((clock.now, lc.startup_busy_hold_event.is_set()))
+        if busy_left[0] > 0:
+            busy_left[0] -= 1
+            raise _RecoveryBusyReject(
+                "Radio rejected session allocation during recovery (error=0xFFFFFFFF)."
+            )
+
+    mech.soft_reconnect_once = _flaky_soft_reconnect  # type: ignore[method-assign]
+    await lc.soft_reconnect()
+
+    assert lc.state is LifecycleState.CONNECTED
+    (first_at, first_hold), (second_at, second_hold), (third_at, third_hold) = seen
+    assert (first_hold, second_hold, third_hold) == (False, True, True)
+    assert second_at - first_at == pytest.approx(30.0)
+    assert third_at - second_at == pytest.approx(30.0)
+    assert lc.startup_busy_hold_event.is_set() is False
+    assert lc.startup_busy_hold_retry_in_seconds is None
+
+
+async def test_recovery_busy_wait_is_cut_for_a_release_owed_at_quit() -> None:
+    """MOR-6465: the quit drain does not wait out a busy refusal's cooldown."""
+    from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
+
+    mech = FakeMechanism()
+    lc = CoreRadioSessionLifecycle(mech, max_recovery_attempts=2)
+    logins = 0
+
+    async def _busy_once() -> None:
+        nonlocal logins
+        logins += 1
+        if logins == 1:
+            raise _RecoveryBusyReject("busy")
+
+    mech.soft_reconnect_once = _busy_once  # type: ignore[method-assign]
+    recovery = asyncio.ensure_future(lc.soft_reconnect())
+    await asyncio.wait_for(lc.startup_busy_hold_event.wait(), timeout=10.0)
+
+    lc.reconnect_pause.cut()  # what ``reopen_release_link`` does
+    await asyncio.wait_for(recovery, timeout=10.0)
+
+    assert logins == 2
+    assert lc.state is LifecycleState.CONNECTED
+
+
+async def _parked_busy_wait(
+    lc: CoreRadioSessionLifecycle, monkeypatch: pytest.MonkeyPatch
+) -> asyncio.Event:
+    """Hold the lifecycle in its busy wait until the caller cancels it."""
+    parked = asyncio.Event()
+
+    async def _park(_cooldown: float) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(lc, "_busy_cooldown_wait", _park)
+    return parked
+
+
+async def test_connect_during_recovery_busy_wait_sends_no_second_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Power-on or Retry during the data-path wait must not start a second loop."""
+    from rigplane.radio import IcomRadio
+    from rigplane.runtime.session_lifecycle import _RecoveryBusyReject
+
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
+    lc, mech, _events = _mor6378_lifecycle(
+        _VirtualClock(), monkeypatch, max_recovery_attempts=3
+    )
+    radio._session_lifecycle = lc
+    parked = await _parked_busy_wait(lc, monkeypatch)
+
+    async def _busy_soft_reconnect() -> None:
+        raise _RecoveryBusyReject("busy")
+
+    mech.soft_reconnect_once = _busy_soft_reconnect  # type: ignore[method-assign]
+    recovery = asyncio.ensure_future(lc.soft_reconnect())
+    await asyncio.wait_for(parked.wait(), timeout=10.0)
+
+    with pytest.raises(ConnectionError, match="already managing radio recovery"):
+        await asyncio.wait_for(radio.connect(), timeout=10.0)
+    assert mech.connect_calls == 0
+
+    recovery.cancel()
+    await asyncio.wait({recovery})
+
+
+async def test_second_connect_during_reconnect_task_wait_sends_no_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Power-on during the reconnect task's wait answers at once, no login."""
+    from rigplane.radio import IcomRadio
+
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
+    lc, mech, _events = _mor6378_lifecycle(_VirtualClock(), monkeypatch)
+    radio._session_lifecycle = lc
+    lc._connected_once = True
+    parked = await _parked_busy_wait(lc, monkeypatch)
+    mech.queue_busy_reject()
+
+    async def _automatic() -> None:
+        radio._reconnect_task = asyncio.current_task()
+        await radio.connect()
+
+    first = asyncio.ensure_future(_automatic())
+    await asyncio.wait_for(parked.wait(), timeout=10.0)
+    with pytest.raises(ConnectionError, match="already managing radio recovery"):
+        await asyncio.wait_for(radio.connect(), timeout=10.0)
+    assert mech.connect_calls == 1
+    assert lc._reconnect_loop_caller is True
+
+    first.cancel()
+    await asyncio.wait({first})

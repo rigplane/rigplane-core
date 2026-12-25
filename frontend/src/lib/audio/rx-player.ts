@@ -20,6 +20,7 @@ import {
   SAMPLE_RATE,
   parseRxHeader,
 } from './constants';
+import { isWebKitGtkEngine } from './audio-engine';
 
 export type RxAudioFocus = 'main' | 'sub' | 'both';
 
@@ -74,6 +75,20 @@ const BACKGROUND_CEILING_SEC = 4.0;
 const STALL_MIN_SEC = 0.25;
 const STALL_MAX_SEC = 2.0;
 const STALL_CEILING_MARGIN_SEC = 0.25;
+
+// WebKitGTK context renewal (MOR-6243). WebKitGTK 2.54.4+ paces web-audio
+// chunks by the system clock with sound-card clock correction off; a sound
+// card running faster than the system clock eats the ~36 ms playback margin
+// until every chunk lands too late and is dropped while the AudioContext
+// still reports "running". One suspend()+resume() renewal rebuilds the
+// margin (a gap of up to about 132 ms). Interval derivation: the smallest
+// margin measured after a renewal is 23 ms, the usual is 48 ms; 300 s
+// covers a sound card 75 ppm fast at 23 ms and 160 ppm fast at 48 ms.
+// Only WebKitGTK renews; every other engine behaves byte for byte as before.
+export const WEBKITGTK_RENEWAL_INTERVAL_MS = 300_000;
+// The first renewal runs a few seconds after the first scheduled chunk, so a
+// player that never starts playing is never suspended.
+const WEBKITGTK_FIRST_RENEWAL_MS = 3_000;
 
 // A scheduled buffer source and its slot on the context clock — the pending
 // backlog _trimToForegroundBounds() walks on the hidden→visible transition.
@@ -202,6 +217,12 @@ export class RxPlayer {
   private _scheduledSrcs: ScheduledSource[] = [];
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
+  // WebKitGTK context renewal (MOR-6243): start() sets _renewalEngine for
+  // WebKitGTK on Linux; the chained timer is armed on the first scheduled
+  // chunk (playback actually started) and cleared by stop().
+  private _renewalEngine = false;
+  private _renewalStarted = false;
+  private _renewalTimer: ReturnType<typeof setTimeout> | null = null;
   private _decodedObservation: DecodedObservation | null = null;
   private _decodedObservedAt: number | null = null;
 
@@ -327,11 +348,20 @@ export class RxPlayer {
     this._applyGraphState();
     this.nextPlayTime = 0;
     this._attachResumeListeners();
+    this._renewalEngine = isWebKitGtkEngine(
+      typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    );
     this._resume();
   }
 
   stop(): void {
     this._resumeAttempt++;
+    this._renewalEngine = false;
+    this._renewalStarted = false;
+    if (this._renewalTimer !== null) {
+      clearTimeout(this._renewalTimer);
+      this._renewalTimer = null;
+    }
     this._playback = emptyPlayback();
     this._decodedObservation = null;
     this._decodedObservedAt = null;
@@ -403,6 +433,42 @@ export class RxPlayer {
           ? name : 'UnknownError';
       });
     }
+  }
+
+  /** One WebKitGTK renewal (MOR-6243): suspend()+resume() rebuilds the
+   *  playback margin the system-clock pacing eats. The resume goes through
+   *  _resume() — the same path start()/focus recovery use — so a rejected
+   *  resume lands in the existing resume-failure reporting and a renewal
+   *  never leaves the context suspended. While the context is suspended its
+   *  clock stands still but decoded chunks keep landing on the frozen
+   *  timeline, so every renewal would add its gap to the scheduled queue;
+   *  the backlog trim (the hidden-window path) pulls the queue back to its
+   *  priming target afterwards so renewals do not add up. While the window
+   *  is hidden the background latency is irrelevant and the wide background
+   *  bounds are deliberate (MOR-3965), so the backlog is left alone. The next
+   *  renewal is armed BEFORE the suspend() await: a suspend() that never
+   *  settles must not end the renewal chain (stop() still clears the timer,
+   *  and the ctx check below still aborts this run after stop()). */
+  private async _renewContext(): Promise<void> {
+    const context = this.ctx;
+    if (!context) return;
+    this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
+    if (context.state === 'running') {
+      try { await context.suspend(); } catch { /* resume below either way */ }
+    }
+    if (this.ctx !== context) return;  // stop() ran while suspended
+    this._resume();
+    if (typeof document === 'undefined' || !document.hidden) {
+      this._trimToBounds(this._floorSec);
+    }
+  }
+
+  private _armRenewal(delayMs: number): void {
+    if (this._renewalTimer !== null) clearTimeout(this._renewalTimer);
+    this._renewalTimer = setTimeout(() => {
+      this._renewalTimer = null;
+      void this._renewContext();
+    }, delayMs);
   }
 
   /** Resume-on-regain-focus handler: WKWebView re-suspends an AudioContext
@@ -720,18 +786,29 @@ export class RxPlayer {
     this._scheduledSrcs.push(entry);
     this._playback.scheduledFrames = Math.min(MAX_COUNTER, this._playback.scheduledFrames + 1);
     this.nextPlayTime += buf.duration;
+    if (this._renewalEngine && !this._renewalStarted) {
+      // First scheduled chunk: LIVE audio is actually playing (MOR-6243).
+      this._renewalStarted = true;
+      this._armRenewal(WEBKITGTK_FIRST_RENEWAL_MS);
+    }
   }
 
   /** Stop not-yet-started sources beyond the foreground jitter ceiling and
    *  pull nextPlayTime back to the kept tail (MOR-3965): returning to the
-   *  foreground must not leave seconds of delayed audio queued. Whole
-   *  buffers only — a source that already started keeps playing, so there
-   *  is no click. Trimmed frames count as dropped: they were scheduled and
-   *  are audibly skipped, so the audio_stats uplink must see them. */
+   *  foreground must not leave seconds of delayed audio queued. */
   private _trimToForegroundBounds(): void {
+    this._trimToBounds(this._ceilingSec);
+  }
+
+  /** Stop not-yet-started sources ending beyond `limitSec` past now and
+   *  pull nextPlayTime back to the kept tail. Whole buffers only — a source
+   *  that already started keeps playing, so there is no click. Trimmed
+   *  frames count as dropped: they were scheduled and are audibly skipped,
+   *  so the audio_stats uplink must see them. */
+  private _trimToBounds(limitSec: number): void {
     if (!this.ctx || this._scheduledSrcs.length === 0) return;
     const now = this.ctx.currentTime;
-    const limit = now + this._ceilingSec;
+    const limit = now + limitSec;
     let stopped = 0;
     let tailEnd = 0;
     const kept: ScheduledSource[] = [];

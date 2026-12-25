@@ -47,6 +47,24 @@
     toasts = toasts.filter((t) => t.id !== id);
   }
 
+  /**
+   * MOR-6352: params are a flat string/number record (`MessageParams`), so
+   * a shallow key-by-key compare is the whole equality — no nesting, no
+   * ordering subtlety (`undefined` vs `{}` is a different notice: one
+   * carries params, the other does not).
+   */
+  function sameParams(a?: MessageParams, b?: MessageParams): boolean {
+    if (a === b) return true;
+    if (a === undefined || b === undefined) return false;
+    const keysA = Object.keys(a);
+    return keysA.length === Object.keys(b).length && keysA.every((key) => a[key] === b[key]);
+  }
+
+  /** MOR-6352: whether two shown notices are the same one (level, code, message and params). */
+  function sameNotice(a: ToastItem, b: { level: ToastItem['level']; message: string; code?: string; params?: MessageParams }): boolean {
+    return a.level === b.level && a.message === b.message && a.code === b.code && sameParams(a.params, b.params);
+  }
+
   function addToast(
     level: 'info' | 'warning' | 'error',
     message: string,
@@ -54,7 +72,16 @@
     params?: MessageParams,
   ) {
     const id = makeCommandId();
-    toasts = [...toasts, { id, level, message, code, params }];
+    // MOR-6352: an identical notice (same level, code, message and params)
+    // that is still shown is replaced by the new one at the end of the
+    // stack, not added a second time — notices never cover PTT or UNKEY, so
+    // a repeat must not grow the stack. The new one gets its own id and its
+    // own timer: a replaced warning lives its full time from the repeat, and
+    // the first one's timer dismisses only the removed id (a no-op).
+    const repeat = toasts.findIndex((toast) => sameNotice(toast, { level, message, code, params }));
+    toasts = repeat < 0
+      ? [...toasts, { id, level, message, code, params }]
+      : [...toasts.filter((_, index) => index !== repeat), { id, level, message, code, params }];
     // MOR-1489: error toasts stay on screen until the operator dismisses
     // them (click anywhere on the toast — the existing close affordance).
     // WCAG 2.2.1 (Timing Adjustable) recommends that time-limited messages
@@ -164,7 +191,14 @@
 <style>
   .toast-container {
     position: fixed;
-    top: calc(var(--rp-chrome-top, 0px) + var(--space-4)); /* MOR-3845 */
+    /* MOR-3845, MOR-6352: the base floor is today's chrome offset, but
+       never above the phone header (`--m-header-bottom` exists only while
+       a phone header is mounted — the landscape bar or the portrait header
+       block — so no media query is needed). */
+    top: max(
+      calc(var(--rp-chrome-top, 0px) + var(--space-4)),
+      calc(var(--m-header-bottom, 0px) + 8px)
+    );
     right: var(--space-4);
     z-index: 9999;
     display: flex;
@@ -172,6 +206,24 @@
     gap: var(--space-2);
     max-width: 360px;
     pointer-events: none;
+  }
+
+  /* MOR-6352: only where the right-anchored stack can reach the
+     centred lamp/UNKEY/badge does it start below the lower edge the host
+     publishes as `--rp-global-tx-bottom` (absent when nothing is shown, so
+     the fallback keeps today's position). 800px is where a 360px toast at
+     right 16px starts overlapping the ~52px centred badge. The header
+     floor from the base rule still applies here (this rule overrides
+     `top`), so it takes the larger of all three. Wide screens,
+     the lamp, UNKEY and the badge are untouched; UNKEY keeps its z-index lead. */
+  @media (max-width: 800px) {
+    .toast-container {
+      top: max(
+        calc(var(--rp-chrome-top, 0px) + var(--space-4)),
+        calc(var(--rp-global-tx-bottom, 0px) + 8px),
+        calc(var(--m-header-bottom, 0px) + 8px)
+      );
+    }
   }
 
   .toast {

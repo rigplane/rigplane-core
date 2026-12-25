@@ -31,7 +31,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from decimal import Decimal
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from rigplane.core.exceptions import (
     AuthenticationError,
@@ -55,6 +55,7 @@ from rigplane.core.radio_protocol import (
     SystemControlCapable,
     TransmitStateReadable,
     UsbAudioCapable,
+    attenuator_steps,
 )
 from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource, TxTransition
 from rigplane.core.types import AgcMode
@@ -74,6 +75,9 @@ from rigplane.validation.schema import (
     RmvrOutcome,
     ValidationLevel,
 )
+
+if TYPE_CHECKING:
+    from rigplane.audio.usb_driver import AudioStartFailureReason
 
 __all__ = ["execute_hardware_checks", "DEFAULT_PER_CHECK_TIMEOUT"]
 
@@ -220,6 +224,7 @@ async def execute_hardware_checks(
     prompter: InteractivePrompter | None = None,
     tx_actuate: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    audio_probe_start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> list[LevelResult]:
     """Run a template's checks against an already-connected ``radio``.
@@ -247,6 +252,11 @@ async def execute_hardware_checks(
     it (dry-run/CI, or a non-AudioCapable radio) those probes keep their
     MANUAL_REQUIRED behaviour. ``audio.tx.byte_perfect`` is out of scope here
     and is never run against live hardware (it needs TX loopback).
+
+    *audio_probe_start_failure* (MOR-6423) states that the RX leg never
+    started, with the audio start-failure reason: the two probes then FAIL
+    saying so instead of calling the (empty) window silent. It means nothing
+    without *audio_probe_frames*.
 
     *unpermitted_local_capture* (MOR-5507) qualifies that window: the caller
     states that this process has no OS microphone permission and that the
@@ -285,6 +295,7 @@ async def execute_hardware_checks(
                 prompter=prompter,
                 tx_actuate_confirmed=tx_actuate_confirmed,
                 audio_probe_frames=audio_probe_frames,
+                audio_probe_start_failure=audio_probe_start_failure,
                 unpermitted_local_capture=unpermitted_local_capture,
             )
         except Exception as exc:
@@ -372,6 +383,7 @@ async def _run_one_check(
     prompter: InteractivePrompter | None = None,
     tx_actuate_confirmed: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    audio_probe_start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Execute a single template entry, applying universal pre-gates first."""
@@ -404,6 +416,7 @@ async def _run_one_check(
         return await _run_live_audio_probe(
             entry,
             audio_probe_frames,
+            start_failure=audio_probe_start_failure,
             unpermitted_local_capture=unpermitted_local_capture,
         )
 
@@ -533,6 +546,7 @@ async def _run_live_audio_probe(
     entry: CapabilityDeclarationEntry,
     frames: Sequence[bytes | None],
     *,
+    start_failure: AudioStartFailureReason | None = None,
     unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run a live RX-audio probe against ``frames`` (MOR-668).
@@ -552,10 +566,14 @@ async def _run_live_audio_probe(
 
     if entry.check_id == "audio.rx.rms":
         return await run_rx_rms_check_on_frames(
-            frames, unpermitted_local_capture=unpermitted_local_capture
+            frames,
+            start_failure=start_failure,
+            unpermitted_local_capture=unpermitted_local_capture,
         )
     return await run_scope_presence_check_on_frames(
-        frames, unpermitted_local_capture=unpermitted_local_capture
+        frames,
+        start_failure=start_failure,
+        unpermitted_local_capture=unpermitted_local_capture,
     )
 
 
@@ -2111,9 +2129,8 @@ async def _check_preamp_set(
 
 
 def _attenuator_probe_value(values: tuple[int, ...], *, avoid: int | None) -> int:
-    """An attenuator dB probe value from *values* (a profile's declared
-    ``[attenuator] values`` domain, MOR-2086) that differs from ``avoid``,
-    preferring a non-zero candidate -- never a hardcoded constant. Prefers
+    """An attenuator dB probe value from the declared *values* (MOR-2086)
+    that differs from ``avoid``, preferring a non-zero candidate. Prefers
     non-zero for the same reason ``_agc_probe_value`` does: the meaningful
     RMVR probe is "turn the control on", not "turn it off" -- but with only
     one non-zero value declared and ``avoid`` equal to it, the only
@@ -2151,19 +2168,9 @@ async def _check_attenuator_set(
     the same downgrade shape MOR-499 already fixed once for ``nb.set``/
     ``nr.set`` (see ``tests/validation/test_hardware_ftx1.py``).
 
-    A profile declaring more than one non-zero value (IC-7610's 3..45 dB
-    steps -- the only shipped profile shaped this way, and always
-    Icom/``CoreRadio``-backed, where ``get_attenuator_level`` is real) has
-    no such equivalence, so only that case moves onto
-    ``get_attenuator_level``/``set_attenuator_level``, the same resolution
-    ``runtime/radio.py: CoreRadio.set_attenuator`` itself performs. A
-    profile consulted but declaring no attenuator values at all is refused
-    (SKIP), never a guess. A radio with no RigPlane profile at all
-    (external Hamlib rigctld, e.g. ``RigctldClientRadio``, which never
-    defines ``.profile`` -- the same duck-typed test ``_resolve_level_range``
-    above already uses) keeps the boolean path unconditionally: there is
-    no profile to consult, and non_zero is always empty for it, so it
-    never reaches the level branch below.
+    An empty profile domain yields SKIP. Without a profile, use the radio's
+    published steps. More than one non-zero step requires the level API.
+    Zero or one non-zero step uses the boolean API.
     """
     gate = _write_gate(radio, entry, allow_writes=allow_writes)
     if gate is not None:
@@ -2171,7 +2178,9 @@ async def _check_attenuator_set(
     antenna = cast(AntennaControlCapable, radio)
     profile = getattr(radio, "profile", None)
     values = (
-        tuple(getattr(profile, "att_values", None) or ()) if profile is not None else ()
+        tuple(getattr(profile, "att_values", None) or ())
+        if profile is not None
+        else (attenuator_steps(radio) or ())
     )
     if profile is not None and not values:
         # Data-driven only, same as CoreRadio.set_attenuator (MOR-2086): a

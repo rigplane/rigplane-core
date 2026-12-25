@@ -72,12 +72,13 @@ describe('managed browser TX fault injection', () => {
     expect(h.submit).toHaveBeenCalledExactlyOnceWith('force_off');
   });
 
-  it('audio death cleans local media and submits exactly one ForceOFF', async () => {
+  it('audio death during an own hold cleans local media and sends exactly one ptt_off (MOR-6458)', async () => {
     const tx = controller();
     tx.pttOn();
     await flush();
     h.audioDied();
-    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('force_off'));
+    await vi.waitFor(() => expect(h.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]));
+    expect(h.submit).not.toHaveBeenCalled();
     expect(h.stop).toHaveBeenCalledTimes(1);
   });
 

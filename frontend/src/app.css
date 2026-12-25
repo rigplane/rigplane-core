@@ -86,13 +86,61 @@ body {
  * containing block for its `position: fixed` descendants: filtering
  * `.status-bar` would re-anchor the popovers it hosts to that strip. The
  * phone layout has no status bar; its `.m-radio-link-line` states the same
- * fault and is exempt on the same grounds.
+ * fault and is exempt on the same grounds. In landscape the line lives
+ * inside the `.m-ls-overlay` top column (MOR-6056), so the column is skipped
+ * like the receiver deck and its children are taken instead: the bar veils
+ * with the face — its frequency is stale too — and only the connection-loss
+ * line keeps its colour.
  *
- * The receiver deck is skipped on its own line and its children taken
- * instead: on the two desktop faces the deck is `display: contents`
- * (RadioLayout.svelte's `.desktop-control-face > .receiver-deck`), where a
- * filter would generate no box at all and veil nothing. */
-[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line),
-[data-link-fault] > .receiver-deck > * {
+ * The deck and the column are skipped by the first selector; the second
+ * takes their children with one `:is()`. On the two desktop faces the deck
+ * is `display: contents` (RadioLayout.svelte's
+ * `.desktop-control-face > .receiver-deck`), where a filter would generate
+ * no box at all and veil nothing.
+ *
+ * The phone's portrait body (MOR-6322) is the same trap: it stands inside
+ * `.semantic-surfaces.hosted`, also `display: contents`. The line is deeper
+ * there — in `.m-line-host`, which sits in `.m-content` over a panorama and
+ * beside it without one — and a child cannot undo an ancestor's filter. So
+ * the third selector descends through those three wrappers and filters what
+ * stands in them, never a wrapper and never the line. The page background
+ * those wrappers let through is the root's own, and the root cannot be
+ * filtered either: the last selector takes a copy of it (see below). */
+[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line, .m-ls-overlay, .semantic-surfaces.hosted),
+[data-link-fault] > :is(.receiver-deck, .m-ls-overlay) > *:not(.m-radio-link-line),
+.m-layout[data-link-fault] :is(.semantic-surfaces.hosted, .m-content, .m-line-host) > *:not(.m-content, .m-line-host, .m-radio-link-line),
+.m-layout[data-link-fault]::before {
   filter: saturate(0.08) contrast(0.5) brightness(0.62);
+}
+
+/* MOR-6322: the portrait page background, veiled. The copy stands behind the
+ * whole face and exists only during a fault. No negative z-index: that would
+ * need a stacking context on the root, which would trap the dialogs' z-index
+ * in it. So it paints at level 0, under every veiled box (they come later),
+ * and the two unveiled in-flow parts — the line's host here, an exempted
+ * host below — are positioned to stay above it. */
+.m-layout[data-link-fault]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: inherit;
+  pointer-events: none;
+}
+
+.m-layout[data-link-fault],
+.m-layout[data-link-fault] > .semantic-surfaces.hosted > .m-line-host {
+  position: relative;
+}
+
+/* MOR-6322: the panorama, the chip panels and the tuning strip mount their
+ * `position: fixed` dialogs, popovers and tap-outside backdrops inside
+ * themselves, placed in viewport coordinates. While one is open its host
+ * goes unfiltered, or the filter would re-anchor it to that host: a backdrop
+ * would then cover the host alone, and a tap outside would close nothing.
+ * Every backdrop class carries the word, so no list of them here. Kept out
+ * of the list above: a browser without `:has()` must lose this exemption
+ * only, not the veil. */
+.m-layout[data-link-fault] :is(.m-tuning-strip, .semantic-surfaces.hosted > .m-content > *):has([role='dialog'], .popover, [class*='backdrop']) {
+  filter: none;
+  position: relative;
 }

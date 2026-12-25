@@ -2274,7 +2274,7 @@ class _IcomSerialRadioBase(CoreRadio):
                             consecutive_failures,
                             exc,
                         )
-                    await asyncio.sleep(
+                    await self._session_lifecycle.reconnect_pause.wait(
                         self._serial_watchdog_retry_delay(consecutive_failures)
                     )
         except asyncio.CancelledError:

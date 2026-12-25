@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .serial_open import SerialOpenOsError
@@ -17,6 +17,9 @@ __all__ = [
     "CatReplyValidationError",
     "BackgroundSendDropped",
     "CommandRejectedError",
+    "MemoryStoreOutcome",
+    "MemoryStoreRejectedError",
+    "VfoNotRestoredError",
     "CommandNotSupportedError",
     "ModeReadbackError",
     "ReceiverNotSelectedError",
@@ -41,8 +44,11 @@ class ConnectionError(RigplaneError):
 
 
 class RadioSessionHeldError(ConnectionError):
-    """Raised only by the start-up live-holder stop in
-    ``CoreRadioSessionLifecycle._first_connect_busy_pass``.
+    """The radio refused the login as busy and nothing logs in again.
+
+    Raised by the start-up live-holder stop in
+    ``CoreRadioSessionLifecycle._first_connect_busy_pass`` and by a connect
+    after an owner stop (MOR-6437).
 
     A subclass of :class:`ConnectionError`, so every existing ``except``
     still catches it; the CLI maps it to exit code 3 (a deliberate stop,
@@ -108,6 +114,38 @@ class BackgroundSendDropped(CommandError):
 
 class CommandRejectedError(CommandError):
     """The radio positively refused a command (e.g. a Yaesu ``?;`` response)."""
+
+
+#: Where the radio was left after a refused Store (``09``).
+#:
+#: ``"restored"`` — the pre-Store recall was fully re-selected; ``"left_on_target"``
+#: — no restore frame reached the radio, or the first restore frame was
+#: answered with a NAK, so the radio is certainly still on the target slot;
+#: ``"unknown"`` — anything else (a restore frame was ACKed but the restore
+#: did not complete, a frame got no usable answer, or the provider generation
+#: moved after a frame was sent), so no channel is claimed.
+MemoryStoreOutcome = Literal["restored", "left_on_target", "unknown"]
+
+
+class MemoryStoreRejectedError(CommandRejectedError):
+    """The radio refused Store after ACKing the target slot selection."""
+
+    _REASON_CODES: dict[MemoryStoreOutcome, str] = {
+        "restored": "memory_store_refused_restored",
+        "left_on_target": "memory_store_refused_left_on_target",
+        "unknown": "memory_store_refused",
+    }
+
+    def __init__(self, message: str, *, outcome: MemoryStoreOutcome) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.reason_code = self._REASON_CODES[outcome]
+
+
+class VfoNotRestoredError(CommandError):
+    """The radio left memory mode but not every earlier VFO setting came back."""
+
+    reason_code = "vfo_not_restored"
 
 
 class CommandNotSupportedError(CommandError):

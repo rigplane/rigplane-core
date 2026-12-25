@@ -259,4 +259,37 @@ describe('FrequencyEntryDialog', () => {
     expect(target.querySelector('button.close')?.getAttribute('aria-label')).toBe('Close frequency entry');
     unmount(component);
   });
+
+  // MOR-6382: the field keeps the previous draft, so opening selects it —
+  // the next keystroke replaces it instead of appending to it.
+  it('selects the entry text on open so typing replaces it', async () => {
+    const filled = createRawSnippet(() => ({
+      render: () => '<div><input data-dialog-input value="14.305"></div>',
+    }));
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, targetLabel: 'VFO B', children: filled },
+    });
+    flushSync();
+    await Promise.resolve();
+    const input = target.querySelector<HTMLInputElement>('[data-dialog-input]')!;
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe('14.305'.length);
+    unmount(component);
+  });
+
+  // The select-on-open must not throw when the first control carries no
+  // selectable text (MOR-4220's Memory dialog opens on buttons).
+  it('opens safely when the first control is not a text field', async () => {
+    const buttonFirst = createRawSnippet(() => ({
+      render: () => '<div><button type="button">Set</button></div>',
+    }));
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, targetLabel: 'VFO B', children: buttonFirst },
+    });
+    flushSync();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(target.querySelector('button:not(.close)'));
+    unmount(component);
+  });
 });
