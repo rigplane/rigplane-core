@@ -4,14 +4,14 @@ import { runtime } from '$lib/runtime';
 import { getRadioPowerOn } from '$lib/stores/connection.svelte';
 import { getCapabilities, hasCapability, type Capabilities } from '$lib/stores/capabilities.svelte';
 import { derivePresentationCapabilities } from '$lib/runtime/adapters/presentation-capabilities';
-import { getLayout, TOPOLOGY_CLASSES, type TopologyClass } from '../presentation/layouts/contract';
+import { followFallbackChain, getLayout, TOPOLOGY_CLASSES, type TopologyClass } from '../../presentation/layouts/contract';
 // Side-effect import, the same idiom `skins/registry.ts` uses for the same
 // registry: it populates the layout manifests the receiver-aware filter
 // below reads against. Imported here as well so the filter cannot silently
 // become admit-everything wherever the composition root has not pulled the
 // barrel in yet — an unregistered id is admitted, so without this the gate
 // would disappear along with the manifests.
-import '../presentation/layouts/declarations';
+import '../../presentation/layouts/declarations';
 import { t } from '$lib/i18n';
 
 export function powerRequestAllowed(on: boolean, origin?: 'powered-off-overlay'): boolean {
@@ -171,6 +171,27 @@ export function resolveLayoutSelection(mode: LayoutMode): CanonicalLayoutMode {
   if (mode === 'auto') return 'standard';
   if (mode === 'lcd') return 'lcd-cockpit';
   return mode as CanonicalLayoutMode;
+}
+
+/**
+ * MOR-6667 — the layout id a selector binds for a stored `mode`: the first
+ * id down the stored id's declared `fallbackLayoutId` chain that the shared
+ * option list offers. A saved two-receiver layout on a one-receiver radio
+ * therefore shows LCD Cockpit (what `skins/registry.ts` mounts there)
+ * instead of a blank select, and a saved hidden id still shows Standard
+ * (via the `getLayoutMode` fallback to AUTO). Display-only: the stored
+ * value is untouched, and an id the list cannot place keeps its selection.
+ */
+export function resolveLayoutDisplay(
+  mode: LayoutMode,
+  development = import.meta.env.DEV,
+  capabilities: Capabilities | null = getCapabilities(),
+): CanonicalLayoutMode {
+  const selected = resolveLayoutSelection(mode);
+  const listed = (id: string): boolean =>
+    isLayoutOffered(id, development) && admitsLiveTopology(id, capabilities);
+  const shown = followFallbackChain(selected, listed);
+  return shown === null ? selected : (shown as CanonicalLayoutMode);
 }
 
 /**

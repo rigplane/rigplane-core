@@ -1,7 +1,29 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { getLayoutOptions, resolveLayoutSelection } from '$lib/local-extensions/host-ui';
+import { getLayoutOptions, resolveLayoutDisplay, resolveLayoutSelection } from '$lib/local-extensions/host-ui';
 import type { Capabilities } from '$lib/types/capabilities';
+
+/** Radio facts built from the real producer type — no casts. */
+function makeCapabilities(overrides: Partial<Capabilities> = {}): Capabilities {
+  return {
+    model: 'IC-7610',
+    scope: true,
+    audio: true,
+    tx: true,
+    capabilities: ['scope', 'audio', 'tx', 'dual_rx'],
+    receivers: 2,
+    vfoScheme: 'main_sub',
+    freqRanges: [{ start: 1_800_000, end: 30_000_000, label: 'HF' }],
+    modes: ['USB', 'LSB', 'CW', 'AM', 'FM'],
+    filters: ['WIDE', 'MID', 'NARROW'],
+    audioConfig: { sampleRate: 48_000, channels: 1, codecs: ['pcm_f32le'] },
+    webrtc: { available: false, enabled: false },
+    txBands: null,
+    stateContractVersion: 1,
+    providerGeneration: 0,
+    ...overrides,
+  };
+}
 
 function readCatalogue(): string {
   return readFileSync('src/lib/local-extensions/host-ui.ts', 'utf8')
@@ -81,19 +103,17 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(resolveLayoutSelection('auto')).toBe('standard');
     expect(resolveLayoutSelection('standard')).toBe('standard');
     expect(resolveLayoutSelection('lcd-cockpit')).toBe('lcd-cockpit');
+    expect(resolveLayoutDisplay('auto', true, null)).toBe('standard');
     const source = readCatalogue();
-    expect(source).toMatch(/resolveLayoutSelection\(getLayoutMode\(\)\)/);
+    expect(source).toMatch(/resolveLayoutDisplay\(getLayoutMode\(\)\)/);
   });
 
   it('keeps two-receiver layouts while capabilities are unknown, drops them on a one-receiver radio', () => {
     const dualOnly = ['peer-split', 'unified-instrument', 'panadapter-first'];
-    const base = {
-      capabilities: ['audio'], scope: false, audio: true, audioFftAvailable: false,
-      scopeSources: [], scopeDefaultSourceId: null, scopeSource: null,
-    };
-    const oneReceiver = { ...base, vfoScheme: 'single', receivers: 1 } as unknown as Capabilities;
-    const twoReceivers = { ...base, vfoScheme: 'main_sub', receivers: 2,
-      capabilities: ['audio', 'dual_rx'] } as unknown as Capabilities;
+    const oneReceiver = makeCapabilities({
+      capabilities: ['scope', 'audio', 'tx'], vfoScheme: 'single', receivers: 1,
+    });
+    const twoReceivers = makeCapabilities();
     const unknown = getLayoutOptions(true, null).map(option => option.value);
     expect(unknown).toEqual(expect.arrayContaining(dualOnly));
     const one = getLayoutOptions(true, oneReceiver).map(option => option.value);
@@ -101,6 +121,22 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(one).toEqual(expect.arrayContaining(['standard', 'lcd-cockpit', 'lcd-scope']));
     const two = getLayoutOptions(true, twoReceivers).map(option => option.value);
     expect(two).toEqual(expect.arrayContaining(dualOnly));
+  });
+
+  it('binds a saved two-receiver layout to its manifest fallback on a one-receiver radio', () => {
+    const oneReceiver = makeCapabilities({
+      capabilities: ['scope', 'audio', 'tx'], vfoScheme: 'single', receivers: 1,
+    });
+    const twoReceivers = makeCapabilities();
+    for (const layout of ['peer-split', 'unified-instrument', 'panadapter-first'] as const) {
+      // What the selector shows: the fallback `skins/registry.ts` mounts.
+      expect(resolveLayoutDisplay(layout, true, oneReceiver)).toBe('lcd-cockpit');
+      // What the radio can open stays listed while capabilities are unknown
+      // or describe two receivers.
+      expect(resolveLayoutDisplay(layout, true, null)).toBe(layout);
+      expect(resolveLayoutDisplay(layout, true, twoReceivers)).toBe(layout);
+    }
+    expect(resolveLayoutDisplay('auto', true, oneReceiver)).toBe('standard');
   });
 
   it('carries a one-line tooltip for every entry', () => {

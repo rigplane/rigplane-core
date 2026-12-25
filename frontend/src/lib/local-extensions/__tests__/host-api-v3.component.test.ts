@@ -266,9 +266,19 @@ describe('installed host API v3 with production UI handlers', () => {
         expect(offered).not.toContain('peer-split');
         expect(offered).not.toContain('unified-instrument');
         expect(offered).not.toContain('panadapter-first');
-        expect(host().setLayout('peer-split')).toBe(false);
       }
     });
+    if (receivers === 1) {
+      // MOR-6667: the setter's validation is the shipped offer, not the
+      // receiver-based visibility — the id stays accepted and stored, and
+      // the picker shows the manifest fallback the screen mounts.
+      expect(host().setLayout('peer-split')).toBe(true);
+      expect(JSON.parse(localStorage.getItem('rigplane:workspace')!).layout).toBe('peer-split');
+      await vi.waitFor(() => {
+        flushSync();
+        expect(document.querySelector<HTMLSelectElement>('select.skin-select')?.value).toBe('lcd-cockpit');
+      });
+    }
   }, 30000);
 
   it.each([1, 2] as const)('uses validated %i-receiver documents for LOCAL, MUTE and playback', async receivers => {

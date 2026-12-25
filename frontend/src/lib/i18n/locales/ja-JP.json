@@ -137,7 +137,7 @@
   "core.layout.hint.lcd-scope": "LCD Scope スタイルの画面。",
   "core.layout.hint.peer-split": "2つの受信機を左右に並べた画面。受信機が2つある無線機が必要で、それ以外では LCD Cockpit が開きます。",
   "core.layout.hint.unified-instrument": "2つの受信機を1つの計器にまとめた画面。受信機が2つある無線機が必要で、それ以外では LCD Cockpit が開きます。",
-  "core.layout.hint.panadapter-first": "広いパノラマ表示と2つ目の受信機を並べた画面。受信機が2つある無線機が必要で、それ以外では LCD Cockpit が開きます。",
+  "core.layout.hint.panadapter-first": "両方の受信機表示を広いパノラマの上に並べた画面。受信機が2つある無線機が必要で、それ以外では LCD Cockpit が開きます。",
   "core.layout.hint.sdr-test": "SDR テスト画面。",
   "core.layout.hint.dual-sdr-face": "2つの SDR 受信機を並べた画面。",
   "core.settings.workspace.designLanguageLabel": "デザイン言語",

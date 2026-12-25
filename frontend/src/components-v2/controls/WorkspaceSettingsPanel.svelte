@@ -34,21 +34,22 @@
   import type { SkinId } from '../../skins/registry';
   import { getAvailableThemes, setThemeUserChoice } from '../theme/theme-switcher';
   import { t } from '$lib/i18n';
-  import { getLayoutOptions, resolveLayoutSelection } from '$lib/local-extensions/host-ui';
+  import { getLayoutOptions, resolveLayoutDisplay } from '$lib/local-extensions/host-ui';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
   // MOR-6667: labels and tooltips come from the shared catalogue — the same
   // source as the status-bar list and the extension API — never humanize()d
   // ids. Order follows WORKSPACE_LAYOUT_IDS (the validator's pin); a saved
-  // 'auto' shows as the Standard entry (`resolveLayoutSelection`) while the
-  // stored value is untouched. Reactive so two-receiver entries leave once
-  // capabilities arrive.
+  // 'auto' shows as the Standard entry and a saved two-receiver layout on a
+  // one-receiver radio shows its manifest fallback (`resolveLayoutDisplay`)
+  // while the stored value is untouched. Reactive so two-receiver entries
+  // leave once capabilities arrive.
   const layoutOptions = $derived(
     WORKSPACE_LAYOUT_IDS.flatMap((id) => {
       const found = getLayoutOptions().find((option) => option.value === id);
       return found ? [{ value: id, label: found.label, hint: found.hint }] : [];
     }),
   );
-  const displayedLayout = $derived(resolveLayoutSelection(getLayoutMode()));
+  const displayedLayout = $derived(resolveLayoutDisplay(getLayoutMode()));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
    *  current skin's declared languages (the resolved skin, from RadioLayout). */

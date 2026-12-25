@@ -108,7 +108,7 @@
   "core.layout.hint.lcd-scope": "The LCD-style scope screen.",
   "core.layout.hint.peer-split": "Two receiver columns side by side. Needs a radio with two receivers; otherwise LCD Cockpit opens.",
   "core.layout.hint.unified-instrument": "One combined instrument for both receivers. Needs a radio with two receivers; otherwise LCD Cockpit opens.",
-  "core.layout.hint.panadapter-first": "A wide panadapter with the second receiver alongside. Needs a radio with two receivers; otherwise LCD Cockpit opens.",
+  "core.layout.hint.panadapter-first": "Both receiver readouts above a wide panadapter. Needs a radio with two receivers; otherwise LCD Cockpit opens.",
   "core.layout.hint.sdr-test": "The SDR test screen.",
   "core.layout.hint.dual-sdr-face": "Two SDR receivers side by side.",
   "core.settings.workspace.designLanguageLabel": "Design language",

@@ -19,6 +19,8 @@ import {
   DEFAULT_WORKSPACE, WORKSPACE_LAYOUT_IDS, WORKSPACE_SKIN_DESIGN_LANGUAGES, WORKSPACE_THEME_IDS,
 } from '../../../presentation/workspace/contract';
 import { getLayoutOptions } from '$lib/local-extensions/host-ui';
+import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
+import type { Capabilities } from '$lib/types/capabilities';
 import enUS from '$lib/i18n/locales/en-US.json' with { type: 'json' };
 
 class FakeStorage {
@@ -32,6 +34,27 @@ class FakeStorage {
 }
 
 let storage: FakeStorage;
+
+/** One-receiver radio facts built from the real producer type — no casts. */
+function makeOneReceiverCapabilities(): Capabilities {
+  return {
+    model: 'FTX-1',
+    scope: true,
+    audio: true,
+    tx: true,
+    capabilities: ['scope', 'audio', 'tx'],
+    receivers: 1,
+    vfoScheme: 'single',
+    freqRanges: [{ start: 144_000_000, end: 148_000_000, label: '2m' }],
+    modes: ['USB', 'LSB', 'CW', 'AM', 'FM'],
+    filters: ['WIDE', 'MID', 'NARROW'],
+    audioConfig: { sampleRate: 48_000, channels: 1, codecs: ['pcm_f32le'] },
+    webrtc: { available: false, enabled: false },
+    txBands: null,
+    stateContractVersion: 1,
+    providerGeneration: 0,
+  };
+}
 
 function setup(skinId?: SkinId) {
   const target = document.createElement('div');
@@ -50,6 +73,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   document.body.innerHTML = '';
   delete document.documentElement.dataset.theme;
+  clearCapabilities();
 });
 
 describe('WorkspaceSettingsPanel (MOR-1080)', () => {
@@ -91,11 +115,24 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     unmount(component);
   });
 
+  it('MOR-6667: a saved two-receiver layout on a one-receiver radio shows its manifest fallback and stays stored', () => {
+    setCapabilities(makeOneReceiverCapabilities());
+    setLayout('peer-split');
+    const { target, component } = setup();
+    const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
+    expect(sel.value).toBe('lcd-cockpit');
+    expect(getWorkspace().layout).toBe('peer-split');
+    unmount(component);
+  });
+
   it('MOR-6667: every layout option carries the shared label and a tooltip; a saved auto shows Standard', () => {
     setLayout('auto');
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;
-    const shared = new Map(getLayoutOptions().map((option) => [option.value, option]));
+    type LayoutOption = ReturnType<typeof getLayoutOptions>[number];
+    const shared = new Map<string, LayoutOption>(
+      getLayoutOptions().map((option): [string, LayoutOption] => [option.value, option]),
+    );
     expect(sel.value).toBe('standard');
     expect(getWorkspace().layout).toBe('auto');
     expect(sel.options.length).toBeGreaterThan(0);
