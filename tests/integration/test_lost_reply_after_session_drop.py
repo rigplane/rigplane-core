@@ -124,7 +124,13 @@ async def dropped(
         loss="release",
         tot_seconds=_LINK_FAULT_TOT_S,
         unsolicited=False,
-        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+        # With no audio port the simulator advertises one that nobody answers,
+        # so the reconnect spends 10 s on it with the command queue waiting and
+        # a key sent meanwhile expires (MOR-6606).
+        sim_options={
+            "keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S,
+            "enable_audio": True,
+        },
     )
     state = _Dropped(
         stack=stack,
