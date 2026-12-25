@@ -231,16 +231,21 @@ off. Paths that cannot be polled keep inheriting the section defaults.
 radio at all — a mode, band or state in which the rig has no such function.
 It is a list of clauses, all of which must hold. Each clause names a `field`
 (a canonical `FieldPath` string) and exactly one comparison against that
-field's value, in one of three shapes:
+field's value, in one of four shapes:
 
 | Shape | Spelling | Holds when the source field's value |
 |-------|----------|-------------------------------------|
 | membership | `in = [...]`, `not_in = [...]` | is (is not) one of the listed values |
 | bound | `min = <number>`, `max = <number>` | is at or above (at or below) the bound |
 | equality | `equals = <value>` | equals this value |
+| same receiver | `same_receiver_as = "<field path>"` | names the same receiver as that field's value; also holds while either is unknown |
 
-An unknown key, no comparison, more than one comparison, a `field` that does
-not parse, a non-list `in`/`not_in`, or a non-numeric `min`/`max` is a load
+A clause may add `only_while = "<field path>"`: it then counts only while that
+boolean field reads true. The FTX-1's XIT uses both: in split it exists only
+while the transmitting side is the selected one.
+
+An unknown key, no comparison, more than one comparison, a `field`,
+`same_receiver_as` or `only_while` that does not parse, a non-list `in`/`not_in`, or a non-numeric `min`/`max` is a load
 error naming the policy path and the clause
 (`rig_loader.py: _parse_available_when`).
 

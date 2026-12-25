@@ -37,6 +37,7 @@ from ...core.exceptions import (
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
 from ...core.radio_protocol import TuningSource
+from ...core.radio_transport import control_transport_of
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
 from ...runtime.controller_authority import ControllerAuthority, ControllerError
@@ -1295,7 +1296,9 @@ class ControlHandler:
         # protocol-gated tags even when the profile supports them).
         raw_profile = getattr(self._radio, "profile", None)
         if isinstance(raw_profile, RadioProfile):
-            if capability in raw_profile.capabilities:
+            if capability in raw_profile.capabilities_for_transport(
+                control_transport_of(self._radio), raw_profile.capabilities
+            ):
                 return
         if capability in caps:
             return

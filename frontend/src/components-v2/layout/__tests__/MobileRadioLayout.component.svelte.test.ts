@@ -263,6 +263,7 @@ vi.mock('$lib/runtime/props/panel-props', async (importOriginal) => {
 });
 
 import MobileRadioLayout from '../MobileRadioLayout.svelte';
+import type { ManagedAppTxServerSnapshot } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import mobileLayoutSource from '../MobileRadioLayout.svelte?raw';
 import { hasTx, hasDualReceiver, hasSpectrum, getCapabilities, getScopeSource } from '$lib/stores/capabilities.svelte';
 import type { Capabilities } from '$lib/types/capabilities';
@@ -287,6 +288,9 @@ import {
 } from '$lib/stores/radio.svelte';
 import { acknowledgeCommand, beginCommand, confirmCommand, failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { getTxPermit } from '$lib/utils/tx-permit';
+import { t as translate } from '$lib/i18n';
+import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR } from '$lib/transmit-capabilities';
+import { pttKeyLabel } from '../../controls/ptt-key-label';
 import {
   getTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY,
 } from '$lib/stores/tx-mic-processing.svelte';
@@ -1936,12 +1940,16 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
   });
 
   // MOR-5457 (review): a stale latched intent must not route a new press
-  // to force-off or hide the landscape PTT — after recovery the press
-  // behaves exactly as on a plain stale snapshot.
+  // to force-off — after recovery the press behaves exactly as on a plain
+  // stale snapshot. MOR-6429: a fresh latch keeps the landscape PTT mounted
+  // (TX LOCK, UNKEY beside it), so the stale check below reads the same key.
   it('landscape keeps PTT after a latched transmission goes stale, and a new press keys instead of forcing off', () => {
     tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
     const t = mountLandscape();
-    expect(t.querySelector('.m-ls-ptt')).toBeNull();
+    const locked = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(locked).not.toBeNull();
+    expect(locked.textContent).toContain('TX LOCK');
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
     tx.emitStale();
     flushSync();
     const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
@@ -2048,25 +2056,110 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
-  it('canonical landscape TRANSMIT exposes exactly one actionable ForceOFF control', () => {
+  // MOR-6429: the ONE text rule both mobile keys read — every mode ×
+  // claim pair names the state the portrait FAB always named.
+  it.each([
+    ['idle', 'none', 'PTT'],
+    ['idle', 'on-air', 'PTT'],
+    ['idle', 'keying', 'PTT'],
+    ['idle', 'unconfirmed', 'PTT'],
+    ['idle', 'owed', 'PTT'],
+    ['idle', 'owed-on-air', 'PTT'],
+    ['held', 'none', 'PTT'],
+    ['held', 'on-air', 'TX'],
+    ['held', 'keying', 'PTT'],
+    ['held', 'unconfirmed', 'TX…'],
+    ['held', 'owed', 'PTT'],
+    ['held', 'owed-on-air', 'PTT'],
+    ['latched', 'none', 'KEYING…'],
+    ['latched', 'on-air', 'TX LOCK'],
+    ['latched', 'keying', 'KEYING…'],
+    ['latched', 'unconfirmed', 'TX… LOCK'],
+    ['latched', 'owed', 'KEYING…'],
+    ['latched', 'owed-on-air', 'KEYING…'],
+  ] as const)('pttKeyLabel(%s, %s) reads %s', (mode, claim, label) => {
+    expect(pttKeyLabel(mode, claim)).toBe(label);
+  });
+
+  // MOR-6429, second step: the landscape key reads the shared rule, so a
+  // locked key names every locked claim like the FAB — TX LOCK, TX… LOCK,
+  // KEYING… — and in each stays an ungated release (the UNKEY title, no
+  // aria-label since the text names the key, no capability gate).
+  it.each([
+    ['TX LOCK', { intent: 'transmit', observedPtt: 'on', releaseRequired: true }],
+    ['TX… LOCK', { intent: 'transmit', observedPtt: 'off', txReadback: 'unsupported', releaseRequired: true }],
+    ['KEYING…', { intent: 'transmit', observedPtt: 'off', releaseRequired: true }],
+  ] as const)('locked landscape key reads %s and stays an ungated release', (label, snapshot) => {
+    tx.emitServerSnapshot(snapshot);
+    const t = mountLandscape();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt.textContent).toContain(label);
+    expect(ptt.type).toBe('button');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
+  });
+
+  it('unlocked landscape PTT keeps the push-to-talk title, no aria-label, and the hold gate', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = mountLandscape();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt.textContent).toContain('PTT');
+    expect(ptt.type).toBe('button');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.pushToTalk'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.getAttribute(CAPABILITY_ATTRIBUTE)).toBe(TRANSMIT_CAPABILITIES.txHold.id);
+  });
+
+  // MOR-6429: a locked landscape transmission keeps BOTH keys — the PTT
+  // reads TX LOCK like the portrait FAB and a tap on it releases through
+  // the shared recognizer, exactly once; UNKEY beside it releases too.
+  // While locked the key only releases: its title names the UNKEY action,
+  // the text names the key (no aria-label), and like the FAB it carries
+  // no capability gate — Unkey is never gated.
+  it('locked landscape TRANSMIT keeps PTT beside UNKEY, and either releases exactly once', () => {
     tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
     const t = mountLandscape();
     const candidates = Array.from(
       t.querySelectorAll<HTMLButtonElement>('.m-ls-unkey, .m-ls-ptt'),
     );
 
-    expect(candidates).toHaveLength(1);
-    const [unkey] = candidates;
-    expect(unkey).toBe(landscapeUnkeyEl(t));
-    expect(unkey.type).toBe('button');
-    expect(unkey.disabled).toBe(false);
-    expect(unkey.tabIndex).toBe(0);
-    unkey.focus();
-    expect(document.activeElement).toBe(unkey);
+    expect(candidates).toHaveLength(2);
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    const unkey = landscapeUnkeyEl(t);
+    expect(ptt.textContent).toContain('TX LOCK');
+    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.hasAttribute('aria-label')).toBe(false);
+    expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
+    // MOR-6412: a floating window keeps clear of every release button.
+    expect(ptt.matches(TRANSMIT_KEY_CONTROLS_SELECTOR)).toBe(true);
+    for (const control of [ptt, unkey]) {
+      expect(control.type).toBe('button');
+      expect(control.disabled).toBe(false);
+      expect(control.tabIndex).toBe(0);
+    }
 
-    for (const candidate of candidates) candidate.click();
+    // A tap on the locked key ends the transmission through the shared
+    // hold/gesture — one force_off, nothing on lift.
+    pointer(ptt, 'pointerdown');
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    pointer(ptt, 'pointerup');
+    vi.advanceTimersByTime(GESTURE_WINDOW_MS);
+    expect(tx.trace()).toHaveLength(1);
+
+    // UNKEY beside it releases through its own path, never keys.
+    unkey.click();
+    expect(tx.trace()).toEqual([
+      { transport: 'http', operation: 'force_off' },
+      { transport: 'http', operation: 'force_off' },
+    ]);
   });
+
+  // MOR-6429, second half: only the 'owed-on-air' claim replaces the
+  // landscape PTT with UNKEY alone — pinned by the existing
+  // 'landscape offers UNKEY in PTT's place only while the readback still
+  // says TX (MOR-6189)' test below, which is unchanged.
 
   it('keeps the landscape-only Unkey control out of portrait presentation', () => {
     const t = mountMobile();
@@ -2677,5 +2770,167 @@ describe('mobile header memory tag (MOR-5759)', () => {
     expect(back.querySelector('[data-memory-tag]')).toBeNull();
     rotate(false);
     expect(back.querySelector('[data-memory-tag]')).toBeNull();
+  });
+});
+
+// ── MOR-5766: every stop control sends on the pointer's way down ──
+//
+// One shared press rule (`createUnkeyPress`), pinned against each real
+// button with real pointer events: one stop per press whatever happens to
+// the element afterwards, one stop per keyboard/click() press, none for a
+// foreign press or a secondary button. Only `force_off` operations are
+// counted below.
+describe('mobile UNKEY press rule (MOR-5766)', () => {
+  const OWED_UNKNOWN: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed',
+  };
+  const OWED_ON_AIR: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed',
+  };
+  const VERIFIED_RX: ManagedAppTxServerSnapshot = {
+    intent: 'rx', observedPtt: 'off', releaseRequired: false,
+  };
+
+  const down = (el: Element, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  const upOn = (el: Element | Document, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  /** The detail-0 activation click the browser fires for Enter, Space, or `click()`. */
+  const activate = (el: HTMLElement) => { el.click(); flushSync(); };
+  /** A real pointer-caused click: taps and mouse clicks carry detail > 0. */
+  const pointerClick = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    flushSync();
+  };
+  const keyPress = (el: HTMLElement, key: string) => {
+    // jsdom fires no activation click for keys; the click below is the one
+    // the browser produces (on key down for Enter, on key up for Space).
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    activate(el);
+  };
+  const forceOffs = () => tx.trace().filter((t) => t.operation === 'force_off').length;
+  const unkeyIn = (t: HTMLElement, sel: string) => t.querySelector<HTMLButtonElement>(sel)!;
+
+  /** Runs the press matrix against one mounted stop button. */
+  function pinPressMatrix(
+    mountControl: () => HTMLElement,
+    unkeySel: string,
+    owed: ManagedAppTxServerSnapshot,
+    otherSel: string,
+    removeControl: (t: HTMLElement, unkey: HTMLButtonElement) => void,
+  ) {
+    it(`${unkeySel}: press and release: one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: press, element removed, release elsewhere: one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      removeControl(t, unkey);
+      upOn(document);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it.each(['Enter', ' '] as const)(`${unkeySel}: %s: one stop`, (key) => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      keyPress(unkeyIn(t, unkeySel), key);
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: click(): one stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      activate(unkeyIn(t, unkeySel));
+      expect(forceOffs()).toBe(1);
+    });
+
+    it(`${unkeySel}: pointer down on ${otherSel}, up and click on UNKEY: no stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      // A real pointer click lands on the element under the lifted finger.
+      down(t.querySelector<HTMLElement>(otherSel)!);
+      upOn(unkeyIn(t, unkeySel));
+      pointerClick(unkeyIn(t, unkeySel));
+      expect(forceOffs()).toBe(0);
+    });
+
+    it(`${unkeySel}: press, drag off, then Enter: two stops in all`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(document.body);
+      keyPress(unkey, 'Enter');
+      expect(forceOffs()).toBe(2);
+    });
+
+    it(`${unkeySel}: secondary mouse button: no stop`, () => {
+      tx.emitServerSnapshot(owed);
+      const t = mountControl();
+      const unkey = unkeyIn(t, unkeySel);
+      down(unkey, { button: 2, pointerId: 2 });
+      upOn(unkey, { button: 2, pointerId: 2 });
+      unkey.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+      flushSync();
+      expect(forceOffs()).toBe(0);
+    });
+  }
+
+  // The portrait FAB-place UNKEY (owed-on-air): unmounting it is the
+  // measured fault — the Svelte branch swap the station's receive triggers.
+  describe('portrait FAB-place UNKEY (ptt-fab-unkey)', () => {
+    const mountOwedOnAir = () => mountMobile();
+    const swapToPtt = (t: HTMLElement) => {
+      tx.emitServerSnapshot(VERIFIED_RX);
+      flushSync();
+      expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+      expect(t.querySelector('.ptt-fab')).not.toBeNull();
+    };
+    pinPressMatrix(mountOwedOnAir, '[data-testid="ptt-fab-unkey"]', OWED_ON_AIR, '.m-tune-btn', swapToPtt);
+  });
+
+  // The portrait strip UNKEY beside the FAB (owed/unconfirmed): same swap.
+  describe('portrait strip UNKEY (ptt-strip-unkey)', () => {
+    const swapToIdle = (t: HTMLElement) => {
+      tx.emitServerSnapshot(VERIFIED_RX);
+      flushSync();
+      expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
+      expect(t.querySelector('.ptt-fab')).not.toBeNull();
+    };
+    pinPressMatrix(mountMobile, '[data-testid="ptt-strip-unkey"]', OWED_UNKNOWN, '.ptt-fab', swapToIdle);
+  });
+
+  // The landscape bar UNKEY: always mounted while TX-capable; removal is a
+  // full unmount here (no snapshot unmounts it while the capability holds).
+  describe('landscape UNKEY (m-ls-unkey)', () => {
+    const mountLandscapeOwed = () => mountLandscape();
+    const unmountLayout = (t: HTMLElement) => {
+      const instance = components.pop();
+      expect(instance).toBeDefined();
+      unmount(instance!);
+      expect(t.querySelector('.m-ls-unkey')).toBeNull();
+    };
+    pinPressMatrix(mountLandscapeOwed, '.m-ls-unkey', OWED_UNKNOWN, '.m-ls-ptt', unmountLayout);
   });
 });

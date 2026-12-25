@@ -139,6 +139,7 @@ __all__ = [
     "ProviderOwnedStateCapable",
     "ProviderAcquisitionProfileCapable",
     "ModeCatalogCapable",
+    "PreampCatalogCapable",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1561,6 +1562,47 @@ class ModeCatalogCapable(Protocol):
     def provider_modes(self) -> tuple[str, ...]:
         """The mode names the backend accepts."""
         ...
+
+
+@runtime_checkable
+class PreampCatalogCapable(Protocol):
+    """A provider-owned backend names the preamp values its radio accepts.
+
+    MOR-6232. The preamp twin of :class:`ModeCatalogCapable`: a backend
+    that serves with no profile states its own list here, read from the
+    radio itself -- the external rigctld client asks the daemon
+    ``\\dump_state`` once after an explicit connect. The values are the
+    daemon's own units in daemon order, exactly what ``L PREAMP`` accepts
+    back: RigPlane level ``i`` selects ``values[i - 1]``, level 0 is off,
+    and no per-model table sits behind them. The tuple is empty while the
+    backend knows none, and stays while the connection is away.
+    """
+
+    @property
+    def provider_preamp_values(self) -> tuple[int, ...]:
+        """The preamp values the backend accepts, in daemon order."""
+        ...
+
+
+def provider_preamp_values(radio: object) -> tuple[int, ...] | None:
+    """The preamp values a provider-owned backend names for its own radio.
+
+    MOR-6232. The preamp twin of :func:`provider_mode_catalog`: one
+    typed lookup that answers for every radio class. ``None`` -- a radio
+    that states no list, which is every profile-backed backend and every
+    test double -- leaves the web layer serving the profile's catalog.
+    The list is stated through :attr:`PreampCatalogCapable.provider_preamp_values`
+    and held to its contract by ``isinstance``, never by truthiness: an
+    empty tuple is a provider that lists no values and is served as such.
+    """
+    if getattr_static(radio, "provider_preamp_values", None) is None:
+        return None
+    stated: object = cast(PreampCatalogCapable, radio).provider_preamp_values
+    if not isinstance(stated, tuple) or not all(
+        isinstance(value, int) and not isinstance(value, bool) for value in stated
+    ):
+        return None
+    return stated
 
 
 @runtime_checkable

@@ -38,7 +38,9 @@ const h = vi.hoisted(() => ({
   powerOn: vi.fn(),
   radioPowerOn: null as boolean | null,
   radioHealth: null as { radioLink: string; likelyCause?: string; lastError?: string } | null,
-  session: null as { busy: boolean; retryInSeconds: number | null } | null,
+  session: null as { busy: boolean; retryInSeconds: number | null; operatorStop?: string | null } | null,
+  connectRadio: vi.fn(),
+  disconnectRadio: vi.fn(),
   wsConnected: true,
   locale: 'en-US',
   powerOnCommand: true,
@@ -66,7 +68,7 @@ vi.mock('$lib/runtime', async () => {
     get caps() { subscribe(); return { tx: true, capabilities: ['tx'], powerOnCommand: h.powerOnCommand }; },
     get radioPowerOn() { subscribe(); return h.radioPowerOn; },
     get radioHealth() { subscribe(); return h.radioHealth; },
-    get system() { return { powerOn: h.powerOn }; },
+    get system() { return { powerOn: h.powerOn, connectRadio: h.connectRadio, disconnectRadio: h.disconnectRadio }; },
     // MOR-1312 slice 12B (rebase fix): `SemanticRadioSurfaces`'s scope-display
     // snapshot (the FIFTH adapter argument) reads these two directly; this
     // fixture declares no scope capability.
@@ -111,8 +113,8 @@ vi.mock('$lib/i18n', async () => {
     // Resolve the hold notice from the real catalogs; existing unrelated
     // surfaces keep their key-based assertions.
     t: (key: string, params?: Record<string, string | number>) =>
-      key === 'core.app.previousSessionHold'
-        ? catalogs[h.locale as keyof typeof catalogs]['core.app.previousSessionHold'].replace('{seconds}', String(params?.seconds))
+      key.startsWith('core.app.radio')
+        ? (catalogs[h.locale as keyof typeof catalogs] as unknown as Record<string, string>)[key]?.replace('{seconds}', String(params?.seconds))
         : params?.detail !== undefined
           ? `${key}: ${params.detail}`
           : key === 'core.rxTx.rf.unconfirmed'
@@ -1093,17 +1095,17 @@ describe('MOR-2997 — the phone power overlay label is centred with a side marg
   });
 });
 
-describe('previous session waiting message (MOR-4884)', () => {
+describe('radio busy hold message (MOR-4884)', () => {
   it.each([
-    ['en-US', 'The radio is still releasing its previous session. Retrying in 13 s.'],
-    ['ru-RU', 'Радио ещё освобождает предыдущий сеанс. Повторная попытка через 13 с.'],
-    ['ja-JP', '無線機は前のセッションを解放中です。13 秒後に再試行します。'],
+    ['en-US', 'The radio reports that it is in use. This can be another program or an earlier connection that has not ended yet. Trying again in 13 s.'],
+    ['ru-RU', 'Радио отвечает, что занято. Возможно, с ним работает другая программа или ещё не закрылось прежнее соединение. Повторю через 13 с.'],
+    ['ja-JP', '無線機は使用中と応答しています。別のプログラムが使用中か、以前の接続がまだ終了していない可能性があります。13 秒後に再試行します。'],
   ])('renders the live hold countdown in %s without a layout', (locale, expected) => {
     h.locale = locale;
     h.session = { busy: true, retryInSeconds: 12.5 };
     const instance = mountAt(AppGlobalHost);
     const notice = () => document.querySelector('[data-testid="session-hold-status"]');
-    expect(notice()?.textContent?.trim()).toBe(expected);
+    expect(notice()?.querySelector('span')?.textContent).toBe(expected);
     expect(notice()?.getAttribute('role')).toBe('status');
     h.session = { busy: true, retryInSeconds: 4.2 };
     h.notifyRuntime();
@@ -1166,6 +1168,95 @@ describe('previous session waiting message (MOR-4884)', () => {
   });
 });
 
+describe('stop trying and try again (MOR-6437)', () => {
+  const COPY = {
+    'en-US': {
+      stop: 'Stop trying', again: 'Try again', connecting: 'Connecting to the radio…',
+      stopTip: 'Stop the attempts to connect to the radio.', againTip: 'Try to connect to the radio again now.',
+      stopped: 'RigPlane is not connected to the radio and is no longer trying to connect.',
+      stillBusy: 'The radio is still in use. Another program may be using it, or an earlier connection has not ended yet. RigPlane is no longer trying to connect.',
+    },
+    'ru-RU': {
+      stop: 'Прекратить попытки', again: 'Повторить', connecting: 'Подключаемся к радио…',
+      stopTip: 'Прекратить попытки подключиться к радио.', againTip: 'Снова попробовать подключиться к радио сейчас.',
+      stopped: 'RigPlane не подключён к радио и больше не пытается подключиться.',
+      stillBusy: 'Радио всё ещё занято. Возможно, с ним работает другая программа или ещё не закрылось прежнее соединение. RigPlane больше не пытается подключиться.',
+    },
+    'ja-JP': {
+      stop: '接続の試行をやめる', again: '再試行', connecting: '無線機に接続しています…',
+      stopTip: '無線機への接続の試行を停止します。', againTip: '無線機への接続を今すぐもう一度試します。',
+      stopped: 'RigPlaneは無線機に接続していません。接続の試行も停止しています。',
+      stillBusy: '無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。RigPlaneは接続の試行を停止しています。',
+    },
+  } as const;
+  const text = () => document.querySelector('[data-testid="session-hold-status"] span')?.textContent;
+  const button = () => document.querySelector<HTMLButtonElement>('[data-testid="session-hold-status"] button');
+  const serve = (operatorStop: string | null, busy = false) => {
+    h.session = { busy, retryInSeconds: busy ? 20 : null, operatorStop };
+    h.notifyRuntime();
+    flushSync();
+  };
+
+  it.each(Object.entries(COPY))('follows the served state in %s', (locale, copy) => {
+    h.locale = locale;
+    h.session = { busy: true, retryInSeconds: 20, operatorStop: null };
+    const instance = mountAt(AppGlobalHost);
+    expect(button()?.textContent).toBe(copy.stop);
+    expect(button()?.title).toBe(copy.stopTip);
+    serve('stopped');
+    expect([text(), button()?.textContent]).toEqual([copy.stopped, copy.again]);
+    expect(button()?.title).toBe(copy.againTip);
+    serve('connecting');
+    expect([text(), button()]).toEqual([copy.connecting, null]);
+    serve('still_busy');
+    expect([text(), button()?.textContent]).toEqual([copy.stillBusy, copy.again]);
+    expect(button()?.title).toBe(copy.againTip);
+    serve(null);
+    expect(text()).toBeUndefined();
+    unmount(instance);
+  });
+
+  it('sends one stop per press and one connect per press', async () => {
+    let finish!: () => void;
+    h.disconnectRadio.mockReset().mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    h.connectRadio.mockReset().mockResolvedValue(undefined);
+    h.session = { busy: true, retryInSeconds: 20, operatorStop: null };
+    const instance = mountAt(AppGlobalHost);
+    button()!.click();
+    button()!.click();
+    expect(h.disconnectRadio).toHaveBeenCalledTimes(1);
+    expect(h.connectRadio).not.toHaveBeenCalled();
+    finish();
+    await settle();
+    serve('stopped');
+    button()!.click();
+    expect(h.connectRadio).toHaveBeenCalledTimes(1);
+    expect(h.disconnectRadio).toHaveBeenCalledTimes(1);
+    unmount(instance);
+  });
+
+  it('shows nothing from the loss of the server until the next one is up', () => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop: 'stopped' };
+    const instance = mountAt(AppGlobalHost);
+    expect(text()).toBe(COPY['en-US'].stopped);
+    h.wsConnected = false;
+    h.notifyRuntime();
+    flushSync();
+    expect(text()).toBeUndefined();
+    h.wsConnected = true;
+    serve(null);
+    expect(text()).toBeUndefined();
+    unmount(instance);
+  });
+
+  it('shows nothing for a state this page does not know', () => {
+    h.session = { busy: false, retryInSeconds: null, operatorStop: 'later-core-state' };
+    const instance = mountAt(AppGlobalHost);
+    expect(text()).toBeUndefined();
+    unmount(instance);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // MOR-6352 — on a phone (430x932) the centred lamp/UNKEY/badge covers
 // the toast stack. The host publishes the lower edge of what is shown as
@@ -1175,9 +1266,9 @@ describe('previous session waiting message (MOR-4884)', () => {
 // ---------------------------------------------------------------------------
 describe('MOR-6352 — the host publishes the top-centre stack lower edge for narrow toasts', () => {
   const PROP = '--rp-global-tx-bottom';
-  const LAMP_EDGE = 'calc(var(--rp-chrome-top, 0px) + 24px)';
-  const UNKEY_EDGE = 'calc(var(--rp-chrome-top, 0px) + 64px)';
-  const FAULT_EDGE = 'calc(var(--rp-chrome-top, 0px) + 50px)';
+  const LAMP_EDGE = 'calc(var(--global-tx-top) + 24px)';
+  const UNKEY_EDGE = 'calc(var(--global-tx-top) + 64px)';
+  const FAULT_EDGE = 'calc(var(--global-tx-top) + 50px)';
   const edge = () => (hostEl() as HTMLElement | null)?.style.getPropertyValue(PROP) ?? '';
 
   it('publishes the lamp edge for lamp only', () => {
@@ -1246,6 +1337,140 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
       expect(txEl()).toBeNull();
       expect(faultEl()).toBeNull();
       expect(['', '0px']).toContain(edge());
+    } finally {
+      unmount(instance);
+    }
+  });
+});
+
+// ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────
+//
+// The same one shared press rule (`createUnkeyPress`) as the layout and the
+// semantic surface, pinned against the real global button with real pointer
+// events. Only `force_off` operations are counted below.
+describe('global UNKEY press rule (MOR-5766)', () => {
+  const OWED_ON_AIR = {
+    intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed',
+  } as const;
+
+  const down = (el: Element, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  const upOn = (el: Element | Document, init: PointerEventInit = {}) => {
+    el.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, ...init,
+    }));
+    flushSync();
+  };
+  /** The detail-0 activation click the browser fires for Enter, Space, or `click()`. */
+  const activate = (el: HTMLElement) => { el.click(); flushSync(); };
+  /** A real pointer-caused click: taps and mouse clicks carry detail > 0. */
+  const pointerClick = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    flushSync();
+  };
+  const keyPress = (el: HTMLElement, key: string) => {
+    // jsdom fires no activation click for keys; the click below is the one
+    // the browser produces (on key down for Enter, on key up for Space).
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    activate(el);
+  };
+  const forceOffs = () => txHarness.trace().filter((t) => t.operation === 'force_off').length;
+
+  /** Mounts the host with the retained owed claim, so the global UNKEY shows. */
+  function mountOwed() {
+    emitTx({ ...OWED_ON_AIR });
+    const instance = mountAt(AppGlobalHost);
+    txHarness.emitStale();
+    flushSync();
+    const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    return { instance, unkey };
+  }
+
+  it('press and release: one stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('press, element removed, release elsewhere: one stop', () => {
+    const { instance, unkey } = mountOwed();
+    down(unkey);
+    expect(forceOffs()).toBe(1);
+    unmount(instance);
+    upOn(document);
+    expect(forceOffs()).toBe(1);
+  });
+
+  it.each(['Enter', ' '] as const)('%s: one stop', (key) => {
+    const { instance, unkey } = mountOwed();
+    try {
+      keyPress(unkey, key);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('click(): one stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      activate(unkey);
+      expect(forceOffs()).toBe(1);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('pointer down on another key, up and click on UNKEY: no stop', () => {
+    const { instance, unkey } = mountOwed();
+    const other = document.createElement('button');
+    other.textContent = 'other';
+    document.body.appendChild(other);
+    try {
+      // A real pointer click lands on the element under the lifted finger.
+      down(other);
+      upOn(unkey);
+      pointerClick(unkey);
+      expect(forceOffs()).toBe(0);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('press, drag off, then Enter: two stops in all', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey);
+      expect(forceOffs()).toBe(1);
+      upOn(document.body);
+      keyPress(unkey, 'Enter');
+      expect(forceOffs()).toBe(2);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('secondary mouse button: no stop', () => {
+    const { instance, unkey } = mountOwed();
+    try {
+      down(unkey, { button: 2, pointerId: 2 });
+      upOn(unkey, { button: 2, pointerId: 2 });
+      unkey.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+      flushSync();
+      expect(forceOffs()).toBe(0);
     } finally {
       unmount(instance);
     }

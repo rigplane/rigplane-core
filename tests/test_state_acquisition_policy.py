@@ -1841,8 +1841,9 @@ def test_ftx1_acquisition_contract() -> None:
     # MOR-4795: add MAIN's squelch-open observation and its fast RX policy.
     # MOR-5759 A2: +3 global.vfo tuning-state fields (one slow-lane read),
     # each with a 1.0s/2.0s field policy mirroring the drain-meter pair.
-    assert len(acquisition.capabilities) == 81
-    assert len(acquisition.field_policies) == 76
+    # MOR-6307: +1 SUB preamp with its field policy.
+    assert len(acquisition.capabilities) == 82
+    assert len(acquisition.field_policies) == 77
     assert acquisition.default_policy.cadence_seconds == 2.0
     assert acquisition.default_policy.freshness_ttl_seconds == 8.0
 
@@ -2043,7 +2044,7 @@ def _available_when_toml(value: str) -> str:
 
 
 def test_loader_parses_every_available_when_operator(tmp_path: Path) -> None:
-    """Each of the five clause operators reaches the parsed field policy."""
+    """Each of the six clause operators reaches the parsed field policy."""
 
     toml = _available_when_toml(
         """[
@@ -2052,6 +2053,7 @@ def test_loader_parses_every_available_when_operator(tmp_path: Path) -> None:
             { field = "receiver.main.active.freq_mode.freq_hz", min = 1800000 },
             { field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 },
             { field = "global.tx_state.split", equals = false },
+            { field = "global.tx_state.tx_target", same_receiver_as = "global.slow_state.active", only_while = "global.tx_state.split" },
         ]"""
     )
 
@@ -2069,6 +2071,12 @@ def test_loader_parses_every_available_when_operator(tmp_path: Path) -> None:
         AvailabilityClause(field=freq, operator="min", value=1800000.0),
         AvailabilityClause(field=freq, operator="max", value=60000000.0),
         AvailabilityClause(field=split, operator="equals", value=False),
+        AvailabilityClause(
+            field=FieldPath.global_("tx_state", "tx_target"),
+            operator="same_receiver_as",
+            value=FieldPath.global_("slow_state", "active"),
+            only_while=split,
+        ),
     )
     # A path with no override of its own does not inherit these clauses.
     assert (
@@ -2094,6 +2102,14 @@ def test_loader_parses_every_available_when_operator(tmp_path: Path) -> None:
         ('[{ field = "global.tx_state.split", not_in = "USB" }]', "must be a list"),
         ('[{ field = "global.tx_state.split", min = "1" }]', "must be a number"),
         ('[{ field = "global.tx_state.split", max = "1" }]', "must be a number"),
+        (
+            '[{ field = "global.tx_state.tx_target", same_receiver_as = "MAIN" }]',
+            "same_receiver_as is not a field path",
+        ),
+        (
+            '[{ field = "global.tx_state.split", equals = true, only_while = true }]',
+            "only_while must be a field path string",
+        ),
     ],
 )
 def test_loader_rejects_malformed_available_when(
@@ -2119,6 +2135,12 @@ def test_available_when_round_trips_through_to_dict() -> None:
                 operator="not_in",
                 value=("FM",),
             ),
+            AvailabilityClause(
+                field=FieldPath.global_("tx_state", "tx_target"),
+                operator="same_receiver_as",
+                value=FieldPath.global_("slow_state", "active"),
+                only_while=FieldPath.global_("tx_state", "split"),
+            ),
         ),
     )
 
@@ -2128,7 +2150,13 @@ def test_available_when_round_trips_through_to_dict() -> None:
             "field": "receiver.main.active.freq_mode.mode",
             "operator": "not_in",
             "value": ["FM"],
-        }
+        },
+        {
+            "field": "global.tx_state.tx_target",
+            "operator": "same_receiver_as",
+            "value": "global.slow_state.active",
+            "onlyWhile": "global.tx_state.split",
+        },
     ]
     assert AcquisitionPolicy.from_dict(payload) == policy
     assert AcquisitionPolicy(cadence_seconds=1.0).available_when == ()
@@ -2306,7 +2334,10 @@ def test_no_other_shipped_profile_declares_an_unavailable_reason() -> None:
             if policy.unavailable_reason is not None:
                 declared.add((model, str(path)))
 
-    assert declared == {("FTX-1", "receiver.main.operator_controls.att")}
+    assert declared == {
+        ("FTX-1", "receiver.main.operator_controls.att"),
+        ("FTX-1", "global.tx_state.rit_tx"),
+    }
 
 
 def test_ftx1_declares_when_manual_notch_and_attenuator_exist() -> None:
@@ -2374,6 +2405,8 @@ def test_available_when_is_declared_only_for_documented_fields() -> None:
         ("FTX-1", "global.meters.comp"),
         ("FTX-1", "global.meters.power"),
         ("FTX-1", "global.meters.swr"),
+        # MOR-6307: in split the selected side may not be the one transmitting.
+        ("FTX-1", "global.tx_state.rit_tx"),
         ("FTX-1", "receiver.main.active.freq_mode.filter_width"),
         # MOR-3677: a probe reading, not a guess: the radio-default flag is
         # published by the very SH read the width above comes from, so it

@@ -511,7 +511,6 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/semantic/__tests__/mor2907-standard-honest-pressed-pending.isolated.test.ts::MOR-2907 F3 — the wiring seam passes each armed signal to its host > passes pendingMode, pendingAgcMode and pendingAtt at the three host mounts",
   "src/semantic/__tests__/pressed-of.test.ts::pressedOf (MOR-1358) > has no runtime import edge — the safety allow-lists that name it depend on this",
   "src/semantic/__tests__/rx-audio.test.ts::RxAudioInstrumentHost admitted-target AF feedback seam (MOR-1687 F2) > declares the optional feedback prop and binds it to the set_af_level lane",
-  "src/semantic/__tests__/rx-tx-surface.component.test.ts::key intent gating > requires both action callbacks and binds them directly without a silent optional path",
   "src/semantic/__tests__/rx-tx-surface.component.test.ts::unknown TX target > prints no dash and no bare unit when the known target has no frequency",
   "src/semantic/__tests__/standard-face-shortcut-hints.test.ts::MOR-2793 Standard face shortcut-hint hosts > wires getShortcutHint into the Standard RF, AF and filter hosts",
   "src/semantic/__tests__/tx-aux.test.ts::TxAuxScalarHost admitted-target RF-power feedback seam (MOR-1687 F2) > declares the optional feedback prop and binds the rfPower lane through it",

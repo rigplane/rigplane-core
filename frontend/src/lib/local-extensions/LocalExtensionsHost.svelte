@@ -857,9 +857,10 @@
   }
 
   /* MOR-6379: the collapsed pills sit above the phone bottom bar (PTT)
-     instead of over it; without a bar the offset is exactly as before. */
+     instead of over it; without a bar the offset is exactly as before.
+     MOR-6531: and above the notice that can stand on that bar. */
   :global(:root:has(.m-tuning-strip)) .local-extension-stack--collapsed {
-    bottom: calc(var(--rp-bottom-bar-height, 0px) + 12px);
+    bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 12px);
   }
 
   /* MOR-6379: while a modal bottom sheet (TX settings) is open the
@@ -1067,7 +1068,7 @@
 
     /* MOR-6379: same bar clearance as above, with the narrow 8px offset. */
     :global(:root:has(.m-tuning-strip)) .local-extension-stack--collapsed {
-      bottom: calc(var(--rp-bottom-bar-height, 0px) + 8px);
+      bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 8px);
     }
 
     .local-extension-panel,

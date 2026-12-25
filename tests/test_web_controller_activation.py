@@ -128,7 +128,8 @@ async def test_remote_attach_can_reconnect_after_late_observed_ptt_off(
     acquired = await request(server, "POST", "/api/v1/controller", {"kind": "pro"})
     assert acquired.status == 201
     old_key = acquired.payload["controller_key"]
-    observe_ptt(server, ObservedPtt.ON)
+    observe_ptt(server, ObservedPtt.ON)  # the operator, at the radio
+    written = list(radio.wire)
     closed = _ClosingControlConnection()
     await server.attach_client_channel(
         closed,
@@ -140,7 +141,7 @@ async def test_remote_attach_can_reconnect_after_late_observed_ptt_off(
     assert closed.received
     assert json.loads(closed.sent[0])["type"] == "hello"
     await server._controller.settle()
-    assert radio.wire[-1] is False
+    assert radio.wire == written  # not ours: nothing is sent (MOR-6200)
     assert composition.authority.controller_quiescent()
     assert not server._controller_handler_tasks
     assert server._controller.status()["state"] == "blocked"
@@ -167,6 +168,40 @@ async def test_remote_attach_can_reconnect_after_late_observed_ptt_off(
     assert json.loads(reconnected.sent[0])["type"] == "hello"
     await server._controller.settle()
     assert server._controller.status()["state"] == "idle"
+
+
+@pytest.mark.timeout(5)
+async def test_a_dead_connection_does_not_keep_the_ended_remote_session(
+    production_station: tuple[_IcomActuator, ManagedTxComposition, WebServer],
+) -> None:
+    """The handler ended; the socket of the vanished peer is still closing."""
+    _radio, _composition, server = production_station
+    assert (
+        await request(server, "POST", "/api/v1/controller/mode", {"mode": "remote"})
+    ).status == 200
+    acquired = await request(server, "POST", "/api/v1/controller", {"kind": "pro"})
+    handler_ended, socket_closed = asyncio.Event(), asyncio.Event()
+
+    async def connection() -> None:
+        await server.attach_client_channel(
+            _ClosingControlConnection(),
+            "control",
+            ClientChannelParams(controller_key=acquired.payload["controller_key"]),
+            ("remote-peer", 0),
+            transport="datachannel",
+        )
+        handler_ended.set()
+        await socket_closed.wait()
+
+    serving = asyncio.create_task(connection())
+    try:
+        await handler_ended.wait()
+        await server._controller.settle()
+        fresh = await request(server, "POST", "/api/v1/controller", {"kind": "pro"})
+        assert fresh.status == 201
+    finally:
+        socket_closed.set()
+        await serving
 
 
 async def test_complete_production_composition_admits_host_remote_and_fences_old_input(
