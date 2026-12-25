@@ -159,7 +159,10 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         for leaf in ("freq_hz", "mode", "filter_num", "data_mode")
     ]
     before_pair = (
-        [(store.field(active).value, store.field(other).value) for active, other in relative_paths]
+        [
+            (store.field(active).value, store.field(other).value)
+            for active, other in relative_paths
+        ]
         if expected_letter is None
         else []
     )

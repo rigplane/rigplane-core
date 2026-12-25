@@ -2770,7 +2770,8 @@ class CivRuntime:
                 normal_poll=(
                     frame.command in (0x25, 0x26)
                     and frame.to_addr == CONTROLLER_ADDR
-                    and getattr(self._host, "external_cat_session_active", False) is not True
+                    and getattr(self._host, "external_cat_session_active", False)
+                    is not True
                     and (watch is None or not watch.active)
                 ),
             )

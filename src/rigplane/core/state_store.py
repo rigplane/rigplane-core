@@ -260,7 +260,9 @@ _VFO_PTT = FieldPath.global_("tx_state", "ptt")
 _VFO_SPLIT = FieldPath.global_("tx_state", "split")
 
 
-def _relative_vfo_pair(values: dict[FieldPath, object]) -> tuple[tuple[object, ...], ...]:
+def _relative_vfo_pair(
+    values: dict[FieldPath, object],
+) -> tuple[tuple[object, ...], ...]:
     return tuple(
         tuple(values[builder("0", "freq_mode", name)] for name in _VFO_PAIR_LEAVES)
         for builder in (FieldPath.active, FieldPath.unselected)
@@ -517,7 +519,10 @@ class StateStore:
             return self._empty_changeset(timestamp=observation.timestamp_monotonic)
 
         self._observation_seq += 1
-        if observation.value is not False and observation.path in (_VFO_PTT, _VFO_SPLIT):
+        if observation.value is not False and observation.path in (
+            _VFO_PTT,
+            _VFO_SPLIT,
+        ):
             self.reset_relative_vfo_poll()
         previous_freshness = (
             FreshnessState.UNKNOWN
@@ -673,7 +678,8 @@ class StateStore:
         values = {
             path: entry.value
             for path in retention.paths
-            if (entry := self._entries.get(path)) is not None and entry.value is not None
+            if (entry := self._entries.get(path)) is not None
+            and entry.value is not None
         }
         if values.keys() == retention.paths:
             retention.pair = _relative_vfo_pair(values)
@@ -695,7 +701,8 @@ class StateStore:
         retention.poll.update((item.path, item) for item in observations)
         newest = max(item.timestamp_monotonic for item in observations)
         poll = {
-            path: item for path, item in retention.poll.items()
+            path: item
+            for path, item in retention.poll.items()
             if newest - item.timestamp_monotonic <= retention.coherence_window
         }
         retention.poll = poll
@@ -791,7 +798,9 @@ class StateStore:
 
         if normal_poll and self._relative_vfo_swap_confirmed(retention, relative):
             changesets.append(
-                self.discard(self._relative_vfo_session_paths(retention) - retention.paths)
+                self.discard(
+                    self._relative_vfo_session_paths(retention) - retention.paths
+                )
             )
 
         for observation in relative:
