@@ -160,10 +160,11 @@ class _FrequencyCheck:
     confirmed yet.
     """
 
-    # MOR-6471: no radio we serve resolves coarser than 100 Hz in any mode,
-    # so a requested change smaller than that leaves the radio where it
-    # stood and is never reported as a refusal.
-    SUB_STEP_THRESHOLD_HZ = 100
+    # MOR-6471: no radio we serve resolves coarser than 10 Hz in any mode,
+    # so a requested change smaller than that — a 1 Hz move on a radio
+    # that tunes in 10 Hz steps — leaves the radio where it stood and is
+    # never reported as a refusal.
+    SUB_STEP_THRESHOLD_HZ = 10
 
     entry: "CommandQueueEntry"
     requested: int
@@ -597,7 +598,7 @@ class RigctldClientObservationPoller:
             # MOR-6471: a change smaller than the threshold leaves the
             # radio standing where it was — the 1 Hz scroll — and is not
             # a refusal. The threshold itself or larger still reports: a
-            # radio that cannot move 100 Hz is genuinely stuck.
+            # radio that cannot move 10 Hz is genuinely stuck.
             self._frequency_check = None
             return
         if not check.seen_unchanged:
