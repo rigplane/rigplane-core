@@ -372,7 +372,9 @@ async function setPressed(toggle: Locator, pressed: boolean, open: () => Promise
 
 async function openMore(page: Page, more: Locator) {
   const dialog = page.getByRole('dialog', { name: 'More scope controls' });
-  if (!(await dialog.isVisible())) await more.click({ timeout: 10_000 });
+  // Ask the key, not the dialog: a silent controller recovery (MOR-5983) removes both for a moment and brings
+  // MORE back open, so "no dialog right now" must not lead to a click onto its backdrop (MOR-6625).
+  if (await more.getAttribute('aria-expanded', { timeout: 10_000 }) !== 'true') await more.click({ timeout: 10_000 });
   await expect(dialog).toBeVisible({ timeout: 10_000 });
 }
 
