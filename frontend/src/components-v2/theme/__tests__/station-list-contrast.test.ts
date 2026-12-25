@@ -135,7 +135,6 @@ const fetchBtnColor = colorVar(
 const tuneBtnColor = colorVar(
   ruleBody(eibiStyle, /\.tune-btn\s*\{([^}]*)\}/),
 );
-const npLiveColor = colorVar(ruleBody(statusStyle, /\.np-live\s*\{([^}]*)\}/));
 
 const modalBg = bgVar(ruleBody(eibiStyle, /\.eibi-modal\s*\{([^}]*)\}/));
 const theadBg = bgVar(ruleBody(eibiStyle, /\.eibi-table\s+thead\s*\{([^}]*)\}/));
@@ -146,8 +145,6 @@ const detailRowBg = rgbaOf(ruleBody(eibiStyle, /\.detail-row\s+td\s*\{([^}]*)\}/
 const fetchBtnBg = rgbaOf(ruleBody(eibiStyle, /\.eibi-fetch-btn\s*\{([^}]*)\}/));
 const tuneBtnBg = rgbaOf(ruleBody(eibiStyle, /\.tune-btn\s*\{([^}]*)\}/));
 const statusBarBg = bgVar(ruleBody(statusStyle, /\.status-bar\s*\{([^}]*)\}/));
-const nowPlayingBg = rgbaOf(ruleBody(statusStyle, /\.now-playing\s*\{([^}]*)\}/));
-const npLiveBg = rgbaOf(ruleBody(statusStyle, /\.np-live\s*\{([^}]*)\}/));
 
 /** Split a captured `var(--name[, fallback])` into its token name and fallback. */
 function varRef(expr: string): { name: string; fallback: string | null } {
@@ -161,23 +158,22 @@ const sortableHoverRef = varRef(sortableHoverColor);
 const pageBtnHoverRef = varRef(pageBtnHoverColor);
 const fetchBtnRef = varRef(fetchBtnColor);
 const tuneBtnRef = varRef(tuneBtnColor);
-const npLiveRef = varRef(npLiveColor);
 const modalRef = varRef(modalBg);
 const theadRef = varRef(theadBg);
-const statusBarRef = varRef(statusBarBg);
 
-describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () => {
+// The now-playing mark in the status bar is not measured here: MOR-6492 replaced
+// the green LIVE mark with a deliberately dim "by schedule" mark.
+describe('MOR-6393: station list text clears 4.5:1 in every theme', () => {
   it('components read the pinned tokens and surfaces', () => {
     // Text colours: the S meter colour for list text, the cyan badge colour
-    // for text on a cyan tint of its own, the SWR green for the LIVE mark.
+    // for text on a cyan tint of its own.
     expect(colFreqColor).toBe('var(--v2-meter-source-s-text)');
     expect(sortableHoverColor).toBe('var(--v2-meter-source-s-text)');
     expect(pageBtnHoverColor).toBe('var(--v2-meter-source-s-text)');
     expect(fetchBtnColor).toBe('var(--v2-badge-cyan-text)');
     expect(tuneBtnColor).toBe('var(--v2-badge-cyan-text)');
-    expect(npLiveColor).toBe('var(--v2-meter-source-swr-text)');
     // Surfaces: the modal and its header on the card, the status bar on the
-    // darkest surface; tints stay the composited cyan/green/violet values.
+    // darkest surface; tints stay the composited cyan values.
     expect(modalBg).toMatch(/var\(--v2-bg-card[,)]/);
     expect(theadBg).toMatch(/var\(--v2-bg-card[,)]/);
     expect(statusBarBg).toMatch(/var\(--v2-bg-darkest[,)]/);
@@ -185,8 +181,6 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
     expect(detailRowBg).toEqual([0, 212, 255, 0.03]);
     expect(fetchBtnBg).toEqual([0, 212, 255, 0.1]);
     expect(tuneBtnBg).toEqual([0, 212, 255, 0.15]);
-    expect(nowPlayingBg).toEqual([192, 132, 252, 0.08]);
-    expect(npLiveBg).toEqual([74, 222, 128, 0.15]);
   });
 
   const base = parseTokens(readFileSync(join(THEME_DIR, 'tokens.css'), 'utf-8'));
@@ -209,7 +203,7 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
   const MIN_RATIO = 4.5;
 
   for (const { id, tokens } of skins) {
-    it(`${id}: station text and LIVE mark are >= ${MIN_RATIO}:1`, () => {
+    it(`${id}: station text is >= ${MIN_RATIO}:1`, () => {
       // Measure the colours the components actually declare: a component
       // that switches to an unreadable variable must fail here, not just
       // in the pin test above.
@@ -224,10 +218,8 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
       const pageBtnHoverFg = paint(pageBtnHoverRef);
       const fetchFg = paint(fetchBtnRef);
       const tuneFg = paint(tuneBtnRef);
-      const liveFg = paint(npLiveRef);
       const modalRgb = paint(modalRef);
       const theadRgb = paint(theadRef);
-      const statusRgb = paint(statusBarRef);
 
       // Frequency column: on the modal card, and in an expanded row (cyan tint).
       const expandedCard = composite(modalRgb, expandedBg);
@@ -236,12 +228,6 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
       const fetchBg = composite(modalRgb, fetchBtnBg);
       // Tune button: inside the expanded detail row (detail tint over card).
       const tuneBg = composite(composite(modalRgb, detailRowBg), tuneBtnBg);
-      // LIVE mark: green tint over the now-playing tint over the status bar.
-      const liveBg = composite(
-        composite(statusRgb, nowPlayingBg),
-        npLiveBg,
-      );
-
       const pairs: Array<{ label: string; fg: [number, number, number]; bg: [number, number, number] }> = [
         { label: 'frequency column', fg: colFreqFg, bg: modalRgb },
         { label: 'frequency column (expanded row)', fg: colFreqFg, bg: expandedCard },
@@ -249,7 +235,6 @@ describe('MOR-6393: station list and LIVE mark clear 4.5:1 in every theme', () =
         { label: 'page button hover', fg: pageBtnHoverFg, bg: modalRgb },
         { label: 'fetch button', fg: fetchFg, bg: fetchBg },
         { label: 'tune button (expanded row)', fg: tuneFg, bg: tuneBg },
-        { label: 'LIVE mark', fg: liveFg, bg: liveBg },
       ];
 
       for (const { label, fg, bg } of pairs) {
