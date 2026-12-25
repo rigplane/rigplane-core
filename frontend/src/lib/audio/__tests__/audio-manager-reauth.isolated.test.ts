@@ -128,7 +128,8 @@ describe('production runtime controller recovery (MOR-5728)', () => {
         }
         if (mode === 'local') return reply(hostWire.controllerStatus);
         if (new Headers(init?.headers).has('X-RigPlane-Controller')) {
-          return reply(invalid ? hostWire.controllerStatusRemoteIdle : {
+          // A remote station refuses a stale key here, as it does on an upgrade.
+          return invalid ? reply(hostWire.controllerInvalidRefusal, 403) : reply({
             ...hostWire.controllerStatusRemoteHeld, generation: hostWire.controllerGrantRemote.generation + posts - 1,
           });
         }
@@ -136,9 +137,14 @@ describe('production runtime controller recovery (MOR-5728)', () => {
       }
       if (path === '/api/v1/managed-transmit') {
         reads.push(new Headers(init?.headers).get('X-RigPlane-Controller') ?? '');
-        return invalid ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
+        // Only a local station checks the key on this read (MOR-5768): a remote
+        // one serves it, and refuses a stale key on the controller status read.
+        return invalid && mode === 'local' ? reply(hostWire.controllerInvalidRefusal, 403) : reply({});
       }
       if (path === '/api/v1/capabilities') return reply(caps());
+      // A remote station refuses a command that carries no live key, transmission-ending
+      // ones aside. Only the keyless row below sends a command, and it states that.
+      if (path === '/api/v1/commands' && invalid) return reply(hostWire.controllerInvalidRefusal, 403);
       return reply({});
     }));
   });
@@ -262,8 +268,16 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     expect(env.notices).toEqual([]);
   });
 
-  it.each(['local', 'remote'] as const)('retries a stale %s managed-transmit HTTP read once with the fresh credential, silently', async selectedMode => {
-    mode = selectedMode;
+  it('a remote station serves a managed-transmit read with a stale key: no claim, no notice', async () => {
+    const env = await rig();
+    const { apiFetch } = await import('../../api/api-fetch');
+    invalid = true;
+    expect((await apiFetch('/api/v1/managed-transmit')).status).toBe(200);
+    expect(reads).toEqual([KEY1]); expect(posts).toBe(1); expect(env.notices).toEqual([]);
+  });
+
+  it('retries a stale local managed-transmit HTTP read once with the fresh credential, silently', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
@@ -277,6 +291,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('reports only the final HTTP refusal, with one claim and one request retry', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     const { ControllerClientError } = await import('../../transport/controller-client');
@@ -290,6 +305,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('a failed HTTP claim reports its typed busy code once without retrying the read', async () => {
+    mode = 'local';
     const env = await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true; refuseClaim = true;
@@ -298,6 +314,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   });
 
   it('concurrent HTTP and media refusals share one claim', async () => {
+    mode = 'local';
     const env = await demand('audio');
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
@@ -322,7 +339,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     const transport = await import('../../transport/ws-client');
     const { apiFetch } = await import('../../api/api-fetch');
     const notify = vi.fn(); transport.onMessage(notify); invalid = true;
-    expect((await apiFetch('/api/v1/managed-transmit')).status).toBe(403);
+    expect((await apiFetch('/api/v1/commands', { method: 'POST', body: '{}' })).status).toBe(403);
     expect(posts).toBe(0); expect(notify).not.toHaveBeenCalled();
   });
 
@@ -331,6 +348,7 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     new Headers({ 'X-RigPlane-Controller': KEY1 }),
     [['X-RigPlane-Controller', KEY1]] as [string, string][],
   ])('replaces the stale caller header on retry (%j)', async headers => {
+    mode = 'local';
     await rig();
     const { apiFetch } = await import('../../api/api-fetch');
     invalid = true;
