@@ -41,7 +41,9 @@ def test_front_panel_exchange_profile_data(tmp_path: Path) -> None:
     profile = tmp_path / "ic7300.toml"
     original = (rigs_dir / profile.name).read_text()
     profile.write_text(
-        original.replace("front_panel_exchange = false", 'front_panel_exchange = "false"')
+        original.replace(
+            "front_panel_exchange = false", 'front_panel_exchange = "false"'
+        )
     )
     with pytest.raises(RigLoadError, match="front_panel_exchange must be a boolean"):
         load_rig(profile)

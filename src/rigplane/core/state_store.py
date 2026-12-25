@@ -523,7 +523,8 @@ class StateStore:
 
         self._observation_seq += 1
         if observation.path in (_VFO_PTT, _VFO_SPLIT) and (
-            observation.value is not False or getattr(previous_entry, "value", None) is True
+            observation.value is not False
+            or getattr(previous_entry, "value", None) is True
         ):
             self.reset_relative_vfo_poll(identity_stale=True)
         previous_freshness = (
