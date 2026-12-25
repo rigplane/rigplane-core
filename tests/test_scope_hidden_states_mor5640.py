@@ -146,13 +146,15 @@ def test_enable_control_codecs_match_shared_golden() -> None:
 
 @pytest.fixture
 async def virtual_clock() -> AsyncGenerator[VirtualClock, None]:
-    """The suite's ``virtual_clock``, started on a fixed whole second (MOR-6611).
+    """The suite's ``virtual_clock``, started on a whole second behind the host's uptime.
 
     These rows assert ages at exact window boundaries. The shared fixture starts
-    at the host's uptime, from where ``(start + 10) - start`` can round above 10,
-    so a row then fails on some hosts only.
+    at the uptime itself, from where ``(start + 10) - start`` can round above 10,
+    so a row then fails on some hosts only (MOR-6611); whole numbers add exactly.
+    Behind, because the state store snapshot reads ``time.monotonic()``: a clock
+    ahead of it makes a fresh observation look newer than the snapshot.
     """
-    clock = VirtualClock(start=1000.0)
+    clock = VirtualClock(start=64.0)
     loop = asyncio.get_running_loop()
     clock.install(loop)
     try:
