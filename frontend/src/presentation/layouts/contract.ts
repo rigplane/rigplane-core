@@ -275,6 +275,29 @@ export function registerLayout(manifest: LayoutManifest): void {
 export function getLayout(id: string): LayoutManifest | undefined {
   return registry.get(id);
 }
+
+/**
+ * MOR-6575 — walk the `fallbackLayoutId` chain from `startId`, returning the
+ * first id `isOffered` accepts (starting with `startId` itself), or `null`
+ * when the chain runs out. A visited set bounds ids that name an already
+ * seen hop. The predicate owns admission (menu offer, live topology, ...);
+ * the chain owns the order — one walk, shared by `skins/registry.ts:
+ * resolveWithFallback` and the `getLayoutMode` fallback below.
+ */
+export function followFallbackChain(
+  startId: string,
+  isOffered: (id: string) => boolean,
+): string | null {
+  if (isOffered(startId)) return startId;
+  const visited = new Set<string>([startId]);
+  let candidate = getLayout(startId)?.fallbackLayoutId ?? null;
+  while (candidate !== null && !visited.has(candidate)) {
+    visited.add(candidate);
+    if (isOffered(candidate)) return candidate;
+    candidate = getLayout(candidate)?.fallbackLayoutId ?? null;
+  }
+  return null;
+}
 export function listLayoutIds(): readonly string[] {
   return Array.from(registry.keys());
 }

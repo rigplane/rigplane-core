@@ -58,6 +58,7 @@ import {
   setAutoLanModInputEnabled,
 } from '../mod-input-auto.svelte';
 import { getTxAudioControl } from '../tx-adapter';
+import { MOD_INPUT_SOURCES } from '$lib/radio/mod-input';
 import type { ServerState } from '$lib/types/state';
 
 function receiver(dataMode: number) {
@@ -114,7 +115,7 @@ function useDualReceiverCapabilities(): void {
   setCapabilities({
     capabilities: ['data_mode'],
     dataModeCount: 3,
-    dataModeInputs: [0, 1, 2, 3, 4, 5].map(value => ({ value, label: String(value) })),
+    dataModeInputs: MOD_INPUT_SOURCES,
     receivers: 2,
     vfoScheme: 'main_sub',
     audioTx: true,
@@ -148,7 +149,7 @@ beforeEach(() => {
   setCapabilities({
     capabilities: ['data_mode'],
     dataModeCount: 3,
-    dataModeInputs: [0, 1, 2, 3, 4, 5].map(value => ({ value, label: String(value) })),
+    dataModeInputs: MOD_INPUT_SOURCES,
     audioTx: true,
     audioTxRoute: 'lan',
     audioTxRequiredModInputSource: 5,
@@ -370,6 +371,53 @@ describe('one-click Set LAN (MOR-617)', () => {
       name: 'set_data_off_mod_input',
       params: { source: 5 },
     });
+  });
+});
+
+describe('a radio that numbers its inputs differently (Xiegu G7250)', () => {
+  const warn = (source: number): void => {
+    setCapabilities({
+      // Over LAN this radio offers its inputs but not DATA.
+      capabilities: ['mod_input_routing'],
+      dataModeCount: 1,
+      dataModeInputs: [{ value: 0, label: 'MIC' }, { value: 3, label: 'LAN' }],
+      audioTx: true,
+      audioTxRoute: 'lan',
+      audioTxRequiredModInputSource: 3,
+      stateContractVersion: 1,
+      providerGeneration: 0,
+    } as never);
+    setState({ main: receiver(0), dataOffModInput: source });
+    armModInputTxGuard();
+  };
+
+  it('warns at MIC and Set LAN sends 3', () => {
+    warn(0);
+    expect(deriveModInputTxGuardProps()).toEqual({ visible: true, sourceLabel: 'MIC' });
+
+    getModInputTxGuardHandlers().onSetLan();
+
+    expect(dispatchRadioIntent).toHaveBeenCalledTimes(1);
+    expect(dispatchRadioIntent).toHaveBeenCalledWith({
+      name: 'set_data_off_mod_input',
+      params: { source: 3 },
+    });
+  });
+
+  it('is quiet at LAN', () => {
+    warn(3);
+    expect(deriveModInputTxGuardProps().visible).toBe(false);
+  });
+
+  it('only warns when the window starts a transmission, whatever is stored', async () => {
+    setAutoLanModInputEnabled(true);
+    warn(0);
+    dismissModInputTxGuard();
+
+    await getTxAudioControl().startManagedTx();
+
+    expect(deriveModInputTxGuardProps().visible).toBe(true);
+    expect(dispatchRadioIntent).not.toHaveBeenCalled();
   });
 });
 

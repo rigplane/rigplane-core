@@ -25,12 +25,34 @@ import {
   setLayout as setWorkspaceLayout,
 } from '../../presentation/workspace/store.svelte';
 import { normalizeLayoutMode, type LayoutMode } from '../../presentation/layout-mode';
+import { followFallbackChain } from '../../presentation/layouts/contract';
+// Side-effect import, the same idiom `skins/registry.ts` uses for the same
+// registry: it populates the layout manifests `followFallbackChain` resolves
+// against. `presentation/**` declares no store/runtime dependency back into
+// `lib/stores`, so this edge cannot cycle.
+import '../../presentation/layouts/declarations';
+import { isLayoutOffered } from '../local-extensions/host-ui';
 
 export { normalizeLayoutMode, type LayoutMode, type CanonicalLayoutMode } from '../../presentation/layout-mode';
 
-/** Reactive: the workspace store's `$state` is the backing cell. */
-export function getLayoutMode(): LayoutMode {
-  return getWorkspace().layout;
+/**
+ * Reactive: the workspace store's `$state` is the backing cell.
+ *
+ * MOR-6565 — the fallback for a saved or requested layout the shipped build
+ * does not offer (a hidden layout): the declared
+ * `fallbackLayoutId` chain is followed (MOR-6575: `followFallbackChain`,
+ * next to `getLayout` in `presentation/layouts/contract.ts`) until a value
+ * the shipped build offers — `peer-split`/`unified-instrument`/
+ * `panadapter-first` therefore read as their manifest fallback
+ * (`lcd-cockpit`), while `sdr-test`/`dual-sdr-face` (no fallback declared)
+ * still read as AUTO. The stored workspace value is untouched (the validator
+ * still accepts it), so a development build or the e2e opt-in keeps mounting
+ * the stored layout.
+ */
+export function getLayoutMode(development = import.meta.env.DEV): LayoutMode {
+  const stored = getWorkspace().layout;
+  return (followFallbackChain(stored, (id) => isLayoutOffered(id, development)) as LayoutMode | null)
+    ?? 'auto';
 }
 
 export function setLayoutMode(m: LayoutMode): void {

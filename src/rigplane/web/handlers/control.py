@@ -232,6 +232,7 @@ from ...radio_protocol import (
     ControlDomainCapable,
     MemoryCapable,
     PowerControlCapable,
+    ProviderOwnedStateCapable,
 )
 
 __all__ = ["ControlHello", "ControlHandler", "control_hello_message"]
@@ -3143,6 +3144,22 @@ class ControlHandler:
                     raise ValueError(
                         "command set_rf_power is not supported by this radio "
                         "(radio does not implement PowerControlCapable)"
+                    )
+                if isinstance(
+                    radio, ProviderOwnedStateCapable
+                ) and not radio.supports_command("set_rf_power"):
+                    # MOR-6177: the structural protocol above passes for a
+                    # provider-owned backend whose daemon never listed the
+                    # set level (its methods all exist) -- the daemon's own
+                    # statement decides, so the write is refused at
+                    # admission instead of failing at execution. Only a
+                    # provider-owned backend is asked: a native backend's
+                    # ``supports_command`` never promised this command, so
+                    # its admission stays the structural check above,
+                    # exactly as before MOR-6177.
+                    raise ValueError(
+                        "command set_rf_power is not supported by this radio "
+                        "(radio does not list the RFPOWER set level)"
                     )
                 level = _level_for_power(params["level"], radio)
                 # Tag the unit per radio's wire-level scale. Icom CI-V

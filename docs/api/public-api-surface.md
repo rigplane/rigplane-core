@@ -275,7 +275,8 @@ refused when unsupported, unknown, already at the requested state, or remote.
 Radio Controls opens the layout's controls dialog, or shared radio panels when
 the layout has no dialog. Layout/theme setters use
 the same workspace/theme writers as the UI; invalid IDs return `false`.
-Release layout lists exclude test layouts; development retains `sdr-test`.
+Release layout lists exclude the test layout (`sdr-test`) and the display-only
+`dual-sdr-face`, and `setLayout` returns `false` for them; development retains both.
 
 Listening snapshots expose `mode` (`local`, `live`, `mute`), `level` (normalized
 radio AF or browser gain, `null` when unobserved), `target` (`radio` or

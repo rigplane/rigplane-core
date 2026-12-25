@@ -35,6 +35,7 @@
   import { getAvailableThemes, setThemeUserChoice } from '../theme/theme-switcher';
   import { t } from '$lib/i18n';
   import { getLayoutOptions } from '$lib/local-extensions/host-ui';
+  import { getLayoutMode } from '$lib/stores/layout.svelte';
   const visibleLayouts = WORKSPACE_LAYOUT_IDS.filter(id => getLayoutOptions().some(option => option.value === id));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
@@ -132,7 +133,7 @@
 
   <label class="ws-row">
     <span>{t('core.settings.workspace.layoutLabel')}</span>
-    <select data-testid="workspace-layout-select" value={workspace.layout} onchange={handleLayoutChange}>
+    <select data-testid="workspace-layout-select" value={getLayoutMode()} onchange={handleLayoutChange}>
       {#each visibleLayouts as id (id)}
         <option value={id}>{humanize(id)}</option>
       {/each}

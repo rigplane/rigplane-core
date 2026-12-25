@@ -32,6 +32,7 @@ from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
 from rigplane.runtime.managed_tx_effect_lane import (
     ManagedTxActuator,
     ManagedTxEffectLane,
+    ReleaseLinkReopenable,
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
@@ -710,6 +711,25 @@ class ManagedTxComposition:
                 self._shutdown_task = task
         return await asyncio.shield(task)
 
+    async def _restore_release_link(self) -> None:
+        """Bring a lost link back while the shutdown still owes a release.
+
+        MOR-6465: a backend's own reconnect can wait longer than the drain. It
+        only restores the link; the authority alone owns the release.
+        """
+        actuator = self._actuator
+        if not isinstance(actuator, ReleaseLinkReopenable):
+            return
+        timing = actuator.release_link_timing
+        while True:
+            if self.release_required and not actuator.release_link_up:
+                try:
+                    async with asyncio.timeout(timing.attempt_s):
+                        await actuator.reopen_release_link()
+                except Exception:
+                    logger.debug("managed TX release link still down", exc_info=True)
+            await asyncio.sleep(timing.retry_s)
+
     async def _complete_shutdown(self, termination: asyncio.Event) -> ShutdownResult:
         try:
             task = self._transition_task
@@ -736,9 +756,14 @@ class ManagedTxComposition:
             if not self.startup_settled:
                 # Unknown counts as ours: the shutdown below then releases, once.
                 self._abort_fence.unrecorded_tx = True
-            result = await self._authority.shutdown(
-                retire_provider=retire, termination=termination
-            )
+            link = asyncio.create_task(self._restore_release_link())
+            link.add_done_callback(self._harvest)
+            try:
+                result = await self._authority.shutdown(
+                    retire_provider=retire, termination=termination
+                )
+            finally:
+                link.cancel()
             terminal = self._active_provider
             self._active_provider = None
             self._live_transport_identity = None

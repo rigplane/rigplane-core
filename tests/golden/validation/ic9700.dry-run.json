@@ -164,8 +164,8 @@
     },
     {
       "check_id": "mod_input.set",
-      "status": "unsupported",
-      "declaration": "unsupported"
+      "status": "skip",
+      "declaration": "supported"
     },
     {
       "check_id": "mode.set",

@@ -18,7 +18,7 @@ vi.mock('$lib/stores/radio.svelte', () => ({
 
 vi.mock('$lib/stores/capabilities.svelte', () => ({
   getCapabilities: vi.fn(() => ({
-    capabilities: ['bsr', 'preamp', 'attenuator', 'agc', 'nr', 'nb', 'notch', 'ip_plus', 'split', 'dual_rx'],
+    capabilities: ['bsr', 'preamp', 'attenuator', 'agc', 'nr', 'nb', 'notch', 'ip_plus', 'split', 'dual_rx', 'data_mode'],
     stateContractVersion: 1,
     providerGeneration: 31,
     receivers: 2,

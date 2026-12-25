@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 from unittest.mock import ANY, AsyncMock
 
 import pytest
 
 from _caps import FULL_ICOM_CAPS
+from fake_rigctld import FakeRigctldServer, FakeRigctldState
+from rigplane.backends.rigctld_client import RigctldClientRadio
 from test_radio import MockTransport
 
 from _helpers import wrap_civ_in_udp
@@ -99,6 +103,14 @@ def mock_radio() -> AsyncMock:
 
 @pytest.fixture
 def handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
+    return RigctldHandler(mock_radio, config)
+
+
+@pytest.fixture
+def ic7610_handler(mock_radio: AsyncMock, config: RigctldConfig) -> RigctldHandler:
+    """The mock names its model, so the handler resolves that profile."""
+    mock_radio.profile = None  # else the auto-made mock attribute wins
+    mock_radio.model = "IC-7610"
     return RigctldHandler(mock_radio, config)
 
 
@@ -2034,8 +2046,10 @@ async def test_set_split_vfo(handler: RigctldHandler, mock_radio: AsyncMock) -> 
 
 
 @pytest.mark.asyncio
-async def test_dump_state(handler: RigctldHandler, mock_radio: AsyncMock) -> None:
-    resp = await handler.execute(get_cmd("dump_state"))
+async def test_dump_state(
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
+) -> None:
+    resp = await ic7610_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     lines = resp.values
 
@@ -2070,7 +2084,7 @@ async def test_dump_state(handler: RigctldHandler, mock_radio: AsyncMock) -> Non
     assert lines[16] == "0"  # announces
     # Lines 17-18: preamp/attenuator — space-separated ints, 0-terminated
     assert lines[17] == "12 20 0"
-    assert lines[18] == "6 12 18 0"
+    assert lines[18] == "3 6 9 12 15 18 21 0"
     # Lines 19-24: capability bitmasks — bare hex/int, no label prefix
     assert lines[19] == "0x00011B3E"  # has_get_func
     assert lines[20] == "0x00011B3E"  # has_set_func
@@ -2968,20 +2982,20 @@ async def test_get_level_preamp_off(
 
 @pytest.mark.asyncio
 async def test_get_level_preamp_1(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
     mock_radio.get_preamp = AsyncMock(return_value=1)
-    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    resp = await ic7610_handler.execute(get_cmd("get_level", "PREAMP"))
     assert resp.ok
     assert resp.values[0] == "12"
 
 
 @pytest.mark.asyncio
 async def test_get_level_preamp_2(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
     mock_radio.get_preamp = AsyncMock(return_value=2)
-    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    resp = await ic7610_handler.execute(get_cmd("get_level", "PREAMP"))
     assert resp.ok
     assert resp.values[0] == "20"
 
@@ -3267,18 +3281,18 @@ async def test_set_level_preamp_off(
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_12db(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "12"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "12"))
     assert resp.ok
     mock_radio.set_preamp.assert_awaited_once_with(1)
 
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_20db(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "20"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "20"))
     assert resp.ok
     mock_radio.set_preamp.assert_awaited_once_with(2)
 
@@ -3323,27 +3337,84 @@ async def test_set_level_preamp_pending_native_index_returns_db(
 
 @pytest.mark.asyncio
 async def test_set_level_preamp_out_of_domain_returns_einval_not_a_write(
-    handler: RigctldHandler, mock_radio: AsyncMock
+    ic7610_handler: RigctldHandler, mock_radio: AsyncMock
 ) -> None:
-    """MOR-1523 R1: this legacy Icom fallback path (used whenever
-    ``create_routing()`` returns ``None`` — every Icom radio, since none of
-    them implement ``RigctldRoutable``) snaps ``L PREAMP 20`` to the nearest
-    of the hardcoded ``_PREAMP_IDX_TO_DB = [0, 12, 20]`` table (idx=2), then
-    calls ``radio.set_preamp(2)`` unconditionally — it has no idea whether
-    the connected profile's declared ``[preamp] values`` domain actually
-    includes 2. An X6200 declares only ``[0, 1]`` (no second preamp stage);
-    MOR-1523's new ``IcomRadio.set_preamp()`` validation seat now raises
-    ``ValueError`` for that radio's idx=2, and this test proves the raise
-    reaches the rigctl client as ``RPRT`` ``EINVAL`` (via the handler's
-    top-level ``except ValueError`` mapping) instead of the byte silently
-    reaching the transport, which is what happened before this PR."""
+    """MOR-1523 R1: a level the radio's own validation refuses reaches the
+    rigctl client as ``EINVAL``, not as a byte on the transport."""
     mock_radio.set_preamp = AsyncMock(
         side_effect=ValueError("Preamp level must be one of [0, 1] for X6200, got 2")
     )
-    resp = await handler.execute(set_cmd("set_level", "PREAMP", "20"))
+    resp = await ic7610_handler.execute(set_cmd("set_level", "PREAMP", "20"))
     assert not resp.ok
     assert resp.error == HamlibError.EINVAL
     mock_radio.set_preamp.assert_awaited_once_with(2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "sent", "step", "read_back"),
+    [
+        ("X6200", "20", 1, "12"),  # one stage only: nearest is step 1
+        ("IC-7300", "12", 1, "12"),
+        ("IC-705", "20", 2, "20"),
+    ],
+)
+async def test_preamp_numbers_come_from_the_profile(
+    mock_radio: AsyncMock,
+    config: RigctldConfig,
+    model: str,
+    sent: str,
+    step: int,
+    read_back: str,
+) -> None:
+    """MOR-3879: only the steps the profile declares can be selected."""
+    mock_radio.profile = resolve_radio_profile(model=model)
+    mock_radio.get_preamp = AsyncMock(return_value=step)
+    handler = RigctldHandler(mock_radio, config)
+
+    assert (await handler.execute(set_cmd("set_level", "PREAMP", sent))).ok
+    mock_radio.set_preamp.assert_awaited_once_with(step)
+    resp = await handler.execute(get_cmd("get_level", "PREAMP"))
+    assert resp.values == [read_back]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["PREAMP", "ATT"])
+async def test_level_on_is_refused_when_the_daemon_names_no_step(level: str) -> None:
+    """MOR-3879: snapping to the only known step, off, would answer success."""
+    state = FakeRigctldState(
+        dump_state_model_id=1, preamp_db_values=(), attenuator_db_values=()
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(set_cmd("set_level", level, "10"))
+            assert resp.error == HamlibError.EINVAL
+            assert not [c for c in server.commands_seen if c.startswith("L ")]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_external_daemon_steps_are_served_unchanged() -> None:
+    """MOR-3879: a daemon's own lists pass through, not a CI-V ladder."""
+    state = FakeRigctldState(
+        dump_state_model_id=2037, preamp_db_values=(10,), attenuator_db_values=(12,)
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            lines = (await handler.execute(get_cmd("dump_state"))).values
+            assert (lines[17], lines[18]) == ("10 0", "12 0")
+            assert (await handler.execute(set_cmd("set_level", "PREAMP", "10"))).ok
+            assert (await handler.execute(set_cmd("set_level", "ATT", "12"))).ok
+            assert (state.preamp_db, state.att_db) == (10, 12)
+        finally:
+            await radio.disconnect()
 
 
 @pytest.mark.asyncio
@@ -4027,26 +4098,29 @@ def yaesu_handler(yaesu_radio: AsyncMock, config: RigctldConfig) -> RigctldHandl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("index", [1, 2])
-async def test_yaesu_preamp_read_after_write_preserves_native_index(
-    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock, index: int
+@pytest.mark.parametrize(("index", "number"), [(1, 1), (2, 2), (2, 20)])
+async def test_yaesu_preamp_read_after_write_uses_wire_number(
+    yaesu_radio: AsyncMock, config: RigctldConfig, index: int, number: int
 ) -> None:
-    write = parse_line(f"L PREAMP {index}".encode("ascii"))
+    if number != index:
+        yaesu_radio.profile = replace(
+            resolve_radio_profile(model="FTX-1"), pre_hamlib_db={1: 12, 2: 20}
+        )
+    handler = RigctldHandler(yaesu_radio, config)
+    write = parse_line(f"L PREAMP {number}".encode("ascii"))
     read = parse_line(b"l PREAMP")
 
-    assert (await yaesu_handler.execute(write, session_id="yaesu-preamp")).ok
-    resp = await yaesu_handler.execute(read, session_id="yaesu-preamp")
+    assert (await handler.execute(write, session_id="yaesu-preamp")).ok
+    resp = await handler.execute(read, session_id="yaesu-preamp")
 
     assert resp.ok
-    assert resp.values == [str(index)]
+    assert resp.values == [str(number)]
     yaesu_radio.set_preamp.assert_awaited_once_with(index)
     yaesu_radio.get_preamp.assert_not_awaited()
 
 
 def _real_ftx1_preamp_radio(replies: dict[str, str]) -> YaesuCatRadio:
     """The production FTX-1 radio over a scripted transport."""
-    from pathlib import Path
-
     from rigplane.profiles.rig_loader import load_rig
 
     rig = load_rig(Path(__file__).resolve().parents[1] / "rigs" / "ftx1.toml")
@@ -4110,16 +4184,18 @@ async def test_ftx1_preamp_follows_the_selected_or_named_receiver(
     ("vfo_arg", "kwargs"), [("VFOA", {}), ("VFOB", {"receiver": 1})]
 )
 async def test_dual_rx_preamp_names_the_sub_receiver(
-    dual_rx_handler: RigctldHandler,
     dual_rx_radio: AsyncMock,
+    config: RigctldConfig,
     vfo_arg: str,
     kwargs: dict[str, int],
 ) -> None:
     """MOR-6307: on a dual-receiver radio without a routing strategy (IC-7610
     style) SUB's preamp is read and written with ``receiver=1``; MAIN's call
     is unchanged."""
+    dual_rx_radio.profile = resolve_radio_profile(model="IC-7610")
     dual_rx_radio.get_preamp = AsyncMock(return_value=2)
     dual_rx_radio.set_preamp = AsyncMock()
+    dual_rx_handler = RigctldHandler(dual_rx_radio, config)
 
     resp = await dual_rx_handler.execute(_vfo_get_cmd("get_level", vfo_arg, "PREAMP"))
     assert resp.ok
@@ -5665,9 +5741,9 @@ async def test_icom_get_func_still_works(
 
 @pytest.mark.asyncio
 async def test_icom_dump_state_unchanged(
-    handler: RigctldHandler,
+    ic7610_handler: RigctldHandler,
 ) -> None:
-    resp = await handler.execute(get_cmd("dump_state"))
+    resp = await ic7610_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "3078"  # IC-7610 model
 
@@ -7618,6 +7694,220 @@ async def test_stale_state_cached_read_refusal_logged_once(
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
+
+
+# ---------------------------------------------------------------------------
+# Serving an external rigctld radio (MOR-6177)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
+    """Core's rigctld server serves an external daemon in Hamlib's units.
+
+    ``meters.s_meter`` on this backend is dB relative to S9 (not a raw
+    0..241 value), ``operator_controls.power_level`` a 0..1 fraction and
+    SWR a true ratio: the server must not re-scale them through the
+    profile radios' raw-domain formulas. The legacy mirror is never
+    consulted for this backend (its getters leave ``self._state``
+    alone), so the answers come from the daemon's live reads.
+    ``\\get_powerstat`` answers the server's reachable state, as for
+    every radio.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.ok
+            assert resp.values == ["-40"]
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == [f"{128 / 255:.6f}"]
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.ok
+            assert float(resp.values[0]) == pytest.approx(1.2)
+
+            resp = await handler.execute(get_cmd("get_powerstat"))
+            assert resp.ok
+            assert resp.values == ["1"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_rfpower_without_meters() -> None:
+    state = FakeRigctldState(
+        dump_state_get_level="0x1000",
+        dump_state_set_level="0x0",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == [f"{128 / 255:.6f}"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_rigctld_unlisted_level_is_enimpl() -> None:
+    """A daemon that lists no meter/power levels: no fabricated readings.
+
+    STRENGTH must not invent S0, RFPOWER must not answer ~0, and the
+    backend refusal must surface as ENIMPL rather than EINTERNAL.
+    """
+    state = FakeRigctldState(
+        dump_state_get_level="0x1",
+        dump_state_set_level="0x1",
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            handler = RigctldHandler(radio, RigctldConfig())
+            server.commands_seen.clear()
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "SWR"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(set_cmd("set_level", "RFPOWER", "0.5"))
+            assert resp.error == HamlibError.ENIMPL
+
+            assert not any(
+                command.startswith(("l STRENGTH", "l RFPOWER", "l SWR", "L RFPOWER"))
+                for command in server.commands_seen
+            )
+        finally:
+            await radio.disconnect()
+
+
+def _recorded_rigctld_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version."""
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
+    )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "hamlib_version"), [(1036, "4_7_2"), (2037, "4_7_2")]
+)
+async def test_get_level_rfpower_meter_external_fallback_answers_fraction(
+    model_id: int, hamlib_version: str
+) -> None:
+    """``l RFPOWER_METER`` with no fresh value answers the live fraction.
+
+    The recorded FT-891 and TS-590SG daemons both list the meter: with
+    nothing fresh in the store the direct fallback answers the live
+    0.5 read as 128/255 -- never the raw 0..255 number. Profile radios
+    keep their raw answers (pinned by ``test_get_level_rfpower_meter``).
+    """
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.ok
+            assert resp.values == [f"{128 / 255:.6f}"]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "hamlib_version"), [(1036, "4_7_2"), (2037, "4_7_2")]
+)
+async def test_get_level_rfpower_meter_external_projection_answers_fraction(
+    model_id: int, hamlib_version: str
+) -> None:
+    """``l RFPOWER_METER`` from a fresh projection answers the fraction.
+
+    A fresh stored raw deflection of 200 is served as 200/255 with no
+    radio call. Profile radios keep their engineering value (pinned by
+    ``test_get_level_physical_meter_projected_engineering_value_passes_through``).
+    """
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            handler = RigctldHandler(radio, RigctldConfig())
+            _apply_store_value(
+                handler._state_store,  # noqa: SLF001
+                "global.meters.power",
+                200,
+                max_age=60.0,
+            )
+            server.commands_seen.clear()
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER_METER"))
+            assert resp.ok
+            assert resp.values == [f"{200 / 255:.6f}"]
+            assert "l RFPOWER_METER" not in server.commands_seen
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_level_external_answers_live_value_never_default() -> None:
+    """STRENGTH and RFPOWER never answer the stale-default mirror.
+
+    The legacy mirror is eligible here (``freq > 0``) but its meter
+    fields are the untouched defaults the backend's getters never
+    write: the server answers the daemon's live values, not 0.
+    """
+    state = FakeRigctldState(strength_db=-23, rfpower=0.25)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            radio.radio_state.main.freq = 14_074_000
+            assert radio.radio_state.main.s_meter == 0
+            assert radio.radio_state.power_level == 0
+            handler = RigctldHandler(radio, RigctldConfig())
+            server.commands_seen.clear()
+
+            resp = await handler.execute(get_cmd("get_level", "STRENGTH"))
+            assert resp.ok
+            assert resp.values == ["-23"]
+
+            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.ok
+            assert resp.values == [f"{64 / 255:.6f}"]
+
+            assert "l STRENGTH" in server.commands_seen
+            assert "l RFPOWER" in server.commands_seen
+        finally:
+            await radio.disconnect()
 
 
 # ---------------------------------------------------------------------------

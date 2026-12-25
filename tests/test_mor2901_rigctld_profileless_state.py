@@ -207,6 +207,8 @@ async def test_api_capabilities_serves_200_without_profile_derived_keys() -> Non
     # (off) while its daemon named no values -- the same way MOR-6175
     # serves its mode list here. Provider-stated, not profile content.
     assert payload["preValues"] == [0]
+    # MOR-3879: the attenuator choices follow the same rule.
+    assert payload["attValues"] == [0]
     # The server's own declared contract, with its one documented exception:
     # ``cwText`` is absent when no profile is resolved (docs/api/web.md).
     required = set(RESPONSE_FIELD_CONTRACTS["/api/v1/capabilities"]["required"])
@@ -214,7 +216,6 @@ async def test_api_capabilities_serves_200_without_profile_derived_keys() -> Non
     # Profile content stays absent rather than fabricated.
     for key in (
         "vfoReadback",
-        "attValues",
         "agcModes",
         "keyboard",
         "cwText",
@@ -271,7 +272,15 @@ async def test_documents_match_the_frontend_fixture(
         # the other real case -- a daemon that names no modes, the
         # MOR-5718 scenario the frontend replays with ``modes: []`` -- so
         # this daemon refuses the query.
-        behavior=FakeRigctldBehavior(unsupported_commands={"M ?"})
+        behavior=FakeRigctldBehavior(unsupported_commands={"M ?"}),
+        # MOR-6177: the fixture predates the meter levels; pin this daemon's
+        # masks without STRENGTH/SWR/RFPOWER_METER/RFPOWER so the committed
+        # document stays the meter-less case. The meter-bearing document is
+        # covered in tests/test_rigctld_client_backend.py.
+        state=FakeRigctldState(
+            dump_state_get_level="0xfffffffea7ffefff",
+            dump_state_set_level="0xfffeff7083ffefff",
+        ),
     ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
@@ -349,7 +358,16 @@ async def _capture_recognized_model_documents(
     )
 
     async with FakeRigctldServer(
-        state=FakeRigctldState(frequency_hz=7_074_000, mode="PKTUSB", passband_hz=2400)
+        # MOR-6177: the committed fixture predates the meter levels; pin
+        # this daemon's masks without STRENGTH/SWR/RFPOWER_METER/RFPOWER so
+        # the capture stays the meter-less topology case it replays.
+        state=FakeRigctldState(
+            frequency_hz=7_074_000,
+            mode="PKTUSB",
+            passband_hz=2400,
+            dump_state_get_level="0xfffffffea7ffefff",
+            dump_state_set_level="0xfffeff7083ffefff",
+        )
     ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port, model=model)
         await radio.connect()

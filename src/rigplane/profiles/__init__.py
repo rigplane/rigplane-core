@@ -12,7 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -39,6 +39,7 @@ from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
+    MeterCalibrationPoint,
     ScopeFixedEdgeRange,
     MemoryProfile,
     MemoryWriteLayout,
@@ -202,14 +203,6 @@ ControlDomainSpec = (
     | LookupControlDomainSpec
     | EncodedControlDomainSpec
 )
-
-
-class MeterCalibrationPoint(TypedDict):
-    """One calibration point for a meter (from TOML ``[[meters.*.calibration]]``)."""
-
-    raw: int
-    actual: float
-    label: str
 
 
 class RuleSpec(TypedDict, total=False):
@@ -631,6 +624,12 @@ class SelectedVfoReadFallback:
     firmware_note: str = ""
 
 
+def attenuator_on_step(steps: Iterable[int]) -> int | None:
+    """The one non-zero step a boolean attenuator "on" means, else ``None``."""
+    non_zero = {step for step in steps if step != 0}
+    return non_zero.pop() if len(non_zero) == 1 else None
+
+
 @dataclass(frozen=True, slots=True)
 class RadioProfile:
     """Runtime radio profile used by command routing and capability checks."""
@@ -771,6 +770,9 @@ class RadioProfile:
     # groups with their tuning ranges and steps. Empty on every profile
     # whose preamp command carries no band digit (or a fixed one).
     pre_band_groups: tuple[PreampBandGroup, ...] = field(default=(), kw_only=True)
+    # MOR-3879: ``[preamp].hamlib_db`` — preamp step -> the dB number the
+    # rigctld server uses for it. ``None`` = the step numbers themselves.
+    pre_hamlib_db: dict[int, int] | None = field(default=None, kw_only=True)
     agc_modes: tuple[int, ...] | None = None
     agc_labels: dict[str, str] | None = None
     agc_readback_modes: tuple[int, ...] | None = None
@@ -1059,12 +1061,7 @@ class RadioProfile:
         one is declared, otherwise ``None`` (no values declared, or
         several non-zero steps, so a boolean "on" is ambiguous).
         """
-        if not self.att_values:
-            return None
-        non_zero = sorted({v for v in self.att_values if v != 0})
-        if len(non_zero) != 1:
-            return None
-        return non_zero[0]
+        return attenuator_on_step(self.att_values or ())
 
     def supports_command(self, command_name: str) -> bool:
         """Whether ``command_name`` is declared (with bytes or a CAT

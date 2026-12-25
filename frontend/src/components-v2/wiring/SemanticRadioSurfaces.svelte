@@ -85,7 +85,6 @@
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
   } from '../../presentation/workspace/resolution';
-  import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
   import { controlDisplaySteps } from '$lib/radio/filter-controls';
   import AntennaSurface from '../../semantic/AntennaSurface.svelte';
   import AntennaInstrumentHost from '../../semantic/AntennaInstrumentHost.svelte';
@@ -539,7 +538,7 @@
    * `makeRxAudioHandlers` (whose `onAfLevelChange` takes 0..1 — the contract's
    * own unit, so nothing rescales on the way out either), routing from
    * `makeAudioRoutingHandlers`, and the MOD-input remedy from
-   * `makeModeHandlers().onModInputChange` — the SAME command
+   * `makeModeHandlers().onSetModInputLan` — the SAME command
    * `ModInputTxWarning`'s "Set LAN" fires, so a mismatch has one fix, not two.
    * `ModInputTxWarning` itself is untouched and stays in the rx-tx zone.
    */
@@ -557,7 +556,7 @@
   const ANTENNA_PORT_INTENT: Record<number, () => void> = {
     1: antennaIntents.onSelectAnt1, 2: antennaIntents.onSelectAnt2,
   };
-  const setModInputLan = () => semanticHandlers.mode.onModInputChange(LAN_MOD_INPUT_SOURCE);
+  const setModInputLan = () => semanticHandlers.mode.onSetModInputLan();
   /**
    * MOR-1304. `makeModeHandlers` owns mode/dataMode intents, `makeFilterHandlers`
    * the rest — the SAME v2 command vocabulary `FilterPanel` already dispatches

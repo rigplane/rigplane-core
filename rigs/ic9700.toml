@@ -127,8 +127,9 @@ features = [
     "repeater_shift",
     # MOR-3624: duplex offset magnitude over 0C/0D (guide p.4). Tier B-.
     "repeater_offset",
-    # Data
+    # Data; the MOD sources include LAN (guide: 1A 05 0115/0116, 05=LAN)
     "data_mode",
+    "mod_input_routing",
     # System
     "power_control",
     "dial_lock",
@@ -301,6 +302,9 @@ values = [0, 10]
 # 02 EXT-P.AMP ON, 03 both ON.
 values = [0, 1, 2, 3]
 labels = { "0" = "OFF", "1" = "INT", "2" = "EXT", "3" = "INT+EXT" }
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+# Step 3 (both amplifiers) has no number on the rigctld wire.
+hamlib_db = { "1" = 12, "2" = 20 }
 
 [agc]
 # CI-V 0x16 0x12: 1=FAST, 2=MID, 3=SLOW (wfview IC-7300.rig lists Min/Max 0-2 for UI)
@@ -508,6 +512,7 @@ inputs = [
     { value = 2, name = "MIC+ACC" },
     { value = 3, name = "USB" },
     { value = 4, name = "MIC+USB" },
+    { value = 5, name = "LAN" },
 ]
 
 [filters]
