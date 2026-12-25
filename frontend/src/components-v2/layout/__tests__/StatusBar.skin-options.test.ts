@@ -45,10 +45,6 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     const match = source.match(/const skinOptions[^=]*=\s*\[([\s\S]*?)\n\s*\];/);
     expect(match, 'expected to find the skinOptions array literal').not.toBeNull();
     expect(match![1]).toMatch(/\{\s*value:\s*'peer-split',\s*label:\s*'LCD Peer Split'\s*\}/);
-    // MOR-6575: the entry stays declared (skin code stays) but the shipped
-    // build no longer offers it — the same development filter as sdr-test.
-    expect(getLayoutOptions(false).map(option => option.value)).not.toContain('peer-split');
-    expect(getLayoutOptions(true).map(option => option.value)).toContain('peer-split');
   });
 
   it.each([
@@ -57,9 +53,6 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
   ])('lists production segmentline layout %s', (value, label) => {
     const source = readCatalogue();
     expect(source).toContain(`{ value: '${value}', label: '${label}' }`);
-    // MOR-6575: declared but hidden in the shipped build, like sdr-test.
-    expect(getLayoutOptions(false).map(option => option.value)).not.toContain(value);
-    expect(getLayoutOptions(true).map(option => option.value)).toContain(value);
   });
 
   it('pins closed selector geometry independently of its longest option', () => {

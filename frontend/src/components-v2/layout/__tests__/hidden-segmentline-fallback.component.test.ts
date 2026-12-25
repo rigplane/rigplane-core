@@ -188,6 +188,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   getControlRange: vi.fn(() => ({ min: 0, max: 255 })),
 }));
 
+import { getLayoutOptions } from '$lib/local-extensions/host-ui';
 import { getLayoutMode } from '$lib/stores/layout.svelte';
 import { getWorkspace, initWorkspaceStore } from '../../../presentation/workspace/store.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
@@ -289,29 +290,41 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
     },
   );
 
-  it('the mounted fallback skin keys the transmitter on click', () => {
-    seedWorkspace('peer-split');
-    const mode = getLayoutMode(false);
-    const skin = resolveSkinId({
-      capabilities: capsFor('2/main_sub'),
-      layoutPreference: mode,
-      isMobile: false,
-      hasAnyScope: true,
-    });
-    expect(skin).toBe('lcd-cockpit');
+  it('the release menu offers none of the three; the development one keeps them', () => {
+    const hidden = ['peer-split', 'unified-instrument', 'panadapter-first'];
+    const release = getLayoutOptions(false).map((option) => option.value as string);
+    const development = getLayoutOptions(true).map((option) => option.value as string);
 
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    mounted.push(mount(LcdCockpitSkin, { target }));
-    flushSync();
-
-    const key = target.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]');
-    expect(key).not.toBeNull();
-    expect(key!.getAttribute('aria-label')).toBe('Key transmitter');
-    key!.click();
-    flushSync();
-    expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'transmit_on' }]);
+    expect(release.filter((value) => hidden.includes(value))).toEqual([]);
+    expect(development).toEqual(expect.arrayContaining(hidden));
   });
+
+  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+    'the fallback skin mounted for a stored %s keys the transmitter on click',
+    (stored) => {
+      seedWorkspace(stored);
+      const mode = getLayoutMode(false);
+      const skin = resolveSkinId({
+        capabilities: capsFor('2/main_sub'),
+        layoutPreference: mode,
+        isMobile: false,
+        hasAnyScope: true,
+      });
+      expect(skin).toBe('lcd-cockpit');
+
+      target = document.createElement('div');
+      document.body.appendChild(target);
+      mounted.push(mount(LcdCockpitSkin, { target }));
+      flushSync();
+
+      const key = target.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]');
+      expect(key).not.toBeNull();
+      expect(key!.getAttribute('aria-label')).toBe('Key transmitter');
+      key!.click();
+      flushSync();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'transmit_on' }]);
+    },
+  );
 
   it('a one-receiver radio with a stored hidden segmentline layout still opens lcd-cockpit', () => {
     seedWorkspace('unified-instrument');
