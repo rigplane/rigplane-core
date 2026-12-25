@@ -26,11 +26,57 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 # SerialMockRadio is a non-shipping test double that lives under tests/.
 sys.path.insert(0, str(ROOT / "tests"))
-from serial_stub import SerialMockRadio  # noqa: E402
+from serial_stub import SerialMockRadio, _MockObservationPoller  # noqa: E402
+
+
+class _RereadingPoller(_MockObservationPoller):
+    """Reads the radio again after the server drops what it knew about it.
+
+    A serial backend's poller keeps reading, so after an operator disconnect
+    and connect the values come back. The mock poller seeds only at start;
+    without this the frequency stays unknown after "Try again" (MOR-5777).
+    """
+
+    _reread_task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        await super().start()
+        if self._reread_task is None:
+            self._reread_task = asyncio.get_running_loop().create_task(self._reread())
+
+    async def stop(self) -> None:
+        task, self._reread_task = self._reread_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await super().stop()
+
+    async def _reread(self) -> None:
+        seen = self._capture_provider_generation()
+        while True:
+            await asyncio.sleep(self._DRAIN_INTERVAL)
+            generation = self._capture_provider_generation()
+            if generation != seen and self._radio.connected:
+                seen = generation
+                self._callback(self._observations(generation))
 
 
 class JourneyRadio(SerialMockRadio):
     """SerialMockRadio plus the active-receiver observation the frequency entry needs."""
+
+    #: The two facts a serial backend publishes for a radio that refuses every
+    #: request (``core/serial_health.py: SerialLinkHealth``), set by the seam.
+    radio_refusing = False
+
+    @property
+    def radio_ready(self) -> bool:
+        return self.connected and not self.radio_refusing
+
+    def create_observation_poller(
+        self, *, callback: Any, command_queue: Any = None
+    ) -> _MockObservationPoller:
+        return _RereadingPoller(self, callback=callback, command_queue=command_queue)
 
     # Production counterpart: CivRuntime._observations_from_frame in src/rigplane/runtime/_civ_rx.py (CI-V 0x07 0xD2 reply -> slow_state.active).
     def baseline_observations(self) -> tuple[Observation, ...]:
@@ -177,7 +223,11 @@ def parse_args() -> argparse.Namespace:
             "flips false (the poller backs off and state broadcasts stop) and the "
             "server's own connection_state callback fires, broadcasting the "
             "rigConnected=false state update and the 'Radio disconnected' notification. "
-            "When the file disappears again the link is restored the same way."
+            "When the file disappears again the link is restored the same way. A file "
+            "holding the word 'refuse' keeps the link up instead and makes the radio "
+            "refuse every request, as one switched off by its button does (MOR-5777). "
+            "An existing but empty file is read again on the next tick instead of "
+            "dropping the link, because writers create the file before the word lands."
         ),
     )
     return parser.parse_args()
@@ -190,7 +240,18 @@ async def _rig_link_seam(
     dropped = False
     while True:
         present = drop_file.exists()
-        if present and not dropped:
+        text = drop_file.read_text().strip() if present else ""
+        if present and not text:
+            # A writer creates the file before the word lands (Playwright's
+            # writeFile), so an empty file means "not written yet": leave the
+            # link alone and read the file again on the next tick.
+            await asyncio.sleep(0.1)
+            continue
+        refusing = text == "refuse"
+        if refusing is not radio.radio_refusing:
+            radio.radio_refusing = refusing
+            server._on_radio_state_change("liveness", {})
+        elif present and not refusing and not dropped:
             await radio.disconnect()
             server._on_radio_state_change("connection_state", {"connected": False})
             dropped = True

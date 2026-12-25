@@ -31,6 +31,8 @@ export interface TxAuthoritySnapshot {
    *  (older server, hand-built fixture) reads as not owed; `txRisk`
    *  still carries the same debt in those snapshots. */
   releaseRequired?: boolean;
+  /** MOR-5777: what the last command to the radio was. Absent reads as unknown. */
+  lastOperation?: 'ptt_on' | 'transmit_on' | 'force_receive' | null;
   /** MOR-5433 round 2: the profile-declared TX-readback capability. Absent
    *  (older server, hand-built fixture) reads as `supported`. */
   txReadback?: 'supported' | 'unsupported';
@@ -197,6 +199,13 @@ export const faultReasons = (tx: TxAuthoritySnapshot): readonly TxIneligibilityR
 export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === 'radio_refused') {
     return t('core.toast.txRadioRefused');
+  }
+  // MOR-5777: the radio refused the stop, or has not confirmed it, and the
+  // release is still owed, so the server keeps sending it. Both codes in any
+  // other case stay raw codes.
+  if (tx.lastOperation === 'force_receive' && tx.releaseRequired) {
+    if (tx.fault === 'rejected') return t('core.rxTx.fault.releaseRefused');
+    if (tx.fault === 'uncertain') return t('core.rxTx.fault.releaseUncertain');
   }
   if (tx.fault === NOT_TRANSMITTING_FAULT) {
     return t('core.toast.txRadioNotTransmitting');

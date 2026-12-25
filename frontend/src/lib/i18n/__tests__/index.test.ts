@@ -161,6 +161,17 @@ describe('messageFromReasonCode()', () => {
     ).toBe('Команда не выполнена: radio did not respond');
   });
 
+  it.each([
+    ['en-US', 'The radio did not accept 175.000000 MHz and stayed on 145.500000 MHz.'],
+    ['ru-RU', 'Радио не приняло частоту 175.000000 МГц и осталось на 145.500000 МГц.'],
+    ['ja-JP', '無線機は 175.000000 MHz を受け付けず、145.500000 MHz のままです。'],
+  ] as const)('tells the operator in %s which frequency the radio refused (MOR-6250)', (locale, text) => {
+    setLocale(locale);
+    expect(
+      messageFromReasonCode('frequencyRefused', { requested: '175.000000', kept: '145.500000' }),
+    ).toBe(text);
+  });
+
   it('rejects malformed codes safely (returns the unknown toast)', () => {
     expect(messageFromReasonCode('../injection.attempt')).toBe(
       'Something went wrong. Try again later.',

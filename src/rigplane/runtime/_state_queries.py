@@ -107,6 +107,11 @@ _GLOBAL_CONTROL_GETTERS = {
     "rit_freq": "get_rit_frequency",
     "vox_delay": "get_vox_delay",
     "tuner_status": "get_tuner_status",
+    # MOR-4876: the bare 0x12 read (no sub, no data — hamlib icom_get_ant
+    # sends exactly this). Never send 12 00 / 12 01 as a read: that selects
+    # the antenna. The reply decodes in _civ_rx (sub → tx_antenna, data →
+    # per-connector RX-ANT).
+    "tx_antenna": "get_antenna",
     "break_in": "get_break_in",
     "power_level": "get_rf_power",
     "mic_gain": "get_mic_gain",

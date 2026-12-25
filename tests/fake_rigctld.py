@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from rigplane.rigctld.contract import HamlibError
@@ -30,6 +32,10 @@ class FakeRigctldState:
     """Mutable radio state exposed through fake ``rigctld`` commands."""
 
     frequency_hz: int = 14_074_000
+    # Frequencies the radio refuses while the daemon still answers
+    # ``RPRT 0`` and the radio keeps the old one (FTX-1 with Hamlib 4.7.2,
+    # measured 2026-12-22, MOR-6250).
+    silently_refused_hz: frozenset[int] = frozenset()
     mode: str = "USB"
     passband_hz: int = 2400
     ptt: int = 0
@@ -119,6 +125,8 @@ class FakeRigctldBehavior:
     # Send an ``extra_lines`` line as its own write, this long before the
     # reply behind it: a reply split across TCP segments (a bridge, a slow link).
     extra_line_gap_s: float | None = None
+    # Repeat the last requested frequency before returning the radio's value.
+    frequency_echo_s: float = 0.0
 
 
 class FakeRigctldServer:
@@ -131,11 +139,14 @@ class FakeRigctldServer:
         port: int = 0,
         state: FakeRigctldState | None = None,
         behavior: FakeRigctldBehavior | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self._port_hint = port
         self.state = state or FakeRigctldState()
         self.behavior = behavior or FakeRigctldBehavior()
+        self._clock = clock
+        self._frequency_echo: tuple[int, float] | None = None
         self.commands_seen: list[str] = []
         self._server: asyncio.AbstractServer | None = None
         self._stopping = False
@@ -284,14 +295,26 @@ class FakeRigctldServer:
         tokens = line.split()
 
         if key in _GET_FREQ:
+            if self._frequency_echo is not None:
+                frequency_hz, expires_at = self._frequency_echo
+                if self._clock() < expires_at:
+                    return f"{frequency_hz}\n".encode("ascii")
+                self._frequency_echo = None
             return f"{self.state.frequency_hz}\n".encode("ascii")
         if key in _SET_FREQ:
             if len(tokens) != 2:
                 return _error(HamlibError.EINVAL)
             try:
-                self.state.frequency_hz = int(tokens[1])
+                frequency_hz = int(tokens[1])
             except ValueError:
                 return _error(HamlibError.EINVAL)
+            if frequency_hz not in self.state.silently_refused_hz:
+                self.state.frequency_hz = frequency_hz
+            if self.behavior.frequency_echo_s > 0:
+                self._frequency_echo = (
+                    frequency_hz,
+                    self._clock() + self.behavior.frequency_echo_s,
+                )
             return _ok()
 
         if key in _GET_MODE:

@@ -69,6 +69,11 @@ async def test_release_repeats_end_with_the_poll_running(
     monkeypatch.setattr(radio, "actuate", actuate)
     monkeypatch.setattr(radio, "read_transmit_state", read_transmit_state)
     monkeypatch.setattr(radio, "get_ptt", get_ptt)
+
+    async def reopen_release_link() -> None:
+        """Nothing listens: the shutdown's link retry must not dial."""
+
+    monkeypatch.setattr(radio, "reopen_release_link", reopen_release_link)
     store = StateStore()
     store.begin_provider_generation()
     composition = ManagedTxComposition(
@@ -119,7 +124,14 @@ async def test_release_repeats_end_with_the_poll_running(
     finally:
         await poller.stop()
         keyed = False
-        shutdown = asyncio.ensure_future(composition.shutdown(asyncio.Event()))
+        # Ended as the CLI ends it (MOR-2875): the drain's bound, then
+        # termination. A cancelled waiter would leave the shutdown running
+        # for the loop's final cancel (MOR-6600).
+        termination = asyncio.Event()
+        shutdown = asyncio.ensure_future(composition.shutdown(termination))
         await virtual_clock.elapse(10.0)
-        shutdown.cancel()
-        await asyncio.gather(shutdown, return_exceptions=True)
+        termination.set()
+        await virtual_clock.elapse(10.0)
+        assert shutdown.done()
+        await shutdown
+        assert asyncio.all_tasks() == {asyncio.current_task()}, asyncio.all_tasks()

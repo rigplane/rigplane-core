@@ -19,14 +19,16 @@ import pytest
 
 from rigplane import cli
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.runtime._control_phase import ControlPhaseRuntime
 
 from rigplane_testkit.icom import MockIcomRadio
 
 from _perf_helpers import fast_connect
 
-# Outlasts the lifecycle recovery (three soft attempts, each a CI-V discovery
-# of DISCOVERY_RETRIES tries of DISCOVERY_TIMEOUT), so the radio is still dark
-# when it exhausts.
+# Outlasts the lifecycle recovery, so the radio is still dark when it
+# exhausts. Recovery holds a silent session for 90 s after the last packet; the
+# hold is shortened here, so the test waits 45 s instead of 105 s.
+_HOLD_S = 30.0
 _DOWN_FOR_S = 45.0
 _RECOVERY_BUDGET_S = 15.0
 _SETTLE_S = 3.0
@@ -78,6 +80,9 @@ async def test_serve_reconnects_a_lan_radio_after_a_power_cycle(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("ICOM_PASS", "testpass")
+    monkeypatch.setattr(
+        ControlPhaseRuntime, "STARTUP_BUSY_LIVE_HOLDER_AFTER_S", _HOLD_S
+    )
     monkeypatch.setattr(cli, "check_ports_available", lambda _bindings: None)
     args = cli._build_parser().parse_args(
         [

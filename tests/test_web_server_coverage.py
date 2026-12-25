@@ -25,6 +25,7 @@ from rigplane.core.command_service import (
     CommandExecutionInvalidatedError,
     CommandExecutionResult,
     CommandService,
+    FrequencyRefusal,
     command_intent_from_request,
     command_response_observation,
 )
@@ -4991,6 +4992,40 @@ async def test_command_failure_notification_codes_resolve_in_every_locale() -> N
         catalog = json.loads(path.read_text())
         for code in codes:
             assert f"core.toast.{code}" in catalog, (path.name, code)
+
+
+@pytest.mark.asyncio
+async def test_refused_frequency_reaches_its_issuer_as_a_translatable_notice() -> None:
+    """MOR-6250: a code and the two frequencies, never the English sentence."""
+    srv = WebServer(None, WebConfig(radio_model="IC-7610"))
+    issuer_q, bystander_q = _register_two_sessions(srv)
+    srv.command_service._executor = _StubCommandExecutor()  # noqa: SLF001
+    intent = command_intent_from_request(
+        "set_freq",
+        {"freq": 175_000_000, "receiver": 0},
+        source="websocket",
+        command_id="cmd-refused",
+        session_id="session-issuer",
+    )
+    await srv.command_service.execute(intent)
+    refusal = FrequencyRefusal(requested_hz=175_000_000, kept_hz=145_500_000)
+    assert srv.command_service.fail_command(
+        "cmd-refused", message=str(refusal), details=refusal.to_details()
+    )
+
+    n = issuer_q.get_nowait()
+    assert (n["type"], n["level"]) == ("notification", "error")
+    assert n["code"] == "frequencyRefused"
+    assert n["params"] == {"requested": "175.000000", "kept": "145.500000"}
+    lifecycle = issuer_q.get_nowait()
+    assert (lifecycle["type"], lifecycle["state"]) == ("command_lifecycle", "failed")
+    assert lifecycle["details"] == {"outcome": "frequencyRefused"}
+    assert issuer_q.empty() and bystander_q.empty()
+
+    locales = pathlib.Path(__file__).resolve().parents[1] / "frontend/src/lib/i18n"
+    for name in ("en-US", "ja-JP", "ru-RU"):
+        catalog = json.loads((locales / "locales" / f"{name}.json").read_text())
+        assert "core.toast.frequencyRefused" in catalog, name
 
 
 @pytest.mark.asyncio

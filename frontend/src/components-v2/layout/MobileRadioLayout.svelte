@@ -1,7 +1,7 @@
 <script lang="ts">
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
-  import { getHostUi } from '$lib/local-extensions/host-ui';
+  import { getHostUi, subscribeHostSnapshot, type RadioLinkNotice } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
   import { isStackedTraceEnabled, isStackedTraceUnavailable, setStackedTraceEnabled } from '$lib/stores/stacked-trace.svelte';
   import { hasTx, hasDualReceiver, hasAnyScope, hasSpectrum, hasCapability, receiverLabel } from '$lib/stores/capabilities.svelte';
@@ -101,6 +101,9 @@
   let radioPowerOn = $derived(getRadioPowerOn());
   let powerLabel = $derived(t(radioPowerOn === true ? 'core.statusbar.power.labelOff'
     : radioPowerOn === false ? 'core.statusbar.power.labelOn' : 'core.statusbar.power.labelUnknown'));
+  // The global host already gives the reason while its link notice is visible.
+  let radioLinkNotice = $state<RadioLinkNotice | null>(null);
+  onDestroy(subscribeHostSnapshot((snapshot) => { radioLinkNotice = snapshot.radioLinkNotice; }));
   // The reason text the desktop status bar adds to its radio indicator's
   // title; '' while no reason applies, which hides the line. While
   // `runtime.state` is null (no state has arrived) no reason is shown.
@@ -802,7 +805,9 @@
      from either branch. -->
 {#snippet statusLine()}
   {#if radioLinkLine}
-    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {#if !radioLinkNotice}
+      <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {/if}
   {:else}
     <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   {/if}
