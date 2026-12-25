@@ -292,6 +292,9 @@ jobs:
           npm run i18n:check
 
       - name: Frontend type-check
+        env:
+          # Same limit as quick.yml: svelte-check dies at Node's default heap.
+          NODE_OPTIONS: --max-old-space-size=3072
         run: |
           cd frontend
           npm run check

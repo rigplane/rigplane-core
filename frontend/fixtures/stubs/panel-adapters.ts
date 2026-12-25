@@ -274,6 +274,10 @@ export function getMemoryHandlers() { return memoryHandlers; }
 export function getMemoryActionState() {
   return { blockedReason: 'core.memory.window.connectionLost', reading: null } as const;
 }
+// MOR-6388: offline, no receiver is ever read, so a RigPlane-list row cannot tune.
+export function getLocalTuneBlockedReason(_receiver: 'MAIN' | 'SUB' | null) {
+  return 'core.memory.window.receiverUnknown' as const;
+}
 
 export function getAfLevelControlFeedback() { return unavailableScalarFeedback('af-level'); }
 export function getRfPowerControlFeedback() { return unavailableScalarFeedback('rf-power'); }
