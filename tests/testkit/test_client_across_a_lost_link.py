@@ -32,7 +32,7 @@ from rigplane.web.web_startup import (
 from rigplane_testkit.icom import MockIcomRadio
 from testkit.test_sim_cw_text_entry_points import (
     ENABLED,
-    _HoldingWire,
+    _FakeWire,
     _managed_web,
     _rigs_dir,
     _ws_send_text,
@@ -70,7 +70,7 @@ async def _serial(tmp_path: Path) -> AsyncIterator[_Station]:
         )
 
 
-class _CuttableWire(_HoldingWire):
+class _CuttableWire(_FakeWire):
     """A serial line that can be pulled out and put back."""
 
     def __init__(self, device: str) -> None:
