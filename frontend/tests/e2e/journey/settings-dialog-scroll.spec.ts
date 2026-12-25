@@ -57,6 +57,20 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
       expect(helpBox!.y + helpBox!.height, 'help bottom')
         .toBeLessThanOrEqual(scrolledBox.y + scrolledBox.height + 1);
 
+      if (height === 660) {
+        // At 660px the page is taller than the dialog, so the user must be
+        // able to scroll it: setting scrollTop alone also works when the
+        // dialog hides its overflow.
+        const scrolled = await panel.evaluate((element) => ({
+          overflowing: element.scrollHeight > element.clientHeight,
+          position: element.scrollTop,
+          overflowY: getComputedStyle(element).overflowY,
+        }));
+        expect(scrolled.overflowing, 'taller than the dialog at 660px').toBe(true);
+        expect(scrolled.position, 'body scrolled').toBeGreaterThan(0);
+        expect(['auto', 'scroll'], 'the user can scroll').toContain(scrolled.overflowY);
+      }
+
       if (height === 800) {
         // The Transmit page fits without scrolling at 800px. At 720px it
         // depends on the platform's font metrics (no scroll on macOS, 6px on
