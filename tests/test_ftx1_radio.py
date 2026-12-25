@@ -11,7 +11,11 @@ from zipfile import ZipFile
 
 import pytest
 
-from rigplane.backends.yaesu_cat.radio import FilterWidthReading, YaesuCatRadio
+from rigplane.backends.yaesu_cat.radio import (
+    CatReadParseError,
+    FilterWidthReading,
+    YaesuCatRadio,
+)
 from rigplane.backends.yaesu_cat import radio as yaesu_radio
 from rigplane.backends.yaesu_cat.parser import CatParseError
 from rigplane.backends.yaesu_cat.transport import CatTimeoutError
@@ -1977,16 +1981,35 @@ async def test_set_break_in_delay_rejects_off_table_value_and_writes_nothing(
 
 
 @pytest.mark.asyncio
+async def test_break_in_delay_code_off_the_table_is_a_bad_frame(connected_radio):
+    """MOR-6306: ``SD99;`` proves nothing about the link and names itself."""
+    connected_radio._transport.last_valid_frame_monotonic = None
+    connected_radio._transport.query = AsyncMock(return_value="SD99")
+    with pytest.raises(CatReadParseError) as caught:
+        await connected_radio.read_break_in_delay()
+    assert (caught.value.command, caught.value.response) == ("SD;", "SD99;")
+    assert connected_radio._transport.last_valid_frame_monotonic is None
+
+    connected_radio._transport.query = AsyncMock(return_value="SD04")
+    assert await connected_radio.read_break_in_delay() == 200
+    assert connected_radio._transport.last_valid_frame_monotonic is not None
+
+
+@pytest.mark.asyncio
 async def test_break_in_delay_without_domain_passes_through():
-    """MOR-6253: no published domain (FT-991A) keeps the old passthrough."""
-    radio = YaesuCatRadio("/dev/null", profile=load_rig(_RIGS_DIR / "ft991a.toml"))
-    assert "break_in_delay" not in (radio.profile.controls or {})
+    """MOR-6253: with no published domain the number goes through unchanged."""
+    rig = load_rig(_RIGS_DIR / "ft991a.toml")
+    profile = rig.to_profile()
+    controls = {k: v for k, v in profile.controls.items() if k != "break_in_delay"}
+    radio = YaesuCatRadio("/dev/null", profile=rig)
+    radio._profile_cache = replace(profile, controls=controls)
+    assert "break_in_delay" not in radio.profile.controls
     radio._transport._connected = True
-    radio._transport.query = AsyncMock(return_value="SD0100")
-    assert await radio.get_break_in_delay() == 100
+    radio._transport.query = AsyncMock(return_value="SD0105")
+    assert await radio.get_break_in_delay() == 105
     radio._transport.write = AsyncMock()
-    await radio.set_break_in_delay(500)
-    assert radio._transport.write.await_args_list == [call("SD0500;")]
+    await radio.set_break_in_delay(505)
+    assert radio._transport.write.await_args_list == [call("SD0505;")]
 
 
 @pytest.mark.asyncio
