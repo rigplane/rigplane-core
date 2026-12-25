@@ -8427,6 +8427,11 @@ class WebServer:
                     server=self,
                     read_only=self._config.read_only,
                     managed_tx_authority=self._managed_tx_authority(),
+                    cw_send_ingress=(
+                        "api"
+                        if writer.get_extra_info("rigplane_api_channel") is True
+                        else "http"
+                    ),
                 )
                 resp = await handler._enqueue_command(  # noqa: SLF001
                     "send_cw_text",
