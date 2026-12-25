@@ -64,6 +64,7 @@ def test_front_panel_exchange_profile_data(tmp_path: Path) -> None:
         ("IC-7300", "split", "A"),
         ("IC-7300", "stale-identical", None),
         ("IC-7300", "stale-split", None),
+        ("IC-705", "stale-split", None),
         ("IC-7300", "stale-tx", None),
         ("IC-7300", "stale-cat", None),
         ("IC-7300", "tuning-writes", "B"),
@@ -316,6 +317,10 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         assert restored["activeSlot"] == "A"
         assert restored["vfoA"] == before["vfoA"]
         assert restored["vfoB"] == before["vfoB"]
+        assert restored["freqHz"] == restored["vfoA"]["freqHz"]
+        assert restored["unselectedVfo"]["freqHz"] == restored["vfoB"]["freqHz"]
+        assert radio.radio_state.main.vfo_a.freq_hz == sim._frequency
+        assert radio.radio_state.main.vfo_b.freq_hz == sim._unselected_frequency
         assert await radio.get_vfo_slot() == "A"
     if expected_letter is None:
         assert after["freqHz"] == sim._frequency
@@ -342,6 +347,19 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         await poll_pair()
         await poll_pair()
         assert public_main()["activeSlot"] == "A"
+        # The confirmed reselect cleared the stale identity, so the next
+        # front-panel press flips the letter again instead of dropping it.
+        sim._swap_selected_unselected()
+        sim._selected_vfo_letter = "B"
+        await poll_pair()
+        await poll_pair()
+        rebound = public_main()
+        assert rebound["activeSlot"] == "B"
+        assert rebound["vfoA"]["freqHz"] == sim._unselected_frequency
+        assert rebound["vfoB"]["freqHz"] == sim._frequency
+        assert rebound["freqHz"] == rebound["vfoB"]["freqHz"]
+        assert rebound["unselectedVfo"]["freqHz"] == rebound["vfoA"]["freqHz"]
+        assert await radio.get_vfo_slot() == "B"
     if scenario in {"tx", "split"}:
         sim._ptt_state = False
         sim._split_on = False
