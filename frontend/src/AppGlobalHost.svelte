@@ -160,6 +160,30 @@
     return () => window.clearInterval(timer);
   });
 
+  // MOR-6437: the stop is the server's fact; this page only shows it. A value
+  // this page does not know shows nothing.
+  let sessionNotice = $derived.by(() => {
+    if (sessionRetrySeconds !== null) {
+      return {
+        text: t('core.app.radioBusyHold', { seconds: sessionRetrySeconds }),
+        action: { label: t('core.app.radioStopTrying'), title: t('core.app.radioStopTryingTooltip'), run: () => runtime.system.disconnectRadio() },
+      };
+    }
+    const tryAgain = () => ({ label: t('core.app.radioTryAgain'), title: t('core.app.radioTryAgainTooltip'), run: () => runtime.system.connectRadio() });
+    switch (heldSession?.operatorStop) {
+      case 'stopped': return { text: t('core.app.radioStopped'), action: tryAgain() };
+      case 'connecting': return { text: t('core.app.radioConnecting'), action: null };
+      case 'still_busy': return { text: t('core.app.radioStillBusy'), action: tryAgain() };
+      default: return null;
+    }
+  });
+  let sessionActionPending = $state(false);
+  async function runSessionAction(run: () => Promise<void>): Promise<void> {
+    if (sessionActionPending) return;
+    sessionActionPending = true;
+    try { await run(); } finally { sessionActionPending = false; }
+  }
+
   function handlePowerOn(): void {
     getHostUi()?.setRadioPower(true, 'powered-off-overlay');
   }
@@ -168,9 +192,10 @@
 <div class="app-global-host" data-testid="app-global-host" style:--rp-global-tx-bottom={txBottomEdge}>
   <Toast />
 
-  {#if sessionRetrySeconds !== null}
+  {#if sessionNotice}
+    {@const action = sessionNotice.action}
     <div class="session-hold-status" data-testid="session-hold-status" role="status">
-      {t('core.app.previousSessionHold', { seconds: sessionRetrySeconds })}
+      <span>{sessionNotice.text}</span>{#if action}<button type="button" title={action.title} onclick={() => runSessionAction(action.run)}>{action.label}</button>{/if}
     </div>
   {/if}
 
@@ -261,6 +286,19 @@
     font-size: 14px;
     text-align: center;
     pointer-events: none;
+  }
+
+  .session-hold-status button {
+    margin-left: 10px;
+    padding: 2px 8px;
+    border: 1px solid currentColor;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+    pointer-events: auto;
   }
 
   .global-tx,

@@ -143,7 +143,9 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
 
     ``CoreRadioSessionLifecycle._attempt_with_release`` releases the session
     after every failed connect attempt; that release must not end the loop
-    that drives the attempts, while the user's ``disconnect`` does."""
+    that drives the attempts, while the user's ``disconnect`` does. A busy
+    refusal stays inside one round, paced by the busy cooldown (MOR-6378)."""
+    busy = failure == "busy_reject"
     radio, statuses = _exhaustion_radio()
     status_states: list[RadioConnectionState] = []
 
@@ -189,14 +191,16 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
                 virtual_clock,
                 "the third reconnect round to park",
                 lambda: parked.is_set() or loop_task.done(),
+                budget_s=65.0 if busy else 5.0,
             )
             assert not loop_task.done(), "a failed attempt ended the loop"
             assert radio._reconnect_task is loop_task
             assert len(entry_states) == 3
             assert entry_states == [RadioConnectionState.RECONNECTING] * 3
             assert radio._conn_state is RadioConnectionState.RECONNECTING
-            assert [s["attempt"] for s in statuses] == [1, 1, 2, 3]
-            assert status_states == [RadioConnectionState.RECONNECTING] * 4
+            rounds = [1, 1] if busy else [1, 1, 2, 3]
+            assert [s["attempt"] for s in statuses] == rounds
+            assert status_states == [RadioConnectionState.RECONNECTING] * len(rounds)
 
             await _run_with_clock(virtual_clock, "user disconnect", radio.disconnect())
             await await_until(
@@ -208,7 +212,7 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
             assert radio._conn_state is RadioConnectionState.DISCONNECTED
             await virtual_clock.elapse(0.3)
             assert len(entry_states) == 3
-            assert len(statuses) == 4
+            assert len(statuses) == len(rounds)
     finally:
         unpark.set()
         if loop_task is not None and not loop_task.done():

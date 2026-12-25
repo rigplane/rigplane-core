@@ -95,7 +95,12 @@ from rigplane.runtime._control_phase import (
     ControlPhaseRuntime,
     ControlPhaseSessionMechanism,
 )
-from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle, LifecycleEvent
+from rigplane.runtime.session_lifecycle import (
+    CoreRadioSessionLifecycle,
+    LifecycleErrorReason,
+    LifecycleEvent,
+    LifecycleState,
+)
 from rigplane.audio import AudioPacket, AudioState, AudioStream
 from rigplane.core.civ import CivRequestTracker
 from rigplane.commands.commander import IcomCommander, Priority
@@ -387,6 +392,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # Watchdog timing (used by _watchdog_loop)
     WATCHDOG_CHECK_INTERVAL = 0.5
+    # True while ``connect`` runs on the radio's reconnect task (MOR-6378).
+    _reconnect_connect_running = False
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
     # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
@@ -792,6 +799,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # longer-lived Pro service constructs the lifecycle with the
             # default 10/30 s cooldowns.
             not_ready_cooldown_s=0.0,
+            # Only the automatic paths — the reconnect task and the
+            # data-path recovery — wait the busy cooldown before a fresh
+            # login; they own that wait inside the lifecycle (MOR-6378).
             reject_cooldown_s=0.0,
             # Start-up busy-hold policy (MOR-3391, widened MOR-5490): on
             # the first connect a status-stage busy reject with a
@@ -803,7 +813,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # a LIVE session holds the radio (part 1b), which stops with
             # the honest busy error.
             # Later connects keep the immediate attempts above; their
-            # status-stage busy path stays in ``_connect_once``.
+            # status-stage busy path stays in ``_connect_once`` — only the
+            # automatic reconnect paces it in the lifecycle (MOR-6378).
             first_connect_busy_cooldown_s=(ControlPhaseRuntime._STATUS_REJECT_COOLDOWN),
             first_connect_busy_budget_s=(
                 ControlPhaseRuntime.STARTUP_BUSY_HOLD_BUDGET_S
@@ -939,12 +950,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     @property
     def startup_busy_hold_event(self) -> asyncio.Event:
-        """Set during first-connect busy or silent-discovery retry cooldowns.
+        """Set during first-connect and automatic-reconnect busy cooldowns.
 
         Read-only for consumers: wait on it or probe ``is_set()``, never
         set or clear it. The session lifecycle sets it when the first
-        connect enters one of these cooldowns and clears it on
-        CONNECTED/DISCONNECTED; reconnect busy rejects never set it.
+        connect enters one of these cooldowns, and when an automatic
+        reconnect waits out a busy refusal (MOR-6378), and clears it on
+        CONNECTED/DISCONNECTED; a user Connect's busy retries never set it.
         Lets start-up serve not-ready while the same connect keeps running.
         """
         return self._session_lifecycle.startup_busy_hold_event
@@ -1577,8 +1589,18 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"Unknown mode: {raw_mode!r}. Supported modes: {supported}"
             ) from exc
 
-    def _on_session_lifecycle_event(self, _event: LifecycleEvent) -> None:
+    def _on_session_lifecycle_event(self, event: LifecycleEvent) -> None:
         self._civ_runtime._notify_change("connection_facts_changed", {})
+        if (
+            event.to_state is LifecycleState.COOLDOWN
+            and event.reason is LifecycleErrorReason.SESSION_BUSY_REJECT
+            and self._session_lifecycle._reconnect_loop_caller
+        ):
+            # MOR-6378: the reconnect task's busy wait owns the link's only
+            # login loop; the attempt's release left conn_state
+            # DISCONNECTED. Read RECONNECTING through the wait so the web
+            # guard refuses a user Connect.
+            self._conn_state = RadioConnectionState.RECONNECTING
 
     def set_state_change_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -1651,6 +1673,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
         """
+        if self._reconnect_connect_running:
+            # MOR-6378: the reconnect task holds the lock below for as long
+            # as the radio stays busy; answer now instead of waiting on it.
+            raise ConnectionError("backend is already managing radio recovery")
         async with self._connect_lock:
             if self.connected:
                 return
@@ -1665,7 +1691,27 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # mid-connect (an owner disconnect during _fetch_initial_state
             # would otherwise recover against the torn-down radio).
             owner_stop_epoch = self._owner_stop_epoch
-            await self._session_lifecycle.connect()
+            # A connect running on the reconnect task is automatic recovery
+            # after our own link died (MOR-6378): the lifecycle paces its
+            # busy refusals and never gives up. Cleared below whatever happens.
+            reconnect_task = getattr(self, "_reconnect_task", None)
+            self._reconnect_connect_running = (
+                reconnect_task is not None and asyncio.current_task() is reconnect_task
+            )
+            self._session_lifecycle._reconnect_loop_caller = (
+                self._reconnect_connect_running
+            )
+            # MOR-6437: the owner stopped this radio before, so this connect
+            # is one login on request, not the start of another busy wait.
+            self._session_lifecycle._after_owner_stop = (
+                owner_stop_epoch > 0 and not self._reconnect_connect_running
+            )
+            try:
+                await self._session_lifecycle.connect()
+            finally:
+                self._session_lifecycle._reconnect_loop_caller = False
+                self._session_lifecycle._after_owner_stop = False
+                self._reconnect_connect_running = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop

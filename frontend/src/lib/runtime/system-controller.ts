@@ -100,6 +100,31 @@ export class SystemController {
     if (!resp.ok) throw new Error(await resp.text());
   }
 
+  /** Stop the server's radio connection and its retries, for every page. */
+  disconnectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/disconnect');
+  }
+
+  /** Ask the server for one radio connect; settles when that connect ends. */
+  connectRadio(): Promise<void> {
+    return this._radioLinkAction('/api/v1/radio/connect');
+  }
+
+  private async _radioLinkAction(path: string): Promise<void> {
+    let reason: string;
+    try {
+      const resp = await apiFetch(path, { method: 'POST', headers: getAuthHeaders() });
+      if (resp.ok) return;
+      const body: { error?: string; message?: string } = await resp.json().catch(() => ({}));
+      // The served session state already tells every page about this one.
+      if (body.error === 'radio_session_busy') return;
+      reason = body.message ?? `HTTP ${resp.status}`;
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    emitLocalNotification('error', `Command failed: ${reason}`, 'commandExecutionFailed', { reason });
+  }
+
   /** Disconnect all frontend channels: WS, audio, MediaSession. Default is
    *  an explicit disconnect, which acknowledges latched audio errors;
    *  { automatic: true } preserves them for the operator. */

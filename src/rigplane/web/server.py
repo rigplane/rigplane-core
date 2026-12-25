@@ -78,6 +78,7 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    RadioSessionHeldError,
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
@@ -179,6 +180,7 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
+    OperatorStop,
     PreampBandGroup,
     UnappliedWritesCapability,
 )
@@ -1135,14 +1137,18 @@ def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, 
 
 
 def _startup_busy_session_payload(
-    busy: bool, retry_in_seconds: float | None
+    busy: bool, retry_in_seconds: float | None, operator_stop: OperatorStop | None
 ) -> ConnectionSessionRecord:
     """The served ``connection.session`` object (MOR-3391 part 2).
 
     Always present: ``busy`` false and ``retryInSeconds`` null outside a
-    start-up busy hold.
+    start-up busy hold, ``operatorStop`` null without an operator stop.
     """
-    return {"busy": busy, "retryInSeconds": retry_in_seconds}
+    return {
+        "busy": busy,
+        "retryInSeconds": retry_in_seconds,
+        "operatorStop": operator_stop,
+    }
 
 
 class PublicStateDeliveryKey(NamedTuple):
@@ -1774,6 +1780,9 @@ class WebServer:
         # the radio reports connected again. No lifecycle or radio
         # record of intent exists, so the web seat keeps this one mark.
         self._operator_disconnected: bool = False
+        # MOR-6437: the same disconnect as the pages show it, kept through
+        # the operator's next connect until the radio reads connected.
+        self._operator_stop: OperatorStop | None = None
         # Audio bridge (virtual device integration)
         self._audio_bridge: "AudioBridge | None" = None
         # MOR-3078: bridge kwargs armed by ``defer_audio_bridge_start``
@@ -2031,11 +2040,46 @@ class WebServer:
         """Record an intentional operator radio disconnect (MOR-3452)."""
 
         self._operator_disconnected = True
+        self._set_operator_stop("stopped")
 
     def note_operator_connect(self) -> None:
         """Clear the operator-disconnect mark on operator connect (MOR-3452)."""
 
         self._operator_disconnected = False
+        if self._operator_stop_state() is not None:
+            self._set_operator_stop("connecting")
+
+    def _set_operator_stop(self, stop: OperatorStop | None) -> None:
+        self._operator_stop = stop
+        asyncio.get_running_loop().call_soon(self._broadcast_state_update)
+
+    def _operator_stop_state(self) -> OperatorStop | None:
+        """The served ``operatorStop``; a radio that reads connected ends it."""
+
+        if self._operator_stop is not None and self._radio_connected_or_ready():
+            self._operator_stop = None
+        return self._operator_stop
+
+    async def _operator_connect(self, radio: Radio) -> None:
+        """Connect on the operator's request; a failure leaves a stop in force."""
+
+        stopped = self._operator_stop_state() is not None
+        self.note_operator_connect()
+        try:
+            await radio.connect()
+        except RadioSessionHeldError:
+            if stopped:
+                # Not a lost network: the radio answered, and it is the
+                # operator's stop that keeps Core from logging in again.
+                self._operator_disconnected = True
+                self._set_operator_stop("still_busy")
+            raise
+        except BaseException:
+            if stopped:
+                self._set_operator_stop("stopped")
+            raise
+        if stopped:
+            self._set_operator_stop(None)
 
     def _operator_disconnect_active(self) -> bool:
         """Whether the radio is down after an operator disconnect (MOR-3452).
@@ -2048,15 +2092,13 @@ class WebServer:
 
         if not self._operator_disconnected:
             return False
-        radio = self._radio
-        raw_connected = (
-            getattr(radio, "connected", False) if radio is not None else False
-        )
-        connected = raw_connected if isinstance(raw_connected, bool) else False
-        if connected or self._radio_ready():
+        if self._radio_connected_or_ready():
             self._operator_disconnected = False
             return False
         return True
+
+    def _radio_connected_or_ready(self) -> bool:
+        return getattr(self._radio, "connected", False) is True or self._radio_ready()
 
     def _startup_busy_hold(self) -> tuple[bool, float | None]:
         """Whether the first connect waits out a busy reject (MOR-3391).
@@ -2119,7 +2161,9 @@ class WebServer:
         The ONE producer of this record: ``GET /api/v1/info`` and the
         control-WS state payload (MOR-4279) serialize it alike.
         """
-        return _startup_busy_session_payload(*self._startup_busy_hold())
+        return _startup_busy_session_payload(
+            *self._startup_busy_hold(), self._operator_stop_state()
+        )
 
     def _set_scope_data_callback(self, callback: Any) -> None:
         """Set the scope data callback on the radio if it supports it."""
@@ -3907,6 +3951,7 @@ class WebServer:
         """
         self._begin_reconnect_reacquire()
         await self._refetch_and_reenable()
+        self._served_with_startup_busy_hold = False
         if isinstance(self._radio_poller, RadioPoller):
             # The poller's one-time fetches from ``RadioPoller._run``
             # already ran at server start, against the disconnected
@@ -8078,15 +8123,18 @@ class WebServer:
                 # returns, so an in-flight or failed connect never reads
                 # as an operator disconnect. A later operator disconnect
                 # sets the mark again, so the last action still wins.
-                self.note_operator_connect()
                 poller = self._radio_poller
                 generation = (
                     poller._vfo_connection_generation()
                     if isinstance(poller, RadioPoller)
                     else None
                 )
-                await radio.connect()
-                if (
+                await self._operator_connect(radio)
+                if self._served_with_startup_busy_hold:
+                    # The stop ended the start-up connect whose late
+                    # completion would have run this (MOR-6437).
+                    self._spawn(self.finish_startup_busy_hold())
+                elif (
                     isinstance(poller, RadioPoller)
                     and generation != poller._vfo_connection_generation()
                 ):
@@ -8165,9 +8213,8 @@ class WebServer:
                     # MOR-3452: a power-on is an operator connect — clear the
                     # disconnect mark when it starts, as above, so an
                     # in-flight or failed reconnect never reads as operator.
-                    self.note_operator_connect()
                     try:
-                        await radio.connect()
+                        await self._operator_connect(radio)
                         # Give transport a moment to establish
                         await asyncio.sleep(1.0)
                     except Exception as conn_err:
@@ -8270,6 +8317,15 @@ class WebServer:
                 return
         except ControllerError as exc:
             await self._send_controller_error(writer, exc)
+            return
+        except RadioSessionHeldError as exc:
+            logger.warning("web: radio control %s refused: %s", path, exc)
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {"error": "radio_session_busy", "message": str(exc)},
+            )
             return
         except PermissionError as exc:
             await self._send_json(
