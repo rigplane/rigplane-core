@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from rigplane.commands import CONTROLLER_ADDR
 from rigplane.core import transport
 from rigplane.core.exceptions import DiscoveryTimeout, RigplaneError
 from rigplane.core.types import PacketType
@@ -208,9 +209,40 @@ def radio_model() -> str:
     return "IC-7610"
 
 
+@dataclass
+class _WireLog:
+    """What a press not seen keyed reads off the loopback (MOR-6617)."""
+
+    #: (virtual time, who did what, CI-V frame) of every PTT SET datagram.
+    ptt: list[tuple[float, str, str]] = field(default_factory=list)
+    #: (virtual time, datagrams written off per destination port).
+    gave_up: list[tuple[float, dict[int, int]]] = field(default_factory=list)
+
+
+def _ptt_set_frame(data: bytes) -> str | None:
+    """The CI-V frame of ``data`` if it carries a controller's PTT SET."""
+    civ = data[0x15:]
+    if (
+        len(civ) == 8
+        and data[0x10] == 0xC1
+        and civ[3] == CONTROLLER_ADDR
+        and civ[4:6] == b"\x1c\x00"
+        and civ[6] in (0, 1)
+    ):
+        return civ.hex(" ")
+    return None
+
+
+@pytest.fixture
+def wire_log() -> _WireLog:
+    return _WireLog()
+
+
 @pytest.fixture
 async def loopback_delivery(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    wire_log: _WireLog,
 ) -> list[str]:
     loop = asyncio.get_running_loop()
     assert loop.time is virtual_clock
@@ -226,6 +258,9 @@ async def loopback_delivery(
         if not events and timeout == 0 and any(in_flight.values()):
             events = real_select(0.5)
             if not events:
+                wire_log.gave_up.append(
+                    (virtual_clock(), {p: n for p, n in in_flight.items() if n})
+                )
                 for port in in_flight:
                     in_flight[port] = 0
         return events
@@ -237,11 +272,17 @@ async def loopback_delivery(
         sendto = transport.sendto
         close = transport.close
         datagram_received = protocol.datagram_received
+        side = "sim" if type(protocol).__qualname__ == "_MockProtocol" else "client"
+
+        def note_ptt(verb: str, data: bytes) -> None:
+            if frame := _ptt_set_frame(data):
+                wire_log.ptt.append((virtual_clock(), f"{side} {verb}", frame))
 
         def tracked_sendto(data: bytes, addr: Any = None) -> None:
             destination = (
                 addr if addr is not None else transport.get_extra_info("peername")
             )
+            note_ptt("sends", data)
             sendto(data, addr)
             # Capture at the UDP boundary, including tx_buffer replays that
             # bypass the OpenClose builder. Keep all endpoints, labelled by
@@ -266,6 +307,7 @@ async def loopback_delivery(
         def tracked_received(data: bytes, addr: Any) -> None:
             if port in in_flight and in_flight[port]:
                 in_flight[port] -= 1
+            note_ptt("receives", data)
             datagram_received(data, addr)
 
         def tracked_close() -> None:
@@ -1236,6 +1278,10 @@ class _TxStation:
     run: _RunningRadio
     server: WebServer
     composition: ManagedTxComposition
+    wire: _WireLog
+    #: Why and when the last wait for the simulator to key gave up, if it did.
+    keyed_wait_error: str | None = None
+    keyed_wait_ended_at: float | None = None
 
     def provider_generation(self) -> int | None:
         return self.composition.authority.snapshot_nowait().provider_generation
@@ -1244,11 +1290,47 @@ class _TxStation:
         """Client session identity/generation as the press is made."""
         radio = self.run.radio
         return {
+            "at": round(self.run.clock() - self.run.started_at, 3),
             "civ_epoch": radio._civ_epoch,
             "provider_generation": self.provider_generation(),
             "sim_owner": self.run.sim.owner,
             "connection_identity": radio.connection_identity,
         }
+
+    def ptt_history(self) -> str:
+        """What happened to PTT, for a press the simulator was not seen keyed on.
+
+        MOR-6617: an ON frame was received and ``ptt_on`` was never seen True.
+        ``elapse_until`` looks only between timer steps, so the times tell a
+        key-then-unkey from a late delivery, and the authority tells who sent
+        an OFF. All times are virtual seconds from the start of the run.
+        """
+        sim = self.run.sim
+        start = self.run.started_at
+        tx = self.composition.authority.snapshot_nowait()
+        state = tx.state
+
+        def timed(events: list[tuple[float, bool]]) -> list[tuple[float, bool]]:
+            return [(round(at - start, 3), on) for at, on in events]
+
+        frames = [(round(at - start, 3), what, civ) for at, what, civ in self.wire.ptt]
+        gave_up = [(round(at - start, 3), ports) for at, ports in self.wire.gave_up]
+        ended = self.keyed_wait_ended_at
+        return (
+            f"sim_ptt_on={sim.ptt_on}, "
+            f"ptt_set_writes={timed(sim.ptt_set_writes)}, "
+            f"ptt_transitions={timed(sim.ptt_transitions)}, "
+            f"ptt_datagrams={frames[-20:]}, "
+            f"wait_ended_at={None if ended is None else round(ended - start, 3)}, "
+            f"keyed_wait_error={self.keyed_wait_error!r}, "
+            f"select_gave_up={len(gave_up)} last={gave_up[-8:]}, "
+            f"authority=(intent={state.intent.kind.value}, "
+            f"release_plan={state.release_plan}, "
+            f"pending_effect={state.pending_effect}, "
+            f"last_actuation={state.last_actuation}, "
+            f"last_error={state.last_error!r}, notice={state.notice!r}, "
+            f"last_release={tx.last_release})"
+        )
 
     def diagnostic(self, status: int, body: Any, at_press: dict[str, Any]) -> str:
         radio = self.run.radio
@@ -1259,6 +1341,7 @@ class _TxStation:
             f"conn_state={radio.conn_state.value}, "
             f"logins={sim.login_count}, "
             f"ptt_on_frame_received={_ptt_on_frame_received(sim)}, "
+            f"{self.ptt_history()}, "
             f"last_open_decision={_last_open_decision(sim)}, "
             f"at_press={at_press!r}; {self.run.diagnostic()}"
         )
@@ -1318,7 +1401,9 @@ async def _press_and_keyed(station: _TxStation) -> tuple[int, Any, bool]:
             limit=5.0,
             description="simulated radio keyed",
         )
-    except AssertionError:
+    except AssertionError as error:
+        station.keyed_wait_error = str(error)
+        station.keyed_wait_ended_at = station.run.clock()
         return status, body, False
     return status, body, True
 
@@ -1343,6 +1428,7 @@ async def tx_station(
     initial_sim_civ_seq: int,
     radio_model: str,
     tmp_path: Path,
+    wire_log: _WireLog,
 ) -> AsyncIterator[_TxStation]:
     assert asyncio.get_running_loop().time is virtual_clock
     for module in (
@@ -1416,7 +1502,7 @@ async def tx_station(
             start.done, virtual_clock, timeout=30.0, description="web server start"
         )
         start.result()
-        station = _TxStation(running, server, composition)
+        station = _TxStation(running, server, composition, wire_log)
         await _await_provider(station, present=True)
         yield station
     finally:
