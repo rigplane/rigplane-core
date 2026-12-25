@@ -93,18 +93,24 @@ describe('MemoryTag, the way back to the VFO (MOR-5872)', () => {
     expect(LEAVE.run).toHaveBeenCalledTimes(1);
   });
 
-  it('draws on the button the same form the label would draw for the box', () => {
-    // 60px: room for `MEM 25` (6 glyphs), not the 19 of the full label.
+  it('gives the arrow its room: a form fits only together with it (MOR-5861)', () => {
+    // 60px: room for `MEM 25` (6 glyphs) alone, not for the arrow beside it.
     layout(60);
+    expect(mountTag(null).querySelector('[data-memory-tag]')?.textContent?.trim()).toBe('MEM 25');
+    const narrow = mountTag(() => LEAVE);
+    expect(narrow.querySelector('[data-memory-tag]')?.textContent?.trim()).toBe('M25');
+
+    layout(70);
     const target = mountTag(() => LEAVE);
     const button = target.querySelector<HTMLButtonElement>('button.memory-tag-leave');
+    expect(button?.querySelector('.memory-tag-arrow')?.getAttribute('aria-hidden')).toBe('true');
     const tag = button?.querySelector('[data-memory-tag]');
     expect(tag?.textContent?.trim()).toBe('MEM 25');
     expect(tag?.getAttribute('data-memory-tag-form')).toBe('medium');
     // The action is named whatever form fits.
     expect(button?.getAttribute('aria-label')).toBe('Return to VFO');
-    // The hidden sizers still hold the box at the full form's width.
+    // The hidden sizers hold the box at the full form's width, arrow included.
     expect([...target.querySelectorAll('.memory-tag-sizer')].map((sizer) => sizer.textContent))
-      .toEqual(['MEM 25 · Cape Coral', 'MEM 25', 'M25']);
+      .toEqual(['↩MEM 25 · Cape Coral', '↩MEM 25', '↩M25']);
   });
 });

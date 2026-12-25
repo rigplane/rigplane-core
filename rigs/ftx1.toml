@@ -57,6 +57,7 @@ last_group = 0
 first_channel = 1
 last_channel = 99
 recall = true
+return_restores_vfo = false  # measured 2026-12-24 (MOR-6430): VM000; leaves memory mode on the memory's frequency, mode and tone
 
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO

@@ -3237,9 +3237,9 @@ class RadioPoller:
                         await radio.set_memory_mode(channel)
                     else:
                         await radio.set_memory_mode(channel, group=group)
-            case MemoryWrite():
+            case MemoryWrite(channel=channel, group=group):
                 if isinstance(radio, MemoryCapable):
-                    await radio.memory_write()
+                    await radio.memory_write(channel, group)
             case MemoryToVfo(channel=channel):
                 if isinstance(radio, MemoryCapable):
                     await radio.memory_to_vfo(channel)

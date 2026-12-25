@@ -78,8 +78,10 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
     RadioSessionHeldError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
 from ..profiles import MemoryWriteUnverifiedError, RadioProfile
@@ -606,8 +608,15 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-        # MOR-3644 / MOR-3591: stable refusal code carried on the exception.
+    if isinstance(
+        exc,
+        (
+            MemoryStoreRejectedError,
+            MemoryWriteUnverifiedError,
+            ReceiverNotSelectedError,
+            VfoNotRestoredError,
+        ),
+    ):
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):
         return "unsupported_command"
@@ -6146,6 +6155,7 @@ class WebServer:
         """
         from rigplane.core.radio_protocol import MemoryReadCapable
 
+        from ..commands._memory_layout import layout_decode_available
         from .memory_api import page_payload, parse_memory_query  # noqa: TID251
 
         radio = self._radio
@@ -6157,11 +6167,20 @@ class WebServer:
                 {"error": "no_radio", "message": "No radio configured"},
             )
             return
+        caps = self._projected_runtime_capabilities()
         memory = None
-        if "memory_read" in self._projected_runtime_capabilities() and isinstance(
-            radio, MemoryReadCapable
-        ):
+        if "memory_read" in caps and isinstance(radio, MemoryReadCapable):
             memory = getattr(self._resolve_profile_if_identified(), "memory", None)
+        elif isinstance(radio, MemoryReadCapable):
+            # MOR-6205 single-channel probe: a profile with the data to
+            # decode one channel answers ``count=1`` without the
+            # ``memory_read`` capability (no list sweep, no number-grid
+            # change). An unidentified radio stays unsupported, not a 500.
+            try:
+                profile = self._resolve_profile_if_identified()
+            except ValueError:
+                profile = None
+            memory = getattr(profile, "memory", None)
         if memory is None:
             await self._send_json(
                 writer,
@@ -6178,6 +6197,19 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "bad_request", "message": str(exc)},
+            )
+            return
+        if "memory_read" not in caps and (
+            len(channels) != 1 or not layout_decode_available(memory)
+        ):
+            # No list without the capability: only the single-channel
+            # probe a decodable profile answers. A radio with no way to
+            # read (no [memory] section, no layout) stays 404 here.
+            await self._send_json(
+                writer,
+                404,
+                "Not Found",
+                {"error": "unsupported", "message": "Radio has no memory listing"},
             )
             return
         try:
@@ -7378,7 +7410,7 @@ class WebServer:
             code = _command_error_code(exc)
             if code == "command_timeout":
                 status, reason = 504, "Gateway Timeout"
-            elif code in {
+            elif isinstance(exc, MemoryStoreRejectedError) or code in {
                 "unsupported_command",
                 "radio_nak",
                 "memory_write_unverified",
