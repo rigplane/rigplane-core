@@ -15,6 +15,7 @@ const goldens = goldenFile as unknown as Record<string, Golden>;
 const caps = (model: string) => validateCapabilities(structuredClone(goldens[model].capabilities));
 const receiving: MetersTxAuthority = { radioTx: 'off', txRisk: 'none' };
 const transmitting: MetersTxAuthority = { radioTx: 'on', txRisk: 'confirmed-on' };
+const unknownRf: MetersTxAuthority = { radioTx: 'unknown', txRisk: 'none' };
 
 function view(model: string, agc: number, sMeter: number, tx: MetersTxAuthority = receiving) {
   const state = structuredClone(goldens[model].allObserved.data);
@@ -81,6 +82,13 @@ describe('the view model', () => {
     const projected = toRadioViewModel(state, caps('FTX-1'), receiving);
     const stopped = validateRadioViewModel(structuredClone(projected));
     expect(stopped.meters?.signal.stoppedBy).toBe('agc-off');
+    const unknownState = structuredClone(goldens['FTX-1'].allObserved.data);
+    unknownState.main = { ...unknownState.main, agc: 0, sMeter: -54 };
+    const unknownStatuses = unknownState.fieldStatus!;
+    unknownStatuses['main.sMeter'] = { ...unknownStatuses['main.sMeter'], freshness: 'stale' };
+    const unknownProjected = toRadioViewModel(unknownState, caps('FTX-1'), unknownRf);
+    const unknownStopped = validateRadioViewModel(structuredClone(unknownProjected));
+    expect(unknownStopped.meters?.signal.stoppedBy).toBeUndefined();
   });
 
   it('refuses an unknown reason', () => {
