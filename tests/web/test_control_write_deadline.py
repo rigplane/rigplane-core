@@ -122,7 +122,7 @@ def _command(command_id: str, name: str, params: dict[str, object]) -> bytes:
 
 
 @pytest.mark.parametrize("attached", [False, True], ids=["sessionless", "auxiliary"])
-@pytest.mark.parametrize("blocked_write", ["ack", "pong", "close"])
+@pytest.mark.parametrize("blocked_write", ["ack", "pong", "close", "ack-burst"])
 @pytest.mark.parametrize(
     ("name", "params"), [("ptt_off", {}), ("ptt", {"state": False})]
 )
@@ -204,19 +204,39 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             await connect(key, "auxiliary")
             writer = writers[-1]
             writer.outbound.buffer.clear()
-            writer.stall = blocked_write == "ack"
+            one_burst = blocked_write == "ack-burst"
+            ack_stalled = blocked_write == "ack" or one_burst
+            writer.stall = ack_stalled
+            press = _command("key", "ptt_on", {})
             unkey = _command("unkey", name, params)
-            readers[-1].feed_data(_command("key", "ptt_on", {}))
+            readers[-1].feed_data(press + unkey if one_burst else press)
             await clock.elapse(0)
-            entry = srv.command_queue.take_entry()
-            assert entry is not None
-            await poller._execute_queued_entry(entry)
-            await clock.elapse(0)
-            assert radio._ptt is True
-            assert actuator.operations == [ActuationOperation.PTT_ON]
-            assert authority.tx_holder_nowait() is not None
-            assert b'"id":"key"' in writer.outbound.buffer
-            if blocked_write == "ack":
+            if not one_burst:
+                entry = srv.command_queue.take_entry()
+                assert entry is not None
+                await poller._execute_queued_entry(entry)
+                await clock.elapse(0)
+                assert radio._ptt is True
+                assert actuator.operations == [ActuationOperation.PTT_ON]
+                assert authority.tx_holder_nowait() is not None
+                assert b'"id":"key"' in writer.outbound.buffer
+            if one_burst:
+                assert not readers[-1]._buffer
+                assert ActuationOperation.PTT_ON not in actuator.operations
+                assert radio._ptt is False
+                assert authority.tx_holder_nowait() is None
+                assert not srv.command_queue.has_commands
+                assert make_frame(
+                    WS_OP_TEXT,
+                    b'{"type":"response","id":"key","ok":true,"result":{"superseded":true}}',
+                ) in writer.outbound.buffer
+                # PttUp in RX reports a refusal even when it supersedes a press.
+                assert make_frame(
+                    WS_OP_TEXT,
+                    b'{"type":"response","id":"unkey","ok":false,"error":"radio_nak",'
+                    b'"message":"managed PTT admission rejected","code":"other"}',
+                ) in writer.outbound.buffer
+            elif blocked_write == "ack":
                 assert writer.drain_parked.is_set()
                 assert b'"id":"unkey"' not in writer.outbound.buffer
                 readers[-1].feed_data(unkey)
@@ -257,7 +277,7 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             assert writer.drain_parked.is_set()
 
             await clock.elapse(2.99)
-            assert radio._ptt is (blocked_write != "ack")
+            assert radio._ptt is (not ack_stalled)
             assert not writer.outbound.aborted
             assert not tasks[-1].done()
             await clock.elapse(0.12)
@@ -285,7 +305,10 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             assert not state.release_required
             assert state.pending_effect is None
             assert authority.tx_holder_nowait() is None
-            assert ActuationOperation.FORCE_RECEIVE in actuator.operations
+            if one_burst:
+                assert ActuationOperation.PTT_ON not in actuator.operations
+            else:
+                assert ActuationOperation.FORCE_RECEIVE in actuator.operations
             assert not srv.command_queue.has_commands
             if attached:
                 assert not tasks[0].done()
