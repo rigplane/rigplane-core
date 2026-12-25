@@ -2523,8 +2523,11 @@ for (const { name, open, parts } of [
   {
     name: 'the memory dialog',
     open: async (page: Page) => {
-      await page.locator('.m-chip[aria-controls="m-chip-panel-memory"]').click();
-      await page.getByTestId('memory-open').click();
+      // MOR-6204: the MEMORY chip is a dialog chip (aria-haspopup="dialog",
+      // no aria-controls) that opens the Memory window directly. That
+      // attribute is language-independent, unlike the chip's label.
+      await page.locator('.m-chip[aria-haspopup="dialog"]').click();
+      await expect(page.getByTestId('memory-window')).toBeVisible();
     },
     parts: ['[data-testid="frequency-entry-dialog-backdrop"]', '[data-testid="frequency-entry-dialog-panel"]'],
   },
