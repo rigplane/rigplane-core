@@ -374,10 +374,10 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
 
             assert all(future.done() and not future.cancelled() for future in futures)
             assert all(future.result() is None for future in futures)
-            # The mode batch still leads the cycle while frequency is
-            # withheld during the echo window. TX meters follow the PTT
+            # The freq/mode batch leads the cycle. TX meters follow the PTT
             # read, and the slow lane closes with the power setting.
             assert [str(item.path) for item in observations] == [
+                "receiver.main.active.freq_mode.freq_hz",
                 "receiver.main.active.freq_mode.mode",
                 "receiver.main.active.freq_mode.filter_width",
                 "receiver.main.operator_controls.rf_gain",
@@ -400,6 +400,7 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 "global.operator_controls.power_level",
             ]
             assert [item.value for item in observations] == [
+                7_050_000,
                 "LSB",
                 1800,
                 pytest.approx(200 / 255),
@@ -422,6 +423,7 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 pytest.approx(128 / 255),
             ]
             assert all(item.source.source == "hamlib_response" for item in observations)
+            assert observations[0].correlation_id is None
             observations.clear()
             clock.advance(1.0)
             await poller._poll_medium()  # noqa: SLF001

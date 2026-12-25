@@ -374,10 +374,9 @@ class RigctldClientObservationPoller:
         # a `t` timeout retires the transport and the raise below would
         # discard these unpublished observations, starving the startup
         # gate of the freq/mode answers it still blocks on. The batch
-        # below then carries only what is read after `t`; every
-        # observation keeps its single annotated publication and its
-        # correlation id.
+        # below then carries only what is read after `t`.
         if self._provider_generation_is_current(provider_generation):
+            early_echo: tuple[Observation, ...] = ()
             frequency = next(
                 (item for item in observations if item.path.name == "freq_hz"), None
             )
@@ -389,22 +388,22 @@ class RigctldClientObservationPoller:
                     and frequency.timestamp_monotonic
                     < check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
                 ):
-                    # The daemon's cached target is neither radio state nor
-                    # evidence that the command took effect.
+                    # Publish the cached target for display without treating
+                    # it as a radio-state update or command readback.
                     observations.remove(frequency)
+                    early_echo = self._stamp_provider_generation(
+                        (frequency,), provider_generation
+                    )
                     frequency = None
                     # Use the next cycle of this loop to read after the echo
                     # window, before the command's correlation expires.
                     next_poll_at = check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
                 else:
                     self._radio.radio_state.main.freq = frequency.value
-            self._callback(
-                self._annotate_readback_observations(
-                    self._stamp_provider_generation(
-                        tuple(observations), provider_generation
-                    )
-                )
+            readbacks = self._annotate_readback_observations(
+                self._stamp_provider_generation(observations, provider_generation)
             )
+            self._callback((*early_echo, *readbacks))
             if frequency is not None:
                 self._check_frequency_was_accepted(frequency)
         observations = []
