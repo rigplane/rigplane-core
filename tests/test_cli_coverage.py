@@ -995,6 +995,55 @@ async def test_main_preamp_external_rigctld_wire_and_invalid_values(
             ] == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        (
+            "status",
+            {
+                "frequency_hz": 14_074_000,
+                "frequency_mhz": 14.074,
+                "mode": "USB",
+                "s_meter": -40,
+            },
+        ),
+        ("meter", {"s_meter": -40, "swr": 1.2}),
+        ("power", None),
+    ],
+)
+async def test_cli_external_rigctld_unsupported_power_setting(
+    command: str,
+    expected: dict[str, int | float | str] | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async with FakeRigctldServer() as server:
+        args = _build_parser().parse_args(
+            [
+                "--backend=rigctld",
+                f"--host={server.host}",
+                f"--control-port={server.port}",
+                command,
+                "--json",
+            ]
+        )
+        rc = await _run(args)
+        assert not any(
+            line.split()[:2] in (["l", "RFPOWER"], [r"\get_level", "RFPOWER"])
+            for line in server.commands_seen
+        )
+
+    output = capsys.readouterr()
+    if expected is None:
+        assert rc == 1
+        assert output.out == ""
+        assert output.err == "Error: this radio does not support reading power level.\n"
+    else:
+        assert rc == 0
+        assert output.err == ""
+        assert json.loads(output.out) == expected
+
+
 def _make_scope_capable_mock(base: MagicMock | None = None) -> MagicMock:
     """Return a mock that satisfies isinstance(..., ScopeCapable) in CLI.
 

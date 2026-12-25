@@ -230,13 +230,6 @@ function txAuxField<T>(
   };
 }
 const numOrUndef = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
-
-/** Daemon-backed radios offer the setting once they publish a power level. */
-export function showsRfPowerSetting(state: ServerState | null): boolean {
-  return state?.connection?.liveness?.source !== 'daemon'
-    || (topFieldAvailable(state, 'powerLevel') && numOrUndef(state?.powerLevel) !== undefined);
-}
-
 const boolOrUndef = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
 const atuStatus = (v: unknown): AtuStatus | undefined =>
   v === 0 ? 'off' : v === 1 ? 'on' : v === 2 ? 'tuning' : undefined;
@@ -350,7 +343,7 @@ function deriveTxAux(state: ServerState | null, caps: Capabilities | null): TxAu
     ),
     monitor: txAuxField(hasMonitor, topFieldAvailable(state, 'monitorOn'), boolOrUndef(state?.monitorOn), fieldMessage(state, 'monitorOn')),
     monitorLevel: txAuxField(hasMonitor, topFieldAvailable(state, 'monitorGain'), numOrUndef(state?.monitorGain), fieldMessage(state, 'monitorGain')),
-    rfPower: txAuxField(showsRfPowerSetting(state), topFieldAvailable(state, 'powerLevel'), numOrUndef(state?.powerLevel), fieldMessage(state, 'powerLevel')),
+    rfPower: txAuxField(true, topFieldAvailable(state, 'powerLevel'), numOrUndef(state?.powerLevel), fieldMessage(state, 'powerLevel')),
     micGain: txAuxField(true, topFieldAvailable(state, 'micGain'), numOrUndef(state?.micGain), fieldMessage(state, 'micGain')),
     driveGain: txAuxField(hasDriveGain, topFieldAvailable(state, 'driveGain'), numOrUndef(state?.driveGain), fieldMessage(state, 'driveGain')),
   };

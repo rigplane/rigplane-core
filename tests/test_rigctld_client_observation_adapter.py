@@ -2209,7 +2209,7 @@ async def test_web_rfpower_request_is_refused_before_queueing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tci_does_not_announce_or_answer_rfpower() -> None:
+async def test_tci_reports_zero_drive_without_daemon_rfpower() -> None:
     from rigplane.tci_adapter.handler import TciAdapterHandler
 
     async with FakeRigctldServer() as server:
@@ -2220,15 +2220,21 @@ async def test_tci_does_not_announce_or_answer_rfpower() -> None:
                 radio=radio, state_store=StateStore(), owner="test", clock=_clock
             )
             lines = await handler.on_connect()
-            assert not any(line.startswith(("drive:", "tune_drive:")) for line in lines)
+            assert "drive:0,0;" in lines
+            assert "tune_drive:0,0;" in lines
 
-            before = list(server.commands_seen)
             for name in ("drive", "tune_drive"):
-                for args in (("0",), ("0", "50")):
-                    result = await handler.on_command(name, args)
-                    assert result.to_sender == result.to_others == ()
-            assert server.commands_seen == before
-            assert "l RFPOWER" not in before
+                expected = (f"{name}:0,0;",)
+                read = await handler.on_command(name, ("0",))
+                assert read.to_sender == read.to_others == expected
+                write = await handler.on_command(name, ("0", "50"))
+                assert write.to_sender == expected
+                assert write.to_others == ()
+            assert not any(
+                command.split()[:2]
+                in (["l", "RFPOWER"], [r"\get_level", "RFPOWER"], ["L", "RFPOWER"])
+                for command in server.commands_seen
+            )
         finally:
             await radio.disconnect()
 

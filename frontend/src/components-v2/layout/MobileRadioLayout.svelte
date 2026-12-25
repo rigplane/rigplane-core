@@ -84,7 +84,7 @@
   } from '$lib/stores/connection.svelte';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
-  import { showsRfPowerSetting, toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { projectHeaderFrequency } from '$lib/runtime/adapters/tx-capabilities';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../wiring/managed-tx-gesture';
@@ -158,7 +158,6 @@
   // would re-introduce exactly the fabricated truth this gate removes.
   let rxAudio = $derived(toRxAudioProps(radioState, caps, audioState, runtime.connectionAudio));
   let tx = $derived(toTxProps(radioState, caps));
-  let showRfPower = $derived(showsRfPowerSetting(radioState));
   let agc = $derived(toAgcProps(radioState, caps));
   let ritXit = $derived(toRitXitProps(radioState, caps));
   let dsp = $derived(toDspProps(radioState, caps));
@@ -1271,7 +1270,8 @@
                  entry reads as available (legacy no-entry fallback) while
                  `toTxProps` reports NaN, and `formatPower(NaN)` is "NaNW" —
                  so finiteness decides with it. -->
-            {#snippet swrReadout()}
+            <button type="button" class="m-tx-info" disabled={!tx.rfPowerAvailable} onclick={() => (powerModalOpen = true)}>
+              <span class="m-tx-power-value">{valueText(tx.rfPowerAvailable ? finiteValue(tx.rfPower) : null, formatPower)}</span>
               {#if managedTxRf === 'on'}
                 <!-- MOR-2658: an unread SWR renders EMPTY in the reserved
                      `.m-tx-swr-value` slot — never a '—', and never the
@@ -1280,15 +1280,7 @@
                      absence: a real reading of 0 renders `SWR 0.0`. -->
                 <span class="m-tx-swr-value">{valueText(finiteValue(meter.swr), (swr) => `SWR ${(swr / 10).toFixed(1)}`)}</span>
               {/if}
-            {/snippet}
-            {#if showRfPower}
-              <button type="button" class="m-tx-info" disabled={!tx.rfPowerAvailable} onclick={() => (powerModalOpen = true)}>
-                <span class="m-tx-power-value">{valueText(tx.rfPowerAvailable ? finiteValue(tx.rfPower) : null, formatPower)}</span>
-                {@render swrReadout()}
-              </button>
-            {:else}
-              {@render swrReadout()}
-            {/if}
+            </button>
 
             <!-- ATU -->
             <button
@@ -1542,8 +1534,7 @@
   </BottomSheet>
 
   <!-- ═══ POWER MODAL ═══ -->
-  {#if showRfPower}
-    <BottomSheet bind:open={powerModalOpen} title={t('core.mobile.sheet.rfPower')} compact contentStyle="padding: 12px;">
+  <BottomSheet bind:open={powerModalOpen} title={t('core.mobile.sheet.rfPower')} compact contentStyle="padding: 12px;">
         <div style="display: contents" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
           <ValueControl
             label="RF Power"
@@ -1559,8 +1550,7 @@
             disabled={!tx.rfPowerAvailable}
           />
         </div>
-    </BottomSheet>
-  {/if}
+  </BottomSheet>
 
 </div>
 {/if}

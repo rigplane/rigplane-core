@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..audio.route import profile_data_mode_count
-from ..core.radio_protocol import ProviderOwnedStateCapable, Radio
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
@@ -42,7 +41,6 @@ __all__ = [
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
-    "supports_drive",
     "tx_role_raw",
     "tx_role_tci",
 ]
@@ -122,7 +120,7 @@ class AdapterState:
     rit_freq: int
     rit_on: bool
     rit_tx: bool
-    drive: int | None
+    drive: int
     ptt: bool
 
 
@@ -565,19 +563,20 @@ async def project_state(
         else:
             rit_tx = False
 
-    drive = None
-    if supports_drive(radio):
-        power = _store_first(store, (_POWER_PATH,))
-        if power is not None:
-            drive = store_power_to_percent(power)
+    power = _store_first(store, (_POWER_PATH,))
+    if power is None:
+        get_power = getattr(radio, "get_rf_power", None)
+        if callable(get_power):
+            try:
+                drive = drive_percent(int(await get_power()), radio)
+            except Exception:
+                drive = 0
         else:
             drive = 0
-            get_power = getattr(radio, "get_rf_power", None)
-            if callable(get_power):
-                try:
-                    drive = drive_percent(int(await get_power()), radio)
-                except Exception:
-                    pass
+    else:
+        # The store publishes normalized 0..1; native scaling is only for
+        # the direct radio readback above.
+        drive = store_power_to_percent(power)
 
     try:
         observed = project_observed_ptt(store.snapshot())
@@ -598,7 +597,7 @@ async def project_state(
         rit_freq=rit_freq,
         rit_on=bool(rit_on),
         rit_tx=bool(rit_tx),
-        drive=drive,
+        drive=int(drive),
         ptt=ptt,
     )
 
@@ -609,14 +608,6 @@ def tx_frequency(state: AdapterState) -> int:
     if state.rit_tx:
         base += state.rit_freq
     return base
-
-
-def supports_drive(radio: Radio) -> bool:
-    """Use the provider's command support for the paired drive control."""
-    return not isinstance(radio, ProviderOwnedStateCapable) or (
-        radio.supports_command("get_rf_power")
-        and radio.supports_command("set_rf_power")
-    )
 
 
 def _bool(value: bool) -> str:
@@ -705,11 +696,8 @@ class TciNotifier:
             modulation_line(self._store, state.modulation),
             f"trx:0,{_bool(state.ptt)};",
             "tune:0,false;",
-            *(
-                (f"drive:0,{state.drive};", f"tune_drive:0,{state.drive};")
-                if state.drive is not None
-                else ()
-            ),
+            f"drive:0,{state.drive};",
+            f"tune_drive:0,{state.drive};",
             f"rit_enable:0,{_bool(state.rit_on)};",
             f"xit_enable:0,{_bool(state.rit_tx)};",
             f"split_enable:0,{_bool(state.split)};",
