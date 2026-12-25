@@ -2997,8 +2997,13 @@ describe('MOR-2342 historical instrument presentations', () => {
       ],
     };
     const root = mountSurface({ viewModel, appearance: 'standard' });
+    // MOR-6630: the reservation is a fixed character count — the widest
+    // shipped word is the Russian active word АКТИВЕН (7 characters), so
+    // 7ch + 7 * 0.1em — never a font measurement: no measure node exists,
+    // and the value no longer depends on the webfont's load timing.
     expect(root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
-      .toContain('--vfo-panel-label-width');
+      .toContain('--vfo-panel-label-width: calc(7ch + 7 * 0.1em)');
+    expect(root.querySelector('.vfo-label-measure')).toBeNull();
     for (const label of root.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
       expect(label.getAttribute('style')).toBe('min-width: var(--vfo-panel-label-width);');
     }

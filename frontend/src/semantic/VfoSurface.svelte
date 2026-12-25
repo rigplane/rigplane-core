@@ -444,28 +444,31 @@
     ...ACTIVE_ROLE_CATALOGS.map((catalog) => String(catalog[ACTIVE_ROLE_KEY] ?? '')).filter(Boolean),
   ];
   let roleMeasure: HTMLSpanElement | undefined = $state();
-  let labelMeasure: HTMLSpanElement | undefined = $state();
   let roleWidth = $state('0px');
-  let labelWidth = $state('0px');
   $effect(() => {
     const node = roleMeasure;
-    const labelNode = labelMeasure;
-    if (!node || !labelNode) return;
+    if (!node) return;
     const widest = Math.max(...ROLE_TEXTS.map((text) => {
       node.textContent = text;
       return node.getBoundingClientRect().width;
     }));
-    const widestLabel = Math.max(...ROLE_TEXTS.map((text) => {
-      labelNode.textContent = text;
-      return labelNode.getBoundingClientRect().width;
-    }));
     // The measure node is aria-hidden and must stay empty (DualReceiverCockpit
     // pins a degraded view with no stray receiver string in textContent).
     node.textContent = '';
-    labelNode.textContent = '';
     roleWidth = `${Math.ceil(widest)}px`;
-    labelWidth = `${Math.ceil(widestLabel)}px`;
   });
+
+  // MOR-6630: the PANEL header label's width is reserved in characters, never
+  // measured. The measured variant raced the webfont — the hidden node read
+  // 81px on mount, before the Cyrillic subset of 'Roboto Mono' loaded, and
+  // 69px after — so the reservation depended on font-load timing. The label's
+  // font is monospace, so N characters map to `Nch` plus N * 0.1em of the
+  // label's own letter spacing; `ch`/`em` resolve where the variable is USED
+  // (VfoPanel's `.vfo-label`), in that font's own metrics, so no measurement
+  // is needed. Same `ch` convention as the MOR-2655 unlit boxes below. The
+  // widest shipped word is the Russian active word (АКТИВЕН, 7 characters).
+  const widestLabelChars = Math.max(...ROLE_TEXTS.map((text) => [...text].length));
+  const panelLabelWidth = `calc(${widestLabelChars}ch + ${widestLabelChars} * 0.1em)`;
 
   /**
    * MOR-1482 — the ONE stable frequency format this surface's own fallback
@@ -893,9 +896,8 @@
 
 </script>
 
-<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth} style:--vfo-panel-label-width={labelWidth}>
+<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth} style:--vfo-panel-label-width={panelLabelWidth}>
   <span class="vfo-role-measure" bind:this={roleMeasure} aria-hidden="true"></span>
-  <span class="vfo-role-measure vfo-label-measure" bind:this={labelMeasure} aria-hidden="true"></span>
   {#snippet activeReceiverStatus()}
   {#if showRadioWideFacts && hasDualReceiver}
     <p
@@ -1357,8 +1359,6 @@
   .vfo-role, .vfo-role-measure { font-weight: 700; font-variant-numeric: tabular-nums; }
   .vfo-role { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); min-width: var(--vfo-role-width); white-space: nowrap; }
   .vfo-role-measure { position: absolute; visibility: hidden; pointer-events: none; white-space: nowrap; }
-  /* MOR-6630: the panel label's own font, for the measured --vfo-panel-label-width. */
-  .vfo-label-measure { font-family: 'Roboto Mono', monospace; font-size: 14px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
   .vfo-role-unlit { color: var(--dl-vfo-unlit-text, var(--v2-text-muted, #5a6875)); }
   /* MOR-2655 — an unread frequency/mode draws nothing in a reserved box. The
      reservation is in `ch` (the tile font is monospace), sized from the
