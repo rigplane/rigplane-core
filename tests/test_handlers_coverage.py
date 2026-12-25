@@ -2212,6 +2212,9 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
         def __init__(self) -> None:
             self.disconnects: list[str] = []
 
+        def cancel_pending_ptt(self, session_id: str) -> None:
+            pass
+
         def owner_disconnect(self, session_id: str):
             self.disconnects.append(session_id)
             return self._release()

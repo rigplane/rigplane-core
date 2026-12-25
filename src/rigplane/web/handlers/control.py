@@ -2118,6 +2118,8 @@ class ControlHandler:
         authority = self._managed_tx_authority
         if authority is None or (self._session_attached and not self._last_ptt_on):
             return None
+        # Revoke before the release task first runs.
+        authority.cancel_pending_ptt(self._tx_owner)
         release = authority.owner_disconnect(self._tx_owner)
         server = self._server
         spawn = None if server is None else getattr(type(server), "_spawn", None)

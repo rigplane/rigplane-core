@@ -83,6 +83,9 @@ class _Authority:
         self.force_off_calls += 1
         return _Submission(self.next_outcome)
 
+    def cancel_pending_ptt(self, owner: str) -> None:
+        pass
+
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
         self.disconnect_calls.append(owner)
         self.disconnect_started.set()

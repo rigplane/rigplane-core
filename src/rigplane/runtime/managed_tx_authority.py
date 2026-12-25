@@ -772,7 +772,7 @@ class ManagedTxAuthority:
             asyncio.get_running_loop().create_future()
         )
         if not on:
-            self._cancel_pending_ptt(owner)
+            self.cancel_pending_ptt(owner)
 
         async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
             execution: asyncio.Task[ActuationSettled | None] | None = None
@@ -839,7 +839,8 @@ class ManagedTxAuthority:
                 raise
         return worker, admitted
 
-    def _cancel_pending_ptt(self, owner: str) -> None:
+    def cancel_pending_ptt(self, owner: str) -> None:
+        """Revoke this owner's not-yet-admitted keys without waiting."""
         self._pending_abort_cleanup.append(self._abort_fence.cancel_scope(owner))
         self._start_abort_cleanup()
 
@@ -979,12 +980,8 @@ class ManagedTxAuthority:
             and pending.operation is operation
         )
 
-    def owner_disconnect(self, owner: str) -> Coroutine[Any, Any, ManagedTxOutcome]:
-        """Revoke pending keys synchronously and return the release operation."""
-        self._cancel_pending_ptt(owner)
-        return self._finish_owner_disconnect(owner)
-
-    async def _finish_owner_disconnect(self, owner: str) -> ManagedTxOutcome:
+    async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
+        self.cancel_pending_ptt(owner)
         async with self._lock:
             if (
                 self._shutdown_requested
