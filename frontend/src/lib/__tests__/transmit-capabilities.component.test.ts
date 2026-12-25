@@ -83,7 +83,7 @@ const desktopControlsCss = readFileSync(
 // Keep this total over the registry's type, including QA layouts and mobile.
 const layouts = {
   'desktop-v2': 'latch', 'sdr-test': 'latch', 'lcd-cockpit': 'latch', 'lcd-scope': 'latch',
-  'peer-split': null, 'unified-instrument': null, 'panadapter-first': null,
+  'peer-split': 'latch', 'unified-instrument': 'latch', 'panadapter-first': 'latch',
   'dual-receiver-cockpit': 'latch', 'flagship-probe': 'latch', 'dual-sdr-face': null,
   mobile: 'hold',
 } satisfies Record<SkinId, 'latch' | 'hold' | null>;
@@ -237,13 +237,8 @@ function assertLayoutIdentifiers(skin: SkinId) {
     }
   }
   const keyMode = layouts[skin];
-  if (keyMode === null) {
-    expect(target.querySelector('.peer-split-glass')).not.toBeNull();
-    expect(target.querySelector('.rx-tx-key, .ptt-fab')).toBeNull();
-  } else {
-    assertCapability(target.querySelector(keyMode === 'hold' ? '.ptt-fab' : '.rx-tx-key'),
-      keyMode === 'hold' ? TRANSMIT_CAPABILITIES.txHold : TRANSMIT_CAPABILITIES.txKey);
-  }
+  assertCapability(target.querySelector(keyMode === 'hold' ? '.ptt-fab' : '.rx-tx-key'),
+    keyMode === 'hold' ? TRANSMIT_CAPABILITIES.txHold : TRANSMIT_CAPABILITIES.txKey);
 }
 
 describe('transmit capability DOM contract (MOR-4837)', () => {

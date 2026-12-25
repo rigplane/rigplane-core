@@ -65,12 +65,6 @@
     const groupId = segmentlineManifest?.zones.find((zone) => zone.group !== undefined)?.group;
     return groupId ? getGroup(groupId) : undefined;
   });
-  // Gates BOTH the glass mount below and the right-sidebar suppression
-  // (MOR-2153 PR-1's former `variant === 'peer-split'` check) on the same
-  // value, so a resolution failure (unreachable today — see above) falls
-  // back to the cockpit center AND keeps its usual SemanticRadioSurfaces
-  // slot, rather than losing the VFO/TX affordance entirely.
-  //
   // MOR-2259 carries the group's `minScale` down the same path as its
   // canvas: one resolved object, so the floor cannot be plumbed from a
   // different source than the size it floors.
@@ -174,19 +168,14 @@
       </div>
     </main>
 
-    <!-- MOR-1092: the LCD's VFO facts and TX action are owned by the semantic
-         surfaces (MOR-1063/1064). For `cockpit`/`scope`, wired exactly once
-         here by SemanticRadioSurfaces — no new TX path. MOR-6575: the
-         segmentline glass is read-only (`readonlyDisplay`), so this slot
-         stays suppressed while it mounts (`segmentlineStage`) and both
-         sidebars keep `hideTxPanel`. -->
+    <!-- The shared column owns the interactive VFO and RX/TX surfaces for
+         every LCD variant. The segmentline glass uses `readonlyDisplay`,
+         and both sidebars use `hideTxPanel` to keep a single Key control. -->
     <div class="content-right">
       <VfoControlPanel hideVfoFacts />
-      {#if !segmentlineStage}
-        <div class="semantic-slot">
-          <SemanticRadioSurfaces />
-        </div>
-      {/if}
+      <div class="semantic-slot">
+        <SemanticRadioSurfaces />
+      </div>
       <RightSidebar hideTxPanel />
     </div>
   </section>

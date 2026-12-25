@@ -9,8 +9,7 @@
  * for `cockpit`/`scope`, a REAL `SemanticRadioSurfaces` inside it — without
  * throwing. `peer-split` additionally mounts a REAL `PeerSplitLayout` (its
  * own `ScaledStage` needs the same `ResizeObserver` stub already present
- * here) and, inside it, a SECOND real `SemanticRadioSurfaces` — which is
- * exactly the collision this file's last test pins.
+ * here) with a read-only semantic host inside it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
@@ -176,19 +175,10 @@ describe('LcdPeerSplitSkin (MOR-2153 PR-1)', () => {
     expect(frame!.querySelector('[data-testid="peer-split-glass"]')).not.toBeNull();
   });
 
-  // Collision 1 (PR-1 brief): LcdLayout's `.content-right` mounts
-  // SemanticRadioSurfaces for cockpit/scope; PeerSplitLayout's own glass
-  // mounts a SECOND SemanticRadioSurfaces (`strips="dual"`) unconditionally.
-  // Mounting the glass inside the unmodified shell would give the operator
-  // two TX affordances — counted here rather than asserted as a boolean.
-  //
-  // MUTATION KILLED: reverting LcdLayout's `{#if variant !== 'peer-split'}`
-  // guard around `.content-right`'s `<SemanticRadioSurfaces />` back to
-  // unconditional reproduces the exact duplicate this test exists to catch
-  // — observed red (2 instances) against that reverted guard, green (1)
-  // against the guarded version committed here.
-  it('mounts exactly one SemanticRadioSurfaces instance, not two', () => {
+  it('mounts the glass projection and exactly one semantic host in the right column', () => {
     const t = mountSkin();
-    expect(t.querySelectorAll('[data-testid="semantic-radio-surfaces"]').length).toBe(1);
+    const host = '[data-testid="semantic-radio-surfaces"]';
+    expect(t.querySelectorAll(`[data-testid="peer-split-glass"] ${host}`)).toHaveLength(1);
+    expect(t.querySelectorAll(`.content-right ${host}`)).toHaveLength(1);
   });
 });

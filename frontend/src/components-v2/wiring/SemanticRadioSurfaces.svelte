@@ -771,6 +771,7 @@
    *  dialogs on the same change through the `radioKey` prop below. */
   let memoryRadioKey: string | null = $state(null);
   $effect(() => {
+    if (readonlyDisplay) return;
     const caps = runtime.caps;
     // The component-level reactive session mirror (kept by the
     // `subscribeControlSession` handler below), not a one-shot getter.
@@ -886,7 +887,9 @@
     };
   });
   // MOR-5861: the memory tag names a recalled channel from the list it came from.
-  $effect(() => publishMemoryNames(memoryBook.entries));
+  $effect(() => {
+    if (!readonlyDisplay) publishMemoryNames(memoryBook.entries);
+  });
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
     const state = runtime.state;
@@ -1018,7 +1021,7 @@
     // MOR-6204: the window's open state is module-shared, so a destroyed
     // host closes it — otherwise the next mount shows it open and reads
     // the radio at once.
-    closeMemoryWindow();
+    if (!readonlyDisplay) closeMemoryWindow();
   });
 
   let rxAudioSnapshot = $derived({
@@ -2224,7 +2227,7 @@
        opener (zone button, sidebar panels, phone chip) reaches this same
        instance through the shared open state. -->
   <FrequencyEntryDialog
-    open={isMemoryWindowOpen()}
+    open={!readonlyDisplay && isMemoryWindowOpen()}
     wide
     title={t('core.memory.open')}
     hideHeader
