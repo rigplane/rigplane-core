@@ -38,7 +38,7 @@ from ...runtime._poller_types import (
     validate_command_queue_entry_currency,
 )
 from ...runtime.callable_support import supports_explicit_callable
-from ...runtime.managed_tx_effect_lane import attempt_cancellation
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, attempt_cancellation
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -1211,6 +1211,18 @@ class RigctldClientRadio:
             and self.connected
         ):
             await composition.transport_ready(current_writer)
+
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+
+    @property
+    def release_link_up(self) -> bool:
+        return self._transport.connected
+
+    async def reopen_release_link(self) -> None:
+        """One try at the lost link, for a release owed at shutdown (MOR-6465)."""
+        if not self._intentional_disconnect:
+            await self._transport.connect()
+            await self._publish_managed_tx_command_path()
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(

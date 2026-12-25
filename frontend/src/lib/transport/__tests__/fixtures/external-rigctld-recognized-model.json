@@ -89,6 +89,20 @@
         "attenuator": {
           "style": "selector"
         },
+        "break_in_delay": {
+          "display_max": "3000",
+          "display_min": "30",
+          "display_origin": "30",
+          "display_step": "10",
+          "display_unit": "ms",
+          "mapping": "identity",
+          "quantization": "reject",
+          "raw_max": 3000,
+          "raw_min": 30,
+          "raw_origin": 30,
+          "raw_step": 10,
+          "restoration": "exact"
+        },
         "cw_pitch": {
           "display_max": "1050",
           "display_min": "300",

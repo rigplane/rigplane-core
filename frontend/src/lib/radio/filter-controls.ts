@@ -245,6 +245,8 @@ export type ControlContract = Readonly<{
   displayToRaw: (display: number) => number | null;
   displayDomain: ControlDisplayDomain | null;
   acceptsRaw: (raw: number) => boolean;
+  /** Distance between neighbouring raw codes; `null` with no conversion. */
+  rawStep: number | null;
   hasControl: boolean;
   receivers: number | null;
 }>;
@@ -295,6 +297,7 @@ const EMPTY_CONTROL_CONTRACT: ControlContract = {
   displayToRaw: () => null,
   displayDomain: null,
   acceptsRaw: () => false,
+  rawStep: null,
   hasControl: false,
   receivers: null,
 };
@@ -365,6 +368,7 @@ function exactControlContract(
   return {
     hasControl, receivers,
     displayDomain,
+    rawStep: domain.raw_step,
     acceptsRaw: (raw) => {
       try {
         return displayDomain !== null && decodeControlDomain(domain, raw) !== null;
@@ -456,6 +460,7 @@ function legacyControlContract(
 ): ControlContract {
   return {
     hasControl, receivers,
+    rawStep: 1,
     displayDomain: {
       min: range.displayMin,
       max: range.displayMax,
@@ -524,26 +529,26 @@ export function resolveControlContract(
   }
 }
 
-/** Every display value of a published control, in code order, for a control
- *  whose values are unevenly spaced: its slider runs over the positions in this
- *  list. `null` when the radio publishes nothing usable. */
+/** Every display value of a published control, smallest first, for a control
+ *  whose slider runs over the positions in this list. The codes are walked by
+ *  the published raw step, and may run against the display values. `null` when
+ *  the radio publishes nothing usable. */
 export function controlDisplaySteps(
   caps: Capabilities | null | undefined,
   key: ControlDomainKey,
 ): number[] | null {
-  const contract = resolveControlContract(caps, key);
-  const domain = contract.displayDomain;
-  if (!domain) return null;
-  const first = contract.displayToRaw(domain.min);
-  const last = contract.displayToRaw(domain.max);
-  if (first === null || last === null) return null;
+  const { displayDomain: domain, rawStep, ...contract } = resolveControlContract(caps, key);
+  if (!domain || rawStep === null) return null;
+  const atMin = contract.displayToRaw(domain.min);
+  const atMax = contract.displayToRaw(domain.max);
+  if (atMin === null || atMax === null) return null;
   const steps: number[] = [];
-  for (let raw = first; raw <= last; raw += 1) {
+  for (let raw = Math.min(atMin, atMax); raw <= Math.max(atMin, atMax); raw += rawStep) {
     const value = contract.rawToDisplay(raw);
     if (value === null) return null;
     steps.push(value);
   }
-  return steps;
+  return atMin <= atMax ? steps : steps.reverse();
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */

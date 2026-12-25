@@ -24,7 +24,6 @@
 
 import { getRadioState } from '$lib/stores/radio.svelte';
 import { getCapabilities } from '$lib/stores/capabilities.svelte';
-import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
 import { makeModeHandlers } from '../commands/panel-commands';
 import { offendingSource, toModInputTxGuardProps } from './mod-input-gates';
 
@@ -70,7 +69,7 @@ const modeHandlers = makeModeHandlers();
 const handlers = {
   /** One-click fix: route the active DATA group's MOD input to LAN. */
   onSetLan: () => {
-    modeHandlers.onModInputChange(LAN_MOD_INPUT_SOURCE);
+    modeHandlers.onSetModInputLan();
   },
   onDismiss: () => {
     dismissModInputTxGuard();

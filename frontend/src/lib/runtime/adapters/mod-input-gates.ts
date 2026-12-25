@@ -12,10 +12,11 @@
 
 import { isFieldRead } from '$lib/state/field-status';
 import {
-  LAN_MOD_INPUT_SOURCE,
   modInputCommand,
   modInputSourceLabel,
   modInputStateKey,
+  modInputsOffered,
+  requiredLanSource,
   type ModInputCommand,
   type ModInputStateKey,
 } from '$lib/radio/mod-input';
@@ -26,7 +27,10 @@ import type { Capabilities } from '$lib/types/capabilities';
 export interface ModInputSetPlan {
   command: ModInputCommand;
   key: ModInputStateKey;
+  /** The source to remember for the restore. */
   source: number;
+  /** This radio's LAN source. */
+  lanSource: number;
 }
 
 /** The restore command `restoreTarget` approves, when it returns one. */
@@ -35,18 +39,14 @@ export interface ModInputRestore {
   source: number;
 }
 
-function hasDataModeCapability(caps: Capabilities | null): boolean {
-  return caps?.capabilities?.includes('data_mode') ?? false;
-}
-
 function activeDataMode(state: ServerState | null): number {
   const rx = state?.active === 'SUB' ? state.sub : state?.main;
   return rx?.dataMode ?? 0;
 }
 
 /**
- * Show the auto-set toggle only for a connected radio with the data_mode
- * capability whose active DATA group the backend has actually read.
+ * Show the auto-set toggle only for a connected radio that offers its MOD
+ * inputs and whose active DATA group the backend has actually read.
  */
 export function autoLanModInputAvailable(
   state: ServerState | null,
@@ -55,14 +55,14 @@ export function autoLanModInputAvailable(
   const key = modInputStateKey(activeDataMode(state));
   return (
     state !== null
-    && hasDataModeCapability(caps)
+    && modInputsOffered(caps)
     && isFieldRead(state, key)
   );
 }
 
 /**
  * The TX-start auto-set decision. Same quiet-gating as the guard:
- * no state, no data_mode capability, group not read, source unknown, or
+ * no state, no declared LAN source, no MOD inputs offered, group not read, source unknown, or
  * already LAN → null (no change, no pending). Otherwise the per-group SET
  * command to issue for LAN and the source to remember for the restore.
  */
@@ -70,14 +70,15 @@ export function planAutoLanSet(
   state: ServerState | null,
   caps: Capabilities | null,
 ): ModInputSetPlan | null {
-  if (!state) return null;
-  if (!hasDataModeCapability(caps)) return null;
+  const lanSource = requiredLanSource(caps);
+  if (!state || lanSource === null) return null;
+  if (!modInputsOffered(caps)) return null;
   const dataMode = activeDataMode(state);
   const key = modInputStateKey(dataMode);
   if (!isFieldRead(state, key)) return null;
   const source = state[key] ?? null;
-  if (source === null || source === LAN_MOD_INPUT_SOURCE) return null;
-  return { command: modInputCommand(dataMode), key, source };
+  if (source === null || source === lanSource) return null;
+  return { command: modInputCommand(dataMode), key, source, lanSource };
 }
 
 /**
@@ -89,7 +90,7 @@ export function restoreTarget(
   pending: ModInputSetPlan,
   currentSource: number | null,
 ): ModInputRestore | null {
-  if (currentSource !== null && currentSource !== LAN_MOD_INPUT_SOURCE) return null;
+  if (currentSource !== null && currentSource !== pending.lanSource) return null;
   return { command: pending.command, source: pending.source };
 }
 
@@ -102,16 +103,14 @@ export function offendingSource(
   caps: Capabilities | null,
 ): number | null {
   if (!state) return null;
-  if (!hasDataModeCapability(caps)) return null;
-  if (
-    caps?.audioTxRoute !== 'lan'
-    || caps.audioTxRequiredModInputSource !== LAN_MOD_INPUT_SOURCE
-  ) return null;
+  if (!modInputsOffered(caps)) return null;
+  const lanSource = requiredLanSource(caps);
+  if (lanSource === null) return null;
   const rx = state.active === 'SUB' ? state.sub : state.main;
   const key = modInputStateKey(rx?.dataMode ?? 0);
   if (!isFieldRead(state, key)) return null;
   const source = state[key] ?? null;
-  if (source === null || source === LAN_MOD_INPUT_SOURCE) return null;
+  if (source === null || source === lanSource) return null;
   return source;
 }
 
@@ -128,6 +127,6 @@ export function toModInputTxGuardProps(
   const source = armed ? offendingSource(state, caps) : null;
   return {
     visible: source !== null,
-    sourceLabel: modInputSourceLabel(source),
+    sourceLabel: modInputSourceLabel(source, caps?.dataModeInputs ?? []),
   };
 }

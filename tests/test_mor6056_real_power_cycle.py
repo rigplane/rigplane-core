@@ -2016,10 +2016,13 @@ async def test_flapping_link_codec_gone_three_opens_one_failure(
         for _ in range(5):
             rig.cable.respond = False
             await _wait_link_down(rig)
-            await clock.elapse(10.0)
+            # The pump, not ``clock.elapse``: a repair round selects the device
+            # on worker threads under a deadline kept in virtual time, and time
+            # that runs past a thread spends the round's budget before any open.
+            await pump.elapse(10.0)
             rig.cable.respond = True
             await _wait_link_up(rig)
-            await clock.elapse(10.0)
+            await pump.elapse(10.0)
         assert rig.cable.opens == 1, "a silent port was reopened"
 
         opens = backend.open_attempts - opens_before

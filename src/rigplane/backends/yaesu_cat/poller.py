@@ -42,6 +42,7 @@ from rigplane.runtime._poller_types import (
     execute_positive_tx_queue_entry,
     validate_command_queue_entry_currency,
 )
+from rigplane.runtime.reconnect_pause import ReconnectPause
 from rigplane.runtime.tx_interlock import (
     DeferredTxCommandLane,
     RfState,
@@ -112,6 +113,10 @@ class YaesuCatPoller:
         ema_alpha: float = _EMA_ALPHA,
     ) -> None:
         self._radio = radio
+        pause = getattr(radio, "reconnect_pause", None)
+        self._reconnect_pause = (
+            pause if isinstance(pause, ReconnectPause) else ReconnectPause()
+        )
         self._callback = callback
         self._observation_callback = observation_callback
         self._command_queue = command_queue
@@ -781,7 +786,7 @@ class YaesuCatPoller:
                         _conn_backoff,
                     )
                 await self._try_reconnect()
-                await asyncio.sleep(_conn_backoff)
+                await self._reconnect_pause.wait(_conn_backoff)
                 continue
             except Exception:
                 logger.warning("YaesuCatPoller: %s poll error", name, exc_info=True)
