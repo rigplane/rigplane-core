@@ -6,11 +6,14 @@
  *   of the 20 m band with SSB stations, 100 kHz span;
  * - `ic705-native-475-7074.frames`: three separate lines, 200 kHz span. Only
  *   the first has a narrow signal at 7.0454 MHz.
+ * - `ic705_air_40m_{carrier_7290,ssb_7268,empty_7255}.frames`: 6 s each of
+ *   the 40 m band at ~20 lines/s, 100 kHz span, 475 points — a broadcast
+ *   carrier on 7.290 MHz, amateur SSB voices around 7.268 MHz, and an empty
+ *   channel on 7.255 MHz.
  *
- * No recording of a broadcast carrier over time exists in the repository. The
- * steady carrier below is that one recorded line REPEATED, and the CW signal
- * is SYNTHETIC: the recorded lines with and without the signal, switched in
- * Morse rhythm.
+ * The steady carrier below is that one recorded 20 m line REPEATED, and the
+ * CW signal is SYNTHETIC: the recorded lines with and without the signal,
+ * switched in Morse rhythm.
  */
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -124,6 +127,33 @@ describe('watchCarrier (MOR-6492)', () => {
     },
     30_000,
   );
+
+  // Real IC-705 recordings: 120 lines in ~6.05 s each (the .json sidecars),
+  // replayed at the recorded line rate through the product's own decoder.
+  const LINE_40M_MS = 50;
+  const carrier40m = air('ic705_air_40m_carrier_7290');
+  const ssb40m = air('ic705_air_40m_ssb_7268');
+  const empty40m = air('ic705_air_40m_empty_7255');
+
+  it('reports the broadcast carrier on 7.290 MHz, only after the whole window', () => {
+    watch(7_290_000);
+    play(carrier40m.slice(0, 80), LINE_40M_MS);
+    expect(changes).toEqual([]);
+    play(carrier40m.slice(80), LINE_40M_MS);
+    expect(changes).toEqual([true]);
+  });
+
+  it.each([7_268_000, 7_270_000])('finds no carrier on the SSB channel at %d Hz', (channelHz) => {
+    watch(channelHz);
+    play(ssb40m, LINE_40M_MS);
+    expect(changes).toEqual([]);
+  });
+
+  it('finds no carrier on the empty channel at 7.255 MHz', () => {
+    watch(7_255_000);
+    play(empty40m, LINE_40M_MS);
+    expect(changes).toEqual([]);
+  });
 
   it('says the carrier is gone when it leaves, and when the panorama stops', () => {
     watch(CHANNEL_HZ);

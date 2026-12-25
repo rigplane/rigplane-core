@@ -85,8 +85,10 @@ export function watchCarrier(
     lines = [...lines.filter((line) => at - line.at < CARRIER_WINDOW_MS), { at, strength }];
     clearTimeout(silence);
     silence = setTimeout(forget, CARRIER_LOST_MS);
-    const strongest = Math.max(...lines.map((line) => line.strength));
-    const share = lines.filter((line) => line.strength > 0 && line.strength >= strongest / 2).length / lines.length;
+    // A fading carrier reads weaker on some lines (15..56 steps above the
+    // floor across the real 40 m recording); every line above the floor
+    // counts the same. Keyed and voiced signals still fail the share itself.
+    const share = lines.filter((line) => line.strength > 0).length / lines.length;
     report(present ? share >= STAY_SHARE
       : lines.length >= MIN_LINES && at - since >= CARRIER_WINDOW_MS && share >= APPEAR_SHARE);
   });
