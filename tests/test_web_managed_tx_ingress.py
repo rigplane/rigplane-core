@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -21,7 +20,7 @@ from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import handlers as web_handlers
 from rigplane.web.channel_attach import ClientChannelParams
 from rigplane.web.handlers.control import ControlHandler
@@ -317,8 +316,10 @@ async def test_disconnect_is_owner_scoped_and_preserves_transmit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_drain", [False, True], ids=["receiving", "draining"])
 async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release(
     monkeypatch: pytest.MonkeyPatch,
+    during_drain: bool,
 ) -> None:
     authority = _Authority()
     authority.intent = "ptt:websocket-test"
@@ -379,9 +380,13 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         await recv_started.wait()
         await command_started.wait()
         assert queue.session_is_live("websocket-test")
+        if during_drain:
+            recv_gate.set()
+            await await_until(
+                sender_cancelled.is_set, timeout=1.0, description="FIFO drain started"
+            )
         task.cancel()
-        await authority.disconnect_started.wait()
-        task.cancel()
+        await await_until(task.done, timeout=1.0, description="handler cancelled once")
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not queue.session_is_live("websocket-test")
@@ -397,6 +402,7 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         assert pending_flush.cancelling()
         assert server.retained
         release_task = next(iter(server.retained))
+        assert authority.disconnect_started.is_set()
         assert not release_task.cancelled()
         authority.disconnect_gate.set()
         await release_task
@@ -404,12 +410,68 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         assert authority.intent == "rx"
     finally:
         authority.disconnect_gate.set()
-        task.cancel()
-        pending_flush.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        if not task.done() and not task.cancelling():
+            task.cancel()
+        if not pending_flush.done():
+            pending_flush.cancel()
+        await asyncio.gather(task, pending_flush, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_receive_reset_propagates_after_running_command_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = _Authority()
+    reset = ConnectionResetError("connection reset")
+    command_started, finish_command = asyncio.Event(), asyncio.Event()
+    command_finished, sender_cancelled = asyncio.Event(), asyncio.Event()
+    frames = iter((b'{"type":"cmd","id":"setting","name":"set_split_freq"}',))
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return WS_OP_TEXT, frame
+        await command_started.wait()
+        raise reset
+
+    async def enqueue(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        command_started.set()
+        await finish_command.wait()
+        command_finished.set()
+        return {}
+
+    async def event_sender() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            sender_cancelled.set()
+
+    handler, server, _ = _handler(
+        authority,
+        ws=SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=recv),
+    )
+    server.command_queue = CommandQueue()
+    monkeypatch.setattr(handler, "_enqueue_command", enqueue)
+    monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
+    task = asyncio.create_task(handler.run())
+    try:
+        await await_until(
+            lambda: sender_cancelled.is_set() and authority.disconnect_started.is_set(),
+            timeout=1.0,
+            description="receive reset closed ingress during the command",
+        )
+        finish_command.set()
+        await await_until(task.done, timeout=1.0, description="receive reset propagated")
+        with pytest.raises(ConnectionResetError) as raised:
             await task
-        with contextlib.suppress(asyncio.CancelledError):
-            await pending_flush
+        assert raised.value is reset
+        server.unregister_control_event_queue.assert_called_once()
+        assert command_finished.is_set()
+    finally:
+        finish_command.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

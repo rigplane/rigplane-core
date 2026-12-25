@@ -10,6 +10,9 @@ from typing import Any
 
 import pytest
 
+from rigplane.web.handlers.control import ControlHandler
+from rigplane.ws import WS_OP_CLOSE, make_frame
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from test_lost_reply_after_session_drop import _connect_lane_client  # noqa: E402
@@ -31,24 +34,30 @@ pytestmark = [
 ]
 
 _SPLIT = {"freq_hz": 14_080_000, "selected": False}
+_SPLIT_MODE = {"mode": 1, "selected": False, "data": False, "filter_width": 2}
 _ANT = {"on": True}
 
 
 @pytest.fixture
-async def station(tmp_path: Path) -> AsyncIterator[tuple[_Stack, _WsKeyClient]]:
+async def simulated_stack(tmp_path: Path) -> AsyncIterator[_Stack]:
     stack = await _stand_up_stack(
         tmp_path, loss="release", tot_seconds=_LINK_FAULT_TOT_S, unsolicited=False
     )
     try:
-        client = await _connect_lane_client(stack, "ws")
-        assert isinstance(client, _WsKeyClient)
-        try:
-            await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
-            yield stack, client
-        finally:
-            await client.close()
+        yield stack
     finally:
         await _tear_down_stack(stack)
+
+
+@pytest.fixture
+async def station(simulated_stack: _Stack) -> AsyncIterator[tuple[_Stack, _WsKeyClient]]:
+    client = await _connect_lane_client(simulated_stack, "ws")
+    assert isinstance(client, _WsKeyClient)
+    try:
+        await _wait_ptt_observed(simulated_stack.web, _GATE_TIMEOUT_S)
+        yield simulated_stack, client
+    finally:
+        await client.close()
 
 
 async def _send(
@@ -129,6 +138,18 @@ def _observe_disconnect(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Eve
     return started
 
 
+def _observe_unregister(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Event:
+    unregistered = asyncio.Event()
+    unregister = stack.web.unregister_control_event_queue
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        unregister(*args, **kwargs)
+        unregistered.set()
+
+    patch.setattr(stack.web, "unregister_control_event_queue", capture)
+    return unregistered
+
+
 @pytest.mark.parametrize("ahead", [False, True], ids=["at-authority", "behind-set"])
 @pytest.mark.parametrize("end", ["ptt_off", "ptt", "close"])
 async def test_pending_press_never_keys(
@@ -140,14 +161,7 @@ async def test_pending_press_never_keys(
     stack, client = station
     submitted = _Submissions(stack, monkeypatch)
     disconnect = _observe_disconnect(stack, monkeypatch)
-    unregistered = asyncio.Event()
-    unregister = stack.web.unregister_control_event_queue
-
-    def capture_unregister(*args: Any, **kwargs: Any) -> None:
-        unregister(*args, **kwargs)
-        unregistered.set()
-
-    monkeypatch.setattr(stack.web, "unregister_control_event_queue", capture_unregister)
+    unregistered = _observe_unregister(stack, monkeypatch)
     gate = await _hold_poller(stack, monkeypatch)
     start = len(stack.sim.ptt_set_writes)
     try:
@@ -265,10 +279,7 @@ async def test_healthy_press_stays_keyed_until_release(
     await _wait_ptt(stack.sim, False, _KEY_DEADLINE_S)
 
 
-async def test_ordinary_commands_keep_wire_and_reply_order(
-    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stack, client = station
+def _observe_set_writes(stack: _Stack, patch: pytest.MonkeyPatch) -> list[int]:
     sim = stack.sim
     dispatch = sim._dispatch_civ  # noqa: SLF001
     writes: list[int] = []
@@ -278,19 +289,86 @@ async def test_ordinary_commands_keep_wire_and_reply_order(
             writes.append(cmd)
         return dispatch(cmd, payload, sender)
 
-    monkeypatch.setattr(sim, "_dispatch_civ", capture)
+    patch.setattr(sim, "_dispatch_civ", capture)
+    return writes
+
+
+async def test_ordinary_commands_keep_wire_and_reply_order(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack, client = station
+    writes = _observe_set_writes(stack, monkeypatch)
     await _send(client, "split", "set_split_freq", _SPLIT)
-    await _send(
-        client,
-        "mode",
-        "set_split_mode",
-        {"mode": 1, "selected": False, "data": False, "filter_width": 2},
-    )
+    await _send(client, "mode", "set_split_mode", _SPLIT_MODE)
     await _reply(client, "split")
     await _reply(client, "mode")
     await _send(client, "barrier", "set_split_freq", _SPLIT)
     await _reply(client, "barrier")
     assert writes == [0x25, 0x26, 0x25]
+
+
+async def _send_close(client: _WsKeyClient) -> None:
+    writer = client._writer  # noqa: SLF001
+    writer.write(make_frame(WS_OP_CLOSE, b"\x03\xe8", mask=True))
+    await writer.drain()
+
+
+async def test_immediate_close_drains_first_set(
+    simulated_stack: _Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = simulated_stack
+    writes = _observe_set_writes(stack, monkeypatch)
+    disconnect = _observe_disconnect(stack, monkeypatch)
+    unregistered = _observe_unregister(stack, monkeypatch)
+    gate = asyncio.Event()
+    run_commands = ControlHandler._run_commands  # noqa: SLF001
+
+    async def held_worker(handler: ControlHandler, commands: asyncio.Queue[Any]) -> None:
+        await gate.wait()
+        await run_commands(handler, commands)
+
+    monkeypatch.setattr(ControlHandler, "_run_commands", held_worker)
+    client = await _connect_lane_client(stack, "ws")
+    assert isinstance(client, _WsKeyClient)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _send(client, "split", "set_split_freq", _SPLIT)
+        await _send_close(client)
+        await asyncio.wait_for(disconnect.wait(), _KEY_DEADLINE_S)
+        gate.set()
+        await asyncio.wait_for(unregistered.wait(), _KEY_DEADLINE_S)
+        assert writes == [0x25]
+    finally:
+        gate.set()
+        await client.close()
+
+
+@pytest.mark.parametrize("press", [False, True], ids=["two-sets", "press-between-sets"])
+async def test_close_drains_sets_behind_held_queue(
+    station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch, press: bool
+) -> None:
+    stack, client = station
+    writes = _observe_set_writes(stack, monkeypatch)
+    disconnect = _observe_disconnect(stack, monkeypatch)
+    unregistered = _observe_unregister(stack, monkeypatch)
+    submitted = _Submissions(stack, monkeypatch)
+    gate = await _hold_poller(stack, monkeypatch)
+    start = len(stack.sim.ptt_set_writes)
+    try:
+        await _send(client, "split", "set_split_freq", _SPLIT)
+        completion = await submitted.next("split")
+        if press:
+            await _send(client, "press", "ptt_on")
+        await _send(client, "mode", "set_split_mode", _SPLIT_MODE)
+        await _send_close(client)
+        await asyncio.wait_for(disconnect.wait(), _KEY_DEADLINE_S)
+        assert not completion.done()
+        gate.set()
+        await asyncio.wait_for(unregistered.wait(), _KEY_DEADLINE_S)
+        assert writes == [0x25, 0x26]
+        assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    finally:
+        gate.set()
 
 
 async def test_release_bypasses_awaited_direct_read(

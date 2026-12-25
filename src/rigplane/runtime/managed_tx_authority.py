@@ -399,10 +399,6 @@ class ManagedTxAuthority:
             expires_at_monotonic=expires_at_monotonic,
         )
 
-    def start_ptt_release(self, owner: str) -> asyncio.Task[ManagedTxSubmission]:
-        """Revoke pending keys now and return the release admission task."""
-        return self.start_ptt_submission(False, owner)
-
     def start_ptt_submission(
         self,
         on: bool,
