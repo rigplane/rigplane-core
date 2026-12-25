@@ -229,6 +229,11 @@ class IcomCommander:
                 async with asyncio.timeout(timeout):
                     return await existing
 
+        if wait_dispatch and timeout is not None and timeout <= 0:
+            # ``asyncio.timeout`` lets the woken worker write an expired frame
+            # before the deadline fires; it must not reach the radio.
+            raise TimeoutError
+
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[CivFrame | None] = loop.create_future()
         self._seq += 1
