@@ -1,0 +1,18 @@
+{
+  "radio": "IC-705",
+  "frequency_hz": 7268000,
+  "mode": "LSB",
+  "span_hz": 100000,
+  "granted_width": 475,
+  "frame_count": 120,
+  "duration_seconds": 6.06,
+  "recorded_at": "2026-12-24",
+  "core_version": "3.6.10.dev0",
+  "load": "live air 40 m",
+  "retained_frame_range_1_based": [
+    1,
+    120
+  ],
+  "byte_length": 64800,
+  "format": "Repeated u32 little-endian byte length followed by a v2 binary scope frame"
+}
