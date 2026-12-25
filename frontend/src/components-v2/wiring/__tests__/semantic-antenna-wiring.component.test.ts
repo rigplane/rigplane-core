@@ -481,10 +481,14 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
    * store without publishing lets the HOST refuse (vacuous), and publishing
    * without mutating proves nothing about the handler.
    *
-   * MUTATION KILLED: folding the shipped `makeAntennaHandlers` destination-
-   * evidence check into host admission, or dropping it.
+   * MUTATION KILLED: folding the shipped `makeAntennaHandlers` unknown-bit
+   * default into host admission, or dropping it.
+   *
+   * MOR-4876: an unknown RX-ANT bit selects with on:false — the radio
+   * reports the bit only for the selected antenna, so the first press of
+   * the other port must still reach the transport.
    */
-  it('emits under host admission and still refuses at the shipped handler alone', () => {
+  it('emits under host admission and defaults an unknown bit at the shipped handler', () => {
     render();
 
     // Admission side, stated first: this exact gesture DOES reach the transport.
@@ -503,13 +507,14 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
     expect(btn('port-2')!.title).toBe('');
     expect(btn('port-2')!.disabled).toBe(false);
     forceClick(btn('port-2')!);
-    expect(sendCommand).not.toHaveBeenCalled();
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: false });
 
     // …and the RX-ANT toggle, whose evidence this publication left intact,
     // reaches the shipped command from the SAME host admission.
     btn('rx-toggle')!.click();
     flushSync();
-    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_rx_antenna_ant1', { on: true });
+    expect(sendCommand).toHaveBeenCalledTimes(2);
+    expect(sendCommand).toHaveBeenNthCalledWith(2, 'set_rx_antenna_ant1', { on: true });
   });
 });
 

@@ -700,19 +700,19 @@ export function makeModeHandlers() {
 /* ── Antenna Handlers ────────────────────────────────────────────── */
 
 export function makeAntennaHandlers() {
+  // MOR-4876: an unknown RX-ANT bit selects with on:false — the radio
+  // reports the bit only for the selected antenna.
+  const selectAntenna = (port: 1 | 2): void => {
+    if ((getCapabilities()?.antennas ?? 0) < 2) return;
+    const field = port === 2 ? 'rxAntenna2' : 'rxAntenna1';
+    const state = getRadioState();
+    const bit = (state as unknown as Record<string, unknown> | null)?.[field];
+    const on = knownTopLevelField(field) && typeof bit === 'boolean' ? bit : false;
+    dispatchRadioIntent({ name: port === 2 ? 'set_antenna_2' : 'set_antenna_1', params: { on } });
+  };
   return {
-    onSelectAnt1: () => {
-      const state = getRadioState();
-      if ((getCapabilities()?.antennas ?? 0) < 2 || !knownTopLevelField('rxAntenna1')
-        || typeof state?.rxAntenna1 !== 'boolean') return;
-      dispatchRadioIntent({ name: 'set_antenna_1', params: { on: state.rxAntenna1 } });
-    },
-    onSelectAnt2: () => {
-      const state = getRadioState();
-      if ((getCapabilities()?.antennas ?? 0) < 2 || !knownTopLevelField('rxAntenna2')
-        || typeof state?.rxAntenna2 !== 'boolean') return;
-      dispatchRadioIntent({ name: 'set_antenna_2', params: { on: state.rxAntenna2 } });
-    },
+    onSelectAnt1: () => selectAntenna(1),
+    onSelectAnt2: () => selectAntenna(2),
     onToggleRxAnt: () => {
       const state = getRadioState();
       const tx = state?.txAntenna;
