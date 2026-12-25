@@ -45,6 +45,9 @@ def test_front_panel_exchange_profile_data(tmp_path: Path) -> None:
             "front_panel_exchange = false", 'front_panel_exchange = "false"'
         )
     )
+    (tmp_path / "_ctcss_tables_v1.toml").write_text(
+        (rigs_dir / "_ctcss_tables_v1.toml").read_text()
+    )
     with pytest.raises(RigLoadError, match="front_panel_exchange must be a boolean"):
         load_rig(profile)
 
