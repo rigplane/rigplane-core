@@ -15,6 +15,7 @@ FAKE RADIOS ONLY: nothing here can key a real radio.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -40,7 +41,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -80,6 +81,10 @@ class _Rig:
     stop_after_try_s: float
     #: When the link returns, into the 3 s drain.
     link_back_s: float = 2.0
+    #: Drive the shutdown drain on the virtual clock. Only the in-process
+    #: serial fake qualifies: its answers are loop callbacks, never kernel
+    #: I/O, so nothing real has to arrive while loop time is virtual.
+    virtual_drain: bool = False
     #: Loop time and outcome of every try to open the link.
     opens: list[tuple[float, bool]] = field(default_factory=list)
     radio: Any = None
@@ -191,6 +196,7 @@ async def _icom_serial_rig(
         close,
         widened_s=3.5,
         stop_after_try_s=0.0,
+        virtual_drain=True,
     )
     return rig
 
@@ -380,19 +386,32 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
     await asyncio.sleep(rig.stop_after_try_s)
 
     stopped = loop.time()
-    draining = asyncio.create_task(_quit(rig))
-    await asyncio.sleep(rig.link_back_s)
-    assert not draining.done(), "SETUP: the drain ended before the link was back"
-    assert rig.composition.release_required, "SETUP: no release is owed"
-    assert rig.keyed(), "SETUP: the radio is not keyed any more"
-    back = loop.time() - stopped
-    await rig.restore()
-    clean = await draining
+    async with (
+        VirtualClock.on_running_loop()
+        if rig.virtual_drain
+        else contextlib.nullcontext()
+    ) as clock:
+        draining = asyncio.create_task(_quit(rig))
+        if clock is not None:
+            await clock.elapse(rig.link_back_s)
+        else:
+            await asyncio.sleep(rig.link_back_s)
+        assert not draining.done(), "SETUP: the drain ended before the link was back"
+        assert rig.composition.release_required, "SETUP: no release is owed"
+        assert rig.keyed(), "SETUP: the radio is not keyed any more"
+        back = loop.time() - stopped
+        await rig.restore()
+        if clock is not None:
+            await clock.elapse_until(
+                draining.done, limit=10.0, description="the drain to finish"
+            )
+        clean = await draining
+        drained_s = loop.time() - stopped
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
     assert not rig.keyed(), (
         f"RADIO LEFT KEYED: link lost {stopped - lost:.1f} s before the stop, back "
-        f"{back:.2f} s after it, drain over at {loop.time() - stopped:.2f} s; "
+        f"{back:.2f} s after it, drain over at {drained_s:.2f} s; "
         f"tries to open the link, seconds from the stop: {tries}"
     )
     assert clean, f"released, but the exit is not clean; tries: {tries}"
