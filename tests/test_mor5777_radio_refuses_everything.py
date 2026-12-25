@@ -526,6 +526,7 @@ async def test_public_readiness_tracks_managed_tx_publication(
         set_ptt=AsyncMock(),
         actuate=AsyncMock(side_effect=AssertionError("unexpected transmit actuation")),
         read_transmit_state=read_transmit_state,
+        capabilities=set(),
     )
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
