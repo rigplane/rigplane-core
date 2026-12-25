@@ -64,6 +64,7 @@ export interface ServerStatePublic {
   memoryChannel?: number | null;
   memoryChannelName?: string | null;
   lastCommandedSource?: string | null;
+  lastRecalledGroup?: number | null;
   lastRecalledChannel?: number | null;
   yaesu?: {
     [k: string]: number | null;
@@ -704,7 +705,8 @@ export interface ServerState extends ServerStatePublic {
  * nothing from `semantic/`. `$lib/types` is the layer both may read.
  */
 export interface MemoryChannelTag {
-  channel: number;
+  /** `null`: RigPlane selected the memory mode without naming a channel. */
+  channel: number | null;
   /** The radio's channel name, or `null` when it sent none. */
   name: string | null;
   /** The longest label (MOR-5853): `MEM 25 · Cape Coral`, or `MEM 25`
@@ -716,6 +718,9 @@ export interface MemoryChannelTag {
    *  (`lib/runtime/props/panel-props.ts::memoryChannelTag`); the shared
    *  `MemoryTag` unit draws the longest one that fits. Never empty. */
   forms: readonly [string, ...string[]];
+  /** MOR-5861: set when the radio does not report its memory mode and the
+   *  tag shows what RigPlane selected. Absent for the radio's own report. */
+  selectedByRigPlane?: true;
 }
 
 export interface UiState {

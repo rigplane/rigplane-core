@@ -278,6 +278,7 @@ command_response_observable = [
     # radio never reports its VFO/memory state. What can be retained is our
     # own ACKed select/recall: command-response only, never polled.
     "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_group",
     "global.vfo.last_recalled_channel",
 ]
 supported_controls = [
@@ -492,6 +493,8 @@ values = [0, 20]
 [preamp]
 # CI-V 0x16 0x02: 0=OFF, 1=P.AMP1, 2=P.AMP2
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 [agc]
 # CI-V 0x16 0x12: 1=FAST, 2=MID, 3=SLOW
@@ -577,9 +580,8 @@ max_watts = 100  # HF/50 MHz SSB/CW/RTTY/FM 0.6-100 W (spec p.70)
 # The IC-7300MK2 addresses a memory channel by number alone: channels
 # 00 01-00 99 plus the programmed scan edges 01 00/01 01 (P1/P2), which
 # the bounds below leave out (CI-V Reference Guide p.17). The read
-# listing stays OFF: the 1A 00 read reply is not documented in the
-# provided extracts, so no memory_read capability is declared and
-# read_memory_entries refuses.
+# listing stays OFF (no memory_read capability): only a
+# single-channel read decodes, from this same write record (MOR-6205).
 [memory]
 addressing = "channel"
 first_group = 0

@@ -38,8 +38,8 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..runtime.controller_authority import ControllerAuthority, ControllerError
+from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
-    AttenuatorStepsCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
@@ -101,12 +101,19 @@ if TYPE_CHECKING:
     from ..runtime.managed_tx_authority import ManagedTxAuthority
 
 from ..capabilities import CAP_METERS, CAP_RIT
+from .dump_state import (  # noqa: TID251
+    attenuator_wire_steps,
+    dump_state_with_radio_facts,
+    preamp_step_to_wire,
+    preamp_wire_to_step,
+)
 from .routing import (  # noqa: TID251
     _format_normalized_or_raw_float,
     _format_raw_scaled_float,
     _format_strength,
     create_routing,
     rated_max_power_w,
+    resolved_radio_profile,
 )
 
 __all__ = ["RigctldHandler"]
@@ -133,10 +140,12 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 
 
 # ---------------------------------------------------------------------------
-# IC-7610 hardcoded dump_state (hamlib protocol v0 positional format)
+# CI-V dump_state template (hamlib protocol v0 positional format)
 # ---------------------------------------------------------------------------
 # hamlib netrigctl.c parses dump_state as POSITIONAL bare values via atol/sscanf.
 # NO 'key: value' pairs — just bare numbers/strings, one per list entry.
+# The model number and the preamp/attenuator lists are placeholders:
+# ``dump_state_with_radio_facts`` fills them in for the served radio.
 #
 # Mode bits (RIG_MODE_*): AM=0x01 CW=0x02 USB=0x04 LSB=0x08 RTTY=0x10
 #                          FM=0x20 WFM=0x40 CWR=0x80 RTTYR=0x100
@@ -159,9 +168,9 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 #   | RIG_FUNC_NR(0x200) | RIG_FUNC_APF(0x800) | RIG_FUNC_MON(0x1000)
 #   | RIG_FUNC_LOCK(0x10000)
 #   = 0x00011B3E
-_IC7610_DUMP_STATE: list[str] = [
+_CIV_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    "3078",  # rig model (IC-7610)
+    "0",  # rig model (placeholder)
     "1",  # ITU region
     "100000.000000 60000000.000000 0x1ff -1 -1 0x3 0xf",  # RX range
     "0 0 0 0 0 0 0",  # end of RX ranges
@@ -177,8 +186,8 @@ _IC7610_DUMP_STATE: list[str] = [
     "9999",  # max_xit (±9999 Hz, shared register)
     "0",  # max_ifshift
     "0",  # announces
-    "12 20 0",  # preamp (dB values, 0-terminated)
-    "6 12 18 0",  # attenuator (dB values, 0-terminated)
+    "0",  # preamp (placeholder, 0-terminated)
+    "0",  # attenuator (placeholder, 0-terminated)
     "0x00011B3E",  # has_get_func
     "0x00011B3E",  # has_set_func
     "0x5401791B",  # has_get_level
@@ -228,26 +237,21 @@ _SET_LEVEL_FLOAT: dict[str, str] = {
     "MONITOR_GAIN": "set_monitor_gain",
 }
 
-# Preamp: level index → dB (matches dump_state "12 20 0")
-_PREAMP_IDX_TO_DB: list[int] = [0, 12, 20]
 
+def _is_external_rigctld_radio(radio: object) -> bool:
+    """Whether ``radio`` is the external-rigctld backend (MOR-6177).
 
-def _preamp_index_to_db(index: object) -> int | None:
-    if (
-        not isinstance(index, int)
-        or isinstance(index, bool)
-        or not 0 <= index < len(_PREAMP_IDX_TO_DB)
-    ):
-        return None
-    return _PREAMP_IDX_TO_DB[index]
-
-
-def _preamp_db_to_index(value: float) -> int:
-    db = round(value)
-    return min(
-        range(len(_PREAMP_IDX_TO_DB)),
-        key=lambda i: abs(_PREAMP_IDX_TO_DB[i] - db),
-    )
+    Its state already speaks Hamlib's units (dB S-meter, 0..1 power
+    fraction), so the raw-domain mirrors must not re-scale it. Detected
+    through the acquisition contract, never a model name.
+    """
+    profile_getter = getattr(radio, "provider_acquisition_profile", None)
+    if not callable(profile_getter):
+        return False
+    try:
+        return getattr(profile_getter(), "provider", None) == "external_rigctld"
+    except Exception:  # pragma: no cover - defensive: never refuse a read
+        return False
 
 
 # Functions: hamlib name → get/set method names
@@ -995,6 +999,10 @@ class RigctldHandler:
         # resolved profile, never assumed.
         self._rated_max_power_w = rated_max_power_w(radio)
         self._routing = create_routing(radio, self._rated_max_power_w)
+        resolved = resolved_radio_profile(radio)
+        self._resolved_profile = (
+            resolved if isinstance(resolved, RadioProfile) else None
+        )
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
         self._combined_data_mode = bool(
@@ -1503,6 +1511,19 @@ class RigctldHandler:
             "operator_toggles",
             name,
         )
+
+    def _external_level_refused(self, command: str) -> RigctldResponse | None:
+        """ENIMPL when the external daemon never listed ``command``'s level.
+
+        MOR-6177: without this the backend refusal maps to EINTERNAL
+        instead of the truthful ENIMPL. ``None`` for other radios and
+        listed levels (the caller proceeds).
+        """
+        if not _is_external_rigctld_radio(self._radio):
+            return None
+        if self._radio.supports_command(command):
+            return None
+        return _err(HamlibError.ENIMPL)
 
     def _project_fields(self, paths: Sequence[FieldPath]) -> _RigctldProjection:
         snapshot = self._state_store.snapshot()
@@ -2875,6 +2896,13 @@ class RigctldHandler:
                     )
                 if level == "SWR":
                     return RigctldResponse(values=[f"{float(projected.value):.6f}"])
+                if level == "RFPOWER_METER" and _is_external_rigctld_radio(self._radio):
+                    # MOR-6177: this backend's state is the raw 0..255
+                    # deflection; Hamlib's RFPOWER_METER is the 0.0..1.0
+                    # fraction. Profile radios keep their engineering value.
+                    return RigctldResponse(
+                        values=[f"{float(projected.value) / 255.0:.6f}"]
+                    )
                 if level in {"RFPOWER_METER", "COMP_METER", "ID_METER", "VD_METER"}:
                     return RigctldResponse(values=[f"{float(projected.value):.6f}"])
                 if level in {"AF", "RF", "SQL"}:
@@ -2896,7 +2924,9 @@ class RigctldHandler:
                         ]
                     )
                 if level == "PREAMP":
-                    db = _preamp_index_to_db(projected.value)
+                    db = preamp_step_to_wire(
+                        self._radio, self._resolved_profile, projected.value
+                    )
                     if db is None:
                         return _err(HamlibError.ENAVAIL)
                     return RigctldResponse(values=[str(db)])
@@ -2928,13 +2958,27 @@ class RigctldHandler:
                     )
                 return _err(HamlibError.ENIMPL)
             main_state = self._main_receiver_state()
-            if main_state is not None:
+            # MOR-6177: the external backend's legacy mirror is never a
+            # meter reading -- its getters leave ``self._state`` alone
+            # (the poller owns the store), so a mirror answered here would
+            # be the default 0. It falls through to the live read below,
+            # which answers the radio's real value or a real error.
+            if main_state is not None and not _is_external_rigctld_radio(self._radio):
                 raw = main_state.s_meter
                 return RigctldResponse(
                     values=[str(round((raw / 241.0) * 114.0 - 54.0))]
                 )
             if CAP_METERS not in self._radio.capabilities:
                 return _err(HamlibError.ENIMPL)
+            if _is_external_rigctld_radio(self._radio):
+                # MOR-6177: Hamlib-native dB, no re-scale. Not mirrored
+                # into the store: unqualified it would re-project as raw
+                # (the poller owns that store).
+                refused = self._external_level_refused("get_s_meter")
+                if refused is not None:
+                    return refused
+                db = await self._radio.get_s_meter()
+                return RigctldResponse(values=[str(int(db))])
             raw = await self._radio.get_s_meter()
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
@@ -2949,10 +2993,21 @@ class RigctldHandler:
         if level == "RFPOWER":
             main_state = self._main_receiver_state()
             state = self._radio_state()
-            if state is not None and main_state is not None:
+            # MOR-6177: as with STRENGTH above, the external backend's
+            # mirror holds no power reading (its getter never writes
+            # ``self._state``), so answering it would be the default 0.
+            if (
+                state is not None
+                and main_state is not None
+                and not _is_external_rigctld_radio(self._radio)
+            ):
                 raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
-            if CAP_METERS not in self._radio.capabilities:
+            if _is_external_rigctld_radio(self._radio):
+                refused = self._external_level_refused("get_rf_power")
+                if refused is not None:
+                    return refused
+            elif CAP_METERS not in self._radio.capabilities:
                 return _err(HamlibError.ENIMPL)
             raw = await self._radio.get_rf_power()
             self._record_state_sample(
@@ -2969,6 +3024,9 @@ class RigctldHandler:
         if level == "SWR":
             if CAP_METERS not in self._radio.capabilities:
                 return _err(HamlibError.ENIMPL)
+            refused = self._external_level_refused("get_swr")
+            if refused is not None:
+                return refused
             swr = float(await self._radio.get_swr())
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
@@ -2979,6 +3037,12 @@ class RigctldHandler:
             return RigctldResponse(values=[f"{swr:.6f}"])
 
         if level in {"RFPOWER_METER", "COMP_METER", "ID_METER", "VD_METER"}:
+            if level == "RFPOWER_METER":
+                # MOR-6177: an unlisted meter is ENIMPL, never the
+                # backend refusal the radio call below would raise.
+                refused = self._external_level_refused("get_power_meter")
+                if refused is not None:
+                    return refused
             method = getattr(self._radio, _GET_LEVEL_FLOAT[level])
             value = float(await method())
             self._record_state_sample(
@@ -2987,6 +3051,11 @@ class RigctldHandler:
                 source="hamlib_response",
                 max_age=self._config.cache_ttl,
             )
+            if level == "RFPOWER_METER" and _is_external_rigctld_radio(self._radio):
+                # MOR-6177: the backend answers the raw 0..255
+                # deflection; Hamlib's level is the 0.0..1.0 fraction.
+                # Profile radios keep the raw engineering value.
+                return RigctldResponse(values=[f"{value / 255.0:.6f}"])
             return RigctldResponse(values=[f"{value:.6f}"])
 
         # Simple 0-255 → 0.0-1.0 float levels
@@ -3018,14 +3087,14 @@ class RigctldHandler:
             )
             return RigctldResponse(values=[str(val)])
 
-        # PREAMP — returns dB (0, 12, 20). Per-receiver on dual-RX Icoms
+        # PREAMP — profile-defined wire value. Per-receiver on dual-RX Icoms
         # (command 29 route), like NB / NR above (MOR-6307).
         if level == "PREAMP":
             if receiver == 1:
                 idx = await self._radio.get_preamp(receiver=receiver)
             else:
                 idx = await self._radio.get_preamp()
-            db = _preamp_index_to_db(idx)
+            db = preamp_step_to_wire(self._radio, self._resolved_profile, idx)
             if db is None:
                 return _err(HamlibError.ENAVAIL)
             self._record_state_sample(
@@ -3071,8 +3140,19 @@ class RigctldHandler:
             "receiver": receiver,
             "vfo_arg": cmd.vfo_arg,
         }
-        if level == "PREAMP" and self._routing is None:
-            params["preamp"] = _preamp_db_to_index(value)
+        if level == "PREAMP" and (
+            self._routing is None
+            or (
+                self._resolved_profile is not None
+                and self._resolved_profile.pre_hamlib_db is not None
+            )
+        ):
+            try:
+                params["preamp"] = preamp_wire_to_step(
+                    self._radio, self._resolved_profile, value
+                )
+            except ValueError:
+                return _err(HamlibError.EINVAL)
         # RFPOWER resolves ONCE here, inside intent construction: the same
         # shared call produces the wire byte (``power_native``) and the
         # admitted readback (``power_level``) the pending overlay expects,
@@ -3101,24 +3181,6 @@ class RigctldHandler:
         )
         return _ok()
 
-    def _attenuator_db_steps(self) -> tuple[int, ...] | None:
-        """Legal attenuator dB steps the radio publishes, or ``None``.
-
-        Anything a radio or test double returns that is not a non-empty
-        sequence of plain ints yields ``None`` so the caller forwards the
-        unsnapped value.
-        """
-        steps = (
-            self._radio.attenuator_db_steps()
-            if isinstance(self._radio, AttenuatorStepsCapable)
-            else None
-        )
-        if not isinstance(steps, (tuple, list)) or not steps:
-            return None
-        if any(isinstance(step, bool) or not isinstance(step, int) for step in steps):
-            return None
-        return tuple(steps)
-
     async def _execute_set_level(
         self,
         level: str,
@@ -3136,6 +3198,12 @@ class RigctldHandler:
             )
 
         if level == "RFPOWER":
+            # MOR-6177: a daemon that never listed the set level refuses at
+            # admission with ENIMPL, never the backend refusal below (which
+            # would surface as EINTERNAL).
+            refused = self._external_level_refused("set_rf_power")
+            if refused is not None:
+                return HamlibError(refused.error)
             # Hamlib publishes RFPOWER on the normalized 0.0-1.0 domain; an
             # out-of-range client value (``L RFPOWER 1.5``) answers EINVAL
             # here with no radio call instead of scaling to an off-band raw
@@ -3182,7 +3250,7 @@ class RigctldHandler:
             return HamlibError.OK
 
         if level == "PREAMP":
-            index = _preamp_db_to_index(value)
+            index = preamp_wire_to_step(self._radio, self._resolved_profile, value)
             if receiver == 1:
                 # Per-receiver on dual-RX (command 29 route), like NB / NR.
                 await self._radio.set_preamp(index, receiver=receiver)
@@ -3195,9 +3263,12 @@ class RigctldHandler:
             # tie between two steps snaps to the larger one. A radio that
             # publishes no steps gets the rounded dB unsnapped — the
             # radio (or its downstream service) decides.
-            steps = self._attenuator_db_steps()
+            steps = attenuator_wire_steps(self._radio, self._resolved_profile)
             db = round(value)
             if steps is not None:
+                if db > 0 and not any(steps):
+                    # Only "off" is named: snapping would answer success.
+                    return HamlibError.EINVAL
                 db = min(steps, key=lambda step: (abs(step - db), -step))
             await self._radio.set_attenuator_level(db)
             return HamlibError.OK
@@ -3732,7 +3803,14 @@ class RigctldHandler:
         values = list(
             self._routing.dump_state()
             if self._routing is not None
-            else _IC7610_DUMP_STATE
+            else dump_state_with_radio_facts(
+                _CIV_DUMP_STATE,
+                self._radio,
+                self._resolved_profile,
+                hamlib_model_id=getattr(
+                    self._resolved_profile, "hamlib_model_id", None
+                ),
+            )
         )
         if self._mode_profiled:
             mask = 0
@@ -3772,7 +3850,7 @@ class RigctldHandler:
         # covers a radio object with no ``model``, or an empty one.
         raw_model = getattr(self._radio, "model", None)
         model = raw_model if isinstance(raw_model, str) and raw_model else "unspecified"
-        return RigctldResponse(values=[f"Icom {model} (rigplane)"])
+        return RigctldResponse(values=[f"Icom {model} {RIGPLANE_INFO_SUFFIX}"])
 
     async def _cmd_chk_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
         """Hamlib chk_vfo handshake.

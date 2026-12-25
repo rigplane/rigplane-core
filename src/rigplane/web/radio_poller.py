@@ -1696,6 +1696,30 @@ class RadioPoller:
             command_service=command_service,
             provider_generation=generation,
         )
+        for twin in self._mod_inputs_on_the_setting_of(name):
+            if self._radio_state is not None:
+                setattr(self._radio_state, twin, value)
+            self._apply_global_control_observation(
+                twin, value, family="slow_state", provider_generation=generation
+            )
+
+    def _mod_inputs_on_the_setting_of(self, name: str) -> tuple[str, ...]:
+        """The other DATA groups whose source is the same setting in the radio.
+
+        One setting serves DATA off and on in the G7250, so its answer holds
+        for both groups.
+        """
+        commands = getattr(getattr(self._radio, "profile", None), "command_map", None)
+        if not isinstance(commands, CommandMap) or not commands.has(f"get_{name}"):
+            return ()
+        setting = commands.get(f"get_{name}")
+        return tuple(
+            other
+            for other in _MOD_INPUT_FIELDS
+            if other != name
+            and commands.has(f"get_{other}")
+            and commands.get(f"get_{other}") == setting
+        )
 
     async def _fetch_mod_inputs(self) -> None:
         """Readback of the per-DATA-group MOD-input sources (MOR-615).
@@ -3213,9 +3237,9 @@ class RadioPoller:
                         await radio.set_memory_mode(channel)
                     else:
                         await radio.set_memory_mode(channel, group=group)
-            case MemoryWrite():
+            case MemoryWrite(channel=channel, group=group):
                 if isinstance(radio, MemoryCapable):
-                    await radio.memory_write()
+                    await radio.memory_write(channel, group)
             case MemoryToVfo(channel=channel):
                 if isinstance(radio, MemoryCapable):
                     await radio.memory_to_vfo(channel)

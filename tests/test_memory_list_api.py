@@ -7,6 +7,7 @@ requests the server sends are checked on the wire.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -61,6 +62,28 @@ def _radio(model: str = "IC-705", answers: dict[tuple[int, int], bytes] | None =
     return radio
 
 
+def _channel_radio(addr: int, model: str, answers: dict[bytes, bytes]):
+    """A connected radio whose channel-addressed 1A 00 reads (the 2-byte
+    BCD address, MOR-6205) are answered from ``answers``; anything else
+    reads back empty."""
+    radio = IcomRadio("192.168.1.100", model=model)
+    radio._civ_transport = radio._ctrl_transport = MockTransport()
+    radio._connected = True
+    _RADIOS.append(radio)
+    sent: list[tuple[bytes, Priority]] = []
+
+    async def fake_send(frame: bytes, *, priority: Priority, **_: Any) -> CivFrame:
+        sent.append((frame, priority))
+        address = frame[6:-1]
+        return CivFrame(
+            0xE0, addr, 0x1A, 0x00, answers.get(address, address + b"\xff"), 0x00
+        )
+
+    radio._send_civ_raw = fake_send  # type: ignore[method-assign]
+    radio.sent = sent  # type: ignore[attr-defined]
+    return radio
+
+
 @pytest.mark.asyncio
 async def test_read_memory_entries_returns_slots_in_order_at_background_priority() -> (
     None
@@ -91,11 +114,35 @@ async def test_a_profile_without_memory_channels_refuses() -> None:
 
 @pytest.mark.asyncio
 async def test_a_channel_list_profile_has_no_verified_read_layout() -> None:
-    """IC-7300 declares a write-side [memory] section only (MOR-3644 part
-    2): its 1A 00 read reply is not in the sourced manuals, so the
-    listing refuses."""
+    """FTX-1 declares a channel-addressed [memory] section with no write
+    record (no decode data), so the single-channel read refuses like the
+    listing does."""
     with pytest.raises(CommandError, match="no verified CI-V memory read layout"):
-        await _radio("IC-7300").read_memory_entries(0, [1])
+        await _radio("FTX-1").read_memory_entries(0, [1])
+
+
+@pytest.mark.asyncio
+async def test_a_channel_list_profile_with_a_write_layout_reads_one_channel() -> None:
+    """IC-7300 decodes its own write record (MOR-6205): an empty slot and
+    the measured stored reply, with the 1A 00 address on the wire."""
+    # Field boundaries of the measured record.
+    # fmt: off
+    stored = (
+        bytes.fromhex("0099")
+        + bytes.fromhex("00" "0040191400" "01" "02" "00" "000885" "000885")
+        + bytes.fromhex("0040191400" "01" "02" "00" "000885" "000885")
+        + b" " * 10
+    )
+    # fmt: on
+    radio = _channel_radio(0x94, "IC-7300", {bytes.fromhex("0099"): stored})
+    entries = await radio.read_memory_entries(0, [1, 99])
+    assert [(e.channel, e.empty) for e in entries] == [(1, True), (99, False)]
+    assert [frame for frame, _ in radio.sent] == [
+        bytes.fromhex(f"fefe94e01a0000{channel:02d}fd") for channel in (1, 99)
+    ]
+    assert {priority for _, priority in radio.sent} == {Priority.BACKGROUND}
+    assert entries[1].frequency_hz == 14_194_000
+    assert entries[1].mode == "USB"
 
 
 async def _get(radio: Any, target: str) -> tuple[int, dict]:
@@ -188,6 +235,155 @@ async def test_memories_endpoint_unsupported_radio_and_missing_radio() -> None:
     assert (status, body["error"]) == (404, "unsupported")
     status, body = await _get(None, "/api/v1/memories")
     assert (status, body["error"]) == (503, "no_radio")
+
+
+# --- MOR-6205: the single-channel read without memory_read -------------------
+#
+# A channel-addressed profile with the data to decode it (IC-7300)
+# answers ``count=1``; anything wider stays 404, and a radio with no way
+# to read (no [memory] section, no layout) stays 404 too.
+
+# Field boundaries of the measured record.
+# fmt: off
+_IC7300_ADDR = bytes.fromhex("0099")
+_IC7300_STORED = (
+    _IC7300_ADDR
+    + bytes.fromhex("00" "0040191400" "01" "02" "00" "000885" "000885")
+    + bytes.fromhex("0040191400" "01" "02" "00" "000885" "000885")
+    + b" " * 10
+)
+# fmt: on
+_IC7300_STORED_ENTRY = {
+    "group": 0,
+    "channel": 99,
+    "empty": False,
+    "status": "stored",
+    "name": "",
+    "frequencyHz": 14_194_000,
+    "mode": "USB",
+    "dataMode": False,
+    "duplex": None,
+    "offsetHz": None,
+    "toneMode": "off",
+    "toneCentiHz": 8_850,
+    "tsqlCentiHz": 8_850,
+    "dtcsCode": None,
+    "filter": 2,
+    "dtcsPolarity": None,
+    "split": False,
+    "txBlock": None,
+}
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_serves_a_single_channel_without_memory_read() -> None:
+    radio = _channel_radio(0x94, "IC-7300", {_IC7300_ADDR: _IC7300_STORED})
+    status, body = await _get(radio, "/api/v1/memories?group=0&start=99&count=1")
+    assert status == 200
+    assert body["addressing"] == "channel"
+    assert body["channels"] == {"first": 1, "last": 99}
+    assert body["entries"] == [_IC7300_STORED_ENTRY]
+    assert radio.sent == [  # the 1A 00 read carries the 2-byte BCD address
+        (bytes.fromhex("fefe94e01a000099fd"), Priority.BACKGROUND)
+    ]
+    json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_serves_a_single_empty_channel() -> None:
+    radio = _channel_radio(0x94, "IC-7300", {})
+    status, body = await _get(radio, "/api/v1/memories?start=5&count=1")
+    assert status == 200
+    assert body["entries"] == [
+        {"group": 0, "channel": 5, "empty": True, "status": "empty"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_serves_a_single_unreadable_channel() -> None:
+    radio = _channel_radio(0x94, "IC-7300", {_IC7300_ADDR: _IC7300_STORED[:-1]})
+    status, body = await _get(radio, "/api/v1/memories?start=99&count=1")
+    assert status == 200
+    assert body["entries"] == [
+        {"group": 0, "channel": 99, "empty": False, "status": "unreadable"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target", ["/api/v1/memories", "/api/v1/memories?start=1&count=2"]
+)
+async def test_memories_endpoint_refuses_a_list_without_memory_read(
+    target: str,
+) -> None:
+    radio = _channel_radio(0x94, "IC-7300", {_IC7300_ADDR: _IC7300_STORED})
+    status, body = await _get(radio, target)
+    assert (status, body["error"]) == (404, "unsupported")
+    assert radio.sent == []  # nothing was sent to the radio
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_single_read_maps_a_wrong_slot_to_502() -> None:
+    other = _IC7300_STORED[:1] + b"\x05" + _IC7300_STORED[2:]
+    radio = _channel_radio(0x94, "IC-7300", {_IC7300_ADDR: other})
+    status, body = await _get(radio, "/api/v1/memories?start=99&count=1")
+    assert (status, body["error"]) == (502, "memory_read_failed")
+
+
+@pytest.mark.asyncio
+async def test_channel_addressed_journey_fake_answers_the_single_read() -> None:
+    """The seam fake's channel-addressed radio answers the single read
+    through the real route (MOR-6205) -- the stored slot -- and still
+    answers no list."""
+    from e2e.memory_journey_web_server import MemoryJourneyRadio
+
+    radio = MemoryJourneyRadio(model="IC-7610", seed=[(0, 5, 14_074_000, "USB")])
+    status, body = await _get(radio, "/api/v1/memories?group=0&start=5&count=1")
+    assert status == 200
+    assert body["addressing"] == "channel"
+    assert body["entries"] == [
+        {
+            "group": 0,
+            "channel": 5,
+            "empty": False,
+            "status": "stored",
+            "name": "",
+            "frequencyHz": 14_074_000,
+            "mode": "USB",
+            "dataMode": False,
+            "duplex": None,
+            "offsetHz": None,
+            "toneMode": None,
+            "toneCentiHz": None,
+            "tsqlCentiHz": None,
+            "dtcsCode": None,
+            "filter": None,
+            "dtcsPolarity": None,
+            "split": False,
+            "txBlock": None,
+        }
+    ]
+    status, body = await _get(radio, "/api/v1/memories")
+    assert (status, body["error"]) == (404, "unsupported")
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_single_read_without_decode_data_stays_404() -> None:
+    """A profile with no [memory] section (X6100), and one with a section
+    but no write record (FTX-1 with the record removed), keep answering
+    404 -- and a refused single read sends nothing."""
+    radio = _radio("X6100")
+    status, body = await _get(radio, "/api/v1/memories?start=1&count=1")
+    assert (status, body["error"]) == (404, "unsupported")
+    assert radio.sent == []
+    radio = _channel_radio(0x94, "IC-7300", {})
+    assert radio._profile.memory is not None
+    radio._profile = replace(
+        radio._profile, memory=replace(radio._profile.memory, write_layout=None)
+    )
+    status, body = await _get(radio, "/api/v1/memories?start=1&count=1")
+    assert (status, body["error"]) == (404, "unsupported")
+    assert radio.sent == []
 
 
 @pytest.mark.asyncio

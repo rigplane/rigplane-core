@@ -11,9 +11,24 @@
  */
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import { ManagedAppTxHarness, type ManagedAppTxServerSnapshot } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import { FakeDataChannel } from '../lib/transport/__tests__/support/fake-datachannel';
+import FrequencyEntryDialog from '../semantic/FrequencyEntryDialog.svelte';
+
+// A modal dialog that covers the layout (the Memory window's dialog shape):
+// the App-global force-off UNKEY shows on transmit only while one is open.
+const dialogContent = createRawSnippet(() => ({
+  render: () => '<div><button type="button">Inside</button></div>',
+}));
+function mountModalDialog() {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  return mount(FrequencyEntryDialog, {
+    target,
+    props: { open: true, title: 'Memory', hideHeader: true, onclose: () => {}, children: dialogContent },
+  });
+}
 
 let txHarness: ManagedAppTxHarness;
 
@@ -635,6 +650,134 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(unkey.hasAttribute('data-rp-unkey')).toBe(true);
       unkey.click();
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: the force-off UNKEY must be reachable by pointer while
+  // a modal window (the Memory window) covers the desktop UNKEY button and
+  // the radio transmits. It reuses the existing force-off path and carries
+  // the `data-tx-force-off` hook the dialog's key swallow honours. It is
+  // never a way to KEY.
+  it('shows the force-off UNKEY while a modal dialog covers the layout and the radio transmits', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey?.hasAttribute('data-tx-force-off')).toBe(true);
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+      unmount(dialog);
+      flushSync();
+    }
+  });
+
+  // MOR-6204 SAFETY: a normal transmit with NO dialog open must look exactly
+  // as before — the desktop UNKEY is uncovered, so no extra fixed button.
+  it('adds no force-off UNKEY on transmit while no dialog is open', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: closing the dialog under a held key removes the extra
+  // button again — it belongs to the covered layout, not to the claim.
+  it('drops the force-off UNKEY when the dialog closes under a held key', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).not.toBeNull();
+      unmount(dialog);
+      flushSync();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: a layout that owns its TX indication (desktop-v2)
+  // still gets the global UNKEY while the radio transmits under a modal
+  // dialog — its own UNKEY sits under the modal backdrop.
+  it('shows the force-off UNKEY during transmit under a modal dialog even when the layout owns TX indication', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(AppGlobalHost, { target, props: { showTxIndication: false } });
+    // `use:unkeyButton` attaches in an effect, not at template creation.
+    flushSync();
+    try {
+      expect(txEl()).toBeNull();
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+      unmount(dialog);
+      flushSync();
+    }
+  });
+
+  // MOR-6204 SAFETY: a latch PTT pressed just before the Memory window
+  // opened is still "keying" — our key outstanding, the readback not on
+  // yet, the last observation receive. That state lights no lamp and the
+  // desktop UNKEY sits under the dialog's backdrop, so the global force-off
+  // UNKEY shows for it too.
+  it('shows the force-off UNKEY under a modal dialog while the key is still unconfirmed (keying)', () => {
+    emitTx({ intent: 'ptt', observedPtt: 'off' }); // keying: no TX claim yet
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull(); // the keying state never lights the lamp
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey?.hasAttribute('data-tx-force-off')).toBe(true);
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+      unmount(dialog);
+      flushSync();
+    }
+  });
+
+  // MOR-6204 SAFETY: with no dialog open the unconfirmed key changes
+  // nothing — the desktop UNKEY is uncovered, so no extra fixed button.
+  it('adds no force-off UNKEY for an unconfirmed key while no dialog is open', () => {
+    emitTx({ intent: 'ptt', observedPtt: 'off' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: plain receive has nothing to unkey — no force-off
+  // control, and never a way to KEY.
+  it('shows no force-off UNKEY while receiving', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'off' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
     } finally {
       unmount(instance);
     }
@@ -1340,6 +1483,27 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
       expect(edge()).toBe(expected);
     } finally {
       unmount(instance);
+    }
+  });
+
+  // MOR-6204 + MOR-6352: the modal-dialog force-off UNKEY (no retained
+  // claim) also pushes toasts below it — `hasUnkey` follows `showForceOff`,
+  // not the retained claim alone.
+  it('publishes the UNKEY edge for the modal-dialog UNKEY with no retained claim', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey?.hasAttribute('data-tx-force-off')).toBe(true);
+      expect(unkey?.hasAttribute('data-rp-unkey')).toBe(true);
+      expect(edge()).toBe(UNKEY_EDGE);
+    } finally {
+      unmount(instance);
+      unmount(dialog);
+      flushSync();
     }
   });
 

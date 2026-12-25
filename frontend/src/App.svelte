@@ -9,7 +9,7 @@
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
   import { provideManagedAppTxHost } from '$lib/runtime/tx-controller/managed-app-host';
   import { memoryTagLeave } from '$lib/runtime/adapters/panel-adapters';
-  import { provideMemoryTagLeave } from './primitives/memory-tag/memory-tag';
+  import { provideMemoryTagLeave, provideMemoryTagNote } from './primitives/memory-tag/memory-tag';
   import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
   import { loadReceiveBandPlanSegments } from './lib/stores/band-plan-region.svelte';
@@ -163,6 +163,7 @@
   // from this one source. A getter, like the surface plan: it answers `null`
   // (a plain label) while the connected radio cannot switch.
   provideMemoryTagLeave(memoryTagLeave);
+  provideMemoryTagNote(() => t('core.memory.selectedByRigPlane'));
 
   // ── Lazy presentation loading (MOR-1060) ──
   //

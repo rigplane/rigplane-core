@@ -1433,6 +1433,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 _CMD_VFO,
                 data=bytes([slot_code]),
             )
+            response: CivFrame | None = None
             if confirmed:
                 response = await self._send_civ_expect(civ, label=operation)
                 if parse_ack_nak(response) is not True:
@@ -1445,6 +1446,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 else self._radio_state.main
             )
             rx_state.active_slot = norm_slot
+            if civ_epoch == self._civ_epoch:
+                self._note_vfo_slot_selected(response)
             if absolute:
                 self._remember_absolute_slot(
                     norm_slot,

@@ -33,13 +33,15 @@
 -->
 <script lang="ts">
   import type { MemoryChannelTag } from '$lib/types/state';
-  import { memoryTagFormFor, useMemoryTagLeave } from './memory-tag';
+  import { memoryTagFormFor, useMemoryTagLeave, useMemoryTagNote } from './memory-tag';
 
   interface Props {
     tag: MemoryChannelTag;
+    /** A label even where the radio can leave: the way back is beside it. */
+    plain?: boolean;
   }
 
-  let { tag }: Props = $props();
+  let { tag, plain = false }: Props = $props();
 
   let box: HTMLSpanElement;
   /** One hidden sizer per form of the tag, in `forms` order. */
@@ -65,7 +67,10 @@
   /** MOR-5872: the action behind the label, or `null` — then a plain label.
    *  Read through the provided getter, so the tag follows the capability. */
   const leaveSource = useMemoryTagLeave();
-  const leave = $derived(leaveSource());
+  const leave = $derived(plain ? null : leaveSource());
+  const noteSource = useMemoryTagNote();
+  const note = $derived(tag.selectedByRigPlane ? noteSource() : null);
+  const tooltip = $derived(note === null ? tag.text : `${tag.text}\n${note}`);
 
   function measure(): void {
     const width = box.clientWidth;
@@ -85,6 +90,7 @@
   $effect(() => {
     // A new tag can be wider or narrower: measure again, and observe the box.
     void fullText;
+    void leave;
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
@@ -93,18 +99,24 @@
   });
 </script>
 
-<span class="memory-tag" bind:this={box}>
+<span
+  class="memory-tag"
+  class:has-leave={leave !== null}
+  class:is-commanded={tag.selectedByRigPlane}
+  bind:this={box}
+>
   {#each tag.forms as candidate, index}
-    <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizers[index]}>{candidate}</span>
+    <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizers[index]}>{#if leave}<span class="memory-tag-arrow">↩</span>{/if}{candidate}</span>
   {/each}
   {#if leave}
     <button
       type="button"
       class="memory-tag-leave"
-      title={tag.text}
+      title={tooltip}
       aria-label={leave.label}
       onclick={leave.run}
     >
+      <span class="memory-tag-arrow" aria-hidden="true">↩</span>
       <span class="memory-tag-text" data-memory-tag data-memory-tag-form={form}>{shown}</span>
     </button>
   {:else}
@@ -112,7 +124,7 @@
       class="memory-tag-text"
       data-memory-tag
       data-memory-tag-form={form}
-      title={tag.text}
+      title={tooltip}
     >{shown}</span>
   {/if}
 </span>
@@ -159,6 +171,21 @@
   }
   .memory-tag-leave .memory-tag-text {
     display: block;
+    flex: 0 1 auto;
+  }
+  /* MOR-5861: the arrow makes the way back visible. Each sizer carries it
+     too, so a form fits only together with its arrow. */
+  .has-leave .memory-tag-leave {
+    display: flex;
+  }
+  .memory-tag-arrow {
+    flex: none;
+    padding-inline-end: 0.35em;
+  }
+  /* Selected by RigPlane, not reported by the radio. */
+  .is-commanded .memory-tag-text {
+    text-decoration: underline dotted;
+    text-underline-offset: 0.2em;
   }
   .memory-tag-leave:hover .memory-tag-text,
   .memory-tag-leave:focus-visible .memory-tag-text {

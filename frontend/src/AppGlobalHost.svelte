@@ -21,6 +21,7 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createUnkeyPress } from './components-v2/wiring/managed-tx-gesture';
   import { faultMessage, txClaim } from './semantic/rx-tx-surface';
+  import { modalDialogOpen } from './components-v2/ui/modal-count.svelte';
   import { t } from '$lib/i18n';
 
   let {
@@ -113,11 +114,22 @@
   //    mobile UNKEY and the desktop RX/TX surface, and desktop-v2
   //    suppresses this lamp in favour of its own);
   //  - MOR-5777: the overlay below covers the whole layout, its PTT and
-  //    UNKEY included, while the control socket is open.
+  //    UNKEY included, while the control socket is open;
+  //  - MOR-6204: a modal dialog (the Memory window) covers the desktop
+  //    UNKEY button.
   // Under the overlay even a held key with expired readback needs UNKEY.
+  // Under a dialog the outstanding "keying" state counts too: a latch PTT
+  // pressed just before the window opened, not yet confirmed by the radio,
+  // must still leave an UNKEY above it. A normal transmit with neither
+  // adds no button.
   let owedClaim = $derived(claim === 'owed' || claim === 'owed-on-air');
   let retainedClaim = $derived(!txState.fresh && (owedClaim || claim === 'unconfirmed'));
-  let hasUnkey = $derived((txIndication !== null && overlayVisible) || (retainedClaim && owedClaim));
+  let modalCoversLayout = $derived(modalDialogOpen());
+  let hasUnkey = $derived(
+    (retainedClaim && owedClaim)
+      || (txIndication !== null && overlayVisible)
+      || (modalCoversLayout && (txIndication !== null || claim === 'keying')),
+  );
   let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim || overlayVisible));
 
   // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
@@ -225,15 +237,24 @@
       <span class="global-tx-lamp" class:hollow={txIndication === 'uncertain'} aria-hidden="true"></span>
       <span>TX</span>
     </div>
-    {#if hasUnkey}
-      <!-- Unkey is never gated: the release action of last resort. -->
-      <button
-        {...{ [UNKEY_ATTRIBUTE]: '' }}
-        type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
-        aria-label="Unkey transmitter" title="Unkey transmitter"
-        use:unkeyButton
-      >UNKEY</button>
-    {/if}
+  {/if}
+
+  {#if hasUnkey}
+    <!-- Unkey is never gated: the release action of last resort.
+         MOR-6204 SAFETY: while a modal window (the Memory window's dialog)
+         covers the desktop UNKEY button and traps the keyboard, the operator
+         must still be able to UNKEY at once. This fixed control sits above
+         every dialog backdrop (z-index), is pressed through `use:unkeyButton`
+         (the stop leaves on pointerdown, and on keyboard click too), and
+         carries `data-tx-force-off` so a modal dialog's key swallow leaves its
+         keys — and the Tab cycle into it — alone. It is never a way to KEY. -->
+    <button
+      {...{ [UNKEY_ATTRIBUTE]: '' }}
+      type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
+      data-tx-force-off
+      aria-label="Unkey transmitter" title="Unkey transmitter"
+      use:unkeyButton
+    >UNKEY</button>
   {/if}
 
   {#if txState.fault || txState.notice}

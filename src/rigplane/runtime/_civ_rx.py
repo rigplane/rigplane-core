@@ -29,6 +29,7 @@ from rigplane.core.civ import (
     request_key_from_frame,
 )
 from rigplane.commands.commander import IcomCommander, Priority
+from rigplane.commands._memory_layout import memory_address_len
 from rigplane.commands.scope import SCOPE_SELECTOR_MAIN, SCOPE_SELECTOR_SUB
 from rigplane.commands import (
     CONTROLLER_ADDR,
@@ -111,6 +112,7 @@ from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
 )
+from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -133,12 +135,14 @@ logger = logging.getLogger(__name__)
 _ReadReceipt = asyncio.Future[tuple[asyncio.Future[CivFrame], asyncio.Future[CivFrame]]]
 
 
-def _response_key(frame: CivFrame) -> CivRequestKey:
+def _response_key(
+    frame: CivFrame, memory_address_len: int | None = None
+) -> CivRequestKey:
     # Concurrent menu reads must match the echoed control number. The
     # command/subcommand alone would let a different menu reply settle one.
     if frame.command == 0x1A and frame.sub == 0x05 and len(frame.data) == 2:
         return read_identity_from_frame(frame)
-    return request_key_from_frame(frame)
+    return request_key_from_frame(frame, memory_address_len=memory_address_len)
 
 
 CIV_HEADER_SIZE = 0x15
@@ -831,6 +835,9 @@ class CivRuntime:
         write_guard: Callable[[], bool] | None = None,
     ) -> None:
         entry = self._note_ptt_dispatch(frame, is_current)
+        watch = self._commanded_memory()
+        if watch is not None:
+            watch.note_sent(frame)
         try:
             guard = {"is_current": write_guard} if write_guard is not None else {}
             await transport.send_tracked(pkt, **guard)
@@ -1267,6 +1274,9 @@ class CivRuntime:
         fallback = self._selected_read_fallback()
         if fallback is not None:
             fallback.reset()
+        watch = self._commanded_memory()
+        if watch is not None:
+            watch.stop()
         for token in self._managed_tx_ports.values():
             if token.civ_source_generation == source_generation:
                 self._poison_managed_tx_port(token)
@@ -1326,7 +1336,7 @@ class CivRuntime:
             raise ValueError("timeout must be positive")
 
         parsed_frame = parse_civ_frame(civ_frame)
-        request_key = _response_key(parsed_frame)
+        request_key = _response_key(parsed_frame, self._profile_memory_address_len())
         # Bounds the *radio's* answer, so it is spent from the send onward
         # rather than from here: the ``_civ_min_interval`` gap inside
         # ``_send_civ_frame_now`` and the ACK-sink drain below are this
@@ -2721,6 +2731,13 @@ class CivRuntime:
             if record_response is not None:
                 record_response()
             self._stamp_liveness(notify=not observations)
+        watch = self._commanded_memory()
+        if (
+            watch is not None
+            and store_provider_generation == self._host._state_store.provider_generation
+            and watch.left_the_channel(frame)
+        ):
+            self._host._forget_commanded_tuning_state()
         observations = tuple(
             _replace_dataclass(
                 observation,
@@ -3145,6 +3162,13 @@ class CivRuntime:
             # transaction-bound readback is published by RadioPoller; dropping
             # ambient responses here prevents pre-ACK tuples being bound to the
             # newly selected absolute slot.
+            return ()
+
+        if (
+            frame.command in (0x25, 0x26)
+            and frame.data[:1] == b"\x01"
+            and self._other_vfo_unreadable()
+        ):
             return ()
 
         if frame.command in (0x00, 0x03):
@@ -3803,6 +3827,21 @@ class CivRuntime:
 
         fallback = getattr(self._host, "_selected_read_fallback", None)
         return fallback if isinstance(fallback, SelectedReadFallback) else None
+
+    def _commanded_memory(self) -> CommandedMemoryWatch | None:
+        """The radio's MOR-5861 watch (``None`` on a host without one)."""
+
+        watch = getattr(self._host, "_commanded_memory", None)
+        return watch if isinstance(watch, CommandedMemoryWatch) else None
+
+    def _other_vfo_unreadable(self) -> bool:
+        """Whether a selector 01 answer is wrong right now (MOR-5861)."""
+
+        watch = self._commanded_memory()
+        if watch is None or not watch.active:
+            return False
+        memory = self._host._profile.memory
+        return memory is not None and not memory.other_vfo_readable
 
     def _vfo_readback(self) -> str:
         """Effective 0x25/0x26 semantics for this connection (MOR-5463)."""
@@ -5044,8 +5083,24 @@ class CivRuntime:
             **({"dispatch": dispatch} if reply_timeout is not None else {}),
         )
 
-    @staticmethod
-    def _civ_expects_response(frame: CivFrame) -> bool:
+    def _profile_memory_address_len(self) -> int | None:
+        """The loaded profile's ``1A 00`` address length, or None.
+
+        MOR-6205: the read-or-write decision and the reply matcher both
+        take the length from the profile's ``[memory]`` addressing via
+        ``memory_address_len``. A profile with no memory section
+        (or an unknown addressing) answers None: ``1A 00`` then stays a
+        SET.
+        """
+        memory = getattr(self._host._profile, "memory", None)
+        if memory is None:
+            return None
+        try:
+            return memory_address_len(memory)
+        except ValueError:
+            return None
+
+    def _civ_expects_response(self, frame: CivFrame) -> bool:
         """Determine if a CI-V frame expects a data RESPONSE or just an ACK/NAK."""
         if frame.command in (0x03, 0x04):
             return True
@@ -5065,19 +5120,21 @@ class CivRuntime:
         if frame.command == 0x1A and frame.sub == 0x01 and len(frame.data) == 2:
             # Band Stacking Register read: 1A 01 <band> <register>
             return True
+        address_len = self._profile_memory_address_len()
         if (
             frame.command == 0x1A
             and frame.sub == 0x00
-            and len(frame.data) in (3, 4)
-            and frame.data[-1] != 0xFF
+            and address_len is not None
+            and len(frame.data) == address_len
+            and frame.data[-1:] != b"\xff"
         ):
-            # Memory channel read: 1A 00 + band/group and channel. A clear
-            # writes FF after the address, a write carries a whole record.
+            # Memory channel read: 1A 00 + the profile's own address. A
+            # clear writes FF after the address, a write carries a whole
+            # record -- both longer than the address, both SETs (MOR-6205).
             return True
-        if frame.command in (0x08, 0x17):
-            # 0x08: every form selects (the bare 08 is "Select the Memory
-            # mode", MOR-4219) and is answered with an ACK/NAK; no shipped
-            # profile declares a memory-mode read.
+        if frame.command in (0x08, 0x09, 0x17):
+            # Memory select (08) and memory write (09) both expect ACK/NAK,
+            # including their bare forms.
             return False
         if frame.command == 0x27:
             # Scope-control GETs for subs 0x14, 0x15, 0x16, 0x17, 0x19, 0x1A,
@@ -5224,7 +5281,7 @@ class CivRuntime:
         guard = {"is_current": write_is_current} if is_current is not None else {}
 
         parsed_frame = parse_civ_frame(civ_frame)
-        request_key = _response_key(parsed_frame)
+        request_key = _response_key(parsed_frame, self._profile_memory_address_len())
         expects_response = self._civ_expects_response(parsed_frame)
         if deferred_read is not None and (not wait_response or not expects_response):
             raise ValueError("deferred CI-V response requires a read")
