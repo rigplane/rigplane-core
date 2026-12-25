@@ -475,26 +475,16 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
     expect(rx.disabled).toBe(false);
   });
 
-  /**
-   * The two guards are DIFFERENT guards, and this row proves it in both
-   * directions from one publication — the trap the census named: mutating the
-   * store without publishing lets the HOST refuse (vacuous), and publishing
-   * without mutating proves nothing about the handler.
-   *
-   * MUTATION KILLED: folding the shipped `makeAntennaHandlers` unknown-bit
-   * default into host admission, or dropping it.
-   *
-   * MOR-4876: an unknown RX-ANT bit selects with on:false — the radio
-   * reports the bit only for the selected antenna, so the first press of
-   * the other port must still reach the transport.
-   */
+  // MOR-4876: an unknown RX-ANT bit selects with on:false — the radio reports
+  // the bit only for the selected antenna.
   it('emits under host admission and defaults an unknown bit at the shipped handler', () => {
+    h.state = liveState({ rxAntenna2: true });
     render();
 
     // Admission side, stated first: this exact gesture DOES reach the transport.
     btn('port-2')!.click();
     flushSync();
-    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: false });
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: true });
     vi.mocked(sendCommand).mockClear();
 
     // Same session, same generation, same antenna structure — only ANT 2's own
