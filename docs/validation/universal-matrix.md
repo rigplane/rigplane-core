@@ -69,8 +69,15 @@ to trigger by accident or by a copied-and-pasted command alone.
 
 By default a hardware run is **read/write with automatic restore** (RMVR): write
 checks set a different value, verify it, and restore the original. Pass
-`--read-only` to run reads only — every write check reports `skip` and the radio
-is never mutated. Read-only is the right first pass on an unfamiliar radio.
+`--read-only` to change no settings — every write check reports `skip` and the
+transmitter is not keyed by this option. Read-only is the right first pass on
+an unfamiliar radio. One exception to "reads only": closing the connection may
+send one "stop transmitting" (PTT off) command, which can end a transmission
+in progress. Today RigPlane sends that PTT off for Icom-protocol radios over
+LAN; USB serial, Yaesu CAT and external rigctld connections get no PTT command
+from RigPlane on close. With the Hamlib provider, the spawned `rigctld` may
+send commands of its own when it opens and closes the radio — that traffic is
+outside RigPlane's source.
 
 Regardless of mode, **`radio-validate` never actuates TX or the tuner**: it
 has no flag that keys them. Even with `--tx-allowed` / `--tuner-allowed`,

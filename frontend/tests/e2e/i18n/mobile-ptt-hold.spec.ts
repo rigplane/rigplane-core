@@ -77,6 +77,13 @@ interface PrepareControls {
   initialReleaseOwed?: { observedPtt: 'on' | 'off' | 'unknown' };
   /** After the first force_off, report verified RX (the release clears). */
   reportRxAfterForceOff?: boolean;
+  /**
+   * From the moment the page's `force_off` arrives the station still owes the
+   * release and reads transmit. The fake switches before it answers, so no
+   * read after the accepted stop can report receive: the page reads once and
+   * nothing makes it read again.
+   */
+  oweReleaseAfterForceOff?: boolean;
   /** Every GET /api/v1/managed-transmit fails. */
   failReads?: boolean;
   /** GETs fail once the page's `transmit_on` POST reaches the fake. */
@@ -186,9 +193,10 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
     // An owed release the station still reports as transmit (UNKEY stands in
     // PTT's place); once the page's stop arrives, the station reports
     // verified receive (PTT comes back under the finger).
-    const owedNow = controls.initialReleaseOwed !== undefined
-      && !(controls.reportRxAfterForceOff === true && forceOffPosted);
-    const owedPtt = controls.initialReleaseOwed?.observedPtt ?? 'off';
+    const released = controls.oweReleaseAfterForceOff === true && forceOffPosted;
+    const owedNow = released || (controls.initialReleaseOwed !== undefined
+      && !(controls.reportRxAfterForceOff === true && forceOffPosted));
+    const owedPtt = released ? 'on' : controls.initialReleaseOwed?.observedPtt ?? 'off';
     const responses: Record<string, unknown> = {
       '/api/v1/state': state,
       '/api/v1/capabilities': capabilities,
@@ -703,8 +711,10 @@ test('MOR-5766: a stop owed on transmit survives the UNKEY/PTT swap under the fi
 });
 
 test('MOR-5766: a press on the locked TX LOCK key stops once — the lift over the swapped-in UNKEY sends no second stop', async ({ page }) => {
-  const controls: PrepareControls = { initialIntent: 'transmit' };
-  const commands = await prepare(page, controls);
+  const commands = await prepare(page, {
+    initialIntent: 'transmit',
+    oweReleaseAfterForceOff: true,
+  });
   await open(page, PORTRAIT);
 
   // The station reports the locked transmission: the FAB reads TX LOCK.
@@ -720,7 +730,6 @@ test('MOR-5766: a press on the locked TX LOCK key stops once — the lift over t
     await expect.poll(() => commands.filter((command) => command === 'force_off')).toHaveLength(1);
     // The station still owes the release with the readback on TX: UNKEY
     // takes the FAB's place under the same finger.
-    controls.initialReleaseOwed = { observedPtt: 'on' };
     await expect(page.locator('[data-testid="ptt-fab-unkey"]')).toBeVisible({ timeout: 5_000 });
     await expect(page.locator('.ptt-fab')).toHaveCount(0);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
