@@ -34,4 +34,34 @@ for (const view of [
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test(`switched off while the page loads: ${view.name}`, async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: view.width, height: view.height });
+    const dir = await mkdtemp(path.join(tmpdir(), 'rig-refuse-'));
+    const seam = path.join(dir, 'seam');
+    let server: JourneyServerHandle | undefined;
+    try {
+      server = await startJourneyServer(PORT, 14_074_000, ['--rig-drop-file', seam]);
+      const state = async () => (await (await page.request.get(`${URL}/api/v1/state`)).json());
+      await expect.poll(state).toMatchObject({ connection: { radioReady: true } });
+      // The order of the red CI run: refuse after goto, before capabilities.
+      let held = 0;
+      await page.route('**/api/v1/capabilities*', async (route) => {
+        if (held++ === 0) {
+          await writeFile(seam, 'refuse');
+          await expect.poll(state, { timeout: 30_000 }).toMatchObject({
+            radioHealth: { likelyCause: 'radio_powered_off_likely' },
+          });
+        }
+        await route.continue();
+      });
+      await page.goto(`${URL}/?ui=v2`, { waitUntil: 'domcontentloaded' });
+      await expect.poll(() => held).toBeGreaterThan(0);
+      await expect(page.getByTestId('global-power-off')).toBeVisible({ timeout: 40_000 });
+    } finally {
+      await server?.kill();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }
