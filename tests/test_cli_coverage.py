@@ -1009,7 +1009,7 @@ async def test_main_preamp_external_rigctld_wire_and_invalid_values(
                 "power": "n/a",
             },
         ),
-        ("meter", {"s_meter": -40, "power": "n/a", "swr": 1.2, "alc": 42}),
+        ("meter", {"s_meter": -40, "power": "n/a", "swr": 1.2}),
         ("power", None),
     ],
 )
@@ -1017,15 +1017,7 @@ async def test_cli_external_rigctld_unsupported_power_setting(
     command: str,
     expected: dict[str, int | float | str] | None,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if command == "meter":
-        from rigplane.backends.rigctld_client.radio import RigctldClientRadio
-
-        monkeypatch.setattr(
-            RigctldClientRadio, "get_alc_meter", AsyncMock(return_value=42), raising=False
-        )
-
     async with FakeRigctldServer() as server:
         args = _build_parser().parse_args(
             [

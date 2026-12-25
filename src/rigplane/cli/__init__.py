@@ -4023,7 +4023,7 @@ async def _cmd_meter(radio: Radio, args: argparse.Namespace) -> int:
         ("power", radio.get_rf_power),
         ("swr", radio.get_swr),
     ]
-    if CAP_METERS in radio.capabilities:
+    if hasattr(radio, "get_alc_meter"):
         meter_getters.append(("alc", radio.get_alc_meter))
     for name, getter in meter_getters:
         try:
