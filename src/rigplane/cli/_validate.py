@@ -8,7 +8,7 @@ double-gated by ``--allow-hardware`` and the
 are open it connects to the configured radio and executes the checks. The
 default posture is read/write with automatic restore: each RX-safe write check
 reads the original value, writes a different one, verifies the readback, then
-restores the original. ``--read-only`` disables all writes (write checks SKIP).
+restores the original. ``--read-only`` skips all write checks (write checks SKIP).
 TX and tuner are never auto-actuated.
 
 Template resolution: ``--template`` is optional.  If omitted, ``--model`` is
@@ -71,6 +71,21 @@ from rigplane.validation.schema import (
     LevelResult,
     SchemaValidationError,
     ValidationLevel,
+)
+
+
+#: Shared ``--read-only`` help text for the ``validate`` and ``radio-validate``
+#: subcommands (MOR-5363). One definition so both options promise the same:
+#: no setting is changed and nothing is keyed by the option itself, but
+#: closing the connection may still send one PTT-off (which can end a
+#: transmission in progress on Icom-protocol radios over LAN).
+READ_ONLY_HELP = (
+    "Change no settings: write checks SKIP. The transmitter is not keyed "
+    "by this option. Closing the connection may send one "
+    '"stop transmitting" (PTT off) command, which can end a transmission '
+    "in progress. Default is read/write with automatic restore: read the "
+    "original, write a different value, verify the readback, then restore "
+    "the original."
 )
 
 
@@ -279,11 +294,7 @@ def add_subparser(sub: Any) -> argparse.ArgumentParser:
         "--read-only",
         dest="read_only",
         action="store_true",
-        help=(
-            "Disable all writes (write checks SKIP). Default is read/write "
-            "with automatic restore: read the original, write a different "
-            "value, verify the readback, then restore the original."
-        ),
+        help=READ_ONLY_HELP,
     )
     p.add_argument(
         "--no-microphone-permission",
