@@ -173,7 +173,6 @@ class ManagedTxComposition:
         self._prepare_provider = prepare_provider
         self._retire_provider = retire_provider
         self._abort_fence = TxAbortFence()
-        self._local_tx_work_runner = LocalTxWorkRunner(self._abort_fence)
         self._tot_config_store = ManagedTxTotConfigStore(config_path)
         self._effect_lane = ManagedTxEffectLane(
             actuator, poison_generation=self._poison_tx_generation
@@ -184,6 +183,10 @@ class ManagedTxComposition:
             self._abort_fence,
             provider_generation=None,
             radio_tx=self,
+            release_readback_is_current=self._release_readback_is_current,
+        )
+        self._local_tx_work_runner = LocalTxWorkRunner(
+            self._abort_fence, on_key_start=self._authority.note_local_tx_start
         )
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
@@ -316,6 +319,10 @@ class ManagedTxComposition:
         if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
             return False
         return True
+
+    def _release_readback_is_current(self, generation: int) -> bool:
+        event = self._events.get(generation)
+        return event is not None and self._candidate_is_current(event)
 
     def _provider_generation_changed(self, generation: int) -> None:
         self._observation_generation = int(generation)

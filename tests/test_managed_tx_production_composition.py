@@ -13,6 +13,7 @@ from rigplane.capabilities import CAP_ANTENNA
 from rigplane.core.command_dispatch import bind_command_intent
 from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
     Observation,
     SourceMetadata,
 )
@@ -26,7 +27,12 @@ from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.profiles import CwTextSendCancelledError
 from rigplane.rig_loader import load_rig
-from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
+from rigplane.runtime.managed_tx_authority import (
+    RELEASE_CHECK_DELAY_S,
+    ManagedTxAuthority,
+    RadioTxReading,
+    ReleaseVerdict,
+)
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxActuator
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -49,7 +55,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane.profiles import resolve_radio_profile
 from rigplane.web.radio_poller import RadioPoller
-from test_managed_tx_authority import FakeClock, authority
+from test_managed_tx_authority import FakeClock, FakeWakeup, authority
 
 
 class RecordingActuator:
@@ -421,6 +427,112 @@ def _observe_ptt(store: StateStore, clock: FakeClock, value: ObservedPtt) -> Non
             provider_generation=store.provider_generation,
         )
     )
+
+
+def _observe_release_readback(store: StateStore, at: float, *, tx: bool) -> None:
+    store.apply_current(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=tx,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=at,
+            max_age=2.0,
+            provider_generation=store.provider_generation,
+        )
+    )
+
+
+async def _composition_with_pending_release(
+    tmp_path: Path,
+) -> tuple[ManagedTxComposition, FreshnessClock, StateStore]:
+    clock = FreshnessClock(start=100.0)
+    store = StateStore(freshness_clock=clock)
+    composition = ManagedTxComposition(
+        RecordingActuator(), config_path=tmp_path / "managed-tx.json"
+    )
+    managed = composition.authority
+    managed._clock = composition._effect_lane._clock = clock.now
+    managed._wakeup = FakeWakeup()
+    await composition.bind_state_store(store)
+    await composition.transport_ready(object())
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    assert managed.snapshot_nowait().last_release is None
+    return composition, clock, store
+
+
+async def _run_release_check(
+    managed: ManagedTxAuthority, clock: FreshnessClock, released_at: float
+) -> None:
+    clock.advance(released_at + RELEASE_CHECK_DELAY_S - clock.now())
+    # The check armed by the accepted key is due first, even after release.
+    await managed._process_due()
+    await managed._process_due()
+
+
+@pytest.mark.asyncio
+async def test_local_key_closes_the_pending_release_check(tmp_path: Path) -> None:
+    composition, clock, store = await _composition_with_pending_release(tmp_path)
+    managed = composition.authority
+    try:
+        released_at = clock.now()
+
+        async def work(is_current: Callable[[], bool]) -> bool:
+            return is_current()
+
+        runner = composition.local_tx_work_runner
+        assert await runner.run(work, keys_radio=False)
+        assert managed.snapshot_nowait().last_release is None
+        clock.advance(0.2)
+        assert await runner.run(work)
+        record = managed.snapshot_nowait().last_release
+        assert record is not None
+        assert record.reading is None
+        assert record.verdict is ReleaseVerdict.UNVERIFIED
+        _observe_release_readback(store, clock.now(), tx=True)
+        assert composition.radio_tx_since(released_at)
+
+        await _run_release_check(managed, clock, released_at)
+        assert managed.snapshot_nowait().last_release == record
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "observation_only", [False, True], ids=["reconnect", "observation"]
+)
+async def test_release_readback_is_bound_to_the_releasing_provider(
+    tmp_path: Path, observation_only: bool
+) -> None:
+    composition, clock, store = await _composition_with_pending_release(tmp_path)
+    managed = composition.authority
+    try:
+        released_at = clock.now()
+        provider = managed.snapshot_nowait().provider_generation
+        if observation_only:
+            # Isolate observation invalidation from the authority provider change.
+            unsubscribe = composition._unsubscribe
+            assert unsubscribe is not None
+            unsubscribe()
+            store.begin_provider_generation()
+            assert managed.snapshot_nowait().provider_generation == provider
+        else:
+            await composition.transport_ready(object())
+            replacement = managed.snapshot_nowait().provider_generation
+            assert replacement is not None and replacement != provider
+
+        _observe_release_readback(store, clock.advance(0.2), tx=False)
+        assert composition.radio_rx_since(released_at)
+        await _run_release_check(managed, clock, released_at)
+        record = managed.snapshot_nowait().last_release
+        assert record is not None
+        assert (record.reading, record.verdict) == (
+            RadioTxReading.UNAVAILABLE,
+            ReleaseVerdict.UNVERIFIED,
+        )
+    finally:
+        await composition.shutdown(asyncio.Event())
 
 
 async def _managed_tx_signature(
