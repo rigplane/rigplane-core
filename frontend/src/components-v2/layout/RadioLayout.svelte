@@ -1258,7 +1258,12 @@
   .standard-bottom-dock > .content-right { display: contents; }
   .tx-aux-finite-grid { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .standard-tx-controls {
-    display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 8px 8px;
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #e7eef7);
   }
   .standard-tx-button-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;

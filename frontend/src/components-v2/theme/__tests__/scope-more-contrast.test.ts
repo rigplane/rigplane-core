@@ -282,6 +282,25 @@ describe('MOR-6436: pale palettes', () => {
   });
 });
 
+// Safari 17.4 and older drops a light-dark() declaration; the word then takes
+// its container's colour, which must therefore suit the theme (MOR-6686).
+describe('MOR-6686: containers give their words a readable colour', () => {
+  const layout = css('components-v2/layout/RadioLayout.svelte');
+  for (const { id, tokens } of light) {
+    it(`${id}: station list, Now Playing card and TX controls`, () => {
+      for (const [label, source, selector, surface] of [
+        ['station list', eibi, '.eibi-modal', ref('--v2-bg-card')],
+        ['Now Playing card', status, '.np-detail', ref('--v2-bg-card')],
+        ['TX controls', layout, '.standard-tx-controls', ref('--v2-bg-panel')],
+      ]) {
+        const colour = rgba(declared(rule(source, selector), 'color'), tokens).slice(0, 3) as Rgb;
+        const under = rgba(surface as string, tokens).slice(0, 3) as Rgb;
+        expect(contrast(colour, under), label as string).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+  }
+});
+
 describe('MOR-6436: by-schedule mark', () => {
   for (const { id, tokens } of light) {
     it(`${id}: mark is at least 4.5:1 on its chip`, () => {

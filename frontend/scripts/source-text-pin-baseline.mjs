@@ -152,6 +152,7 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: words stay readable in every theme > `${id}: text is at least ${minimum}:1`",
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: words stay readable in every theme > `${id}: words on an accent-coloured key are at least 4.5:1`",
   "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6436: words stay readable in every theme > measures the real themes",
+  "src/components-v2/theme/__tests__/scope-more-contrast.test.ts::MOR-6686: containers give their words a readable colour > `${id}: station list, Now Playing card and TX controls`",
   "src/components-v2/theme/__tests__/tokens-contrast.test.ts::components-v2/theme/tokens.css — prefers-contrast / forced-colors (MOR-1233) > bumps border tokens under both blocks (the concrete accessibility win)",
   "src/components-v2/theme/__tests__/tokens-contrast.test.ts::components-v2/theme/tokens.css — prefers-contrast / forced-colors (MOR-1233) > defines an automatic forced-colors: active block",
   "src/components-v2/theme/__tests__/tokens-contrast.test.ts::components-v2/theme/tokens.css — prefers-contrast / forced-colors (MOR-1233) > defines an automatic prefers-contrast: more block",

@@ -412,6 +412,8 @@
   }
 
   .eibi-modal {
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #ccc);
     background: var(--v2-bg-card);
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 8px;

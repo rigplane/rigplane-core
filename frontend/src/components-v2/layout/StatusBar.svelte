@@ -955,6 +955,8 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #ccc);
     background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
