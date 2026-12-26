@@ -12,7 +12,7 @@
  */
 
 import { radio, subscribeRadioState } from '$lib/stores/radio.svelte';
-import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 import {
   getConnectionStatus,
   isConnected,
@@ -100,6 +100,9 @@ class FrontendRuntime {
   private _rxResourceStarted = false;
   /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
   private _rxRadioWasAway = false;
+  /** MOR-6695: a station that never published radio state cannot say when it is ready. */
+  private _rxRadioStateSeen = false;
+  private _rxStartDeferred = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -564,16 +567,28 @@ class FrontendRuntime {
     };
   }
 
-  private _startRxAudio(automatic = false): void {
-    this._rxRadioWasAway = radio.current?.connection?.radioReady !== true;
-    if (automatic) audioManager.startRx({ automatic: true });
-    else audioManager.startRx();
+  private _rxRadioReady(state: ServerState | null): boolean {
+    return state?.connection?.radioReady === true && capabilitiesMatchGeneration(state.providerGeneration);
   }
 
-  /** LIVE is still wanted but not running: the station refused the start. */
+  private _startRxAudio(automatic = false): void {
+    this._rxRadioWasAway = !this._rxRadioReady(radio.current);
+    if (automatic) {
+      // Away: the resume path asks once, when the radio is ready (MOR-6695).
+      this._rxStartDeferred = this._rxRadioWasAway && this._rxRadioStateSeen;
+      if (!this._rxStartDeferred) audioManager.startRx({ automatic: true });
+    } else {
+      this._rxStartDeferred = false;
+      audioManager.startRx();
+    }
+  }
+
+  /** LIVE is wanted and the resource driver has started, but RX is stopped. */
   private _rxStoppedUnderDemand(): boolean {
-    return this._rxAudioLease !== null && !audioManager.rxEnabled
-      && presentationResources.snapshot('rx-audio').activeHandle !== undefined;
+    if (this._rxAudioLease === null || audioManager.rxEnabled) return false;
+    const resource = presentationResources.snapshot('rx-audio');
+    // The ready state may arrive before the host adopts the driver's handle.
+    return resource.activeHandle !== undefined || resource.pending?.kind === 'start';
   }
 
   private _rxRestartPending(): boolean {
@@ -582,12 +597,12 @@ class FrontendRuntime {
   }
 
   /**
-   * MOR-6056: a start asked while the radio is away is refused, and the control
-   * socket may stay open through the outage (MOR-6111), so no reconnect asks
-   * again. Ask once when the radio state says the radio is ready again.
+   * Resume a deferred restart or a start refused during an outage, even
+   * when the control socket stayed open (MOR-6111).
    */
   private _resumeRxAfterRadioReturn(state: ServerState | null): void {
-    if (state?.connection?.radioReady !== true) {
+    if (state) this._rxRadioStateSeen = true;
+    if (!this._rxRadioReady(state)) {
       this._rxRadioWasAway = true;
       return;
     }
@@ -600,8 +615,9 @@ class FrontendRuntime {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxResourceStarted = false;
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
-      } else if (!this._ended && getAudioState().rxError && this._rxStoppedUnderDemand()) {
-        // A LIVE press after a refusal asks again.
+      } else if (!this._ended && (getAudioState().rxError || this._rxStartDeferred)
+        && this._rxStoppedUnderDemand()) {
+        // A LIVE press asks again after either a deferral or a refusal.
         this._startRxAudio();
       }
       return;
