@@ -12,12 +12,20 @@ import pytest
 
 from rigplane.core.radio_protocol import Radio
 from rigplane.core.radio_state import RadioState
-from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.state_store import StateStore
 from rigplane.rigctld import handler
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
 from rigplane.testing.timing import await_until
+
+pytestmark = pytest.mark.realtime(
+    reason="real TCP listener; the hold budget and the command timeout are wall-clock",
+)
 
 _FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
 _PTT = FieldPath.global_("tx_state", "ptt")
@@ -91,7 +99,9 @@ def radio(monkeypatch: pytest.MonkeyPatch) -> _Radio:
 @asynccontextmanager
 async def _serve(radio: _Radio) -> AsyncIterator[RigctldServer]:
     config = RigctldConfig(host="127.0.0.1", port=0, command_timeout=0.05)
-    async with RigctldServer(cast(Radio, radio), config, allow_not_ready=True) as server:
+    async with RigctldServer(
+        cast(Radio, radio), config, allow_not_ready=True
+    ) as server:
         yield server
 
 
@@ -122,7 +132,8 @@ async def _holding(caplog: pytest.LogCaptureFixture) -> None:
 
 
 async def test_held_read_outlives_command_timeout_and_uses_new_radio_value(
-    radio: _Radio, caplog: pytest.LogCaptureFixture,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     radio.observe(_FREQ, _OLD_FREQ)
@@ -140,7 +151,9 @@ async def test_held_read_outlives_command_timeout_and_uses_new_radio_value(
 
 @pytest.mark.parametrize("failure", ["io", "timeout"])
 async def test_read_that_fails_in_flight_can_recover(
-    radio: _Radio, caplog: pytest.LogCaptureFixture, failure: str,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     radio.radio_state.main.freq = 0  # Force the first request onto the live path.
@@ -157,8 +170,13 @@ async def test_read_that_fails_in_flight_can_recover(
     [(b"t\n", _PTT, False, True, b"1\n"), (b"v\n", _SLOT, "A", "B", b"VFOB\n")],
 )
 async def test_cache_only_read_waits_for_its_own_new_observation(
-    radio: _Radio, caplog: pytest.LogCaptureFixture, command: bytes, path: FieldPath,
-    before: object, after: object, reply: bytes,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+    command: bytes,
+    path: FieldPath,
+    before: object,
+    after: object,
+    reply: bytes,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     radio.observe(path, before)
@@ -174,7 +192,8 @@ async def test_cache_only_read_waits_for_its_own_new_observation(
 
 
 async def test_stale_link_uses_live_level_after_reconnect(
-    radio: _Radio, caplog: pytest.LogCaptureFixture,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     radio.liveness_stale_after_ms = 300
@@ -188,7 +207,9 @@ async def test_stale_link_uses_live_level_after_reconnect(
 
 
 async def test_clients_share_one_gap_budget(
-    radio: _Radio, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    radio: _Radio,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     monkeypatch.setattr(handler, "LINK_GAP_BUDGET_S", 0.3)
@@ -207,7 +228,8 @@ async def test_clients_share_one_gap_budget(
 
 
 async def test_ptt_commands_do_not_wait_behind_a_hold(
-    radio: _Radio, caplog: pytest.LogCaptureFixture,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     async with _serve(radio) as server, _client(server) as (reader, writer):
@@ -226,7 +248,9 @@ async def test_ptt_commands_do_not_wait_behind_a_hold(
 
 @pytest.mark.parametrize("disconnect", [False, True])
 async def test_held_set_runs_once_only_for_a_live_client(
-    radio: _Radio, caplog: pytest.LogCaptureFixture, disconnect: bool,
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+    disconnect: bool,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
     async with _serve(radio) as server:
@@ -264,7 +288,8 @@ async def test_set_with_a_lost_reply_is_not_replayed(radio: _Radio) -> None:
 
 @pytest.mark.parametrize("intentional_disconnect", [False, True])
 async def test_offline_radio_fails_without_holding(
-    radio: _Radio, intentional_disconnect: bool,
+    radio: _Radio,
+    intentional_disconnect: bool,
 ) -> None:
     radio.connected = False
     radio._intentional_disconnect = intentional_disconnect

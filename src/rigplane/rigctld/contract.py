@@ -535,7 +535,12 @@ _register(
 def can_hold_for_link(cmd: RigctldCommand) -> bool:
     definition = COMMAND_TABLE.get(cmd.long_cmd)
     return cmd.long_cmd in {
-        "set_freq", "set_mode", "set_vfo", "set_split_vfo", "set_split_freq", "set_split_mode"
+        "set_freq",
+        "set_mode",
+        "set_vfo",
+        "set_split_vfo",
+        "set_split_freq",
+        "set_split_mode",
     } or (
         not cmd.is_set
         and definition is not None

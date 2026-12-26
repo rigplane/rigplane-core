@@ -151,7 +151,8 @@ _LINK_GAP_RECHECK_S = 0.05
 
 @dataclass(slots=True)
 class _LinkGap:
-    after: float
+    after: float  # a held read needs an observation newer than this
+    heard: float  # the radio's last answer when the gap was seen
     deadline: float
     holding_since: float | None = None
     recovered: bool = False
@@ -1444,7 +1445,8 @@ class RigctldHandler:
             self._last_link_answer = None
             self._link_gap = None
         elif (
-            stamp is not None and (gap is None or stamp > gap.after)
+            stamp is not None
+            and (gap is None or stamp > gap.heard)
             and getattr(self._radio, "connected", None) is not False
             and getattr(self._radio, "radio_ready", None) is not False
         ):
@@ -1453,20 +1455,24 @@ class RigctldHandler:
             if gap is not None:
                 gap.recovered = True
         if (
-            not stopped and not healthy and self._link_gap is None
+            not stopped
+            and not healthy
+            and self._link_gap is None
             and (stamp is not None or self._last_link_answer is not None)
         ):
-            self._link_gap = _LinkGap(
-                now, (now if stamp is None else stamp) + LINK_GAP_BUDGET_S
-            )
+            last = now if stamp is None else stamp
+            self._link_gap = _LinkGap(now, last, last + LINK_GAP_BUDGET_S)
         if gap is not None and gap.holding_since is not None:
             if gap.recovered and now < gap.deadline:
                 logger.info(
-                    "rigctld link gap: radio answered after %.2f s", now - gap.holding_since
+                    "rigctld link gap: radio answered after %.2f s",
+                    now - gap.holding_since,
                 )
                 gap.holding_since = None
             elif stopped or now >= gap.deadline:
-                logger.info("rigctld link gap: gave up after %.2f s", now - gap.holding_since)
+                logger.info(
+                    "rigctld link gap: gave up after %.2f s", now - gap.holding_since
+                )
                 gap.holding_since = None
         return self._link_gap
 
@@ -1491,7 +1497,9 @@ class RigctldHandler:
             if abort.done() or time.monotonic() >= gap.deadline:
                 return refusal
         if (
-            gap is None or abort.done() or time.monotonic() >= gap.deadline
+            gap is None
+            or abort.done()
+            or time.monotonic() >= gap.deadline
             or refusal is None
         ):
             try:
@@ -1506,7 +1514,8 @@ class RigctldHandler:
             # An in-flight write may already have reached the radio.
             # Only a refusal before dispatch can safely defer a write.
             if (
-                not holdable or cmd.is_set
+                not holdable
+                or cmd.is_set
                 or response.error not in (HamlibError.ETIMEOUT, HamlibError.EIO)
             ):
                 return response
@@ -1534,7 +1543,9 @@ class RigctldHandler:
             async with deadline:
                 while not abort.done() and time.monotonic() < gap.deadline:
                     current = self._cat_link_gap()
-                    if current is not gap and (current is not None or not gap.recovered):
+                    if current is not gap and (
+                        current is not None or not gap.recovered
+                    ):
                         break
                     if gap.recovered and current is None:
                         try:
@@ -1546,7 +1557,9 @@ class RigctldHandler:
                         if cmd.is_set or result.ok:
                             return result
                         if result.error not in (
-                            HamlibError.EIO, HamlibError.ETIMEOUT, HamlibError.ENAVAIL
+                            HamlibError.EIO,
+                            HamlibError.ETIMEOUT,
+                            HamlibError.ENAVAIL,
                         ):
                             break
                     await asyncio.sleep(_LINK_GAP_RECHECK_S)
@@ -2091,7 +2104,9 @@ class RigctldHandler:
             # The CI-V frequency getter can succeed with a cached value.
             if isinstance(self._radio, CivCommandCapable):
                 return _err(HamlibError.ETIMEOUT)
-            return RigctldResponse(values=[str(await self._radio.get_freq(receiver=receiver))])
+            return RigctldResponse(
+                values=[str(await self._radio.get_freq(receiver=receiver))]
+            )
 
         # Per-VFO routing for VFOB on dual-RX: read SUB receiver state directly.
         # StateStore projections are canonical when present; RadioState remains
@@ -2863,7 +2878,8 @@ class RigctldHandler:
             projection = self._project_with_freshness((path,), reason="rigctld.get_vfo")
             active = projection.value(path)
             if active is None or (
-                _LINK_GAP_READ_AFTER.get() is not None and active.value not in {"MAIN", "SUB"}
+                _LINK_GAP_READ_AFTER.get() is not None
+                and active.value not in {"MAIN", "SUB"}
             ):
                 return None
             return "VFOB" if str(active.value).upper() == "SUB" else "VFOA"
@@ -2871,7 +2887,8 @@ class RigctldHandler:
         projection = self._project_with_freshness((path,), reason="rigctld.get_vfo")
         active_slot = projection.value(path)
         if active_slot is None or (
-            _LINK_GAP_READ_AFTER.get() is not None and active_slot.value not in {"A", "B"}
+            _LINK_GAP_READ_AFTER.get() is not None
+            and active_slot.value not in {"A", "B"}
         ):
             return None
         return "VFOB" if str(active_slot.value).upper() == "B" else "VFOA"
@@ -2934,7 +2951,11 @@ class RigctldHandler:
         """
         if vfo_arg is None or vfo_arg == "currVFO":
             info = self._profile_vfo_info()
-            if _LINK_GAP_READ_AFTER.get() is not None and info is not None and info[0] >= 2:
+            if (
+                _LINK_GAP_READ_AFTER.get() is not None
+                and info is not None
+                and info[0] >= 2
+            ):
                 active = self._project_active_vfo_name()
                 if active is None:
                     raise RigplaneTimeoutError("Waiting for active receiver readback")
