@@ -445,13 +445,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         transport = control_transport_of(self)
         absolute = _absolute_vfo_frequency_readback(self._profile, transport)
         if absolute or self._profile.vfo_registers_unlabeled(transport):
-            # MOR-6727: a link whose profile says the radio's own panel
-            # changes never reach Core keeps the resolved selection like
-            # an absolute link does — the link cannot re-read it.
-            retain = absolute or self._profile.front_panel_vfo_change_unreported(
-                transport
-            )
-            await self._set_absolute_slot_frequency(freq_hz, remember_slot=retain)
+            # MOR-5606: on a link whose profile says the radio's own panel
+            # changes never reach Core a remembered selector stops meaning
+            # "the selected VFO" when A/B is changed on the radio, which we
+            # cannot see — so the write routing stays probe-first and
+            # nothing is remembered here.
+            await self._set_absolute_slot_frequency(freq_hz, remember_slot=absolute)
             return
         civ = self._commands.set_freq(
             freq_hz, to_addr=self._radio_addr, receiver=RECEIVER_MAIN
@@ -574,17 +573,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         use 0x03 to find which register holds the selected frequency. If both
         match, probe selector 00 and restore it if the selected readout stays put.
 
-        MOR-6727: a link whose profile says the radio's own panel changes
-        never reach Core remembers the same way (``remember_slot``): the
-        link cannot re-read the selection, so the verified write is the
-        only evidence. The slot's own frequency is published only for an
-        absolute link — on an unreported link the slot leaves are
-        undeclared (MOR-4565) and stay unobserved; only the selection is
-        kept.
+        MOR-5606: on a link whose profile says the radio's own panel changes
+        never reach Core (``front_panel_vfo_change_unreported``) a selector
+        is not an operator slot — a panel change re-points it behind our
+        back — so the write routing stays probe-first and nothing is
+        remembered here, even though the verified write resolved a slot.
         """
         transport = control_transport_of(self)
         absolute = _absolute_vfo_frequency_readback(self._profile, transport)
-        unreported = self._profile.front_panel_vfo_change_unreported(transport)
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
         async with self._absolute_frequency_lock:
@@ -612,18 +608,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     frame=verified_ack,
                     written_hz=freq_hz,
                 )
-            elif (
-                unreported
-                and self._civ_epoch == civ_epoch
-                and not self._vfo_selection_epoch_moved(epoch)
-            ):
-                # MOR-6727: routing only. The probe resolved the selector
-                # that addresses the selected register under the CURRENT
-                # selection — but on this link a selector is not an
-                # operator slot (a panel change re-points it), so the
-                # display letter stays the select's and is never
-                # overwritten here.
-                self._absolute_vfo_slot = slot
 
     async def _route_and_write_absolute_slot(
         self,

@@ -640,11 +640,8 @@ def _observation_max_age(
     ):
         unreported = getattr(profile, "front_panel_vfo_change_unreported", None)
         if callable(unreported):
-            try:
-                if unreported(transport) is True:
-                    return None
-            except Exception:
-                pass
+            if unreported(transport) is True:
+                return None
 
     acquisition = getattr(profile, "state_acquisition", None)
     if acquisition is not None:

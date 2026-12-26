@@ -356,6 +356,62 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("follows_select", [False, True], ids=["fixed", "session-relative"])
+async def test_lan_write_after_a_panel_change_hits_the_now_selected_vfo(
+    monkeypatch: pytest.MonkeyPatch, follows_select: bool
+) -> None:
+    """MOR-6727 review (MOR-5606 restored): the LAN write routing stays probe-first.
+
+    Select A in the app, tune once, then change the radio's selection behind
+    the app's back (no LAN frame reports a panel A/B press). The next write
+    must land on the now-selected VFO only — a remembered selector would
+    steer it to the NOT selected VFO (and only then fail the read-back).
+    The served letter stays the select's: it is the display memory, never
+    the write routing.
+    """
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (7_138_000, 14_200_000)
+    fake._selectors_follow_selection = follows_select
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        web,
+        _radio,
+        _fake,
+        entries,
+        executed,
+        _poller,
+    ):
+        host, port = _addr(web)
+        await _run(web, entries, executed, "set_vfo", {"vfo": "A"})
+        assert (None, b"\x00") in _frames(fake, 0x07)
+        _assert_kept_selection(await _http_state(host, port), "A")
+
+        first = 7_280_000
+        await _run(web, entries, executed, "set_freq", {"freq": first, "receiver": 0})
+        state = await _wait_served(host, port, ("main", "freqHz"), first)
+        _assert_kept_selection(state, "A")
+        assert fake._slot_hz == (first, 14_200_000)
+
+        # The panel A/B press the link never reports.
+        fake._selected = 1
+        fake.frequency_hz = 14_200_000
+
+        second = 14_234_000
+        await _run(web, entries, executed, "set_freq", {"freq": second, "receiver": 0})
+        state = await _wait_served(host, port, ("main", "freqHz"), second)
+        # Only the now-selected VFO moved; the kept letter still names the
+        # app's own select.
+        assert fake._slot_hz == (first, second)
+        _assert_kept_selection(state, "A")
+        writes = [
+            bytes(frame.data)
+            for frame in fake.commands
+            if frame.command == 0x25 and len(frame.data) == 6
+        ]
+        expected_selector = 0 if follows_select else 1
+        assert writes[-1] == bytes([expected_selector]) + bcd_encode(second)
+
+
+@pytest.mark.asyncio
 async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
