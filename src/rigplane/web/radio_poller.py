@@ -35,7 +35,7 @@ import asyncio
 import dataclasses
 import logging
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from ..exceptions import CommandError
@@ -126,7 +126,10 @@ from ..runtime._state_queries import (
     tx_target_max_age,
     wire_parts_for_query,
 )
-from ..runtime.frequency_readback import FrequencyWriteDroppedError
+from ..runtime.frequency_readback import (
+    FrequencyWriteSupersededError,
+    putback_hold_listener,
+)
 from ..runtime.managed_tx_ingress import bind_managed_tx
 from ..runtime.selected_read_fallback import SelectedReadFallback
 from ..types import AudioCodec
@@ -653,6 +656,8 @@ class RadioPoller:
         self._mod_input_data_modes: tuple[int, int] | None = None
         self._deferred_tx_lane = DeferredTxCommandLane()
         self._deferred_tx_entry: CommandQueueEntry | None = None
+        # Frequency writes the queue loop owns until they finish (MOR-6728).
+        self._frequency_writes: set[asyncio.Task[None]] = set()
 
     def _vfo_readback(self) -> str:
         """Effective VFO readback for this connection (MOR-5463).
@@ -867,14 +872,69 @@ class RadioPoller:
             raise CommandError("queued command has no dispatch payload")
         # MOR-1884: the interlock seat lives at the head of ``_execute`` now,
         # so queued commands and uncommanded internal emits share one seat.
-        return await self._execute(
-            entry.command,
-            command_id=entry.command_id,
-            source=entry.source or "websocket",
-            session_id=entry.session_id,
-            command_service=entry.command_service,
-            validate_currency=validate_currency,
+        try:
+            return await self._execute(
+                entry.command,
+                command_id=entry.command_id,
+                source=entry.source or "websocket",
+                session_id=entry.session_id,
+                command_service=entry.command_service,
+                validate_currency=validate_currency,
+            )
+        except FrequencyWriteSupersededError as exc:
+            # MOR-6728: not a failure, and nothing was written or published.
+            logger.info("radio-poller: %s", exc)
+            if entry.command_service is not None and entry.command_id is not None:
+                entry.command_service.supersede_command(
+                    entry.command_id,
+                    source=entry.source,
+                    session_id=entry.session_id,
+                )
+            return None
+
+    async def _run_without_waiting_out_a_hold(
+        self,
+        entry: CommandQueueEntry,
+        execute: Callable[[CommandQueueEntry], Awaitable[Observation | None]],
+    ) -> None:
+        """Run one queued command; leave a held frequency write behind.
+
+        A put-back write can wait for over a second (MOR-6728). The commands
+        queued after it, a PTT release above all, must not wait with it.
+        """
+        settle_s = self._profile.vfo_putback_settle_for_transport(
+            control_transport_of(self._radio)
         )
+        if not isinstance(settle_s, float) or not isinstance(
+            entry.command, (SetFreq, SetVfoFreq, SetBand)
+        ):
+            await execute_command_queue_entry(entry, execute)
+            return
+
+        held = asyncio.Event()
+        token = putback_hold_listener.set(held.set)
+        try:
+            write = asyncio.create_task(execute_command_queue_entry(entry, execute))
+        finally:
+            putback_hold_listener.reset(token)
+
+        def retire(done: asyncio.Task[None]) -> None:
+            self._frequency_writes.discard(done)
+            if done.cancelled() or done.exception() is None or not held.is_set():
+                return
+            logger.warning(
+                "radio-poller: held frequency write failed", exc_info=done.exception()
+            )
+
+        self._frequency_writes.add(write)
+        write.add_done_callback(retire)
+        watch = asyncio.create_task(held.wait())
+        try:
+            await asyncio.wait((write, watch), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            watch.cancel()
+        if write.done():
+            write.result()
 
     def _relative_vfo_retention_policy(self) -> tuple[float, float]:
         """Derive a finite tuple window from this provider's expected cadence."""
@@ -1017,6 +1077,8 @@ class RadioPoller:
                 self._connection_generation_capture
             )
             self._connection_generation_bound = False
+        for write in self._frequency_writes:
+            write.cancel()
         if self._task is not None:
             self._task.cancel()
             self._task = None
@@ -1853,7 +1915,9 @@ class RadioPoller:
                         )
                         continue
                     try:
-                        await execute_command_queue_entry(entry, execute_entry)
+                        await self._run_without_waiting_out_a_hold(
+                            entry, execute_entry
+                        )
                         _backoff = 0.0
                     except (TimeoutError, RigplaneTimeoutError):
                         logger.warning(
@@ -2232,37 +2296,13 @@ class RadioPoller:
                     ):
                         raise CommandError("VFO target changed during readback")
 
-                try:
-                    observed_freq = await radio.write_relative_vfo_frequency(
-                        cmd.freq,
-                        selected=selected,
-                        before_set=after_ack,
-                        after_ack=after_ack,
-                        after_readback=after_readback,
-                    )
-                except FrequencyWriteDroppedError as exc:
-                    # MOR-6728: the write never reached the wire (a newer
-                    # write owns the VFO, or a put-back due while our own
-                    # transmission is keyed). Nothing is published or
-                    # cached as current: the entry completes with no
-                    # observation, and the store keeps the radio's truth.
-                    logger.info(
-                        "radio-poller: dropped direct VFO frequency write "
-                        "(%s): %s",
-                        exc.reason,
-                        exc,
-                    )
-                    return None
-                if observed_freq is None:
-                    # The backend reports the drop as a None readback
-                    # rather than by raising: same outcome, made explicit
-                    # here so no dropped value is ever published.
-                    logger.info(
-                        "radio-poller: dropped direct VFO frequency write "
-                        "(backend-reported): %d Hz not sent",
-                        cmd.freq,
-                    )
-                    return None
+                observed_freq = await radio.write_relative_vfo_frequency(
+                    cmd.freq,
+                    selected=selected,
+                    before_set=after_ack,
+                    after_ack=after_ack,
+                    after_readback=after_readback,
+                )
                 # Only actual transaction readback carries the command correlation.
                 path = (FieldPath.active if selected else FieldPath.unselected)(
                     "0", "freq_mode", "freq_hz"
@@ -2290,23 +2330,10 @@ class RadioPoller:
                 # address directly is written only while it is selected and
                 # refused otherwise; the selection is never switched to
                 # reach it (MOR-3591).
-                try:
-                    if rx != 0:
-                        await radio.set_freq(freq, receiver=rx)
-                    else:
-                        await radio.set_freq(freq)
-                except FrequencyWriteDroppedError as exc:
-                    # MOR-6728: the write never reached the wire (a newer
-                    # write owns the VFO, or a put-back due while our own
-                    # transmission is keyed). The legacy mirror and the
-                    # event below name the REQUEST — skipping both, so no
-                    # dropped value is ever published as current.
-                    logger.info(
-                        "radio-poller: dropped set_freq (%s): %s",
-                        exc.reason,
-                        exc,
-                    )
-                    return None
+                if rx != 0:
+                    await radio.set_freq(freq, receiver=rx)
+                else:
+                    await radio.set_freq(freq)
                 # Compatibility mirror until web state delivery reads StateStore.
                 if self._radio_state:
                     target = (
@@ -2714,24 +2741,7 @@ class RadioPoller:
                             mode_name,
                             filter_num,
                         )
-                        try:
-                            await radio.set_freq(freq, **to_rx)
-                        except FrequencyWriteDroppedError as exc:
-                            # MOR-6728: the recall tune never reached the
-                            # wire (superseded, or a put-back due while
-                            # our own transmission is keyed). Abandon the
-                            # recall — including its mode, observations,
-                            # mirror and events — and do NOT fall through
-                            # to the fallback below: it would clobber the
-                            # newer tune (or tune over our own TX) with a
-                            # band default.
-                            logger.info(
-                                "radio-poller: dropped BSR recall tune "
-                                "(%s): %s",
-                                exc.reason,
-                                exc,
-                            )
-                            return None
+                        await radio.set_freq(freq, **to_rx)
                         await asyncio.sleep(self._gap)
                         await radio.set_mode(mode_name, filter_num, **to_rx)
                         self._apply_bsr_readback_observations(
@@ -2758,6 +2768,8 @@ class RadioPoller:
                                 "mode_changed", {"mode": mode_name, "receiver": rx}
                             )
                         bsr_ok = True
+                except FrequencyWriteSupersededError:
+                    raise  # MOR-6728: the band default must not replace it.
                 except Exception:
                     logger.debug("BSR recall failed", exc_info=True)
 
@@ -2788,19 +2800,7 @@ class RadioPoller:
                                 band,
                                 default_freq,
                             )
-                        try:
-                            await radio.set_freq(default_freq, **to_rx)
-                        except FrequencyWriteDroppedError as exc:
-                            # MOR-6728: the fallback tune never reached
-                            # the wire — abandon the fallback the same
-                            # way (no mode, no claim).
-                            logger.info(
-                                "radio-poller: dropped BSR fallback tune "
-                                "(%s): %s",
-                                exc.reason,
-                                exc,
-                            )
-                            return None
+                        await radio.set_freq(default_freq, **to_rx)
                         if default_mode is not None:
                             await radio.set_mode(default_mode, **to_rx)
                     else:

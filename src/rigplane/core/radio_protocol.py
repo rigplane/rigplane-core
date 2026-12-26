@@ -2059,14 +2059,8 @@ class RelativeVfoFrequencyWritable(Protocol):
         before_set: Callable[[], None] | None = None,
         after_ack: Callable[[], None] | None = None,
         after_readback: Callable[[], None] | None = None,
-    ) -> int | None:
-        """Return observed Hz, or None when the write was dropped.
-
-        Synchronous hooks may raise to reject stale targets. A ``None``
-        return means nothing reached the wire (a newer write superseded
-        this one, or a put-back due while our own transmission is keyed):
-        callers must not publish or cache anything then.
-        """
+    ) -> int:
+        """Return observed Hz; synchronous hooks may raise to reject stale targets."""
         ...
 
 

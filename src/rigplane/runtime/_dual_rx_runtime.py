@@ -39,6 +39,7 @@ from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.tx_observation import ObservedPtt, project_observed_ptt
 from rigplane.commands import (
     parse_selected_freq_response as _parse_selected_freq_response,
 )
@@ -65,7 +66,7 @@ from rigplane.runtime.callable_support import (
 from rigplane.runtime.frequency_readback import (
     FrequencyPutbackGuard,
     FrequencyReadback,
-    FrequencyWriteDroppedError,
+    FrequencyWriteSupersededError,
 )
 
 # CI-V command byte for VFO select / equal / swap (0x07).
@@ -202,12 +203,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     _last_vfo: str | None
     _receiver_select_inflight: int
     _selection_known_since: float | None
-    # Put-back guard, initialised by CoreRadio.__init__ (MOR-6728).
-    _freq_putback_guard: FrequencyPutbackGuard
-    # Whether this radio object keyed a transmission it has not released
-    # yet (MOR-6728): set synchronously by set_ptt/actuate, so a put-back
-    # write is dropped before it can hold the lane a PTT release needs.
-    _own_tx_active: bool
+    # Initialised by CoreRadio.__init__ (MOR-6728).
+    _freq_putback: FrequencyPutbackGuard
     # CI-V liveness, owned by CoreRadio and declared by the Radio protocol:
     # cleared on every generation advance, stamped on every valid
     # radio-originated frame (see ``_never_answered_since_connect``).
@@ -402,9 +399,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._last_vfo = None
         self._selection_known_since = None
         self._absolute_vfo_slot = None
-        # MOR-6728: the frequency history belongs to the old generation —
-        # a write held across it is stale and drops itself on wakeup.
-        self._freq_putback_guard.reset()
 
     def _sub_direct_route(self, receiver: int, *command_names: str) -> bool:
         """Whether profile data address SUB directly via the 0x25/0x26 selector.
@@ -451,84 +445,54 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 return self._state_cache.freq  # type: ignore[no-any-return]
             raise
 
-    def _putback_delay_s(self) -> float | None:
-        """This link's put-back settle time, if it waits at all (MOR-6728).
+    async def _wait_out_putback(self, freq_hz: int) -> None:
+        """Hold a selected-VFO write the radio would drop (MOR-6728).
 
-        Profile data per transport
-        (``[vfo].putback_settle_seconds_by_transport``); ``None`` — every
-        profile and link without the fact — keeps today's behaviour
-        exactly: no tracking, no waiting.
+        Only links whose profile declares a settle time wait. While the radio
+        is observed transmitting nothing waits.
+
+        Raises:
+            FrequencyWriteSupersededError: a newer frequency or a VFO select
+                overtook the write while it waited.
         """
-        return self._profile.vfo_putback_settle_for_transport(
+        settle_s = self._profile.vfo_putback_settle_for_transport(
             control_transport_of(self)
         )
-
-    def _observed_store_freq_hz(self, path: FieldPath) -> int | None:
-        """Best-effort current frequency from the state store (MOR-6728).
-
-        The previous value of a first write after connect comes from what
-        is already observed, never only from our own earlier writes — but
-        the store may not have the leaf (yet), so a missing or
-        non-integer value simply means "unknown", never an error.
-        """
-        try:
-            value = self._state_store.snapshot().field(path).value
-        except KeyError:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int):
-            return None
-        return value
-
-    def _putback_observed_hz(self) -> int | None:
-        """The selected frequency as observed, the put-back baseline (MOR-6728).
-
-        The remembered selected slot's leaf when the slot is known (it is
-        what the radio was observed on), else the selected readout leaf —
-        best effort either way, ``None`` when neither is known yet.
-        """
-        slot_hint = self._absolute_vfo_slot
-        if slot_hint in ("A", "B"):
-            path = FieldPath.vfo_slot("0", slot_hint, "freq_mode", "freq_hz")
-        else:
-            path = FieldPath.active("0", "freq_mode", "freq_hz")
-        return self._observed_store_freq_hz(path)
-
-    async def _hold_putback_or_raise(self, key: str, freq_hz: int) -> None:
-        """Wait out a put-back hold, or raise the explicit drop (MOR-6728).
-
-        A write that would have to wait out a put-back while our own
-        transmission is keyed is dropped instead of held: the hold would
-        park this lane (and a PTT release queued behind it) for up to the
-        settle time, and a release must never wait. A write superseded
-        while held is dropped too — latest wins. Either way nothing
-        reaches the wire and history changes nothing.
-        """
-        delay_s = self._putback_delay_s()
-        if delay_s is None:
+        if settle_s is None:
             return
-        guard = self._freq_putback_guard
-        if key == "rx1":
-            observed_hz = self._observed_store_freq_hz(
-                FieldPath.unselected("0", "freq_mode", "freq_hz")
+        if project_observed_ptt(self._state_store.snapshot()) is ObservedPtt.ON:
+            settle_s = 0.0
+        selection_epoch = self._vfo_selection_epoch
+        if not await self._freq_putback.wait_before_write(freq_hz, settle_s=settle_s):
+            return
+        if self._vfo_selection_epoch_moved(selection_epoch):
+            raise FrequencyWriteSupersededError(
+                f"frequency {freq_hz} Hz not sent: the VFO selection changed"
             )
-        else:
-            observed_hz = self._putback_observed_hz()
-        if self._own_tx_active and guard.would_hold(
-            key, freq_hz, observed_hz=observed_hz
-        ):
-            raise FrequencyWriteDroppedError(
-                "transmitting",
-                f"frequency {freq_hz} Hz dropped while transmitting: "
-                "a put-back wait would park the PTT release behind it",
-            )
-        if not await guard.hold_for_putback(
-            key, freq_hz, delay_s=delay_s, observed_hz=observed_hz
-        ):
-            raise FrequencyWriteDroppedError(
-                "superseded",
-                f"frequency {freq_hz} Hz superseded while held: "
-                "a newer write owns this receiver now",
-            )
+
+    def _note_frequency_write(
+        self, freq_hz: int, selected_hz: int | None = None
+    ) -> None:
+        """Record a selected-VFO write as it goes to the wire (MOR-6728).
+
+        ``selected_hz`` is a fresh wire reading of the VFO; without one the
+        observed state stands in.
+        """
+        settle_s = self._profile.vfo_putback_settle_for_transport(
+            control_transport_of(self)
+        )
+        if settle_s is None:
+            return
+        if selected_hz is None:
+            path = FieldPath.active("0", "freq_mode", "freq_hz")
+            try:
+                value = self._state_store.snapshot().field(path).value
+            except KeyError:
+                value = None
+            selected_hz = value if isinstance(value, int) else None
+        self._freq_putback.note_write(
+            freq_hz, observed_hz=selected_hz, settle_s=settle_s
+        )
 
     async def _set_frequency_main(
         self, freq_hz: int, *, update_cache: bool = True
@@ -537,11 +501,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         if _absolute_vfo_frequency_readback(self._profile, control_transport_of(self)):
             await self._set_absolute_slot_frequency(freq_hz)
             return
-        # One history per receiver for the selected VFO (MOR-6728): the
-        # hold runs before the wire holding nothing, and only the write
-        # that actually goes out changes history (see note_sent below).
-        await self._hold_putback_or_raise("rx0", freq_hz)
-        self._freq_putback_guard.note_sent("rx0", freq_hz)
+        await self._wait_out_putback(freq_hz)
+        self._note_frequency_write(freq_hz)
         civ = self._commands.set_freq(
             freq_hz, to_addr=self._radio_addr, receiver=RECEIVER_MAIN
         )
@@ -653,27 +614,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         hold it, writing A and reading the selected frequency back tells (A is
         restored if it was not the selected one).
         """
+        await self._wait_out_putback(freq_hz)
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
-        # MOR-6728: one history per receiver for the selected VFO. The
-        # hold always runs BEFORE the frequency lock holding nothing a
-        # newer frequency or any other command needs — a newer frequency
-        # replaces the held one at once instead of queueing behind it,
-        # and the generation captured here is re-checked after the lock:
-        # a newer write that arrived during the locked route drops this
-        # one instead of letting it reach the wire stale.
-        await self._hold_putback_or_raise("rx0", freq_hz)
-        putback_generation = self._freq_putback_guard.current_generation("rx0")
         async with self._absolute_frequency_lock:
-            if (
-                self._freq_putback_guard.current_generation("rx0")
-                != putback_generation
-            ):
-                raise FrequencyWriteDroppedError(
-                    "superseded",
-                    f"frequency {freq_hz} Hz superseded before the lock: "
-                    "a newer write owns this receiver now",
-                )
             try:
                 written = await self._route_and_write_absolute_slot(
                     freq_hz,
@@ -715,14 +659,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 )
 
         slot = self._absolute_vfo_slot
+        selected: int | None = None
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
             slot_b = await self._read_absolute_slot_frequency("B")
-            # MOR-6728: the selected frequency as observed is the
-            # baseline a first write after connect judges its put-back
-            # against — one history per receiver, never keyed by slot.
-            self._freq_putback_guard.note_observed("rx0", selected)
             if selected not in (slot_a, slot_b):
                 raise CommandError(
                     f"the selected frequency {selected} Hz is neither VFO A "
@@ -736,6 +677,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             else:
                 require_selection()
                 try:
+                    self._note_frequency_write(freq_hz, selected)
                     probe_ack = await self._write_absolute_slot_frequency("A", freq_hz)
                     probed = await FrequencyReadback.settle(
                         freq_hz, self._read_selected_frequency
@@ -755,10 +697,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await self._restore_absolute_slot_frequency("A", slot_a)
                 slot = "B"
         require_selection()
-        # MOR-6728: the put-back hold already ran before the frequency
-        # lock (holding nothing); only the write that actually goes out
-        # changes history — stamped here, right before the send.
-        self._freq_putback_guard.note_sent("rx0", freq_hz)
+        self._note_frequency_write(freq_hz, selected)
         ack = await self._write_absolute_slot_frequency(slot, freq_hz)
 
         def mismatch(observed: int) -> CommandError:
@@ -980,23 +919,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         before_set: Callable[[], None] | None = None,
         after_ack: Callable[[], None] | None = None,
         after_readback: Callable[[], None] | None = None,
-    ) -> int | None:
+    ) -> int:
         """Write a profile-declared relative frequency and return its readback Hz.
 
         SET currency reuses the synchronous before_set validator at dispatch.
         Other hooks run after a positive ACK and after readback I/O.
-
-        Returns the observed Hz once the radio has taken the write, or
-        ``None`` when the write was dropped before the wire (superseded
-        while held, or a put-back due while our own transmission is
-        keyed): callers must not publish or cache anything then — a newer
-        write owns the VFO, or the tune simply did not happen.
         """
         role = "selected" if selected else "unselected"
-        # One history per receiver for the addressed VFO (MOR-6728) —
-        # never the role string of another path: "rx0" rides the
-        # selected VFO on every path, "rx1" the unselected one.
-        key = "rx0" if selected else "rx1"
         cmd_map = self._profile.command_map
         if cmd_map is None or not _relative_vfo_routing_available(
             self._profile,
@@ -1014,11 +943,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         opcode, sub, prefix = decode_wire_tuple(cmd_map.get(f"set_{role}_freq"))
         if before_set is not None:
             before_set()
-        # MOR-6728: hold a put-back until the radio is past dropping it —
-        # before the wire, holding nothing another command needs. Only
-        # the write that actually goes out changes history (note_sent).
-        await self._hold_putback_or_raise(key, freq_hz)
-        self._freq_putback_guard.note_sent(key, freq_hz)
+        if selected:
+            await self._wait_out_putback(freq_hz)
+            self._note_frequency_write(freq_hz)
         try:
             response = await self.send_civ(
                 opcode,
@@ -1602,8 +1529,3 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if absolute:
                 self._publish_absolute_slot(None)
             await emit()
-            # MOR-6728: a select from the app re-homes the selected VFO —
-            # the put-back history tracked the old one, so forget it. (A
-            # select also releases in-flight holds: their generation no
-            # longer matches, so they drop instead of writing stale.)
-            self._freq_putback_guard.reset()

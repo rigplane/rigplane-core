@@ -784,10 +784,6 @@ class TciAdapterHandler:
             return
         if not isinstance(self._radio, RelativeVfoFrequencyWritable):
             raise _TciWriteError("no relative-VFO surface")
-        # MOR-6728: a dropped write (FrequencyWriteDroppedError, a
-        # CommandError) is NOT swallowed here: it rides the CommandError
-        # arm below into _TciWriteError, and _write_vfo answers that with
-        # the radio's CURRENT VFO reading — never the dropped value.
         try:
             await self._radio.write_relative_vfo_frequency(
                 int(intent.params["freq_hz"]),

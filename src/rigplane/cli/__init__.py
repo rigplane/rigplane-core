@@ -149,9 +149,6 @@ from rigplane.core.radio_protocol import (  # noqa: E402
 from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource  # noqa: E402
 from rigplane.core.types import Mode, get_audio_capabilities  # noqa: E402
 from rigplane.profiles import resolve_radio_profile  # noqa: E402
-from rigplane.runtime.frequency_readback import (  # noqa: E402
-    FrequencyWriteDroppedError,
-)
 from rigplane.runtime.managed_tx_authority import (  # noqa: E402
     ATTEMPT_TIMEOUT_S,
     RETRY_DELAY_S,
@@ -3940,14 +3937,7 @@ async def _cmd_audio_loopback(radio: Radio, args: argparse.Namespace) -> int:
 async def _cmd_freq(radio: Radio, args: argparse.Namespace) -> int:
     if args.value is not None:
         freq_hz = _parse_frequency(args.value)
-        try:
-            await radio.set_freq(freq_hz)
-        except FrequencyWriteDroppedError as exc:
-            # MOR-6728: the tune never reached the wire (a newer write
-            # owns the VFO, or a put-back due while our own transmission
-            # is keyed) — say so instead of claiming it.
-            print(f"Dropped ({exc.reason}): {freq_hz:,} Hz not sent")
-            return 0
+        await radio.set_freq(freq_hz)
         print(f"Set: {freq_hz:,} Hz ({freq_hz / 1e6:.6f} MHz)")
     else:
         freq = await radio.get_freq()

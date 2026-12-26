@@ -616,18 +616,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # generation selected and the radio acknowledged (None: unknown).
         self._absolute_vfo_slot: str | None = None
         self._absolute_frequency_lock = asyncio.Lock()
-        # MOR-6728: the shared put-back guard for every CI-V frequency
-        # write path (absolute slot, plain 0x05, relative 0x25). Fresh per
-        # radio object; cleared with the selection on a new CI-V
-        # generation (see ``_forget_selection``).
-        self._freq_putback_guard = FrequencyPutbackGuard()
-        # MOR-6728: whether THIS object keyed a transmission it has not
-        # released yet. Set synchronously by the key/release writers
-        # below (set_ptt and the managed-TX actuate), so a put-back
-        # write that would have to hold the lane is dropped instead —
-        # a PTT release queued behind it must never wait. Cleared on a
-        # new CI-V generation, whose RF truth is unknown until observed.
-        self._own_tx_active: bool = False
+        self._freq_putback = FrequencyPutbackGuard()  # MOR-6728
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         # MOR-5861: recognises a panel change that ends our memory claim.
@@ -2714,15 +2703,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             receiver, "set_unselected_freq", "get_unselected_freq"
         ):
             observed = await self.write_relative_vfo_frequency(freq_hz, selected=False)
-            if observed is None:
-                # MOR-6728: a backend-reported drop (nothing reached the
-                # wire) — the CoreRadio path raises instead; either way
-                # nothing is cached as current here.
-                logger.info(
-                    "set_freq: SUB write of %d Hz dropped before the wire",
-                    freq_hz,
-                )
-                return
             # The verified readback is the radio's state, not the request.
             self._radio_state.receiver("SUB").freq = observed
             if observed != freq_hz:
@@ -4371,15 +4351,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     and owner_stop_epoch == self._owner_stop_epoch
                 ),
             )
-            # MOR-6728: only after the write went out — a failed key must
-            # not mark us transmitting.
-            self._own_tx_active = True
         else:
             self._raw_ptt_release_epoch += 1
             await self._send_civ_raw(
                 civ, priority=Priority.IMMEDIATE, wait_response=False
             )
-            self._own_tx_active = False
         logger.debug("set_ptt(%s) sent (fire-and-forget)", on)
 
     _PTT_READBACK_SETTLE_S: float = 0.2
@@ -4458,14 +4434,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             acknowledged = None if reply is None else parse_ack_nak(reply)
             if acknowledged is None:
-                # MOR-6728: the key went out (no positive NAK) — mark it.
-                self._own_tx_active = True
                 return ActuationResult.ACCEPTED
-            if acknowledged:
-                # MOR-6728: the key went out — mark it.
-                self._own_tx_active = True
-                return ActuationResult.ACCEPTED
-            return ActuationResult.REJECTED
+            return (
+                ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
+            )
         if operation is not ActuationOperation.FORCE_RECEIVE:
             await self._send_civ_raw(
                 civ,
@@ -4502,16 +4474,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
-            # MOR-6728: the de-key frame went out; the readback only
-            # failed to confirm it. Treat as released for put-back
-            # purposes — a retry will re-key if the rig is still on air.
-            self._own_tx_active = False
             return ActuationResult.UNCERTAIN
-        if acknowledged:
-            # MOR-6728: the de-key went out — mark it.
-            self._own_tx_active = False
-            return ActuationResult.ACCEPTED
-        return ActuationResult.REJECTED
+        return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 
     async def read_transmit_state(
         self,
