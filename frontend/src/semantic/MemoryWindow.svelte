@@ -287,13 +287,20 @@
   async function undoLocalEdit(): Promise<void> {
     const undo = localUndo;
     if (undo === null || undo.answer.revision === null || undo.answer.keptRevision === null) return;
-    localUndo = null;
     const answer = await sendLocal({
       group: 0, channel: undo.channel, expected: undo.answer.revision,
       action: 'restore', revision: undo.answer.keptRevision,
     });
-    writeNotice = changeMessage(answer)
-      ?? t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+    if (answer.outcome !== 'done') {
+      // The offer stays: the notice says why, and another try or a fresh
+      // edit can still take the channel back (like the delete undo below).
+      writeNotice = changeMessage(answer);
+      return;
+    }
+    localUndo = null;
+    writeNotice = t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+    // The Undo button unmounts with the offer — keep the keyboard with the window.
+    rootEl?.focus();
   }
 
   function localSlot(channel: number): string {
@@ -398,6 +405,8 @@
       return;
     }
     lastDeleted = null;
+    // The Undo button unmounts with the offer — keep the keyboard with the window.
+    rootEl?.focus();
   }
 
   /** Enter in the name field confirms; an invalid confirm is simply refused. */
@@ -1492,7 +1501,7 @@
   {/if}
 
   <footer class="mw-footer">
-    {#if lastDeleted}
+    {#if place === 'local' && lastDeleted}
       <!-- MOR-6204: delete has no confirmation window — one click here takes
            it back. A newer delete replaces the offered undo. -->
       <span class="mw-undo" role="status" data-testid="mw-undo">
@@ -1502,7 +1511,7 @@
         </UiButton>
       </span>
     {/if}
-    {#if localUndo}
+    {#if place === 'local' && localUndo}
       <span class="mw-undo" role="status" data-testid="mw-edited">
         {t('core.memory.edit.done', { slot: localSlot(localUndo.channel) })}
         <UiButton testid="mw-undo-edit" onclick={() => void undoLocalEdit()}>
