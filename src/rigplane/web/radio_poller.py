@@ -2780,13 +2780,12 @@ class RadioPoller:
                                 )
                                 return None
                             await legacy_set_vfo(slot)
-                        if self._vfo_readback() != "unlabeled":
-                            if self._radio_state is not None:
-                                self._radio_state.receiver(active_name).active_slot = slot
-                            if self._on_state_event:
-                                self._on_state_event(
-                                    "vfo_changed", {"vfo": slot, "receiver": receiver}
-                                )
+                        if self._radio_state is not None:
+                            self._radio_state.receiver(active_name).active_slot = slot
+                        if self._on_state_event:
+                            self._on_state_event(
+                                "vfo_changed", {"vfo": slot, "receiver": receiver}
+                            )
                     return None
 
                 if vfo_upper in ("SUB", "1") or (

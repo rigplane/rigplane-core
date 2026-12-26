@@ -330,6 +330,42 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
             assert fake._slot_hz == (7_280_000, 14_200_000 if slot == "A" else target)
 
 
+@pytest.mark.asyncio
+async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4565 fix: the session VFO follows an acknowledged select on LAN.
+
+    The unlabeled link upgrades ``set_vfo_slot`` to the confirmed path, so
+    after the ACK ``get_vfo_slot()`` answers ``"B"`` (the regression left
+    it at ``"A"``). The store still carries no slot letter and no A/B
+    frequency: nothing on this link builds those from the legacy field.
+    """
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        assert control_transport_of(radio) is RadioTransport.LAN
+        assert await radio.get_vfo_slot() == "A"
+        await radio.set_vfo_slot("B")
+        assert (None, b"\x01") in _frames(fake, 0x07)
+        assert await radio.get_vfo_slot() == "B"
+        _assert_no_vfo_identity(await _http_state(host, port))
+        snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        for path in (
+            FieldPath.active_slot("0"),
+            _SLOT_A,
+            _SLOT_B,
+        ):
+            with pytest.raises(KeyError):
+                snapshot.field(path)
+
+
 # ── The G7250 over USB serial: unchanged ──────────────────────────────
 
 

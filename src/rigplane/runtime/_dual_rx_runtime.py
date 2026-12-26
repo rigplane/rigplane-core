@@ -1465,8 +1465,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 if (receiver == 1 and self.receiver_count > 1)
                 else self._radio_state.main
             )
-            if not unlabeled:
-                rx_state.active_slot = norm_slot
+            rx_state.active_slot = norm_slot
             if civ_epoch == self._civ_epoch:
                 self._note_vfo_slot_selected(response)
             if absolute:
