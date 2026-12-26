@@ -125,6 +125,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
     setOperatorNotifier: vi.fn(),
     setControllerBinding: vi.fn(),
     destroy: vi.fn(),
+    onChange: vi.fn(() => () => {}),
   },
 }));
 
