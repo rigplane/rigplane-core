@@ -35,7 +35,7 @@ from rigplane.runtime.managed_tx_effect_lane import (
     ReleaseLinkReopenable,
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
-from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.runtime.managed_tx_state import ActuationResult, ManagedTxIntentKind
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
@@ -160,6 +160,7 @@ class ManagedTxComposition:
         retire_provider: _ProviderHook = _no_provider_hook,
         tx_readback_supported: bool | None = None,
         previous_exit_clean: bool = False,
+        release_unverified_startup_tx: bool = False,
     ) -> None:
         if not isinstance(actuator, ManagedTxActuator):
             raise TypeError("production managed TX requires a normalized actuator")
@@ -202,6 +203,9 @@ class ManagedTxComposition:
         #: Answered once per process: a later one is not ours (MOR-6200). A
         #: previous process that ended cleanly left none.
         self.startup_settled = previous_exit_clean
+        self._release_unverified_startup_tx = release_unverified_startup_tx
+        #: A disconnect or drain settled an unresolved startup release.
+        self.shutdown_settled_startup = False
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
@@ -349,16 +353,21 @@ class ManagedTxComposition:
                 return
             await self._release_transport_locked(identity)
 
-    async def _release_transport_locked(self, identity: object) -> None:
+    async def _release_transport_locked(self, identity: object) -> bool:
         if self._live_transport_identity is not identity:
-            return
+            return False
+        confirmed = False
         if self._active_provider is not None:
             submission = await self._submit_automatic_release()
-            await submission.wait_settlement()
+            settlement = await submission.wait_settlement()
+            confirmed = (
+                settlement is not None and settlement.result is ActuationResult.ACCEPTED
+            )
         self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
         self._poison_active()
         await self._join_transition_locked()
+        return confirmed
 
     async def _submit_automatic_release(self) -> ManagedTxSubmission:
         """Release our own transmission; any one until the start is settled."""
@@ -387,7 +396,11 @@ class ManagedTxComposition:
             async with self._transition_lock:
                 shutdown = self._shutdown_task
                 if shutdown is None:
-                    await self._release_transport_locked(identity)
+                    if (
+                        await self._release_transport_locked(identity)
+                        and not self.startup_settled
+                    ):
+                        self.shutdown_settled_startup = True
                     return
             await asyncio.shield(shutdown)
 
@@ -558,8 +571,8 @@ class ManagedTxComposition:
         operator's, one of ours is already owed. PTT is read through the
         backend's normal read path
         (:class:`~rigplane.core.radio_protocol.TransmitStateReadable`);
-        only a reading that positively says transmitting with a verified
-        readback (the protocol's freshness proof — a bare value is not)
+        a reading that positively says transmitting with a verified readback,
+        or a positive reading backed by a recorded unclean rigctld exit,
         while this process owes no release (the state a SIGKILLed Core
         leaves behind on a USB-serial rig with no link watchdog)
         records exactly one release debt:
@@ -573,9 +586,9 @@ class ManagedTxComposition:
         :meth:`_log_startup_release` as "may still be transmitting";
         nothing here reports the rig as receiving. A PTT read that
         fails or is unreadable does nothing (no blind writes) and logs
-        at INFO; an unverified "transmitting" reading also leaves the
-        rig untouched and logs at WARNING. Never raises: this is part
-        of the connect path.
+        at INFO. An unverified "transmitting" reading without the exit
+        evidence leaves the rig untouched and logs at WARNING. Never
+        raises: this is part of the connect path.
         """
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
@@ -624,10 +637,9 @@ class ManagedTxComposition:
                     reading.failure or "no value",
                 )
             return None
-        if reading.failure is not None or not reading.verified_readback:
-            # The read contract: a returned value does not by itself prove
-            # a fresh physical-radio read, so an unverified "transmitting"
-            # is not the positive answer rule 4 requires.
+        if reading.failure is not None or (
+            not reading.verified_readback and not self._release_unverified_startup_tx
+        ):
             logger.warning(
                 "managed_tx.startup_unkey: backend=%s model=%s PTT "
                 "reading at connect says transmitting without a "
@@ -814,6 +826,8 @@ class ManagedTxComposition:
                 )
             finally:
                 link.cancel()
+            if result is ShutdownResult.DRAINED and not self.startup_settled:
+                self.shutdown_settled_startup = True
             terminal = self._active_provider
             self._active_provider = None
             self._live_transport_identity = None

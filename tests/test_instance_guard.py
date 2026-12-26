@@ -14,6 +14,7 @@ import queue
 import subprocess
 import sys
 import threading
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -26,9 +27,11 @@ from rigplane.backends.config import (
 from rigplane.cli._instance_guard import (
     ResidentAlreadyRunningError,
     ResidentLock,
+    _exchange_hint,
     _read_holder_pid,
     acquire_resident_lock,
     guards_backend,
+    open_rigctld_exit_record,
     radio_lock_identity,
 )
 
@@ -296,3 +299,51 @@ def test_a_clean_exit_belongs_to_its_own_radio(tmp_path: Path) -> None:
     assert one.previous_exit_clean and not two.previous_exit_clean
     one.close()
     two.close()
+
+
+def test_failed_pid_write_does_not_leave_a_clean_exit_hint() -> None:
+    class FailingWrite(BytesIO):
+        def write(self, _data: bytes, /) -> int:
+            raise OSError("hint write failed")
+
+    with FailingWrite(b"\0") as handle:
+        assert _exchange_hint(handle, "123") is None
+        assert handle.getvalue() == b""
+
+
+def test_rigctld_exit_record_is_optional_and_endpoint_scoped(
+    tmp_path: Path,
+) -> None:
+    endpoint = RigctldBackendConfig(host="Example.test", port=4532)
+    same_endpoint = RigctldBackendConfig(host="example.test", port=4532)
+    other_endpoint = RigctldBackendConfig(host="example.test", port=4533)
+
+    first = open_rigctld_exit_record(endpoint, cache_dir=tmp_path)
+    assert first is not None
+    with first:
+        assert not first.previous_exit_clean and not first.previous_exit_unclean
+        assert open_rigctld_exit_record(same_endpoint, cache_dir=tmp_path) is None
+        other = open_rigctld_exit_record(other_endpoint, cache_dir=tmp_path)
+        assert other is not None
+        with other:
+            assert not other.previous_exit_unclean
+
+    second = open_rigctld_exit_record(same_endpoint, cache_dir=tmp_path)
+    assert second is not None
+    with second:
+        assert second.previous_exit_unclean
+        second.mark_clean_exit()
+
+    third = open_rigctld_exit_record(endpoint, cache_dir=tmp_path)
+    assert third is not None
+    with third:
+        assert third.previous_exit_clean and not third.previous_exit_unclean
+
+
+def test_rigctld_unavailable_exit_record_warns_without_refusing_start(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "locks").touch()
+    endpoint = RigctldBackendConfig(host="example.test")
+    assert open_rigctld_exit_record(endpoint, cache_dir=tmp_path) is None
+    assert "rigctld exit record unavailable" in caplog.text
