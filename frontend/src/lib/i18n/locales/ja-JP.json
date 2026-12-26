@@ -137,7 +137,7 @@
   "core.settings.workspace.themeLabel": "テーマ",
   "core.settings.workspace.themeHint": "インターフェース全体の配色です。",
   "core.settings.workspace.resetButton": "デフォルトに戻す",
-  "core.settings.workspace.resetHint": "レイアウト、デザイン言語、テーマ、ゾーンをデフォルトに戻します。設定を開いている間は、これらの項目の以前の値に戻すことができます。",
+  "core.settings.workspace.resetHint": "レイアウト、デザイン言語、テーマ、ゾーンをデフォルトに戻します。設定を開いている間は、これらの項目の以前の値に戻すことができます。より新しいRigPlaneで保存された設定は上書きされます。",
   "core.settings.workspace.undoButton": "リセットを元に戻す",
   "core.settings.workspace.dismissButton": "閉じる",
   "core.settings.workspace.overrideButton": "デフォルトに戻す (取り消し可)",

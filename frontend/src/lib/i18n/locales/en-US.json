@@ -108,7 +108,7 @@
   "core.settings.workspace.themeLabel": "Theme",
   "core.settings.workspace.themeHint": "The colours of the whole interface.",
   "core.settings.workspace.resetButton": "Reset to defaults",
-  "core.settings.workspace.resetHint": "Restores layout, design language, theme and zones to defaults. Undo brings back the previous values of these fields while Settings stays open.",
+  "core.settings.workspace.resetHint": "Restores layout, design language, theme and zones to defaults. Undo brings back the previous values of these fields while Settings stays open. If a newer RigPlane saved these settings, this overwrites them.",
   "core.settings.workspace.undoButton": "Undo reset",
   "core.settings.workspace.dismissButton": "Dismiss",
   "core.settings.workspace.overrideButton": "Reset to defaults (recoverable)",

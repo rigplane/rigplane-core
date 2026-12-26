@@ -108,7 +108,7 @@
   "core.settings.workspace.themeLabel": "Тема",
   "core.settings.workspace.themeHint": "Цвета всего интерфейса.",
   "core.settings.workspace.resetButton": "Сбросить к значениям по умолчанию",
-  "core.settings.workspace.resetHint": "Возвращает раскладку, язык оформления, тему и зоны к значениям по умолчанию. Отмена возвращает прежние значения этих полей, пока настройки открыты.",
+  "core.settings.workspace.resetHint": "Возвращает раскладку, язык оформления, тему и зоны к значениям по умолчанию. Отмена возвращает прежние значения этих полей, пока настройки открыты. Настройки, сохранённые более новой версией RigPlane, будут перезаписаны.",
   "core.settings.workspace.undoButton": "Отменить сброс",
   "core.settings.workspace.dismissButton": "Скрыть",
   "core.settings.workspace.overrideButton": "Сбросить к значениям по умолчанию (с возможностью отмены)",
