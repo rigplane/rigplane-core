@@ -16,6 +16,7 @@ from ...exceptions import TimeoutError as RadioTimeoutError
 from ...core.capabilities import CAP_FILTER_WIDTH_READBACK
 from ...core.command_dispatch import ManagedWriteAdmission, execute_command_intent
 from ...core.command_service import FrequencyRefusal
+from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import (
     PhysicalWriteReadbackResult,
     PhysicalWriteReadbackStatus,
@@ -150,7 +151,7 @@ class _ReadbackCorrelation:
     value: Any
     command_service: "CommandService"
     provider_generation: int | None
-    dispatched_at_monotonic: float
+    readback_after_monotonic: float
     expires_at_monotonic: float
 
 
@@ -190,6 +191,8 @@ class RigctldClientObservationPoller:
         self._slow_interval = slow_interval
         self._tasks: list[asyncio.Task[None]] = []
         self._stop_requested = False
+        self._draining_commands = False
+        self._slow_readback_commands: set[type] = set()
         self._pending_readback_entries: list[_ReadbackCorrelation] = []
         self._frequency_check: _FrequencyCheck | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
@@ -229,6 +232,7 @@ class RigctldClientObservationPoller:
 
         def retire_and_advance() -> int:
             self._finish_readbacks(self._pending_readback_entries, "provider_lost")
+            self._slow_readback_commands.clear()
             self._frequency_check = None
             return advance()
 
@@ -258,6 +262,9 @@ class RigctldClientObservationPoller:
             loop.create_task(self._run_loop(self._poll_medium, self._medium_interval)),
             loop.create_task(self._run_loop(self._poll_slow, self._slow_interval)),
         ]
+        queue = self._command_queue
+        if queue is not None:
+            self._tasks.append(loop.create_task(self._run_commands(queue)))
 
     async def stop(self) -> None:
         self._stop_requested = True
@@ -272,7 +279,25 @@ class RigctldClientObservationPoller:
             )
             self._connection_generation_bound = False
         self._finish_readbacks(self._pending_readback_entries, "cancelled")
+        self._slow_readback_commands.clear()
         self._frequency_check = None
+
+    async def _run_commands(self, queue: CommandQueue) -> None:
+        while not self._stop_requested:
+            try:
+                await queue.wait()
+                if self._stop_requested:
+                    return
+                self._draining_commands = True
+                await self._drain_commands()
+            except Exception:
+                logger.exception("rigctld-client command consumer failed")
+            else:
+                continue
+            finally:
+                self._draining_commands = False
+            if not self._stop_requested:
+                await asyncio.sleep(self._medium_interval)
 
     async def _run_loop(
         self,
@@ -360,11 +385,35 @@ class RigctldClientObservationPoller:
 
         capture = self._capture_provider_generation
         provider_generation = None if capture is None else capture()
-        drained_entries = await self._drain_commands()
+        if not self._tasks:
+            # A manually driven cycle has no separate queue consumer.
+            await self._drain_commands()
+
+        frequency_check_at_read: _FrequencyCheck | None = None
+        echo_until: float | None = None
+
+        async def read_frequency() -> int:
+            nonlocal frequency_check_at_read, echo_until
+            value = await self._radio._query_frequency()  # noqa: SLF001
+            check = self._frequency_check
+            frequency_check_at_read = check
+            if self._provider_generation_is_current(provider_generation):
+                if (
+                    check is not None
+                    and value == check.requested
+                    and self._clock()
+                    < check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
+                ):
+                    echo_until = check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
+                else:
+                    # A queued write can run between this read and publication.
+                    self._radio.radio_state.main.freq = value
+            return value
+
         adapter = RigctldClientObservationAdapter(
             self._radio,
             clock=self._clock,
-            frequency_reader=self._radio._query_frequency,  # noqa: SLF001
+            frequency_reader=read_frequency,
         )
         observations: list["Observation"] = list(
             await adapter.read_freq_mode_controls()
@@ -380,31 +429,23 @@ class RigctldClientObservationPoller:
             frequency = next(
                 (item for item in observations if item.path.name == "freq_hz"), None
             )
-            check = self._frequency_check
-            if frequency is not None and frequency.value is not None:
-                if (
-                    check is not None
-                    and frequency.value == check.requested
-                    and frequency.timestamp_monotonic
-                    < check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
-                ):
-                    # Publish the cached target for display without treating
-                    # it as a radio-state update or command readback.
-                    observations.remove(frequency)
-                    early_echo = self._stamp_provider_generation(
-                        (frequency,), provider_generation
-                    )
-                    frequency = None
-                    # Use the next cycle of this loop to read after the echo
-                    # window, before the command's correlation expires.
-                    next_poll_at = check.written_at_monotonic + _FREQUENCY_ECHO_WINDOW_S
-                else:
-                    self._radio.radio_state.main.freq = frequency.value
+            if frequency is not None and echo_until is not None:
+                # A cached target is display evidence only. Read again after
+                # the echo window, before the command's correlation expires.
+                observations.remove(frequency)
+                early_echo = self._stamp_provider_generation(
+                    (frequency,), provider_generation
+                )
+                frequency = None
+                next_poll_at = echo_until
             readbacks = self._annotate_readback_observations(
                 self._stamp_provider_generation(observations, provider_generation)
             )
             self._callback((*early_echo, *readbacks))
-            if frequency is not None:
+            if (
+                frequency is not None
+                and frequency_check_at_read is self._frequency_check
+            ):
                 self._check_frequency_was_accepted(frequency)
         observations = []
 
@@ -469,11 +510,16 @@ class RigctldClientObservationPoller:
         active_vfo = await adapter.read_active_vfo()
         if active_vfo is not None:
             observations.append(active_vfo)
-        observations.extend(
-            await _read_drained_slow_control_readbacks(adapter, drained_entries)
-        )
+        while self._slow_readback_commands and self._provider_generation_is_current(
+            provider_generation
+        ):
+            slow_readbacks = self._slow_readback_commands
+            self._slow_readback_commands = set()
+            observations.extend(
+                await _read_drained_slow_control_readbacks(adapter, slow_readbacks)
+            )
         if not self._provider_generation_is_current(provider_generation):
-            self._finish_readbacks(self._pending_readback_entries, "provider_lost")
+            self._finish_retired_readbacks(provider_generation)
             return None
         self._callback(
             self._annotate_readback_observations(
@@ -484,11 +530,19 @@ class RigctldClientObservationPoller:
         # ordinary read, made when the link is up and nothing is owed --
         # never ahead of a queued command. MOR-6232 reads the preamp
         # values the same way, in the same gap.
-        queue = self._command_queue
-        if not (self._stop_requested or (queue is not None and queue.has_commands)):
+        if self._can_read_daemon_metadata():
             await self._radio._read_modes_once()  # noqa: SLF001
+        if self._can_read_daemon_metadata():
             await self._radio._read_preamp_lists_once()  # noqa: SLF001
         return next_poll_at
+
+    def _can_read_daemon_metadata(self) -> bool:
+        queue = self._command_queue
+        return not (
+            self._stop_requested
+            or self._draining_commands
+            or (queue is not None and queue.has_commands)
+        )
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -501,7 +555,7 @@ class RigctldClientObservationPoller:
         # rides the slow lane with the other operator controls.
         observations.extend(await adapter.read_power_level_observations())
         if not self._provider_generation_is_current(provider_generation):
-            self._finish_readbacks(self._pending_readback_entries, "provider_lost")
+            self._finish_retired_readbacks(provider_generation)
             return
         self._callback(
             self._annotate_readback_observations(
@@ -509,12 +563,10 @@ class RigctldClientObservationPoller:
             )
         )
 
-    async def _drain_commands(self) -> tuple["CommandQueueEntry", ...]:
-        """Process pending Web command queue entries before rigctld readback."""
+    async def _drain_commands(self) -> None:
+        """Process one ordered turn of the shared command queue."""
         if self._command_queue is None or not self._command_queue.has_commands:
-            return ()
-
-        successful: list["CommandQueueEntry"] = []
+            return
 
         def validate_currency(entry: "CommandQueueEntry") -> None:
             assert self._command_queue is not None
@@ -537,10 +589,11 @@ class RigctldClientObservationPoller:
         async def execute_entry(entry: "CommandQueueEntry") -> None:
             cmd = entry.command
             capture = self._capture_provider_generation
+            generation = None if capture is None else capture()
             correlation = _readback_correlation_for_entry(
                 entry,
                 dispatched_at=self._clock(),
-                provider_generation=None if capture is None else capture(),
+                provider_generation=generation,
             )
             try:
                 validate_currency(entry)
@@ -555,9 +608,18 @@ class RigctldClientObservationPoller:
                     self._finish_readbacks((correlation,), "rejected")
                 self._mark_queued_command_failed(entry, exc)
                 raise
-            successful.append(entry)
-            self._track_readback_entry(cmd, correlation)
-            self._track_frequency_write(entry)
+            if self._provider_generation_is_current(generation):
+                if correlation is not None:
+                    # An earlier read can finish while this write waits for
+                    # the wire. Only evidence after the write ACK can settle it.
+                    correlation = replace(
+                        correlation, readback_after_monotonic=self._clock()
+                    )
+                self._track_readback_entry(cmd, correlation)
+                self._track_frequency_write(entry)
+                self._slow_readback_commands.add(type(cmd))
+            elif correlation is not None:
+                self._finish_readbacks((correlation,), "provider_lost")
 
         for _ in range(self._command_queue.pending_count):
             entry = self._command_queue.take_entry()
@@ -578,7 +640,6 @@ class RigctldClientObservationPoller:
                     type(cmd).__name__,
                     exc_info=True,
                 )
-        return tuple(successful)
 
     def _track_frequency_write(self, entry: "CommandQueueEntry") -> None:
         """Remember an accepted ``F`` until a read shows what it did."""
@@ -664,6 +725,16 @@ class RigctldClientObservationPoller:
                 )
             )
 
+    def _finish_retired_readbacks(self, generation: int | None) -> None:
+        self._finish_readbacks(
+            [
+                entry
+                for entry in self._pending_readback_entries
+                if entry.provider_generation == generation
+            ],
+            "provider_lost",
+        )
+
     def _annotate_readback_observations(
         self,
         observations: Sequence[Observation],
@@ -697,7 +768,7 @@ class RigctldClientObservationPoller:
                     for item in observations
                     if _is_external_rigctld_readback(item.source)
                     and _correlation_is_live(entry, now, item.provider_generation)
-                    and entry.dispatched_at_monotonic
+                    and entry.readback_after_monotonic
                     < item.timestamp_monotonic
                     < entry.expires_at_monotonic
                     and _readback_paths_match(item.path, entry.path)
@@ -794,13 +865,12 @@ class RigctldClientObservationPoller:
 
 async def _read_drained_slow_control_readbacks(
     adapter: "RigctldClientObservationAdapter",
-    entries: Sequence["CommandQueueEntry"],
+    commands: set[type],
 ) -> tuple[Observation, ...]:
     from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPower, SetPreamp
 
-    commands = tuple(entry.command for entry in entries)
     reads = []
-    if any(isinstance(command, SetPower) for command in commands):
+    if any(issubclass(command, SetPower) for command in commands):
         # MOR-6177: the power set readback answers on the slow-lane path.
         reads.append(
             (
@@ -809,7 +879,7 @@ async def _read_drained_slow_control_readbacks(
                 adapter.read_power_level,
             )
         )
-    if any(isinstance(command, SetPreamp) for command in commands):
+    if any(issubclass(command, SetPreamp) for command in commands):
         reads.append(
             (
                 FieldPath.receiver("main", "operator_controls", "preamp"),
@@ -817,7 +887,7 @@ async def _read_drained_slow_control_readbacks(
                 adapter.read_preamp,
             )
         )
-    if any(isinstance(command, SetAttenuator) for command in commands):
+    if any(issubclass(command, SetAttenuator) for command in commands):
         reads.append(
             (
                 FieldPath.receiver("main", "operator_controls", "att"),
@@ -825,7 +895,7 @@ async def _read_drained_slow_control_readbacks(
                 adapter.read_attenuator,
             )
         )
-    if any(isinstance(command, SetNB) for command in commands):
+    if any(issubclass(command, SetNB) for command in commands):
         reads.append(
             (
                 FieldPath.receiver("main", "operator_toggles", "nb"),
@@ -833,7 +903,7 @@ async def _read_drained_slow_control_readbacks(
                 adapter.read_nb,
             )
         )
-    if any(isinstance(command, SetNR) for command in commands):
+    if any(issubclass(command, SetNR) for command in commands):
         reads.append(
             (
                 FieldPath.receiver("main", "operator_toggles", "nr"),
@@ -872,7 +942,7 @@ def _readback_correlation_for_entry(
         value=expectation.value,
         command_service=entry.command_service,
         provider_generation=provider_generation,
-        dispatched_at_monotonic=dispatched_at,
+        readback_after_monotonic=dispatched_at,
         expires_at_monotonic=expectation.expires_at_monotonic,
     )
 
@@ -910,7 +980,7 @@ def _entry_matches_observation(
     ) or not _correlation_is_live(entry, now, observation.provider_generation):
         return False
     return (
-        entry.dispatched_at_monotonic
+        entry.readback_after_monotonic
         < observation.timestamp_monotonic
         < entry.expires_at_monotonic
         and type(entry.value) is type(observation.value)
@@ -1702,10 +1772,10 @@ class RigctldClientRadio:
         on: bool,
         *,
         is_current: Callable[[], bool] | None = None,
-        urgent: bool = False,
     ) -> None:
+        tier = ExchangeTier.URGENT if on else ExchangeTier.FORCE_RELEASE
         await self._transport.command(
-            f"T {1 if on else 0}", is_current=is_current, urgent=urgent
+            f"T {1 if on else 0}", is_current=is_current, tier=tier
         )
 
     def abort_applicable(self, operation: AbortOperation) -> bool:
@@ -1727,7 +1797,7 @@ class RigctldClientRadio:
         is_current: Callable[[], bool],
     ) -> ActuationResult:
         if operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON):
-            await self._set_ptt(True, is_current=is_current, urgent=False)
+            await self._set_ptt(True, is_current=is_current)
             return ActuationResult.ACCEPTED
         if operation is not ActuationOperation.FORCE_RECEIVE:
             return ActuationResult.REJECTED
@@ -1761,7 +1831,7 @@ class RigctldClientRadio:
         # demotion (``_read_ptt``): the retry that follows the reconnect
         # sends ``T 0`` and settles on ``RPRT 0`` instead of asking the
         # same silent ``t`` and retiring socket after socket.
-        await self._set_ptt(False, is_current=is_current, urgent=True)
+        await self._set_ptt(False, is_current=is_current)
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:
