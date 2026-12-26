@@ -11,20 +11,12 @@ const refusal = golden.refusedMicGainFieldStatus.message;
 const refusedDocument = golden.micGainRefused as StateUpdateEnvelope;
 const recoveredDocument = golden.micGainRecovered as StateUpdateEnvelope;
 const layouts = [...CANONICAL_LAYOUT_MODES].filter(layout => layout !== 'auto' && layout !== 'sdr-test');
-// MOR-4829: only decks that mount the semantic TX composition render the
-// `tx-aux-micGain` row. The segmentline glass skins (peer-split,
-// unified-instrument, panadapter-first) and dual-sdr-face mount
-// `SemanticRadioSurfaces` with `readonlyDisplay` only — the whole interactive
-// composition lives in that component's `{:else}` branch — and `LcdLayout`
-// suppresses its own semantic slot while the glass mounts. Those skins have
-// no TX deck by design; their equivalent refusal surface is the shell-wide
-// StatusBar radio indicator, whose title aggregates every fieldStatus
-// message (`StatusBar.svelte`: the `radioTooltip` derivation).
-const rowLayouts = layouts.filter(layout =>
-  layout === 'lcd-cockpit' || layout === 'lcd-scope' || layout === 'standard');
-const glassLayouts = layouts.filter(layout =>
-  layout === 'peer-split' || layout === 'unified-instrument'
-  || layout === 'panadapter-first' || layout === 'dual-sdr-face');
+// The LCD skins share the semantic TX composition in their right column.
+// Dual SDR Face surfaces refusals through the StatusBar radio indicator.
+const rowLayouts = layouts.filter(layout => [
+  'lcd-cockpit', 'lcd-scope', 'standard', 'peer-split', 'unified-instrument', 'panadapter-first',
+].includes(layout));
+const glassLayouts = layouts.filter(layout => layout === 'dual-sdr-face');
 
 async function prepare(page: Page, layout: string) {
   let document = structuredClone(refusedDocument);
@@ -124,11 +116,8 @@ for (const layout of glassLayouts) {
     const replay = await prepare(page, layout);
     await page.goto('/');
     await expect(page.locator('.skin-select')).toHaveValue(layout);
-    // The admitted glass/face carries no TX deck, so no `tx-aux-micGain` row
-    // exists here; the refusal surfaces on the shell-wide radio indicator.
-    // (Before capabilities admit the glass, the lcd-cockpit fallback may
-    // briefly mount the row — the absence assertion below polls until the
-    // admitted skin has replaced it.)
+    // Wait for the read-only face before checking the shell-wide refusal.
+    await expect(page.getByTestId('dual-sdr-face')).toBeVisible();
     const radio = page.locator('.status-indicators .indicator').first();
     await expect(radio).toBeVisible();
     await expect(radio).toHaveAttribute('title', /refused to report mic gain/);
