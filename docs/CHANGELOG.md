@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.10rc2] - 2026-12-25
+
+### Fixed
+
+- LIVE sound comes back by itself after a USB radio is switched off and on, and pressing LIVE after a failed start asks for the sound again. (MOR-6690)
+
 ## [3.6.10rc1] - 2026-12-25
 
 ### Added
