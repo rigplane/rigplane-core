@@ -47,6 +47,9 @@ export interface ManagedTxDependencies {
   onAuthorityChanged?(handler: () => void): () => void;
   /** Monotonic revision of the last canonical snapshot the store applied. */
   snapshotRevision?(): number;
+  /** MOR-6705: documents applied from this page's own requests — never
+   * from server events. Absent in unit fakes, which keep today's behaviour. */
+  ownReadRevision?(): number;
   startAudio(): Promise<string | null>;
   stopLocalAudio(options?: { automatic?: boolean }): void;
   onAudioDied(handler: () => void): () => void;
@@ -123,17 +126,26 @@ export class ManagedTxController {
   async refresh(): Promise<void> {
     const onCycle = this.#onCycle;
     const revision = this.dependencies.snapshotRevision?.() ?? null;
+    // MOR-6705: an event document is not this page's readback — it can
+    // predate the key or stop and its trigger refetch supersedes the
+    // in-flight GET — so only a document applied from this refresh's own
+    // request may settle unconfirmed-stop debts or end an ON cycle below.
+    const ownRevision = this.dependencies.ownReadRevision?.() ?? null;
     // A read that started before this page's own press or stop must not
     // clear that press's unconfirmed-stop debt when it answers late: the
     // stop may still be unanswered while the finger is already off (MOR-5766).
     const generation = this.#generation;
     try { await this.dependencies.refresh(); } catch { this.dependencies.invalidate(); }
     this.#publish();
+    // Without the own-read revision (unit fakes) every applied document
+    // counts, exactly as before.
+    const ownReadAdvanced = ownRevision === null
+      || (this.dependencies.ownReadRevision?.() ?? ownRevision) > ownRevision;
     // A debt kept a moment longer is harmless; the next refresh clears it.
     // While this page's own key is still unanswered a receive confirms
     // nothing — the key may arrive after the read — so the debts stay
     // until the last key settles (MOR-5766).
-    if (generation === this.#generation && this.#keysInFlight === 0) {
+    if (generation === this.#generation && this.#keysInFlight === 0 && ownReadAdvanced) {
       if (this.#state.fresh && this.#state.intent !== 'latched') {
         this.#latchStopUnconfirmed = false;
         this.#latchStopGeneration = null;
@@ -146,6 +158,7 @@ export class ManagedTxController {
       onCycle !== null && 'cycle' in onCycle && onCycle === this.#onCycle
       && this.#flow !== 'idle'
       && (revision === null || (this.dependencies.snapshotRevision?.() ?? revision) > revision)
+      && ownReadAdvanced
     ) {
       const state = this.dependencies.snapshot();
       if (state.fresh && state.intent === null) {

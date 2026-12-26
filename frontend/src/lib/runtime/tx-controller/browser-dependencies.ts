@@ -1,7 +1,8 @@
 import { getTxAudioControl } from '$lib/runtime/adapters/tx-adapter';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitIsStale,
-  managedTransmitRemainingMs, managedTransmitSnapshot, receiveManagedTransmitSnapshot, refreshManagedTransmit,
+  managedTransmitOwnReadRevision, managedTransmitRemainingMs, managedTransmitSnapshot,
+  receiveManagedTransmitEvent, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
@@ -27,12 +28,6 @@ const terminalOutcome = (event: CommandDeliveryEvent): 'accepted' | 'rejected' |
   if (event.kind === 'response-error' || event.kind === 'error') return 'rejected';
   return null;
 };
-
-/** A document whose server truth is keyed or owed — the page's read and an event share this gate. */
-const saysTransmit = (
-  managed: Extract<ManagedTransmitDocument['managedTransmit'], { status: 'available' }>,
-  observedPtt: ManagedTransmitDocument['txObservation']['observedPtt'],
-): boolean => managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
 
 /** One browser transport owner: terminal WS PTT delivery plus canonical HTTP projection. */
 export function createManagedBrowserDependencies() {
@@ -146,7 +141,7 @@ export function createManagedBrowserDependencies() {
       if (document?.managedTransmit.status === 'available') {
         const managed = document.managedTransmit;
         const observedPtt = document.txObservation.observedPtt;
-        const owed = saysTransmit(managed, observedPtt);
+        const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
         // A radio without TX readback never observes 'off': there a fresh
         // receive with no release owed ends the key claim too, as the
         // projection itself reads such a document (see projectManagedTx).
@@ -191,6 +186,7 @@ export function createManagedBrowserDependencies() {
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
+    ownReadRevision: managedTransmitOwnReadRevision,
     sendPtt,
     submit: async (operation) => {
       if (operation === 'transmit_on') latchRefusal = undefined;
@@ -228,8 +224,10 @@ export function createManagedBrowserDependencies() {
         if ((message as { name?: unknown }).name !== 'managed_transmit_changed') return;
         if (getControlSession().state !== 'connected') return;
         // A queued event can predate this page's own key or stop, and a
-        // receive one only repeats what the refetch brings: apply a keyed
-        // document over a fresh picture, then refetch as before.
+        // command response overtakes it — so an event document is never
+        // this page's readback. A keyed document still lands at once over
+        // a fresh picture (the refetch only confirms it); a releasing one
+        // never lands from an event, it only refetches.
         const data = (message as { data?: unknown }).data;
         let eventDocument: ManagedTransmitDocument | undefined;
         if (data === undefined) {
@@ -243,9 +241,11 @@ export function createManagedBrowserDependencies() {
         }
         if (eventDocument !== undefined
           && eventDocument.managedTransmit.status === 'available'
-          && saysTransmit(eventDocument.managedTransmit, eventDocument.txObservation.observedPtt)
+          && (eventDocument.managedTransmit.intent.kind !== 'rx'
+            || (!eventDocument.managedTransmit.releaseRequired
+              && eventDocument.txObservation.observedPtt === 'on'))
           && !managedTransmitIsStale()) {
-          receiveManagedTransmitSnapshot(eventDocument);
+          receiveManagedTransmitEvent(eventDocument);
         }
         handler();
       })),

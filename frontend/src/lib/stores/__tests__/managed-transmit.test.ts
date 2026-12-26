@@ -213,4 +213,35 @@ describe('managed transmit store', () => {
     expect(store.managedTransmitAppliedRevision()).toBe(1);
     expect(store.managedTransmitSnapshot()?.sampledAt).toBe('2026-09-04T00:00:00Z');
   });
+
+  it('advances the own-read revision only on reads the page itself requested', async () => {
+    const store = await import('../managed-transmit.svelte');
+    expect(store.managedTransmitOwnReadRevision()).toBe(0);
+    store.receiveManagedTransmitSnapshot(document(180));
+    expect(store.managedTransmitOwnReadRevision()).toBe(1);
+
+    // An event document lands in the same store under the same sampledAt
+    // rule, but it is not this page's readback.
+    store.receiveManagedTransmitEvent(document(240, '2026-09-04T00:00:01Z'));
+    const snapshot = store.managedTransmitSnapshot();
+    expect(snapshot?.managedTransmit.status).toBe('available');
+    if (snapshot?.managedTransmit.status === 'available') {
+      expect(snapshot.managedTransmit.tot.configuredSeconds).toBe(240);
+    }
+    expect(store.managedTransmitAppliedRevision()).toBe(2);
+    expect(store.managedTransmitOwnReadRevision()).toBe(1);
+
+    // A stale event advances neither revision.
+    store.receiveManagedTransmitEvent(document(300, '2026-09-03T00:00:00Z'));
+    expect(store.managedTransmitAppliedRevision()).toBe(2);
+    expect(store.managedTransmitOwnReadRevision()).toBe(1);
+
+    // The page's own GET and setTot responses advance both revisions.
+    await store.refreshManagedTransmit({ snapshot: async () => document(300, '2026-09-04T00:00:02Z') });
+    expect(store.managedTransmitAppliedRevision()).toBe(3);
+    expect(store.managedTransmitOwnReadRevision()).toBe(2);
+    await store.setManagedTransmitTot(300, { setTot: async () => document(300, '2026-09-04T00:00:03Z') });
+    expect(store.managedTransmitAppliedRevision()).toBe(4);
+    expect(store.managedTransmitOwnReadRevision()).toBe(3);
+  });
 });

@@ -449,6 +449,40 @@ describe('managed TX presentation tick with the real browser ticker and store (M
       }
     });
 
+    // MOR-6705: a queued event can be older than this page's own key or
+    // stop, so a releasing document from an event must never move the page
+    // — only the refetch it triggers may. Both releasing shapes stay out:
+    // intent rx with the release still owed, with PTT observed off or on.
+    it.each<[string, { observedPtt: 'on' | 'off'; releaseRequired: boolean }]>([
+      ['release owed', { observedPtt: 'off', releaseRequired: true }],
+      ['release owed, PTT observed on', { observedPtt: 'on', releaseRequired: true }],
+    ])('a releasing event document (%s) over a keyed picture applies nothing while the refetch still runs', (_label, input) => {
+      const { controller, seen } = start();
+      receive({});
+      emitAuthority(validateManagedTransmitDocument(document(PTT_ON)));
+      expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      const shown = managedTransmitSnapshot();
+      const revision = managedTransmitAppliedRevision();
+      const published = controller.snapshot();
+      const seenCount = seen.length;
+      const calls = fetchMock.mock.calls.length;
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        // Built after the keyed document above: only the releasing rule keeps it out.
+        emitAuthority(validateManagedTransmitDocument(document(input)));
+
+        expect(managedTransmitSnapshot()).toBe(shown);
+        expect(managedTransmitAppliedRevision()).toBe(revision);
+        expect(controller.snapshot()).toBe(published);
+        expect(seen).toHaveLength(seenCount);
+        // Skipped silently, but the refetch still runs.
+        expect(warn).not.toHaveBeenCalled();
+        expect(fetchMock.mock.calls.length).toBe(calls + 1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it('a keyed event while the store is stale applies nothing', () => {
       const { controller } = start();
       const stateBefore = controller.snapshot();
