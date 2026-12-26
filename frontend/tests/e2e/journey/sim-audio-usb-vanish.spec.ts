@@ -2,6 +2,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { journeyPort } from './server-process';
+import { installPlaybackWitness, playbackAudibleBuffers } from '../remote/station';
 
 /**
  * MOR-6689: a radio whose USB goes away loses its sound device too.
@@ -16,17 +17,24 @@ import { journeyPort } from './server-process';
  * The page presses LIVE and hears frames; the USB vanishes for several
  * seconds; it returns. While the radio is away at least one audio_start
  * must be refused by the production path (the real backend's
- * not-connected start, through the audio bus), and after the return the
- * frames must arrive again with no user action — the MOR-6690 page fix.
- * Without that fix the page stayed silent for good, so the last poll is
- * what fails there. No fixed sleep is an assertion: every wait polls a
- * condition with a bounded timeout.
+ * not-connected start, through the audio bus), and after the return
+ * several fresh non-zero receive buffers must be scheduled on a running
+ * AudioContext with no user action — the MOR-6690 page fix. Counting
+ * binary frames alone would also pass on a suspended context or on
+ * silent PCM, so the return is proven by the playback witness from
+ * tests/e2e/remote/station.ts. Without that fix the page stayed silent
+ * for good, so the last poll is what fails there. No fixed sleep is an
+ * assertion: every wait polls a condition with a bounded timeout.
  */
 
 const SIM_AUDIO_PORT = journeyPort(18782);
 const SIM_AUDIO_URL = `http://127.0.0.1:${SIM_AUDIO_PORT}`;
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../..');
-const SEAM_FILE = path.join(REPO_ROOT, '.playwright-output', 'mor-6689-usb-seam');
+const SEAM_FILE = path.join(
+  REPO_ROOT,
+  '.playwright-output',
+  `mor-6689-usb-seam-${SIM_AUDIO_PORT}`,
+);
 
 interface WsAudioErrorRecord {
   message: string;
@@ -38,11 +46,9 @@ async function installAudioInterceptor(page: Page): Promise<void> {
     const win = window as Window & {
       __WS_AUDIO_STARTS__?: string[];
       __WS_AUDIO_ERRORS__?: WsAudioErrorRecord[];
-      __WS_AUDIO_BINARY__?: number;
     };
     win.__WS_AUDIO_STARTS__ = [];
     win.__WS_AUDIO_ERRORS__ = [];
-    win.__WS_AUDIO_BINARY__ = 0;
     const OriginalWebSocket = window.WebSocket;
 
     class InterceptedWebSocket extends OriginalWebSocket {
@@ -51,10 +57,7 @@ async function installAudioInterceptor(page: Page): Promise<void> {
         const socketPath = new URL(String(url), window.location.href).pathname;
         if (socketPath !== '/api/v1/audio') return;
         this.addEventListener('message', (event: MessageEvent) => {
-          if (typeof event.data !== 'string') {
-            win.__WS_AUDIO_BINARY__ = (win.__WS_AUDIO_BINARY__ ?? 0) + 1;
-            return;
-          }
+          if (typeof event.data !== 'string') return;
           try {
             const parsed = JSON.parse(event.data) as Record<string, unknown>;
             if (parsed.type === 'error') {
@@ -107,13 +110,6 @@ async function audioErrors(page: Page): Promise<WsAudioErrorRecord[]> {
   });
 }
 
-async function audioBinaryFrames(page: Page): Promise<number> {
-  return page.evaluate(() => {
-    const win = window as Window & { __WS_AUDIO_BINARY__?: number };
-    return win.__WS_AUDIO_BINARY__ ?? 0;
-  });
-}
-
 /** audio_start refusals: the production error frame on the audio socket. */
 async function audioStartRefusals(page: Page): Promise<WsAudioErrorRecord[]> {
   return (await audioErrors(page)).filter((frame) =>
@@ -128,6 +124,7 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
     await mkdir(path.dirname(SEAM_FILE), { recursive: true });
     await rm(SEAM_FILE, { force: true });
     await installAudioInterceptor(page);
+    await installPlaybackWitness(page);
 
     const monitor = page.getByTestId('rx-audio-monitor');
     const liveChoice = page.getByTestId('rx-audio-monitor-live');
@@ -143,17 +140,26 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'local');
       await expect(liveChoice).toBeVisible();
 
-      // Press LIVE: receive audio frames arrive on /api/v1/audio.
+      // Press LIVE: non-zero receive buffers reach a running AudioContext.
+      // The simulated sound device sends a non-silent tone (see
+      // rigplane_testkit/usb_audio.py), so an audible buffer also proves
+      // the device itself is not sending all-zero PCM.
       await liveChoice.click();
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
       await expect.poll(async () => (await audioStarts(page)).filter((d) => d === 'rx').length)
         .toBeGreaterThanOrEqual(1);
-      await expect.poll(() => audioBinaryFrames(page), { timeout: 30_000 }).toBeGreaterThan(0);
+      await expect
+        .poll(() => playbackAudibleBuffers(page), { timeout: 30_000 })
+        .toBeGreaterThan(0);
       expect(await audioStartRefusals(page)).toEqual([]);
 
       // Vanish the whole USB for several seconds: CAT port and sound device.
       const startsBeforeOutage = (await audioStarts(page)).length;
       await writeFile(SEAM_FILE, 'vanish');
+
+      // The outage is real before any refusal counts: the station must
+      // report the radio as not ready while the USB is gone.
+      await expect.poll(radioReady, { timeout: 30_000 }).toBe(false);
 
       // (a) At least one audio_start is refused while the radio is away.
       // The poll succeeding is also what holds the outage open for seconds:
@@ -170,14 +176,17 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       );
 
       // Reappear. No user action from here on.
-      const framesBeforeReturn = await audioBinaryFrames(page);
+      const audibleBeforeReturn = await playbackAudibleBuffers(page);
       await rm(SEAM_FILE, { force: true });
 
-      // (b) Audio frames arrive again on their own.
+      // (b) Sound is back on its own: several fresh non-zero receive
+      // buffers are scheduled on a running AudioContext. The simulated
+      // device sends a non-silent tone, so this also fails on all-zero
+      // PCM, on dropped buffers, and on a suspended context.
       await expect.poll(radioReady, { timeout: 60_000 }).toBe(true);
       await expect
-        .poll(() => audioBinaryFrames(page), { timeout: 60_000 })
-        .toBeGreaterThan(framesBeforeReturn);
+        .poll(() => playbackAudibleBuffers(page), { timeout: 60_000 })
+        .toBeGreaterThanOrEqual(audibleBeforeReturn + 5);
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
     } finally {
       await rm(SEAM_FILE, { force: true });

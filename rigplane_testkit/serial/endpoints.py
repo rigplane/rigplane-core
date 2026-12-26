@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from rigplane_testkit.serial.civ_serial import CivSerialFake
 
 _CHUNK = 4096  # read size for both pump directions
+_RESUME_MAX_ATTEMPTS = 100
+_RESUME_RETRY_DELAY_S = 0.05
 
 
 def pty_supported() -> bool:
@@ -120,19 +122,47 @@ class TcpEndpoint:
         await server.wait_closed()
 
     async def _resume_listener(self) -> None:
-        while (
+        last_error: OSError | None = None
+        for _attempt in range(_RESUME_MAX_ATTEMPTS):
+            if (
+                self._server is not None
+                or not self._usb_present
+                or not self._started
+                or self._stopping
+                or self._bound_port is None
+            ):
+                return
+            bound_port = self._bound_port
+            try:
+                server = await asyncio.start_server(
+                    self._handle_client, self._host, bound_port
+                )
+            except OSError as exc:
+                last_error = exc
+                await asyncio.sleep(
+                    _RESUME_RETRY_DELAY_S
+                )  # the old listener is still closing
+                continue
+            # A vanish (or a stop) can arrive while start_server is awaited:
+            # the listener it just bound must not survive that state.
+            if not self._usb_present or not self._started or self._stopping:
+                server.close()
+                await server.wait_closed()
+                return
+            self._server = server
+            return
+        if (
             self._server is None
             and self._usb_present
             and self._started
             and not self._stopping
             and self._bound_port is not None
         ):
-            try:
-                self._server = await asyncio.start_server(
-                    self._handle_client, self._host, self._bound_port
-                )
-            except OSError:
-                await asyncio.sleep(0.05)  # the old listener is still closing
+            raise RuntimeError(
+                f"TcpEndpoint could not resume listening on "
+                f"{self._host}:{self._bound_port} after "
+                f"{_RESUME_MAX_ATTEMPTS} attempts"
+            ) from last_error
 
     async def stop(self) -> None:
         """Close every client and the listener (idempotent)."""

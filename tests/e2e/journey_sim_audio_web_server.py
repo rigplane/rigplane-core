@@ -56,9 +56,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--static-dir", default=ROOT / "frontend" / "dist", type=Path)
     parser.add_argument(
         "--usb-seam-file",
-        default=ROOT / ".playwright-output" / "mor-6689-usb-seam",
+        default=None,
         type=Path,
-        help="while this file holds 'vanish', the radio's USB (CAT + sound) is gone",
+        help="while this file holds 'vanish', the radio's USB (CAT + sound) is gone; "
+        "the default names the file after --port, like the journey config and spec",
     )
     return parser.parse_args()
 
@@ -116,8 +117,11 @@ async def run() -> None:
                 discovery=False,
             ),
         )
+        seam_file = args.usb_seam_file or (
+            ROOT / ".playwright-output" / f"mor-6689-usb-seam-{args.port}"
+        )
         seam_task = asyncio.get_running_loop().create_task(
-            _usb_seam(fake, args.usb_seam_file)
+            _usb_seam(fake, seam_file)
         )
         try:
             await server.serve_forever(

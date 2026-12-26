@@ -17,7 +17,9 @@ const PORT = journeyPort(18766);
 const READ_ONLY_PORT = journeyPort(18767);
 const SIM_AUDIO_PORT = journeyPort(18782);
 // MOR-6689: the sim-audio server's USB seam file, shared with its spec.
-const SIM_AUDIO_SEAM = '.playwright-output/mor-6689-usb-seam';
+// The port keeps two runs from one checkout (different JOURNEY_PORT_OFFSET)
+// from vanishing each other's radio.
+const SIM_AUDIO_SEAM = `.playwright-output/mor-6689-usb-seam-${SIM_AUDIO_PORT}`;
 
 // MOR-4450: headless Chromium on macOS hosts has no GPU-backed WebGL2 (the Mac
 // mini returns a null context), while Linux CI falls back to SwiftShader on its

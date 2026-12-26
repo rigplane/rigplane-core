@@ -9,11 +9,10 @@ capture delivers non-silent PCM on its own, so no test injects frames.
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo
+from rigplane.testing.timing import await_until
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
 from rigplane_testkit.yaesu import FakeCatRadio
@@ -36,12 +35,11 @@ def _backend() -> SimulatedRadioUsbAudioBackend:
 
 
 async def _frames_until(stream_frames: list[bytes], count: int) -> None:
-    await asyncio.wait_for(_wait_for_frames(stream_frames, count), timeout=5.0)
-
-
-async def _wait_for_frames(frames: list[bytes], count: int) -> None:
-    while len(frames) < count:
-        await asyncio.sleep(0.005)
+    await await_until(
+        lambda: len(stream_frames) >= count,
+        timeout=5.0,
+        description=f"{count} simulated audio frame(s)",
+    )
 
 
 @pytest.mark.asyncio
@@ -64,20 +62,28 @@ async def test_vanish_unlists_device_and_kills_the_open_capture() -> None:
     stream = backend.open_rx(_DEVICE.id, sample_rate=48_000, channels=1, frame_ms=20)
     frames: list[bytes] = []
     await stream.start(frames.append)
-    await _frames_until(frames, 1)
+    try:
+        await _frames_until(frames, 1)
 
-    backend.usb_vanish()
+        backend.usb_vanish()
 
-    assert backend.list_devices() == []
-    with pytest.raises(ValueError, match="Unknown device id"):
-        backend.open_rx(_DEVICE.id, sample_rate=48_000, channels=1, frame_ms=20)
-    # The pulled card's capture still reads as running but never delivers
-    # again (the production silence path, not an error callback).
-    assert stream.running
-    delivered = len(frames)
-    await asyncio.sleep(0.15)
-    assert len(frames) == delivered
-    await stream.stop()
+        assert backend.list_devices() == []
+        with pytest.raises(ValueError, match="Unknown device id"):
+            backend.open_rx(_DEVICE.id, sample_rate=48_000, channels=1, frame_ms=20)
+        # The pulled card's capture still reads as running but never delivers
+        # again (the production silence path, not an error callback). The
+        # bounded wait is the negative check: an extra frame would end it.
+        assert stream.running
+        delivered = len(frames)
+        with pytest.raises(AssertionError, match="extra frame from the pulled card"):
+            await await_until(
+                lambda: len(frames) > delivered,
+                timeout=0.15,
+                description="extra frame from the pulled card",
+            )
+        assert len(frames) == delivered
+    finally:
+        await stream.stop()
 
     backend.usb_reappear()
 
@@ -99,14 +105,19 @@ async def test_serial_fake_vanish_drives_the_sound_device() -> None:
     backend.bind_usb_presence(fake)
 
     fake.usb_vanish(at=0.0)
-    await asyncio.sleep(0.05)
-    assert backend.list_devices() == []
-    assert backend.usb_present is False
+    assert await await_until(
+        lambda: backend.list_devices() == [] and backend.usb_present is False,
+        timeout=5.0,
+        description="the sound device to vanish with the serial fake",
+    )
 
     fake.usb_reappear(after=0.0)
-    await asyncio.sleep(0.05)
-    assert [device.id for device in backend.list_devices()] == [_DEVICE.id]
-    assert backend.usb_present is True
+    assert await await_until(
+        lambda: [device.id for device in backend.list_devices()] == [_DEVICE.id]
+        and backend.usb_present is True,
+        timeout=5.0,
+        description="the sound device to return with the serial fake",
+    )
 
 
 @pytest.mark.asyncio
