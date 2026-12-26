@@ -71,6 +71,7 @@ from ..runtime import _poller_types as tx_commands  # noqa: TID251
 from ..runtime import tx_interlock
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime.callable_support import split_tx_routes_unselected_selector
+from ..runtime.frequency_readback import FrequencyWriteDroppedError
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_ingress import bind_managed_tx, refuse_key_without_owner
 from ..runtime.managed_tx_submission import (
@@ -565,6 +566,18 @@ class _RigctldCommandExecutor:
             raise _RigctldCommandFailure(HamlibError.ERJCTED) from exc
         except ControllerError as exc:
             raise _RigctldCommandFailure(HamlibError.EACCESS) from exc
+        except FrequencyWriteDroppedError as exc:
+            # MOR-6728: the split tune never reached the wire (a newer
+            # write owns the VFO, or a put-back due while our own
+            # transmission is keyed). The newer write reports on its own;
+            # answering RPRT 0 keeps the hamlib contract — same deliberate
+            # exception as the pre-send policy drop.
+            logger.info(
+                "rigctld: dropped managed set_split_freq (%s): %s",
+                exc.reason,
+                exc,
+            )
+            return CommandExecutionResult()
         except CommandError as exc:
             raise _RigctldCommandFailure(HamlibError.ENAVAIL) from exc
         finally:
@@ -688,10 +701,25 @@ class _RigctldCommandExecutor:
             ticket.authority.validate(ticket)
         params = intent.params
         if intent.name == "set_freq":
-            await self.handler._radio.set_freq(
-                int(params["freq_hz"]),
-                receiver=int(params.get("receiver", 0)),
-            )
+            try:
+                await self.handler._radio.set_freq(
+                    int(params["freq_hz"]),
+                    receiver=int(params.get("receiver", 0)),
+                )
+            except FrequencyWriteDroppedError as exc:
+                # MOR-6728: the tune never reached the wire (a newer
+                # write owns the VFO, or a put-back due while our own
+                # transmission is keyed). The newer write reports on its
+                # own; answering RPRT 0 keeps the hamlib contract (any
+                # nonzero RPRT mid-sequence drives WSJT-X offline) —
+                # same deliberate exception as the pre-send policy drop.
+                logger.info(
+                    "rigctld: dropped %s (%s): %s",
+                    intent.name,
+                    exc.reason,
+                    exc,
+                )
+                return CommandExecutionResult()
         elif intent.name == "set_mode":
             receiver = int(params.get("receiver", 0))
             mode = str(params["mode"])
@@ -1146,12 +1174,16 @@ class RigctldHandler:
         """Run one material write and report only the outcome we actually have.
 
         This seat answers ``RPRT 0`` for a write the radio never saw in
-        exactly one case: the deliberate pre-send policy drop in
-        :meth:`_defer_write_gate` (known TX, MOR-1881's owner ruling). That
-        exception is bounded — it ends the moment the operator unkeys — and it
-        is taken *before* this method is entered, so nothing here can widen
-        it. Any write that gets this far was sent, and its terminal result is
-        reported truthfully (MOR-1882):
+        exactly two cases: the deliberate pre-send policy drop in
+        :meth:`_defer_write_gate` (known TX, MOR-1881's owner ruling), and a
+        MOR-6728 put-back drop the executor reports as success (a newer
+        write superseded this one while it was held, or a put-back due
+        while our own transmission is keyed — the hold would have parked
+        a PTT release behind it). That second exception is bounded too —
+        the newer write owns the VFO and reports on its own — and it is
+        taken *before* the service can mark a failure, so nothing here can
+        widen it. Any other write that gets this far was sent, and its
+        terminal result is reported truthfully (MOR-1882):
 
         * **Timeout** — ``ETIMEOUT``, with the ``timed_out`` terminal
           lifecycle :class:`CommandService` emits on the way past.
@@ -3584,6 +3616,18 @@ class RigctldHandler:
             await self._radio.write_relative_vfo_frequency(
                 freq_hz, selected=False, before_set=before_set
             )
+        except FrequencyWriteDroppedError as exc:
+            # MOR-6728: the split tune never reached the wire (a newer
+            # write owns the VFO, or a put-back due while our own
+            # transmission is keyed). The newer write reports on its own;
+            # answering RPRT 0 keeps the hamlib contract — same deliberate
+            # exception as the pre-send policy drop.
+            logger.info(
+                "rigctld: dropped set_split_freq (%s): %s",
+                exc.reason,
+                exc,
+            )
+            return CommandExecutionResult()
         except CommandRejectedError:
             raise
         except ControllerError as exc:

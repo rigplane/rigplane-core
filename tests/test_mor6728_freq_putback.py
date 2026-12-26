@@ -16,7 +16,9 @@ declares it, LAN only, 1.2 s); every other profile and link waits
 nowhere. While held, the write holds no lock and parks no queue entry:
 PTT release and every other command proceed, a newer frequency replaces
 the held one at once, and nothing is published as reached before the
-radio has taken it.
+radio has taken it. A write superseded while held, or a put-back due
+while our own transmission is keyed (its hold would park the release),
+is dropped instead — reported explicitly, never published as current.
 """
 
 from __future__ import annotations
@@ -37,8 +39,11 @@ from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import RigLoadError, discover_rigs, load_rig
 from rigplane.rigctld.contract import HamlibError, RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
-from rigplane.runtime._poller_types import CommandQueue, SetFreq
-from rigplane.runtime.frequency_readback import FrequencyPutbackGuard
+from rigplane.runtime._poller_types import CommandQueue, PttOff, SetFreq
+from rigplane.runtime.frequency_readback import (
+    FrequencyPutbackGuard,
+    FrequencyWriteDroppedError,
+)
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web.radio_poller import RadioPoller
@@ -195,6 +200,16 @@ def _set_freq_cmd(freq_hz: int) -> RigctldCommand:
         short_cmd="F",
         long_cmd="set_freq",
         args=(str(freq_hz),),
+        is_set=True,
+        vfo_arg=None,
+    )
+
+
+def _set_ptt_cmd(on: bool) -> RigctldCommand:
+    return RigctldCommand(
+        short_cmd="T",
+        long_cmd="set_ptt",
+        args=("1" if on else "0",),
         is_set=True,
         vfo_arg=None,
     )
@@ -362,17 +377,22 @@ class TestPutbackSettleLoader:
 
 # ── Guard unit tests ──────────────────────────────────────────────────
 
+# The guard has two phases: the hold judges (and waits) without changing
+# history, and note_sent records the departure stamped with send time. A
+# request-time stamp would judge the chain case against when a write was
+# ASKED, not when it went out (MOR-6728 item 1).
+
 
 @virtual_clock
 async def test_guard_holds_a_putback_until_the_deadline(
     clock: VirtualClock,
 ) -> None:
     guard = FrequencyPutbackGuard()
-    assert await guard.wait_before_write(
-        "v", 155, delay_s=1.2, observed_hz=100
-    )
+    assert await guard.hold_for_putback("v", 155, delay_s=1.2, observed_hz=100)
+    guard.note_sent("v", 155)
+    assert guard.would_hold("v", 100, observed_hz=None)
     held = asyncio.create_task(
-        guard.wait_before_write("v", 100, delay_s=1.2, observed_hz=None)
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
     )
     await clock.elapse(0)
     assert not held.done()
@@ -387,9 +407,10 @@ async def test_guard_one_way_tuning_never_waits(
 ) -> None:
     guard = FrequencyPutbackGuard()
     for hz in (100, 200, 300, 400):
-        assert await guard.wait_before_write(
+        assert await guard.hold_for_putback(
             "v", hz, delay_s=1.2, observed_hz=100 if hz == 100 else None
         )
+        guard.note_sent("v", hz)
     assert clock.now == pytest.approx(0.0)
 
 
@@ -398,12 +419,10 @@ async def test_guard_same_value_rewrite_never_waits(
     clock: VirtualClock,
 ) -> None:
     guard = FrequencyPutbackGuard()
-    assert await guard.wait_before_write(
-        "v", 100, delay_s=1.2, observed_hz=100
-    )
-    assert await guard.wait_before_write(
-        "v", 100, delay_s=1.2, observed_hz=None
-    )
+    assert await guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=100)
+    guard.note_sent("v", 100)
+    assert not guard.would_hold("v", 100, observed_hz=None)
+    assert await guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
     assert clock.now == pytest.approx(0.0)
 
 
@@ -412,14 +431,12 @@ async def test_guard_chain_case_puts_back_the_first_value(
     clock: VirtualClock,
 ) -> None:
     guard = FrequencyPutbackGuard()
-    assert await guard.wait_before_write(
-        "v", 200, delay_s=1.2, observed_hz=100
-    )
-    assert await guard.wait_before_write(
-        "v", 300, delay_s=1.2, observed_hz=None
-    )
+    assert await guard.hold_for_putback("v", 200, delay_s=1.2, observed_hz=100)
+    guard.note_sent("v", 200)
+    assert await guard.hold_for_putback("v", 300, delay_s=1.2, observed_hz=None)
+    guard.note_sent("v", 300)
     held = asyncio.create_task(
-        guard.wait_before_write("v", 100, delay_s=1.2, observed_hz=None)
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
     )
     await clock.elapse(0)
     assert not held.done()
@@ -432,17 +449,14 @@ async def test_guard_newer_frequency_replaces_the_held_one(
     clock: VirtualClock,
 ) -> None:
     guard = FrequencyPutbackGuard()
-    assert await guard.wait_before_write(
-        "v", 200, delay_s=1.2, observed_hz=100
-    )
+    assert await guard.hold_for_putback("v", 200, delay_s=1.2, observed_hz=100)
+    guard.note_sent("v", 200)
     held = asyncio.create_task(
-        guard.wait_before_write("v", 100, delay_s=1.2, observed_hz=None)
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
     )
     await clock.elapse(0)
     assert not held.done()
-    assert await guard.wait_before_write(
-        "v", 300, delay_s=1.2, observed_hz=None
-    )
+    assert await guard.hold_for_putback("v", 300, delay_s=1.2, observed_hz=None)
     await clock.elapse(1.2)
     assert await held is False
 
@@ -452,13 +466,10 @@ async def test_guard_no_fact_means_no_tracking(
     clock: VirtualClock,
 ) -> None:
     guard = FrequencyPutbackGuard()
-    assert await guard.wait_before_write(
-        "v", 200, delay_s=None, observed_hz=100
-    )
+    assert await guard.hold_for_putback("v", 200, delay_s=None, observed_hz=100)
     # A later put-back still goes out at once: nothing was remembered.
-    assert await guard.wait_before_write(
-        "v", 100, delay_s=None, observed_hz=None
-    )
+    assert not guard.would_hold("v", 100, observed_hz=None)
+    assert await guard.hold_for_putback("v", 100, delay_s=None, observed_hz=None)
     assert clock.now == pytest.approx(0.0)
 
 
@@ -468,16 +479,71 @@ async def test_guard_first_write_uses_the_observed_value(
 ) -> None:
     guard = FrequencyPutbackGuard()
     guard.note_observed("v", 100)
-    assert await guard.wait_before_write(
-        "v", 155, delay_s=1.2, observed_hz=None
-    )
+    assert await guard.hold_for_putback("v", 155, delay_s=1.2, observed_hz=None)
+    guard.note_sent("v", 155)
     held = asyncio.create_task(
-        guard.wait_before_write("v", 100, delay_s=1.2, observed_hz=None)
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
     )
     await clock.elapse(0)
     assert not held.done()
     await clock.elapse(1.2)
     assert await held is True
+
+
+@virtual_clock
+async def test_guard_departure_stamped_when_sent_not_when_asked(
+    clock: VirtualClock,
+) -> None:
+    """Item 1 at guard level: the hold judges against send time.
+
+    The put-back is requested at t=0 but only sent at t=1.0; the return
+    must wait until t=2.2, not t=1.2. A request-time stamp would release
+    the write a full second early — onto a radio still settling.
+    """
+    guard = FrequencyPutbackGuard()
+    assert await guard.hold_for_putback("v", 200, delay_s=1.2, observed_hz=100)
+    await clock.elapse(1.0)
+    guard.note_sent("v", 200)
+    held = asyncio.create_task(
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
+    )
+    await clock.elapse(0)
+    assert not held.done()
+    await clock.elapse(0.9)
+    assert not held.done()
+    await clock.elapse(0.3)
+    assert await held is True
+    assert clock.now == pytest.approx(2.2)
+
+
+@virtual_clock
+async def test_guard_dropped_write_changes_nothing(
+    clock: VirtualClock,
+) -> None:
+    """A superseded hold leaves no fresh departure behind.
+
+    B goes out at t=0; the held put-back to A is replaced by a newer B
+    at t=0.5 and reports dropped. Judging A again afterwards still sees
+    the original t=0 departure (long past), not a fresh stamp from the
+    request or the drop.
+    """
+    guard = FrequencyPutbackGuard()
+    assert await guard.hold_for_putback("v", 200, delay_s=1.2, observed_hz=100)
+    guard.note_sent("v", 200)
+    held = asyncio.create_task(
+        guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
+    )
+    await clock.elapse(0)
+    assert not held.done()
+    await clock.elapse(0.5)
+    assert await guard.hold_for_putback("v", 200, delay_s=1.2, observed_hz=None)
+    guard.note_sent("v", 200)
+    await clock.elapse(1.2)
+    assert await held is False
+    # The dropped A stamped nothing: its deadline (t=1.2) is long past.
+    assert not guard.would_hold("v", 100, observed_hz=None)
+    assert await guard.hold_for_putback("v", 100, delay_s=1.2, observed_hz=None)
+    assert clock.now == pytest.approx(1.7)
 
 
 # ── Radio-level behavior on the real CI-V write path ─────────────────
@@ -580,14 +646,88 @@ async def test_newer_frequency_replaces_the_held_write_at_once(
     assert not put_back.done()
 
     # A newer, one-way frequency goes out immediately, judged by the same
-    # rule; the held put-back is dropped and never reaches the wire.
+    # rule; the held put-back reports its drop explicitly (MOR-6728 item 3)
+    # and never reaches the wire.
     await radio.set_freq(f + 200)
     assert fake.writes == [(0, f + 55), (0, f + 200)]
     await clock.elapse(1.5)
-    await put_back
+    with pytest.raises(FrequencyWriteDroppedError, match="superseded"):
+        await put_back
     assert fake.writes == [(0, f + 55), (0, f + 200)]
     await clock.elapse(0.5)
     assert fake.real[0] == f + 200
+
+
+@virtual_clock
+async def test_app_select_forgets_the_putback_history(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 2: a select from the app re-homes the selected VFO.
+
+    B then C go out on slot A, so a put-back to B would hold — proven by
+    the held task below. Selecting slot B forgets the history: the held
+    write reports its drop instead of writing stale, and the same
+    put-back afterwards goes out at once.
+    """
+    fake = _PutbackLossLink(clock, apply_delay_s=0.4)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
+    f = _INITIAL_A
+
+    await radio.set_freq(f + 55)
+    await radio.set_freq(f + 200)
+    put_back = asyncio.create_task(radio.set_freq(f + 55))
+    await clock.elapse(0)
+    assert not put_back.done()
+
+    await radio.set_vfo_slot("B")
+    await clock.elapse(1.2)
+    with pytest.raises(FrequencyWriteDroppedError, match="superseded"):
+        await put_back
+
+    # The history is forgotten, not just the hold released: the same
+    # value is no longer judged a put-back.
+    before = list(fake.writes)
+    await radio.set_freq(f + 55)
+    assert clock.now == pytest.approx(1.2)
+    assert fake.writes == before + [(1, f + 55)]
+
+
+@virtual_clock
+async def test_keyed_putback_write_drops_and_unkey_is_immediate(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4 at radio level: keyed, put-back write, unkey.
+
+    The put-back due while our own transmission is keyed is dropped
+    instead of held (its hold would park the unkey behind it), and the
+    unkey reaches the wire without the clock moving.
+    """
+    fake = _PutbackLossLink(clock, apply_delay_s=0.4)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
+    f = _INITIAL_A
+
+    await radio.set_freq(f + 55)
+    await radio.set_ptt(True)
+    with pytest.raises(FrequencyWriteDroppedError) as exc_info:
+        await radio.set_freq(f)
+    assert exc_info.value.reason == "transmitting"
+    assert clock.now == pytest.approx(0.0)
+    assert fake.writes == [(0, f + 55)]
+
+    unkey = asyncio.create_task(radio.set_ptt(False))
+    await clock.elapse(0)
+    assert unkey.done()
+    await unkey
+    assert len(fake.ptt_frames) == 2
+    assert clock.now == pytest.approx(0.0)
+
+    # The lane is free and the history is intact: the tune goes out
+    # after its settle time and the radio takes it.
+    await clock.elapse(1.2)
+    await radio.set_freq(f)
+    assert fake.writes == [(0, f + 55), (0, f)]
+    await clock.elapse(0.5)
+    assert fake.real[0] == f
 
 
 @virtual_clock
@@ -667,6 +807,37 @@ async def test_profiles_without_the_fact_never_wait(
     assert fake.real[0] == f
 
 
+@virtual_clock
+async def test_rigctld_keyed_putback_write_drops_and_unkey_is_immediate(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4 on the rigctld seat: keyed, put-back write, unkey.
+
+    The same connection keys (unmanaged legacy path), issues the
+    put-back, and unkeys: the put-back answers RPRT 0 without reaching
+    the wire, and the unkey is not delayed behind any hold.
+    """
+    fake = _PutbackLossLink(clock, apply_delay_s=0.4)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
+    fake_connected(radio)
+    handler = RigctldHandler(radio, RigctldConfig())
+    f = _INITIAL_A
+
+    response = await handler.execute(_set_freq_cmd(f + 55))
+    assert response.error == HamlibError.OK
+    keyed = await handler.execute(_set_ptt_cmd(True))
+    assert keyed.error == HamlibError.OK
+    dropped = await handler.execute(_set_freq_cmd(f))
+    assert dropped.error == HamlibError.OK
+    assert clock.now == pytest.approx(0.0)
+    assert fake.writes == [(0, f + 55)]
+
+    released = await handler.execute(_set_ptt_cmd(False))
+    assert released.error == HamlibError.OK
+    assert clock.now == pytest.approx(0.0)
+    assert len(fake.ptt_frames) == 2
+
+
 # ── Web set_freq path ───────────────────────────────────────────────
 
 
@@ -706,6 +877,47 @@ async def test_web_set_freq_path_holds_then_publishes(
     assert _store_freq_hz(radio, _slot_a_leaf()) == f
     await clock.elapse(0.5)
     assert fake.real[0] == f
+
+
+@virtual_clock
+async def test_web_keyed_putback_write_drops_and_unkey_is_immediate(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4 on the web seat: keyed, put-back write, unkey.
+
+    The queue entry for the put-back due while our own transmission is
+    keyed completes with the explicit drop (the store keeps the radio's
+    truth — nothing is published), and the PTT release entry after it
+    executes without the clock moving.
+    """
+    fake = _PutbackLossLink(clock, apply_delay_s=0.4)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
+    queue: CommandQueue = CommandQueue()
+    poller = RadioPoller(radio, queue)
+    f = _INITIAL_A
+
+    queue.put(SetFreq(f + 55))
+    first = queue.take_entry()
+    assert first is not None
+    await poller._execute_queued_entry(first)
+    await radio.set_ptt(True)
+
+    queue.put(SetFreq(f))
+    second = queue.take_entry()
+    assert second is not None
+    with pytest.raises(FrequencyWriteDroppedError) as exc_info:
+        await poller._execute_queued_entry(second)
+    assert exc_info.value.reason == "transmitting"
+    assert clock.now == pytest.approx(0.0)
+    assert fake.writes == [(0, f + 55)]
+    assert _store_freq_hz(radio, _slot_a_leaf()) == f + 55
+
+    queue.put(PttOff())
+    third = queue.take_entry()
+    assert third is not None
+    await poller._execute_queued_entry(third)
+    assert clock.now == pytest.approx(0.0)
+    assert len(fake.ptt_frames) == 2
 
 
 # ── Red test on the LAN simulator ───────────────────────────────────
@@ -835,6 +1047,88 @@ async def test_lan_simulator_putback_is_held_then_applied(
         # along — is what this asserts.
         assert sim.applied_frequency == f
         assert sim._frequency == f  # noqa: SLF001
+    finally:
+        if radio is not None:
+            try:
+                await _bounded(clock, "disconnect", radio.disconnect(), 10.0)
+            except BaseException as exc:  # noqa: BLE001
+                cleanup_error = exc
+        await sim.stop()
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
+@pytest.mark.timeout(120)
+async def test_lan_simulator_chain_putback_ends_on_the_latest(
+    virtual_clock: VirtualClock,
+) -> None:
+    """Item-1 red test on the LAN simulator: A -> B -> A -> B ends on B.
+
+    VFO on A=f; write B; 40 ms later write A, which must hold; the user
+    writes B again. With request-time stamping the second B waits on a
+    departure stamped when A was ASKED, follows A onto the wire ~20 ms
+    later while the radio is still switching, and is dropped — the
+    simulator's REAL frequency stays A. With send-time stamping the
+    second B is judged against B's actual send, goes out at once,
+    supersedes the held A (which reports its drop and never reaches the
+    wire), and the real frequency ends on B.
+    """
+    clock = virtual_clock
+    profile = get_radio_profile("G7250")
+    assert profile.vfo_putback_settle_for_transport(RadioTransport.LAN) == 1.2
+    sim = MockIcomRadio(
+        radio_addr=0xA0,
+        substream_discovery="ping",
+        write_confirmation="echo",
+        lan_civ_echo=False,
+        ignored_civ_commands={(0x05, None)},
+        freq_apply_delay_s=0.4,
+    )
+    sim.model_id = b"\xa0"  # recorded 19 00 answer (MOR-4436)
+    radio: IcomRadio | None = None
+    cleanup_error: BaseException | None = None
+    try:
+        await sim.start()
+        radio = create_radio(
+            LanBackendConfig(
+                host="127.0.0.1",
+                port=sim.control_port,
+                username="testuser",
+                password="testpass",
+                model="G7250",
+            )
+        )
+        assert isinstance(radio, IcomRadio)
+
+        await _bounded(clock, "connect", radio.connect(), 60.0)
+        assert radio.connected
+
+        f = await _bounded(
+            clock, "get_freq", radio.get_freq(bypass_cache=True), 30.0
+        )
+        await _bounded(clock, "set_freq +55", radio.set_freq(f + 55), 30.0)
+
+        # VFO on A=f; write B (=f+55) is out; write A must hold.
+        put_back = asyncio.create_task(radio.set_freq(f))
+        await clock.elapse(0.1)
+        await _real_poll_delay(0.1)
+        assert not put_back.done()
+
+        # The rebump: judged against B's actual send, not A's request —
+        # it goes out at once and supersedes the held A.
+        await radio.set_freq(f + 55)
+        # Let the superseded hold wake past its deadline and report.
+        await clock.elapse(1.5)
+        await _real_poll_delay(0.1)
+        with pytest.raises(FrequencyWriteDroppedError) as exc_info:
+            await put_back
+        assert exc_info.value.reason == "superseded"
+
+        await clock.elapse(0.5)
+        await _real_poll_delay(0.1)
+        # The REAL frequency is what this asserts.
+        assert sim.applied_frequency == f + 55
+        assert sim._frequency == f + 55  # noqa: SLF001
     finally:
         if radio is not None:
             try:

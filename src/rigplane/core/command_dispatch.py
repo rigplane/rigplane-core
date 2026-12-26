@@ -846,4 +846,10 @@ async def execute_command_intent(
         and validate_currency is not None
     ):
         arguments["before_set"] = validate_currency
+    # MOR-6728: a FrequencyWriteDroppedError from the radio method is NOT
+    # swallowed here: it propagates through the service (failed lifecycle,
+    # honestly) to the seat, which converts it explicitly — rigctld to
+    # RPRT 0, TCI to a current-value reply, the web drain to no
+    # observation. Swallowing it here would let a seat answer the
+    # requested value as if the radio had taken it.
     await method(**arguments)

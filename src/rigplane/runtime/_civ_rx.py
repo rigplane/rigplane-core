@@ -1271,6 +1271,13 @@ class CivRuntime:
         # A new generation may face a different selection: unknown until
         # the radio answers 0x07 0xD2 again (MOR-3591, fail closed).
         self._host._forget_selection()
+        # MOR-6728: ... and unknown RF truth: our own key (if the old
+        # session left one on the air) no longer has an owner here, so a
+        # put-back must wait again rather than drop. A release that
+        # actually ends it re-arms the drop through set_ptt/actuate. The
+        # guard keeps minimal fake hosts working (they never key).
+        if hasattr(self._host, "_own_tx_active"):
+            self._host._own_tx_active = False
         fallback = self._selected_read_fallback()
         if fallback is not None:
             fallback.reset()

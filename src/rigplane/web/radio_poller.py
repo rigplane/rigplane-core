@@ -126,6 +126,7 @@ from ..runtime._state_queries import (
     tx_target_max_age,
     wire_parts_for_query,
 )
+from ..runtime.frequency_readback import FrequencyWriteDroppedError
 from ..runtime.managed_tx_ingress import bind_managed_tx
 from ..runtime.selected_read_fallback import SelectedReadFallback
 from ..types import AudioCodec
@@ -2231,13 +2232,37 @@ class RadioPoller:
                     ):
                         raise CommandError("VFO target changed during readback")
 
-                observed_freq = await radio.write_relative_vfo_frequency(
-                    cmd.freq,
-                    selected=selected,
-                    before_set=after_ack,
-                    after_ack=after_ack,
-                    after_readback=after_readback,
-                )
+                try:
+                    observed_freq = await radio.write_relative_vfo_frequency(
+                        cmd.freq,
+                        selected=selected,
+                        before_set=after_ack,
+                        after_ack=after_ack,
+                        after_readback=after_readback,
+                    )
+                except FrequencyWriteDroppedError as exc:
+                    # MOR-6728: the write never reached the wire (a newer
+                    # write owns the VFO, or a put-back due while our own
+                    # transmission is keyed). Nothing is published or
+                    # cached as current: the entry completes with no
+                    # observation, and the store keeps the radio's truth.
+                    logger.info(
+                        "radio-poller: dropped direct VFO frequency write "
+                        "(%s): %s",
+                        exc.reason,
+                        exc,
+                    )
+                    return None
+                if observed_freq is None:
+                    # The backend reports the drop as a None readback
+                    # rather than by raising: same outcome, made explicit
+                    # here so no dropped value is ever published.
+                    logger.info(
+                        "radio-poller: dropped direct VFO frequency write "
+                        "(backend-reported): %d Hz not sent",
+                        cmd.freq,
+                    )
+                    return None
                 # Only actual transaction readback carries the command correlation.
                 path = (FieldPath.active if selected else FieldPath.unselected)(
                     "0", "freq_mode", "freq_hz"
@@ -2265,10 +2290,23 @@ class RadioPoller:
                 # address directly is written only while it is selected and
                 # refused otherwise; the selection is never switched to
                 # reach it (MOR-3591).
-                if rx != 0:
-                    await radio.set_freq(freq, receiver=rx)
-                else:
-                    await radio.set_freq(freq)
+                try:
+                    if rx != 0:
+                        await radio.set_freq(freq, receiver=rx)
+                    else:
+                        await radio.set_freq(freq)
+                except FrequencyWriteDroppedError as exc:
+                    # MOR-6728: the write never reached the wire (a newer
+                    # write owns the VFO, or a put-back due while our own
+                    # transmission is keyed). The legacy mirror and the
+                    # event below name the REQUEST — skipping both, so no
+                    # dropped value is ever published as current.
+                    logger.info(
+                        "radio-poller: dropped set_freq (%s): %s",
+                        exc.reason,
+                        exc,
+                    )
+                    return None
                 # Compatibility mirror until web state delivery reads StateStore.
                 if self._radio_state:
                     target = (
@@ -2676,7 +2714,24 @@ class RadioPoller:
                             mode_name,
                             filter_num,
                         )
-                        await radio.set_freq(freq, **to_rx)
+                        try:
+                            await radio.set_freq(freq, **to_rx)
+                        except FrequencyWriteDroppedError as exc:
+                            # MOR-6728: the recall tune never reached the
+                            # wire (superseded, or a put-back due while
+                            # our own transmission is keyed). Abandon the
+                            # recall — including its mode, observations,
+                            # mirror and events — and do NOT fall through
+                            # to the fallback below: it would clobber the
+                            # newer tune (or tune over our own TX) with a
+                            # band default.
+                            logger.info(
+                                "radio-poller: dropped BSR recall tune "
+                                "(%s): %s",
+                                exc.reason,
+                                exc,
+                            )
+                            return None
                         await asyncio.sleep(self._gap)
                         await radio.set_mode(mode_name, filter_num, **to_rx)
                         self._apply_bsr_readback_observations(
@@ -2733,7 +2788,19 @@ class RadioPoller:
                                 band,
                                 default_freq,
                             )
-                        await radio.set_freq(default_freq, **to_rx)
+                        try:
+                            await radio.set_freq(default_freq, **to_rx)
+                        except FrequencyWriteDroppedError as exc:
+                            # MOR-6728: the fallback tune never reached
+                            # the wire — abandon the fallback the same
+                            # way (no mode, no claim).
+                            logger.info(
+                                "radio-poller: dropped BSR fallback tune "
+                                "(%s): %s",
+                                exc.reason,
+                                exc,
+                            )
+                            return None
                         if default_mode is not None:
                             await radio.set_mode(default_mode, **to_rx)
                     else:
