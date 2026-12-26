@@ -521,6 +521,44 @@ async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     assert run.sim.busy_rejects == busy_rejects, run.diagnostic()
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_resume_running_when_the_link_returns_costs_no_login(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6716: a resume that spans the link's return proves nothing.
+
+    It started on a silent link and fails, the next one resumes the session
+    the radio still holds.
+    """
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    run.sim.fault_plan = _cut_link()
+
+    def resumes() -> int:
+        return sum(state == "recovering" for _, state, _, _ in run.lifecycle)
+
+    await run.clock.elapse_until(
+        lambda: resumes() >= 2, limit=40.0, description="a second resume"
+    )
+    await run.clock.elapse(5.0)
+    # The control channel is back, CI-V not yet: the running resume fails.
+    run.sim.fault_plan = FaultPlan(
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+    running = resumes()
+    await run.clock.elapse_until(
+        lambda: resumes() > running, limit=15.0, description="the next resume"
+    )
+    await _usable_after_return(run, 20.0)
+
+    assert resumes() == running + 1, run.diagnostic()
+    assert run.sim.login_count == logins, run.diagnostic()
+
+
 async def _ready_after_power_on(run: _RunningRadio, down_for: float) -> float:
     """Virtual seconds from power-on until a frequency is read again."""
     restored_hz = run.frequency + 1_000
