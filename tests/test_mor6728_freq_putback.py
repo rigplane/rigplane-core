@@ -290,6 +290,25 @@ async def test_rigctld_answers_only_after_a_held_write_is_sent(
 
 
 @virtual_clock
+async def test_rigctld_answers_a_probing_write_within_the_budget(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A == B with register 01 selected: one F includes the restore's wait."""
+    link = _Link()
+    link.selected = 1
+    link.reported = [_A, _A]
+    link.real = [_A, _A]
+    handler = _rigctld(monkeypatch, _radio(monkeypatch, link))
+
+    answer = await _held(clock, handler.execute(_rigctld_f(_A + 55)))
+    await clock.elapse(1.9)  # WSJT-X gives up after about 2 s
+    assert answer.done()
+    assert (await answer).error == HamlibError.OK
+    assert link.writes == [_A + 55, _A, _A + 55]
+    assert link.real == [_A, _A + 55]
+
+
+@virtual_clock
 async def test_rigctld_held_write_replaced_by_another_writer_answers_ok(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

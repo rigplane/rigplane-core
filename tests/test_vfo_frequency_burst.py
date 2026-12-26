@@ -344,7 +344,7 @@ async def test_lagging_probe_leaves_the_unselected_frequency_intact(
     radio = _civ_radio("g7250", fake, monkeypatch)
 
     tune = asyncio.create_task(radio.set_freq(_TARGETS[0]))
-    await clock.elapse(1)
+    await clock.elapse(2)  # the probe restore waits the put-back settle time
     await tune
 
     assert fake.writes[-1] == (selected, _TARGETS[0])
