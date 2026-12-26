@@ -15,7 +15,6 @@ from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo
 from rigplane.testing.timing import await_until
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
-from rigplane_testkit.yaesu import FakeCatRadio
 
 pytestmark = pytest.mark.realtime(
     reason="the simulated sound device delivers frames on a real thread cadence"
@@ -119,20 +118,3 @@ async def test_serial_fake_vanish_drives_the_sound_device() -> None:
         description="the sound device to return with the serial fake",
     )
 
-
-@pytest.mark.asyncio
-async def test_cat_fake_vanish_drives_the_sound_device() -> None:
-    backend = _backend()
-    fake = FakeCatRadio()
-    backend.bind_usb_presence(fake)
-    await fake.start()
-    try:
-        fake.usb_vanish()
-        assert fake.vanished is True
-        assert backend.list_devices() == []
-
-        fake.usb_reappear()
-        assert fake.vanished is False
-        assert [device.id for device in backend.list_devices()] == [_DEVICE.id]
-    finally:
-        await fake.stop()

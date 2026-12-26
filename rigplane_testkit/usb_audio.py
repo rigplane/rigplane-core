@@ -102,6 +102,7 @@ class _PcmToneGenerator:
         self._frame = self._tone_frame(samples, max(1, channels), sample_rate)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._thread_lock = threading.Lock()
 
     @staticmethod
     def _tone_frame(samples: int, channels: int, sample_rate: int) -> bytes:
@@ -115,9 +116,6 @@ class _PcmToneGenerator:
         return struct.pack(f"<{len(values)}h", *values)
 
     def start(self, callback: Callable[[bytes], None]) -> None:
-        if self._thread is not None:
-            return
-
         def run() -> None:
             while not self._stop.wait(self._interval_s):
                 try:
@@ -125,14 +123,22 @@ class _PcmToneGenerator:
                 except Exception:
                     return  # a gone consumer ends delivery, like a dead card
 
-        self._thread = threading.Thread(
-            target=run, name="simulated-usb-audio-rx", daemon=True
-        )
-        self._thread.start()
+        # Hold the lock across the assignment and Thread.start(): a stop()
+        # landing between them would otherwise join a thread that was never
+        # started, and that RuntimeError would abort the caller (the USB
+        # presence fan-out) before it finished its own teardown.
+        with self._thread_lock:
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(
+                target=run, name="simulated-usb-audio-rx", daemon=True
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        thread, self._thread = self._thread, None
+        with self._thread_lock:
+            thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=max(1.0, self._interval_s * 4))
 

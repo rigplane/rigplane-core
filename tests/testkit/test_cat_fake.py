@@ -269,49 +269,6 @@ async def test_auto_info_burst_pushes_an_unsolicited_line(
 
 
 @pytest.mark.asyncio
-@pytest.mark.realtime(
-    reason="real TCP sockets: a refused connect, then the same port listening again"
-)
-async def test_vanish_refuses_new_opens_and_reappear_listens_on_same_port(
-    fake: FakeCatRadio,
-) -> None:
-    port = fake.port
-    live = _CatClient()
-    await live.connect(fake)
-    assert await live.ask("FA;") == "FA014074000"
-
-    fake.usb_vanish()
-
-    # The live client drops, and nothing accepts on the port while the
-    # radio is gone: a new open fails the way a missing port does.
-    assert live.reader is not None
-    assert await asyncio.wait_for(live.reader.read(), timeout=1.0) == b""
-    live.close()
-    assert fake.port == port
-    with pytest.raises(OSError):
-        await asyncio.open_connection("127.0.0.1", port)
-
-    fake.usb_reappear()
-
-    assert fake.port == port
-    back = _CatClient()
-    deadline = asyncio.get_running_loop().time() + 5.0
-    while True:
-        try:
-            await back.connect(fake)
-            break
-        except OSError:
-            if asyncio.get_running_loop().time() >= deadline:
-                raise
-            await asyncio.sleep(0.01)
-    try:
-        expected = f"ID{_config().expected_identity_ids[0]}"
-        assert await back.ask("ID;") == expected
-    finally:
-        back.close()
-
-
-@pytest.mark.asyncio
 async def test_auto_info_mode_pushes_state_changes(
     client: _CatClient, fake: FakeCatRadio
 ) -> None:

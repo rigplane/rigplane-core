@@ -1,4 +1,5 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { journeyPort } from './server-process';
@@ -29,12 +30,10 @@ import { installPlaybackWitness, playbackAudibleBuffers } from '../remote/statio
 
 const SIM_AUDIO_PORT = journeyPort(18782);
 const SIM_AUDIO_URL = `http://127.0.0.1:${SIM_AUDIO_PORT}`;
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../..');
-const SEAM_FILE = path.join(
-  REPO_ROOT,
-  '.playwright-output',
-  `mor-6689-usb-seam-${SIM_AUDIO_PORT}`,
-);
+// The seam file lives in the OS temporary directory, outside the
+// Playwright outputDir the journey config wipes at the start of each run,
+// and keeps the port in its name so parallel runs do not share one.
+const SEAM_FILE = path.join(tmpdir(), `mor-6689-usb-seam-${SIM_AUDIO_PORT}`);
 
 interface WsAudioErrorRecord {
   message: string;
@@ -121,7 +120,6 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
 
   test('LIVE audio is refused while the radio USB is gone and returns on its own', async ({ page }) => {
     test.setTimeout(180_000);
-    await mkdir(path.dirname(SEAM_FILE), { recursive: true });
     await rm(SEAM_FILE, { force: true });
     await installAudioInterceptor(page);
     await installPlaybackWitness(page);

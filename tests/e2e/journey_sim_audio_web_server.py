@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import contextlib
 import sys
+import tempfile
 from pathlib import Path
 
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo
@@ -59,7 +60,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         type=Path,
         help="while this file holds 'vanish', the radio's USB (CAT + sound) is gone; "
-        "the default names the file after --port, like the journey config and spec",
+        "the default is in the OS temporary directory, named after --port, "
+        "like the journey config and spec",
     )
     return parser.parse_args()
 
@@ -118,8 +120,12 @@ async def run() -> None:
             ),
         )
         seam_file = args.usb_seam_file or (
-            ROOT / ".playwright-output" / f"mor-6689-usb-seam-{args.port}"
+            Path(tempfile.gettempdir()) / f"mor-6689-usb-seam-{args.port}"
         )
+        # A killed earlier run can leave this file holding 'vanish'; the
+        # radio must not start vanished because of that leftover, so clear
+        # it before the watcher starts reading it.
+        seam_file.unlink(missing_ok=True)
         seam_task = asyncio.get_running_loop().create_task(
             _usb_seam(fake, seam_file)
         )

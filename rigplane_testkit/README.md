@@ -209,11 +209,11 @@ What the IC-7610 fakes reproduce and what they do not: `docs/internals/ic7610-fa
   silence path); on `usb_reappear` it is listed again and a new open delivers
   again. While present and running, its capture and duplex streams deliver
   non-silent PCM frames at the opened cadence with no test injecting frames.
-  The serial fakes (`CivSerialFake`, `YaesuCatSerialFake`, `FakeCatRadio`)
+  The serial fakes (`CivSerialFake`, `YaesuCatSerialFake`)
   carry the presence seam (`add_usb_presence_listener`). On the TCP wire a
-  vanish also closes the listener (`TcpEndpoint`, and `FakeCatRadio`'s own
-  server), so opening the CAT port is refused the way a missing port is,
-  and the same port listens again on reappear. Pinned by
+  vanish also closes the listener (`TcpEndpoint`), so opening the CAT port
+  is refused the way a missing port is, and the same port listens again on
+  reappear. Pinned by
   `tests/testkit/test_simulated_usb_audio.py`; the browser end-to-end use is
   `tests/e2e/journey_sim_audio_web_server.py` with
   `frontend/tests/e2e/journey/sim-audio-usb-vanish.spec.ts`.
