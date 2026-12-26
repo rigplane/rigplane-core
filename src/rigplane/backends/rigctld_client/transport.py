@@ -419,38 +419,17 @@ class RigctldTransport:
             if self._reader is reader and self._writer is writer:
                 await self._close_locked()
 
-    def _connection_guard(
-        self, is_current: Callable[[], bool] | None
-    ) -> Callable[[], bool] | None:
-        if is_current is None:
-            return None
-        reader, writer = self._reader, self._writer
-
-        def guarded() -> bool:
-            return self._reader is reader and self._writer is writer and is_current()
-
-        return guarded
-
     @asynccontextmanager
     async def _exchange(
-        self,
-        command: str | None = None,
-        *,
-        urgent: bool = False,
-        tier: ExchangeTier = ExchangeTier.ORDINARY,
-        is_current: Callable[[], bool] | None = None,
+        self, *, urgent: bool = False
     ) -> AsyncIterator[tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]]:
-        if urgent:
-            tier = ExchangeTier.FORCE_RELEASE
+        tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
         async with self._exchange_gate.exchange(tier=tier):
             reader, writer = self._reader, self._writer
             try:
-                if command is not None:
-                    self._require_write_currency(is_current)
-                    await self._drain_stale(command, reader, writer)
                 yield reader, writer
             except asyncio.CancelledError:
-                # Quarantine precedes release of transaction ownership.
+                # No await: quarantine precedes release of transaction ownership.
                 self._retire_connection(reader, writer)
                 raise
 
@@ -506,11 +485,22 @@ class RigctldTransport:
         if response_lines <= 0:
             raise ValueError("response_lines must be > 0")
 
-        guard = self._connection_guard(is_current)
-        async with self._exchange(command, urgent=urgent, is_current=guard) as (
-            reader,
-            writer,
-        ):
+        entry_reader, entry_writer = self._reader, self._writer
+        async with self._exchange(urgent=urgent) as (reader, writer):
+
+            def read_is_current() -> bool:
+                return (
+                    reader is entry_reader
+                    and writer is entry_writer
+                    and self._reader is reader
+                    and self._writer is writer
+                    and is_current is not None
+                    and is_current()
+                )
+
+            guard = read_is_current if is_current is not None else None
+            self._require_write_currency(guard)
+            await self._drain_stale(command, reader, writer)
             if _on_admitted is not None and writer is not None:
                 _on_admitted(writer, time.monotonic())
             await self._write_line(command, reader, writer, is_current=guard)
@@ -552,7 +542,8 @@ class RigctldTransport:
         A reply that cannot be read to its complete status line costs the
         connection.
         """
-        async with self._exchange(command) as (reader, writer):
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
             lines: list[str] = []
             for _ in range(_CHOICE_LINES_MAX):
@@ -601,7 +592,8 @@ class RigctldTransport:
         break connecting or control).
         """
         command = r"+\dump_state"
-        async with self._exchange(command) as (reader, writer):
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
             first = await self._read_line(
                 command, reader, writer, require_trailing_newline=True
@@ -713,16 +705,24 @@ class RigctldTransport:
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
-        tier: ExchangeTier = ExchangeTier.ORDINARY,
     ) -> None:
         """Send a write command and require ``RPRT 0`` success."""
-        guard = self._connection_guard(is_current)
-        async with self._exchange(
-            command, urgent=urgent, tier=tier, is_current=guard
-        ) as (
-            reader,
-            writer,
-        ):
+        entry_reader, entry_writer = self._reader, self._writer
+        async with self._exchange(urgent=urgent) as (reader, writer):
+
+            def write_is_current() -> bool:
+                return (
+                    reader is entry_reader
+                    and writer is entry_writer
+                    and self._reader is reader
+                    and self._writer is writer
+                    and is_current is not None
+                    and is_current()
+                )
+
+            guard = write_is_current if is_current is not None else None
+            self._require_write_currency(guard)
+            await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer, is_current=guard)
             # Re-sync: do ONE blocking read for the server's response.
             # If it is not RPRT-shaped (stray value line that arrived in the
