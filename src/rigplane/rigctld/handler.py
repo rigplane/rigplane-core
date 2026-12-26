@@ -147,6 +147,9 @@ _LINK_GAP_READ_AFTER: ContextVar[float | None] = ContextVar(
 _LINK_GAP_HELD_WRITE: ContextVar[bool] = ContextVar("rigctld_held_write", default=False)
 LINK_GAP_BUDGET_S = 10.0
 _LINK_GAP_RECHECK_S = 0.05
+# A read that fails after this much radio silence opens a gap before the link
+# is declared stale or down.
+_LINK_GAP_SILENCE_S = 1.0
 
 
 @dataclass(slots=True)
@@ -1435,7 +1438,7 @@ class RigctldHandler:
             return float(stamp)
         return None
 
-    def _cat_link_gap(self) -> _LinkGap | None:
+    def _cat_link_gap(self, *, read_failed: bool = False) -> _LinkGap | None:
         now = time.monotonic()
         stamp = self._link_answer()
         gap = self._link_gap
@@ -1454,9 +1457,10 @@ class RigctldHandler:
             self._link_gap = None
             if gap is not None:
                 gap.recovered = True
+        silent = read_failed and stamp is not None and now - stamp > _LINK_GAP_SILENCE_S
         if (
             not stopped
-            and not healthy
+            and (not healthy or silent)
             and self._link_gap is None
             and (stamp is not None or self._last_link_answer is not None)
         ):
@@ -1511,6 +1515,16 @@ class RigctldHandler:
                 response = _err(HamlibError.ETIMEOUT)
             else:
                 current = self._cat_link_gap()
+            if (
+                holdable
+                and not cmd.is_set
+                and response.error
+                in (
+                    HamlibError.ETIMEOUT,
+                    HamlibError.EIO,
+                )
+            ):
+                current = self._cat_link_gap(read_failed=True)
             # An in-flight write may already have reached the radio.
             # Only a refusal before dispatch can safely defer a write.
             if (

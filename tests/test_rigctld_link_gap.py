@@ -39,6 +39,7 @@ _OK = b"RPRT 0\n"
 class _Radio:
     def __init__(self) -> None:
         self.connected = True
+        self.radio_ready = True
         self.last_valid_frame_monotonic: float | None = time.monotonic()
         self.liveness_stale_after_ms = 2000
         self._intentional_disconnect = False
@@ -297,4 +298,28 @@ async def test_offline_radio_fails_without_holding(
         radio.last_valid_frame_monotonic = None
     async with _serve(radio) as server, _client(server) as (reader, writer):
         writer.write(b"f\n")
+        assert await _reply(reader) == _ERROR
+
+
+async def test_read_failing_in_early_silence_is_held_before_the_link_is_stale(
+    radio: _Radio,
+) -> None:
+    # Silent for 1.2 s of a 2 s stale window: the gate still reports no gap, but
+    # the radio is not ready for mirror reads, so ``t`` would fail.
+    radio.last_valid_frame_monotonic = time.monotonic() - 1.2
+    radio.radio_ready = False
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        writer.write(b"t\n")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(reader.readline(), timeout=0.08)
+        radio.restore_link()
+        radio.radio_ready = True
+        radio.observe(_PTT, False)
+        assert await _reply(reader) == b"0\n"
+
+
+async def test_read_failing_on_a_talking_radio_is_not_held(radio: _Radio) -> None:
+    radio.radio_ready = False
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        writer.write(b"t\n")
         assert await _reply(reader) == _ERROR
