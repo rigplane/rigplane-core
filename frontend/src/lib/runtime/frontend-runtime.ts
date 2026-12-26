@@ -97,6 +97,8 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
+  /** MOR-6056: the last receive start was asked while the radio was away. */
+  private _rxAskedWhileAway = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -152,6 +154,7 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
+          this._rxAskedWhileAway = radio.current?.connection?.radioReady !== true;
           audioManager.startRx();
           return audioManager;
         },
@@ -482,6 +485,7 @@ class FrontendRuntime {
       });
       stopScopePower = subscribeRadioState(state => {
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
+        this._resumeRxAfterRadioReturn(state);
       });
       transport.connect('/api/v1/ws');
       systemController.connect();
@@ -544,6 +548,18 @@ class FrontendRuntime {
         unsubscribe?.();
       }
     };
+  }
+
+  /**
+   * MOR-6056: a new provider generation restarts LIVE audio while the radio is
+   * still away, and the station refuses that start. Ask once more when the
+   * radio is back; nothing else tells the page to.
+   */
+  private _resumeRxAfterRadioReturn(state: ServerState | null): void {
+    if (!this._rxAskedWhileAway || state?.connection?.radioReady !== true) return;
+    if (this._rxAudioLease === null || audioManager.rxEnabled) return;
+    this._rxAskedWhileAway = false;
+    audioManager.startRx();
   }
 
   setRxLive(live: boolean): void {
