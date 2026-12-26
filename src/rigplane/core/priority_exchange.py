@@ -30,10 +30,10 @@ class PriorityExchangeGate:
         }
 
     async def _admit(self, *, tier: ExchangeTier) -> None:
-        queue = self._waiters[tier]
-        if not self._active and not queue:
+        if not self._active:
             self._active = True
             return
+        queue = self._waiters[tier]
         waiter = asyncio.get_running_loop().create_future()
         queue.append(waiter)
         try:
@@ -51,7 +51,6 @@ class PriorityExchangeGate:
             while queue:
                 waiter = queue.popleft()
                 if not waiter.done():
-                    self._active = True
                     waiter.set_result(None)
                     return
         self._active = False
