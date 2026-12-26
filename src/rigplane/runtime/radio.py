@@ -579,6 +579,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._civ_port: int = 0
         self._audio_port: int = 0
         self._local_bind_host: str | None = None
+        self._control_unanswered = False
         self._civ_sock_pending: _socket.socket | None = None
         self._audio_sock_pending: _socket.socket | None = None
         self._civ_send_seq: int = 0

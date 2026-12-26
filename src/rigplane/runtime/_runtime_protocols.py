@@ -122,6 +122,9 @@ class ControlPhaseHost(Protocol):
     # Connection state and flags
     _conn_state: Any
     _has_connected_once: bool
+    # MOR-6716: the last connect got no answer on the control port, so no
+    # login was sent.
+    _control_unanswered: bool
     _auto_reconnect: bool
 
     # Control and CI-V transports

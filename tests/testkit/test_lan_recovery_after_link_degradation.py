@@ -604,6 +604,49 @@ async def test_a_restarted_radio_gets_a_fresh_login_after_one_failed_resume(
 
 
 @pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_radio_switched_on_during_a_long_pause_is_back_within_seconds(
+    running_radio: _RunningRadio, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6716: the reconnect pause ends as soon as the radio answers again.
+
+    A radio switched off by its button says the session is free and goes
+    silent. The pause between attempts doubles up to 60 s, so one switched on
+    just after an attempt waited most of a minute.
+    """
+    run = running_radio
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    with caplog.at_level("WARNING", logger="rigplane.runtime.radio_reconnect"):
+        run.sim.reboot(at=0.0, down_for=3600.0, busy_for=0.0, notice=True)
+        await run.clock.elapse_until(
+            lambda: "Reconnect attempt 5 failed" in caplog.text,
+            limit=300.0,
+            description="the fifth reconnect attempt to fail",
+        )
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    powered_on_at = run.clock() + 2.0
+    run.sim._down_until = run.sim._busy_until = powered_on_at
+
+    with run.failure_diagnostics():
+        # The discovery question crosses a worker thread, so the clock is
+        # given out at about the pace of real time.
+        await await_until_released(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            run.clock,
+            timeout=45.0,
+            step=0.05,
+            interval=0.05,
+            description="usable radio after power-on",
+        )
+
+    print(f"took={run.clock() - powered_on_at} {run.diagnostic()}")
+    assert run.clock() - powered_on_at <= 10.0, run.diagnostic()
+    assert run.sim.login_count == logins + 1, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("busy_for", [20.0, 40.0, 60.0])
 @pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
 async def test_a_restarted_radio_that_answers_busy_is_asked_every_cooldown(
