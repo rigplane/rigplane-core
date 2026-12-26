@@ -455,6 +455,22 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     expect(group('depth').querySelector('summary')?.textContent?.trim()).toBe('3D spectrum detail');
   });
 
+  it('explains every row, slider and key with a tooltip on the control itself (MOR-6159)', async () => {
+    await open();
+    const catalog = enUS as unknown as Record<string, string>;
+    for (const [id, key] of [
+      ['spectrum-pref-auto-step', 'core.scope.more.autoStep.hint'], ['spectrum-pref-step', 'core.scope.more.step.hint'],
+      ['spectrum-pref-region', 'core.scope.more.region.hint'], ['spectrum-pref-stacked', 'core.scope.more.stacked.hint'],
+      ['spectrum-pref-reset', 'core.scope.preferences.depth.reset.hint'],
+      ...TUNE_KEYS.map((tuneKey) => [`spectrum-pref-tune-${tuneKey}`, `core.scope.stackedTrace.tune.${tuneKey}.hint`]),
+    ]) {
+      expect(catalog[key], key).toBeTypeOf('string');
+      expect(byId(id).title, id).toBe(catalog[key]);
+    }
+    expect(group('depth').querySelector('summary')?.title).toBe(catalog['core.scope.preferences.group.depth.hint']);
+    expect(document.querySelectorAll('[data-testid="spectrum-preferences"] .sp-copy p')).toHaveLength(0);
+  });
+
   it('the catalog carries every key the component reads in the three shipped locales', () => {
     const catalogs: Record<string, Record<string, string>> = {
       'en-US': enUS as unknown as Record<string, string>,
@@ -464,6 +480,8 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     const own = [
       'core.scope.preferences.group.step', 'core.scope.preferences.group.scope', 'core.scope.preferences.group.depth',
       'core.scope.preferences.depth.reset', 'core.scope.preferences.depth.resetConfirm',
+      'core.scope.preferences.group.depth.hint', 'core.scope.preferences.depth.reset.hint',
+      ...TUNE_KEYS.map((key) => `core.scope.stackedTrace.tune.${key}.hint`),
       'core.scope.preferences.regionChangeFailed',
     ];
     const reused = [

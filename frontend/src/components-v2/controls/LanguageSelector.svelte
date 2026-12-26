@@ -59,9 +59,9 @@
   // Labels resolved through the runtime so they re-render on locale change.
   const labelText = $derived(t('core.settings.language.label'));
   const chooseText = $derived(t('core.settings.language.choose'));
-  const srHintText = $derived(t('core.settings.language.srHint'));
-  // MOR-6325: the dialog card carries the heading; the card shows the hint
-  // and the control under it (build point 1), so no visible row label here.
+  const hintText = $derived(t('core.settings.language.srHint'));
+  // MOR-6325: the dialog card carries the heading; the card shows
+  // only the control, with the explanation as its tooltip (MOR-6159).
   const options = $derived<UiSelectOption[]>(
     SUPPORTED_LOCALES.map((code) => ({ value: code, label: formatOptionLabel(code) })),
   );
@@ -76,15 +76,14 @@
 </script>
 
 {#if !hostDeclaration.language}
-<!-- MOR-6325: the card heading already names this row (build point 1), so the
-     row shows the hint on the left and the control in the fixed right column. -->
+<!-- MOR-6325: the card heading already names this row, so the row keeps
+     the workspace-row grid and the control sits in the fixed right column. -->
 <div class="language-selector" data-testid="language-selector">
   <div class="lang-row">
-    <p class="lang-hint" data-testid="language-hint">{srHintText}</p>
     <div class="lang-control">
       <UiSelect
         ariaLabel={chooseText}
-        title={chooseText}
+        title={hintText}
         options={options}
         value={current}
         testid="language-select"
@@ -111,19 +110,17 @@
   }
 
   .lang-control {
+    grid-column: 2;
     min-width: 0;
-  }
-
-  .lang-hint {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--ui-text-soft);
   }
 
   @container settings-page (max-width: 600px) {
     .lang-row {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    .lang-control {
+      grid-column: auto;
     }
   }
 </style>

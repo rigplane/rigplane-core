@@ -1,7 +1,7 @@
 <!--
   MOR-6325 — the desktop Settings dialog rebuilt like the program's Settings
   window: a section menu on the left, one page at a time, cards with a
-  heading, rows of title + hint + control.
+  heading, rows of title + control. Explanations are tooltips (MOR-6159).
 
   Scope: this desktop dialog only. The phone layout, the main radio screen
   and the skins are not touched.
@@ -70,6 +70,11 @@
           ? 'core.settings.section.appearance'
           : 'core.settings.section.radioControls',
     );
+  }
+
+  /** Where the transmit levels are, for whoever looks for them on this page (MOR-6159). */
+  function sectionHint(id: SettingsSection): string | undefined {
+    return id === 'transmit' ? t('core.settings.transmit.levelsHint') : undefined;
   }
 
   const startSection: SettingsSection =
@@ -142,6 +147,7 @@
       <div class="st-menu-narrow">
         <UiButton
           testid="settings-section-button"
+          title={sectionHint(section)}
           haspopupDialog
           expanded={menuOpen}
           onclick={(event) => {
@@ -172,6 +178,7 @@
             class:is-chosen={section === id}
             aria-current={section === id ? 'true' : undefined}
             data-testid={`settings-section-${id}`}
+            title={sectionHint(id)}
             onclick={() => choose(id)}
           >{#if id === 'transmit'}<Mic size={16} strokeWidth={2} aria-hidden="true" />{:else if id === 'appearance'}<SlidersHorizontal size={16} strokeWidth={2} aria-hidden="true" />{:else}<List size={16} strokeWidth={2} aria-hidden="true" />{/if}<span>{sectionLabel(id)}</span></button>
         {/each}
@@ -182,6 +189,7 @@
         class="st-page-title ui-focus-ring"
         tabindex="-1"
         data-testid="settings-page-title"
+        title={sectionHint(section)}
         bind:this={pageTitle}
       >{sectionLabel(section)}</h2>
       {#if visited.includes('transmit')}
@@ -198,9 +206,8 @@
             <TxMicProcessingControl bare />
           </section>
           <section class="st-card" data-testid="settings-card-tx-input" aria-labelledby="settings-card-tx-input">
-            <h3 class="st-card-title" id="settings-card-tx-input">{t('core.txMic.inputDevice.label')}</h3>
+            <h3 class="st-card-title" id="settings-card-tx-input" title={t('core.txMic.inputDevice.help')}>{t('core.txMic.inputDevice.label')}</h3>
             <TxInputDeviceControl bare />
-            <p class="st-hint">{t('core.settings.transmit.levelsHint')}</p>
           </section>
         </section>
       {/if}
@@ -213,7 +220,7 @@
         >
           {#if showLanguage}
             <section class="st-card" aria-labelledby="settings-card-language">
-              <h3 class="st-card-title" id="settings-card-language">{t('core.settings.language.label')}</h3>
+              <h3 class="st-card-title" id="settings-card-language" title={t('core.settings.language.srHint')}>{t('core.settings.language.label')}</h3>
               <LanguageSelector />
             </section>
           {/if}
@@ -365,14 +372,5 @@
     font-weight: 700;
     color: var(--ui-text);
     overflow-wrap: anywhere;
-  }
-
-  .st-hint {
-    margin: 0;
-    padding: 13px 18px;
-    border-top: 1px solid var(--ui-line);
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--ui-text-soft);
   }
 </style>

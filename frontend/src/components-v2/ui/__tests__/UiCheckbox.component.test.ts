@@ -61,6 +61,8 @@ describe('UiCheckbox', () => {
     expect(target.querySelector('.ui-checkbox')?.classList.contains('is-switch')).toBe(true);
     expect(box(target).getAttribute('aria-label')).toBe('Step follows mode');
     expect(target.querySelector('label')?.getAttribute('title')).toBe('Picks a sensible step');
+    // The focused input carries it too, as its accessible description.
+    expect(target.querySelector('input')?.getAttribute('title')).toBe('Picks a sensible step');
     target.querySelector('label')!.click();
     await tick();
     expect(values.checked).toBe(true);

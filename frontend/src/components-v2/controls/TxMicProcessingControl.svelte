@@ -22,8 +22,9 @@
   /**
    * MOR-6325 — the desktop Settings dialog shows this control inside its own
    * card: the card heading carries the label, so the fieldset legend would
-   * repeat it. Bare keeps the two choices, the accessible name and the help,
-   * and drops only the legend. The phone TX sheet keeps the default.
+   * repeat it. Bare keeps the two choices and the accessible name, and each
+   * choice explains itself in its tooltip (MOR-6159) instead of a paragraph.
+   * The phone TX sheet keeps the default: touch has no hover.
    */
   let { bare = false }: { bare?: boolean } = $props();
   const labelText = $derived(t('core.txMic.processing.label'));
@@ -33,9 +34,10 @@
   <div class="tx-mic-processing is-bare" role="radiogroup" aria-label={labelText}
     data-testid="tx-mic-processing" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
     {#each modes as option (option)}
-      <label class="tx-mic-processing-row">
+      <label class="tx-mic-processing-row" title={t(`core.txMic.processing.${option}.hint`)}>
         <input
           type="radio"
+          title={t(`core.txMic.processing.${option}.hint`)}
           name={groupName}
           value={option}
           data-testid={`tx-mic-processing-${option}`}
@@ -45,7 +47,6 @@
         <span>{t(`core.txMic.processing.${option}`)}</span>
       </label>
     {/each}
-    <p class="tx-mic-processing-help">{t('core.txMic.processing.help')}</p>
   </div>
 {:else}
 <fieldset class="tx-mic-processing" data-testid="tx-mic-processing" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
@@ -97,7 +98,7 @@
     font-size: 11px;
   }
   /* MOR-6325 bare: the dialog card carries the heading; the choices are rows
-     of the card (one row each, separated by lines), the help a padded block.
+     of the card (one row each, separated by lines).
      The phone TX sheet keeps the default above. */
   .tx-mic-processing.is-bare {
     margin: 0;
@@ -124,13 +125,5 @@
     height: 16px;
     margin: 0;
     accent-color: var(--ui-accent);
-  }
-  .tx-mic-processing.is-bare .tx-mic-processing-help {
-    margin: 0;
-    padding: 13px 18px;
-    border-top: 1px solid var(--ui-line);
-    color: var(--ui-text-soft);
-    font-size: 13px;
-    line-height: 1.4;
   }
 </style>

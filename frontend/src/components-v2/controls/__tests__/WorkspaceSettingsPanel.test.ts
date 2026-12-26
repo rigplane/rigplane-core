@@ -257,12 +257,28 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     unmount(component);
   });
 
+  it('explains its rows and the reset with tooltips, not paragraphs (MOR-6159)', () => {
+    const { target, component } = setup();
+    const catalog = enUS as unknown as Record<string, string>;
+    for (const [testid, key] of [
+      ['workspace-layout-select', 'layoutHint'], ['workspace-language-select', 'designLanguageHint'],
+      ['workspace-theme-select', 'themeHint'], ['workspace-reset-button', 'resetHint'],
+    ]) {
+      const text = catalog[`core.settings.workspace.${key}`];
+      expect(text, key).toBeTypeOf('string');
+      expect(target.querySelector<HTMLElement>(`[data-testid="${testid}"]`)?.title, testid).toBe(text);
+    }
+    expect(target.querySelector('p')).toBeNull();
+    unmount(component);
+  });
+
   it('catalog source ships every key the component reads', () => {
     const required = [
       'core.settings.workspace.layoutLabel', 'core.settings.workspace.designLanguageLabel',
       'core.settings.workspace.themeLabel', 'core.settings.workspace.resetButton',
       'core.settings.workspace.resetHint', 'core.settings.workspace.undoButton',
       'core.settings.workspace.dismissButton', 'core.settings.workspace.overrideButton',
+      'core.settings.workspace.overrideHint',
       'core.settings.workspace.noticeForwardReadOnly', 'core.settings.workspace.noticeRepaired',
       'core.settings.workspace.noticeReset', 'core.settings.workspace.noticeVersionDiscarded',
       'core.settings.workspace.noticePersistFailed',

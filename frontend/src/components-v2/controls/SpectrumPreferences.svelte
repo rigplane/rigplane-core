@@ -163,9 +163,8 @@
     <h3 class="sp-card-title" id={`${uid}-step-title`}>{t('core.scope.preferences.group.step')}</h3>
     <div class="sp-rows">
       <div class="sp-row is-switch-row">
-        <div class="sp-copy">
+        <div class="sp-copy" title={t('core.scope.more.autoStep.hint')}>
           <span class="sp-row-title">{t('core.scope.more.autoStep')}</span>
-          <p class="sp-hint">{t('core.scope.more.autoStep.hint')}</p>
         </div>
         <div class="sp-control sp-control-switch">
           <UiCheckbox
@@ -179,9 +178,8 @@
         </div>
       </div>
       <div class="sp-row">
-        <div class="sp-copy">
+        <div class="sp-copy" title={t('core.scope.more.step.hint')}>
           <span class="sp-row-title" id={`${uid}-step-label`}>{t('core.scope.more.step')}</span>
-          <p class="sp-hint">{t('core.scope.more.step.hint')}</p>
         </div>
         <div class="sp-control">
           <UiSelect
@@ -201,9 +199,8 @@
     <h3 class="sp-card-title" id={`${uid}-scope-title`}>{t('core.scope.preferences.group.scope')}</h3>
     <div class="sp-rows">
       <div class="sp-row">
-        <div class="sp-copy">
+        <div class="sp-copy" title={t('core.scope.more.region.hint')}>
           <span class="sp-row-title" id={`${uid}-region-label`}>{t('core.scope.more.region')}</span>
-          <p class="sp-hint">{t('core.scope.more.region.hint')}</p>
         </div>
         <div class="sp-control">
           <UiSelect
@@ -222,9 +219,8 @@
         </div>
       </div>
       <div class="sp-row is-switch-row">
-        <div class="sp-copy">
+        <div class="sp-copy" title={t('core.scope.more.stacked.hint')}>
           <span class="sp-row-title">{t('core.scope.more.stacked')}</span>
-          <p class="sp-hint">{t('core.scope.more.stacked.hint')}</p>
         </div>
         <div class="sp-control sp-control-switch">
           <UiCheckbox
@@ -246,7 +242,7 @@
   </section>
 
   <details class="sp-card" data-testid="spectrum-pref-group-depth" open={depthOpen()}>
-    <summary class="sp-fold ui-focus-ring" onclick={(event) => toggleDepth(event)}>
+    <summary class="sp-fold ui-focus-ring" title={t('core.scope.preferences.group.depth.hint')} onclick={(event) => toggleDepth(event)}>
       <h3 class="sp-card-title">{t('core.scope.preferences.group.depth')}</h3>
       <svg class="sp-chevron" viewBox="0 0 12 7" aria-hidden="true"><path d="M1 1l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
     </summary>
@@ -254,12 +250,12 @@
       {#each stackedTraceTunables as item (item.key)}
         {@const inputId = `${uid}-tune-${item.key}`}
         <div class="sp-row">
-          <div class="sp-copy">
+          <div class="sp-copy" title={t(`core.scope.stackedTrace.tune.${item.key}.hint`)}>
             <label class="sp-row-title" for={inputId}>{t(`core.scope.stackedTrace.tune.${item.key}`)}</label>
           </div>
           <div class="sp-control">
             <div class="sp-range">
-              <input {...FEEDBACK_INTEGRATED} type="range" id={inputId} data-testid={`spectrum-pref-tune-${item.key}`}
+              <input {...FEEDBACK_INTEGRATED} type="range" id={inputId} title={t(`core.scope.stackedTrace.tune.${item.key}.hint`)} data-testid={`spectrum-pref-tune-${item.key}`}
                 data-setting={item.key} min={item.min} max={item.max} step={item.step} value={settings[item.key]}
                 oninput={(event) => setStackedTraceSettings({ [item.key]: Number(event.currentTarget.value) })} />
               <output for={inputId}>{Number(settings[item.key].toFixed(2))}</output>
@@ -268,7 +264,7 @@
         </div>
       {/each}
       <div class="sp-actions">
-        <UiButton testid="spectrum-pref-reset" onclick={() => (resetOpen = true)}>
+        <UiButton testid="spectrum-pref-reset" title={t('core.scope.preferences.depth.reset.hint')} onclick={() => (resetOpen = true)}>
           {#snippet children()}{t('core.scope.preferences.depth.reset')}{/snippet}
         </UiButton>
       </div>
@@ -282,7 +278,7 @@
 
 <style>
   /* MOR-6325: every group is a card of the dialog — a box with a header strip
-     and rows (title + hint on the left, the control in one fixed column on
+     and rows (the title on the left, the control in one fixed column on
      the right), separated by lines. On/off settings are switches. */
   .spectrum-preferences {
     display: flex;
@@ -371,13 +367,6 @@
 
   label.sp-row-title {
     cursor: pointer;
-  }
-
-  .sp-hint {
-    margin: 2px 0 0;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--ui-text-soft);
   }
 
   .sp-reason {
