@@ -153,6 +153,8 @@ class ManagedTxEffectLane:
         # the new ON. It never blocks an older release that has not
         # settled yet — the claim alone makes nothing stale.
         self._settled_on_epoch = 0
+        # Newest FORCE_RECEIVE that reached the actuator (MOR-6652).
+        self._force_receive_started: EffectToken | None = None
         self._release_token: EffectToken | None = None
         self._isolation: tuple[int, asyncio.Task[None], bool] | None = None
         self._displaced: dict[asyncio.Task[None], _Claim] = {}
@@ -205,6 +207,17 @@ class ManagedTxEffectLane:
         if isinstance(self._actuator, AbortApplicability):
             return self._actuator.abort_applicable(operation)
         return True
+
+    def release_reached_actuator(
+        self, provider_generation: int, min_epoch: int
+    ) -> bool:
+        """Whether such a FORCE_RECEIVE reached the actuator (MOR-6652)."""
+        started = self._force_receive_started
+        return (
+            started is not None
+            and started.provider_generation == provider_generation
+            and started.effect_epoch >= min_epoch
+        )
 
     async def _settle(
         self,
@@ -350,6 +363,8 @@ class ManagedTxEffectLane:
             if not self._is_current(claim):
                 return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
+            if claim.operation is ActuationOperation.FORCE_RECEIVE:
+                self._force_receive_started = claim.token
             cancellation = AttemptCancellation()
             context_token = attempt_cancellation.set(cancellation)
             try:

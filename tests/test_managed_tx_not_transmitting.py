@@ -103,6 +103,17 @@ class FakeLane:
         del token, operation, deadline_monotonic, is_current
         return None
 
+    def release_reached_actuator(
+        self, provider_generation: int, min_epoch: int
+    ) -> bool:
+        """Whether such a FORCE_RECEIVE reached this fake (MOR-6652)."""
+        return any(
+            effect.token.provider_generation == provider_generation
+            and effect.token.effect_epoch >= min_epoch
+            for effect in self.effects
+            if effect.operation is ActuationOperation.FORCE_RECEIVE
+        )
+
 
 class FakeProbe:
     """One readback register: only the latest observation counts.

@@ -174,6 +174,17 @@ class FakeLane:
             else AbortFailed(token, operation, result.value)
         )
 
+    def release_reached_actuator(
+        self, provider_generation: int, min_epoch: int
+    ) -> bool:
+        """Whether such a FORCE_RECEIVE reached this fake (MOR-6652)."""
+        return any(
+            effect.token.provider_generation == provider_generation
+            and effect.token.effect_epoch >= min_epoch
+            for effect in self.effects
+            if effect.operation is ActuationOperation.FORCE_RECEIVE
+        )
+
 
 def authority(
     *,
@@ -2065,6 +2076,74 @@ async def test_shutdown_logs_whether_its_release_was_confirmed(
             " drained the release",
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_last_write_ignores_an_earlier_overs_attempt() -> None:
+    """MOR-6652 hole: an earlier over's attempt never suppresses the new one.
+
+    The first over keys, stops and releases cleanly, so the lane saw its
+    FORCE_RECEIVE. A later stop with no new key — our unrecorded
+    transmission ends (MOR-6200) — owes a newer release on the same
+    generation whose own attempt never reached the actuator. The shutdown's
+    last write must go out anyway; a second call then stays silent.
+    """
+
+    managed, _, _, _, _, lane = authority(generation=7)
+
+    def forces() -> list[EffectToken]:
+        return [
+            effect.token
+            for effect in lane.effects
+            if effect.operation is ActuationOperation.FORCE_RECEIVE
+        ]
+
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    for _ in range(100):
+        if not (await managed.snapshot()).state.release_required:
+            break
+        await asyncio.sleep(0)
+    assert not (await managed.snapshot()).state.release_required
+    assert len(forces()) == 1
+    managed._abort_fence.unrecorded_tx = True
+    async with managed._lock:
+        managed._force_off_locked()
+    assert (await managed.snapshot()).state.release_required
+    await managed._write_release_after_drain_deadline()
+    written = forces()
+    assert len(written) == 2
+    assert written[1].effect_epoch > written[0].effect_epoch
+    assert written[1].provider_generation == 7
+    await managed._write_release_after_drain_deadline()
+    assert len(forces()) == 2
+    await managed._finish_abort_cleanup()
+    with pytest.raises(RuntimeError, match="clean RX state"):
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_deadline_last_write_warns_once_when_it_cannot_finish(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The owed last write that cannot finish warns once (MOR-6652)."""
+    managed, _, _, _, _, lane = authority(generation=7)
+    managed._abort_fence.unrecorded_tx = True
+    async with managed._lock:
+        managed._force_off_locked()
+    lane.results.append(ActuationResult.UNCERTAIN)
+    with caplog.at_level(logging.WARNING, logger=_AUTHORITY_LOGGER):
+        await managed._write_release_after_drain_deadline()
+    assert _force_receives(lane) == 1
+    hits = [
+        record
+        for record in caplog.records
+        if "may not have reached the radio" in record.getMessage()
+    ]
+    assert len(hits) == 1
+    await managed._finish_abort_cleanup()
+    with pytest.raises(RuntimeError, match="clean RX state"):
+        await managed.close()
 
 
 async def test_offline_force_off_retains_debt_and_retries_after_rearm() -> None:

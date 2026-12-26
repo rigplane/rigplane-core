@@ -41,6 +41,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+from rigplane.runtime.managed_tx_state import ActuationOperation
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
@@ -532,3 +533,292 @@ async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     await await_until(
         lambda: not rig.keyed(), timeout=15, description="the next start to release"
     )
+
+
+# ---------------------------------------------------------------------------
+# MOR-6652: the owed release is written once when the shutdown drain deadline
+# passes with the link back but the retry for the new generation never
+# reached the actuator. The deadline is the test's own event, set from inside
+# the authority dispatch for the new generation — between the retry reduce
+# and the lane claim — never a sleep; the real 3 s drain timer is not what
+# ends these drains, so no virtual clock is needed here.
+# ---------------------------------------------------------------------------
+
+_DID_NOT_COMPLETE = (
+    "last release attempt did not complete and may not have reached the radio"
+)
+
+
+def _generation(rig: _Rig) -> int | None:
+    return rig.composition.authority.snapshot_nowait().provider_generation
+
+
+def _record_release_attempts(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, *, hang: Callable[[int], bool]
+) -> tuple[asyncio.Event, list[int]]:
+    """Record the provider generation of every FORCE_RECEIVE attempt.
+
+    The attempt reaches the actuator (the lane records it as started on its
+    provider generation) before ``hang`` decides whether it hangs there
+    instead of writing, like a dead link swallowing the write. Returns the
+    event fired when the first hung attempt reaches the actuator, and the
+    provider generations of every FORCE_RECEIVE attempt in order.
+    """
+    radio = rig.radio
+    real_actuate = radio.actuate
+    started = asyncio.Event()
+    seen: list[int] = []
+
+    async def actuate(token, operation, *, is_current):
+        if operation is ActuationOperation.FORCE_RECEIVE:
+            seen.append(token.provider_generation)
+            if hang(token.provider_generation):
+                started.set()
+                await asyncio.Future()
+        return await real_actuate(token, operation, is_current=is_current)
+
+    monkeypatch.setattr(radio, "actuate", actuate)
+    return started, seen
+
+
+def _arm_drain_deadline(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, gen0: int
+) -> tuple[list[asyncio.Event], asyncio.Event]:
+    """End the shutdown drain from inside the new-generation retry dispatch.
+
+    Captures the composition shutdown's termination event, then sets it when
+    the authority dispatches effects for a newer generation than ``gen0`` —
+    between the retry reduce and the lane claim, so the retry never reaches
+    the actuator and the drain ends on the test's own event. Returns the
+    captured termination events and the deadline event the dispatch sets; an
+    unset deadline means the new-generation retry never dispatched.
+    """
+    captured: list[asyncio.Event] = []
+    deadline = asyncio.Event()
+    real_shutdown = rig.composition.shutdown
+    real_execute = rig.composition.authority._execute
+
+    async def shutdown(termination):
+        captured.append(termination)
+        return await real_shutdown(termination)
+
+    async def execute(effects, *, full_force):
+        if captured and any(e.token.provider_generation != gen0 for e in effects):
+            captured[0].set()  # the deadline
+            deadline.set()
+        return await real_execute(effects, full_force=full_force)
+
+    monkeypatch.setattr(rig.composition, "shutdown", shutdown)
+    monkeypatch.setattr(rig.composition.authority, "_execute", execute)
+    return captured, deadline
+
+
+async def _wait_for_condition(
+    rig: _Rig,
+    clock: VirtualClock | None,
+    condition: Callable[[], Any],
+    description: str,
+) -> Any:
+    """Wait for a condition on either clock: elapse the virtual one, await on real."""
+    if clock is not None:
+        return await clock.elapse_until(condition, limit=30, description=description)
+    return await await_until(condition, timeout=30, description=description)
+
+
+@pytest.mark.parametrize("rig", ["yaesu-cat", "ic7300-serial"], indirect=True)
+async def test_shutdown_deadline_writes_owed_release_on_returned_link(
+    rig: _Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    request: pytest.FixtureRequest,
+) -> None:
+    """MOR-6652 defect, on Yaesu serial and an Icom one, RED without the fix.
+
+    Keyed, the link is lost, and the quit starts with the link still down.
+    The link comes back inside the drain, and the test's own event ends the
+    drain from inside the authority dispatch for the new generation — between
+    the retry reduce and the lane claim, so the retry never reaches the
+    actuator. The fix then writes the owed release once on the new link.
+    Without the fix nothing writes it and the radio stays keyed (TERMINATED
+    either way).
+
+    The attempt into the old dead link does not count: on the Icom rig the
+    gen0 attempt reaches the actuator and is in ``seen``, and the proof is
+    the ``gen1 in seen`` assertion below — the write on the new generation
+    still happens. The Yaesu row asserts only the new-generation write: its
+    dead link never actuates, so nothing is asserted about gen0 there.
+    """
+    await _key(rig)
+    ons = rig.ons()
+    offs = rig.offs()
+    gen0 = _generation(rig)
+    assert gen0 is not None
+    _, seen = _record_release_attempts(rig, monkeypatch, hang=lambda _gen: False)
+    captured, deadline = _arm_drain_deadline(rig, monkeypatch, gen0)
+    await rig.lose_link()
+    await await_until(
+        lambda: _generation(rig) is None, timeout=20, description="SETUP: the dead link"
+    )
+    draining = asyncio.create_task(_quit(rig))
+    await await_until(
+        lambda: captured, timeout=20, description="SETUP: the shutdown to start"
+    )
+    await rig.restore()
+    gen1 = await await_until(
+        lambda: _generation(rig) not in (None, gen0) and _generation(rig),
+        timeout=20,
+        description="SETUP: the returned link",
+    )
+    assert gen1 is not None and gen1 != gen0
+    with caplog.at_level(
+        logging.WARNING, logger="rigplane.runtime.managed_tx_authority"
+    ):
+        clean = await asyncio.wait_for(draining, 20)
+    assert deadline.is_set(), (
+        "SETUP: the new-generation retry never dispatched, no deadline was set"
+    )
+    assert not clean, "the drain was recorded clean while the release was owed"
+    assert not rig.keyed(), "RADIO LEFT KEYED: the last write never reached the radio"
+    assert rig.offs() > offs, "no PTT-off reached the returned link"
+    assert rig.ons() == ons, "a key was sent on the returned link"
+    assert gen1 in seen, (
+        "the old dead-link attempt counts after all: no write on the new link, "
+        f"saw {seen}"
+    )
+    if "ic7300" in request.node.callspec.id:
+        assert gen0 in seen, (
+            f"the old dead-link attempt never reached the actuator, saw {seen}"
+        )
+    else:
+        assert "last release attempt" not in caplog.text, (
+            "the released Yaesu row warned although its last write finished"
+        )
+
+
+@pytest.mark.parametrize("rig", ["ic7300-serial"], indirect=True)
+async def test_shutdown_last_write_warns_when_it_cannot_finish(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6652: the last write hangs past its bound, RED without the fix.
+
+    The same scenario as the released row above: the link comes back inside
+    the drain and the test's own event ends it from inside the authority
+    dispatch for the new generation — between the retry reduce and the lane
+    claim, so the retry never reaches the actuator. Every attempt on the new
+    generation hangs (the backend queue never lets go), so the one last
+    write the fix makes cannot finish either: exactly one call on the new
+    generation, the result stays TERMINATED, the radio stays keyed, and one
+    WARNING says the attempt may not have reached the radio.
+    """
+    await _key(rig)
+    offs = rig.offs()
+    gen0 = _generation(rig)
+    assert gen0 is not None
+    _, seen = _record_release_attempts(rig, monkeypatch, hang=lambda gen: gen != gen0)
+    captured, deadline = _arm_drain_deadline(rig, monkeypatch, gen0)
+    await rig.lose_link()
+    await await_until(
+        lambda: _generation(rig) is None, timeout=20, description="SETUP: the dead link"
+    )
+    with caplog.at_level(
+        logging.WARNING, logger="rigplane.runtime.managed_tx_authority"
+    ):
+        draining = asyncio.create_task(_quit(rig))
+        await await_until(
+            lambda: captured, timeout=20, description="SETUP: the shutdown to start"
+        )
+        await rig.restore()
+        gen1 = await await_until(
+            lambda: _generation(rig) not in (None, gen0) and _generation(rig),
+            timeout=20,
+            description="SETUP: the returned link",
+        )
+        assert gen1 is not None and gen1 != gen0
+        clean = await asyncio.wait_for(draining, 20)
+    assert deadline.is_set(), (
+        "SETUP: the new-generation retry never dispatched, no deadline was set"
+    )
+    assert not clean, "the drain was recorded clean while the release was owed"
+    assert rig.keyed(), "the radio was released although no write ever finished"
+    assert rig.offs() == offs, "a write reached the radio although all hung"
+    assert seen == [gen0, gen1], (
+        f"expected the old-link attempt plus exactly one hung last write, saw {seen}"
+    )
+    assert _DID_NOT_COMPLETE in caplog.text, (
+        "no warning says the last attempt may not have reached the radio"
+    )
+
+
+@pytest.mark.parametrize("rig", ["ic7300-serial"], indirect=True)
+async def test_shutdown_deadline_writes_nothing_twice(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6652 exactly-once: a current-generation attempt suppresses the write.
+
+    The shutdown release reaches the actuator on the live link and hangs
+    there, so at the deadline an attempt for what is owed now has already
+    reached the actuator on the current generation. The fix writes nothing
+    more: exactly one call, still TERMINATED, and no warning from the fix.
+    """
+    await _key(rig)
+    offs = rig.offs()
+    gen0 = _generation(rig)
+    assert gen0 is not None
+    started, seen = _record_release_attempts(rig, monkeypatch, hang=lambda _gen: True)
+    async with VirtualClock.on_running_loop() as clock:
+        draining = asyncio.create_task(_quit(rig))
+        await _wait_for_condition(
+            rig, clock, started.is_set, "SETUP: the shutdown release"
+        )
+        await _wait_for_condition(rig, clock, draining.done, "the drain to finish")
+        clean = draining.result()
+    assert not clean, "the drain was recorded clean while the release was owed"
+    assert rig.keyed(), "SETUP: the hung release must leave the radio keyed"
+    assert rig.offs() == offs, "a duplicate release reached the radio"
+    assert seen == [gen0], f"expected exactly the one hung attempt, saw {seen}"
+    assert "last release attempt" not in caplog.text, (
+        "the fix wrote or warned although the current generation already saw one"
+    )
+
+
+async def test_shutdown_deadline_writes_nothing_foreign(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-6652/MOR-6200: a foreign transmission gets no write on the deadline branch.
+
+    The operator keys at the radio, so the record is clean but the shutdown
+    still queues an abort-fence cleanup: ``_start_abort_cleanup`` leaves its
+    task behind and ``_wait_for_release_or_termination`` cannot return early.
+    The wrapper sets the drain's termination event before the real
+    composition shutdown runs, so the wait returns False and the deadline
+    branch runs with a clean record — where the fix has nothing to write.
+    """
+    rig.key_at_radio()
+    offs = rig.offs()
+    _, seen = _record_release_attempts(rig, monkeypatch, hang=lambda _gen: False)
+
+    deadline_calls = 0
+    real_deadline_write = rig.composition.authority._write_release_after_drain_deadline
+
+    async def record_deadline_write() -> None:
+        nonlocal deadline_calls
+        deadline_calls += 1
+        await real_deadline_write()
+
+    real_shutdown = rig.composition.shutdown
+
+    async def shutdown_at_once(termination):
+        termination.set()  # the deadline: the drain ends before any release
+        return await real_shutdown(termination)
+
+    monkeypatch.setattr(
+        rig.composition.authority,
+        "_write_release_after_drain_deadline",
+        record_deadline_write,
+    )
+    monkeypatch.setattr(rig.composition, "shutdown", shutdown_at_once)
+    assert not await _quit(rig), "SETUP: the forced deadline should end the drain"
+    assert deadline_calls == 1, "the deadline branch never ran for the foreign TX"
+    assert seen == [], f"a FORCE_RECEIVE reached the actuator: {seen}"
+    assert rig.offs() == offs, "PTT-off written under a foreign transmission"
+    assert rig.keyed(), "the foreign transmission is gone"

@@ -215,6 +215,9 @@ _ProviderRetirement = Callable[[int], Awaitable[None]]
 ATTEMPT_TIMEOUT_S: float = 3.0
 RETRY_DELAY_S: float = 1.0
 
+#: MOR-6652: bound for the one last release write after the shutdown drain deadline.
+SHUTDOWN_RELEASE_TIMEOUT_S: float = 0.25
+
 # Upper bound for one admitted owner-specific TX audio push
 # (``owned_tx_submission``). A stuck push must never hold the
 # keying-exclusion lock, so the caller's body is cancelled (TimeoutError)
@@ -303,6 +306,8 @@ class ManagedTxAuthority:
         # both); unkeying, settlement, scheduler and shutdown never take it.
         self._tx_admission_lock = asyncio.Lock()
         self._state = ManagedTxState()
+        # MOR-6652: effect_epoch the release now owed began at.
+        self._owed_release_epoch = 0
         self._change_listeners: set[ManagedTxChangeListener] = set()
         self._provider_generation = provider_generation
         self._generation_high_water = (
@@ -1266,6 +1271,7 @@ class ManagedTxAuthority:
                     "managed TX shutdown: terminated before an accepted "
                     "force_receive drained the release"
                 )
+                await self._write_release_after_drain_deadline()
                 return ShutdownResult.TERMINATED
 
             async with self._lock:
@@ -1293,6 +1299,44 @@ class ManagedTxAuthority:
                     self._shutdown_termination = None
                     self._shutdown_task = None
             raise
+
+    async def _write_release_after_drain_deadline(self) -> None:
+        """One last FORCE_RECEIVE for the owed release (MOR-6652).
+
+        Bounded, never retried, answer ignored; owed implies ours. Only a
+        current-generation attempt for this release suppresses the write.
+        """
+        async with self._lock:
+            if not self._release_is_owed_locked():
+                return
+            generation = self._provider_generation
+            if generation is None:
+                return
+            if self._lane.release_reached_actuator(
+                generation, self._owed_release_epoch
+            ):
+                return
+            effect = ManagedTxEffect(
+                ActuationOperation.FORCE_RECEIVE,
+                EffectToken(
+                    provider_generation=generation,
+                    # Fresh epoch: the lane turns away a token it already
+                    # holds and retires older ones, so this one dispatches.
+                    effect_epoch=self._state.effect_epoch + 1,
+                    attempt_id=self._attempt_id_locked(),
+                ),
+            )
+            deadline = self._clock() + SHUTDOWN_RELEASE_TIMEOUT_S
+        settled = await self._lane.settle(
+            effect, deadline_monotonic=deadline, is_current=None
+        )
+        if settled is not None:
+            _log_release_attempt(settled)
+        if settled is None or settled.result is not ActuationResult.ACCEPTED:
+            logger.warning(
+                "managed TX shutdown: last release attempt did not complete "
+                "and may not have reached the radio"
+            )
 
     async def _wait_for_release_or_termination(
         self, termination: asyncio.Event
@@ -1660,6 +1704,9 @@ class ManagedTxAuthority:
             # This release is for what began before it; what begins while it
             # finishes is ours again (MOR-6200).
             self._abort_fence.unrecorded_tx = False
+            # MOR-6652: the epoch this release began at; the last write
+            # counts only attempts at or after it.
+            self._owed_release_epoch = self._state.effect_epoch
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
         if self._state.intent.kind is not ManagedTxIntentKind.RX:
