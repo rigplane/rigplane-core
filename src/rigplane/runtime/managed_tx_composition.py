@@ -770,9 +770,11 @@ class ManagedTxComposition:
         no write path, no second ownership judgement and no new retry live
         here.
 
-        A link that is back before the drain deadline is always released; one
-        that returns later, inside the window, is best effort. The whole
-        drain stays within 4.0 s.
+        A link that is back before the drain deadline is released, unless the
+        backend's own open try is still stuck at that moment (a serial port
+        open has its own 5 s limit and is not interrupted); one that returns
+        later, inside the window, is best effort. The whole drain stays
+        within 4.0 s.
         """
         async with self._transition_lock:
             if self._shutdown_task is None or self._shutdown_task.done():

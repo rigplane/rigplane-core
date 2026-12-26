@@ -2575,12 +2575,14 @@ async def _shutdown_managed_tx_composition(
 ) -> bool:
     """Shut managed TX down; whether it ended with no release of ours owed.
 
-    A link that is back before the drain deadline is always released: when
-    the drain expires with our release still owed, the composition tries the
-    link now and the shutdown gets one more bounded link-try window before
-    it is terminated as before. A link that returns inside that window is
-    best effort. Worst case the drain runs 4.0 s before termination; the
-    settle window after it is unchanged.
+    A link that is back before the drain deadline is released, unless the
+    backend's own open try is still stuck at that moment (a serial port open
+    has its own 5 s limit and is not interrupted): when the drain expires
+    with our release still owed, the composition tries the link now and the
+    shutdown gets one more bounded link-try window before it is terminated
+    as before. A link that returns inside that window is best effort. Worst
+    case the drain runs 4.0 s before termination; the settle window after it
+    is unchanged.
     """
     session = composition.authority.snapshot_nowait().state.intent.owner_token
     termination = asyncio.Event()
@@ -2609,8 +2611,9 @@ async def _shutdown_managed_tx_composition(
                 pass
             except Exception as exc:
                 logger.debug("managed TX shutdown: link retry failed: %r", exc)
-            if not retry.done():
-                retry.cancel()
+            finally:
+                if not retry.done():
+                    retry.cancel()
         termination.set()
         try:
             result = await asyncio.wait_for(
