@@ -642,7 +642,9 @@
      than the red fault tone used for a real disconnect. */
   .bad-link-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     margin-left: 2px;
     text-transform: uppercase;
@@ -656,13 +658,18 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     white-space: nowrap;
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dark branch keeps today's inherited state colour exactly. */
+    color: light-dark(var(--v2-text-bright), var(--indicator-color));
   }
 
   /* MOR-1791: TX codec fallback — a working state, so it borrows the
      yellow "degraded" tone rather than the red fault tone. */
   .codec-fallback-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -948,7 +955,7 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
     padding: 0;
@@ -966,7 +973,9 @@
     border-bottom: 1px solid rgba(192, 132, 252, 0.2);
     font-size: 13px;
     font-weight: 600;
-    color: #C084FC;
+    /* MOR-6393: the station name takes a readable theme colour in light
+       themes (unchanged purple in dark themes). */
+    color: light-dark(var(--v2-text-bright), #C084FC);
   }
 
   .np-close {

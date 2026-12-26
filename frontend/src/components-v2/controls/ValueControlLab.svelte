@@ -78,7 +78,7 @@
     <ValueControl
       label="SQL" value={squelch} min={0} max={255} step={1}
       renderer="knob" displayFn={rawToPercentDisplay}
-      accentColor="var(--v2-accent-amber)"
+      accentColor="var(--v2-accent-yellow)"
       onChange={(v) => { squelch = v; }}
     />
   </div>

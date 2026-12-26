@@ -209,5 +209,5 @@
   .more-note, .more-reason { display: block; }
   .more-note { color: var(--v2-text-secondary, #8e9db4); }
   .more-section summary .more-note { padding-inline-start: 1em; }
-  .more-reason { color: var(--v2-accent-amber, #c9a14a); }
+  .more-reason { color: #c9a14a; }
 </style>

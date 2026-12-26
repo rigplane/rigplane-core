@@ -2655,7 +2655,7 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border-panel, #333);
     border-radius: 8px;
     overflow: hidden;

@@ -134,7 +134,7 @@
     width: 36px;
     height: 36px;
     border-radius: 50%;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-text-dim, #444);
     color: var(--v2-text-dim, #444);
     opacity: 0;

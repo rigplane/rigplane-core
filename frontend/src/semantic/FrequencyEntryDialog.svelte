@@ -202,7 +202,7 @@
   }
   .frequency-entry-dialog {
     width: min(480px, 100%); border: 1px solid var(--v2-border-cyan);
-    border-radius: 12px; background: var(--v2-panel-bg, #12141b);
+    border-radius: 12px; background: var(--v2-bg-card);
     color: var(--v2-text-primary, #f4f6fa); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
     /* A long body (the memory list, MOR-4220) scrolls inside the viewport. */
     max-height: calc(100dvh - var(--rp-chrome-top, 0px) - 40px); overflow: auto;

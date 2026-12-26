@@ -193,7 +193,7 @@
   }
 
   .left-sidebar.cross-drop-target {
-    outline: 2px solid var(--v2-accent, #4af);
+    outline: 2px solid #4af;
     outline-offset: -2px;
   }
 
