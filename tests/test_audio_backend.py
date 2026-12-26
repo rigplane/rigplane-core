@@ -1665,6 +1665,7 @@ class TestPortAudioTxFillTargetAndDrift:
             assert bytes(outdata) == pcm
 
         assert stream._drift_ratio < 1.0
+        await stream.stop()
 
     @pytest.mark.asyncio()
     async def test_matched_clocks_hold_fill_target_with_bit_exact_copy(
