@@ -242,8 +242,16 @@ logger = logging.getLogger(__name__)
 
 # Intent param carrying the TX owner `_enqueue_command` checked (MOR-3537).
 _TX_OWNER_PARAM = "_tx_owner"
-# Refusal wording when a rejected PTT receipt proves another owner held (MOR-3684).
-_PTT_HOLDER_CONFLICT = "another client is transmitting"
+# Refusal wording when another owner holds the transmitter.
+_TX_HOLDER_CONFLICT = "another client is transmitting"
+
+
+class _CwTxHeldByOther(ControllerError):
+    def __init__(self) -> None:
+        super().__init__(ManagedTxRefusalReason.TX_HELD_BY_OTHER)
+
+    def __str__(self) -> str:
+        return _TX_HOLDER_CONFLICT
 
 
 class _ManagedPttRefused(CommandRejectedError):
@@ -1069,6 +1077,7 @@ class ControlHandler:
         clock: Callable[[], float] = time.monotonic,
         tx_owner: str | None = None,
         leaf_state_deltas: bool = False,
+        cw_send_ingress: Literal["http", "api"] | None = None,
     ) -> None:
         self._ws = ws
         # MOR-4206: the client asked for leaf state deltas (``?state_delta=2``).
@@ -1079,6 +1088,7 @@ class ControlHandler:
         self._server = server
         self._clock = clock
         self._read_only = read_only
+        self._cw_send_ingress = cw_send_ingress
         self._session_id = (
             session_id if session_id is not None else f"websocket-{time.monotonic_ns()}"
         )
@@ -2159,18 +2169,16 @@ class ControlHandler:
         controller = getattr(self._radio, "_controller_authority", None)
         if not isinstance(controller, ControllerAuthority):
             return None
-        if name.startswith("get_") or is_typed_transmission_end_command(name, params):
-            # Reads and the typed transmission end (MOR-3384: PTT off
-            # ``1C 00 00`` or the voice TX memory stop ``28 00 00``) never
-            # capture, so no remote-ticket refusal can name them either.
-            # The raw tuner off captures, like the typed set_tuner_status 0.
+        if (
+            name.startswith("get_")
+            or name == "stop_cw_text"
+            or is_typed_transmission_end_command(name, params)
+        ):
+            # Reads, CW stop, and typed transmission ends bypass ticket capture.
             return None
         ticket = controller.capture()
         # Break-in arms CW keying (MOR-3537), so enabling it is a TX start.
-        # The remote refusal uses the shared classifier (identical verdict:
-        # none of the admission names below ever ends a transmission, and
-        # a transmission end returns above); the managed-TX admission below
-        # keeps its own four-case set — send_civ/transmit_on never enter it.
+        # Raw CI-V and transmit_on have their own managed-TX checks.
         starts_tx = (
             name == "send_cw_text"
             or (
@@ -2179,15 +2187,18 @@ class ControlHandler:
             or (name == "set_tuner_status" and params.get("value") == 2)
             or (name == "set_break_in" and params.get("mode") != 0)
         )
-        if ticket.remote and starts_transmission(name, params):
-            raise ControllerError("controller_tx_unsupported")
-        # MOR-3534: while one owner holds the transmitter, CW text, VOX,
-        # TUNE and break-in from any other owner are refused like the remote
-        # ones above. The owner is server-known identity only: the bound
-        # controller session, else this handler's own socket, or the owner
-        # ``_enqueue_command`` stamped on its own intent. A request field
-        # never names it.
         authority = self._managed_tx_authority
+        if ticket.remote and starts_transmission(name, params):
+            if name != "send_cw_text" or self._cw_send_ingress != "api":
+                raise ControllerError("controller_tx_unsupported")
+            controller.validate_positive(ticket)
+            if not isinstance(authority, ManagedTxAuthority):
+                raise ControllerError("controller_not_ready", 503)
+            # The HTTP credential has no socket identity. Capture requires a
+            # live primary, which heads the controller's channel list.
+            owner = owner or controller.control_session_ids(ticket)[0]
+        # MOR-3534: the TX owner is server-known identity only. A request
+        # field never names it.
         if (
             starts_tx
             and isinstance(authority, ManagedTxAuthority)
@@ -2204,6 +2215,8 @@ class ControlHandler:
         ):
             owner = owner or ticket.tx_owner or self._tx_owner
             if authority.held_by_other(owner):
+                if name == "send_cw_text" and self._cw_send_ingress is not None:
+                    raise _CwTxHeldByOther()
                 raise ControllerError("controller_tx_unsupported")
             return owner
         return None
@@ -2284,7 +2297,8 @@ class ControlHandler:
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":
             executor = _ControlCommandExecutor(self, wait_for_completion=False)
-        elif recall_queued is not None:
+        elif recall_queued is not None or self._cw_send_ingress is not None:
+            # Keep the dedicated route's ingress on the executor recheck.
             executor = _ControlCommandExecutor(self, recall_queued=recall_queued)
         result = await self._command_service.execute(intent, executor=executor)
         return dict(result.executor_result.details or {})
@@ -2366,7 +2380,7 @@ class ControlHandler:
                 ) from exc
             if _queue_refused_for_ptt_holder(exc, pending, self._tx_owner):
                 raise _ManagedPttRefused(
-                    _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    _TX_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                 ) from exc
             reason = (
                 ManagedTxRefusalReason.OTHER
@@ -2409,7 +2423,7 @@ class ControlHandler:
         if submission.outcome is not ManagedTxOutcome.ACCEPTED:
             if _ptt_refusal_names_holder(submission, self._tx_owner):
                 raise _ManagedPttRefused(
-                    _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    _TX_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                 )
             reason = submission_refusal_reason(submission, self._tx_owner)
             if (
