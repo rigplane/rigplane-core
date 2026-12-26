@@ -802,6 +802,7 @@ class _RxPlayoutBuffer:
                 self._lag = 0.0
                 self._cadence_samples.clear()
                 self._cadence_low = None
+                self._missed.clear()
                 self._peaks.clear()
                 self._last_excursion = now
                 return None
