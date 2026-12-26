@@ -136,7 +136,8 @@ class _UdpProtocol(asyncio.DatagramProtocol):
         self._owner._record_udp_error(exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
-        logger.info("UDP connection lost [peer=%s]: %s", self._peer, exc)
+        log = logger.debug if self._owner._quiet else logger.info
+        log("UDP connection lost [peer=%s]: %s", self._peer, exc)
         close_event = self._owner._udp_close_event
         if close_event is not None:
             close_event.set()
@@ -208,6 +209,8 @@ class IcomTransport:
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._udp_peer_addr: tuple[str, int] | None = None
         self._udp_close_event: asyncio.Event | None = None
+        # Set by radio_answers(): its socket closes without an INFO line.
+        self._quiet = False
         # Sub-stream discovery (MOR-4436): while _discover() waits for
         # I-Am-Here, a ping REQUEST from the radio may arrive instead
         # (sub-streams that never send 0x04). The ping handler records its
@@ -484,7 +487,38 @@ class IcomTransport:
 
         logger.info("Reconnect complete, remote_id=0x%08X", self.remote_id)
 
-    async def _discover(self) -> None:
+    async def radio_answers(
+        self, host: str, port: int, *, local_host: str | None = None
+    ) -> bool:
+        """Ask one "Are You There" and report whether the radio answered.
+
+        For a transport of its own, used for nothing else (MOR-6716): it
+        sends no login and no DISCONNECT, so it opens no session.
+        """
+        self._quiet = True
+        self.state = ConnectionState.CONNECTING
+        self._udp_close_event = asyncio.Event()
+        try:
+            await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: _UdpProtocol(self),
+                remote_addr=(host, port),
+                local_addr=(local_host, 0) if local_host else None,
+            )
+            assert self._udp_transport is not None
+            sockname = self._udp_transport.get_extra_info("sockname")
+            self.my_id = (sockname[1] & 0xFFFF) | 0x10000
+            await self._discover(attempts=1)
+            return True
+        except (_DiscoveryTimeout, OSError):  # no answer, or no route
+            return False
+        finally:
+            if self._udp_transport is not None:
+                self._udp_transport.close()
+                self._udp_transport = None
+                await self._udp_close_event.wait()
+            self.state = ConnectionState.DISCONNECTED
+
+    async def _discover(self, *, attempts: int = DISCOVERY_RETRIES) -> None:
         """Send 'Are You There' and wait for 'I Am Here' to learn remote_id.
 
         Sub-streams that never send I-Am-Here (MOR-4436) ping the client
@@ -509,7 +543,7 @@ class IcomTransport:
         self._discovery_ping_sender = None
         loop = asyncio.get_running_loop()
         try:
-            for attempt in range(DISCOVERY_RETRIES):
+            for attempt in range(attempts):
                 pkt = self._build_control(ptype=PacketType.ARE_YOU_THERE, seq=0)
                 self._raw_send(pkt)
                 deadline = loop.time() + DISCOVERY_TIMEOUT
@@ -566,14 +600,14 @@ class IcomTransport:
                     logger.debug(
                         "Are You There attempt %d/%d — no response",
                         attempt + 1,
-                        DISCOVERY_RETRIES,
+                        attempts,
                     )
                     break
         finally:
             self._discover_ping_event = None
 
         raise _DiscoveryTimeout(
-            f"Radio did not respond to discovery after {DISCOVERY_RETRIES} attempts"
+            f"Radio did not respond to discovery after {attempts} attempts"
         )
 
     async def _ready_handshake(self) -> None:

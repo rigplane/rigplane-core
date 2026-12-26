@@ -226,6 +226,7 @@ class ControlPhaseRuntime:
         h._local_bind_host = local_bind_host
 
         _reconnect = getattr(h, "_has_connected_once", False)
+        h._control_unanswered = False
         try:
             if _reconnect:
                 await h._ctrl_transport.reconnect(
@@ -240,6 +241,7 @@ class ControlPhaseRuntime:
                     local_host=local_bind_host,
                 )
         except OSError as exc:
+            h._control_unanswered = True
             logger.warning(
                 "Radio host/control UDP open failed: %s:%d: %s", h._host, h._port, exc
             )
@@ -247,6 +249,7 @@ class ControlPhaseRuntime:
                 f"Failed to connect to {h._host}:{h._port}: {exc}"
             ) from exc
         except TimeoutError as exc:
+            h._control_unanswered = True
             logger.warning(
                 "Control discovery failed before auth: %s:%d: %s", h._host, h._port, exc
             )
