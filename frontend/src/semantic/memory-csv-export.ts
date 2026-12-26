@@ -27,7 +27,7 @@ export interface CsvExportPlan {
   /** Channels written into the file. */
   count: number;
   losses: { kind: CsvExportLoss; count: number }[];
-  /** Modes written as another one, each pair once; an import of the file gives `written`. */
+  /** Modes written as another one, each pair once; reading the file back restores the real mode on a radio that has it, unless Mode was changed. */
   modePairs: { real: string; written: string }[];
 }
 

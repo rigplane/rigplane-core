@@ -125,6 +125,14 @@ export interface MemoryCsvRowResult {
   channel: MemoryCsvChannel | null;
   error: MemoryCsvRowError | null;
   notes: MemoryCsvNote[];
+  /**
+   * The `RigPlane mode` cell (MOR-6530): the real mode, or null when the file
+   * has none, when it is invalid, when `Mode` no longer holds its spelling,
+   * or when the columns were mapped by hand. The channel keeps the `Mode`
+   * cell, so without a radio that has the real mode the row reads exactly as
+   * before this column existed.
+   */
+  rigplaneMode: string | null;
 }
 
 export type MemoryCsvFileErrorCode =

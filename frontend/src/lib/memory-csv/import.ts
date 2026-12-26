@@ -28,8 +28,11 @@ import {
   type MemoryCsvDelimiter,
 } from './table';
 import {
+  isRigplaneModeCellValid,
   MEMORY_CSV_COLUMNS,
   MEMORY_CSV_FIELD_COLUMNS,
+  RIGPLANE_MODE_COLUMN,
+  exportedCsvMode,
   parseCsvMode,
   parseDtcsPolarity,
   validateMappingKeys,
@@ -84,6 +87,18 @@ const KNOWN_HEADER = new Map<string, MemoryCsvCanonicalColumn>(
  * are the file's own header names (rule mode only).
  */
 interface RowAccess {
+  /**
+   * Index of our extra `RigPlane mode` column, or -1 when the file has none.
+   * Its cells never fail a row and never surface as dropped values.
+   */
+  rigplaneAt: number;
+  importedAt: (at: number) => boolean;
+  /**
+   * Whether the extra column may name the real mode: only for an
+   * automatically recognised layout. Columns mapped by hand never read it,
+   * so a `RigPlane mode` column left at `not-used` cannot override `Mode`.
+   */
+  rigplaneAuto: boolean;
   /** The file's own column name for every channel field it carries. */
   fieldColumns: Partial<Record<MemoryCsvField, string>>;
   cell: (cells: string[], field: MemoryCsvField) => string;
@@ -98,6 +113,7 @@ interface RowAccess {
 function ruleAccess(headers: string[]): RowAccess {
   const fieldIndex = new Map<MemoryCsvField, number>();
   const consumed = new Set<number>();
+  const rigplaneAt = headers.findIndex((header) => header.toLowerCase() === RIGPLANE_MODE_COLUMN.toLowerCase());
   headers.forEach((header, at) => {
     const canonical = KNOWN_HEADER.get(header.toLowerCase());
     const field = canonical ? MEMORY_CSV_FIELD_COLUMNS[canonical] : undefined;
@@ -112,6 +128,9 @@ function ruleAccess(headers: string[]): RowAccess {
     if (canonical && !canonicalIndex.has(canonical)) canonicalIndex.set(canonical, at);
   });
   return {
+    rigplaneAt,
+    importedAt: (at) => consumed.has(at) || canonicalIndex.get('CrossMode') === at,
+    rigplaneAuto: true,
     fieldColumns: Object.fromEntries([...fieldIndex].map(([field, at]) => [field, headers[at]])),
     cell: (cells, field) => {
       const at = fieldIndex.get(field);
@@ -136,7 +155,7 @@ function ruleAccess(headers: string[]): RowAccess {
     extras: (cells) => {
       const dropped: { column: string; value: string }[] = [];
       headers.forEach((header, at) => {
-        if (consumed.has(at)) return;
+        if (at === rigplaneAt || consumed.has(at)) return;
         const value = (cells[at] ?? '').trim();
         if (value !== '') dropped.push({ column: header, value });
       });
@@ -151,9 +170,15 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
   for (const [key, target] of Object.entries(mapping)) {
     if (target !== 'not-used' && !byField.has(target)) byField.set(target, Number(key));
   }
+  const rigplaneAt = headers?.findIndex(
+    (header) => header.toLowerCase() === RIGPLANE_MODE_COLUMN.toLowerCase(),
+  ) ?? -1;
   const label = (at: number): string => headers?.[at] || `#${at + 1}`;
   const empty: RowAccess['raw'] = () => '';
   return {
+    rigplaneAt,
+    importedAt: (at) => [...byField.values()].includes(at),
+    rigplaneAuto: false,
     fieldColumns: Object.fromEntries([...byField].map(([field, at]) => [field, label(at)])),
     cell: (cells, field) => {
       const at = byField.get(field);
@@ -170,7 +195,7 @@ function explicitAccess(mapping: MemoryCsvColumnMapping, headers: string[] | nul
       const widest = Math.max(cells.length, headers?.length ?? 0);
       for (let at = 0; at < widest; at += 1) {
         const target = mapping[at];
-        if (target !== undefined && target !== 'not-used') continue;
+        if (at === rigplaneAt || (target !== undefined && target !== 'not-used')) continue;
         const value = (cells[at] ?? '').trim();
         if (value !== '') dropped.push({ column: label(at), value });
       }
@@ -209,9 +234,11 @@ function parseRow(
     channel: null,
     error,
     notes,
+    rigplaneMode: null,
   });
 
-  const dirty = cells.findIndex((cell) => hasControlChars(cell));
+  // Our extra column never blocks a row: a bad cell there is ignored below.
+  const dirty = cells.findIndex((cell, at) => access.importedAt(at) && hasControlChars(cell));
   if (dirty !== -1) {
     return fail({ code: 'control-character', column: headers[dirty] || `#${dirty + 1}`, value: null });
   }
@@ -438,6 +465,26 @@ function parseRow(
   }
   if (rawMode !== '') channel.mode = parseCsvMode(rawMode);
 
+  // Our own extra column (MOR-6530): the real mode, carried beside the Mode
+  // cell and used only when the Mode cell still holds the spelling it
+  // exports to. Somebody who edited Mode elsewhere wins over a stale extra
+  // column; a bad cell is ignored, never a failure. Columns mapped by hand
+  // never read it. The planner picks it only for a radio that has it.
+  let rigplaneMode: string | null = null;
+  if (access.rigplaneAuto && access.rigplaneAt !== -1) {
+    const rigplaneRaw = (cells[access.rigplaneAt] ?? '').trim();
+    if (rigplaneRaw !== '') {
+      const candidate = unguardFormulaCell(rigplaneRaw);
+      if (
+        isRigplaneModeCellValid(candidate)
+        && exportedCsvMode(candidate).text.toUpperCase()
+          === unguardFormulaCell(access.cell(cells, 'mode').trim()).toUpperCase()
+      ) {
+        rigplaneMode = candidate;
+      }
+    }
+  }
+
   const grouped = access.group(cells);
   if ('error' in grouped) return fail(grouped.error);
   channel.group = grouped.value;
@@ -456,7 +503,7 @@ function parseRow(
     });
   }
 
-  return { row: line, ok: true, channel, error: null, notes };
+  return { row: line, ok: true, channel, error: null, notes, rigplaneMode };
 }
 
 export function importMemoryCsv(
@@ -510,7 +557,11 @@ export function importMemoryCsv(
   }
 
   const headers: string[] = hasHeader ? (nonBlank[0]?.cells.map((cell) => cell.trim()) ?? []) : [];
-  const body = hasHeader ? nonBlank.slice(1) : nonBlank;
+  const initialBody = hasHeader ? nonBlank.slice(1) : nonBlank;
+  const rigplaneAt = headers.findIndex((header) => header.toLowerCase() === RIGPLANE_MODE_COLUMN.toLowerCase());
+  const ignoredModeAt = options.mapping && options.mapping[rigplaneAt] !== undefined
+    && options.mapping[rigplaneAt] !== 'not-used' ? -1 : rigplaneAt;
+  const body = initialBody.filter((row) => !row.cells.every((cell, at) => at === ignoredModeAt || cell.trim() === ''));
 
   if (headers.some((header) => hasControlChars(header))) {
     return refuse('control-character', null, delimiter);
