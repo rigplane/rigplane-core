@@ -82,7 +82,7 @@
       "compressorLevel": null,
       "compressorOn": null,
       "connection": {
-        "controlConnected": false,
+        "controlConnected": true,
         "identity": null,
         "liveness": {
           "lastFrameAgeMs": null,
