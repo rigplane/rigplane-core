@@ -597,6 +597,27 @@
     return observationValue(observation, strict);
   }
 
+  /**
+   * MOR-6727 — whether the unknown-identity pair's second record has
+   * anything the compact row would paint: a frequency, a name, or a
+   * mode/filter reading. Decided from the view model alone — never the
+   * radio model. An empty record gets no column at all (no empty block;
+   * the active card and the bridge use the header width); a record with
+   * something keeps the compact row at a compact width.
+   */
+  function compactSecondHasContent(record: VfoViewModel): boolean {
+    if (observationValue(record.display?.frequencyHz, record.frequencyHz) !== null) return true;
+    if (roleLabel(record) !== '') return true;
+    for (const text of [
+      displayModeOrFilter(record, record.display?.mode, record.mode ?? null, undefined),
+      displayModeOrFilter(record, record.display?.filter, record.filter ?? null,
+        viewModel.modeFilter?.currentFilter),
+    ]) {
+      if (text !== null && text !== undefined && text !== '') return true;
+    }
+    return false;
+  }
+
   function hasDigitReadout(vfo: VfoViewModel): boolean {
     if (receiverInstruments !== undefined) return vfo.isActiveSlot
       && (vfo.receiver === 'MAIN' || receiverInstruments.subFrequency !== undefined);
@@ -1357,7 +1378,9 @@
     header, no select control (identity is chosen on the bridge keys), no
     second meter. The name and the readout keep the same tooltips the two
     full cards carried, so nothing about the link claim changes — only the
-    geometry does. Shared: every non-absolute pair renders through here.
+    geometry does. Shared: every non-absolute pair WITH something to show
+    renders through here; an empty record renders nothing at all (see the
+    pair branch below and `compactSecondHasContent`).
   -->
     {@const nameReason = panelHeaderReason(record) ?? linkReason}
     {@const mode = displayModeOrFilter(record, record.display?.mode, record.mode ?? null,
@@ -1395,8 +1418,10 @@
         <!--
           MOR-6727 — one clear active readout: the pair whose slots are not
           both observed renders the active record full and the other one
-          compact (see `standardCompactSecond`). The absolute (A/B known)
-          pair below is untouched.
+          compact (see `standardCompactSecond`) — or nothing at all when
+          that record has nothing to show (see `compactSecondHasContent`):
+          no empty block, and the card plus the bridge use the header width.
+          The absolute (A/B known) pair below is untouched.
         -->
         {@const fullRecord = standardPair.left.isActive || !standardPair.right.isActive
           ? standardPair.left : standardPair.right}
@@ -1413,7 +1438,7 @@
         </div>
         {#if standardPair.absolute}
           {@render standardInstrument(standardPair.receiver, standardPair.right)}
-        {:else}
+        {:else if compactSecondHasContent(compactRecord)}
           {@render standardCompactSecond(standardPair.receiver, compactRecord)}
         {/if}
       {:else}
@@ -1716,8 +1741,14 @@
      never paints outside its own row (`overflow: hidden` with an ellipsis
      is the backstop, not the layout: the row's content is one short line
      at every width the deck renders). Shared with every non-absolute
-     pair; the absolute (A/B known) pair keeps its two full cards. */
+     pair that has something to show; the absolute (A/B known) pair keeps
+     its two full cards. The compact column is a compact width — never the
+     half header the shared `.receiver-instrument` flex basis would give it;
+     with no second record the card and the bridge simply use that width. */
   .standard-compact-secondary { justify-content: center; }
+  [data-vfo-appearance='standard'] .standard-compact-secondary {
+    flex: 0 1 300px;
+  }
   .vfo-compact-row {
     display: flex; align-items: baseline; gap: 8px; min-width: 0;
   }

@@ -3494,9 +3494,10 @@ describe('MOR-4565 — a link that does not report a VFO change made on the radi
 // cannot name them, or a selection the radio never reported) renders the
 // active record's one full card plus the other record as a single compact
 // row — name, mode, dot-convention readout — instead of two full cards
-// that overflow each other below 1600 px. The absolute (A/B known) pair
-// is untouched. jsdom pins the shape and the hooks here; the absence of a
-// visual overlap is the real-browser e2e geometry run.
+// that overflow each other below 1600 px. A record with nothing to show
+// (no frequency, no name, no mode) gets no column at all. The absolute
+// (A/B known) pair is untouched. jsdom pins the shape and the hooks here;
+// the absence of a visual overlap is the real-browser e2e geometry run.
 describe('MOR-6727 — the unknown-identity pair is one clear card plus one compact row', () => {
   function relativePair(unselectedFreqHz: number | null) {
     const base = withReceiverIndicators('1/ab');
@@ -3509,6 +3510,7 @@ describe('MOR-6727 — the unknown-identity pair is one clear card plus one comp
           slot: { kind: 'relative', role: 'unselected' },
           frequencyHz: unselectedFreqHz,
           mode: unselectedFreqHz === null ? null : 'LSB',
+          filter: unselectedFreqHz === null ? null : 'NARROW',
           display: undefined,
         },
       ],
@@ -3532,12 +3534,16 @@ describe('MOR-6727 — the unknown-identity pair is one clear card plus one comp
     expect(drawn.join(' ')).not.toMatch(/(?:^|\s)(?:MAIN\s+)?[AB](?:\s|$)/);
   });
 
-  it('keeps the compact row reserved but empty while the second VFO has no frequency', () => {
+  it('gives an empty second VFO no column: no block, one tile, hooks gone with it', () => {
     const root = mountSurface({ viewModel: relativePair(null), appearance: 'standard' });
-    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
-    expect(compact).not.toBeNull();
-    expect(compact.querySelector('[data-vfo-freq]')?.textContent?.replace(/\s/g, '')).toBe('');
-    expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(2);
+    // MOR-6727: nothing to show (no frequency, no name, no mode/filter) →
+    // no empty block; the data hooks live only on the rendered block.
+    expect(root.querySelector('[data-compact-secondary]')).toBeNull();
+    expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(1);
+    expect(root.querySelectorAll('[data-receiver-instrument="MAIN"]')).toHaveLength(1);
+    // The one clear active readout stays on the full card.
+    expect(root.querySelector('[data-vfo-freq]')?.textContent?.replace(/\s/g, ''))
+      .toBe('7.100.000');
   });
 
   it('lights the remembered A/B key only on a link that cannot re-read the panel', () => {
