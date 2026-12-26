@@ -3882,6 +3882,7 @@ class TestFirstSignalShutdownBound:
 
         composition = MagicMock()
         composition.shutdown = AsyncMock(side_effect=run)
+        composition.retry_release_link_now = AsyncMock()
         composition.authority.snapshot_nowait.side_effect = lambda: ManagedTxProjection(
             after if started else keyed, None, None, 4
         )
@@ -4147,6 +4148,73 @@ class TestFirstSignalShutdownBound:
         assert margin > 0
         assert cli._first_signal_shutdown_bound_s() == sum(steps) + margin
 
+    def test_the_drain_plus_its_link_try_window_stays_within_four_seconds(self) -> None:
+        # A supervisor may kill the process 5 s after SIGTERM (MOR-6714).
+        from rigplane import cli
+
+        assert (
+            cli._MANAGED_TX_SHUTDOWN_DRAIN_S + cli._MANAGED_TX_SHUTDOWN_LINK_TRY_S
+            <= 4.0
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
+    async def test_a_hanging_link_retry_does_not_stretch_the_quit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+    ) -> None:
+        import asyncio
+
+        from rigplane import cli
+
+        monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_DRAIN_S", 0.05)
+        monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_LINK_TRY_S", 0.05)
+        monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_SETTLE_S", 0.05)
+        terminated: list[bool] = []
+        cancels: list[bool] = []
+        hung: list[Any] = []
+        release = asyncio.Event()
+
+        async def never_finishes(termination: asyncio.Event) -> None:
+            await termination.wait()
+            terminated.append(True)
+            await release.wait()  # still running after termination
+
+        async def hanging_retry() -> None:
+            hung.append(asyncio.current_task())
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancels.append(True)
+                await asyncio.Event().wait()  # ignore the first cancel
+
+        pending = ManagedTxEffect(
+            ActuationOperation.FORCE_RECEIVE, EffectToken(4, 2, "9")
+        )
+        composition = self._composition(
+            ManagedTxState(
+                release_plan=ReleasePlan.FORCE_RELEASE, pending_effect=pending
+            ),
+            never_finishes,
+        )
+        composition.retry_release_link_now = AsyncMock(side_effect=hanging_retry)
+        work = asyncio.ensure_future(cli._shutdown_managed_tx_composition(composition))
+        await virtual_clock.elapse(
+            cli._MANAGED_TX_SHUTDOWN_DRAIN_S
+            + cli._MANAGED_TX_SHUTDOWN_LINK_TRY_S
+            + cli._MANAGED_TX_SHUTDOWN_SETTLE_S
+            + 0.05
+        )
+        assert work.done(), "a hung link retry stretched the quit past its window"
+        assert await work is False
+        assert terminated == [True]
+        assert cancels == [True]
+        release.set()
+        for task in hung:
+            task.cancel()
+        await virtual_clock.elapse(0)
+
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
     async def test_a_managed_tx_shutdown_that_never_finishes_is_left_after_its_bound(
@@ -4160,6 +4228,7 @@ class TestFirstSignalShutdownBound:
         from rigplane import cli
 
         monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_DRAIN_S", 0.05)
+        monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_LINK_TRY_S", 0.05)
         monkeypatch.setattr(cli, "_MANAGED_TX_SHUTDOWN_SETTLE_S", 0.05)
         terminated: list[bool] = []
         release = asyncio.Event()
