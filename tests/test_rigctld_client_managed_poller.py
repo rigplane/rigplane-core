@@ -35,7 +35,10 @@ from rigplane.core.command_dispatch import (
     enqueue_command_intent,
     prepare_command_intent,
 )
+from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.exceptions import CommandError
+from rigplane.rigctld.contract import RigctldConfig
+from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
@@ -47,7 +50,7 @@ from rigplane.runtime.managed_tx_state import (
     EffectToken,
     ManagedTxOutcome,
 )
-from integration.test_tx_under_fault_matrix import _http_json
+from integration.test_tx_under_fault_matrix import _RigctldKeyClient, _http_json
 
 
 async def test_external_provider_managed_web_startup(tmp_path):
@@ -253,6 +256,100 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
     await off
     assert "T 1" not in rig.fake.commands_seen
     assert "T 0" in rig.fake.commands_seen
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("on", [True, False], ids=["key", "release"])
+async def test_cat_ptt_is_next_on_wire_with_both_external_polls_waiting(managed, on):
+    rig = managed
+    cat = RigctldServer(
+        rig.radio,
+        RigctldConfig(host="127.0.0.1", port=0),
+        allow_not_ready=True,
+        managed_tx_authority=rig.authority,
+        command_queue=rig.queue,
+        command_service=rig.server.command_service,
+    )
+    await cat.start()
+    client = _RigctldKeyClient("127.0.0.1", cat._server.sockets[0].getsockname()[1])
+    gate = rig.radio._transport._exchange_gate
+    tasks = []
+    delay = 0.25
+    try:
+        await client.connect()
+        async with VirtualClock.on_running_loop() as clock:
+            if not on:
+                # Prime the CAT session's lease before introducing polling traffic.
+                key = asyncio.create_task(client.key())
+                tasks.append(key)
+                await await_until(lambda: rig.queue.has_commands)
+                drain = asyncio.create_task(rig.poller._drain_commands())
+                tasks.append(drain)
+                await await_until_released(lambda: key.done() and drain.done(), clock)
+                assert await key
+                await drain
+
+            rig.fake.behavior.response_delay = delay
+            rig.fake.behavior.command_delays["T"] = 0.0
+            offset = len(rig.fake.commands_seen)
+            active_read = asyncio.create_task(rig.radio.get_mode())
+            tasks.append(active_read)
+            await await_until_released(
+                lambda: len(rig.fake.commands_seen) > offset, clock, step=0.005
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+            await rig.poller.start()
+            await await_until(lambda: len(gate._waiters[ExchangeTier.ORDINARY]) == 2)
+
+            request = asyncio.create_task(client.key() if on else client.unkey())
+            tasks.append(request)
+            if on:
+                await await_until(
+                    lambda: rig.queue.has_commands
+                    or bool(gate._waiters[ExchangeTier.URGENT]),
+                    description="CAT key reaching the command queue or exchange gate",
+                )
+            else:
+                await await_until(
+                    lambda: bool(gate._waiters[ExchangeTier.FORCE_RELEASE]),
+                    description="CAT unkey reaching the exchange gate",
+                )
+
+            await clock.elapse(delay)
+            await await_until(
+                active_read.done, description="the on-wire mode reply"
+            )
+            await active_read
+            # Allow the transport's pre-send drain, without allowing another
+            # slow read to finish. Wait for socket delivery with time frozen.
+            await clock.elapse(0.01)
+            await await_until(
+                lambda: len(rig.fake.commands_seen) >= offset + 2,
+                description="the first command after the mode reply",
+            )
+            assert rig.fake.commands_seen[offset : offset + 2] == ["m", f"T {int(on)}"]
+            await await_until(request.done, description="the CAT reply")
+            assert await request
+            if on:
+                assert rig.fake.state.ptt == 1
+                request = asyncio.create_task(client.unkey())
+                tasks.append(request)
+                await await_until_released(request.done, clock, step=0.005)
+                assert await request
+            await await_until_released(
+                lambda: not rig.composition.release_required, clock, step=0.005
+            )
+            assert rig.fake.state.ptt == 0
+            if not on:
+                assert rig.fake.commands_seen[offset + 2] == "t"
+    finally:
+        rig.fake.behavior.response_delay = 0.0
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
+        await cat.stop()
+        await rig.poller.stop()
 
 
 _COMMAND_PATH = "/api/v1/managed-transmit/command"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from enum import IntEnum
 
@@ -25,17 +25,48 @@ class PriorityExchangeGate:
 
     def __init__(self) -> None:
         self._active = False
+        self._ordinary_blocked: Callable[[], bool] | None = None
         self._waiters: dict[ExchangeTier, deque[asyncio.Future[None]]] = {
             tier: deque() for tier in ExchangeTier
         }
 
-    async def _admit(self, *, tier: ExchangeTier) -> None:
+    def set_ordinary_blocker(self, blocked: Callable[[], bool] | None) -> None:
+        """Hold ordinary traffic while higher-priority work is being dispatched."""
+        self._ordinary_blocked = blocked
+        self.wake()
+
+    def wake(self) -> None:
+        """Reconsider parked waiters after the ordinary blocker changes state."""
         if not self._active:
+            self._release()
+
+    def _blocked(self, tier: ExchangeTier) -> bool:
+        return (
+            tier is ExchangeTier.ORDINARY
+            and self._ordinary_blocked is not None
+            and self._ordinary_blocked()
+        )
+
+    def should_yield(self, tier: ExchangeTier) -> bool:
+        """Recheck priority after an asynchronous preflight, before sending."""
+        return self._blocked(tier) or any(
+            not waiter.done()
+            for higher in ExchangeTier
+            if higher < tier
+            for waiter in self._waiters[higher]
+        )
+
+    async def _admit(self, *, tier: ExchangeTier, retry: bool) -> None:
+        queue = self._waiters[tier]
+        if not self._active and not queue and not self._blocked(tier):
             self._active = True
             return
-        queue = self._waiters[tier]
         waiter = asyncio.get_running_loop().create_future()
-        queue.append(waiter)
+        if retry:
+            queue.appendleft(waiter)
+        else:
+            queue.append(waiter)
+        self.wake()
         try:
             await waiter
         except asyncio.CancelledError:
@@ -47,21 +78,24 @@ class PriorityExchangeGate:
 
     def _release(self) -> None:
         for tier in ExchangeTier:
+            if self._blocked(tier):
+                continue
             queue = self._waiters[tier]
             while queue:
                 waiter = queue.popleft()
                 if not waiter.done():
+                    self._active = True
                     waiter.set_result(None)
                     return
         self._active = False
 
     @asynccontextmanager
     async def exchange(
-        self, *, tier: ExchangeTier = ExchangeTier.ORDINARY
+        self, *, tier: ExchangeTier = ExchangeTier.ORDINARY, retry: bool = False
     ) -> AsyncIterator[None]:
         """Hold the single exchange slot until the context exits."""
 
-        await self._admit(tier=tier)
+        await self._admit(tier=tier, retry=retry)
         try:
             yield
         finally:
