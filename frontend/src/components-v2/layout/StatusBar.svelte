@@ -110,6 +110,8 @@
   import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
   import SendReportDialog from '../dialogs/SendReportDialog.svelte';
   import { runtime, type EibiStation } from '$lib/runtime';
+  import { watchCarrier } from '$lib/runtime/carrier-watch';
+  import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { t } from '$lib/i18n';
   import {
     getRadioLinkState,
@@ -121,10 +123,11 @@
     getRadioReady,
     getRadioHealth,
   } from '$lib/stores/connection.svelte';
-  import { getActiveFrequencyHz } from '$lib/runtime/adapters/panel-adapters';
+  import { getActiveFrequencyHz, getActiveMode } from '$lib/runtime/adapters/panel-adapters';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { getAudioState } from '$lib/stores/audio.svelte';
   import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
+  import { getBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
   import { hasAnyScope, hasAudio, hasSpectrum, hasCapability } from '$lib/stores/capabilities.svelte';
   import { getLayoutMode, setLayoutMode, type LayoutMode } from '$lib/stores/layout.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -317,12 +320,45 @@
   let reportOpen = $state(false);
 
   // ── Now Playing (EiBi identification) ──
-  let nowPlaying = $state<EibiStation | null>(null);
+  let identified = $state<EibiStation | null>(null);
   /** When the shown entry leaves the schedule (`Date.now()` ms), if it says so. */
-  let nowPlayingEndsAt = $state<number | null>(null);
+  let identifiedEndsAt = $state<number | null>(null);
+  let identifiedAmateur = $state(false);
   let nowPlayingExpanded = $state(false);
   let identifyTimer: ReturnType<typeof setTimeout> | null = null;
   let lastIdentifiedFreq = 0;
+  let lastIdentifiedRegion: string | null = null;
+
+  /** AM names: the radio profiles' own, then Hamlib's (external rigctld). */
+  const AM_MODES: ReadonlySet<string> = new Set(['AM', 'AM-N', 'AMN', 'AMS', 'SAM', 'SAL', 'SAH']);
+  // MOR-6492: on an amateur segment outside AM the timetable alone names no
+  // station; the hint needs the station's carrier in the panorama.
+  let carrierChannelHz = $derived(
+    identified && identifiedAmateur && !AM_MODES.has(getActiveMode() ?? '') ? identified.freq_khz * 1000 : null,
+  );
+  let carrierPresent = $state(false);
+  let nowPlaying = $derived(carrierChannelHz === null || carrierPresent ? identified : null);
+  let txController: ReturnType<typeof getManagedAppTxController> | null = null;
+  try {
+    txController = getManagedAppTxController();
+  } catch {
+    // Mounted without the provider: no transmission of ours to leave out.
+  }
+  $effect(() => {
+    if (carrierChannelHz === null) return;
+    const stop = watchCarrier(runtime.scope.stream('hardware'), carrierChannelHz, {
+      transmitting: () => {
+        const tx = txController?.snapshot();
+        return tx?.radioTx === 'on' || tx?.txRisk === 'confirmed-on';
+      },
+      onChange: (present) => { carrierPresent = present; },
+    });
+    return () => { stop(); carrierPresent = false; };
+  });
+  // A popup that went away with its hint must not keep the lookups paused.
+  $effect(() => {
+    if (!nowPlaying) nowPlayingExpanded = false;
+  });
 
   // MOR-4213: a derived number, so the effect below re-runs only when the
   // active frequency changes. Read directly, every state delivery re-ran the
@@ -332,20 +368,22 @@
 
   async function identifyStation(freq: number): Promise<void> {
     lastIdentifiedFreq = freq;
+    lastIdentifiedRegion = getBandPlanRegion();
     const result = await runtime.system.identifyFrequency(freq);
     if (freq !== lastIdentifiedFreq) return; // a later lookup owns the hint
-    nowPlaying = result?.stations?.[0] ?? null;
-    nowPlayingEndsAt = nowPlaying?.on_air_for_s === undefined
-      ? null : Date.now() + nowPlaying.on_air_for_s * 1000;
+    identified = result?.stations?.[0] ?? null;
+    identifiedAmateur = result?.amateur ?? false;
+    identifiedEndsAt = identified?.on_air_for_s === undefined
+      ? null : Date.now() + identified.on_air_for_s * 1000;
   }
 
   // MOR-6492: ask again when the shown entry ends. An open popup keeps its
   // entry; closing it re-runs this effect.
   $effect(() => {
-    if (nowPlayingExpanded || nowPlayingEndsAt === null) return;
+    if (nowPlayingExpanded || identifiedEndsAt === null) return;
     const timer = setTimeout(
       () => void identifyStation(lastIdentifiedFreq),
-      Math.max(0, nowPlayingEndsAt - Date.now()),
+      Math.max(0, identifiedEndsAt - Date.now()),
     );
     return () => clearTimeout(timer);
   });
@@ -360,7 +398,9 @@
     // `null` is "not observed"; `0` was never a real tuned frequency. Both
     // mean "nothing to identify" — the same short-circuit this guard applied
     // before A15 replaced the store read, so the idle render is unchanged.
-    if (!freq || Math.abs(freq - lastIdentifiedFreq) < 500) return;
+    // The reply's `amateur` follows the band-plan region.
+    const sameRegion = getBandPlanRegion() === lastIdentifiedRegion;
+    if (!freq || (sameRegion && Math.abs(freq - lastIdentifiedFreq) < 500)) return;
 
     // Debounce: wait 800ms after freq stops changing
     if (identifyTimer) clearTimeout(identifyTimer);
@@ -495,7 +535,7 @@
     {#if nowPlaying}
       <button type="button" class="now-playing" onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
         <span class="np-icon">📻</span>
-        <span class="np-station">{nowPlaying.station}</span>
+        <span class="np-station">{carrierChannelHz === null ? nowPlaying.station : t('core.statusbar.nowPlaying.probably', { station: nowPlaying.station })}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
         {#if nowPlaying.on_air && nowPlaying.time_str !== 'local'}<span class="np-schedule">{t('core.statusbar.nowPlaying.bySchedule')}</span>{/if}
       </button>

@@ -81,23 +81,33 @@ def _eibi_station(khz: float, name: str) -> dict:
     ).to_dict()
 
 
-def _eibi_identify_reply(khz: int, name: str) -> dict:
-    from rigplane.web.eibi import EiBiProvider
+async def _eibi_identify_replies(channels: dict[int, str]) -> dict[int, Any]:
+    from test_web_auth_compare_digest import _MemoryWriter
 
+    from rigplane.web.eibi import EiBiProvider
+    from rigplane.web.server import WebConfig, WebServer
+
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    server._band_plan.load()
+    replies = {}
     with tempfile.TemporaryDirectory() as cache:
-        row = f"{khz};0000-2400;;USA;{name};E;NAm;;1;;\n"
-        (Path(cache) / "eibi.csv").write_text(row, encoding="latin-1")
-        provider = EiBiProvider(cache_dir=cache)
-        asyncio.run(provider.load_cache())
-        stations = provider.identify(khz * 1000)
-    return {"stations": _mask_volatile(stations), "freq_hz": khz * 1000}
+        rows = [f"{k};0000-2400;;USA;{n};E;NAm;;1;;\n" for k, n in channels.items()]
+        (Path(cache) / "eibi.csv").write_text("".join(rows), encoding="latin-1")
+        server._eibi = EiBiProvider(cache_dir=cache)
+        await server._eibi.load_cache()
+        for khz in channels:
+            writer = _MemoryWriter()
+            path = "/api/v1/eibi/identify"
+            query = {"freq": [str(khz * 1000)]}
+            await server._handle_http(writer, "GET", path, {}, None, query)
+            body = json.loads(writer.buffer.split(b"\r\n\r\n", 1)[1])
+            replies[khz * 1000] = _mask_volatile(body)
+    return replies
 
 
 def _render_eibi_identify_replies() -> Any:
-    return {
-        14_074_000: _eibi_identify_reply(14_074, "Station A"),
-        7_074_000: _eibi_identify_reply(7_074, "Station B"),
-    }
+    channels = {14_074: "Station A", 7_074: "Station B", 9_420: "Station C"}
+    return asyncio.run(_eibi_identify_replies(channels))
 
 
 def _render_host_api_v3_documents() -> Any:

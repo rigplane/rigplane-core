@@ -319,6 +319,13 @@ class BandPlanRegistry:
             result.append(seg)
         return result
 
+    def in_amateur_segment(self, freq_hz: int) -> bool:
+        """True when an amateur segment of the region holds *freq_hz* (end excluded)."""
+        return any(
+            seg["start"] <= freq_hz < seg["end"]
+            for seg in self.get_segments(freq_hz, freq_hz, ["ham"])
+        )
+
     def get_layers(self) -> list[dict[str, Any]]:
         """Return all loaded layers with metadata."""
         return sorted(

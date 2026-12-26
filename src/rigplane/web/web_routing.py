@@ -632,7 +632,7 @@ async def _handle_route_eibi_identify(
 
     freq = int((query or {}).get("freq", ["0"])[0])
     tol = int((query or {}).get("tolerance", [IDENTIFY_TOLERANCE_HZ])[0])
-    matches = server._eibi.identify(freq, tol)
+    matches = server._eibi.identify(freq, tol, server._band_plan.region)
 
     # Fallback to FCC for US AM stations if no EiBi match
     if not matches and 530_000 <= freq <= 1_700_000:
@@ -644,7 +644,11 @@ async def _handle_route_eibi_identify(
             logger.debug("fcc identify fallback failed")
 
     body = json.dumps(
-        {"stations": matches, "freq_hz": freq},
+        {
+            "stations": matches,
+            "freq_hz": freq,
+            "amateur": server._band_plan.in_amateur_segment(freq),
+        },
         separators=(",", ":"),
     ).encode()
     await _server_mod._send_response(

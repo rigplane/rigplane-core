@@ -152,7 +152,7 @@ These routes are part of the Pro/supervisor compatibility surface:
 | `GET` | `/api/v1/eibi/status` | EiBi loader status |
 | `GET` | `/api/v1/eibi/stations` | EiBi station list (paged/filterable) |
 | `GET` | `/api/v1/eibi/segments?start=<hz>&end=<hz>&on_air=true` | EiBi overlay segments |
-| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Broadcast stations scheduled now within `tolerance` of `freq` (default 2000 Hz); `on_air_for_s` is the time until an entry leaves the schedule |
+| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Broadcast stations scheduled now within `tolerance` of `freq` (default 2000 Hz); `on_air_for_s` is the time until an entry leaves the schedule, `amateur` tells whether `freq` is in an amateur segment of the band-plan region |
 | `GET` | `/api/v1/eibi/bands` | EiBi frequency bands |
 | `POST` | `/api/v1/transport/webrtc/offer` | Gated WebRTC DataChannel SDP exchange |
 | `POST` | `/api/v1/transport/webrtc/ice-candidate` | Gated WebRTC ICE trickle for a negotiated session |

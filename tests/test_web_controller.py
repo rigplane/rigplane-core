@@ -575,6 +575,7 @@ async def test_eibi_refresh_writes_catalogue_cache_for_current_controller(
 async def test_eibi_identify_route_matches_the_channel_only(station, eibi_catalogue):
     server, _ = station
     await request(server, "POST", "/api/v1/eibi/fetch", {"force": False})
+    server._band_plan.load()
 
     async def identify(**query):
         writer = Writer()
@@ -586,12 +587,20 @@ async def test_eibi_identify_route_matches_the_channel_only(station, eibi_catalo
             None,
             {name: [str(value)] for name, value in query.items()},
         )
-        return [entry["station"] for entry in writer.payload["stations"]]
+        reply = writer.payload
+        reply["stations"] = [entry["station"] for entry in reply["stations"]]
+        return reply
 
-    assert await identify(freq=6_070_000) == ["Test Station"]
-    assert await identify(freq=6_074_000) == []
+    assert await identify(freq=6_070_000) == {
+        "stations": ["Test Station"],
+        "freq_hz": 6_070_000,
+        "amateur": False,
+    }
+    assert (await identify(freq=6_074_000))["stations"] == []
     # A caller that names its own tolerance keeps it.
-    assert await identify(freq=6_074_000, tolerance=5_000) == ["Test Station"]
+    wide = await identify(freq=6_074_000, tolerance=5_000)
+    assert wide["stations"] == ["Test Station"]
+    assert (await identify(freq=7_074_000))["amateur"] is True
 
 
 async def test_eibi_refresh_exception_is_typed_and_logged(

@@ -72,6 +72,10 @@ describe('locale catalog parity (MOR-2715)', () => {
     expect(enUSCatalog[key]).toBe('By schedule');
     expect(CATALOGS['ru-RU'][key]).toBe('По расписанию');
     expect(CATALOGS['ja-JP'][key]).toBe('番組表');
+    const probably = 'core.statusbar.nowPlaying.probably';
+    expect(enUSCatalog[probably]).toBe('Probably: {station}');
+    expect(CATALOGS['ru-RU'][probably]).toBe('Вероятно: {station}');
+    expect(CATALOGS['ja-JP'][probably]).toBe('推定: {station}');
   });
 
   for (const [locale, catalog] of Object.entries(CATALOGS)) {
