@@ -372,13 +372,11 @@ async function setPressed(toggle: Locator, pressed: boolean, open: () => Promise
 
 async function openMore(page: Page, more: Locator) {
   const dialog = page.getByRole('dialog', { name: 'More scope controls' });
-  // A controller lease lapse (MOR-5983) removes the key and the panel for a moment and brings MORE back open, so one
-  // "is the dialog visible" reading followed by a click can press onto the panel's own backdrop (MOR-6625).
-  // Converge instead: press the key only while it says closed, within the 20 s the two waits had before.
-  await expect(async () => {
-    if (await more.getAttribute('aria-expanded', { timeout: 5_000 }) === 'false') await more.click({ timeout: 5_000 });
-    await expect(dialog).toBeVisible({ timeout: 5_000 });
-  }).toPass({ timeout: 20_000 });
+  // A controller lease lapse (MOR-5983) removes the key and the panel for a moment and brings MORE back open, so ask
+  // the key, which answers once it exists again, not the dialog (MOR-6625). One press: a panel that closes by itself
+  // has to fail here (MOR-6564).
+  if (await more.getAttribute('aria-expanded', { timeout: 10_000 }) === 'false') await more.click({ timeout: 10_000 });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
 }
 
 async function radioRef(page: Page) {
