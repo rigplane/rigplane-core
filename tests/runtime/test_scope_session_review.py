@@ -301,9 +301,11 @@ async def test_sdk_frames_stay_visible_when_web_pauses(sdk):
             try:
                 for _ in range(3):
                     await asyncio.wait_for(arrivals.get(), _STUCK_S)
+                # The three arrivals prove the flow. A short silence window here
+                # would measure the runner's scheduling, not the scope (MOR-6789).
                 assert (
                     radio.scope_session()
-                    .health(civ_flowing=True, silence_seconds=0.05)
+                    .health(civ_flowing=True, silence_seconds=_STUCK_S)
                     .hidden
                     is False
                 )
@@ -429,8 +431,11 @@ async def test_sub_fixed_slot_capture_preserves_main_selected_edge(sdk):
             message = await ws.receive(timeout=_STUCK_S)
             assert message.type is aiohttp.WSMsgType.TEXT
             assert '"error"' not in message.data
-            assert sim.views[1][2] == 2
-            assert radio._scope_controls().receiver == 0
+            # A grant can precede the radio write: a session that is not ready yet
+            # defers it (MOR-6789). Wait for the write and the MAIN reselect.
+            assert await await_until(
+                lambda: sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
+            )
             assert radio._scope_controls().edge == sim.views[0][2] == 1
 
 
