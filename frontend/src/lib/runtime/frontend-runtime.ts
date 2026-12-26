@@ -97,6 +97,7 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
+  private _rxResourceStarted = false;
   /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
   private _rxRadioWasAway = false;
   private _ended = false;
@@ -131,14 +132,17 @@ class FrontendRuntime {
   });
 
   constructor() {
-    // TX audio failures reach the operator through the existing notification
+    // Audio failures reach the operator through the existing notification
     // bus; lib/audio must not import transport directly
     // (radio-authority/structural-boundary), so the sink is injected here.
     audioManager.setOperatorNotifier((level, message, code, params) => (
       params
         ? transport.emitLocalNotification(level, message, code, params)
         : transport.emitLocalNotification(level, message, code)
-    ));
+    ), {
+      retryPending: () => this._rxRestartPending(),
+      clearFailures: (codes) => transport.clearLocalNotifications(codes),
+    });
 
     presentationResources.configure('hardware-scope', {
       available: false,
@@ -154,7 +158,11 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          this._startRxAudio();
+          // The lease's first start belongs to the LIVE press, even if the
+          // resource only became available after the press.
+          const automatic = this._rxResourceStarted;
+          this._rxResourceStarted = true;
+          this._startRxAudio(automatic);
           return audioManager;
         },
         stop: () => {
@@ -556,15 +564,21 @@ class FrontendRuntime {
     };
   }
 
-  private _startRxAudio(): void {
+  private _startRxAudio(automatic = false): void {
     this._rxRadioWasAway = radio.current?.connection?.radioReady !== true;
-    audioManager.startRx();
+    if (automatic) audioManager.startRx({ automatic: true });
+    else audioManager.startRx();
   }
 
   /** LIVE is still wanted but not running: the station refused the start. */
   private _rxStoppedUnderDemand(): boolean {
     return this._rxAudioLease !== null && !audioManager.rxEnabled
       && presentationResources.snapshot('rx-audio').activeHandle !== undefined;
+  }
+
+  private _rxRestartPending(): boolean {
+    // A disconnect in progress still delivers state.
+    return this._rxRadioWasAway && this._rxStoppedUnderDemand() && systemController.clientConnected;
   }
 
   /**
@@ -577,15 +591,14 @@ class FrontendRuntime {
       this._rxRadioWasAway = true;
       return;
     }
-    if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
-    // A disconnect in progress still delivers state; it must not restart audio.
-    if (!systemController.clientConnected) return;
-    this._startRxAudio();
+    if (!this._rxRestartPending()) return;
+    this._startRxAudio(true);
   }
 
   setRxLive(live: boolean): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
+        this._rxResourceStarted = false;
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
       } else if (!this._ended && getAudioState().rxError && this._rxStoppedUnderDemand()) {
         // A LIVE press after a refusal asks again.

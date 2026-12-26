@@ -1510,8 +1510,22 @@ export function sendCommand(
   });
 }
 
-export function onMessage(handler: MessageHandler): () => void {
-  return _ctrl.onMessage(handler);
+type NotificationClearHandler = (codes: readonly string[]) => void;
+const localNotificationClearHandlers = new Set<NotificationClearHandler>();
+
+export function onMessage(handler: MessageHandler, onNotificationClear?: NotificationClearHandler): () => void {
+  const unsubscribe = _ctrl.onMessage(handler);
+  if (!onNotificationClear) return unsubscribe;
+  localNotificationClearHandlers.add(onNotificationClear);
+  return () => {
+    unsubscribe();
+    localNotificationClearHandlers.delete(onNotificationClear);
+  };
+}
+
+/** Dismiss previously emitted notices by code. Only local producers can clear them. */
+export function clearLocalNotifications(codes: readonly string[]): void {
+  localNotificationClearHandlers.forEach((handler) => handler(codes));
 }
 
 /** @deprecated Use onMessage */

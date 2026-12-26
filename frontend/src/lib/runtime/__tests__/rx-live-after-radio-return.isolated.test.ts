@@ -1,5 +1,5 @@
 /**
- * MOR-6056: LIVE receive audio after a USB radio is switched off and on.
+ * MOR-6056 / MOR-6717: LIVE receive audio across radio outages.
  *
  * Real FrontendRuntime, resource demand, control WsChannel, stores and
  * AudioManager. Faked: the two sockets, the capabilities request, the
@@ -12,6 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockWebSocket, instances } from '../../transport/__tests__/support/fake-ws-backend';
+import { AUDIO_HEADER_SIZE, CODEC_PCM16, FRAME_DURATION_MS, MSG_TYPE_RX, SAMPLE_RATE } from '../../audio/constants';
 
 const station = vi.hoisted(() => ({ generation: 0 }));
 
@@ -92,7 +93,7 @@ const receiver = {
 
 let revision = 0;
 
-function sendState(socket: MockWebSocket, radioReady: boolean): void {
+function sendState(socket: MockWebSocket, radioReady: boolean, rigConnected = radioReady): void {
   revision += 1;
   const stamp = {
     revision, stateRevision: revision, freshnessRevision: revision,
@@ -107,7 +108,7 @@ function sendState(socket: MockWebSocket, radioReady: boolean): void {
         ...stamp, updatedAt: '2026-12-25T00:00:00Z', active: 'MAIN', ptt: false,
         split: false, dualWatch: false, tunerStatus: 0, main: receiver, sub: receiver,
         txTarget: { status: 'unknown', reason: 'not-observed' },
-        connection: { rigConnected: radioReady, radioReady, controlConnected: true },
+        connection: { rigConnected, radioReady, controlConnected: true },
       },
     },
   }));
@@ -139,6 +140,26 @@ function refuse(socket: MockWebSocket, reason = 'other'): void {
   }));
 }
 
+const RADIO_NOT_CONNECTED_TOAST = 'rxAudioRadioNotConnected';
+
+function sendAudioFormat(socket: MockWebSocket): void {
+  socket.simulateMessage(JSON.stringify({
+    type: 'audio_format', codec: 'pcm16', sample_rate: SAMPLE_RATE, channels: 1,
+  }));
+}
+
+function sendRxAudio(socket: MockWebSocket): void {
+  const frame = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+  const header = new DataView(frame);
+  header.setUint8(0, MSG_TYPE_RX);
+  header.setUint8(1, CODEC_PCM16);
+  header.setUint16(4, SAMPLE_RATE / 100, true);
+  header.setUint8(6, 1);
+  header.setUint8(7, FRAME_DURATION_MS);
+  header.setInt16(AUDIO_HEADER_SIZE, 1, true);
+  socket.simulateMessage(frame);
+}
+
 /** Anything the page sent that could key the radio or open transmit audio. */
 const transmitFrames = () => instances.flatMap((socket) => socket.sent).filter(
   (raw) => /"direction":"tx"|"name":"(ptt|transmit)/.test(raw));
@@ -146,8 +167,11 @@ const transmitFrames = () => instances.flatMap((socket) => socket.sent).filter(
 describe('LIVE receive audio across a radio power cycle', () => {
   let originalWebSocket: typeof WebSocket;
   let cleanup: (() => Promise<void>) | null = null;
+  let stopWatchingToasts: (() => void) | undefined;
+  const visibleToasts = new Set<string>();
 
   beforeEach(() => {
+    visibleToasts.clear();
     instances.length = 0;
     revision = 0;
     station.generation = 0;
@@ -159,6 +183,8 @@ describe('LIVE receive audio across a radio power cycle', () => {
   });
 
   afterEach(async () => {
+    stopWatchingToasts?.();
+    stopWatchingToasts = undefined;
     await cleanup?.();
     cleanup = null;
     vi.useRealTimers();
@@ -192,6 +218,15 @@ describe('LIVE receive audio across a radio power cycle', () => {
     }
     await vi.advanceTimersByTimeAsync(10_000);
     await openPending();
+  }
+
+  async function watchToasts(): Promise<void> {
+    const { onMessage } = await import('$lib/transport/ws-client');
+    stopWatchingToasts = onMessage((message) => {
+      if (message.type === 'notification' && message.code) visibleToasts.add(message.code);
+    }, (codes) => {
+      for (const code of codes) visibleToasts.delete(code);
+    });
   }
 
   it('asks again when the radio is back on a control socket that stayed open', async () => {
@@ -235,6 +270,110 @@ describe('LIVE receive audio across a radio power cycle', () => {
 
     expect(rxStarts()).toBe(asked + 1);
     expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('keeps two USB resource restart refusals quiet until RX arrives', async () => {
+    await watchToasts();
+    const runtime = await listening();
+    sendRxAudio(audio());
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await attemptStarts();
+      // Each new generation restarts the resource while the radio is away.
+      expect(runtime.rxEnabled).toBe(true);
+      refuse(audio(), 'radio_not_connected');
+      await settle();
+      expect(runtime.rxEnabled).toBe(false);
+      expect([...visibleToasts]).toEqual([]);
+    }
+
+    await radioReturns();
+    expect(runtime.rxEnabled).toBe(true);
+    sendRxAudio(audio());
+    expect([...visibleToasts]).toEqual([]);
+  });
+
+  it('keeps two network refusals quiet before and after a ready state', async () => {
+    await watchToasts();
+    const runtime = await listening();
+    sendRxAudio(audio());
+    sendState(control(), false, true);
+    await settle();
+    audio().simulateClose(1006, '');
+    await vi.advanceTimersByTimeAsync(3_000);
+    await openPending();
+
+    refuse(audio(), 'radio_not_connected');
+    await settle();
+    expect(runtime.rxEnabled).toBe(false);
+    expect([...visibleToasts]).toEqual([]);
+
+    await radioReturns();
+    expect(runtime.rxEnabled).toBe(true);
+    // The link drops and returns again while the refusal is in flight.
+    sendState(control(), false, true);
+    sendState(control(), true);
+    refuse(audio(), 'radio_not_connected');
+    expect(runtime.rxEnabled).toBe(false);
+    expect([...visibleToasts]).toEqual([]);
+
+    await settle();
+    await openPending();
+    expect(runtime.rxEnabled).toBe(true);
+    sendRxAudio(audio());
+    expect([...visibleToasts]).toEqual([]);
+  });
+
+  it('shows a refused LIVE press even while an automatic retry is pending', async () => {
+    await watchToasts();
+    const runtime = await listening();
+    await attemptStarts();
+    refuse(audio(), 'radio_not_connected');
+    await settle();
+    expect([...visibleToasts]).toEqual([]);
+
+    runtime.setRxLive(true);
+    await openPending();
+    refuse(audio(), 'radio_not_connected');
+    expect(runtime.rxEnabled).toBe(false);
+    expect([...visibleToasts]).toEqual([RADIO_NOT_CONNECTED_TOAST]);
+  });
+
+  it('shows an automatic refusal when LIVE has no further restart pending', async () => {
+    await watchToasts();
+    const runtime = await listening();
+    await attemptStarts();
+    refuse(audio(), 'radio_not_connected');
+    await settle();
+    expect([...visibleToasts]).toEqual([]);
+
+    await radioReturns();
+    expect(runtime.rxEnabled).toBe(true);
+    refuse(audio(), 'radio_not_connected');
+    await radioReturns(3);
+    expect(runtime.rxEnabled).toBe(false);
+    expect([...visibleToasts]).toEqual([RADIO_NOT_CONNECTED_TOAST]);
+  });
+
+  it('clears a refused LIVE press on the first RX frame of a later automatic start', async () => {
+    await watchToasts();
+    await listening();
+    const { emitLocalNotification } = await import('$lib/transport/ws-client');
+    sendState(control(), false);
+    await settle();
+
+    const refused = audio();
+    refuse(refused, 'radio_not_connected');
+    expect([...visibleToasts]).toEqual([RADIO_NOT_CONNECTED_TOAST]);
+    sendAudioFormat(refused);
+    emitLocalNotification('error', 'Station playback device missing', 'txAudioStationDeviceMissing');
+    await radioReturns();
+
+    sendAudioFormat(audio());
+    sendRxAudio(refused);
+    expect([...visibleToasts]).toEqual([RADIO_NOT_CONNECTED_TOAST, 'txAudioStationDeviceMissing']);
+    sendRxAudio(audio());
+    expect([...visibleToasts]).toEqual(['txAudioStationDeviceMissing']);
   });
 
   it('asks again when the station closes the socket at the attempt (Core 3.6.9)', async () => {

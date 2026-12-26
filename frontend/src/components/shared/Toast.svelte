@@ -163,6 +163,8 @@
           params,
         );
       }
+    }, (codes) => {
+      toasts = toasts.filter((toast) => toast.code === undefined || !codes.includes(toast.code));
     });
   });
 </script>
