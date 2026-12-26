@@ -5,10 +5,6 @@ let document = $state<ManagedTransmitDocument | null>(null); let countdown = $st
 let invalidationRevision = 0;
 let refreshRevision = 0;
 let appliedRevision = 0;
-// MOR-6705: documents applied from this page's own requests (refresh and
-// setTot responses) — never from server events, which can predate the key
-// or stop they would be read as answering.
-let ownReadRevision = 0;
 const clock = () => globalThis.performance.now();
 const contextIsCurrent = (revision: number): boolean => revision === invalidationRevision;
 const applyManagedTransmitSnapshot = (value: ManagedTransmitDocument, receivedAt = clock()): void => {
@@ -23,22 +19,8 @@ const applyManagedTransmitSnapshot = (value: ManagedTransmitDocument, receivedAt
 export function managedTransmitSnapshot(): ManagedTransmitDocument | null { return document; }
 export function managedTransmitIsStale(): boolean { return stale; }
 export function managedTransmitAppliedRevision(): number { return appliedRevision; }
-export function managedTransmitOwnReadRevision(): number { return ownReadRevision; }
 export function managedTransmitRemainingMs(now = clock()): number | null { return !stale && countdown ? readManagedTransmitCountdown(countdown, now) : null; }
-const receiveDocument = (value: ManagedTransmitDocument, receivedAt: number): boolean => {
-  if (document !== null && Date.parse(value.sampledAt) < Date.parse(document.sampledAt)) return false;
-  applyManagedTransmitSnapshot(value, receivedAt);
-  return true;
-};
-// The page's own readback: applying it advances the own-read revision.
-export function receiveManagedTransmitSnapshot(value: ManagedTransmitDocument, receivedAt = clock()): void {
-  if (receiveDocument(value, receivedAt)) ownReadRevision += 1;
-}
-// A server event document: same sampledAt rule, same store, but never this
-// page's readback, so the own-read revision does not advance.
-export function receiveManagedTransmitEvent(value: ManagedTransmitDocument, receivedAt = clock()): void {
-  receiveDocument(value, receivedAt);
-}
+export function receiveManagedTransmitSnapshot(value: ManagedTransmitDocument, receivedAt = clock()): void { if (document !== null && Date.parse(value.sampledAt) < Date.parse(document.sampledAt)) return; applyManagedTransmitSnapshot(value, receivedAt); }
 export function invalidateManagedTransmit(): void {
   invalidationRevision++;
   refreshRevision++;

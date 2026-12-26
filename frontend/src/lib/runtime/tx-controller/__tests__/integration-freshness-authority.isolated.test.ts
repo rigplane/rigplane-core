@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
-import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
 import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 
@@ -33,26 +32,14 @@ const h = vi.hoisted(() => ({
   restore: vi.fn(),
   stale: true,
   appliedRevision: 0,
-  ownReadRevision: 0,
-  document: null as ManagedTransmitDocument | null,
+  document: null as any,
 }));
-const applyDocument = (value: ManagedTransmitDocument): boolean => {
-  if (h.document !== null && Date.parse(value.sampledAt) < Date.parse(h.document.sampledAt)) return false;
-  h.document = value;
-  h.stale = false;
-  h.appliedRevision += 1;
-  return true;
-};
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitSnapshot: () => h.document, managedTransmitIsStale: () => h.stale,
   managedTransmitRemainingMs: () => null,
-  refreshManagedTransmit: vi.fn(async () => {
-    if (h.document !== null && applyDocument(h.document)) h.ownReadRevision += 1;
-  }),
+  refreshManagedTransmit: vi.fn(async () => { h.stale = false; h.appliedRevision += 1; }),
   invalidateManagedTransmit: () => { h.stale = true; }, submitManagedTransmit: vi.fn(async () => 'accepted'),
   setManagedTransmitTot: vi.fn(async () => {}), managedTransmitAppliedRevision: () => h.appliedRevision,
-  managedTransmitOwnReadRevision: () => h.ownReadRevision,
-  receiveManagedTransmitEvent: (value: ManagedTransmitDocument) => { applyDocument(value); },
 }));
 vi.mock('$lib/stores/radio.svelte', () => ({
   getRadioState: () => h.radio,
@@ -166,8 +153,6 @@ describe('tx-controller freshness-authority integration pin — real projector +
     vi.resetModules();
     resetFacts();
     h.stale = false;
-    h.appliedRevision = 0;
-    h.ownReadRevision = 0;
     h.document = { schemaVersion: 1, sampledAt: '2026-09-04T00:00:00Z', managedTransmit: {
       status: 'available', intent: { kind: 'rx' }, releaseRequired: false, lastError: null,
       lastActuation: null, abortErrors: [], tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },

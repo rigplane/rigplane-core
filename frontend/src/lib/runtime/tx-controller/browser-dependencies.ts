@@ -1,15 +1,13 @@
 import { getTxAudioControl } from '$lib/runtime/adapters/tx-adapter';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitIsStale,
-  managedTransmitOwnReadRevision, managedTransmitRemainingMs, managedTransmitSnapshot,
-  receiveManagedTransmitEvent, refreshManagedTransmit,
+  managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { ControllerClientError } from '$lib/transport/controller-client';
-import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
-import { managedTxRefusalToastCode, validateManagedTransmitDocument } from '$lib/types/managed-transmit';
+import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
 import {
@@ -186,7 +184,6 @@ export function createManagedBrowserDependencies() {
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
-    ownReadRevision: managedTransmitOwnReadRevision,
     sendPtt,
     submit: async (operation) => {
       if (operation === 'transmit_on') latchRefusal = undefined;
@@ -223,30 +220,6 @@ export function createManagedBrowserDependencies() {
         if (message.type !== 'event') return;
         if ((message as { name?: unknown }).name !== 'managed_transmit_changed') return;
         if (getControlSession().state !== 'connected') return;
-        // A queued event can predate this page's own key or stop, and a
-        // command response overtakes it — so an event document is never
-        // this page's readback. A keyed document still lands at once over
-        // a fresh picture (the refetch only confirms it); a releasing one
-        // never lands from an event, it only refetches.
-        const data = (message as { data?: unknown }).data;
-        let eventDocument: ManagedTransmitDocument | undefined;
-        if (data === undefined) {
-          console.warn('[tx] Managed transmit event carried no document; refetching');
-        } else {
-          try {
-            eventDocument = validateManagedTransmitDocument(data);
-          } catch {
-            console.warn('[tx] Managed transmit event carried an unusable document; refetching');
-          }
-        }
-        if (eventDocument !== undefined
-          && eventDocument.managedTransmit.status === 'available'
-          && (eventDocument.managedTransmit.intent.kind !== 'rx'
-            || (!eventDocument.managedTransmit.releaseRequired
-              && eventDocument.txObservation.observedPtt === 'on'))
-          && !managedTransmitIsStale()) {
-          receiveManagedTransmitEvent(eventDocument);
-        }
         handler();
       })),
     startAudio: () => disposed

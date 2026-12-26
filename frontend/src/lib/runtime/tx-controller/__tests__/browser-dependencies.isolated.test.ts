@@ -17,8 +17,6 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitRemainingMs: () => h.remainingMs, refreshManagedTransmit: h.refresh,
   invalidateManagedTransmit: vi.fn(), submitManagedTransmit: h.submit,
   setManagedTransmitTot: h.setTot, managedTransmitAppliedRevision: () => h.appliedRevision,
-  managedTransmitOwnReadRevision: () => h.appliedRevision,
-  receiveManagedTransmitEvent: () => {},
 }));
 vi.mock('$lib/types/protocol', () => ({ makeCommandId: () => `cmd-${++h.ids}` }));
 vi.mock('$lib/runtime/adapters/tx-adapter', () => ({ getTxAudioControl: () => ({

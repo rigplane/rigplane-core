@@ -22,8 +22,6 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   submitManagedTransmit: h.submit,
   setManagedTransmitTot: async () => {},
   managedTransmitAppliedRevision: () => 0,
-  managedTransmitOwnReadRevision: () => 0,
-  receiveManagedTransmitEvent: () => {},
 }));
 vi.mock('$lib/runtime/adapters/tx-adapter', () => ({ getTxAudioControl: () => ({
   onTxAudioDied: () => () => {}, startManagedTx: async () => null, stopLocalAudio: () => {},
