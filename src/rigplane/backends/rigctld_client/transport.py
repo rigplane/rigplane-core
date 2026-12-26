@@ -7,9 +7,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -309,7 +308,6 @@ class RigctldTransport:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._exchange_gate = PriorityExchangeGate()
-        self._queued_command = ContextVar("rigctld_queued_command", default=False)
         self._lifecycle_lock = asyncio.Lock()
         self._provider_generation_advance: Callable[[], int] | None = None
         self._connection_retired = True
@@ -421,20 +419,6 @@ class RigctldTransport:
             if self._reader is reader and self._writer is writer:
                 await self._close_locked()
 
-    def set_ordinary_exchange_blocker(self, blocked: Callable[[], bool] | None) -> None:
-        self._exchange_gate.set_ordinary_blocker(blocked)
-
-    def wake_exchanges(self) -> None:
-        self._exchange_gate.wake()
-
-    @contextmanager
-    def queued_command(self) -> Iterator[None]:
-        token = self._queued_command.set(True)
-        try:
-            yield
-        finally:
-            self._queued_command.reset(token)
-
     def _connection_guard(
         self, is_current: Callable[[], bool] | None
     ) -> Callable[[], bool] | None:
@@ -458,28 +442,17 @@ class RigctldTransport:
     ) -> AsyncIterator[tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]]:
         if urgent:
             tier = ExchangeTier.FORCE_RELEASE
-        elif self._queued_command.get() and tier is ExchangeTier.ORDINARY:
-            tier = ExchangeTier.URGENT
-        retry = False
-        while True:
-            async with self._exchange_gate.exchange(tier=tier, retry=retry):
-                reader, writer = self._reader, self._writer
-                try:
-                    if command is not None:
-                        if not self._exchange_gate.should_yield(tier):
-                            self._require_write_currency(is_current)
-                            await self._drain_stale(command, reader, writer)
-                        if self._exchange_gate.should_yield(tier):
-                            # No command bytes have been sent. Keep FIFO within
-                            # this tier when yielding the slot to higher priority.
-                            retry = True
-                            continue
-                    yield reader, writer
-                    return
-                except asyncio.CancelledError:
-                    # Quarantine precedes release of transaction ownership.
-                    self._retire_connection(reader, writer)
-                    raise
+        async with self._exchange_gate.exchange(tier=tier):
+            reader, writer = self._reader, self._writer
+            try:
+                if command is not None:
+                    self._require_write_currency(is_current)
+                    await self._drain_stale(command, reader, writer)
+                yield reader, writer
+            except asyncio.CancelledError:
+                # Quarantine precedes release of transaction ownership.
+                self._retire_connection(reader, writer)
+                raise
 
     async def _drain_stale(
         self,

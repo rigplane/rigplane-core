@@ -264,11 +264,6 @@ class RigctldClientObservationPoller:
         ]
         queue = self._command_queue
         if queue is not None:
-            # Keep the next slot free while the consumer wakes and while the
-            # claimed command is passed through managed admission.
-            self._radio._transport.set_ordinary_exchange_blocker(
-                lambda: self._draining_commands or queue.has_commands
-            )
             self._tasks.append(loop.create_task(self._run_commands(queue)))
 
     async def stop(self) -> None:
@@ -277,8 +272,6 @@ class RigctldClientObservationPoller:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
-            if self._command_queue is not None:
-                self._radio._transport.set_ordinary_exchange_blocker(None)
         self._tasks.clear()
         if self._command_queue is not None and self._connection_generation_bound:
             self._command_queue.unbind_connection_generation(
@@ -291,15 +284,16 @@ class RigctldClientObservationPoller:
 
     async def _run_commands(self, queue: CommandQueue) -> None:
         while not self._stop_requested:
-            await queue.wait()
-            if self._stop_requested:
-                return
-            self._draining_commands = True
             try:
+                await queue.wait()
+                if self._stop_requested:
+                    return
+                self._draining_commands = True
                 await self._drain_commands()
+            except Exception:
+                logger.exception("rigctld-client command consumer failed")
             finally:
                 self._draining_commands = False
-                self._radio._transport.wake_exchanges()
 
     async def _run_loop(
         self,
@@ -602,10 +596,9 @@ class RigctldClientObservationPoller:
                 if entry.positive_tx_submission is not None:
                     await execute_positive_tx_queue_entry(entry)
                     return
-                with self._radio._transport.queued_command():
-                    await self._execute_command(
-                        cmd, validate_currency=lambda: validate_currency(entry)
-                    )
+                await self._execute_command(
+                    cmd, validate_currency=lambda: validate_currency(entry)
+                )
             except Exception as exc:
                 if correlation is not None:
                     self._finish_readbacks((correlation,), "rejected")

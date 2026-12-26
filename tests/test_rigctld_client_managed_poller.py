@@ -39,7 +39,7 @@ from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.exceptions import CommandError
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
-from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
+from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn, SetNB
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_authority import ShutdownResult
@@ -259,9 +259,31 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("on", [True, False], ids=["key", "release"])
-async def test_cat_ptt_is_next_on_wire_with_both_external_polls_waiting(managed, on):
+@pytest.mark.parametrize(
+    ("on", "confirm"),
+    [(True, False), (False, False), (True, True)],
+    ids=["key", "release", "key-with-confirmation"],
+)
+async def test_cat_ptt_latency_with_both_external_polls_waiting(
+    managed, monkeypatch, on, confirm
+):
     rig = managed
+    confirmed = asyncio.Event()
+    if confirm:
+        actuate = rig.radio.actuate
+
+        async def actuate_and_confirm(token, operation, *, is_current):
+            result = await actuate(token, operation, is_current=is_current)
+            if operation is ActuationOperation.PTT_ON:
+                # The effect lane needs an ordinary read while the consumer
+                # is waiting for it and another queue entry remains pending.
+                rig.queue.put_ordered(SetNB(on=True))
+                if await rig.radio.get_ptt():
+                    confirmed.set()
+            return result
+
+        monkeypatch.setattr(rig.radio, "actuate", actuate_and_confirm)
+
     cat = RigctldServer(
         rig.radio,
         RigctldConfig(host="127.0.0.1", port=0),
@@ -315,20 +337,36 @@ async def test_cat_ptt_is_next_on_wire_with_both_external_polls_waiting(managed,
                     description="CAT unkey reaching the exchange gate",
                 )
 
-            await clock.elapse(delay)
-            await await_until(
-                active_read.done, description="the on-wire mode reply"
+            command = f"T {int(on)}"
+            # Keying can miss the next slot while the consumer dispatches it.
+            # Release is already waiting at the gate in this row.
+            max_reads = 2 if on else 1
+            wire_deadline = clock() + max_reads * delay + 0.05
+            await await_until_released(
+                lambda: command in rig.fake.commands_seen[offset:]
+                or clock() >= wire_deadline,
+                clock,
+                step=0.005,
+                description="the PTT write on the wire",
             )
+            assert command in rig.fake.commands_seen[offset : offset + max_reads + 1]
             await active_read
-            # Allow the transport's pre-send drain, without allowing another
-            # slow read to finish. Wait for socket delivery with time frozen.
-            await clock.elapse(0.01)
-            await await_until(
-                lambda: len(rig.fake.commands_seen) >= offset + 2,
-                description="the first command after the mode reply",
+
+            completion_deadline = clock() + 2.0
+            await await_until_released(
+                lambda: (
+                    request.done()
+                    and (not confirm or "U NB 1" in rig.fake.commands_seen[offset:])
+                )
+                or clock() >= completion_deadline,
+                clock,
+                step=0.01,
+                description="the CAT reply and any command queued behind confirmation",
             )
-            assert rig.fake.commands_seen[offset : offset + 2] == ["m", f"T {int(on)}"]
-            await await_until(request.done, description="the CAT reply")
+            if confirm:
+                assert confirmed.is_set()
+                assert "U NB 1" in rig.fake.commands_seen[offset:]
+            assert request.done()
             assert await request
             if on:
                 assert rig.fake.state.ptt == 1
@@ -341,7 +379,9 @@ async def test_cat_ptt_is_next_on_wire_with_both_external_polls_waiting(managed,
             )
             assert rig.fake.state.ptt == 0
             if not on:
-                assert rig.fake.commands_seen[offset + 2] == "t"
+                # The next slot may already have been handed to a poll when
+                # the release ACK arrives and the confirmation queues.
+                assert "t" in rig.fake.commands_seen[offset + 2 : offset + 4]
     finally:
         rig.fake.behavior.response_delay = 0.0
         for task in tasks:
