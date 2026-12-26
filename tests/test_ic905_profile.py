@@ -160,7 +160,7 @@ def test_modes_exclude_dd_atv_and_wfm() -> None:
         {"value": 0, "name": "MIC"},
         {"value": 1, "name": "USB"},
         {"value": 2, "name": "MIC,USB"},
-        {"value": 3, "name": "LAN"},
+        {"value": 3, "name": "LAN", "role": "network"},
     ]  # p.8: 1A 05 01 26 / 01 27 (0=MIC 1=USB 2=MIC,USB 3=LAN)
 
 

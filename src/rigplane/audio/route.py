@@ -31,6 +31,7 @@ __all__ = [
     "rigctld_wsjtx_policy",
     "apply_wsjtx_data_mod_input",
     "profile_data_mode_count",
+    "network_mod_input_source",
 ]
 
 logger = logging.getLogger(__name__)
@@ -161,11 +162,27 @@ def profile_data_mode_count(radio: "Radio") -> int:
     return count if isinstance(count, int) and count > 0 else 1
 
 
+def network_mod_input_source(profile: object) -> int | None:
+    """The profile's network sound input, typed role first, legacy label next.
+
+    The value of the ``[data_mode].inputs`` entry carrying
+    ``role = "network"`` (``0`` is a valid source). Profiles declared
+    before the role carry no typed value, so those fall back to the input
+    named exactly ``"LAN"``. ``None`` when neither exists. Every consumer
+    that means "the network input" reads this; nobody matches the label.
+    """
+    typed = getattr(profile, "network_mod_input_source", None)
+    if typed is not None:
+        return typed
+    return mod_input_source_named(profile, "LAN")
+
+
 def mod_input_source_named(profile: object, name: str) -> int | None:
     """The value the profile's ``[data_mode].inputs`` gives the input *name*.
 
-    The numbers differ per radio (LAN is 5 on the IC-7610, 3 on the G7250),
-    so every consumer goes by name.
+    Only the USB voice path still looks inputs up by label; the network
+    input moved to the typed ``role = "network"`` entry (see
+    :func:`network_mod_input_source`).
     """
     for value, label in getattr(profile, "data_mode_inputs", None) or ():
         if label == name:
@@ -326,6 +343,8 @@ def resolve_audio_route(radio: "Radio") -> AudioRoute:
             if profile_data_mode_count(radio) >= 2
             else DataModePolicy.LEGACY
         )
+        # Deliberately narrower than the profile network role: only the
+        # radios that get the write today upgrade to DATA1_LAN.
         if (
             data_policy == DataModePolicy.LEGACY
             and (5, "LAN") in inputs

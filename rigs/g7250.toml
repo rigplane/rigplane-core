@@ -356,7 +356,7 @@ modes = ["USB", "LSB", "AM", "FM"]
 # air, at 0 it was not. Over USB serial the radio refuses the setting.
 inputs = [
     { value = 0, name = "MIC" },
-    { value = 3, name = "LAN" },
+    { value = 3, name = "LAN", role = "network" },
 ]
 
 [filters]

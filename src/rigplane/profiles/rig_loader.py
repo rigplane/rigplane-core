@@ -960,6 +960,10 @@ class RigConfig:
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
+    # Value of the ``[data_mode].inputs`` entry with ``role = "network"``.
+    # ``None`` when the profile declares no such role; the legacy "LAN"
+    # label fallback lives in ``audio.route.network_mod_input_source``.
+    network_mod_input_source: int | None = None
     # MOR-4036: ``[data_mode].modes`` — names from ``[modes].list`` of the
     # modes that can carry the DATA flag. ``None`` = undeclared (the runtime
     # keeps the current DATA flag on a mode change, the unchanged default).
@@ -1264,6 +1268,7 @@ class RigConfig:
             data_mode_count=self.data_mode_count,
             data_mode_labels=self.data_mode_labels,
             data_mode_inputs=self.data_mode_inputs,
+            network_mod_input_source=self.network_mod_input_source,
             data_mode_modes=self.data_mode_modes,
             # isinstance, not membership: a declared-absent entry
             # (AbsentCommandSpec, MOR-2005 step 4a) is a dict key too, but
@@ -4624,10 +4629,15 @@ def load_rig(path: Path) -> RigConfig:
                     f"{filename}: [data_mode].inputs must be a non-empty array"
                 )
             parsed_inputs: list[tuple[int, str]] = []
+            network_mod_input_source: int | None = None
             for index, item in enumerate(raw_inputs):
-                if not isinstance(item, dict) or set(item) != {"value", "name"}:
+                if not isinstance(item, dict) or not {"value", "name"} <= set(item) <= {
+                    "value",
+                    "name",
+                    "role",
+                }:
                     raise RigLoadError(
-                        f"{filename}: [data_mode].inputs[{index}] must contain value and name"
+                        f"{filename}: [data_mode].inputs[{index}] must contain value and name (optional role)"
                     )
                 value, name = item["value"], item["name"]
                 if (
@@ -4642,6 +4652,17 @@ def load_rig(path: Path) -> RigConfig:
                     raise RigLoadError(
                         f"{filename}: [data_mode].inputs[{index}].name must be non-empty"
                     )
+                role = item.get("role")
+                if role is not None:
+                    if role != "network":
+                        raise RigLoadError(
+                            f'{filename}: [data_mode].inputs[{index}].role must be "network"'
+                        )
+                    if network_mod_input_source is not None:
+                        raise RigLoadError(
+                            f'{filename}: [data_mode].inputs has more than one input with role "network"'
+                        )
+                    network_mod_input_source = value
                 parsed_inputs.append((value, name))
             if len({value for value, _ in parsed_inputs}) != len(parsed_inputs):
                 raise RigLoadError(
@@ -4650,15 +4671,18 @@ def load_rig(path: Path) -> RigConfig:
             data_mode_inputs = tuple(parsed_inputs)
         else:
             data_mode_inputs = None
+            network_mod_input_source = None
     elif has_data_mode_feature:
         data_mode_count = 1
         data_mode_labels = {"0": "OFF", "1": "DATA"}
         data_mode_inputs = None
+        network_mod_input_source = None
         data_mode_modes = None
     else:
         data_mode_count = 0
         data_mode_labels = None
         data_mode_inputs = None
+        network_mod_input_source = None
         data_mode_modes = None
 
     # Parse [controls] (optional)
@@ -5088,6 +5112,7 @@ def load_rig(path: Path) -> RigConfig:
         data_mode_count=data_mode_count,
         data_mode_labels=data_mode_labels,
         data_mode_inputs=data_mode_inputs,
+        network_mod_input_source=network_mod_input_source,
         data_mode_modes=data_mode_modes,
         protocol_type=protocol_type,
         protocol_address=protocol_address,

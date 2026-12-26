@@ -602,7 +602,7 @@ inputs = [
     { value = 0, name = "MIC" },
     { value = 1, name = "USB" },
     { value = 2, name = "MIC,USB" },
-    { value = 3, name = "LAN" },
+    { value = 3, name = "LAN", role = "network" },
 ]
 
 [filters]

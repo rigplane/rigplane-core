@@ -62,6 +62,63 @@ def test_single_data_lan_route_selects_declared_lan_input(model: str) -> None:
     assert rigctld_wsjtx_policy(route) == (1, 5)
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("IC-705", (None, None)),
+        ("IC-905", (None, None)),
+        ("G7250", (None, None)),
+        ("IC-7610", (2, 5)),
+    ],
+)
+def test_packet_mode_write_set_matches_main(
+    model: str, expected: tuple[int | None, int | None]
+) -> None:
+    from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
+    from rigplane.radio import IcomRadio
+
+    route = resolve_audio_route(IcomRadio("192.0.2.1", model=model))
+    assert rigctld_wsjtx_policy(route) == expected
+
+
+def test_network_mod_input_source_keeps_role_less_lan_profiles(tmp_path) -> None:
+    from dataclasses import replace
+    from pathlib import Path
+
+    from rigplane.audio.route import network_mod_input_source
+    from rigplane.profiles import RadioProfile
+    from rigplane.rig_loader import load_rig
+
+    template = (
+        Path(__file__).resolve().parent.parent / "rigs" / "ic7610.toml"
+    ).read_text()
+    legacy = template.replace(
+        '{ value = 5, name = "LAN", role = "network" }',
+        '{ value = 5, name = "LAN" }',
+    )
+    path = tmp_path / "legacy-lan.toml"
+    path.write_text(legacy)
+    assert network_mod_input_source(load_rig(path)) == 5
+
+    direct = RadioProfile(
+        id="legacy-lan",
+        model="legacy-lan",
+        civ_addr=0,
+        receiver_count=1,
+        capabilities=frozenset(),
+        cmd29_routes=frozenset(),
+        data_mode_inputs=((5, "LAN"),),
+    )
+    assert network_mod_input_source(direct) == 5
+
+    role_wins = replace(
+        direct,
+        data_mode_inputs=((5, "LAN"), (3, "USB")),
+        network_mod_input_source=3,
+    )
+    assert network_mod_input_source(role_wins) == 3
+
+
 def test_single_data_lan_requires_declared_supported_lan_input() -> None:
     from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
 
