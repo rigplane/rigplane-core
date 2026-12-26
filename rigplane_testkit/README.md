@@ -40,7 +40,12 @@ What the IC-7610 fakes reproduce and what they do not: `docs/internals/ic7610-fa
   0x25/0x26 (both subcommands; the selected VFO shares the 0x03-0x06 state,
   the unselected VFO has its own fields) and the 0x1A 05 MOD-input and NB
   menu reads the product's startup reader issues (wire-pinned by
-  `tests/testkit/test_simulator_civ_vocab.py`). For CI-V sequence numbers
+  `tests/testkit/test_simulator_civ_vocab.py`). Opt-in: `main_sub_selectors=True`
+  fixes the 0x25/0x26 selectors to MAIN/SUB, and `transmit_rule=TransmitRule(...)`
+  (`rigplane_testkit/transmit_side.py`) states which receiver transmits with Split
+  off and on; each key-down is then recorded in `key_downs` and `1C 03` answers that
+  receiver's frequency (pinned by `tests/testkit/test_simulator_split_transmit.py`).
+  For CI-V sequence numbers
   it models the recorded gap behaviour
   (`tests/fixtures/ic7610/retransmit_gaps.jsonl`, pinned by
   `tests/testkit/test_simulator_civ_gap.py`): per radio session it tracks
