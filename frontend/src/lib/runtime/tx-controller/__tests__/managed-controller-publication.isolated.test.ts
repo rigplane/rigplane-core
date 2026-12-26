@@ -593,14 +593,17 @@ describe('managed TX presentation tick with the real browser ticker and store (M
 
     it('ignores the event while the control session is not connected', () => {
       const { controller } = start();
+      receive({});
       emitAuthority(validateManagedTransmitDocument(document(PTT_ON)));
       expect(controller.snapshot()).toMatchObject({ intent: 'momentary', radioTx: 'on' });
       const shown = managedTransmitSnapshot();
       const calls = fetchMock.mock.calls.length;
 
       wsHarness.sessionState = 'disconnected';
-      // Newer than the keyed document above: only the gate keeps it out.
-      emitAuthority(validateManagedTransmitDocument(document({ observedPtt: 'off' })));
+      // A newer keyed document would apply if the session were connected.
+      emitAuthority(validateManagedTransmitDocument(document({
+        ...PTT_ON, intent: { kind: 'transmit' }, lastOperation: 'transmit_on',
+      })));
 
       expect(managedTransmitSnapshot()).toBe(shown);
       expect(controller.snapshot()).toMatchObject({ intent: 'momentary', radioTx: 'on' });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
+import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
 import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 
@@ -19,19 +20,29 @@ const h = vi.hoisted(() => ({
   start: vi.fn(async (): Promise<string | null> => null),
   stop: vi.fn(),
   stale: true,
-  document: null as any,
+  document: null as ManagedTransmitDocument | null,
   appliedRevision: 0,
+  ownReadRevision: 0,
   supersedeRefresh: 0,
   deferRefresh: false,
   refreshQueue: [] as Array<() => void>,
   refreshError: null as Error | null,
   submit: vi.fn(async (_operation: string) => 'accepted' as const),
 }));
+const applyDocument = (value: ManagedTransmitDocument): boolean => {
+  if (h.document !== null && Date.parse(value.sampledAt) < Date.parse(h.document.sampledAt)) return false;
+  h.document = value;
+  h.stale = false;
+  h.appliedRevision += 1;
+  return true;
+};
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitSnapshot: () => h.document,
   managedTransmitIsStale: () => h.stale,
   managedTransmitRemainingMs: () => null,
   managedTransmitAppliedRevision: () => h.appliedRevision,
+  managedTransmitOwnReadRevision: () => h.ownReadRevision,
+  receiveManagedTransmitEvent: (value: ManagedTransmitDocument) => { applyDocument(value); },
   refreshManagedTransmit: () => {
     if (h.refreshError !== null) return Promise.reject(h.refreshError);
     if (h.supersedeRefresh > 0) {
@@ -39,8 +50,7 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
       return Promise.resolve();
     }
     const apply = () => {
-      h.stale = false;
-      h.appliedRevision += 1;
+      if (h.document !== null && applyDocument(h.document)) h.ownReadRevision += 1;
     };
     if (!h.deferRefresh) {
       apply();
@@ -215,6 +225,7 @@ describe('server RX/TOT local audio cleanup — real controller + real browser d
     h.stale = true;
     h.document = rxDocument();
     h.appliedRevision = 0;
+    h.ownReadRevision = 0;
     h.supersedeRefresh = 0;
     h.deferRefresh = false;
     h.refreshQueue = [];

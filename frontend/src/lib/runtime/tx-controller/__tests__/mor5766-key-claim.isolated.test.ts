@@ -8,29 +8,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CommandDeliveryEvent } from '$lib/transport/ws-client';
+import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
 
 type DocInput = {
   intent?: 'rx' | 'ptt' | 'transmit';
   observedPtt?: 'off' | 'on' | 'unknown';
   txReadback?: 'supported' | 'unsupported';
   releaseRequired?: boolean;
-};
-
-type StoreDoc = {
-  schemaVersion: 1;
-  sampledAt: string;
-  managedTransmit: {
-    status: 'available';
-    intent: { kind: 'rx' } | { kind: 'ptt'; owner: string } | { kind: 'transmit' };
-    releaseRequired: boolean;
-    lastError: null;
-    notice: null;
-    txReadback: 'supported' | 'unsupported';
-    lastActuation: null;
-    abortErrors: [];
-    tot: { configuredSeconds: null; active: false; remainingMs: null; expiresAt: null };
-  };
-  txObservation: { observedPtt: 'off' | 'on' | 'unknown' };
 };
 
 const h = vi.hoisted(() => ({
@@ -46,20 +30,23 @@ const h = vi.hoisted(() => ({
   httpSubmit: vi.fn(
     async (_operation: 'transmit_on' | 'force_off'): Promise<'accepted' | 'rejected'> => 'accepted',
   ),
-  doc: null as StoreDoc | null,
-  pendingDoc: null as StoreDoc | null,
+  doc: null as ManagedTransmitDocument | null,
+  pendingDoc: null as ManagedTransmitDocument | null,
   stale: true,
   revision: 0,
+  ownReadRevision: 0,
   pttCommandId: null as string | null,
 }));
 
-const applyPendingDoc = (): void => {
-  if (h.pendingDoc !== null) {
-    h.doc = h.pendingDoc;
-    h.pendingDoc = null;
-  }
-  h.stale = false;
+const applyDocument = (value: ManagedTransmitDocument): boolean => {
+  if (h.doc !== null && Date.parse(value.sampledAt) < Date.parse(h.doc.sampledAt)) return false;
+  h.doc = value;
+  h.stale = value.managedTransmit.status !== 'available';
   h.revision += 1;
+  return true;
+};
+const applyOwnRead = (value: ManagedTransmitDocument): void => {
+  if (applyDocument(value)) h.ownReadRevision += 1;
 };
 
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
@@ -67,7 +54,9 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitIsStale: () => h.stale,
   managedTransmitRemainingMs: () => null,
   refreshManagedTransmit: vi.fn(async () => {
-    applyPendingDoc();
+    const value = h.pendingDoc ?? h.doc;
+    h.pendingDoc = null;
+    if (value !== null) applyOwnRead(value);
   }),
   invalidateManagedTransmit: vi.fn(() => {
     h.stale = true;
@@ -75,6 +64,8 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   submitManagedTransmit: h.httpSubmit,
   setManagedTransmitTot: h.setTot,
   managedTransmitAppliedRevision: () => h.revision,
+  managedTransmitOwnReadRevision: () => h.ownReadRevision,
+  receiveManagedTransmitEvent: (value: ManagedTransmitDocument) => { applyDocument(value); },
 }));
 vi.mock('$lib/types/protocol', () => ({ makeCommandId: () => 'cmd-1' }));
 vi.mock('$lib/runtime/adapters/tx-adapter', () => ({
@@ -107,7 +98,7 @@ import { ManagedTxController } from '../managed-controller';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { txClaim } from '../../../../semantic/rx-tx-surface';
 
-function makeDoc(input: DocInput = {}): StoreDoc {
+function makeDoc(input: DocInput = {}): ManagedTransmitDocument {
   return {
     schemaVersion: 1 as const,
     sampledAt: '2026-12-24T00:00:00.000Z',
@@ -157,9 +148,7 @@ function createRig() {
     },
     /** A server truth applied at once, as if a refresh just landed. */
     applyDoc: (input: DocInput = {}) => {
-      h.doc = makeDoc(input);
-      h.stale = false;
-      h.revision += 1;
+      applyOwnRead(makeDoc(input));
     },
     refreshWith: async (input: DocInput = {}) => {
       h.pendingDoc = makeDoc(input);
@@ -197,6 +186,7 @@ beforeEach(() => {
   h.pendingDoc = null;
   h.stale = true;
   h.revision = 0;
+  h.ownReadRevision = 0;
   h.pttCommandId = null;
 });
 

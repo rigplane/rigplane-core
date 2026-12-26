@@ -27,6 +27,8 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   // The refresh mock applies nothing; the snapshot changes only through
   // `h.latched`, so the applied revision stays constant.
   managedTransmitAppliedRevision: () => 0,
+  managedTransmitOwnReadRevision: () => 0,
+  receiveManagedTransmitEvent: () => {},
 }));
 vi.mock('$lib/stores/radio.svelte', () => ({
   getRadioState: () => h.radio,

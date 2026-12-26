@@ -24,6 +24,8 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   invalidateManagedTransmit: vi.fn(), submitManagedTransmit: vi.fn(async () => 'accepted'),
   setManagedTransmitTot: vi.fn(async () => {}),
   managedTransmitAppliedRevision: () => 0,
+  managedTransmitOwnReadRevision: () => 0,
+  receiveManagedTransmitEvent: () => {},
 }));
 vi.mock('$lib/stores/radio.svelte', () => ({
   getRadioState: () => h.radio,
