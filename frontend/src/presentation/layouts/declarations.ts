@@ -135,7 +135,6 @@ export { desktopV2Layout } from './desktop-declarations';
 export {
   panadapterFirstLayout,
   peerSplitLayout,
-  unifiedInstrumentLayout,
 } from './segmentline-declarations';
 
 /**

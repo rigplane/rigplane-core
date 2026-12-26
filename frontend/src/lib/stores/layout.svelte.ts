@@ -42,7 +42,7 @@ export { normalizeLayoutMode, type LayoutMode, type CanonicalLayoutMode } from '
  * does not offer (a hidden layout): the declared
  * `fallbackLayoutId` chain is followed (MOR-6575: `followFallbackChain`,
  * next to `getLayout` in `presentation/layouts/contract.ts`) until a value
- * the shipped build offers — `peer-split`/`unified-instrument`/
+ * the shipped build offers — `peer-split`/
  * `panadapter-first` therefore read as their manifest fallback
  * (`lcd-cockpit`), while `sdr-test`/`dual-sdr-face` (no fallback declared)
  * still read as AUTO. The stored workspace value is untouched (the validator

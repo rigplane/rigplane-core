@@ -36,7 +36,7 @@ import '../presentation/layouts/declarations';
 
 export type SkinId =
   | 'desktop-v2' | 'dual-receiver-cockpit' | 'lcd-cockpit' | 'lcd-scope' | 'mobile' | 'peer-split'
-  | 'sdr-test' | 'dual-sdr-face' | 'unified-instrument' | 'panadapter-first'
+  | 'sdr-test' | 'dual-sdr-face' | 'panadapter-first'
   | 'flagship-probe';
 
 export type PresentationId = string;
@@ -225,7 +225,6 @@ export function resolveSkinId(ctx: SkinResolutionContext): SkinId {
   if (layoutPreference === 'lcd-scope') return resolveWithFallback('lcd-scope', ctx.capabilities);
   if (layoutPreference === 'standard') return 'desktop-v2';
   if (layoutPreference === 'peer-split') return resolveWithFallback('peer-split', ctx.capabilities);
-  if (layoutPreference === 'unified-instrument') return resolveWithFallback('unified-instrument', ctx.capabilities);
   if (layoutPreference === 'panadapter-first') return resolveWithFallback('panadapter-first', ctx.capabilities);
   if (layoutPreference === 'dual-sdr-face') return resolveWithFallback('dual-sdr-face', ctx.capabilities);
   // MOR-1097 cutover: every non-mobile auto start uses the reworked
@@ -290,12 +289,6 @@ const SKIN_LOADERS = {
     id: 'peer-split',
     kind: 'built-in-self-contained',
     loader: () => import('./lcd-peer-split/LcdPeerSplitSkin.svelte'),
-    resources: ['audio-fft'],
-  },
-  'unified-instrument': {
-    id: 'unified-instrument',
-    kind: 'built-in-self-contained',
-    loader: () => import('./lcd-unified-instrument/LcdUnifiedInstrumentSkin.svelte'),
     resources: ['audio-fft'],
   },
   'panadapter-first': {
@@ -425,9 +418,8 @@ export async function loadSkin(
  * - `audio-fft` — `AudioSpectrumPanel` (right sidebar, desktop/sdr-test/LCD,
  *   `RightSidebar.svelte` behind `hasAudioFft()`) and `AmberCockpit` /
  *   `AmberScope` (LCD `cockpit`/`scope`); `peer-split` demands it purely
- *   through the same `RightSidebar` it now shares with `cockpit`/`scope` —
- *   `unified-instrument` selects that source for its display. The
- *   `panadapter-first` LCD shell still contains the existing AF inset in its
+ *   through the same `RightSidebar` it shares with `cockpit`/`scope`. The
+ *   `panadapter-first` LCD shell contains the existing AF inset in its
  *   right sidebar even though the selected display uses hardware scope. The
  *   mobile layout has none.
  *

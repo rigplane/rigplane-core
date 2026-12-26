@@ -141,7 +141,6 @@ vi.stubGlobal('ResizeObserver', class {
 
 import LcdLayout from '../LcdLayout.svelte';
 import LcdPeerSplitSkin from '../../../skins/lcd-peer-split/LcdPeerSplitSkin.svelte';
-import LcdUnifiedInstrumentSkin from '../../../skins/lcd-unified-instrument/LcdUnifiedInstrumentSkin.svelte';
 import LcdPanadapterFirstSkin from '../../../skins/lcd-panadapter-first/LcdPanadapterFirstSkin.svelte';
 import lcdLayoutSource from '../LcdLayout.svelte?raw';
 
@@ -194,7 +193,6 @@ describe('LcdLayout canonical module surface (MOR-1409 A13b)', () => {
 describe('LcdLayout mounts on the migrated handler surface (MOR-1409 A13b)', () => {
   it.each([
     [LcdPeerSplitSkin, 'peer', 540],
-    [LcdUnifiedInstrumentSkin, 'dominant', 540],
     [LcdPanadapterFirstSkin, 'panadapter', 594],
   ] as const)('maps a production skin through the real LCD shell', (Skin, displayVariant, canvasH) => {
     const t = document.body.appendChild(document.createElement('div'));

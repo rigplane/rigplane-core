@@ -83,7 +83,7 @@ under `frontend/src/components-v2/panels/lcd/` (the "Amber" family: its own
 frequency display, S-meter, scope, etc., styled by that directory's own
 `lcd-vintage.css`, not by `presentation/languages/*`). If you are adding
 another LCD variant (its `variant` prop already takes `cockpit`, `scope`,
-`peer-split`, `unified-instrument` and `panadapter-first`),
+`peer-split` and `panadapter-first`),
 `LcdLayout.svelte` is where the branch lives. If you are
 not, do not try to route a new skin through `LcdLayout` — write your own
 dedicated layout component instead; `frontend/src/skins/dual-receiver-cockpit/DualReceiverCockpit.svelte`
@@ -222,16 +222,10 @@ preference, and one of its links has no check behind it at all.
      from `CANONICAL_LAYOUT_MODES` in the previous step, so adding your id
      there is what makes `WorkspaceLayoutId` — and therefore this map's
      required keys — include it.
-   - **`frontend/src/components-v2/layout/StatusBar.svelte`**: add your id
-     to the `skinOptions` array, or the skin picker never offers it. This
-     site has no compile-time check: `skinOptions` is a plain array, not a
-     `Record`. Its suite (`StatusBar.skin-options.test.ts`) pins that the
-     QA-only id stays excluded, that the array keeps its declared type, and
-     that four production entries are present (`peer-split`,
-     `unified-instrument`, `panadapter-first`, `dual-sdr-face`); a new skin
-     is pinned only if you add it there. If you skip this step and add no
-     pin, every command below stays green while your skin is unreachable
-     from the picker.
+   - **`frontend/src/lib/local-extensions/host-ui.ts`**. Add your layout to
+     `skinOptions`, which supplies the StatusBar, Workspace Settings and
+     local-extension layout lists. `StatusBar.skin-options.test.ts` checks
+     visibility and display labels for the shared list.
    - **`frontend/src/skins/registry.ts`**: add a branch to `resolveSkinId`.
      Read its existing doc comment first — the resolution order there is
      deliberate. A canonical mode with no branch falls through to

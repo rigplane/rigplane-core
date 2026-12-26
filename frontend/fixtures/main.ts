@@ -29,7 +29,6 @@ import { readWorkspace } from '../src/presentation/workspace/contract';
 import { resolveSurfacePlan, SURFACE_PLAN_CONTEXT_KEY } from '../src/presentation/workspace/resolution';
 import DualReceiverCockpit from '../src/skins/dual-receiver-cockpit/DualReceiverCockpit.svelte';
 import PeerSplitLayout from '../src/skins/segmentline/PeerSplitLayout.svelte';
-import LcdUnifiedInstrumentSkin from '../src/skins/lcd-unified-instrument/LcdUnifiedInstrumentSkin.svelte';
 import LcdPanadapterFirstSkin from '../src/skins/lcd-panadapter-first/LcdPanadapterFirstSkin.svelte';
 // MOR-2253 slice 1 F1 (verifier BLOCKED): this is the harness's own mount of
 // the peer-split glass, the one other production/harness call site besides
@@ -78,11 +77,10 @@ const displayVariant = displayParam as typeof displayVariants[number];
  * file's header) rather than the composition `focusOrder()`/`activeControl()`
  * below are describing.
  */
-const isLcdDirection = fixture.layout === 'unified-instrument' || fixture.layout === 'panadapter-first';
 const ROOT_TEST_ID = fixture.layout === 'reference' ? 'reference-layout'
   : fixture.layout === 'peer-split' ? 'peer-split-glass'
-    : isLcdDirection ? 'fixture-lcd-layout'
-    : 'dual-receiver-cockpit';
+    : fixture.layout === 'panadapter-first' ? 'fixture-lcd-layout'
+      : 'dual-receiver-cockpit';
 
 if ((params.get('theme') ?? 'v2') === 'v2') {
   await import('../src/components-v2/theme/index');
@@ -206,12 +204,12 @@ if (fixture.layout === 'peer-split') {
       displayVariant,
     },
   });
-} else if (fixture.layout === 'unified-instrument' || fixture.layout === 'panadapter-first') {
+} else if (fixture.layout === 'panadapter-first') {
   // This attribute is fixture chrome only (no visual/CSS effect): it gives
   // the later visual-spec lane a stable root for assertions around the real
   // skin's fixed-native stage, one compact TOT consumer, and source lease.
   target.dataset.testid = ROOT_TEST_ID;
-  mount(fixture.layout === 'unified-instrument' ? LcdUnifiedInstrumentSkin : LcdPanadapterFirstSkin, {
+  mount(LcdPanadapterFirstSkin, {
     target,
     context,
   });
@@ -236,11 +234,11 @@ declare global {
        *  this before and after a viewport resize to prove focus survives an
        *  orientation/layout reflow rather than silently dropping to `body`. */
       activeControl: () => string;
-      /** B/D fixture evidence from the real skin + fixture-only seams. */
+      /** Panadapter fixture evidence from the real skin + fixture-only seams. */
       lcd: () => null | {
-        variant: 'unified-instrument' | 'panadapter-first';
-        canvas: { w: 1280; h: 540 | 594 };
-        source: 'audio-fft' | 'hardware';
+        variant: 'panadapter-first';
+        canvas: { w: 1280; h: 594 };
+        source: 'hardware';
         presentationAcquires: ReadonlyArray<{ resource: 'hardware-scope' | 'audio-fft'; consumer: string }>;
         compactTotConsumers: number;
       };
@@ -273,7 +271,7 @@ window.__harness = {
       // shape it was never written to check (or crashing on `fixture.lcd!`
       // — these fixtures have none).
       : fixture.lcd
-        ? lcdFixtureAssertions(fixture.lcd)
+        ? lcdFixtureAssertions()
         : [{
           name: 'fixture-mounted-no-assertion-pipeline', ok: true,
           detail: 'this fixture carries no behavior-assertion pipeline (MOR-2676) — this '
@@ -305,12 +303,12 @@ window.__harness = {
   }),
 };
 
-function lcdFixtureAssertions(expected: NonNullable<Fixture['lcd']>) {
-  const expectedResource = expected.source === 'audio-fft' ? 'audio-fft' : 'hardware-scope';
+function lcdFixtureAssertions() {
+  const expectedResource = 'hardware-scope';
   return [
     {
       name: 'lcd-fixed-native-glass-fixture-mounted', ok: true,
-      detail: 'B/D mounts its real fixed-native skin; the visual-spec lane checks the rendered stage geometry.',
+      detail: 'Panadapter mounts its real fixed-native skin; the visual-spec lane checks the rendered stage geometry.',
     },
     {
       name: 'lcd-selected-source-acquires-one-presentation-lease',

@@ -22,14 +22,13 @@ import { getGroup, listGroupIds } from '../../groups/contract';
 // a second entry into a module that registers at import time is how a split
 // module graph (and a phantom "layout not registered") happens. See
 // vite.config.ts #771 and `sdr-registration.test.ts`'s identical note.
-import { panadapterFirstLayout, peerSplitLayout, unifiedInstrumentLayout } from '../declarations';
+import { panadapterFirstLayout, peerSplitLayout } from '../declarations';
 // MOR-2253 slice 1: the zone's `group` reference, read back from the same
 // declaration the manifest points at rather than a hand-typed literal id, so
 // a future rename of `peer-split-glass` cannot silently desync this pin.
 import {
   panadapterFirstGlassGroup,
   peerSplitGlassGroup,
-  unifiedInstrumentGlassGroup,
 } from '../../groups/declarations';
 // MOR-2151 review round: a new zone id has no guard of its own in this
 // ticket's files — it was caught only by `workspace/__tests__/contract.
@@ -60,7 +59,6 @@ describe('the peer-split entrypoint is registered in the real registry', () => {
 
 describe('the additional segmentline directions are registered for production', () => {
   it.each([
-    [unifiedInstrumentLayout, unifiedInstrumentGlassGroup, 540],
     [panadapterFirstLayout, panadapterFirstGlassGroup, 594],
   ] as const)('registers $id with its own fixed-native group', (layout, group, nativeH) => {
     expect(getLayout(layout.id)).toBe(layout);

@@ -133,8 +133,9 @@ export function createLocalExtensionHostApi(
       // (the development gate), never the receiver-based visibility of the
       // list: a two-receiver id stays accepted on a one-receiver radio and
       // the screen shows its manifest fallback.
-      if (id === 'auto') {
-        setLayoutMode('auto');
+      // The retired layout id also stays accepted as a compatibility alias.
+      if (id === 'auto' || id === 'unified-instrument') {
+        setLayoutMode(id);
         return true;
       }
       if (!isLayoutOffered(id)) return false;

@@ -114,7 +114,6 @@ describe('segmentline token set implements the MOR-2148 amber-LCD grammar', () =
   it('declares all production segmentline layouts compatible — desktop-v2 stays explicitly incompatible', () => {
     expect(segmentline.layoutCompatibility).toEqual([
       { layoutId: 'peer-split', compatible: true },
-      { layoutId: 'unified-instrument', compatible: true },
       { layoutId: 'panadapter-first', compatible: true },
       {
         layoutId: 'desktop-v2',

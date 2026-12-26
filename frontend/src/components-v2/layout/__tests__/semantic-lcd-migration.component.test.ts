@@ -233,7 +233,7 @@ import { topologyFixtures, type TopologyFixtureId } from '../../../semantic/fixt
 import { loadSkin } from '../../../skins/registry';
 
 type Variant = 'cockpit' | 'scope';
-type LcdVariant = Variant | 'unified-instrument' | 'panadapter-first';
+type LcdVariant = Variant | 'peer-split' | 'panadapter-first';
 const VARIANTS: readonly Variant[] = ['cockpit', 'scope'];
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' };
@@ -505,7 +505,7 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     expect(txHarness.trace()).toEqual([]);
   });
 
-  it.each(['unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'mounts one status-bar TOT consumer for %s through the same facade',
     (variant) => {
       const t = render(variant);

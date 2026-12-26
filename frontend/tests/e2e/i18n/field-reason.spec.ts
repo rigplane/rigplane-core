@@ -12,8 +12,8 @@ const refusedDocument = golden.micGainRefused as StateUpdateEnvelope;
 const recoveredDocument = golden.micGainRecovered as StateUpdateEnvelope;
 const layouts = [...CANONICAL_LAYOUT_MODES].filter(layout => layout !== 'auto' && layout !== 'sdr-test');
 // MOR-4829: only decks that mount the semantic TX composition render the
-// `tx-aux-micGain` row. The segmentline glass skins (peer-split,
-// unified-instrument, panadapter-first) and dual-sdr-face mount
+// `tx-aux-micGain` row. The glass skins (peer-split, panadapter-first and
+// dual-sdr-face) mount
 // `SemanticRadioSurfaces` with `readonlyDisplay` only — the whole interactive
 // composition lives in that component's `{:else}` branch — and `LcdLayout`
 // suppresses its own semantic slot while the glass mounts. Those skins have
@@ -23,8 +23,7 @@ const layouts = [...CANONICAL_LAYOUT_MODES].filter(layout => layout !== 'auto' &
 const rowLayouts = layouts.filter(layout =>
   layout === 'lcd-cockpit' || layout === 'lcd-scope' || layout === 'standard');
 const glassLayouts = layouts.filter(layout =>
-  layout === 'peer-split' || layout === 'unified-instrument'
-  || layout === 'panadapter-first' || layout === 'dual-sdr-face');
+  layout === 'peer-split' || layout === 'panadapter-first' || layout === 'dual-sdr-face');
 
 async function prepare(page: Page, layout: string) {
   let document = structuredClone(refusedDocument);
