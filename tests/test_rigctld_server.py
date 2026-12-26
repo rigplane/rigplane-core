@@ -1198,7 +1198,8 @@ class TestLifecycle:
 
                 assert resp.values == ["14090000"]
                 await await_until(
-                    lambda: srv._acquisition_scheduler.pending_requests() == ()
+                    lambda: srv._acquisition_scheduler.pending_requests() == (),
+                    timeout=_HANG_S,
                 )
                 assert executor.calls
                 assert srv._state_store.snapshot().field(freq).value == 14_110_000
@@ -1409,7 +1410,8 @@ class TestLifecycle:
                 await srv._rig_handler.execute(_FREQ_CMD)
 
                 await await_until(
-                    lambda: srv._acquisition_scheduler.pending_requests() == ()
+                    lambda: srv._acquisition_scheduler.pending_requests() == (),
+                    timeout=_HANG_S,
                 )
                 scheduler_diagnostics = srv._acquisition_scheduler.diagnostics()
                 assert (
@@ -1464,7 +1466,8 @@ class TestLifecycle:
                 await srv._rig_handler.execute(_FREQ_CMD)
 
                 await await_until(
-                    lambda: srv._acquisition_scheduler.pending_requests() == ()
+                    lambda: srv._acquisition_scheduler.pending_requests() == (),
+                    timeout=_HANG_S,
                 )
                 assert executor.calls
                 assert srv._state_acquisition_drain_task is not None
@@ -1526,7 +1529,8 @@ class TestLifecycle:
                 await srv._rig_handler.execute(_FREQ_CMD)
 
                 await await_until(
-                    lambda: srv._acquisition_scheduler.pending_requests() == ()
+                    lambda: srv._acquisition_scheduler.pending_requests() == (),
+                    timeout=_HANG_S,
                 )
                 scheduler_diagnostics = srv._acquisition_scheduler.diagnostics()
                 assert (
@@ -1582,7 +1586,7 @@ class TestLifecycle:
                 resp = await srv._rig_handler.execute(_FREQ_CMD)
 
                 assert resp.values == ["14090000"]
-                await await_until(lambda: bool(radio.send_civ_calls))
+                await await_until(lambda: bool(radio.send_civ_calls), timeout=_HANG_S)
                 assert radio.send_civ_calls == [
                     {
                         "command": 0x25,
@@ -1968,12 +1972,12 @@ class TestQuit:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
-        await await_until(lambda: server._client_count == 1)
+        await await_until(lambda: server._client_count == 1, timeout=_HANG_S)
         w.write(b"q\n")
         await w.drain()
         await _read_eof(r)
 
-        await await_until(lambda: server._client_count == 0)
+        await await_until(lambda: server._client_count == 0, timeout=_HANG_S)
         await _close(w)
 
 
@@ -2092,7 +2096,7 @@ class TestCommandTimeout:
         await virtual_clock.elapse(0.29)  # just inside command_timeout=0.3
         assert not reply.done()
         await virtual_clock.elapse(0.02)  # past it
-        await await_until(reply.done, timeout=10.0, description="the ETIMEOUT reply")
+        await await_until(reply.done, timeout=_HANG_S, description="the ETIMEOUT reply")
         assert reply.result() == _TIMEOUT_BYTES
         proto.format_error.assert_called_with(HamlibError.ETIMEOUT)
         await _close(w)
@@ -2129,7 +2133,7 @@ class TestCommandTimeout:
         await entered.wait()
         await virtual_clock.elapse(0.31)
         await await_until(
-            err_reply.done, timeout=10.0, description="the ETIMEOUT reply"
+            err_reply.done, timeout=_HANG_S, description="the ETIMEOUT reply"
         )
         assert err_reply.result() == _TIMEOUT_BYTES
 
@@ -2159,7 +2163,7 @@ class TestIdleTimeout:
     ) -> None:
         """client_timeout=0.5; sending nothing should close the connection."""
         r, w = await _connect(server)
-        await await_until(lambda: server._client_count == 1)
+        await await_until(lambda: server._client_count == 1, timeout=_HANG_S)
 
         await virtual_clock.elapse(0.49)  # just inside client_timeout=0.5
         assert server._client_count == 1
@@ -2174,7 +2178,7 @@ class TestIdleTimeout:
     ) -> None:
         """Each command resets the idle clock."""
         r, w = await _connect(server)
-        await await_until(lambda: server._client_count == 1)
+        await await_until(lambda: server._client_count == 1, timeout=_HANG_S)
 
         # Three commands, 0.4 s apart: 1.2 s in all, never 0.5 s idle.
         for _ in range(3):
@@ -2202,7 +2206,9 @@ class TestMaxClients:
             r, w = await _connect(server)
             connections.append((r, w))
 
-        await await_until(lambda: server._client_count == cfg.max_clients)
+        await await_until(
+            lambda: server._client_count == cfg.max_clients, timeout=_HANG_S
+        )
 
         # One extra — should be rejected.
         r_extra, w_extra = await _connect(server)
@@ -2218,13 +2224,13 @@ class TestMaxClients:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
-        await await_until(lambda: server._client_count == 1)
+        await await_until(lambda: server._client_count == 1, timeout=_HANG_S)
 
         w.write(b"q\n")
         await w.drain()
         await _read_eof(r)
 
-        await await_until(lambda: server._client_count == 0)
+        await await_until(lambda: server._client_count == 0, timeout=_HANG_S)
         await _close(w)
 
 
@@ -2313,7 +2319,7 @@ class TestGracefulShutdown:
         await srv.start()
 
         readers_writers = [await _connect(srv) for _ in range(2)]
-        await await_until(lambda: srv._client_count == 2)
+        await await_until(lambda: srv._client_count == 2, timeout=_HANG_S)
 
         await srv.stop()
         # No wait: stop() returns only after each task's done callback has run.
@@ -2331,7 +2337,7 @@ class TestGracefulShutdown:
     ) -> None:
         srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
         task = asyncio.get_event_loop().create_task(srv.serve_forever())
-        await await_until(lambda: _serving_forever(srv))
+        await await_until(lambda: _serving_forever(srv), timeout=_HANG_S)
 
         task.cancel()
         try:
@@ -2411,9 +2417,9 @@ class TestAbruptDisconnect:
         r, w = await _connect(server)
 
         # Close without sending anything (abrupt).
-        await await_until(lambda: server._client_count == 1)
+        await await_until(lambda: server._client_count == 1, timeout=_HANG_S)
         w.close()
-        await await_until(lambda: server._client_count == 0)
+        await await_until(lambda: server._client_count == 0, timeout=_HANG_S)
 
         # Server must still be running and accept new clients.
         assert server._server is not None
@@ -2444,7 +2450,7 @@ class TestAbruptDisconnect:
         # Wait until handler is entered, then yank the connection.
         await asyncio.wait_for(evt.wait(), timeout=_HANG_S)
         w.close()
-        await await_until(lambda: server._client_count == 0)
+        await await_until(lambda: server._client_count == 0, timeout=_HANG_S)
 
         # Server should still be alive.
         assert server._server is not None
@@ -2484,7 +2490,9 @@ class TestRunRigctldServer:
             task = asyncio.get_event_loop().create_task(
                 run_rigctld_server(mock_radio, host="127.0.0.1", port=0)
             )
-            await await_until(lambda: bool(created) and _serving_forever(created[0]))
+            await await_until(
+                lambda: bool(created) and _serving_forever(created[0]), timeout=_HANG_S
+            )
             task.cancel()
             try:
                 await asyncio.wait_for(task, timeout=_HANG_S)
@@ -2887,6 +2895,7 @@ class TestStateAcquisitionDrainPolicies:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("cancelled", [False, True], ids=["waited", "cancelled-once"])
 async def test_a_handback_that_never_settles_is_waited_on_only_for_its_bound(
     mock_radio: MagicMock,
@@ -2896,6 +2905,7 @@ async def test_a_handback_that_never_settles_is_waited_on_only_for_its_bound(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     cancelled: bool,
+    virtual_clock: VirtualClock,
 ) -> None:
     monkeypatch.setattr(rigctld_server, "SESSION_TX_HANDBACK_TIMEOUT_S", 0.05)
     started, never = asyncio.Event(), asyncio.Event()
@@ -2910,19 +2920,21 @@ async def test_a_handback_that_never_settles_is_waited_on_only_for_its_bound(
     await asyncio.wait_for(started.wait(), _HANG_S)
     if cancelled:
         teardown.cancel()  # stop() reaching the session mid-handback
-    # asyncio.wait, not wait_for: a timeout here must not cancel the teardown
-    # into its second, bounded wait and pass for the wrong reason.
-    done, _ = await asyncio.wait({teardown}, timeout=_HANG_S)
+    await virtual_clock.elapse(0.04)  # inside the 0.05 bound
+    assert not teardown.done()
+    await virtual_clock.elapse(0.02)  # past it
+    ended_at_the_bound = teardown.done()
     never.set()  # the abandoned handback may finish now
     await asyncio.sleep(0)
 
-    assert done == {teardown}
+    assert ended_at_the_bound
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
     assert errors[0].startswith("session s1: managed TX handback did not settle")
     assert errors[0].endswith("unkey not confirmed")
 
 
+@pytest.mark.timeout(30)
 async def test_a_handback_cancelled_twice_is_left_with_an_error_naming_the_session(
     mock_radio: MagicMock,
     cfg: RigctldConfig,
@@ -2964,12 +2976,14 @@ async def test_a_handback_cancelled_twice_is_left_with_an_error_naming_the_sessi
     ]
 
 
+@pytest.mark.timeout(30)
 async def test_stop_waits_for_a_listener_that_never_closes_only_for_its_bound(
     mock_radio: MagicMock,
     cfg: RigctldConfig,
     proto: MagicMock,
     handler: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
     monkeypatch.setattr(rigctld_server, "LISTENER_CLOSE_TIMEOUT_S", 0.05)
 
@@ -2982,7 +2996,12 @@ async def test_stop_waits_for_a_listener_that_never_closes_only_for_its_bound(
 
     srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
     srv._server = cast(Any, _NeverClosingListener())
-    await asyncio.wait_for(srv.stop(), _HANG_S)
+    stopping = asyncio.ensure_future(srv.stop())
+    await virtual_clock.elapse(0.04)  # inside the 0.05 bound
+    assert not stopping.done()
+    await virtual_clock.elapse(0.02)  # past it
+    assert stopping.done()
+    await stopping
     assert srv._server is None
 
 
