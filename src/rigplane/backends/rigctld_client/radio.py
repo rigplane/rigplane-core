@@ -292,8 +292,12 @@ class RigctldClientObservationPoller:
                 await self._drain_commands()
             except Exception:
                 logger.exception("rigctld-client command consumer failed")
+            else:
+                continue
             finally:
                 self._draining_commands = False
+            if not self._stop_requested:
+                await asyncio.sleep(self._medium_interval)
 
     async def _run_loop(
         self,

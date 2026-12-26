@@ -398,6 +398,74 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
         await rig.poller.stop()
 
 
+@pytest.mark.timeout(30)
+async def test_cat_unkey_retires_key_waiting_behind_external_read(managed):
+    rig = managed
+    cat = RigctldServer(
+        rig.radio,
+        RigctldConfig(host="127.0.0.1", port=0),
+        allow_not_ready=True,
+        managed_tx_authority=rig.authority,
+        command_queue=rig.queue,
+        command_service=rig.server.command_service,
+    )
+    await cat.start()
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", cat._server.sockets[0].getsockname()[1]
+    )
+    gate = rig.radio._transport._exchange_gate
+    rig.fake.behavior.command_delays["m"] = 0.25
+    offset = len(rig.fake.commands_seen)
+    tasks = []
+
+    async def read_replies():
+        return await reader.readline(), await reader.readline()
+
+    try:
+        async with VirtualClock.on_running_loop() as clock:
+            active_read = asyncio.create_task(rig.radio.get_mode())
+            tasks.append(active_read)
+            await await_until_released(
+                lambda: len(rig.fake.commands_seen) > offset, clock, step=0.005
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+            await rig.poller.start()
+
+            writer.write(b"T 1\n")
+            await writer.drain()
+            await await_until(
+                lambda: bool(gate._waiters[ExchangeTier.URGENT]),
+                description="the CAT key waiting for the active read",
+            )
+            writer.write(b"T 0\n")
+            await writer.drain()
+            await await_until(
+                lambda: bool(gate._waiters[ExchangeTier.FORCE_RELEASE]),
+                description="the CAT release waiting for the active read",
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+
+            replies = asyncio.create_task(read_replies())
+            tasks.append(replies)
+            await await_until_released(replies.done, clock, step=0.005)
+            _, unkey_reply = await replies
+            assert unkey_reply == b"RPRT 0\n"
+            await active_read
+            commands = rig.fake.commands_seen[offset:]
+            assert "T 0" in commands
+            assert "T 1" not in commands
+            assert rig.fake.state.ptt == 0
+    finally:
+        rig.fake.behavior.command_delays.pop("m", None)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        writer.close()
+        await writer.wait_closed()
+        await cat.stop()
+        await rig.poller.stop()
+
+
 _COMMAND_PATH = "/api/v1/managed-transmit/command"
 # Production's transport timeout. Longer than the authority's attempt deadline
 # (``ATTEMPT_TIMEOUT_S``, 3 s), which is what makes the managed-TX effect lane
@@ -1122,6 +1190,39 @@ async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():
                 queue.capture_connection_generation()
             await poller.start()
             assert queue.capture_connection_generation() is radio._transport._writer
+        finally:
+            await poller.stop()
+            await radio.disconnect()
+
+
+@pytest.mark.timeout(30)
+async def test_stop_with_write_in_flight_does_not_send_queued_ptt_on():
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        queue = CommandQueue()
+        poller = radio.create_observation_poller(
+            callback=lambda _: None, command_queue=queue
+        )
+        fake.behavior.silent_commands.add("U NB 1")
+        reply = asyncio.get_running_loop().create_future()
+        queue.put_ordered(SetNB(on=True), future=reply)
+        queue.put_ordered(PttOn())
+        try:
+            async with VirtualClock.on_running_loop() as clock:
+                await poller.start()
+                await await_until_released(
+                    lambda: "U NB 1" in fake.commands_seen,
+                    clock,
+                    step=0.005,
+                    description="the first queued write on the wire",
+                )
+                assert not reply.done()
+                assert queue.pending_count == 1
+                await poller.stop()
+                assert reply.cancelled()
+                assert "T 1" not in fake.commands_seen
+                assert fake.state.ptt == 0
         finally:
             await poller.stop()
             await radio.disconnect()
