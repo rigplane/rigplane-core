@@ -1367,7 +1367,20 @@
     <section class="receiver-instrument standard-receiver standard-compact-secondary"
       data-receiver-instrument={receiver} data-compact-secondary
       aria-label={`${receiver} second VFO`}>
-      <div class="vfo-compact-row">
+      <!--
+        MOR-6727 — the compact row IS the second VFO tile: it keeps the full
+        `data-vfo-*` hook set the tile consumers read (focus target, keyboard
+        map, tile counts), with the compact look from the classes alone.
+      -->
+      <div class="vfo-compact-row"
+        data-vfo-tile
+        data-vfo-receiver={record.receiver}
+        data-vfo-slot={slotKey(record.slot)}
+        data-vfo-active={record.isActive}
+        data-vfo-active-slot={record.isActiveSlot}
+        data-vfo-selected-slot={record.isSelectedSlot === true}
+        data-vfo-tx-target={record.isTxTarget}
+      >
         <span class="vfo-role" title={nameReason}>{roleLabel(record)}</span>
         <span class="vfo-mode" class:vfo-mode-unlit={mode === null}>{mode ?? ''}{filter ? ` / ${filter}` : ''}</span>
         <span class="vfo-freq" data-vfo-freq title={linkReason}

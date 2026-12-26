@@ -51,16 +51,18 @@ function selectedTarget(): FrequencyEntryTarget {
 }
 
 /** The same state with the backend's kept selection (MOR-6727). */
-function stateWithKeptSelection(letter: 'A' | 'B'): ServerState {
+function stateWithKeptSelection(letter: 'A' | 'B', freshness: 'fresh' | 'stale' = 'fresh'): ServerState {
   const state = structuredClone(G7250_STATE);
   state.main.activeSlot = letter;
-  const status = state.fieldStatus['main.activeSlot'];
-  state.fieldStatus['main.activeSlot'] = {
+  const fieldStatus = state.fieldStatus ?? {};
+  const status = fieldStatus['main.activeSlot'];
+  fieldStatus['main.activeSlot'] = {
     ...status,
     observed: true,
-    freshness: 'fresh',
+    freshness,
     availability: 'available',
   };
+  state.fieldStatus = fieldStatus;
   return state;
 }
 
@@ -108,6 +110,7 @@ describe('MOR-6727 frequency entry on an unreported link', () => {
     const moved = { ...G7250_STATE, providerGeneration: G7250_STATE.providerGeneration + 1 };
     expect(frequencyEntryCaptureAuthorityValid(moved, LAN_CAPS, SESSION, model, capture!)).toBe(false);
   });
+});
 
 /** A typed single-receiver A/B view model (the repo's own fixture builder). */
 function slottedModel(): RadioViewModel {
@@ -128,11 +131,7 @@ describe('MOR-6727 slotted targets (kept selection as slot authority)', () => {
   });
 
   it('a stale kept selection opens receiver-level, never a slot claim', () => {
-    const kept = stateWithKeptSelection('B');
-    kept.fieldStatus['main.activeSlot'] = {
-      ...kept.fieldStatus['main.activeSlot'],
-      freshness: 'stale',
-    };
+    const kept = stateWithKeptSelection('B', 'stale');
     const model = slottedModel();
     const target: FrequencyEntryTarget = { receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' } };
     const capture = resolveFrequencyEntryCapture(
