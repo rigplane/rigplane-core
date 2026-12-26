@@ -7,6 +7,7 @@ import {
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { ControllerClientError } from '$lib/transport/controller-client';
+import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
 import { managedTxRefusalToastCode, validateManagedTransmitDocument } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
@@ -26,6 +27,12 @@ const terminalOutcome = (event: CommandDeliveryEvent): 'accepted' | 'rejected' |
   if (event.kind === 'response-error' || event.kind === 'error') return 'rejected';
   return null;
 };
+
+/** A document whose server truth is keyed or owed — the page's read and an event share this gate. */
+const saysTransmit = (
+  managed: Extract<ManagedTransmitDocument['managedTransmit'], { status: 'available' }>,
+  observedPtt: ManagedTransmitDocument['txObservation']['observedPtt'],
+): boolean => managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
 
 /** One browser transport owner: terminal WS PTT delivery plus canonical HTTP projection. */
 export function createManagedBrowserDependencies() {
@@ -139,7 +146,7 @@ export function createManagedBrowserDependencies() {
       if (document?.managedTransmit.status === 'available') {
         const managed = document.managedTransmit;
         const observedPtt = document.txObservation.observedPtt;
-        const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
+        const owed = saysTransmit(managed, observedPtt);
         // A radio without TX readback never observes 'off': there a fresh
         // receive with no release owed ends the key claim too, as the
         // projection itself reads such a document (see projectManagedTx).
@@ -220,18 +227,25 @@ export function createManagedBrowserDependencies() {
         if (message.type !== 'event') return;
         if ((message as { name?: unknown }).name !== 'managed_transmit_changed') return;
         if (getControlSession().state !== 'connected') return;
-        // The event carries the same document as the snapshot GET: apply
-        // it at once so the page shows it before the refetch answers. The
-        // store drops a document older than the one shown.
+        // A queued event can predate this page's own key or stop, and a
+        // receive one only repeats what the refetch brings: apply a keyed
+        // document over a fresh picture, then refetch as before.
         const data = (message as { data?: unknown }).data;
+        let eventDocument: ManagedTransmitDocument | undefined;
         if (data === undefined) {
           console.warn('[tx] Managed transmit event carried no document; refetching');
         } else {
           try {
-            receiveManagedTransmitSnapshot(validateManagedTransmitDocument(data));
+            eventDocument = validateManagedTransmitDocument(data);
           } catch {
             console.warn('[tx] Managed transmit event carried an unusable document; refetching');
           }
+        }
+        if (eventDocument !== undefined
+          && eventDocument.managedTransmit.status === 'available'
+          && saysTransmit(eventDocument.managedTransmit, eventDocument.txObservation.observedPtt)
+          && !managedTransmitIsStale()) {
+          receiveManagedTransmitSnapshot(eventDocument);
         }
         handler();
       })),

@@ -10,6 +10,7 @@ import type {
   ManagedTransmitDocument, ManagedTransmitIntent, TxReadbackSupport,
 } from '$lib/types/managed-transmit';
 import { validateManagedTransmitDocument } from '$lib/types/managed-transmit';
+import { setRadioReady } from '$lib/stores/connection.svelte';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitSnapshot, receiveManagedTransmitSnapshot,
 } from '$lib/stores/managed-transmit.svelte';
@@ -21,10 +22,18 @@ import { txClaim } from '../../../../semantic/rx-tx-surface';
 const wsHarness = vi.hoisted(() => ({
   messages: new Set<(message: { type?: string; name?: string; data?: unknown }) => void>(),
   sessionState: 'connected' as 'connected' | 'disconnected',
+  commands: [] as Array<{ operation: string; commandId: string }>,
+  delivery: new Set<(event: { commandId: string; kind: string }) => void>(),
 }));
 vi.mock('$lib/transport/ws-client', () => ({
-  sendCommand: () => true,
-  onCommandDelivery: () => () => {},
+  sendCommand: (operation: string, _options: Record<string, unknown>, commandId: string) => {
+    wsHarness.commands.push({ operation, commandId });
+    return true;
+  },
+  onCommandDelivery: (handler: (event: { commandId: string; kind: string }) => void) => {
+    wsHarness.delivery.add(handler);
+    return () => { wsHarness.delivery.delete(handler); };
+  },
   onControlSessionTransition: () => () => {},
   onMessage: (handler: (message: { type?: string; name?: string; data?: unknown }) => void) => {
     wsHarness.messages.add(handler);
@@ -381,6 +390,8 @@ describe('managed TX presentation tick with the real browser ticker and store (M
     beforeEach(() => {
       wsHarness.messages.clear();
       wsHarness.sessionState = 'connected';
+      wsHarness.commands.length = 0;
+      wsHarness.delivery.clear();
       pendingFetches = [];
       fetchMock = vi.fn(() => new Promise((resolve) => { pendingFetches.push(resolve); }));
       vi.stubGlobal('fetch', fetchMock);
@@ -391,6 +402,8 @@ describe('managed TX presentation tick with the real browser ticker and store (M
 
     it('applies a keyed event document at once while the refetch is still pending', async () => {
       const { controller, seen } = start();
+      // A fresh receive picture: the event gate needs the store fresh.
+      receive({});
       const keyed = validateManagedTransmitDocument(document(PTT_ON));
       const before = managedTransmitSnapshot();
 
@@ -409,22 +422,115 @@ describe('managed TX presentation tick with the real browser ticker and store (M
       expect(fetchMock.mock.calls.length).toBe(1);
     });
 
-    it('an older receive event never moves the page off a newer keyed document', () => {
-      // Built first so its sampledAt predates the keyed document below.
-      const olderRx = document({ observedPtt: 'off' });
+    it('a newer receive event over a keyed picture applies nothing while the refetch still runs', () => {
       const { controller, seen } = start();
-      const newerKeyed = validateManagedTransmitDocument(document(PTT_ON));
-      emitAuthority(newerKeyed);
+      receive({});
+      emitAuthority(validateManagedTransmitDocument(document(PTT_ON)));
       expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      const shown = managedTransmitSnapshot();
       const revision = managedTransmitAppliedRevision();
+      const published = controller.snapshot();
+      const seenCount = seen.length;
+      const calls = fetchMock.mock.calls.length;
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        // Built after the keyed document above: only the receive rule keeps it out.
+        emitAuthority(validateManagedTransmitDocument(document({ observedPtt: 'off' })));
 
-      emitAuthority(validateManagedTransmitDocument(olderRx));
+        expect(managedTransmitSnapshot()).toBe(shown);
+        expect(managedTransmitAppliedRevision()).toBe(revision);
+        expect(controller.snapshot()).toBe(published);
+        expect(seen).toHaveLength(seenCount);
+        // Skipped silently, but the refetch still runs.
+        expect(warn).not.toHaveBeenCalled();
+        expect(fetchMock.mock.calls.length).toBe(calls + 1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
 
-      expect(managedTransmitSnapshot()?.txObservation.observedPtt).toBe('on');
-      expect(managedTransmitAppliedRevision()).toBe(revision);
-      expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
-      expect(seen[seen.length - 1]).toMatchObject({ intent: 'momentary', radioTx: 'on' });
-      expect(fetchMock.mock.calls.length).toBe(2);
+    it('a keyed event while the store is stale applies nothing', () => {
+      const { controller } = start();
+      const stateBefore = controller.snapshot();
+      const before = managedTransmitSnapshot();
+      const revision = managedTransmitAppliedRevision();
+      const calls = fetchMock.mock.calls.length;
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        // Built last so only the staleness rule keeps it out.
+        emitAuthority(validateManagedTransmitDocument(document(PTT_ON)));
+
+        expect(managedTransmitSnapshot()).toBe(before);
+        expect(managedTransmitAppliedRevision()).toBe(revision);
+        expect(controller.snapshot()).toBe(stateBefore);
+        // Skipped silently, but the refetch still runs.
+        expect(warn).not.toHaveBeenCalled();
+        expect(fetchMock.mock.calls.length).toBe(calls + 1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    // MOR-6705 review: a queued event can be older than this page's own key
+    // or stop, so a receive document from an event must never move the page
+    // off its key. Hold PTT, have ptt_on accepted, then let a receive event
+    // sampled after the shown key arrive before the accept's refetch
+    // answers: the page keeps its key, and releasing still sends ptt_off.
+    it('a receive event between accept and refetch never ends the hold: release still sends ptt_off', async () => {
+      const { controller } = start();
+      setRadioReady(true);
+      try {
+        // The page already shows its key when the hold starts.
+        receive(PTT_ON);
+
+        controller.pttOn();
+        await vi.waitFor(() => {
+          expect(wsHarness.commands.some((command) => command.operation === 'ptt_on')).toBe(true);
+        });
+        const keyed = wsHarness.commands.filter((command) => command.operation === 'ptt_on');
+        expect(keyed).not.toHaveLength(0);
+        for (const command of keyed) {
+          for (const deliver of [...wsHarness.delivery]) {
+            deliver({ commandId: command.commandId, kind: 'response-ok' });
+          }
+        }
+        // The accept's own read and the delivery wrapper's read are on the wire.
+        await vi.waitFor(() => {
+          expect(fetchMock.mock.calls.length).toBe(2);
+        });
+
+        // The accept's read, sampled before the event below.
+        const keyedAnswer = validateManagedTransmitDocument(document(PTT_ON));
+        // Sampled after the shown key: only the receive rule keeps it out.
+        const receiveEvent = validateManagedTransmitDocument(document({ observedPtt: 'off' }));
+        emitAuthority(receiveEvent);
+
+        for (const resolve of pendingFetches.splice(0)) {
+          resolve({ ok: true, status: 200, json: async () => keyedAnswer });
+        }
+        // Let every pending refetch settle before the release.
+        for (let round = 0; round < 3; round += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+
+        const release = controller.pttOff();
+        await vi.waitFor(
+          () => {
+            expect(wsHarness.commands.some((command) => command.operation === 'ptt_off')).toBe(true);
+          },
+          { timeout: 500 },
+        );
+        const stopped = wsHarness.commands.filter((command) => command.operation === 'ptt_off');
+        expect(stopped).not.toHaveLength(0);
+        for (const command of stopped) {
+          for (const deliver of [...wsHarness.delivery]) {
+            deliver({ commandId: command.commandId, kind: 'response-ok' });
+          }
+        }
+        await release;
+      } finally {
+        setRadioReady(false);
+      }
     });
 
     it('an invalid or missing event document applies nothing and still refetches', () => {
