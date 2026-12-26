@@ -7,7 +7,9 @@ import {
   clampLocalExtensionSize,
   defaultLocalExtensionSize,
   getLocalExtensionPosition,
+  getLocalExtensionRestoreMode,
   getLocalExtensionSize,
+  layoutLocalExtensionPanels,
   setLocalExtensionPosition,
   setLocalExtensionSize,
   getLocalExtensionDockMode,
@@ -146,6 +148,201 @@ describe('local extension dock layout', () => {
     }).extensions).toEqual({ a: { mode: 'floating' }, b: { mode: 'floating' }, c: { mode: 'floating' } });
 
     expect(getLocalExtensionPosition(setLocalExtensionPosition(state, 'meter', null), 'meter')).toBeUndefined();
+  });
+});
+
+describe('restore mode memory (MOR-6341)', () => {
+  it('remembers the open mode on collapse and clears it on restore', () => {
+    let state = setLocalExtensionDockMode(loadLocalExtensionDockLayout(null), 'meter', 'dock-right');
+    state = setLocalExtensionDockMode(state, 'meter', 'collapsed');
+    expect(state.extensions.meter).toEqual({ mode: 'collapsed', lastOpenMode: 'dock-right' });
+    expect(getLocalExtensionRestoreMode(state, 'meter')).toBe('dock-right');
+
+    state = setLocalExtensionDockMode(state, 'meter', getLocalExtensionRestoreMode(state, 'meter'));
+    expect(state.extensions.meter).toEqual({ mode: 'dock-right' });
+
+    state = setLocalExtensionDockMode(state, 'meter', 'collapsed');
+    expect(getLocalExtensionRestoreMode(state, 'meter')).toBe('dock-right');
+  });
+
+  it('restores records written before this change (no lastOpenMode) to floating', () => {
+    const v2 = normalizeLocalExtensionDockLayout({
+      version: 2,
+      extensions: { keyer: { mode: 'collapsed' } },
+    });
+    expect(getLocalExtensionRestoreMode(v2, 'keyer')).toBe('floating');
+    const v1 = normalizeLocalExtensionDockLayout({
+      version: 1,
+      extensions: { keyer: { mode: 'collapsed' } },
+    });
+    expect(getLocalExtensionRestoreMode(v1, 'keyer')).toBe('floating');
+    expect(getLocalExtensionRestoreMode(loadLocalExtensionDockLayout(null), 'unknown')).toBe('floating');
+  });
+
+  it('validates lastOpenMode on load and keeps it only when usable', () => {
+    const state = normalizeLocalExtensionDockLayout({
+      version: 2,
+      extensions: {
+        a: { mode: 'collapsed', lastOpenMode: 'dock-left' },
+        b: { mode: 'collapsed', lastOpenMode: 'collapsed' },
+        c: { mode: 'collapsed', lastOpenMode: 'popup' },
+        d: { mode: 'dock-bottom', lastOpenMode: 'dock-left' },
+      },
+    });
+    expect(state.extensions).toEqual({
+      a: { mode: 'collapsed', lastOpenMode: 'dock-left' },
+      b: { mode: 'collapsed' },
+      c: { mode: 'collapsed' },
+      d: { mode: 'dock-bottom', lastOpenMode: 'dock-left' },
+    });
+  });
+});
+
+describe('layoutLocalExtensionPanels (MOR-6341)', () => {
+  const wide = { width: 1440, height: 900 };
+
+  it('places a single panel of each open mode with the current geometry', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'float', mode: 'floating' },
+      { id: 'right', mode: 'dock-right' },
+      { id: 'left', mode: 'dock-left' },
+      { id: 'bottom', mode: 'dock-bottom' },
+    ], wide);
+
+    // Too little room is left for the floating panel: it starts left of the right dock.
+    expect(rects.float).toEqual({ x: 420, y: 12, width: 560, height: 600 });
+    expect(rects.right).toEqual({ x: 988, y: 12, width: 440, height: 508 });
+    expect(rects.left).toEqual({ x: 12, y: 12, width: 440, height: 508 });
+    expect(rects.bottom).toEqual({ x: 12, y: 528, width: 1416, height: 360 });
+  });
+
+  it('shares one side column between two panels with a gap', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right' },
+      { id: 'b', mode: 'dock-right' },
+    ], { width: 1000, height: 800 });
+
+    expect(rects.a).toEqual({ x: 648, y: 12, width: 340, height: 384 });
+    expect(rects.b).toEqual({ x: 648, y: 404, width: 340, height: 384 });
+  });
+
+  it('lays open panels out as a full-width bottom sheet on a narrow viewport', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'floating' },
+      { id: 'b', mode: 'dock-right' },
+    ], { width: 700, height: 800 });
+
+    expect(rects.a).toEqual({ x: 8, y: 376, width: 684, height: 204 });
+    expect(rects.b).toEqual({ x: 8, y: 588, width: 684, height: 204 });
+  });
+
+  it('offsets never-moved floating panels so every header stays reachable', () => {
+    const viewport = { width: 1000, height: 1000 };
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'floating' },
+      { id: 'b', mode: 'floating' },
+    ], viewport);
+
+    expect(rects.b).toEqual({ x: 428, y: 388, width: 560, height: 600 });
+    expect(rects.a).toEqual({ x: 388, y: 348, width: 560, height: 600 });
+    for (const rect of [rects.a, rects.b]) {
+      expect(rect.x).toBeGreaterThanOrEqual(12);
+      expect(rect.y).toBeGreaterThanOrEqual(12);
+      expect(rect.x + rect.width).toBeLessThanOrEqual(viewport.width - 12);
+      // The 40px header stays inside the host area, so the panel can be grabbed.
+      expect(rect.y + 40).toBeLessThanOrEqual(viewport.height);
+    }
+  });
+
+  it('keeps never-moved floating panels apart while the window has room', () => {
+    const two = [
+      { id: 'a', mode: 'floating' as const },
+      { id: 'b', mode: 'floating' as const },
+    ];
+    // Room beside: 1600x1000 takes two 560x600 panels side by side.
+    expect(layoutLocalExtensionPanels(two, { width: 1600, height: 1000 })).toEqual({
+      a: { x: 460, y: 388, width: 560, height: 600 },
+      b: { x: 1028, y: 388, width: 560, height: 600 },
+    });
+    // Room above: a tall window stacks them in one column.
+    expect(layoutLocalExtensionPanels(two, { width: 1600, height: 1400 })).toEqual({
+      a: { x: 1028, y: 180, width: 560, height: 600 },
+      b: { x: 1028, y: 788, width: 560, height: 600 },
+    });
+  });
+
+  it('never lets a floating panel outgrow a short host area', () => {
+    const rects = layoutLocalExtensionPanels([{ id: 'a', mode: 'floating' }], { width: 1280, height: 140 });
+    expect(rects.a).toEqual({ x: 708, y: 12, width: 560, height: 116 });
+  });
+
+  it('keeps every sheet panel inside a short narrow host', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'floating' },
+      { id: 'b', mode: 'floating' },
+    ], { width: 700, height: 346 });
+    expect(rects.a).toEqual({ x: 8, y: 8, width: 684, height: 161 });
+    expect(rects.b).toEqual({ x: 8, y: 177, width: 684, height: 161 });
+  });
+
+  it('gives a collapsed panel the rect Restore will give it', () => {
+    const viewport = { width: 1000, height: 800 };
+    const open = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right' },
+      { id: 'b', mode: 'dock-right' },
+    ], viewport);
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', collapsed: true },
+      { id: 'b', mode: 'dock-right' },
+    ], viewport);
+    expect(rects.a).toEqual(open.a);
+    expect(rects.b.height).toBeGreaterThan(open.b.height);
+  });
+
+  it('ends every side column above the bottom dock', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right' },
+      { id: 'b', mode: 'dock-right' },
+      { id: 'c', mode: 'dock-right' },
+      { id: 'd', mode: 'dock-bottom' },
+    ], { width: 1280, height: 800 });
+    for (const id of ['a', 'b', 'c']) {
+      expect(rects[id].y + rects[id].height).toBeLessThanOrEqual(rects.d.y - 8);
+      expect(rects[id].height).toBeGreaterThan(40);
+    }
+  });
+
+  it('keeps a never-moved floating panel clear of the docks', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'float', mode: 'floating' },
+      { id: 'bottom', mode: 'dock-bottom' },
+    ], { width: 1600, height: 1000 });
+    expect(rects.float.y + rects.float.height).toBeLessThanOrEqual(rects.bottom.y - 8);
+
+    const beside = layoutLocalExtensionPanels([
+      { id: 'float', mode: 'floating' },
+      { id: 'right', mode: 'dock-right' },
+    ], { width: 1600, height: 1000 });
+    expect(beside.float.x + beside.float.width).toBeLessThanOrEqual(beside.right.x - 8);
+  });
+
+  it('keeps a dragged floating panel at its clamped stored position', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'floating', position: { x: 5000, y: 5000 } },
+    ], { width: 1200, height: 800 });
+
+    expect(rects.a).toEqual({ x: 640, y: 760, width: 560, height: 600 });
+  });
+
+  it('takes no space from the open panels for a collapsed one', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', collapsed: true },
+      { id: 'b', mode: 'dock-right' },
+    ], { width: 1000, height: 800 });
+
+    // The open panel has the whole column; the hidden one holds its restore rect.
+    expect(rects.b).toEqual({ x: 648, y: 12, width: 340, height: 776 });
+    expect(rects.a).toEqual({ x: 648, y: 12, width: 340, height: 384 });
   });
 });
 

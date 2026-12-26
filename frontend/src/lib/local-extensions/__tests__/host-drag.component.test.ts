@@ -138,6 +138,16 @@ describe('floating local extension panels can be dragged', () => {
     expect(z('alpha')).toBeGreaterThan(z('beta'));
   });
 
+  it('raises a never-moved floating panel when it is used', async () => {
+    await start();
+    panel('alpha').dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    flushSync();
+    expect(panel('alpha').style.zIndex).toBe('4');
+    panel('beta').dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    flushSync();
+    expect(Number(panel('beta').style.zIndex)).toBeGreaterThan(Number(panel('alpha').style.zIndex));
+  });
+
   it('does not start a drag from the dock buttons and keeps docking working', async () => {
     await start();
     const dockRight = panel('alpha').querySelector<HTMLButtonElement>('button[aria-label="Dock ALPHA right"]')!;
@@ -236,12 +246,13 @@ describe('floating local extension panels can be dragged', () => {
     flushSync();
     expect(stored()).toBeNull();
 
-    // The header disappears mid-drag (Collapse); a later restore must not resume it.
+    // Collapse mid-drag ends it (the panel hides, its pill leaves the section);
+    // a later restore must not resume the drag.
     header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
     header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220 }));
     panel('alpha').querySelector<HTMLButtonElement>('button[aria-label="Collapse ALPHA"]')!.click();
     flushSync();
-    panel('alpha').querySelector<HTMLButtonElement>('button[aria-label="Restore ALPHA"]')!.click();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Restore ALPHA"]')!.click();
     flushSync();
     expect(panel('alpha').classList.contains('local-extension-panel--free')).toBe(false);
     expect(stored().extensions.alpha).toEqual({ mode: 'floating' });
