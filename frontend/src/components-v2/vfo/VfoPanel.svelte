@@ -224,7 +224,7 @@
       title={headerReason}
       onclick={onSelectHeader}
     >
-      <span class="vfo-label">{receiverLabel}</span>
+      <span class="vfo-label" style:min-width="var(--vfo-panel-label-width)">{receiverLabel}</span>
     </button>
 
     <!-- svelte-ignore a11y_click_events_have_key_events -->

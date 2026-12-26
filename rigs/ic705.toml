@@ -827,6 +827,8 @@ defaults = [7000, 7000, 7000]
 [vfo]
 scheme = "ab"
 readback = "selected_unselected"
+# IC-705 Basic Manual 9, section 3 "Using the VFO mode": A/B selects or copies.
+front_panel_exchange = false
 main_select = [0x00]
 sub_select = [0x01]
 swap_ab = [0xB0]

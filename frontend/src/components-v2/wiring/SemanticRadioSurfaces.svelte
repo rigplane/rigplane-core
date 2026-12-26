@@ -2445,6 +2445,7 @@
               indicatorReceiver={receiverId}
               suppressIdentitySelectors={stripBy === 'slot'}
               abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+              relativeVfoReadback={runtime.caps?.vfoReadback === 'selected_unselected'}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
               {pendingFrequencyHz}
@@ -2498,6 +2499,7 @@
         {operationControls}
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+        relativeVfoReadback={runtime.caps?.vfoReadback === 'selected_unselected'}
         onTuneFrequency={tuneFrequency}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}

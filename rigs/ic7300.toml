@@ -854,6 +854,8 @@ defaults = [15000, 10000, 7000]
 [vfo]
 scheme = "ab"
 readback = "selected_unselected"
+# IC-7300 Advanced Manual 11a, p. 3-2: A/B selects or copies.
+front_panel_exchange = false
 main_select = [0x00]  # VFO A
 sub_select = [0x01]   # VFO B
 swap_ab = [0xB0]

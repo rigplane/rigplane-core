@@ -597,6 +597,7 @@ class RadioPoller:
                 generation=self._provider_generation(),
                 max_age=retention_age,
                 coherence_window=coherence_window,
+                front_panel_exchange=self._profile.vfo_front_panel_exchange,
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -4153,6 +4154,7 @@ class RadioPoller:
             self._state_store.reset_relative_vfo_retention(
                 generation=provider_generation
             )
+            self._state_store.reset_relative_vfo_poll(identity_stale=False)
             self._discard_vfo_identity(receiver)
             selection_confirmed = True
             apply(FieldPath.active_slot(str(receiver)), slot)
@@ -4178,6 +4180,7 @@ class RadioPoller:
                         else FieldPath.unselected(receiver_id, "freq_mode", name),
                         getattr(state, name),
                     )
+            self._state_store.seed_relative_vfo_poll()
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

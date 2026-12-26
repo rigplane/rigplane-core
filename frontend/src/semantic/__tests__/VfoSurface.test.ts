@@ -1033,6 +1033,28 @@ describe('uncertainty is rendered explicitly, never defaulted', () => {
 // ── Selection intents: payload correctness + disabled/absent gating ────────
 
 describe('VFO selection intent', () => {
+  it.each([true, false])('keeps both Standard A/B keys usable for relative readback=%s', (relativeVfoReadback) => {
+    const onSelectVfo = vi.fn();
+    const base = withReceiverIndicators('1/ab');
+    const { frequencyHz, mode, filter, display } = base.vfos[0];
+    const viewModel = {
+      ...base,
+      vfos: base.vfos.map((vfo) => ({ ...vfo, frequencyHz, mode, filter, display })),
+    };
+    const root = mountSurface({
+      viewModel, appearance: 'standard', relativeVfoReadback, onSelectVfo,
+    });
+    const a = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="A"]')!;
+    const b = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="B"]')!;
+    expect(a.getAttribute('data-active')).toBe('true');
+    expect(a.disabled).toBe(!relativeVfoReadback);
+    expect(b.disabled).toBe(false);
+    a.click();
+    b.click();
+    expect(onSelectVfo.mock.calls.map(([target]) => target.slot.id))
+      .toEqual(relativeVfoReadback ? ['A', 'B'] : ['B']);
+  });
+
   it('relative bootstrap shows honest values and explicit A/B selectors with duplicate protection', () => {
     vi.useFakeTimers();
     const onSelectVfo = vi.fn();
@@ -2924,6 +2946,101 @@ describe('MOR-2342 historical instrument presentations', () => {
     expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(2);
     relative.querySelector<HTMLElement>('.panel-header')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onSelectVfo).not.toHaveBeenCalled();
+  });
+
+  it('keeps the A and B keys in place while the letters are unknown (MOR-6630)', () => {
+    const onSelectVfo = vi.fn();
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', onSelectVfo });
+    const keys = root.querySelectorAll<HTMLButtonElement>('[data-standard-select-vfo]');
+    expect(keys).toHaveLength(2);
+    expect(keys[0].getAttribute('data-vfo-select-absolute')).toBe('A');
+    expect(keys[1].getAttribute('data-vfo-select-absolute')).toBe('B');
+    for (const key of keys) {
+      expect(key.getAttribute('data-active')).toBe('false');
+      expect(key.title).toBe(
+        'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.',
+      );
+    }
+    keys[1].click();
+    expect(onSelectVfo).toHaveBeenCalledExactlyOnceWith({ receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' } });
+  });
+
+  it('still withholds the unknown-identity keys when the Standard face suppresses them', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', suppressIdentitySelectors: true });
+    expect(root.querySelectorAll('[data-standard-select-vfo]')).toHaveLength(0);
+    expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(0);
+  });
+
+  it('reserves the Standard header label place only where A/B can drop (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    // MOR-6630: the count follows the CURRENT locale like roleLabel — in
+    // English the known "MAIN A" label and the active word are both 6
+    // characters (6ch + 6 * 0.1em), never a font measurement.
+    const unknownIdentity = mountSurface({ viewModel, appearance: 'standard' });
+    expect(unknownIdentity.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    const readback = mountSurface(
+      { viewModel, appearance: 'standard', relativeVfoReadback: true },
+    );
+    expect(readback.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    expect(unknownIdentity.querySelector('.vfo-label-measure')).toBeNull();
+    for (const label of unknownIdentity.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
+      expect(label.getAttribute('style')).toBe('min-width: var(--vfo-panel-label-width);');
+    }
+  });
+
+  it('sets no label reservation where the label can never be empty (MOR-6630)', () => {
+    const root = mountSurface({ viewModel: topologyFixtures['2/main_sub'], appearance: 'standard' });
+    const style = root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style') ?? '';
+    // MAIN/SUB labels never drop to empty, so the panel window stays exactly
+    // as on main — no inline custom property at all.
+    expect(style).not.toContain('--vfo-panel-label-width');
+    expect(root.querySelector('.panel-header .vfo-label')).not.toBeNull();
+  });
+
+  it('re-derives the reservation on a locale switch, like roleLabel (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const surface = mountSurface({ viewModel, appearance: 'standard' })
+      .querySelector<HTMLElement>('[data-vfo-appearance="standard"]')!;
+    expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    setLocale('ru-RU');
+    flushSync();
+    try {
+      expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(7ch + 7 * 0.1em)');
+    } finally {
+      _resetLocale();
+    }
   });
 });
 

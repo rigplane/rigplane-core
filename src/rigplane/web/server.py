@@ -891,6 +891,14 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
     }
 
 
+def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
+    effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
+    # Keep the existing presentation for absolute frequency-only links.
+    if effective == "absolute" and profile.vfo_readback == "none":
+        return "none"
+    return effective
+
+
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
     config = profile.filter_config or {}
     result: dict[str, dict[str, object]] = {}
@@ -5070,12 +5078,7 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: the published readback stays the profile-level
-                    # value; per-transport 0x25 semantics are resolved
-                    # server-side against the live backend, and the slot /
-                    # unselected leaves in the state payload carry the
-                    # transport's own meaning.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -6028,8 +6031,7 @@ class WebServer:
                     "cwText": _serialize_cw_text(profile, self._radio),
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: profile-level value, as above.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}

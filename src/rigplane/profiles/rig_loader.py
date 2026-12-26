@@ -884,6 +884,7 @@ class RigConfig:
     filters: tuple[str, ...]
     vfo_scheme: str
     vfo_readback: str
+    vfo_front_panel_exchange: bool | None = field(default=None, kw_only=True)
     vfo_main_select: tuple[int, ...] | None
     vfo_sub_select: tuple[int, ...] | None
     vfo_swap_ab: tuple[int, ...] | None
@@ -1191,6 +1192,7 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
+            vfo_front_panel_exchange=self.vfo_front_panel_exchange,
             vfo_readback_by_transport=self.vfo_readback_by_transport,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
@@ -3919,6 +3921,9 @@ def load_rig(path: Path) -> RigConfig:
     vfo_readback_by_transport = _parse_vfo_readback_by_transport(
         filename, vfo, has_lan=bool(radio["has_lan"])
     )
+    front_panel_exchange = vfo.get("front_panel_exchange")
+    if front_panel_exchange is not None and not isinstance(front_panel_exchange, bool):
+        raise RigLoadError(f"{filename}: [vfo].front_panel_exchange must be a boolean")
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
     if tx_receiver_rule not in VALID_TX_RECEIVER_RULES:
         raise RigLoadError(
@@ -5044,6 +5049,7 @@ def load_rig(path: Path) -> RigConfig:
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         vfo_readback_by_transport=vfo_readback_by_transport,
+        vfo_front_panel_exchange=front_panel_exchange,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,
