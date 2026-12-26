@@ -92,6 +92,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
     destroy: vi.fn(),
     setOperatorNotifier: vi.fn(),
     setControllerBinding: vi.fn(),
+    onChange: vi.fn(() => () => {}),
   },
 }));
 vi.mock('$lib/stores/radio.svelte', () => ({
