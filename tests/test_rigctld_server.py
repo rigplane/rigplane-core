@@ -76,6 +76,12 @@ _RESPONSE_BYTES = b"14074000\n"
 _ERROR_BYTES = b"RPRT -8\n"  # EPROTO
 _TIMEOUT_BYTES = b"RPRT -5\n"  # ETIMEOUT
 
+# MOR-3920: a test that is not about a time limit must not be able to lose to
+# one. A real runner can stall for longer than any short limit, so the server's
+# limits are set out of reach and a test-side wait only bounds a hang.
+_NEVER_S = 3600.0
+_HANG_S = 60.0
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -108,17 +114,15 @@ async def _close(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def _read_all(reader: asyncio.StreamReader, *, timeout: float = 1.0) -> bytes:
-    """Read until EOF or timeout."""
-    try:
-        return await asyncio.wait_for(reader.read(4096), timeout=timeout)
-    except asyncio.TimeoutError:
-        return b""
+def _serving_forever(server: RigctldServer | None) -> bool:
+    """``serve_forever`` got past ``start`` and is inside the listener's loop."""
+    listener = None if server is None else server._server
+    return getattr(listener, "_serving_forever_fut", None) is not None
 
 
 async def _read_eof(reader: asyncio.StreamReader) -> None:
     """The server closed the connection; a socket left open fails the row."""
-    assert await asyncio.wait_for(reader.read(4096), timeout=5.0) == b""
+    assert await asyncio.wait_for(reader.read(4096), timeout=_HANG_S) == b""
 
 
 class _ContractPrewarmRadio:
@@ -398,8 +402,8 @@ def cfg() -> RigctldConfig:
         host="127.0.0.1",
         port=0,  # OS assigns a free port
         max_clients=3,
-        client_timeout=0.5,
-        command_timeout=0.3,
+        client_timeout=_NEVER_S,
+        command_timeout=_NEVER_S,
     )
 
 
@@ -619,8 +623,9 @@ class TestLifecycle:
             command_service=None,
         )
 
+    @pytest.mark.timeout(30)
     async def test_combined_seats_drive_the_shared_service_once(
-        self, cfg: RigctldConfig
+        self, cfg: RigctldConfig, virtual_clock: VirtualClock
     ) -> None:
         """Both seats over one radio produce one ticking freshness loop.
 
@@ -667,7 +672,7 @@ class TestLifecycle:
         real_tick = StateFreshnessService.tick
 
         def _tick(service: StateFreshnessService, *, now: float | None = None) -> Any:
-            stamps.append(time.monotonic())
+            stamps.append(asyncio.get_running_loop().time())
             return real_tick(service, now=now)
 
         with (
@@ -686,7 +691,7 @@ class TestLifecycle:
                 await srv.start()
                 assert srv._state_freshness_service is freshness_service
                 assert srv._state_store_freshness_task is not None
-                await asyncio.sleep(interval * 12)
+                await virtual_clock.elapse(interval * 12)
             finally:
                 await srv.stop()
                 web_task.cancel()
@@ -1147,7 +1152,7 @@ class TestLifecycle:
                 resp = await srv._rig_handler.execute(_FREQ_CMD)
 
                 assert resp.values == ["14090000"]
-                await asyncio.wait_for(executor.started.wait(), timeout=1.0)
+                await asyncio.wait_for(executor.started.wait(), timeout=_HANG_S)
                 requests = srv._acquisition_scheduler.pending_requests()
                 assert len(requests) == 1
                 assert requests[0].paths == (freq,)
@@ -1675,16 +1680,8 @@ class TestLifecycle:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.timeout(30)
-@pytest.mark.usefixtures("virtual_clock")
 class TestAcceptResponse:
-    """Request/reply round trips, on the virtual clock.
-
-    The ``cfg`` idle timeout (``client_timeout=0.5``) is a loop timer: on real
-    time a starved runner let it fire before the reply was written, so the
-    read returned EOF. Virtual time does not move here, so the idle timeout
-    cannot preempt the reply; the ``timeout`` mark is the real-time watchdog.
-    """
+    """Request/reply round trips."""
 
     async def test_single_command_response(
         self, server: RigctldServer, proto: MagicMock
@@ -1693,7 +1690,7 @@ class TestAcceptResponse:
         w.write(b"f\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
 
@@ -1707,7 +1704,7 @@ class TestAcceptResponse:
         for _ in range(3):
             w.write(b"f\n")
             await w.drain()
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
             assert data == _RESPONSE_BYTES
 
         assert proto.parse_line.call_count == 3
@@ -1724,7 +1721,7 @@ class TestAcceptResponse:
         w.write(b"F 14074000\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == b"RPRT 0\n"
         handler.execute.assert_called_once()
         call = handler.execute.call_args
@@ -1749,7 +1746,7 @@ class TestAcceptResponse:
             w.write(b"f\n")
             await w.drain()
 
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
             assert data == _RESPONSE_BYTES
             assert compat_handler.calls == [_FREQ_CMD]
             await _close(w)
@@ -1762,7 +1759,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"f\n")
         await w.drain()
-        await asyncio.wait_for(r.read(4096), timeout=1.0)
+        await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
 
         # format_response must be called with (cmd, resp, ClientSession)
         call_args = proto.format_response.call_args
@@ -1779,7 +1776,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"\n\n\nf\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
         await _close(w)
@@ -1790,7 +1787,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"f\r\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
         await _close(w)
@@ -1807,18 +1804,18 @@ class TestSemiIntegrationSerialMockRadio:
             # Initial frequency from SerialMockRadio default state.
             writer.write(b"f\n")
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             assert b"14074000" in data
 
             # Change frequency and verify both protocol response and core state.
             writer.write(b"F 7050000\n")
             await writer.drain()
-            data_set = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_set = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             assert data_set == b"RPRT 0\n"
 
             writer.write(b"f\n")
             await writer.drain()
-            data_after = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_after = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             assert data_after == b"7050000\n"
 
             freq_core = await radio.get_freq()
@@ -1836,19 +1833,19 @@ class TestSemiIntegrationSerialMockRadio:
             # Initial mode from SerialMockRadio default state.
             writer.write(b"m\n")
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             lines = data.decode().splitlines()
             assert lines[0] == "USB"
 
             # Change mode to LSB with passband and verify both layers.
             writer.write(b"M LSB 2400\n")
             await writer.drain()
-            data_set = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_set = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             assert data_set == b"RPRT 0\n"
 
             writer.write(b"m\n")
             await writer.drain()
-            data_after = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_after = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
             after_lines = data_after.decode().splitlines()
             assert after_lines[0] == "LSB"
 
@@ -1873,8 +1870,8 @@ class TestSemiIntegrationSerialMockRadio:
         try:
             writer.write(b"\\get_lock_mode\n")
             await writer.drain()
-            line_1 = await asyncio.wait_for(reader.readline(), timeout=1.0)
-            line_2 = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            line_1 = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
+            line_2 = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
             assert line_1 == b"0\n"
             assert line_2 == b"RPRT 0\n"
 
@@ -1882,26 +1879,28 @@ class TestSemiIntegrationSerialMockRadio:
             # duplicate trailer from the lock-mode reply surfaces here.
             writer.write(b"f\n")
             await writer.drain()
-            freq = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            freq = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
             assert freq == b"14074000\n"
 
             # Repeat the lock-mode query: same two lines, nothing extra.
             writer.write(b"\\get_lock_mode\n")
             await writer.drain()
-            line_3 = await asyncio.wait_for(reader.readline(), timeout=1.0)
-            line_4 = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            line_3 = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
+            line_4 = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
             assert line_3 == b"0\n"
             assert line_4 == b"RPRT 0\n"
 
             # And the next ordinary GET still starts clean.
             writer.write(b"f\n")
             await writer.drain()
-            freq_again = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            freq_again = await asyncio.wait_for(reader.readline(), timeout=_HANG_S)
             assert freq_again == b"14074000\n"
         finally:
             await _close(writer)
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.usefixtures("virtual_clock")
 async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connection(
     cfg: RigctldConfig,
 ) -> None:
@@ -1927,26 +1926,21 @@ async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connectio
         try:
             split_before = radio._split  # noqa: SLF001
 
-            start = time.monotonic()
+            # Time is frozen: a reply that waited on any timer would never come.
             writer.write(b"S 1 VFOA\n")
             await writer.drain()
-            data_split = await asyncio.wait_for(reader.read(4096), timeout=1.0)
-            elapsed_split = time.monotonic() - start
+            data_split = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
 
-            start_ptt = time.monotonic()
             writer.write(b"T 0\n")
             await writer.drain()
-            data_ptt = await asyncio.wait_for(reader.read(4096), timeout=1.0)
-            elapsed_ptt = time.monotonic() - start_ptt
+            data_ptt = await asyncio.wait_for(reader.read(4096), timeout=_HANG_S)
         finally:
             await _close(writer)
     finally:
         await srv.stop()
 
     assert data_split == b"RPRT 0\n"
-    assert elapsed_split < 0.1
     assert data_ptt == b"RPRT 0\n"
-    assert elapsed_ptt < 0.1
     assert radio._split is split_before  # noqa: SLF001
 
 
@@ -1956,12 +1950,6 @@ async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connectio
 
 
 class TestQuit:
-    @pytest.fixture
-    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
-        # These rows count live clients: the shared 0.5 s idle timeout would drop
-        # them by itself, spoiling a count or satisfying it without the cause.
-        return replace(cfg, client_timeout=300.0)
-
     async def test_quit_closes_connection(
         self, server: RigctldServer, proto: MagicMock
     ) -> None:
@@ -2006,7 +1994,7 @@ class TestErrorHandling:
         w.write(b"garbage\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == b"RPRT -4\n"
         proto.format_error.assert_called_with(HamlibError.ENIMPL)
         await _close(w)
@@ -2022,14 +2010,14 @@ class TestErrorHandling:
         r, w = await _connect(server)
         w.write(b"garbage\n")
         await w.drain()
-        await asyncio.wait_for(r.read(4096), timeout=1.0)  # consume error
+        await asyncio.wait_for(r.read(4096), timeout=_HANG_S)  # consume error
 
         # Second command: succeeds
         proto.parse_line.side_effect = None
         proto.parse_line.return_value = _FREQ_CMD
         w.write(b"f\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == _RESPONSE_BYTES
 
         await _close(w)
@@ -2044,7 +2032,7 @@ class TestErrorHandling:
         w.write(b"f\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
         assert data == b"RPRT -6\n"
         proto.format_error.assert_called_with(HamlibError.EIO)
         await _close(w)
@@ -2056,8 +2044,7 @@ class TestErrorHandling:
         w.write(oversized)
         await w.drain()
 
-        data = await _read_all(r)
-        assert data == b""  # connection closed
+        await _read_eof(r)
 
         await _close(w)
 
@@ -2073,6 +2060,10 @@ class TestCommandTimeout:
     The sockets are real; only time is controlled, and it moves when the test
     says so, after the event that proves the server is waiting on the handler.
     """
+
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        return replace(cfg, command_timeout=0.3)
 
     @pytest.mark.timeout(30)
     async def test_slow_handler_gets_etimeout(
@@ -2156,28 +2147,41 @@ class TestCommandTimeout:
 
 
 class TestIdleTimeout:
-    async def test_idle_client_gets_disconnected(self, server: RigctldServer) -> None:
+    """The idle timeout (0.5 s) runs on the test loop's virtual clock."""
+
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        return replace(cfg, client_timeout=0.5)
+
+    @pytest.mark.timeout(30)
+    async def test_idle_client_gets_disconnected(
+        self, server: RigctldServer, virtual_clock: VirtualClock
+    ) -> None:
         """client_timeout=0.5; sending nothing should close the connection."""
         r, w = await _connect(server)
+        await await_until(lambda: server._client_count == 1)
 
-        # Read should return EOF after idle timeout fires.
-        data = await asyncio.wait_for(r.read(4096), timeout=2.0)
-        assert data == b""
+        await virtual_clock.elapse(0.49)  # just inside client_timeout=0.5
+        assert server._client_count == 1
+        await virtual_clock.elapse(0.02)  # past it
+        assert await r.read(4096) == b""
 
         await _close(w)
 
+    @pytest.mark.timeout(30)
     async def test_active_client_resets_timeout(
-        self, server: RigctldServer, proto: MagicMock
+        self, server: RigctldServer, virtual_clock: VirtualClock
     ) -> None:
         """Each command resets the idle clock."""
         r, w = await _connect(server)
+        await await_until(lambda: server._client_count == 1)
 
-        # Send two commands 0.3s apart (< client_timeout=0.5) — should work.
-        for _ in range(2):
+        # Three commands, 0.4 s apart: 1.2 s in all, never 0.5 s idle.
+        for _ in range(3):
+            await virtual_clock.elapse(0.4)
             w.write(b"f\n")
             await w.drain()
-            await asyncio.wait_for(r.read(4096), timeout=1.0)
-            await asyncio.sleep(0.2)
+            assert await r.read(4096) == _RESPONSE_BYTES
 
         await _close(w)
 
@@ -2188,12 +2192,6 @@ class TestIdleTimeout:
 
 
 class TestMaxClients:
-    @pytest.fixture
-    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
-        # These rows count live clients: the shared 0.5 s idle timeout would drop
-        # them by itself, spoiling a count or satisfying it without the cause.
-        return replace(cfg, client_timeout=300.0)
-
     async def test_max_clients_enforced(
         self, server: RigctldServer, cfg: RigctldConfig
     ) -> None:
@@ -2236,17 +2234,8 @@ class TestMaxClients:
 
 
 class TestConcurrentClients:
-    @pytest.mark.timeout(30)
-    async def test_three_concurrent_clients(
-        self, server: RigctldServer, virtual_clock: VirtualClock
-    ) -> None:
-        """All three clients should receive independent responses.
-
-        Frozen virtual time (MOR-5269): the replies arrive through real
-        socket callbacks while the 0.3 s command / 0.5 s idle / 1.0 s read
-        budgets never advance, so a slow loop can no longer turn a reply
-        into ETIMEOUT (RPRT -5) or an EOF mid-round-trip.
-        """
+    async def test_three_concurrent_clients(self, server: RigctldServer) -> None:
+        """All three clients should receive independent responses."""
         conns = [await _connect(server) for _ in range(3)]
 
         for _, w in conns:
@@ -2255,7 +2244,7 @@ class TestConcurrentClients:
 
         results = []
         for r, _ in conns:
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
             results.append(data)
 
         assert all(d == _RESPONSE_BYTES for d in results)
@@ -2263,9 +2252,8 @@ class TestConcurrentClients:
         for r, w in conns:
             await _close(w)
 
-    @pytest.mark.timeout(30)
     async def test_each_client_has_unique_id(
-        self, server: RigctldServer, proto: MagicMock, virtual_clock: VirtualClock
+        self, server: RigctldServer, proto: MagicMock
     ) -> None:
         conns = [await _connect(server) for _ in range(3)]
 
@@ -2274,7 +2262,9 @@ class TestConcurrentClients:
             await w.drain()
 
         for r, _ in conns:
-            assert await asyncio.wait_for(r.read(4096), timeout=1.0) == _RESPONSE_BYTES
+            assert (
+                await asyncio.wait_for(r.read(4096), timeout=_HANG_S) == _RESPONSE_BYTES
+            )
 
         # Collect the sessions passed to format_response
         sessions = [call.args[2] for call in proto.format_response.call_args_list]
@@ -2291,12 +2281,6 @@ class TestConcurrentClients:
 
 
 class TestGracefulShutdown:
-    @pytest.fixture
-    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
-        # These rows count live clients: the shared 0.5 s idle timeout would drop
-        # them by itself, spoiling a count or satisfying it without the cause.
-        return replace(cfg, client_timeout=300.0)
-
     async def test_stop_closes_active_clients(
         self,
         mock_radio: MagicMock,
@@ -2311,7 +2295,7 @@ class TestGracefulShutdown:
         # A reply proves the client's handler is running, not only registered.
         w.write(b"f\n")
         await w.drain()
-        assert await asyncio.wait_for(r.read(4096), timeout=5.0)
+        assert await asyncio.wait_for(r.read(4096), timeout=_HANG_S)
 
         await srv.stop()
 
@@ -2347,22 +2331,24 @@ class TestGracefulShutdown:
     ) -> None:
         srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
         task = asyncio.get_event_loop().create_task(srv.serve_forever())
-        await asyncio.sleep(0.05)
+        await await_until(lambda: _serving_forever(srv))
 
         task.cancel()
         try:
-            await asyncio.wait_for(task, timeout=2.0)
+            await asyncio.wait_for(task, timeout=_HANG_S)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
         assert srv._server is None
 
+    @pytest.mark.timeout(30)
     async def test_stop_during_client_teardown_still_closes_socket(
         self,
         mock_radio: MagicMock,
         cfg: RigctldConfig,
         proto: MagicMock,
         handler: MagicMock,
+        virtual_clock: VirtualClock,
     ) -> None:
         """MOR-1887: stop() cancelling a client mid-teardown strands nothing.
 
@@ -2375,12 +2361,16 @@ class TestGracefulShutdown:
         when the cancellation arrives mid-teardown.
         """
 
+        entered, cancelling = asyncio.Event(), asyncio.Event()
+
         async def slow_to_cancel(cmd: RigctldCommand) -> RigctldResponse:
+            entered.set()
             try:
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 # The cancel takes a detour, so the handler's teardown
                 # gather is still pending when stop() cancels the handler.
+                cancelling.set()
                 await asyncio.sleep(0.1)
                 raise
             return _FREQ_RESP  # pragma: no cover
@@ -2392,16 +2382,18 @@ class TestGracefulShutdown:
         r, w = await _connect(srv)
         w.write(b"f\n")
         await w.drain()
-        await asyncio.sleep(0.05)  # the response task is inside execute()
+        await entered.wait()  # the response task is inside execute()
 
         # EOF: the handler breaks out of its read loop and enters its
         # teardown gather while the response task is still unwinding.
         w.close()
-        await asyncio.sleep(0.05)
+        await cancelling.wait()
 
         # Cancels the handler mid-teardown; before MOR-1887 this hung forever
         # inside Server.wait_closed().
-        await asyncio.wait_for(srv.stop(), timeout=5.0)
+        stopping = asyncio.ensure_future(srv.stop())
+        await virtual_clock.elapse(0.11)  # ends the detour, stop() already waiting
+        await asyncio.wait_for(stopping, timeout=_HANG_S)
 
         assert srv._server is None
         await _close(w)
@@ -2419,15 +2411,16 @@ class TestAbruptDisconnect:
         r, w = await _connect(server)
 
         # Close without sending anything (abrupt).
+        await await_until(lambda: server._client_count == 1)
         w.close()
-        await asyncio.sleep(0.1)
+        await await_until(lambda: server._client_count == 0)
 
         # Server must still be running and accept new clients.
         assert server._server is not None
         r2, w2 = await _connect(server)
         w2.write(b"f\n")
         await w2.drain()
-        data = await asyncio.wait_for(r2.read(4096), timeout=1.0)
+        data = await asyncio.wait_for(r2.read(4096), timeout=_HANG_S)
         assert data == _RESPONSE_BYTES
         await _close(w2)
 
@@ -2439,7 +2432,7 @@ class TestAbruptDisconnect:
 
         async def blocking(cmd: RigctldCommand) -> RigctldResponse:
             evt.set()
-            await asyncio.sleep(10)  # blocking
+            await asyncio.Event().wait()  # blocking
             return _FREQ_RESP  # pragma: no cover
 
         handler.execute = blocking
@@ -2449,9 +2442,9 @@ class TestAbruptDisconnect:
         await w.drain()
 
         # Wait until handler is entered, then yank the connection.
-        await asyncio.wait_for(evt.wait(), timeout=1.0)
+        await asyncio.wait_for(evt.wait(), timeout=_HANG_S)
         w.close()
-        await asyncio.sleep(0.2)
+        await await_until(lambda: server._client_count == 0)
 
         # Server should still be alive.
         assert server._server is not None
@@ -2480,18 +2473,21 @@ class TestRunRigctldServer:
         orig_cls = server_mod.RigctldServer
         server_mod_any = cast(Any, server_mod)
 
+        created: list[RigctldServer] = []
+
         def _patched_cls(radio: MagicMock, config: RigctldConfig) -> RigctldServer:
-            return orig_cls(radio, config, _protocol=proto, _handler=hdl)
+            created.append(orig_cls(radio, config, _protocol=proto, _handler=hdl))
+            return created[-1]
 
         server_mod_any.RigctldServer = _patched_cls
         try:
             task = asyncio.get_event_loop().create_task(
                 run_rigctld_server(mock_radio, host="127.0.0.1", port=0)
             )
-            await asyncio.sleep(0.05)
+            await await_until(lambda: bool(created) and _serving_forever(created[0]))
             task.cancel()
             try:
-                await asyncio.wait_for(task, timeout=2.0)
+                await asyncio.wait_for(task, timeout=_HANG_S)
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
         finally:
@@ -2911,12 +2907,12 @@ async def test_a_handback_that_never_settles_is_waited_on_only_for_its_bound(
     handler.release_session_tx = release_session_tx
     srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
     teardown = asyncio.ensure_future(srv._release_session_tx("s1"))
-    await asyncio.wait_for(started.wait(), 1.0)
+    await asyncio.wait_for(started.wait(), _HANG_S)
     if cancelled:
         teardown.cancel()  # stop() reaching the session mid-handback
     # asyncio.wait, not wait_for: a timeout here must not cancel the teardown
     # into its second, bounded wait and pass for the wrong reason.
-    done, _ = await asyncio.wait({teardown}, timeout=1.0)
+    done, _ = await asyncio.wait({teardown}, timeout=_HANG_S)
     never.set()  # the abandoned handback may finish now
     await asyncio.sleep(0)
 
@@ -2934,8 +2930,9 @@ async def test_a_handback_cancelled_twice_is_left_with_an_error_naming_the_sessi
     handler: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
 ) -> None:
-    monkeypatch.setattr(rigctld_server, "SESSION_TX_HANDBACK_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(rigctld_server, "SESSION_TX_HANDBACK_TIMEOUT_S", _NEVER_S)
     started, never = asyncio.Event(), asyncio.Event()
     ends: list[str] = []
 
@@ -2950,12 +2947,12 @@ async def test_a_handback_cancelled_twice_is_left_with_an_error_naming_the_sessi
     handler.release_session_tx = release_session_tx
     srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
     teardown = asyncio.ensure_future(srv._release_session_tx("s1"))
-    await asyncio.wait_for(started.wait(), 1.0)
+    await asyncio.wait_for(started.wait(), _HANG_S)
     teardown.cancel()  # the first cancellation: a second, bounded wait begins
-    await asyncio.sleep(0.05)
+    await virtual_clock.elapse(0.05)
     assert not teardown.done()
     teardown.cancel()  # the second one ends the wait and the handback
-    done, _ = await asyncio.wait({teardown}, timeout=1.0)
+    done, _ = await asyncio.wait({teardown}, timeout=_HANG_S)
     await asyncio.sleep(0)
 
     assert done == {teardown} and teardown.cancelled()
@@ -2985,7 +2982,7 @@ async def test_stop_waits_for_a_listener_that_never_closes_only_for_its_bound(
 
     srv = RigctldServer(mock_radio, cfg, _protocol=proto, _handler=handler)
     srv._server = cast(Any, _NeverClosingListener())
-    await asyncio.wait_for(srv.stop(), 1.0)
+    await asyncio.wait_for(srv.stop(), _HANG_S)
     assert srv._server is None
 
 
