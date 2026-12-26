@@ -1738,6 +1738,12 @@ class ControlPhaseSessionMechanism:
     def last_control_packet_at(self) -> float | None:
         return self._cp.last_control_packet_at()
 
+    async def forget_kept_session(self) -> None:
+        # ``release`` of the control phase, not of this adapter: the recovery
+        # goes on, so supervised TX is not shut down (as after a busy answer).
+        await self._cp.release()
+        self._cp._host._conn_state = RadioConnectionState.RECONNECTING
+
     async def soft_reconnect_once(self) -> None:
         await self._cp.soft_reconnect()
 

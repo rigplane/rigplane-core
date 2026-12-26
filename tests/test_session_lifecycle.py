@@ -71,6 +71,7 @@ class FakeMechanism:
         self.connect_calls = 0
         self.release_calls = 0
         self.soft_reconnect_calls = 0
+        self.forget_calls = 0
         self.scan_calls = 0
         # True between a successful/partial claim and its release.
         self.claimed = False
@@ -119,6 +120,10 @@ class FakeMechanism:
 
     def set_scan_result(self, presences: list[RadioPresence]) -> None:
         self._scan_result = presences
+
+    async def forget_kept_session(self) -> None:
+        self.forget_calls += 1
+        self.ops.append("forget_kept_session")
 
     def set_soft_reconnect_failures(self, n: int) -> None:
         self._soft_reconnect_failures = n
@@ -1759,6 +1764,8 @@ async def test_instant_failures_beside_a_live_control_channel_end(
 
     assert mech.soft_reconnect_calls <= 7
     assert clock.now - 1_000.0 <= 7.0
+    # MOR-6716: the kept session is given up once in a run, not per failure.
+    assert mech.forget_calls == 1
 
 
 async def test_recovery_busy_wait_is_cut_for_a_release_owed_at_quit() -> None:
