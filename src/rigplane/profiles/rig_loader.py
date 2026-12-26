@@ -3242,15 +3242,12 @@ def _parse_vfo_putback_settle_by_transport(
             or float(value) <= 0.0
         ):
             raise RigLoadError(
-                f"{key} must be a positive finite number of seconds, "
-                f"got {value!r}"
+                f"{key} must be a positive finite number of seconds, got {value!r}"
             )
         if transport == "lan" and not has_lan:
             raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
         values[transport] = float(value)
-    return VfoPutbackSettleByTransport(
-        serial=values["serial"], lan=values["lan"]
-    )
+    return VfoPutbackSettleByTransport(serial=values["serial"], lan=values["lan"])
 
 
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"

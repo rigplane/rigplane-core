@@ -1750,9 +1750,7 @@ class MockIcomRadio(AudioPortMixin):
             self._frequency = hz
         else:
             self._unselected_frequency = hz
-        applied = (
-            "_applied_frequency" if selected else "_applied_unselected_frequency"
-        )
+        applied = "_applied_frequency" if selected else "_applied_unselected_frequency"
         if self.freq_apply_delay_s is None:
             setattr(self, applied, hz)
         elif hz != getattr(self, applied):

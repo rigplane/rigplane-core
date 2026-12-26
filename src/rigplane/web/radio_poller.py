@@ -1915,9 +1915,7 @@ class RadioPoller:
                         )
                         continue
                     try:
-                        await self._run_without_waiting_out_a_hold(
-                            entry, execute_entry
-                        )
+                        await self._run_without_waiting_out_a_hold(entry, execute_entry)
                         _backoff = 0.0
                     except (TimeoutError, RigplaneTimeoutError):
                         logger.warning(

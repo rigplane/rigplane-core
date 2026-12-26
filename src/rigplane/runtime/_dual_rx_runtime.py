@@ -67,6 +67,7 @@ from rigplane.runtime.frequency_readback import (
     FrequencyPutbackGuard,
     FrequencyReadback,
     FrequencyWriteSupersededError,
+    putback_hold_listener,
 )
 
 # CI-V command byte for VFO select / equal / swap (0x07).
@@ -205,6 +206,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     _selection_known_since: float | None
     # Initialised by CoreRadio.__init__ (MOR-6728).
     _freq_putback: FrequencyPutbackGuard
+    # A selection probe is sleeping under the frequency lock before its restore.
+    _probe_restore_waiting = False
     # CI-V liveness, owned by CoreRadio and declared by the Radio protocol:
     # cleared on every generation advance, stamped on every valid
     # radio-originated frame (see ``_never_answered_since_connect``).
@@ -614,6 +617,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         hold it, writing A and reading the selected frequency back tells (A is
         restored if it was not the selected one).
         """
+        if self._probe_restore_waiting:
+            # Queue behind the probe, so that this write is judged after the
+            # probing write has gone out, and hold up nothing else meanwhile.
+            listener = putback_hold_listener.get()
+            if listener is not None:
+                listener()
+            async with self._absolute_frequency_lock:
+                pass
         await self._wait_out_putback(freq_hz)
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
@@ -676,6 +687,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 return None
             else:
                 require_selection()
+                probed_at = asyncio.get_running_loop().time()
                 try:
                     self._note_frequency_write(freq_hz, selected)
                     probe_ack = await self._write_absolute_slot_frequency("A", freq_hz)
@@ -692,9 +704,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     # The probe's own failure is the one reported; a failed
                     # restoration is logged by the helper.
                     with suppress(Exception):
-                        await self._restore_absolute_slot_frequency("A", slot_a)
+                        await self._restore_absolute_slot_frequency(
+                            "A", slot_a, probed_at=probed_at
+                        )
                     raise
-                await self._restore_absolute_slot_frequency("A", slot_a)
+                await self._restore_absolute_slot_frequency(
+                    "A", slot_a, probed_at=probed_at
+                )
                 slot = "B"
         require_selection()
         self._note_frequency_write(freq_hz, selected)
@@ -717,11 +733,31 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise mismatch(observed)
         return slot, ack
 
-    async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
+    async def _restore_absolute_slot_frequency(
+        self, slot: str, freq_hz: int, *, probed_at: float
+    ) -> None:
         """Put a probed slot back; a cancellation waits for it to finish."""
-        restore = asyncio.ensure_future(
-            self._write_absolute_slot_frequency(slot, freq_hz)
-        )
+
+        async def put_back() -> None:
+            # A put-back on the register the probe wrote at ``probed_at``
+            # (MOR-6728). It is never dropped and also waits while transmitting:
+            # sent early it is lost and the register keeps the probe value.
+            settle_s = self._profile.vfo_putback_settle_for_transport(
+                control_transport_of(self)
+            )
+            if settle_s is not None:
+                self._probe_restore_waiting = True
+                listener = putback_hold_listener.get()
+                if listener is not None:
+                    listener()
+                try:
+                    now = asyncio.get_running_loop().time()
+                    await asyncio.sleep(max(0.0, probed_at + settle_s - now))
+                finally:
+                    self._probe_restore_waiting = False
+            await self._write_absolute_slot_frequency(slot, freq_hz)
+
+        restore = asyncio.ensure_future(put_back())
         try:
             await asyncio.shield(restore)
         except asyncio.CancelledError:

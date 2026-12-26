@@ -8,7 +8,8 @@ returns to the value the VFO held before the previous write, sent within about
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+import contextlib
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -193,11 +194,10 @@ async def _driven(clock: VirtualClock, coro: Coroutine[Any, Any, T]) -> T:
     raise AssertionError("the step did not finish within 60 virtual seconds")
 
 
-@pytest.mark.timeout(120)
-async def test_lan_simulator_f_plus_55_then_f_ends_on_f(
-    virtual_clock: VirtualClock,
-) -> None:
-    clock = virtual_clock
+@contextlib.asynccontextmanager
+async def _g7250_lan(
+    clock: VirtualClock, **sim_options: Any
+) -> AsyncIterator[tuple[CoreRadio, MockIcomRadio]]:
     sim = MockIcomRadio(
         radio_addr=0xA0,
         substream_discovery="ping",
@@ -205,6 +205,7 @@ async def test_lan_simulator_f_plus_55_then_f_ends_on_f(
         lan_civ_echo=False,
         ignored_civ_commands={(0x05, None)},
         freq_apply_delay_s=_APPLY_S,
+        **sim_options,
     )
     sim.model_id = b"\xa0"  # recorded 19 00 answer (MOR-4436)
     await sim.start()
@@ -217,17 +218,50 @@ async def test_lan_simulator_f_plus_55_then_f_ends_on_f(
             model="G7250",
         )
     )
+    assert isinstance(radio, CoreRadio)
     try:
         await _driven(clock, radio.connect())
+        yield radio, sim
+    finally:
+        await _driven(clock, radio.disconnect())
+        await sim.stop()
+
+
+@pytest.mark.timeout(120)
+async def test_lan_simulator_f_plus_55_then_f_ends_on_f(
+    virtual_clock: VirtualClock,
+) -> None:
+    clock = virtual_clock
+    async with _g7250_lan(clock) as (radio, sim):
         f = await _driven(clock, radio.get_freq())
         await _driven(clock, radio.set_freq(f + 55))
         await _driven(clock, radio.set_freq(f))
         await clock.elapse(_APPLY_S + 0.1)
         # The real register: the read-back answers f even when the write is lost.
         assert sim.applied_frequency == f
-    finally:
-        await _driven(clock, radio.disconnect())
-        await sim.stop()
+
+
+@pytest.mark.timeout(120)
+async def test_lan_simulator_selection_probe_restores_the_other_vfo(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A == B with B selected: the probe writes A, whose restore is a put-back."""
+    clock = virtual_clock
+    async with _g7250_lan(clock, vfo_ab=True, absolute_vfo_selectors=True) as (
+        radio,
+        sim,
+    ):
+        f = await _driven(clock, radio.get_freq())
+        await _driven(clock, radio.set_vfo_slot("B"))
+        sim.set_frequency(f)
+        sim._unselected_frequency = sim._applied_unselected_frequency = f  # noqa: SLF001
+        radio._absolute_vfo_slot = None  # noqa: SLF001  # as after a connect
+
+        await _driven(clock, radio.set_freq(f + 55))
+        await clock.elapse(_APPLY_S + 0.1)
+
+        assert sim.applied_frequency == f + 55
+        assert sim._applied_unselected_frequency == f  # noqa: SLF001
 
 
 # ── The write path ────────────────────────────────────────────────────
@@ -454,6 +488,39 @@ async def test_web_queue_runs_on_past_a_held_write(
         assert radio._radio_state.main.freq == expected
         assert lifecycle.superseded == (["back"] if replaced else [])
         assert lifecycle.failed == []
+    finally:
+        poller.stop()
+        await clock.elapse(0)
+
+
+@virtual_clock
+async def test_web_queue_runs_on_past_a_probe_restore(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = _Link()
+    link.selected = 1
+    link.reported = [_A, _A]
+    link.real = [_A, _A]
+    radio = _radio(monkeypatch, link)
+    queue = CommandQueue()
+    poller = RadioPoller(radio, queue)
+
+    poller.start()
+    try:
+        queue.put(SetFreq(_A + 55))
+        await clock.elapse(0.5)  # the probe wrote A and now waits to restore it
+        queue.put(PttOff())
+        await clock.elapse(0.1)
+        queue.put(SetFreq(_A + 200))
+        await clock.elapse(0.1)
+        queue.put(PttOff())
+        await clock.elapse(0.1)
+        assert link.ptt == [b"\x00", b"\x00"]
+        assert link.writes == [_A + 55]
+
+        await clock.elapse(3 * _SETTLE_S)
+        assert link.writes == [_A + 55, _A, _A + 55, _A + 200]
+        assert link.real == [_A, _A + 200]
     finally:
         poller.stop()
         await clock.elapse(0)
