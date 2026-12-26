@@ -128,7 +128,7 @@ const rxDocument = (overrides: { observedPtt?: 'off' | 'on' | 'unknown'; release
   txObservation: { observedPtt: overrides.observedPtt ?? 'off' },
 });
 
-const activeDocument = (intent: 'ptt' | 'transmit') => ({
+const activeDocument = (intent: 'ptt' | 'transmit'): ManagedTransmitDocument => ({
   schemaVersion: 1 as const,
   sampledAt: '2026-09-13T00:00:00.000Z',
   managedTransmit: {
