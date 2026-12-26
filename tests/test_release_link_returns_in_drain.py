@@ -532,3 +532,83 @@ async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     await await_until(
         lambda: not rig.keyed(), timeout=15, description="the next start to release"
     )
+
+
+# Link back after the drain deadline stays keyed until the next start.
+@pytest.mark.parametrize("rig", ["yaesu-cat", "ic7300-serial"], indirect=True)
+async def test_link_back_after_the_drain_deadline_stays_keyed_until_next_start(
+    rig: _Rig,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The link returns about 3.3 s after the quit, past the real 3 s CLI drain.
+
+    Nothing was written on the returned link, the exit is not clean, and the
+    radio stays keyed while nothing starts again. The user got the "unkey not
+    confirmed" ERROR, and the next start releases it.
+
+    Known limit: the radio can keep transmitting until RigPlane starts again
+    or the radio's own time-out ends it.
+    """
+    loop = asyncio.get_running_loop()
+    await _key(rig)
+    offs = rig.offs()
+    await rig.lose_link()
+    lost = loop.time()
+    while not rig.widened() and loop.time() - lost < _WIDEN_LIMIT_S:
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(rig.stop_after_try_s)
+
+    stopped = loop.time()
+    with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
+        async with (
+            VirtualClock.on_running_loop()
+            if rig.virtual_drain
+            else contextlib.nullcontext()
+        ) as clock:
+            draining = asyncio.create_task(_quit(rig))
+            if clock is not None:
+                await clock.elapse(3.3)
+            else:
+                await asyncio.sleep(3.3)
+            assert draining.done(), (
+                "SETUP: the drain is still waiting past its 3 s deadline"
+            )
+            back = loop.time() - stopped
+            await rig.restore()
+            clean = await draining
+            assert not clean, (
+                f"an unconfirmed release {back:.2f} s into the drain was "
+                "recorded as a clean exit"
+            )
+            assert rig.offs() == offs, (
+                "a PTT-off reached the radio although the link was still "
+                f"down at the deadline, back {back:.2f} s into the drain"
+            )
+            assert rig.keyed(), (
+                "the radio is not keyed any more although nothing released it"
+            )
+            assert "unkey not confirmed within 3.0s" in caplog.text, (
+                "the user was not told the unkey is unconfirmed"
+            )
+            # Nothing starts again: the radio stays keyed.
+            held_from = loop.time()
+            if clock is not None:
+                await clock.elapse(2.0)
+            else:
+                await asyncio.sleep(2.0)
+            assert rig.keyed(), (
+                "the radio released itself although nothing starts again"
+            )
+            held_s = loop.time() - held_from
+
+    print(
+        f"link back {back:.2f} s into the drain (past the 3 s deadline), "
+        f"radio held keyed another {held_s:.2f} s, released at the next start"
+    )
+    await _end(rig)
+    await _start(rig, tmp_path / "tx.json", previous_exit_clean=clean)
+    await await_until(
+        lambda: not rig.keyed(), timeout=15, description="the next start to release"
+    )
+    assert rig.offs() > offs, "the next start sent no PTT-off"
