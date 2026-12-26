@@ -1777,17 +1777,61 @@ async def test_a_link_that_answers_again_gives_the_kept_session_up_once(
     lc._recovery_backoff_s = (0.0,)
     silent_from = clock.now
     back_at = silent_from + 30.0
-    monkeypatch.setattr(
-        mech,
-        "last_control_packet_at",
-        lambda: silent_from if clock.now < back_at else clock.now - 0.25,
-    )
-    mech.set_soft_reconnect_failures(10_000)
+    attempts: list[float] = []
+    released_after: list[int] = []
+
+    async def resume() -> None:
+        attempts.append(clock.now)
+        raise ConnectionError("soft reconnect failed (fake)")
+
+    async def forget() -> None:
+        released_after.append(len(attempts))
+
+    def last_packet() -> float | None:
+        if released_after:
+            return None  # the session was given back: nothing is kept
+        return silent_from if clock.now < back_at else clock.now - 0.25
+
+    mech.soft_reconnect_once = resume  # type: ignore[method-assign]
+    mech.forget_kept_session = forget  # type: ignore[method-assign]
+    monkeypatch.setattr(mech, "last_control_packet_at", last_packet)
 
     with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
         await lc.soft_reconnect()
 
-    assert mech.forget_calls == 1
+    assert len(released_after) == 1
+    # The logins after the released session are paced.
+    after = attempts[released_after[0] :]
+    assert len(after) == 2 and after[1] - after[0] >= 2.0, attempts
+
+
+async def test_a_control_channel_that_drops_again_keeps_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6716: a release the radio cannot hear would leave it holding on."""
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    lc._recovery_backoff_s = (0.0,)
+    silent_from = clock.now
+    heard = [silent_from]
+
+    async def resume() -> None:
+        mech.soft_reconnect_calls += 1
+        if mech.soft_reconnect_calls == 12:
+            heard.append(clock.now - 0.25)  # a reply as this resume ends
+        if mech.soft_reconnect_calls == 13:
+            heard.append(clock.now - 0.25)  # one more as the next one starts
+            clock.now += 10.0  # and silent again while it runs
+        raise ConnectionError("soft reconnect failed (fake)")
+
+    mech.soft_reconnect_once = resume  # type: ignore[method-assign]
+    monkeypatch.setattr(mech, "last_control_packet_at", lambda: heard[-1])
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
+    assert mech.soft_reconnect_calls > 13
+    assert mech.forget_calls == 0
 
 
 async def test_recovery_busy_wait_is_cut_for_a_release_owed_at_quit() -> None:

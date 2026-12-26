@@ -596,6 +596,8 @@ class RadioSessionLifecycle(Protocol):
 _STATUS_RETRY_PAUSE = 10.0  # civ_port==0 (not ready) cooldown, seconds
 _STATUS_REJECT_COOLDOWN = 30.0  # 0xFFFFFFFF (busy reject) cooldown, seconds
 _MAX_RECONNECTS = 3  # soft-reconnect attempts before CLOSING
+# MOR-6716: after a failed fresh login in a recovery, before the next one.
+_REPEAT_LOGIN_PAUSE = 2.0
 _RECONNECT_BACKOFF: tuple[float, ...] = (45.0, 60.0, 60.0)
 # A bounded resident-retry cap so connect() cannot truly spin forever in a
 # pathological foreign-hold scenario while still being "resident" for the
@@ -1450,8 +1452,10 @@ class CoreRadioSessionLifecycle:
         of an attempt that began with the radio answering again gives the
         kept session up, so the next one logs in afresh (MOR-6716).  An
         attempt already running when the radio came back does not: the one
-        after it may still resume.  A link whose control channel never went
-        silent keeps the session as before.
+        after it may still resume.  The radio must still be answering when
+        that attempt fails, so the release reaches it.  A link whose control
+        channel never went silent keeps the session as before.  If the fresh
+        login fails, the next one waits.
         """
         from rigplane.runtime._control_phase import ControlPhaseRuntime
 
@@ -1514,7 +1518,15 @@ class CoreRadioSessionLifecycle:
                     # one: an attempt that fails at once hears nothing.
                     heard = last_packet
                     counted += 1
-                    if answering and went_silent and not forgotten:
+                    if forgotten:
+                        waited = True
+                        await self.reconnect_pause.wait(_REPEAT_LOGIN_PAUSE)
+                    elif (
+                        answering
+                        and went_silent
+                        and last_packet is not None
+                        and now - last_packet <= 2 * PING_PERIOD
+                    ):
                         forgotten = True
                         await self._mech.forget_kept_session()
                     continue
