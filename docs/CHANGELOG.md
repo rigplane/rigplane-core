@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.11rc1] - 2026-12-26
+
+### Added
+
+- The log and the support report now record what a radio connected over the network said around a lost session: whether it still accepted RigPlane's session keep-alive (token renewal), whether it ended the session itself, and how long ago each of its ports last heard from the radio. (MOR-6735)
+
+### Fixed
+
+- Audio sent to WSJT-X and other digital-mode programs through the virtual cable keeps a steady pitch when the network delivers it unevenly; before, the pitch wandered with the delivery delay and whole FT8 slots were lost. The sound reaches the program a little later than before (about 0.1-0.3 s). (MOR-6741)
+- After the radio link drops and returns with LIVE on, the page asks for the sound once, when the radio is ready again, instead of on every reconnect attempt, and the note "The radio is not answering, so its audio could not start…" no longer stays on screen while the sound plays. A LIVE press is still sent at once. (MOR-6717, MOR-6695)
+- CAT programs such as WSJT-X keep working through a short radio reconnect instead of stopping with "Rig Control Error": when the link to the radio has a gap, a CAT read or a frequency or mode set waits for the radio to answer again (at most 10 s) instead of failing at once. Transmit requests and releases are never held, and a held frequency or mode set is refused if the dial or the mode was changed at the radio meanwhile. (MOR-6735)
+- With a radio connected through an external rigctld, a transmit request from a CAT program no longer waits for the next polling cycle and the reads queued ahead of it; with a slow rigctld it used to time out. (MOR-6719)
+- A transmit press whose result RigPlane could not confirm (the link was lost right after the press, or the radio's answer did not arrive in time) is now reported as refused: the page says "The station could not start transmission." and CAT programs get an error. Before, it answered success although RigPlane had already released the transmitter for safety. A quick tap released while the key command was still on its way is not a refusal. (MOR-6617)
+- On the latch-style PTT button, a press released before the microphone was ready no longer keys the radio for a moment afterwards; the microphone is stopped on release. A press that was already sent keeps its 300 ms double-tap window. (MOR-6270)
+- Quitting during a transmission RigPlane started while the radio link is down now releases the transmitter when the link comes back within the 3-second quit window; before, a link that returned after the last retry left the radio keyed until the next start. Quitting while transmitting can take up to a second longer while the link is still away; a serial port that is still opening at that moment is not interrupted. (MOR-6714)
+- On Python 3.11, the server could hang forever on stop when a radio or client reply arrived at the same moment; it no longer does. (MOR-6664)
+
 ## [3.6.10] - 2026-12-25
 
 ### Fixed
