@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -61,7 +62,7 @@ from rigplane.core.tx_observation import (
     project_observed_ptt,
 )
 from rigplane.exceptions import CommandError
-from rigplane.testing.timing import ManualClock
+from rigplane.testing.timing import ManualClock, VirtualClock, await_until
 
 
 _MEDIUM_INTERVAL, _SLOW_INTERVAL = resolve_external_rigctld_poll_intervals(
@@ -1852,6 +1853,7 @@ async def test_silent_radio_rprt_timeout_flips_readiness_and_health(
     health cause; the first real answer clears the tally without a reconnect.
     """
     from rigplane.web.runtime_helpers import classify_radio_health
+    from rigplane.web.web_startup import _abort_on_startup_defect
 
     behavior = FakeRigctldBehavior(
         malformed_responses={"f": f"RPRT {code}\n".encode("ascii")}
@@ -1877,6 +1879,13 @@ async def test_silent_radio_rprt_timeout_flips_readiness_and_health(
             defect = scheduler.startup_defect
             assert defect is not None
             assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+            assert defect.command == "f"
+            assert defect.frame == f"RPRT {code}"
+            with pytest.raises(StartupAborted) as abort:
+                _abort_on_startup_defect(scheduler)
+            assert f"frame 'RPRT {code}'" in str(abort.value)
+            assert abort.value.critical_read is not None
+            assert abort.value.critical_read.outcome == "unanswered"
             behavior.malformed_responses.clear()
             observation = await adapter.read_freq()
             assert observation.value == 14_074_000
@@ -1884,6 +1893,76 @@ async def test_silent_radio_rprt_timeout_flips_readiness_and_health(
             assert radio.radio_ready is True
         finally:
             await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_open_page_sees_rigctld_readiness_before_next_poll_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.core._bounded_queue import BoundedQueue
+    from rigplane.web import server as web_server
+    from rigplane.web._delta_encoder import apply_delta
+
+    clock = VirtualClock(start=asyncio.get_running_loop().time())
+    clock.scope_to(monkeypatch, web_server)
+    monkeypatch.setattr(RigctldClientObservationPoller, "start", AsyncMock())
+    monkeypatch.setattr(web_server.StateFreshnessService, "run", AsyncMock())
+
+    async with FakeRigctldServer() as daemon:
+        async with RigctldClientRadio(host=daemon.host, port=daemon.port) as radio:
+            server = web_server.WebServer(
+                radio, web_server.WebConfig(host="127.0.0.1", port=0, discovery=False)
+            )
+            try:
+                await server.start()
+                poller = server._state_poller  # noqa: SLF001
+                assert isinstance(poller, RigctldClientObservationPoller)
+                queue = BoundedQueue[dict[str, Any]](maxsize=16)
+                page = server.register_control_event_queue(queue)["data"]
+                assert page["connection"]["radioReady"] is True
+
+                daemon.behavior.malformed_responses["f"] = b"RPRT -5\n"
+                for attempt in range(1, 4):
+                    clock.advance(1.0)
+                    with pytest.raises(RigctldCommandError):
+                        await poller._poll_medium()  # noqa: SLF001
+                    if attempt < 3:
+                        assert queue.empty()
+
+                event = queue.get_nowait()
+                assert event["type"] == "state_update"
+                page = apply_delta(page, event["data"])
+                assert page["connection"]["radioReady"] is False
+                assert page["radioHealth"]["likelyCause"] == "radio_not_responding"
+
+                mode_started = asyncio.Event()
+                finish_mode = asyncio.Event()
+                get_mode = radio.get_mode
+
+                async def slow_mode(receiver: int = 0) -> tuple[str, int | None]:
+                    mode_started.set()
+                    await finish_mode.wait()
+                    return await get_mode(receiver)
+
+                monkeypatch.setattr(radio, "get_mode", slow_mode)
+                daemon.behavior.malformed_responses.clear()
+                clock.advance(1.0)
+                poll = asyncio.create_task(poller._poll_medium())  # noqa: SLF001
+                try:
+                    await await_until(
+                        mode_started.is_set, description="mode read pending"
+                    )
+                    event = queue.get_nowait()
+                    assert event["type"] == "state_update"
+                    page = apply_delta(page, event["data"])
+                    assert page["connection"]["radioReady"] is True
+                    assert page["radioHealth"]["readiness"] == "ready"
+                    assert not poll.done()
+                finally:
+                    finish_mode.set()
+                    await poll
+            finally:
+                await server.stop()
 
 
 @pytest.mark.asyncio
