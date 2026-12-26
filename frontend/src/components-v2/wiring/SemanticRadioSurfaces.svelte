@@ -39,8 +39,13 @@
     StandardTxLayout,
   } from './instrument-composition';
   import { t } from '$lib/i18n';
-  import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
+  import {
+    frequencyEntryCaptureAuthorityValid,
+    resolveFrequencyEntryCapture,
+    retainedVfoSlot,
+    unreportedLinkFrequencyEntrySupported,
+  } from '$lib/runtime/commands/frequency-entry-authority';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
   import { isLiveRadioAvailable } from '$lib/stores/connection.svelte';
   import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
@@ -403,9 +408,19 @@
   let receiverFrequencyEntrySupported = $derived(
     runtime.caps?.vfoScheme === 'main_sub' || runtime.caps?.vfoScheme === 'single',
   );
-  let frequencyEntrySupported = $derived(
-    directFrequencyEntrySupported || receiverFrequencyEntrySupported,
+  // MOR-6727: the one readout of a link that cannot re-report the radio's
+  // own panel changes (e.g. the G7250 over LAN) opens the entry with
+  // receiver-level authority — no A/B identity needed.
+  let unreportedLinkEntrySupported = $derived(
+    unreportedLinkFrequencyEntrySupported(runtime.caps),
   );
+  let frequencyEntrySupported = $derived(
+    directFrequencyEntrySupported || receiverFrequencyEntrySupported
+      || unreportedLinkEntrySupported,
+  );
+  // MOR-6727: the kept selection for the A/B keys. `null` while truly
+  // unknown — the keys then read exactly as before.
+  let keptVfoSlot = $derived(retainedVfoSlot(runtime.state));
 
   type FrequencyEntryCapture = Readonly<{
     target: VfoSelection;
@@ -421,60 +436,25 @@
   function frequencyAuthorityMatches(capture: FrequencyEntryCapture): boolean {
     const state = runtime.state, caps = runtime.caps, session = runtime.controlSession;
     const model = toRadioViewModel(state, caps);
-    const baseMatches = session.state === 'connected' && session.epoch === capture.sessionEpoch
-      && state?.providerGeneration === capture.providerGeneration
-      && caps?.providerGeneration === capture.providerGeneration
-      && model?.topologyId === capture.topologyId
-      && model.vfos.some((candidate) => candidate.receiver === capture.target.receiver
-        && candidate.slot.kind === capture.target.slot.kind
-        && (candidate.slot.kind !== 'slotted' || (capture.target.slot.kind === 'slotted'
-          && candidate.slot.id === capture.target.slot.id)));
-    if (!baseMatches || caps == null || state == null) return false;
-    if (capture.target.slot.kind === 'unslotted') {
-      return caps.vfoScheme === 'main_sub' || caps.vfoScheme === 'single';
-    }
-    if (capture.target.slot.kind !== 'slotted' || capture.target.receiver !== 'MAIN') return false;
-    const activeSlot = state.main?.activeSlot;
-    const slotStatus = getFieldStatus(state, 'main.activeSlot');
-    return caps.capabilities.includes('vfo_freq_direct')
-      && caps.receivers === 1 && caps.vfoScheme === 'ab'
-      && slotStatus?.observed === true && slotStatus.freshness === 'fresh'
-      && slotStatus.availability === 'available'
-      && activeSlot === capture.expectedActiveSlot;
+    return frequencyEntryCaptureAuthorityValid(state, caps, session, model, capture);
   }
 
   function openFrequencyEntry(target: VfoSelection, trigger: HTMLElement): void {
     const state = runtime.state, caps = runtime.caps, session = runtime.controlSession;
-    const stateGeneration = state?.providerGeneration;
     const model = toRadioViewModel(state, caps);
-    if (state == null || caps == null || session.state !== 'connected'
-      || !Number.isSafeInteger(stateGeneration)
-      || stateGeneration !== caps.providerGeneration
-      || model === null) return;
-    const candidateExists = model.vfos.some((candidate) => candidate.receiver === target.receiver
-      && candidate.slot.kind === target.slot.kind
-      && (candidate.slot.kind !== 'slotted' || (target.slot.kind === 'slotted'
-        && candidate.slot.id === target.slot.id)));
-    if (!candidateExists) return;
-    let expectedActiveSlot: 'A' | 'B' | undefined;
-    if (target.slot.kind === 'slotted') {
-      if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported) return;
-      const activeSlot = state.main?.activeSlot;
-      const slotStatus = getFieldStatus(state, 'main.activeSlot');
-      if (slotStatus?.observed !== true || slotStatus.freshness !== 'fresh'
-        || slotStatus.availability !== 'available'
-        || (activeSlot !== 'A' && activeSlot !== 'B')) return;
-      expectedActiveSlot = activeSlot;
-    } else if (target.slot.kind !== 'unslotted'
-      || (caps.vfoScheme !== 'main_sub' && caps.vfoScheme !== 'single')) return;
-    frequencyEntryLifecycle = null;
-    const capture = Object.freeze<FrequencyEntryCapture>({
-      target: Object.freeze({ receiver: target.receiver, slot: Object.freeze({ ...target.slot }) }),
-      expectedActiveSlot,
-      providerGeneration: stateGeneration as number, sessionEpoch: session.epoch,
-      topologyId: model.topologyId, trigger,
+    const capture = resolveFrequencyEntryCapture(state, caps, session, model, target, {
+      directFrequencyEntrySupported, receiverFrequencyEntrySupported,
     });
-    frequencyEntryCapture = capture;
+    if (capture === null) return;
+    frequencyEntryLifecycle = null;
+    frequencyEntryCapture = Object.freeze<FrequencyEntryCapture>({
+      ...capture,
+      target: Object.freeze({
+        receiver: capture.target.receiver,
+        slot: Object.freeze({ ...capture.target.slot }),
+      }),
+      trigger,
+    });
   }
 
   let frequencyEntryAuthorityValid = $derived(
@@ -2447,6 +2427,7 @@
               abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
               relativeVfoReadback={runtime.caps?.vfoReadback === 'selected_unselected'}
               frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
+              retainedVfoSlot={keptVfoSlot}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
               {pendingFrequencyHz}
@@ -2502,6 +2483,7 @@
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
         relativeVfoReadback={runtime.caps?.vfoReadback === 'selected_unselected'}
         frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
+        retainedVfoSlot={keptVfoSlot}
         onTuneFrequency={tuneFrequency}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}

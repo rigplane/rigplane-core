@@ -721,7 +721,11 @@
     /* Positioned so this row paints above the ::before under-glass. */
     position: relative;
     display: grid;
-    grid-template-columns: auto 66px minmax(0, 1fr);
+    /* MOR-6727: the readout column may shrink below its content (never
+       forcing the card wider than its share of the row); the `auto`
+       minimum did exactly that on narrow cards. Identical while the
+       content fits — wide faces render byte as before. */
+    grid-template-columns: minmax(0, auto) 66px minmax(0, 1fr);
     gap: 12px;
     align-items: start;
     padding: 0 var(--vfo-panel-body-pad-x, 10px);
@@ -735,6 +739,11 @@
     align-items: center;
     flex: 0 0 auto;
     min-width: 0;
+    /* MOR-6727 backstop: a readout that still does not fit clips inside
+       its own card instead of painting over the sibling card or the
+       bridge. It engages only where the content overflows — the e2e
+       geometry run still flags such content via scrollWidth. */
+    overflow: hidden;
   }
 
   .vfo-freq {

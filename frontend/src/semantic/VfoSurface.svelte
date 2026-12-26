@@ -228,6 +228,16 @@
      * disabled, withheld or blocked by it. Defaults to `false`.
      */
     frontPanelVfoChangeUnreported?: boolean;
+    /**
+     * MOR-6727 — the last known A/B selection (`SemanticRadioSurfaces`
+     * reads it off the kept `main.activeSlot`), or `null` while the
+     * selection is truly unknown. A plain value, like
+     * `frontPanelVfoChangeUnreported`: this surface stays blind and only
+     * lights the remembered A/B key on a link that cannot re-read the
+     * radio's own panel changes — the key keeps the link tooltip, never
+     * a fresh claim. Every other link renders exactly as before.
+     */
+    retainedVfoSlot?: 'A' | 'B' | null;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -286,6 +296,7 @@
     abSelectionOnReadout = false,
     relativeVfoReadback = false,
     frontPanelVfoChangeUnreported = false,
+    retainedVfoSlot = null,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -338,6 +349,14 @@
    */
   let linkReason = $derived(
     frontPanelVfoChangeUnreported ? t('core.vfo.link.vfoChangeUnreported') : undefined,
+  );
+  /**
+   * MOR-6727 — the key the kept selection lights. The link flag gates it:
+   * a re-readable link proves its selection live instead of lighting a
+   * memory, so every other radio renders exactly as before.
+   */
+  let retainedKey = $derived(
+    frontPanelVfoChangeUnreported ? retainedVfoSlot : null,
   );
 
   /** MOR-1481: this instance's id prefix for disabled-reason
@@ -1108,7 +1127,8 @@
     {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
-        type="button" class="vfo-select" data-vfo-select-absolute="A"
+        type="button" class="vfo-select" class:is-selected-slot={retainedKey === 'A'}
+        data-vfo-select-absolute="A" data-retained-selection={retainedKey === 'A'}
         title={absoluteReason ?? linkReason
           ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
@@ -1116,7 +1136,8 @@
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
-        type="button" class="vfo-select" data-vfo-select-absolute="B"
+        type="button" class="vfo-select" class:is-selected-slot={retainedKey === 'B'}
+        data-vfo-select-absolute="B" data-retained-selection={retainedKey === 'B'}
         title={absoluteReason ?? linkReason
           ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
@@ -1191,10 +1212,12 @@
       <div class="standard-vfo-selectors" aria-label="Select VFO">
         {#each ABSOLUTE_SELECT_IDS as id (id)}
           <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
+            active={retainedKey === id}
             title={absoluteReason ?? linkReason
               ?? (knownPairSelectors ? undefined : relativeSelectionHelp)}
             describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
-            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
+            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id,
+              'retained-selection': retainedKey === id }}
             onclick={() => selectAbsoluteSlot(id)}
           >{id}</HardwareButton>
         {/each}
@@ -1324,15 +1347,62 @@
     </section>
   {/snippet}
 
+  {#snippet standardCompactSecond(receiver: ReceiverId, record: VfoViewModel)}
+  <!--
+    MOR-6727 — the unknown-identity pair's second record, COMPACT. The pair
+    whose slots are not both observed (a link that cannot name them, or a
+    selection the radio never reported) renders ONE clear active readout —
+    the full card above — and the other VFO as one quiet row: its name, its
+    frequency in the same dot convention as every tile, its mode. No panel
+    header, no select control (identity is chosen on the bridge keys), no
+    second meter. The name and the readout keep the same tooltips the two
+    full cards carried, so nothing about the link claim changes — only the
+    geometry does. Shared: every non-absolute pair renders through here.
+  -->
+    {@const nameReason = panelHeaderReason(record) ?? linkReason}
+    {@const mode = displayModeOrFilter(record, record.display?.mode, record.mode ?? null,
+      undefined)}
+    {@const filter = displayModeOrFilter(record, record.display?.filter, record.filter ?? null,
+      viewModel.modeFilter?.currentFilter)}
+    <section class="receiver-instrument standard-receiver standard-compact-secondary"
+      data-receiver-instrument={receiver} data-compact-secondary
+      aria-label={`${receiver} second VFO`}>
+      <div class="vfo-compact-row">
+        <span class="vfo-role" title={nameReason}>{roleLabel(record)}</span>
+        <span class="vfo-mode" class:vfo-mode-unlit={mode === null}>{mode ?? ''}{filter ? ` / ${filter}` : ''}</span>
+        <span class="vfo-freq" data-vfo-freq title={linkReason}
+          >{formatFrequency(observationValue(record.display?.frequencyHz, record.frequencyHz))}</span>
+      </div>
+    </section>
+  {/snippet}
+
   {#if appearance !== 'semantic' && showVfoList}
     <div class="instrument-panel" data-testid="vfo-instrument-panel">
       {#if standardPair}
-        {@render standardInstrument(standardPair.receiver, standardPair.left)}
+        <!--
+          MOR-6727 — one clear active readout: the pair whose slots are not
+          both observed renders the active record full and the other one
+          compact (see `standardCompactSecond`). The absolute (A/B known)
+          pair below is untouched.
+        -->
+        {@const fullRecord = standardPair.left.isActive || !standardPair.right.isActive
+          ? standardPair.left : standardPair.right}
+        {@const compactRecord = fullRecord === standardPair.left
+          ? standardPair.right : standardPair.left}
+        {#if standardPair.absolute}
+          {@render standardInstrument(standardPair.receiver, standardPair.left)}
+        {:else}
+          {@render standardInstrument(standardPair.receiver, fullRecord)}
+        {/if}
         <div class="bridge standard-pair-bridge" data-instrument-bridge>
           {@render standardPairSelectors(standardPair)}
           {@render standardOperationContent()}
         </div>
-        {@render standardInstrument(standardPair.receiver, standardPair.right)}
+        {#if standardPair.absolute}
+          {@render standardInstrument(standardPair.receiver, standardPair.right)}
+        {:else}
+          {@render standardCompactSecond(standardPair.receiver, compactRecord)}
+        {/if}
       {:else}
       {#if instrumentReceivers[0]}
         {#if appearance === 'standard'}{@render standardInstrument(instrumentReceivers[0], undefined)}
@@ -1621,5 +1691,28 @@
     .instrument-panel { flex-direction: column; }
     .receiver-instrument, .bridge { flex-basis: auto; }
     .bridge { border-inline: 0; border-block: 1px solid var(--v2-border-panel, #18222d); }
+  }
+
+  /* MOR-6727 — the kept selection lights the remembered A/B key through
+     the same selected-slot treatment the tiles use. */
+  .vfo-select.is-selected-slot {
+    border-color: var(--v2-accent-cyan, #00d4ff); color: var(--v2-accent-cyan, #00d4ff);
+  }
+  /* MOR-6727 — the unknown-identity pair's second record. One quiet row:
+     the name, the mode, the compact readout right-aligned. The readout
+     never paints outside its own row (`overflow: hidden` with an ellipsis
+     is the backstop, not the layout: the row's content is one short line
+     at every width the deck renders). Shared with every non-absolute
+     pair; the absolute (A/B known) pair keeps its two full cards. */
+  .standard-compact-secondary { justify-content: center; }
+  .vfo-compact-row {
+    display: flex; align-items: baseline; gap: 8px; min-width: 0;
+  }
+  .standard-compact-secondary .vfo-role { flex: none; }
+  .standard-compact-secondary .vfo-mode { flex: none; font-size: 12px; }
+  .standard-compact-secondary .vfo-freq {
+    margin: 0 0 0 auto; min-width: 0; max-width: 100%;
+    font-size: 18px; line-height: 1.2; text-align: right; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
   }
 </style>
