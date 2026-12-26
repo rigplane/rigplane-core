@@ -50,6 +50,33 @@ expect 0 "guard run executes a benign read-only command" \
 if [ -e "$WORK/ran" ]; then ok "benign command ran"; else bad "benign command did not run"; fi
 expect 2 "guard rejects an unknown mode" clean bash "$GUARD" bogus
 
+# --- guard: macOS SSH Local Network privacy -----------------------------------
+cat >"$WORK/uname" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$BENCH_TEST_UNAME"
+EOF
+chmod +x "$WORK/uname"
+
+rm -f "$WORK/ran"
+expect 1 "guard refuses nohup over SSH on macOS" \
+    clean PATH="$WORK:$PATH" BENCH_TEST_UNAME=Darwin SSH_CONNECTION=present \
+    nohup bash "$GUARD" run -- touch "$WORK/ran" </dev/null
+if [ -e "$WORK/ran" ]; then bad "nohup command ran despite refusal"; else ok "nohup command did not run"; fi
+if grep -Fq 'scripts/bench/README.md' "$WORK/out"; then
+    ok "nohup refusal points to the README"
+else
+    bad "nohup refusal did not point to the README"
+fi
+expect 0 "guard allows a live SSH run on macOS" \
+    clean PATH="$WORK:$PATH" BENCH_TEST_UNAME=Darwin SSH_CONNECTION=present \
+    bash "$GUARD" run -- true
+expect 0 "guard allows nohup from a local terminal on macOS" \
+    clean PATH="$WORK:$PATH" BENCH_TEST_UNAME=Darwin \
+    nohup bash "$GUARD" run -- true </dev/null
+expect 0 "guard allows nohup over SSH on Linux" \
+    clean PATH="$WORK:$PATH" BENCH_TEST_UNAME=Linux SSH_CONNECTION=present \
+    nohup bash "$GUARD" run -- true </dev/null
+
 # --- lock ---------------------------------------------------------------------
 export BENCH_LOCK_DIR="$WORK/locks"
 expect 0 "lock: first acquire succeeds" bash "$LOCK" acquire ic7300 run-1

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Bench nightly safety guard: no TX and no tuner, ever.
+# Bench safety guard: no TX and no tuner, ever. Refuses nohup over SSH on macOS.
 #
 #   guard.sh check-env           fail if any TX switch is present in the environment
-#   guard.sh run -- CMD [ARG...]  check the environment and CMD's argv, then exec CMD
+#   guard.sh run -- CMD [ARG...]  check the environment, CMD's argv and SSH, then exec CMD
 #
 # A switch counts as present when the variable is set at all, whatever its value.
 # An argv token is refused when it is a prefix (of three characters or more) of a
@@ -55,6 +55,17 @@ case "${1:-}" in
         check_env || env_ok=1
         check_argv "$@" || argv_ok=1
         [ "$env_ok" -eq 0 ] && [ "$argv_ok" -eq 0 ] || exit 1
+        if [ "${SSH_CONNECTION+x}" = x ] && [ "$(uname -s)" = Darwin ]; then
+            # Bash 3.2 may print nothing for inherited SIG_IGN, but cannot
+            # install a HUP handler in that case. Probe in a subshell so the
+            # command inherits the original signal disposition.
+            case "$(trap ':' HUP && trap -p HUP)" in
+                ''|"trap -- '' "*)
+                    echo "bench guard: macOS would block local-network access for this process once the SSH session ends, so the radio would look silent. See scripts/bench/README.md." >&2
+                    exit 1
+                    ;;
+            esac
+        fi
         exec "$@"
         ;;
     *)
