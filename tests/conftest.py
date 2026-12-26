@@ -18,6 +18,7 @@ pytest_plugins = [
 ]
 
 import struct  # noqa: E402
+import sys  # noqa: E402
 from collections.abc import AsyncGenerator, Iterator  # noqa: E402
 from functools import partialmethod  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -304,6 +305,28 @@ def isolated_eibi_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     from rigplane.web.eibi import EiBiProvider
 
     monkeypatch.setattr(EiBiProvider, "_get_cache_dir", lambda self: tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _no_audio_stream_left_open() -> Iterator[None]:
+    """Fail the test that leaves an audio stream open, by name (MOR-6791).
+
+    The count of open streams is process-wide and blocks every later device
+    re-scan, so one leak turns unrelated tests of the same worker red. The
+    count is left alone: the stream may still close and give its share back.
+    """
+
+    def count() -> int:
+        backend = sys.modules.get("rigplane.audio.backend")
+        return 0 if backend is None else backend._open_streams._count
+
+    before = count()
+    yield
+    left = count() - before
+    if left > 0:
+        pytest.fail(
+            f"this test left {left} audio stream(s) open: stop them", pytrace=False
+        )
 
 
 @pytest.fixture(autouse=True)
