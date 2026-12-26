@@ -303,4 +303,53 @@ describe('LIVE receive audio across a radio power cycle', () => {
 
     expect(transmitFrames()).toEqual([]);
   });
+
+  it('two LIVE presses while sound runs send one start', async () => {
+    await listening();
+    const { makeRxAudioHandlers } = await import('../commands/panel-commands');
+
+    makeRxAudioHandlers().onMonitorModeChange('live');
+    makeRxAudioHandlers().onMonitorModeChange('live');
+    await settle();
+    await openPending();
+
+    expect(rxStarts()).toBe(1);
+  });
+
+  it('asks once per return, not once per state message', async () => {
+    await listening();
+    await attemptStarts();
+    refuse(audio());
+    await settle();
+    const asked = rxStarts();
+    await radioReturns(5);
+    expect(rxStarts()).toBe(asked + 1);
+    refuse(audio());
+    await settle();
+    await radioReturns(5);
+    expect(rxStarts()).toBe(asked + 1);
+
+    for (let i = 0; i < 5; i += 1) sendState(control(), false);
+    await settle();
+    await radioReturns(5);
+
+    expect(rxStarts()).toBe(asked + 2);
+  });
+
+  it('RADIO then LIVE gets the sound back after a refusal', async () => {
+    const runtime = await listening();
+    const { makeRxAudioHandlers } = await import('../commands/panel-commands');
+    refuse(audio(), 'format');
+    await settle();
+    const asked = rxStarts();
+
+    makeRxAudioHandlers().onMonitorModeChange('radio');
+    await settle();
+    makeRxAudioHandlers().onMonitorModeChange('live');
+    await settle();
+    await openPending();
+
+    expect(rxStarts()).toBe(asked + 1);
+    expect(runtime.rxEnabled).toBe(true);
+  });
 });
