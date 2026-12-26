@@ -53,6 +53,10 @@
 
 import { test, expect, type Page, type Route } from '@playwright/test';
 
+import enUsCatalog from '../../../src/lib/i18n/locales/en-US.json' with { type: 'json' };
+import jaJpCatalog from '../../../src/lib/i18n/locales/ja-JP.json' with { type: 'json' };
+import { pseudoize } from '../../../src/lib/i18n/pseudo';
+
 import {
   fulfillControllerRoute,
   mockCapabilities,
@@ -95,8 +99,18 @@ const VIEWPORTS: ViewportSpec[] = [
  * cannot honestly apply there.
  */
 const GLOSSARY_TOKENS_DESKTOP = ['MAIN', 'SUB', 'USB', 'LSB', 'RTTY'];
-/** Rendered by the memory surface, which lives in the memory dialog (MOR-4220). */
-const GLOSSARY_TOKENS_MEMORY_DIALOG = ['VFO'];
+/**
+ * The Memory window's heading is LOCALIZED (`core.memory.open`), so the
+ * dialog check asserts the active locale's own catalog string — never the
+ * literal English "Memory", which only en-US renders (MOR-6204). For
+ * `qps-ploc` the expectation is the real pseudo-locale transform of the
+ * en-US source, computed by the shipped `pseudoize` itself.
+ */
+const MEMORY_HEADING: Record<SupportedLocale, string> = {
+  'en-US': (enUsCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'ja-JP': (jaJpCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'qps-ploc': pseudoize((enUsCatalog as unknown as Record<string, string>)['core.memory.open']),
+};
 
 /**
  * Characters that can only come from the `qps-ploc` transform in
@@ -335,6 +349,7 @@ async function assertNoLookupMisses(page: Page, surfaceLabel: string): Promise<v
 async function assertGlossaryTokens(
   page: Page,
   viewport: ViewportSpec,
+  locale: SupportedLocale,
   surfaceLabel: string,
 ): Promise<void> {
   if (viewport.name !== 'desktop') return;
@@ -346,12 +361,12 @@ async function assertGlossaryTokens(
   }
   await page.getByTestId('memory-open').click();
   const dialog = page.getByRole('dialog');
-  for (const token of GLOSSARY_TOKENS_MEMORY_DIALOG) {
-    await expect(
-      dialog,
-      `${surfaceLabel}: glossary token "${token}" missing from the memory dialog`,
-    ).toContainText(token, { useInnerText: true });
-  }
+  // The window's heading is localized: assert the active locale's own
+  // catalog string, never the literal English word (MOR-6204).
+  await expect(
+    dialog,
+    `${surfaceLabel}: localized memory heading missing from the memory dialog`,
+  ).toContainText(MEMORY_HEADING[locale], { useInnerText: true });
   await page.keyboard.press('Escape');
   await expect(dialog, `${surfaceLabel}: memory dialog did not close`).toHaveCount(0);
 }
@@ -498,7 +513,7 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
             `app-shell/${locale}/${viewport.name}: radio-link line shown while the link is healthy`,
           ).toHaveCount(0);
         }
-        await assertGlossaryTokens(page, viewport, `app-shell/${locale}/${viewport.name}`);
+        await assertGlossaryTokens(page, viewport, locale, `app-shell/${locale}/${viewport.name}`);
         await assertPseudoMarkers(page, locale, `app-shell/${locale}/${viewport.name}`);
       });
 

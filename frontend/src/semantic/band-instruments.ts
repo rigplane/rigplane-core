@@ -1,6 +1,6 @@
 import type { Snippet } from 'svelte';
 import { t } from '$lib/i18n';
-import type { BandChoice } from './radio-view-model';
+import type { BandChoice, TuneRange } from './radio-view-model';
 
 export interface BandInstrumentHandles {
   readonly bandChoice: Snippet<[compact?: boolean]>;
@@ -69,11 +69,46 @@ export const defaultPermitStatus = (choice: BandChoice): string => {
     ? '' : t(DEFAULT_PERMIT_STATUS_KEY[permit.status]);
 };
 
-/** Decimal means exact MHz; a bare integer prefers kHz when both readings fit. */
-export function interpretFrequencyEntry(raw: string, minHz: number, maxHz: number): number | null {
+/**
+ * MOR-6382 — the ONE range-membership check for typed frequencies, shared by
+ * the entry validation (`interpretFrequencyEntry` below, `BandInstrumentHost`)
+ * and the dispatch gate (`enterFrequency` in `SemanticRadioSurfaces`): a
+ * frequency is tunable only when some declared `freqRanges` pair contains it.
+ * The outer `tuneMinHz`/`tuneMaxHz` envelope alone is not enough — a value in
+ * a gap between ranges would pass the envelope and then be silently refused
+ * by `onDirectFrequencyChange`'s own per-range check.
+ */
+export function isFrequencyTunable(frequencyHz: number, ranges: readonly TuneRange[]): boolean {
+  return ranges.some((range) => frequencyHz >= range.startHz && frequencyHz <= range.endHz);
+}
+
+/**
+ * MOR-6382 — the range text the rejected entry names. One pair renders
+ * exactly like the old envelope text; several render as a list, so the text
+ * never claims a gap between ranges is tunable.
+ */
+export function formatTuneRanges(ranges: readonly TuneRange[]): string {
+  return ranges.map((range) => `${mhz(range.startHz)} … ${mhz(range.endHz)}`).join(', ');
+}
+
+/**
+ * Decimal means exact MHz; a bare integer prefers kHz when both readings fit.
+ * When `ranges` is given, the parsed value must additionally sit inside one
+ * of the pairs (see `isFrequencyTunable`) — a gap value parses to nothing,
+ * so the entry shows it as rejected instead of clearing it on commit.
+ */
+export function interpretFrequencyEntry(
+  raw: string, minHz: number, maxHz: number, ranges?: readonly TuneRange[] | undefined,
+): number | null {
   const text = raw.trim();
   if (text === '' || !Number.isFinite(minHz) || !Number.isFinite(maxHz)) return null;
-  if (text.includes('.')) return parseMhzToHz(text, minHz, maxHz);
+  const parsed = text.includes('.') ? parseMhzToHz(text, minHz, maxHz) : parseBareIntegerToHz(text, minHz, maxHz);
+  if (parsed === null) return null;
+  if (ranges !== undefined && !isFrequencyTunable(parsed, ranges)) return null;
+  return parsed;
+}
+
+function parseBareIntegerToHz(text: string, minHz: number, maxHz: number): number | null {
   if (!/^\d+$/.test(text)) return null;
   const value = Number(text);
   const asKhz = value * 1000;

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _soak_helpers import reconnect_at_least_once
 
 from scripts.soak import report_summary, soak_driver
 
@@ -38,7 +39,9 @@ def smoke_report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         rss_warmup_s=3.0,
         tx_sessions_interval_s=100.0,  # one multi-session TX cycle, at the start
     )
-    asyncio.run(soak_driver.run_soak(config))
+    with pytest.MonkeyPatch.context() as patch:
+        reconnect_at_least_once(patch)
+        asyncio.run(soak_driver.run_soak(config))
     report: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     return report
 

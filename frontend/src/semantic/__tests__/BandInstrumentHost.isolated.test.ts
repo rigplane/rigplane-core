@@ -262,6 +262,63 @@ describe('BandInstrumentHost', () => {
     unmount(component);
   });
 
+  // MOR-6382 P1: a value inside the envelope but in a gap between the
+  // radio's declared ranges must not clear on commit — nothing is sent, the
+  // draft is kept, and the reason names the pairs (never the gap).
+  const twoRangeBand = (): BandViewModel => ({
+    ...base().band!,
+    tuneMinHz: 30000,
+    tuneMaxHz: 470000000,
+    tuneRanges: [
+      { startHz: 30000, endHz: 200000000 },
+      { startHz: 400000000, endHz: 470000000 },
+    ],
+  });
+
+  it('keeps a gap-between-ranges draft with its pair-list reason and sends nothing', () => {
+    const onEnterFrequency = vi.fn();
+    const component = mount(BandInstrumentHostFixture, {
+      target,
+      props: {
+        view: { ...base(), band: twoRangeBand() },
+        presentation: 'grouped' as const,
+        entryRendererContext: createFiniteRendererContext(), onEnterFrequency,
+      },
+    });
+    flushSync();
+    typeFrequency('300.000');
+    const rejected = target.querySelector('[data-testid="band-entry-rejected"]')!;
+    expect(rejected.textContent).toContain(
+      'Enter a frequency within 0.030 MHz … 200.000 MHz, 400.000 MHz … 470.000 MHz',
+    );
+    expect(rejected.textContent).not.toContain('0.030 MHz … 470.000 MHz');
+    expect(target.querySelector<HTMLButtonElement>('[data-testid="band-entry-set"]')!.disabled).toBe(true);
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(onEnterFrequency).not.toHaveBeenCalled();
+    expect(input().value).toBe('300.000');
+    unmount(component);
+  });
+
+  it('sends an in-range frequency and clears the draft', () => {
+    const onEnterFrequency = vi.fn();
+    const component = mount(BandInstrumentHostFixture, {
+      target,
+      props: {
+        view: { ...base(), band: twoRangeBand() },
+        presentation: 'grouped' as const,
+        entryRendererContext: createFiniteRendererContext(), onEnterFrequency,
+      },
+    });
+    flushSync();
+    typeFrequency('145.500');
+    target.querySelector<HTMLButtonElement>('[data-testid="band-entry-set"]')!.click();
+    flushSync();
+    expect(onEnterFrequency).toHaveBeenCalledExactlyOnceWith(145500000);
+    expect(input().value).toBe('');
+    unmount(component);
+  });
+
   it('clears the draft only after structural Band disappearance', () => {
     const onEnterFrequency = vi.fn();
     const props = proxy({ view: base() as RadioViewModel | null, onEnterFrequency });

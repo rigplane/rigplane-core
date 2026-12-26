@@ -5,8 +5,8 @@
   import DspPanel from '../panels/DspPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
   import CwPanel from '../panels/CwPanel.svelte';
-  import MemoryPanel from '../panels/MemoryPanel.svelte';
   import AudioSpectrumPanel from '../panels/audio-scope/AudioSpectrumPanel.svelte';
+  import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import { createDragReorder } from '$lib/drag-reorder.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -82,7 +82,9 @@
 
   {#if drag.order.includes('memory') && !declared.has('memory')}
     <CollapsiblePanel title="MEMORY" panelId="memory" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('memory')}>
-      <MemoryPanel />
+      <!-- MOR-6204: the panel no longer lists channels — it opens the one
+           Memory window through the shared opener. -->
+      <MemoryOpenButton />
     </CollapsiblePanel>
   {/if}
 

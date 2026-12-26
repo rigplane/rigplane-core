@@ -20,7 +20,7 @@ def test_shipped_profiles_declare_memory_addressing_and_capability() -> None:
     # this test stays about the addressing facts (the write layouts have
     # their own assertions below).
     assert replace(ic705.memory, write_layout=None) == MemoryProfile(
-        "group_channel", 0, 99, 0, 99, recall=True
+        "group_channel", 0, 99, 0, 99, recall=True, other_vfo_readable=False
     )
     ic9700 = get_radio_profile("IC-9700")
     assert replace(
@@ -37,7 +37,7 @@ def test_shipped_profiles_declare_memory_addressing_and_capability() -> None:
     # read listing stays off: no memory_read capability was added.
     ic7300 = get_radio_profile("IC-7300")
     assert replace(ic7300.memory, write_layout=None) == MemoryProfile(
-        "channel", 0, 0, 1, 99, recall=True
+        "channel", 0, 0, 1, 99, recall=True, other_vfo_readable=False
     )
     assert "memory_read" not in ic7300.capabilities
     # MOR-4219: the channel-addressed Icom profiles recall too (08 + channel,

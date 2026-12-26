@@ -12,7 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -39,6 +39,7 @@ from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
+    MeterCalibrationPoint,
     ScopeFixedEdgeRange,
     MemoryProfile,
     MemoryWriteLayout,
@@ -64,6 +65,7 @@ __all__ = [
     "MemoryWriteUnverifiedError",
     "await_fenced_cw_text",
     "admit_cw_text",
+    "admit_memory_clear",
     "admit_memory_write",
     "ControlLookupPoint",
     "EncodedControlChoice",
@@ -201,14 +203,6 @@ ControlDomainSpec = (
     | LookupControlDomainSpec
     | EncodedControlDomainSpec
 )
-
-
-class MeterCalibrationPoint(TypedDict):
-    """One calibration point for a meter (from TOML ``[[meters.*.calibration]]``)."""
-
-    raw: int
-    actual: float
-    label: str
 
 
 class RuleSpec(TypedDict, total=False):
@@ -630,6 +624,12 @@ class SelectedVfoReadFallback:
     firmware_note: str = ""
 
 
+def attenuator_on_step(steps: Iterable[int]) -> int | None:
+    """The one non-zero step a boolean attenuator "on" means, else ``None``."""
+    non_zero = {step for step in steps if step != 0}
+    return non_zero.pop() if len(non_zero) == 1 else None
+
+
 @dataclass(frozen=True, slots=True)
 class RadioProfile:
     """Runtime radio profile used by command routing and capability checks."""
@@ -770,11 +770,16 @@ class RadioProfile:
     # groups with their tuning ranges and steps. Empty on every profile
     # whose preamp command carries no band digit (or a fixed one).
     pre_band_groups: tuple[PreampBandGroup, ...] = field(default=(), kw_only=True)
+    # MOR-3879: ``[preamp].hamlib_db`` — preamp step -> the dB number the
+    # rigctld server uses for it. ``None`` = the step numbers themselves.
+    pre_hamlib_db: dict[int, int] | None = field(default=None, kw_only=True)
     agc_modes: tuple[int, ...] | None = None
     agc_labels: dict[str, str] | None = None
     agc_readback_modes: tuple[int, ...] | None = None
     agc_auto_mode: int | None = None
     agc_auto_speed_labels: dict[str, str] | None = None
+    # MOR-6252: the AGC mode in which this radio's S-meter can stop moving.
+    agc_s_meter_stops_mode: int | None = field(default=None, kw_only=True)
     # MOR-1534: enumerated-domain controls that were declared in TOML but
     # never parsed/validated (break_in, notch width) or hardcoded via an
     # IC-7610-specific enum with no profile domain to check against
@@ -1058,12 +1063,7 @@ class RadioProfile:
         one is declared, otherwise ``None`` (no values declared, or
         several non-zero steps, so a boolean "on" is ambiguous).
         """
-        if not self.att_values:
-            return None
-        non_zero = sorted({v for v in self.att_values if v != 0})
-        if len(non_zero) != 1:
-            return None
-        return non_zero[0]
+        return attenuator_on_step(self.att_values or ())
 
     def supports_command(self, command_name: str) -> bool:
         """Whether ``command_name`` is declared (with bytes or a CAT
@@ -1609,14 +1609,14 @@ def admit_memory_write(profile: RadioProfile | None) -> None:
 
     Called first thing by the shared dispatch arm in the web control
     handler (every WebSocket and HTTP ingress) and by the Icom backend's
-    ``memory_clear``/``set_memory_contents``, so a direct SDK call refuses
-    the same way. The profile's ``[memory].write_layout`` is the only
-    authority: a structurally valid field table (the same
-    :meth:`MemoryWriteLayout.validation_errors` rules the TOML loader
-    applies) admits the radio, anything else — a missing section, a
-    junk value an SDK caller spliced in with ``dataclasses.replace`` —
-    refuses exactly like a profile that declares none. Nothing is sent to
-    the radio.
+    ``set_memory_contents``, so a direct SDK call refuses the same way; a
+    clear passes it through :func:`admit_memory_clear`. The profile's
+    ``[memory].write_layout`` is the only authority: a structurally valid
+    field table (the same :meth:`MemoryWriteLayout.validation_errors` rules
+    the TOML loader applies) admits the radio, anything else — a missing
+    section, a junk value an SDK caller spliced in with
+    ``dataclasses.replace`` — refuses exactly like a profile that declares
+    none. Nothing is sent to the radio.
 
     Raises:
         MemoryWriteUnverifiedError: no verified write layout is declared.
@@ -1637,3 +1637,25 @@ def admit_memory_write(profile: RadioProfile | None) -> None:
         "writes and clears are refused (declare [memory].write_layout in "
         "the profile)"
     )
+
+
+def admit_memory_clear(profile: RadioProfile | None) -> None:
+    """The one admission check every memory channel clear passes.
+
+    :func:`admit_memory_write`, and the profile's clear must be the form the
+    radios' CI-V guides document (``"1a00_ff"``). The ``"0b_channel"`` form
+    contradicts its own radio's guide and has never run on a radio
+    (MOR-2055). The capability tag, the web dispatch arm and the Icom backend
+    all ask here, so a page that hides Clear has a server that refuses it.
+
+    Raises:
+        MemoryWriteUnverifiedError: no verified layout or clear form.
+    """
+    admit_memory_write(profile)
+    assert profile is not None and profile.memory is not None
+    layout = profile.memory.write_layout
+    if layout is None or layout.clear != "1a00_ff":
+        raise MemoryWriteUnverifiedError(
+            f"{profile.model} has no verified memory clear: the form its "
+            "profile declares contradicts the radio's CI-V guide (MOR-2055)"
+        )

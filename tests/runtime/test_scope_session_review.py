@@ -1605,8 +1605,8 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
     presets = radio._profile.scope_span_presets_hz
     # SCROLL-C start: the follow subscribe writes ONLY the covering span
     # preset (#4565 — no 0x14 mode flip, the radio stays in SCROLL-C and
-    # the grant is the radio-reported window), so an explicit CENTER
-    # switch captures mode AND span for restoration, and the restore
+    # the grant is the radio-reported window), so a display CENTER
+    # write captures mode AND span for restoration, and the restore
     # loop's mode write (held below) leaves a window for the external
     # span change to land mid-restore.
     sim.views[0] = (2, 3, 1)
@@ -1621,8 +1621,7 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
         await _frame_with(ws, (14_050_000, 14_150_000))
         assert sim.views[0] == (2, presets.index(50_000), 1)
         assert [w.sub for w in _viewport_writes(sim)] == [0x15]
-        await radio.set_scope_mode(0)
-        await radio.set_scope_span(presets.index(50_000))
+        await radio.scope_session().set_center(14_100_000, 50_000, 0)
         await _frame_with(ws, (14_050_000, 14_150_000))
         assert sim.views[0] == (0, presets.index(50_000), 1)
         # Hold the restore's first write (mode) in flight so the external
@@ -2554,3 +2553,54 @@ async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monke
             description="the fixture's controller heartbeats reached the server",
         )
         assert len(beats) >= 20
+
+
+async def test_journey_seam_rereads_an_empty_drop_file(tmp_path, monkeypatch):
+    """MOR-6639: Playwright's writeFile creates the seam file empty before the
+    word lands, so the seam must leave the link alone on that tick and read
+    the file again; a 'refuse' arriving a moment later still lands on a
+    connected radio instead of a cable-pulled one."""
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "e2e"))
+    import journey_web_server
+
+    drop_file = tmp_path / "drop"
+    radio = journey_web_server.JourneyRadio(model="IC-7610")
+    await radio.connect()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    await server.start()
+    polls = 0
+    real_exists = Path.exists
+
+    def counting_exists(self):
+        nonlocal polls
+        if self == drop_file:
+            polls += 1
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", counting_exists)
+    seam = asyncio.create_task(
+        journey_web_server._rig_link_seam(radio, server, drop_file)
+    )
+    try:
+        drop_file.write_text("")
+        # No fixed sleep: the generous bound only ends a stuck run, while the
+        # wait itself ends once the seam has polled the empty file three
+        # times without touching the link.
+        await await_until(
+            lambda: polls >= 3,
+            description="the seam polled the empty drop file three times",
+        )
+        assert radio.connected
+        assert not radio.radio_refusing
+        drop_file.write_text("refuse")
+        await await_until(
+            lambda: radio.radio_refusing,
+            description="the seam read 'refuse' from the drop file",
+        )
+        assert radio.connected
+    finally:
+        seam.cancel()
+        await asyncio.gather(seam, return_exceptions=True)
+        await server.stop()

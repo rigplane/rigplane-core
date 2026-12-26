@@ -227,17 +227,47 @@ class TestReconnect:
         assert radio._reconnect_task.done()
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_connect_ends_reconnect_task_backoff(
+        self,
+        radio: IcomRadio,
+        monkeypatch: pytest.MonkeyPatch,
+        virtual_clock: VirtualClock,
+    ) -> None:
+        radio._conn_state = RadioConnectionState.RECONNECTING
+        lifecycle = radio._session_lifecycle
+        login = AsyncMock(
+            side_effect=[OSError("radio gone"), ValueError("stop retrying")]
+        )
+        monkeypatch.setattr(lifecycle, "connect", login)
+        monkeypatch.setattr(lifecycle, "disconnect", AsyncMock())
+
+        async with asyncio.TaskGroup() as tasks:
+            reconnect = tasks.create_task(radio._reconnect_loop())
+            radio._reconnect_task = reconnect
+            await virtual_clock.elapse(0)
+            assert login.await_count == 1 and not reconnect.done()
+
+            await radio.connect()
+            assert login.await_count == 1
+
+            await virtual_clock.elapse(0)
+            assert login.await_count == 2 and reconnect.done()
+
+    @pytest.mark.asyncio
     async def test_reconnect_increments_delay(
         self, radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Reconnect should use exponential backoff."""
-        from rigplane.runtime import radio_reconnect
+        from rigplane.runtime import reconnect_pause
 
-        # Backoff sleeps live in the reconnect module: point them at the
+        # Backoff sleeps live in the reconnect pause: point them at the
         # shared virtual clock so repeated retries cost no wall time, and
         # fail connect() deterministically so no real socket is touched.
         clock = VirtualClock(start=1000.0)
-        clock.scope_to(monkeypatch, radio_reconnect)
+        # scope_to replaces the module's ``time`` too; this one reads none.
+        monkeypatch.setattr(reconnect_pause, "time", None, raising=False)
+        clock.scope_to(monkeypatch, reconnect_pause)
         statuses: list[dict[str, Any]] = []
         radio.set_reconnect_status_callback(statuses.append)
         radio._connected = False
@@ -465,11 +495,12 @@ class TestReadinessAbortInsideRecovery:
         events: list[LifecycleEvent] = []
         lifecycle.add_event_listener(events.append)
         aborted_in: list[asyncio.Task[Any]] = []
-        readiness_calls = 0
+        readiness_components: list[str] = []
 
-        async def readiness_fails_once(*args: object, **kwargs: object) -> None:
-            nonlocal readiness_calls
-            readiness_calls += 1
+        async def readiness_fails_once(
+            *args: object, component: str, **kwargs: object
+        ) -> None:
+            readiness_components.append(component)
             if not aborted_in:
                 task = asyncio.current_task()
                 assert task is not None
@@ -488,7 +519,11 @@ class TestReadinessAbortInsideRecovery:
                 patch.object(radio, "_ensure_audio_transport", new=AsyncMock()),
             ):
                 await asyncio.wait_for(radio.soft_reconnect(), timeout=5.0)
-            assert readiness_calls == 2
+            assert readiness_components == [
+                "radio connect",
+                "radio connect",
+                "soft reconnect",
+            ]
             assert aborted_in[0].cancelling() == 0
             assert [e.to_state for e in events] == [
                 LifecycleState.RECOVERING,
@@ -587,12 +622,14 @@ class TestReconnectPermanentErrors:
         self, radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Transient errors (OSError) should still retry."""
-        from rigplane.runtime import radio_reconnect
+        from rigplane.runtime import reconnect_pause
 
-        # Backoff sleeps live in the reconnect module: point them at the
+        # Backoff sleeps live in the reconnect pause: point them at the
         # shared virtual clock so the 0.1 s first retry costs no wall time.
         clock = VirtualClock(start=1000.0)
-        clock.scope_to(monkeypatch, radio_reconnect)
+        # scope_to replaces the module's ``time`` too; this one reads none.
+        monkeypatch.setattr(reconnect_pause, "time", None, raising=False)
+        clock.scope_to(monkeypatch, reconnect_pause)
         radio._connected = False
         radio._intentional_disconnect = False
         with patch.object(radio, "connect", new_callable=AsyncMock) as mock_connect:

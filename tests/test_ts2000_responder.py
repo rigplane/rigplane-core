@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -470,8 +469,21 @@ async def test_ts2000_only_listener():
 async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
     radio = Radio()
     captured = []
+    opened = {}
     ready = asyncio.Event()
     start = RigctldServer.start
+    start_server = asyncio.start_server
+    expected_port = 4533 if setting == "default" else 14533
+
+    async def free_port_start_server(handler, host=None, port=None, **kwargs):
+        # The server asks for the port the option names; the socket takes a
+        # free one, because any fixed or released number can be busy here.
+        wanted = port
+        if port == expected_port:
+            port = 0
+        listener = await start_server(handler, host, port, **kwargs)
+        opened[listener] = wanted
+        return listener
 
     async def capture_started(server):
         await start(server)
@@ -485,9 +497,6 @@ async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
             ready.set()
             await asyncio.Event().wait()
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        custom_port = probe.getsockname()[1]
     flags = [
         "--backend",
         "rigctld",
@@ -506,12 +515,14 @@ async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
     if setting != "disabled":
         flags.append("--ts2000")
     if setting != "default":
-        flags.extend(["--ts2000-port", str(custom_port), "--ingress-host", "127.0.0.1"])
-    port = 4533 if setting == "default" else custom_port
+        flags.extend(
+            ["--ts2000-port", str(expected_port), "--ingress-host", "127.0.0.1"]
+        )
     args = _build_parser().parse_args(flags)
     args.web_bridge = None
     monkeypatch.setattr("rigplane.cli.create_radio", lambda config: radio)
     monkeypatch.setattr(RigctldServer, "start", capture_started)
+    monkeypatch.setattr(asyncio, "start_server", free_port_start_server)
     monkeypatch.setattr("rigplane.web.server.WebServer", WebServer)
     monkeypatch.setattr("rigplane.cli._detect_loopback_hint", lambda: None)
     monkeypatch.setattr("rigplane.web.transport.webrtc.webrtc_available", lambda: False)
@@ -531,16 +542,17 @@ async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
         server = captured[0]
         assert radio.entered
         assert server._server is not None
+        listener = server._ts2000_server
+        # Only the TS-2000 listener asked for the port the option names.
+        assert [made for made, port in opened.items() if port == expected_port] == (
+            [] if setting == "disabled" else [listener]
+        )
         if setting == "disabled":
-            assert server._ts2000_server is None
-            with pytest.raises(OSError):
-                await asyncio.open_connection("127.0.0.1", port)
+            assert listener is None
         else:
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            assert server._ts2000_server.sockets[0].getsockname()[:2] == (
-                "127.0.0.1",
-                port,
-            )
+            host, port = listener.sockets[0].getsockname()[:2]
+            assert host == "127.0.0.1"
+            reader, writer = await asyncio.open_connection(host, port)
             await exchange(reader, writer, b"FA;", b"FA00014074000;")
         task.cancel()
         assert await asyncio.wait_for(task, 5) == 0
@@ -550,8 +562,7 @@ async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
         assert not server._client_tasks
         if writer is not None:
             assert await asyncio.wait_for(reader.read(), 2) == b""
-        with pytest.raises(OSError):
-            await asyncio.open_connection("127.0.0.1", port)
+            assert not listener.is_serving()
     finally:
         if writer is not None:
             await close(writer)

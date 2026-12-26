@@ -18,7 +18,7 @@ Adding a new radio = writing one TOML file, zero Python changes.
 | `has_lan`        | bool   | yes      | Whether the radio has a LAN (Ethernet) port     |
 | `has_wifi`       | bool   | yes      | Whether the radio has built-in WiFi             |
 | `default_baud`   | int    | no       | Default serial baud rate (e.g. `115200`). Used by CLI `--model` auto-config. |
-| `hamlib_model_id` | int   | no       | Hamlib `rig_model` integer for this radio, from `rigctl -l`. Used by `validate --provider hamlib` (rigctld `-m`) and the rigctld Yaesu `dump_state`. Omit it when Hamlib has no entry for the radio: the profile then loads `None` and Hamlib-consuming commands refuse the radio instead of inventing a number (MOR-6242). |
+| `hamlib_model_id` | int   | no       | Hamlib `rig_model` integer for this radio, from `rigctl -l`. A positive integer. Used by `validate --provider hamlib` (rigctld `-m`) and the rigctld `dump_state` of every radio. Omit it when Hamlib has no entry for the radio: the profile then loads `None` and Hamlib-consuming commands refuse the radio instead of inventing a number (MOR-6242). |
 
 ## `[protocol]` — Communication Protocol
 
@@ -231,16 +231,21 @@ off. Paths that cannot be polled keep inheriting the section defaults.
 radio at all — a mode, band or state in which the rig has no such function.
 It is a list of clauses, all of which must hold. Each clause names a `field`
 (a canonical `FieldPath` string) and exactly one comparison against that
-field's value, in one of three shapes:
+field's value, in one of four shapes:
 
 | Shape | Spelling | Holds when the source field's value |
 |-------|----------|-------------------------------------|
 | membership | `in = [...]`, `not_in = [...]` | is (is not) one of the listed values |
 | bound | `min = <number>`, `max = <number>` | is at or above (at or below) the bound |
 | equality | `equals = <value>` | equals this value |
+| same receiver | `same_receiver_as = "<field path>"` | names the same receiver as that field's value; also holds while either is unknown |
 
-An unknown key, no comparison, more than one comparison, a `field` that does
-not parse, a non-list `in`/`not_in`, or a non-numeric `min`/`max` is a load
+A clause may add `only_while = "<field path>"`: it then counts only while that
+boolean field reads true. The FTX-1's XIT uses both: in split it exists only
+while the transmitting side is the selected one.
+
+An unknown key, no comparison, more than one comparison, a `field`,
+`same_receiver_as` or `only_while` that does not parse, a non-list `in`/`not_in`, or a non-numeric `min`/`max` is a load
 error naming the policy path and the clause
 (`rig_loader.py: _parse_available_when`).
 
@@ -376,6 +381,10 @@ Optional section. Defines available preamp settings.
 
 `0` = OFF, `1` = PREAMP 1, `2` = PREAMP 2. The frontend cycles through these.
 
+| Field       | Type                | Required | Description |
+|-------------|---------------------|----------|-------------|
+| `hamlib_db` | table (string→int)  | no       | The number a rigctld client sees for each non-zero step (e.g. `{ "1" = 12, "2" = 20 }`): `l`/`L PREAMP` and the `dump_state` preamp list. Distinct positive integers. A step left out has no number there. Without the table the step numbers themselves are used. |
+
 ## `[agc]` — AGC Modes
 
 Optional section. Defines available AGC modes and their display labels.
@@ -384,6 +393,7 @@ Optional section. Defines available AGC modes and their display labels.
 |----------|---------------------|----------|-------------------------------------------------|
 | `modes`  | int[]               | yes      | Available AGC mode values (e.g. `[1, 2, 3]`)   |
 | `labels` | table (string→string) | yes    | Map of mode value to display label              |
+| `s_meter_stops_mode` | int     | no       | The entry of `modes` in which the S-meter can stay at zero (AGC off); the UI then explains a zero reading |
 
 Example:
 
@@ -844,7 +854,7 @@ list adds no frequency restriction. See `rig_loader.py: _parse_memory` and
 accepted for the profile, as a field table (MOR-3644): `clear` names the
 channel-clear wire form (`"1a00_ff"` = the manuals' `1A 00` + the radio's
 own address form + `FF`, `"0b_channel"` = the legacy `0x0B` + 2-byte BCD
-channel the IC-7610 keeps), `record_length` the bytes after the memory
+channel the IC-7610 declares; a clear in that form is refused, MOR-2055), `record_length` the bytes after the memory
 address in ONE copy of the record, `copies` (default 1, at most 2) how
 many times the channel-data block — the fields between a leading
 `select` byte and the name field — appears on the wire (the sourced

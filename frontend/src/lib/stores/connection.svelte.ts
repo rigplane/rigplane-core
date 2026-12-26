@@ -244,7 +244,15 @@ export function getRadioLinkState(): 'connected' | 'connecting' | 'reconnecting'
   return radioLinkState;
 }
 
-export function isLiveRadioAvailable(): boolean {
+/**
+ * Whether a command may leave the page. `forKey` asks for a key press: the
+ * server's "looks switched off" verdict on an open link can be wrong, so it
+ * never holds a key back; the radio itself accepts or refuses it (MOR-5777).
+ */
+export function isLiveRadioAvailable(forKey = false): boolean {
+  if (forKey && radioHealth?.likelyCause === 'radio_powered_off_likely') {
+    return radioHealth.serverReachable && radioHealth.radioLink === 'connected';
+  }
   if (!radioHealth) {
     return radioReady;
   }

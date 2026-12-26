@@ -402,6 +402,7 @@ def test_snapshot_path_unobserved_null_leaves_conform() -> None:
         "memoryChannel",
         "memoryChannelName",
         "lastCommandedSource",
+        "lastRecalledGroup",
         "lastRecalledChannel",
     ]
     assert all(payload[key] is None for key in vfo_leaves)

@@ -152,7 +152,7 @@ These routes are part of the Pro/supervisor compatibility surface:
 | `GET` | `/api/v1/eibi/status` | EiBi loader status |
 | `GET` | `/api/v1/eibi/stations` | EiBi station list (paged/filterable) |
 | `GET` | `/api/v1/eibi/segments?start=<hz>&end=<hz>&on_air=true` | EiBi overlay segments |
-| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Identify probable broadcast stations |
+| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Broadcast stations scheduled now within `tolerance` of `freq` (default 2000 Hz); `on_air_for_s` is the time until an entry leaves the schedule |
 | `GET` | `/api/v1/eibi/bands` | EiBi frequency bands |
 | `POST` | `/api/v1/transport/webrtc/offer` | Gated WebRTC DataChannel SDP exchange |
 | `POST` | `/api/v1/transport/webrtc/ice-candidate` | Gated WebRTC ICE trickle for a negotiated session |
@@ -1602,7 +1602,7 @@ error frame does not change. This is additive; the schema version remains 1
     "rigConnected": true,
     "radioReady": true,
     "controlConnected": true,
-    "session": { "busy": false, "retryInSeconds": null },
+    "session": { "busy": false, "retryInSeconds": null, "operatorStop": null },
     "wsClients": 2
   }
 }
@@ -1611,10 +1611,23 @@ error frame does not change. This is additive; the schema version remains 1
 `connection.session` is always present: it reports a start-up busy hold
 (`busy` with the hold's retry number in `retryInSeconds` — the live
 cooldown remainder while a re-login waits, else the hold's cooldown
-between attempts) and reads `{"busy": false, "retryInSeconds": null}`
+between attempts) and reads `busy` false with `retryInSeconds` null
 otherwise (pinned by
 `test_web_serves_session_busy_during_startup_busy_hold` and
 `test_granted_busy_hold_becomes_ready_and_marks_transport_once`).
+
+`connection.session.operatorStop` reports an operator's stop of the radio
+connection, the same to every client (pinned by `tests/test_operator_stop.py`):
+
+| Value | Meaning |
+|---|---|
+| `null` | No operator stop is in force. |
+| `"stopped"` | `POST /api/v1/radio/disconnect` ended the connection and its retries; the server does not connect by itself. |
+| `"connecting"` | `POST /api/v1/radio/connect` was sent after a stop and that connect is running. |
+| `"still_busy"` | The radio refused that connect as busy; the server is stopped again. |
+
+A connect after a stop that fails for another reason returns to `"stopped"`.
+Servers older than this field omit it.
 
 ## `GET /api/v1/state`
 
@@ -1726,7 +1739,7 @@ the classified health facts change.
 | `radio_network_lost` | Server is reachable, but the radio link is disconnected or reconnecting. |
 | `radio_remote_control_unreachable` | Server is reachable and the radio host answers, but its remote-control server is not listening; the link is disconnected or reconnecting. |
 | `radio_not_responding` | Radio link still exists, but CI-V/control data is delayed or stalled. |
-| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all. |
+| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all, or the link is open and the radio refuses every request (CI-V `FA`, CAT `?;`) without answering one (`src/rigplane/core/serial_health.py: SerialLinkHealth.record_refusal`). |
 | `radio_not_connected` | Server is reachable. It started while the radio's serial port could not be opened, the latest attempt to open the port failed, and the radio has not answered since. |
 | `radio_session_busy` | The radio's LAN session is held by another client during a start-up busy hold; the first connect keeps retrying. |
 | `operator_disconnected` | The operator disconnected the radio on purpose; health readiness is `idle`, which appears only with this cause (`src/rigplane/web/runtime_helpers.py: classify_radio_health`). |

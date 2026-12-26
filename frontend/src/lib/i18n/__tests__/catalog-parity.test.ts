@@ -54,6 +54,26 @@ describe('locale catalog parity (MOR-2715)', () => {
     }
   });
 
+  // MOR-6204: the phone's Memory tab is a translated label, never the bare
+  // English "MEMORY" on a Russian or Japanese screen. It is deliberately
+  // NOT a faceplate-invariant key (unlike BAND/SCOPE/TX).
+  it('ships a localized MEMORY chip label in every locale', () => {
+    const key = 'core.mobile.chip.memory';
+    expect(enUSCatalog[key]).toBe('MEMORY');
+    expect(INVARIANT_KEYS.has(key)).toBe(false);
+    for (const catalog of Object.values(CATALOGS)) {
+      expect(catalog[key]).toBeTruthy();
+      expect(catalog[key]).not.toBe(enUSCatalog[key]);
+    }
+  });
+
+  it('says "By schedule" about a broadcast station in every locale (MOR-6492)', () => {
+    const key = 'core.statusbar.nowPlaying.bySchedule';
+    expect(enUSCatalog[key]).toBe('By schedule');
+    expect(CATALOGS['ru-RU'][key]).toBe('По расписанию');
+    expect(CATALOGS['ja-JP'][key]).toBe('番組表');
+  });
+
   for (const [locale, catalog] of Object.entries(CATALOGS)) {
     it(`${locale} covers every en-US key outside the documented gaps`, () => {
       const exempt = new Set([...KNOWN_GAPS[locale], ...INVARIANT_KEYS]);

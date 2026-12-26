@@ -109,7 +109,7 @@
   import ManagedTotStatusControl from '../controls/ManagedTotStatusControl.svelte';
   import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
   import SendReportDialog from '../dialogs/SendReportDialog.svelte';
-  import { runtime } from '$lib/runtime';
+  import { runtime, type EibiStation } from '$lib/runtime';
   import { t } from '$lib/i18n';
   import {
     getRadioLinkState,
@@ -266,6 +266,9 @@
   let radioHealthLabel = $derived(
     deriveRadioHealthLabel({ health: radioHealth, rigConnected, radioReady, radioState }),
   );
+  // Written out next to the icon (MOR-5777), as the phone's radio-link line
+  // does. A short delay stays in the title only.
+  let radioReasonText = $derived(radioHealth?.readiness === 'delayed' ? '' : radioHealthLabel);
   let radioTooltip = $derived.by(() => {
     const summary = radioHealthLabel
       ? t('core.statusbar.indicator.radioWithReason', {
@@ -314,7 +317,9 @@
   let reportOpen = $state(false);
 
   // ── Now Playing (EiBi identification) ──
-  let nowPlaying = $state<any>(null);
+  let nowPlaying = $state<EibiStation | null>(null);
+  /** When the shown entry leaves the schedule (`Date.now()` ms), if it says so. */
+  let nowPlayingEndsAt = $state<number | null>(null);
   let nowPlayingExpanded = $state(false);
   let identifyTimer: ReturnType<typeof setTimeout> | null = null;
   let lastIdentifiedFreq = 0;
@@ -324,6 +329,26 @@
   // effect, whose cleanup cleared the 800 ms debounce and re-armed it: the
   // timer never fired while the radio streamed state.
   let activeFrequencyHz = $derived(getActiveFrequencyHz());
+
+  async function identifyStation(freq: number): Promise<void> {
+    lastIdentifiedFreq = freq;
+    const result = await runtime.system.identifyFrequency(freq);
+    if (freq !== lastIdentifiedFreq) return; // a later lookup owns the hint
+    nowPlaying = result?.stations?.[0] ?? null;
+    nowPlayingEndsAt = nowPlaying?.on_air_for_s === undefined
+      ? null : Date.now() + nowPlaying.on_air_for_s * 1000;
+  }
+
+  // MOR-6492: ask again when the shown entry ends. An open popup keeps its
+  // entry; closing it re-runs this effect.
+  $effect(() => {
+    if (nowPlayingExpanded || nowPlayingEndsAt === null) return;
+    const timer = setTimeout(
+      () => void identifyStation(lastIdentifiedFreq),
+      Math.max(0, nowPlayingEndsAt - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  });
 
   // Poll frequency and identify station
   $effect(() => {
@@ -339,11 +364,7 @@
 
     // Debounce: wait 800ms after freq stops changing
     if (identifyTimer) clearTimeout(identifyTimer);
-    identifyTimer = setTimeout(async () => {
-      lastIdentifiedFreq = freq;
-      const result = await runtime.system.identifyFrequency(freq);
-      nowPlaying = result?.stations?.length ? result.stations[0] : null;
-    }, 800);
+    identifyTimer = setTimeout(() => void identifyStation(freq), 800);
 
     return () => {
       if (identifyTimer) clearTimeout(identifyTimer);
@@ -423,6 +444,9 @@
     <span class="indicator" role="status" title={radioTooltip} aria-label={radioTooltip} style="--indicator-color: {stateColor(radioIndicatorState)}">
       <span class="indicator-dot"></span>
       <Radio size={12} color="currentColor" strokeWidth={2.5} />
+      {#if radioReasonText}
+        <span class="radio-reason-label" data-testid="radio-reason">{radioReasonText}</span>
+      {/if}
     </span>
     <span class="indicator" role="status" title={t('core.statusbar.indicator.control', { state: controlState })} style="--indicator-color: {stateColor(controlState)}">
       <span class="indicator-dot"></span>
@@ -473,7 +497,7 @@
         <span class="np-icon">📻</span>
         <span class="np-station">{nowPlaying.station}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
-        {#if nowPlaying.on_air}<span class="np-live">{t('core.statusbar.nowPlaying.live')}</span>{/if}
+        {#if nowPlaying.on_air && nowPlaying.time_str !== 'local'}<span class="np-schedule">{t('core.statusbar.nowPlaying.bySchedule')}</span>{/if}
       </button>
       {#if nowPlayingExpanded}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -623,6 +647,15 @@
     margin-left: 2px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
+  }
+
+  .radio-reason-label {
+    font-size: 9px;
+    font-weight: 700;
+    margin-left: 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
   }
 
   /* MOR-1791: TX codec fallback — a working state, so it borrows the
@@ -892,11 +925,11 @@
     white-space: nowrap;
   }
 
-  .np-live {
+  .np-schedule {
     font-size: 8px;
     font-weight: 700;
-    color: #4ade80;
-    background: rgba(74, 222, 128, 0.15);
+    color: var(--v2-text-dim, #888);
+    background: var(--v2-bg-input, #1a1a2e);
     padding: 1px 4px;
     border-radius: 2px;
     letter-spacing: 0.05em;

@@ -66,6 +66,7 @@ from ..core.acquisition_scheduler import (
 from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
+    FrequencyRefusal,
     CommandExecutionResult,
     CommandService,
     command_intent_from_request,
@@ -78,7 +79,11 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
+    MemoryStoreRejectedError,
+    RadioSessionBusyError,
+    RadioSessionHeldError,
     ReceiverNotSelectedError,
+    VfoNotRestoredError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
 from ..profiles import MemoryWriteUnverifiedError, RadioProfile
@@ -90,7 +95,7 @@ from ..core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from ..core.radio_transport import control_transport_of
+from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_acquisition_policy import UnavailableReason
 from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
@@ -110,6 +115,7 @@ from ..runtime.controller_authority import (
     without_controller_ticket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
+from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
@@ -155,7 +161,7 @@ from ..runtime.scope_session import (
 from ..diagnostics.breadcrumbs import add_breadcrumb
 from ..audio.scope_source import AudioFftSource
 from ..radio_state import RadioState
-from ..capabilities import CAP_AUDIO
+from ..capabilities import CAP_AUDIO, CAP_MOD_INPUT_ROUTING
 from ..exceptions import TimeoutError as RigplaneTimeoutError
 from ..audio.session import AudioSession, AudioSessionEvent
 from ..audio.usb_driver import bounded_portaudio_pool
@@ -179,6 +185,7 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
+    OperatorStop,
     PreampBandGroup,
     UnappliedWritesCapability,
 )
@@ -262,7 +269,10 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    attenuator_steps,
+    provider_meter_calibrations,
     provider_mode_catalog,
+    provider_preamp_values,
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
@@ -601,8 +611,15 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
-        # MOR-3644 / MOR-3591: stable refusal code carried on the exception.
+    if isinstance(
+        exc,
+        (
+            MemoryStoreRejectedError,
+            MemoryWriteUnverifiedError,
+            ReceiverNotSelectedError,
+            VfoNotRestoredError,
+        ),
+    ):
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):
         return "unsupported_command"
@@ -923,6 +940,12 @@ def _serialize_agc_readback(profile: "RadioProfile") -> dict[str, object] | None
     }
 
 
+def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
+    """The AGC mode that can stop the S-meter, only for radios that declare it."""
+    mode = profile.agc_s_meter_stops_mode
+    return {} if mode is None else {"agcSMeterStopsMode": mode}
+
+
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
     payload: dict[str, object] = {
         "scanTypeValues": list(profile.scan_type_values or ()),
@@ -974,6 +997,25 @@ def _serialize_memory(profile: "RadioProfile") -> dict[str, object]:
         "recall": memory.recall,
     }
     return {"memory": capability}
+
+
+def _serialize_mod_inputs(
+    profile: RadioProfile, transport: RadioTransport
+) -> list[dict[str, object]]:
+    """Publish the profile's MOD inputs, ``[]`` on a link that refuses them.
+
+    A link refuses them when the profile lists ``mod_input_routing`` under
+    ``[capabilities.transport_gaps]`` for it (the G7250 over USB): a choice
+    there could never be read or set.
+    """
+    if CAP_MOD_INPUT_ROUTING in profile.transport_capability_gaps.for_transport(
+        transport
+    ):
+        return []
+    return [
+        {"value": value, "label": label}
+        for value, label in (profile.data_mode_inputs or ())
+    ]
 
 
 def _serialize_choices(
@@ -1050,10 +1092,18 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     rated maximum (``raw_255``, Icom) from one that is a fraction of the flat
     maximum (``watts``, Yaesu CAT). Absent when the radio does not declare it:
     nothing is guessed.
+
+    MOR-6177: a radio whose state is provider-owned (an external rigctld)
+    never states a ``powerUnit``. Hamlib reports RFPOWER only as a fraction
+    0..1 and does not say what 1.0 is in watts on a band, so a watts label
+    would be a guess; the configured model only lends its catalogs to the
+    document, and ``powerUnit`` is not a catalog. ``maxPowerW`` stays.
     """
     if profile.max_watts is None:
         return {}
     payload: dict[str, object] = {"maxPowerW": profile.max_watts}
+    if isinstance(radio, ProviderOwnedStateCapable):
+        return payload
     unit = getattr(radio, "native_power_unit", None)
     if unit in ("raw_255", "watts"):
         payload["powerUnit"] = unit
@@ -1085,6 +1135,8 @@ def _provider_owned_capability_facts(
     what can be chosen.
     """
     modes = provider_mode_catalog(radio)
+    preamp = provider_preamp_values(radio)
+    attenuator = attenuator_steps(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
@@ -1092,6 +1144,13 @@ def _provider_owned_capability_facts(
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
+        # MOR-6232: the RigPlane preamp levels the daemon lists: level 0
+        # (off) is always valid, levels 1..N select its N values in order.
+        # Unknown (not a provider-owned radio) claims nothing.
+        "preValues": [] if preamp is None else [0, *range(1, len(preamp) + 1)],
+        # MOR-3879: the dB values the daemon lists, behind 0 (off). Left out,
+        # the panel offers a ladder of its own that the radio may refuse.
+        "attValues": [] if attenuator is None else list(attenuator),
     }
 
 
@@ -1129,14 +1188,18 @@ def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, 
 
 
 def _startup_busy_session_payload(
-    busy: bool, retry_in_seconds: float | None
+    busy: bool, retry_in_seconds: float | None, operator_stop: OperatorStop | None
 ) -> ConnectionSessionRecord:
     """The served ``connection.session`` object (MOR-3391 part 2).
 
     Always present: ``busy`` false and ``retryInSeconds`` null outside a
-    start-up busy hold.
+    start-up busy hold, ``operatorStop`` null without an operator stop.
     """
-    return {"busy": busy, "retryInSeconds": retry_in_seconds}
+    return {
+        "busy": busy,
+        "retryInSeconds": retry_in_seconds,
+        "operatorStop": operator_stop,
+    }
 
 
 class PublicStateDeliveryKey(NamedTuple):
@@ -1674,7 +1737,11 @@ class WebServer:
             max_sessions_per_client=self._config.max_controller_sessions_per_ip,
         )
         self._command_queue.bind_controller(self._controller)
-        self._controller_handler_tasks: dict[ControllerTicket, asyncio.Task[Any]] = {}
+        #: Done when the channel's handler has ended. Not the connection's task:
+        #: closing the socket of a vanished peer can take minutes (MOR-6200).
+        self._controller_handler_tasks: dict[
+            ControllerTicket, asyncio.Future[None]
+        ] = {}
         self._controller_audio_cleanup: set[asyncio.Future[Any]] = set()
         self._controller_enforcement_ready = False
         self._controller_installed = False
@@ -1764,6 +1831,9 @@ class WebServer:
         # the radio reports connected again. No lifecycle or radio
         # record of intent exists, so the web seat keeps this one mark.
         self._operator_disconnected: bool = False
+        # MOR-6437: the same disconnect as the pages show it, kept through
+        # the operator's next connect until the radio reads connected.
+        self._operator_stop: OperatorStop | None = None
         # Audio bridge (virtual device integration)
         self._audio_bridge: "AudioBridge | None" = None
         # MOR-3078: bridge kwargs armed by ``defer_audio_bridge_start``
@@ -1787,6 +1857,7 @@ class WebServer:
         self._managed_tx_rebind_lock: asyncio.Lock = asyncio.Lock()
         # Unsubscribes the managed TX authority invalidation listener on stop.
         self._managed_tx_change_unsubscribe: Callable[[], None] | None = None
+        self._managed_tx_publication_unsubscribe: Callable[[], None] | None = None
         self._scope_hidden_published: bool | None = None
         # MOR-5640: the published cause behind the hidden verdict (None =
         # never published or published-clear, both reading "no cause leaf").
@@ -2013,6 +2084,13 @@ class WebServer:
         """Backend view of radio readiness (CI-V healthy)."""
         return bool(radio_ready(self._radio))
 
+    def _managed_tx_publication_pending(self) -> bool:
+        port = self._production_managed_tx_port
+        return (
+            isinstance(port, ManagedTxPublicationObservable)
+            and port.provider_publication_pending is True
+        )
+
     def attach_rigctl_channel(self, open_channel: OpenRigctlChannel) -> None:
         """Serve ``/api/v1/rigctl`` through the bundled rigctld server (MOR-3536)."""
         self._rigctl_channel = open_channel
@@ -2021,11 +2099,46 @@ class WebServer:
         """Record an intentional operator radio disconnect (MOR-3452)."""
 
         self._operator_disconnected = True
+        self._set_operator_stop("stopped")
 
     def note_operator_connect(self) -> None:
         """Clear the operator-disconnect mark on operator connect (MOR-3452)."""
 
         self._operator_disconnected = False
+        if self._operator_stop_state() is not None:
+            self._set_operator_stop("connecting")
+
+    def _set_operator_stop(self, stop: OperatorStop | None) -> None:
+        self._operator_stop = stop
+        asyncio.get_running_loop().call_soon(self._broadcast_state_update)
+
+    def _operator_stop_state(self) -> OperatorStop | None:
+        """The served ``operatorStop``; a radio that reads connected ends it."""
+
+        if self._operator_stop is not None and self._radio_connected_or_ready():
+            self._operator_stop = None
+        return self._operator_stop
+
+    async def _operator_connect(self, radio: Radio) -> None:
+        """Connect on the operator's request; a failure leaves a stop in force."""
+
+        stopped = self._operator_stop_state() is not None
+        self.note_operator_connect()
+        try:
+            await radio.connect()
+        except RadioSessionHeldError:
+            if stopped:
+                # Not a lost network: the radio answered, and it is the
+                # operator's stop that keeps Core from logging in again.
+                self._operator_disconnected = True
+                self._set_operator_stop("still_busy")
+            raise
+        except BaseException:
+            if stopped:
+                self._set_operator_stop("stopped")
+            raise
+        if stopped:
+            self._set_operator_stop(None)
 
     def _operator_disconnect_active(self) -> bool:
         """Whether the radio is down after an operator disconnect (MOR-3452).
@@ -2038,15 +2151,13 @@ class WebServer:
 
         if not self._operator_disconnected:
             return False
-        radio = self._radio
-        raw_connected = (
-            getattr(radio, "connected", False) if radio is not None else False
-        )
-        connected = raw_connected if isinstance(raw_connected, bool) else False
-        if connected or self._radio_ready():
+        if self._radio_connected_or_ready():
             self._operator_disconnected = False
             return False
         return True
+
+    def _radio_connected_or_ready(self) -> bool:
+        return getattr(self._radio, "connected", False) is True or self._radio_ready()
 
     def _startup_busy_hold(self) -> tuple[bool, float | None]:
         """Whether the first connect waits out a busy reject (MOR-3391).
@@ -2054,14 +2165,16 @@ class WebServer:
         Read through the radio's public busy surface only; a radio
         without it is never busy. The retry number is the live cooldown
         remainder while one runs, else the hold's cooldown between two
-        busy passes.
+        busy passes. A hold without a number is a radio that has not
+        answered discovery yet (MOR-6463): nothing said "in use", so it is
+        not reported as busy.
         """
         event = getattr(self._radio, "startup_busy_hold_event", None)
         if not isinstance(event, asyncio.Event) or not event.is_set():
             return False, None
         retry = getattr(self._radio, "startup_busy_hold_retry_in_seconds", None)
         if isinstance(retry, bool) or not isinstance(retry, (int, float)):
-            return True, None
+            return False, None
         return True, float(retry)
 
     def _connection_identity_payload(self) -> ConnectionIdentityRecord | None:
@@ -2109,7 +2222,9 @@ class WebServer:
         The ONE producer of this record: ``GET /api/v1/info`` and the
         control-WS state payload (MOR-4279) serialize it alike.
         """
-        return _startup_busy_session_payload(*self._startup_busy_hold())
+        return _startup_busy_session_payload(
+            *self._startup_busy_hold(), self._operator_stop_state()
+        )
 
     def _set_scope_data_callback(self, callback: Any) -> None:
         """Set the scope data callback on the radio if it supports it."""
@@ -3119,7 +3234,7 @@ class WebServer:
                 (FieldPath.parse("connection.connection.connected"), connected),
                 (
                     FieldPath.parse("connection.connection.radio_ready"),
-                    radio_ready(radio),
+                    radio_ready(radio) and not self._managed_tx_publication_pending(),
                 ),
                 (
                     FieldPath.parse("connection.connection.control_connected"),
@@ -3335,7 +3450,12 @@ class WebServer:
     def _on_provider_generation(self, _generation: int) -> None:
         """Fail active Web work at the canonical provider invalidation edge."""
         controller = getattr(self, "_controller", None)
-        if isinstance(controller, ControllerAuthority):
+        # MOR-6111: a retry ending a generation the radio never answered ends
+        # nothing a client could have relied on; everything below still runs.
+        # Outside a notification the property is True, so a direct call
+        # revokes as before.
+        had_facts = self.command_state_store.ended_generation_had_radio_facts
+        if isinstance(controller, ControllerAuthority) and had_facts:
             controller.revoke()
         broadcaster = getattr(self, "_audio_broadcaster", None)
         if isinstance(broadcaster, AudioBroadcaster):
@@ -3374,6 +3494,8 @@ class WebServer:
             # held session is a bounded wait, so the verdict is the
             # ``recovering`` readiness literal, never ``stalled``.
             health["likelyCause"] = "radio_session_busy"
+            health["readiness"] = "recovering"
+        elif health["readiness"] == "ready" and self._managed_tx_publication_pending():
             health["readiness"] = "recovering"
         signature = (
             health.get("serverReachable"),
@@ -3572,13 +3694,23 @@ class WebServer:
             if outcome == COMMAND_OUTCOME_INVALIDATED
             else "commandExecutionFailed"
         )
+        params = {"reason": reason}
+        refusal = FrequencyRefusal.from_details(event.details)
+        if refusal is not None:
+            # MOR-6250: no ``reason`` here -- the toast would append its
+            # English text to the translated line.
+            code = "frequencyRefused"
+            params = {
+                "requested": f"{refusal.requested_hz / 1e6:.6f}",
+                "kept": f"{refusal.kept_hz / 1e6:.6f}",
+            }
         self.send_notification_to_session(
             session_id,
             "error",
             f"Command failed: {reason}",
             "command",
             code=code,
-            params={"reason": reason},
+            params=params,
         )
         self._send_lifecycle(event)
 
@@ -3685,6 +3817,17 @@ class WebServer:
             if details.get("outcome") != COMMAND_OUTCOME_INVALIDATED:
                 return False
             public_details = {"outcome": COMMAND_OUTCOME_INVALIDATED}
+        elif event.state == "failed" and set(details) == {
+            "session_id",
+            "outcome",
+            "requestedHz",
+            "keptHz",
+        }:
+            # MOR-6250: the frequencies ride on the notification; the
+            # lifecycle frame only names the outcome.
+            if FrequencyRefusal.from_details(details) is None:
+                return False
+            public_details = {"outcome": FrequencyRefusal.OUTCOME}
         elif set(details) != {"session_id"}:
             return False
         acknowledged = any(
@@ -3892,6 +4035,7 @@ class WebServer:
         """
         self._begin_reconnect_reacquire()
         await self._refetch_and_reenable()
+        self._served_with_startup_busy_hold = False
         if isinstance(self._radio_poller, RadioPoller):
             # The poller's one-time fetches from ``RadioPoller._run``
             # already ran at server start, against the disconnected
@@ -4361,6 +4505,13 @@ class WebServer:
             self._detach_audio_session_listener()
             self._detach_reconnect_status_listener()
             return
+        port = self._production_managed_tx_port
+        if isinstance(port, ManagedTxPublicationObservable):
+            self._managed_tx_publication_unsubscribe = (
+                port.subscribe_provider_publication(self._broadcast_state_update)
+            )
+            if self._control_event_queues:
+                self._broadcast_state_update()
         if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
@@ -4580,6 +4731,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._managed_tx_publication_unsubscribe
+        self._managed_tx_publication_unsubscribe = None
         if unsubscribe is not None:
             unsubscribe()
         unsubscribe = self._unsubscribe_reconnect_attempts
@@ -4940,6 +5095,7 @@ class WebServer:
                     ),
                     "agcLabels": profile.agc_labels,
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
@@ -4952,10 +5108,9 @@ class WebServer:
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                     "dataModeCount": profile.data_mode_count,
                     "dataModeLabels": profile.data_mode_labels,
-                    "dataModeInputs": [
-                        {"value": value, "label": label}
-                        for value, label in (profile.data_mode_inputs or ())
-                    ],
+                    "dataModeInputs": _serialize_mod_inputs(
+                        profile, control_transport_of(self._radio)
+                    ),
                     "keyboard": _serialize_keyboard_config(profile),
                     **_serialize_scope_ref_range(profile),
                     **({"controls": profile.controls} if profile.controls else {}),
@@ -4963,6 +5118,14 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts. A recognized model whose
+            # daemon gives no preamp list must not advertise the
+            # profile's steps while the backend refuses every level
+            # above 0.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
             # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
             # configured model that resolved to this profile lends its
             # catalogs here too, never the shape of a provider-owned state.
@@ -4979,6 +5142,15 @@ class WebServer:
             modes = provider_mode_catalog(self._radio)
             if modes:
                 capabilities["modes"] = list(modes)
+            # MOR-6232: the same for the preamp choices -- the levels the
+            # daemon lists, with level 0 (off) always valid.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
+        if isinstance(self._radio, ProviderOwnedStateCapable):
+            attenuator = attenuator_steps(self._radio)
+            if attenuator is not None:
+                capabilities["attValues"] = list(attenuator)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5027,20 +5199,17 @@ class WebServer:
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
         ready = self._radio_ready()
-        busy, retry = self._startup_busy_hold()
-        if busy and not ready:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None and not ready:
             # MOR-3391 part 2: the first connect is waiting out a busy
             # reject while HTTP already serves. Every other not-ready body
             # stays exactly {"status": "not_ready", "radioReady": false}.
-            # The 0.0 is unreachable with the production radio (its event
-            # is set only with a live cooldown); it guards doubles that
-            # set the event without a retry number.
             body = json.dumps(
                 {
                     "status": "not_ready",
                     "radioReady": False,
                     "reason": "session_busy",
-                    "retryInSeconds": retry if retry is not None else 0.0,
+                    "retryInSeconds": retry,
                 },
                 separators=(",", ":"),
             ).encode()
@@ -5107,19 +5276,13 @@ class WebServer:
         backend = getattr(radio, "backend_id", None) if radio is not None else None
         radio_payload = self._radio_runtime_payload()
         health = self._build_radio_health()
-        busy, retry = self._startup_busy_hold()
-        if busy:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None:
             readiness = "radio_session_busy"
-            if retry is not None:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    f"reconnecting in {retry:.0f} s."
-                )
-            else:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    "reconnecting automatically."
-                )
+            message = (
+                "The radio may still be closing the previous session; "
+                f"reconnecting in {retry:.0f} s."
+            )
         elif self._operator_disconnect_active():
             readiness = "operator_disconnected"
             message = "Disconnected by the operator."
@@ -5129,6 +5292,12 @@ class WebServer:
         elif radio is None:
             readiness = "requires_configuration_or_auth"
             message = "Start the station server with a configured radio target."
+        elif (
+            backend in {"icom_serial", "yaesu_cat"}
+            and health.get("likelyCause") == "radio_powered_off_likely"
+        ):
+            readiness = "radio_powered_off_or_unreachable"
+            message = "The radio looks switched off. Switch it on."
         elif backend in {"icom_serial", "yaesu_cat"}:
             readiness = "no_usb_radio_connected"
             message = "Connect the radio by USB and confirm serial permissions."
@@ -5650,6 +5819,13 @@ class WebServer:
                 result["meterRedlines"] = mr
             if result:
                 return result
+        # MOR-6177: a provider-owned backend may publish its protocol's
+        # scale geometry through the typed contract (MOR-6232's preamp
+        # twin); anything else falls through to the profile below.
+        provider_mc = provider_meter_calibrations(self._radio) if self._radio else None
+        if provider_mc:
+            result["meterCalibrations"] = provider_mc
+            return result
         # Fallback to profile. A provider-owned backend (external rigctld,
         # MOR-2901) has none: no calibration keys are fabricated.
         profile = self._get_profile_unless_provider_owned()
@@ -5885,6 +6061,7 @@ class WebServer:
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
@@ -5897,10 +6074,9 @@ class WebServer:
                     "dataModeLabels": (
                         profile.data_mode_labels if profile.data_mode_labels else {}
                     ),
-                    "dataModeInputs": [
-                        {"value": value, "label": label}
-                        for value, label in (profile.data_mode_inputs or ())
-                    ],
+                    "dataModeInputs": _serialize_mod_inputs(
+                        profile, control_transport_of(self._radio)
+                    ),
                     "keyboard": _serialize_keyboard_config(profile),
                     "antennas": profile.antenna_tx_count,
                     "hasRxAntenna": profile.antenna_has_rx_ant,
@@ -5911,6 +6087,16 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
+            # MOR-6232 review: for this provider the advertised steps are
+            # exactly what the backend accepts -- the same override as the
+            # state payload above.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                payload["preValues"] = [0, *range(1, len(preamp) + 1)]
+            if isinstance(self._radio, ProviderOwnedStateCapable):
+                attenuator = attenuator_steps(self._radio)
+                if attenuator is not None:
+                    payload["attValues"] = list(attenuator)
         else:
             payload.update(_provider_owned_capability_facts(self._radio, caps))
         topology = _provider_owned_topology(self._radio, caps)
@@ -6021,6 +6207,7 @@ class WebServer:
         """
         from rigplane.core.radio_protocol import MemoryReadCapable
 
+        from ..commands._memory_layout import layout_decode_available
         from .memory_api import page_payload, parse_memory_query  # noqa: TID251
 
         radio = self._radio
@@ -6032,11 +6219,20 @@ class WebServer:
                 {"error": "no_radio", "message": "No radio configured"},
             )
             return
+        caps = self._projected_runtime_capabilities()
         memory = None
-        if "memory_read" in self._projected_runtime_capabilities() and isinstance(
-            radio, MemoryReadCapable
-        ):
+        if "memory_read" in caps and isinstance(radio, MemoryReadCapable):
             memory = getattr(self._resolve_profile_if_identified(), "memory", None)
+        elif isinstance(radio, MemoryReadCapable):
+            # MOR-6205 single-channel probe: a profile with the data to
+            # decode one channel answers ``count=1`` without the
+            # ``memory_read`` capability (no list sweep, no number-grid
+            # change). An unidentified radio stays unsupported, not a 500.
+            try:
+                profile = self._resolve_profile_if_identified()
+            except ValueError:
+                profile = None
+            memory = getattr(profile, "memory", None)
         if memory is None:
             await self._send_json(
                 writer,
@@ -6053,6 +6249,19 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "bad_request", "message": str(exc)},
+            )
+            return
+        if "memory_read" not in caps and (
+            len(channels) != 1 or not layout_decode_available(memory)
+        ):
+            # No list without the capability: only the single-channel
+            # probe a decodable profile answers. A radio with no way to
+            # read (no [memory] section, no layout) stays 404 here.
+            await self._send_json(
+                writer,
+                404,
+                "Not Found",
+                {"error": "unsupported", "message": "Radio has no memory listing"},
             )
             return
         try:
@@ -6523,7 +6732,7 @@ class WebServer:
         authority = self._managed_tx_authority()
         if authority is None:
             raise ControllerError("controller_not_ready", 503)
-        await authority.force_off()
+        await authority.release_ours()
         tasks = tuple(self._controller_handler_tasks.values())
         if tasks:
             await asyncio.gather(
@@ -6579,7 +6788,7 @@ class WebServer:
         if ticket.remote and self._controller.fence_audio(ticket, source):
             authority = self._managed_tx_authority()
             if authority is not None:
-                await authority.force_off()
+                await authority.release_ours()
 
     def _controller_track_audio_stop(self, stop: Awaitable[Any]) -> asyncio.Future[Any]:
         """Retain cleanup currency through timeout; a refused close stays blocked."""
@@ -7253,7 +7462,7 @@ class WebServer:
             code = _command_error_code(exc)
             if code == "command_timeout":
                 status, reason = 504, "Gateway Timeout"
-            elif code in {
+            elif isinstance(exc, MemoryStoreRejectedError) or code in {
                 "unsupported_command",
                 "radio_nak",
                 "memory_write_unverified",
@@ -7996,10 +8205,9 @@ class WebServer:
         radio = self._radio
 
         async def refuse_while_recovering() -> None:
-            # MOR-2876: refuse a manual connect while the backend owns
-            # recovery (the only connect entry point since MOR-3777). On a
-            # serial port the recovery loop is retrying, a failed ``connect()``
-            # rests the radio DISCONNECTED, which the watchdog never retries.
+            # MOR-2876: refuse a power-on while the port has never opened. The
+            # recovery loop is retrying it; a failed ``connect()`` would rest
+            # the radio DISCONNECTED, which the watchdog never retries.
             await self._send_json(
                 writer,
                 409,
@@ -8036,28 +8244,36 @@ class WebServer:
                 self.note_operator_disconnect()
                 resp = {"status": "disconnected"}
             elif path == "/api/v1/radio/connect":
-                if self._control_handler_for()._backend_recovering():  # noqa: SLF001
-                    await refuse_while_recovering()
-                    return
                 # MOR-3452: the operator asked back in — clear the
                 # disconnect mark when the connect starts, not after it
                 # returns, so an in-flight or failed connect never reads
                 # as an operator disconnect. A later operator disconnect
                 # sets the mark again, so the last action still wins.
-                self.note_operator_connect()
-                poller = self._radio_poller
-                generation = (
-                    poller._vfo_connection_generation()
-                    if isinstance(poller, RadioPoller)
-                    else None
-                )
-                await radio.connect()
-                if (
-                    isinstance(poller, RadioPoller)
-                    and generation != poller._vfo_connection_generation()
-                ):
-                    self._on_radio_reconnect()
-                resp = {"status": "connecting"}
+                wake_recovery = getattr(radio, "wake_recovery", None)
+                woken = callable(wake_recovery) and wake_recovery() is True
+                if woken or self._control_handler_for()._backend_recovering():  # noqa: SLF001
+                    # MOR-6378: the backend is already reconnecting. Never a
+                    # refusal and never a second ``connect()`` beside it.
+                    self.note_operator_connect()
+                    resp = {"status": "reconnecting"}
+                else:
+                    poller = self._radio_poller
+                    generation = (
+                        poller._vfo_connection_generation()
+                        if isinstance(poller, RadioPoller)
+                        else None
+                    )
+                    await self._operator_connect(radio)
+                    if self._served_with_startup_busy_hold:
+                        # The stop ended the start-up connect whose late
+                        # completion would have run this (MOR-6437).
+                        self._spawn(self.finish_startup_busy_hold())
+                    elif (
+                        isinstance(poller, RadioPoller)
+                        and generation != poller._vfo_connection_generation()
+                    ):
+                        self._on_radio_reconnect()
+                    resp = {"status": "connecting"}
             elif path == "/api/v1/radio/power":
                 # Read JSON body for power state
                 body_bytes = b""
@@ -8131,9 +8347,8 @@ class WebServer:
                     # MOR-3452: a power-on is an operator connect — clear the
                     # disconnect mark when it starts, as above, so an
                     # in-flight or failed reconnect never reads as operator.
-                    self.note_operator_connect()
                     try:
-                        await radio.connect()
+                        await self._operator_connect(radio)
                         # Give transport a moment to establish
                         await asyncio.sleep(1.0)
                     except Exception as conn_err:
@@ -8237,6 +8452,15 @@ class WebServer:
         except ControllerError as exc:
             await self._send_controller_error(writer, exc)
             return
+        except RadioSessionHeldError as exc:
+            logger.warning("web: radio control %s refused: %s", path, exc)
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {"error": "radio_session_busy", "message": str(exc)},
+            )
+            return
         except PermissionError as exc:
             await self._send_json(
                 writer,
@@ -8251,6 +8475,14 @@ class WebServer:
                 400,
                 "Bad Request",
                 {"error": "invalid_request", "message": str(exc)},
+            )
+            return
+        except RadioSessionBusyError as exc:
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {"error": "radio_session_busy", "message": str(exc)},
             )
             return
         except RuntimeError as exc:
@@ -9236,6 +9468,7 @@ class WebServer:
         # have no keepalive task — the controller session watchdog is the
         # one expiry mechanism (it aborts the registered channel).
         keepalive: asyncio.Task[Any] | None = None
+        ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         if transport == "ws":
             keepalive = asyncio.create_task(
                 cast(Any, conn).keepalive_loop(self._config.keepalive_interval)
@@ -9245,9 +9478,7 @@ class WebServer:
                 self._controller.add_channel(ticket, conn.abort)
             if ticket.remote:
                 self._controller.add_channel(ticket, conn.abort)
-                task = asyncio.current_task()
-                assert task is not None
-                self._controller_handler_tasks[ticket] = task
+                self._controller_handler_tasks[ticket] = ended
         try:
             if ticket is None or kind == "api":
                 # No ambient session on the api channel — keyless or keyed:
@@ -9266,6 +9497,7 @@ class WebServer:
                 exc,
             )
         finally:
+            ended.set_result(None)
             if ticket is not None:
                 self._controller.detach(ticket)
                 self._controller_handler_tasks.pop(ticket, None)

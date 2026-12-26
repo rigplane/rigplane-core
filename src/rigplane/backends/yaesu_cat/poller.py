@@ -25,12 +25,14 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from rigplane.core.command_service import _is_yaesu_cat_readback, _yaesu_receiver_alias
 from rigplane.core.command_dispatch import ManagedWriteAdmission, execute_command_intent
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import CommandIntent, FieldPath
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
@@ -41,6 +43,7 @@ from rigplane.runtime._poller_types import (
     execute_positive_tx_queue_entry,
     validate_command_queue_entry_currency,
 )
+from rigplane.runtime.reconnect_pause import ReconnectPause
 from rigplane.runtime.tx_interlock import (
     DeferredTxCommandLane,
     RfState,
@@ -52,6 +55,7 @@ from rigplane.runtime.tx_interlock import (
 )
 
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
+from ...core.exceptions import VfoNotRestoredError
 from ...exceptions import CommandError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...radio_state import YaesuStateExtension
@@ -111,6 +115,10 @@ class YaesuCatPoller:
         ema_alpha: float = _EMA_ALPHA,
     ) -> None:
         self._radio = radio
+        pause = getattr(radio, "reconnect_pause", None)
+        self._reconnect_pause = (
+            pause if isinstance(pause, ReconnectPause) else ReconnectPause()
+        )
         self._callback = callback
         self._observation_callback = observation_callback
         self._command_queue = command_queue
@@ -498,6 +506,25 @@ class YaesuCatPoller:
         )
         return True
 
+    async def _publish_tuning_state(self) -> None:
+        """Publish the VFO/memory source now; a failed read waits for the poll."""
+        if self._observation_callback is None:
+            return
+        from .observations import YaesuObservationAdapter
+
+        provider_generation = self._captured_provider_generation()
+        try:
+            observations = await YaesuObservationAdapter.from_radio(
+                self._radio
+            ).poll_tuning_state()
+        except Exception:
+            logger.debug("YaesuCatPoller: tuning state re-read failed", exc_info=True)
+            return
+        if self._provider_generation_is_current(provider_generation):
+            self._observation_callback(
+                self._stamp_provider_generation(observations, provider_generation)
+            )
+
     async def _post_write_freq_mode_readback(self) -> None:
         """Re-read both receivers' frequency and mode after a VFO exchange.
 
@@ -639,7 +666,7 @@ class YaesuCatPoller:
         reconnect is in progress.
         """
         transport = getattr(self._radio, "_transport", None)
-        if transport is None:
+        if transport is None or self._operator_stopped():
             return
         waiting_for_port = isinstance(
             getattr(self._radio, "serial_open_error", None), str
@@ -677,7 +704,13 @@ class YaesuCatPoller:
                 # identity gate and state seed before handing it to the poller.
                 await self._radio.connect()
             else:
-                await transport.reconnect()
+                # ``disconnect()`` closes under the same lock, so a stop
+                # either prevents this reopen or closes what it opened.
+                lock = getattr(self._radio, "_serial_open_lock", None)
+                async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                    if self._operator_stopped():
+                        return
+                    await transport.reconnect()
                 # The returned link starts a new repair episode (MOR-6056).
                 session = getattr(self._radio, "_audio_session", None)
                 if getattr(session, "_rx_repair", None) is not None:
@@ -692,6 +725,13 @@ class YaesuCatPoller:
                 and self._provider_generation_is_current(reconnect_generation)
             ):
                 self._reopened_provider = (transport, writer, reconnect_generation)
+                if not waiting_for_port:
+                    # Let an owed release use this link before the next poll pass.
+                    try:
+                        with serial_poll_timeout_evidence(counts_for_link=False):
+                            await self._radio.read_ptt()
+                    except Exception:
+                        return  # Leave publication to the poll loops.
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
@@ -710,6 +750,9 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
+
+    def _operator_stopped(self) -> bool:
+        return getattr(self._radio, "_intentional_disconnect", False) is True
 
     async def _restore_reopened_provider(self) -> None:
         pending = self._reopened_provider
@@ -771,7 +814,7 @@ class YaesuCatPoller:
                         _conn_backoff,
                     )
                 await self._try_reconnect()
-                await asyncio.sleep(_conn_backoff)
+                await self._reconnect_pause.wait(_conn_backoff)
                 continue
             except Exception:
                 logger.warning("YaesuCatPoller: %s poll error", name, exc_info=True)
@@ -1424,7 +1467,13 @@ class YaesuCatPoller:
                 await radio.set_audio_peak_filter(mode, receiver=rx)
 
             case SetMemoryMode(channel=channel, group=group):
-                await radio.set_memory_mode(channel, group)
+                try:
+                    await radio.set_memory_mode(channel, group)
+                except VfoNotRestoredError:
+                    # The radio did leave the memory: show that before the
+                    # failure says so, not one slow cycle later.
+                    await self._publish_tuning_state()
+                    raise
 
             # ── IC-7610-specific (not applicable) ──
             case SetIpPlus() | SetTwinPeak() | SetDigiSel():

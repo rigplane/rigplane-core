@@ -1,11 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
-import { fulfillControllerRoute, mockCapabilities, mockControllerHeartbeatAck, mockInfo, mockLocalControllerStatus, mockState } from './fixtures';
-import type { Capabilities } from '../../../src/lib/types/capabilities';
-import type { ServerState } from '../../../src/lib/types/state';
-import type {
-  LocalExtensionDescriptor,
-  LocalExtensionManifest,
-} from '../../../src/lib/local-extensions/manifest';
+import { prepareExtensionPage, type ExtensionPageOptions } from './local-extension-page';
+import type { LocalExtensionDescriptor } from '../../../src/lib/local-extensions/manifest';
 
 /**
  * MOR-6379 — collapsed local-extension pills must not cover the PTT button.
@@ -20,17 +15,6 @@ import type {
  * a reload, and with the TX settings sheet hiding the pills entirely.
  */
 
-const state = mockState satisfies ServerState;
-const capabilities = mockCapabilities satisfies Capabilities;
-
-const managedTransmit = {
-  schemaVersion: 1, sampledAt: '2026-09-28T12:00:00.000Z',
-  managedTransmit: { status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
-    lastError: null, lastActuation: null, abortErrors: [],
-    tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null } },
-  txObservation: { observedPtt: 'off' },
-};
-
 // Fakes built from the real manifest types (`manifest.ts`): the host only
 // mounts same-origin entries it read from the manifest, then loads each
 // entry script, which registers itself on the host API.
@@ -39,15 +23,9 @@ const EXTENSIONS: LocalExtensionDescriptor[] = [
   { id: 'cw-console', entry: '/ext/cw-console.js', mount: 'floating-overlay', title: 'CW CONSOLE' },
 ];
 
-const manifest: LocalExtensionManifest = {
-  version: 1,
-  host_api: '3.0',
-  extensions: EXTENSIONS,
-};
-
 // Saved collapsed choice, in the legacy v1 shape the host still reads
 // (`dock-layout.ts`: v2 key first, then this v1 fallback).
-const dockLayoutV1 = {
+const dockLayoutV1: ExtensionPageOptions['layout'] = {
   version: 1,
   extensions: {
     assistant: { mode: 'collapsed' },
@@ -57,73 +35,7 @@ const dockLayoutV1 = {
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page) {
-  const writes: string[] = [];
-  await page.addInitScript((layout) => {
-    localStorage.setItem('rigplane:local-extension-dock-layout:v1', JSON.stringify(layout));
-  }, dockLayoutV1);
-  // MOR-2242: without the supervisor advertisement the host never fetches the
-  // manifest. The real supervisor injects the tag into the served page.
-  await page.route((url) => url.pathname === '/', async (route) => {
-    const response = await route.fetch();
-    const html = await response.text();
-    if (!html.includes('<head>')) throw new Error('served page has no <head> to inject into');
-    await route.fulfill({
-      response,
-      body: html.replace('<head>', '<head><meta name="rigplane-local-supervisor">'),
-    });
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const pathname = new URL(request.url()).pathname;
-    if (request.method() !== 'GET') {
-      // Controller session admission (MOR-3534: one local session per
-      // browser, docs/api/web.md) is transport, not a radio write.
-      if (pathname === '/api/v1/controller') return fulfillControllerRoute(route);
-      // The local tuning-step preference is not a radio command (as in mobile-ptt-clearance).
-      if (pathname !== '/api/local/v1/rc28/tuning-step') writes.push(`${request.method()} ${pathname}`);
-      await route.fulfill({ status: 404, body: '{}' });
-      return;
-    }
-    if (pathname === '/api/local/v1/ui/manifest') {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(manifest) });
-      return;
-    }
-    const responses: Record<string, unknown> = {
-      '/api/v1/state': state,
-      '/api/v1/capabilities': capabilities,
-      '/api/v1/managed-transmit': managedTransmit,
-      '/api/v1/info': mockInfo,
-      '/api/v1/controller': mockLocalControllerStatus,
-    };
-    await route.fulfill({ status: pathname.startsWith('/api/local/') ? 404 : 200,
-      contentType: 'application/json', body: JSON.stringify(responses[pathname] ?? {}) });
-  });
-  await page.route('**/ext/*.js', async (route) => {
-    const id = new URL(route.request().url()).pathname.split('/').pop()?.replace(/\.js$/, '') ?? 'unknown';
-    const title = EXTENSIONS.find((extension) => extension.id === id)?.title ?? id;
-    await route.fulfill({ status: 200, contentType: 'text/javascript',
-      body: `window.rigplaneExtensionHost.register({ id: ${JSON.stringify(id)}, title: ${JSON.stringify(title)}, render: function () {} });` });
-  });
-  await page.routeWebSocket(/.*/, (socket) => {
-    socket.onMessage((message) => {
-      const frame = JSON.parse(String(message));
-      // Real Core acks session heartbeats (`controller_authority.py:
-      // heartbeat`); they are keepalive, not a radio command.
-      if (frame.type === 'controller_heartbeat') {
-        socket.send(JSON.stringify(mockControllerHeartbeatAck));
-        return;
-      }
-      if (frame.type !== 'subscribe') writes.push(String(message));
-    });
-    if (new URL(socket.url()).pathname === '/api/v1/ws') {
-      socket.send(JSON.stringify({ type: 'state_update', data: {
-        ...state, type: 'full', data: state,
-      } }));
-    }
-  });
-  return writes;
-}
+const prepare = (page: Page) => prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
 
 async function settled(page: Page) {
   await expect(page.locator('.m-layout')).toBeVisible();

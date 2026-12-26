@@ -15,7 +15,7 @@
   import type { MeterField, MeterRfState, RadioViewModel } from './radio-view-model';
 
   export type StationSignalFacts = Readonly<
-    Pick<MeterField, 'reading' | 'availability' | 'relevant' | 'domain' | 'presence'>
+    Pick<MeterField, 'reading' | 'availability' | 'relevant' | 'domain' | 'presence' | 'stoppedBy'>
   >;
   export interface StationSignalMeterFrame {
     readonly field: StationSignalFacts;
@@ -108,6 +108,7 @@
     availability: field.availability,
     relevant: field.relevant,
     domain: field.domain,
+    stoppedBy: field.stoppedBy,
   });
   const observed = (field: MeterField): boolean =>
     field.availability.operational && field.reading.status === 'known';

@@ -15,6 +15,10 @@ from .types import CivFrame
 _REQUEST_DATA_PREFIX_COMMANDS = frozenset({0x07, 0x25, 0x26})
 #: CI-V broadcast address: a transceive frame sent to it answers no request.
 _BROADCAST_ADDR = 0x00
+#: Fixed data-prefix lengths keyed by ``(command, sub)``. A ``1A 00`` frame
+#: 3 or 4 bytes long is a memory read for the callers with no profile. A
+#: caller passing ``memory_address_len`` (the profile's ``[memory]`` address
+#: length, MOR-6205) refines the ``1A 00`` decision to that length instead.
 _REQUEST_DATA_PREFIX_LENGTHS: dict[tuple[int, int | None], tuple[int, ...]] = {
     (0x1A, 0x00): (3, 4),
 }
@@ -226,21 +230,37 @@ class _AckBacklogEntry:
     generation: int
 
 
-def request_key_from_frame(frame: CivFrame) -> CivRequestKey:
-    """Build request key from an outgoing CI-V frame."""
+def request_key_from_frame(
+    frame: CivFrame, *, memory_address_len: int | None = None
+) -> CivRequestKey:
+    """Build request key from an outgoing CI-V frame.
+
+    ``memory_address_len`` is the profile's ``[memory]`` address length:
+    a ``1A 00`` frame exactly that long (and not ending in the clear's
+    ``FF``) is a channel read. Its reply must echo the address, so the
+    whole data is the match prefix. A clear (address + ``FF``) and a
+    write (address + record) are SETs and carry no prefix. Without the
+    length (callers with no profile) the historical fixed decision
+    applies: a 3- or 4-byte ``1A 00`` frame carries its data as the prefix.
+    """
+    if (frame.command, frame.sub) == (0x1A, 0x00) and memory_address_len is not None:
+        # A profiled caller refines the ``1A 00`` decision to its own
+        # address length; the fixed table below does not apply.
+        if len(frame.data) == memory_address_len and frame.data[-1:] != b"\xff":
+            data_prefix = frame.data
+        else:
+            data_prefix = b""
+    elif frame.command in _REQUEST_DATA_PREFIX_COMMANDS or len(frame.data) in (
+        _REQUEST_DATA_PREFIX_LENGTHS.get((frame.command, frame.sub), ())
+    ):
+        data_prefix = frame.data
+    else:
+        data_prefix = b""
     return CivRequestKey(
         command=frame.command,
         sub=frame.sub,
         receiver=frame.receiver,
-        data_prefix=(
-            frame.data
-            if (
-                frame.command in _REQUEST_DATA_PREFIX_COMMANDS
-                or len(frame.data)
-                in _REQUEST_DATA_PREFIX_LENGTHS.get((frame.command, frame.sub), ())
-            )
-            else b""
-        ),
+        data_prefix=data_prefix,
     )
 
 
@@ -264,14 +284,18 @@ def civ_response_matches(key: CivRequestKey, frame: CivFrame) -> bool:
     """Whether *frame* answers the request described by *key*.
 
     The one pure CI-V attribution predicate: command and sub-command
-    must agree, a keyed receiver must agree, and a keyed data prefix
+    must agree (but for the ``0x12`` read noted below), a keyed receiver must agree, and a keyed data prefix
     must prefix the reply. :meth:`CivRequestTracker._matches` delegates
     here, and single-flight probers reuse it instead of reimplementing
     it; stricter probers add their own selector checks on top.
     """
     if frame.command != key.command:
         return False
-    if frame.sub != key.sub:
+    if frame.sub != key.sub and not (
+        # The antenna read is sent with no sub-command; its reply names the
+        # selected antenna there (12 00 / 12 01).
+        key.command == 0x12 and key.sub is None and frame.sub in (0x00, 0x01)
+    ):
         return False
     if key.receiver is not None and frame.receiver != key.receiver:
         return False

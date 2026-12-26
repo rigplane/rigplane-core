@@ -153,6 +153,7 @@
     "rigConnected": true,
     "session": {
      "busy": false,
+     "operatorStop": null,
      "retryInSeconds": null
     }
    },
@@ -1552,7 +1553,7 @@
      "storePath": "global.slow_state.tuning_step"
     },
     "txAntenna": {
-     "availability": "undeclared",
+     "availability": "missing",
      "freshness": "unknown",
      "observed": false,
      "storePath": "global.operator_controls.tx_antenna"
@@ -1612,6 +1613,7 @@
    "keySpeed": null,
    "lastCommandedSource": null,
    "lastRecalledChannel": null,
+   "lastRecalledGroup": null,
    "main": {
     "activeSlot": null,
     "afLevel": null,

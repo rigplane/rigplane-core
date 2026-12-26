@@ -40,6 +40,8 @@ export interface LocalExtensionFloatingSize {
   height: number;
 }
 
+export type LocalExtensionRect = LocalExtensionFloatingPosition & LocalExtensionFloatingSize;
+
 export interface LocalExtensionDockPlacement {
   mode: LocalExtensionDockMode;
   /** Open mode Restore returns to; stored only while collapsed. Absent on older records. */
@@ -153,6 +155,56 @@ export function defaultLocalExtensionSize(
     ? { width: Math.round(preferred.width), height: Math.round(preferred.height) }
     : { width: LOCAL_EXTENSION_DEFAULT_WIDTH, height: LOCAL_EXTENSION_DEFAULT_HEIGHT };
   return clampLocalExtensionSize(size, viewport);
+}
+
+/** Margin to the host-area edge (the default stack's) and gap to whatever a panel is placed beside. */
+const PLACE_MARGIN = 12;
+const PLACE_GAP = 8;
+
+function overlapArea(a: LocalExtensionRect, b: LocalExtensionRect): number {
+  return Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x))
+    * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+}
+
+export function localExtensionRectsOverlap(a: LocalExtensionRect, b: LocalExtensionRect): boolean {
+  return overlapArea(a, b) > 0;
+}
+
+/**
+ * Place for a panel nobody has moved: fully inside the host area and clear of
+ * every `keepClear` rectangle, covering `others` as little as possible, then
+ * closest to the default bottom-right place. Null when no place is clear.
+ */
+export function placeLocalExtensionClear(
+  size: LocalExtensionFloatingSize,
+  viewport: LocalExtensionViewport,
+  keepClear: LocalExtensionRect[],
+  others: LocalExtensionRect[] = [],
+): LocalExtensionFloatingPosition | null {
+  const right = viewport.width - PLACE_MARGIN - size.width;
+  const bottom = viewport.height - PLACE_MARGIN - size.height;
+  const beside = [...keepClear, ...others];
+  const xs = [right, PLACE_MARGIN,
+    ...beside.flatMap((rect) => [rect.x - PLACE_GAP - size.width, rect.x + rect.width + PLACE_GAP])];
+  const ys = [bottom, PLACE_MARGIN,
+    ...beside.flatMap((rect) => [rect.y - PLACE_GAP - size.height, rect.y + rect.height + PLACE_GAP])];
+
+  let best: { position: LocalExtensionFloatingPosition; covered: number; distance: number } | null = null;
+  for (const x of xs) {
+    for (const y of ys) {
+      const rect = { x, y, ...size };
+      if (x < PLACE_MARGIN || x > right || y < PLACE_MARGIN || y > bottom
+        || keepClear.some((other) => localExtensionRectsOverlap(rect, other))) {
+        continue;
+      }
+      const covered = others.reduce((sum, other) => sum + overlapArea(rect, other), 0);
+      const distance = right - x + bottom - y;
+      if (!best || covered < best.covered || (covered === best.covered && distance < best.distance)) {
+        best = { position: { x: Math.round(x), y: Math.round(y) }, covered, distance };
+      }
+    }
+  }
+  return best?.position ?? null;
 }
 
 export function isLocalExtensionDockMode(value: unknown): value is LocalExtensionDockMode {

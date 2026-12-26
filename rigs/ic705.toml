@@ -298,6 +298,7 @@ command_response_observable = [
     # retained is our own ACKed select/recall: command-response only, never
     # polled.
     "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_group",
     "global.vfo.last_recalled_channel",
 ]
 supported_controls = [
@@ -529,6 +530,8 @@ values = [0, 20]
 [preamp]
 # CI-V 0x16 0x02: 0=OFF, 1=P.AMP1, 2=P.AMP2
 values = [0, 1, 2]
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state).
+hamlib_db = { "1" = 12, "2" = 20 }
 
 [agc]
 # CI-V 0x16 0x12: wfview Type=AGC Time Constant, Min=1 Max=3 (FAST/MID/SLOW)
@@ -620,6 +623,7 @@ last_group = 99
 first_channel = 0
 last_channel = 99
 recall = true  # 08 A0 selects the group, 08 + channel the channel, the bare 08 the Memory mode (guide p.3); not yet bench-verified
+other_vfo_readable = false  # measured 2026-12-24 on this radio (MOR-5861): 25 01 answers a wrong frequency in memory mode; the VFO itself is unchanged
 
 # The verified 1A 00 write record (MOR-3644), field by field from the
 # IC-705 CI-V Reference Guide (A7560-8EX-1, Jul.2020) p.17 "Memory
