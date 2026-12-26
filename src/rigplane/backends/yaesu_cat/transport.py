@@ -520,10 +520,10 @@ class YaesuCatTransport:
 
         reader = self._reader
         try:
-            line_bytes = await asyncio.wait_for(
-                reader.readuntil(b";"),
-                timeout=timeout,
-            )
+            # Not ``wait_for``: 3.11's drops a cancel that meets a completed
+            # read, and the poll loop outlives its stop (MOR-6664).
+            async with asyncio.timeout(timeout):
+                line_bytes = await reader.readuntil(b";")
             # Classify before decoding: a byte >= 0x80 would otherwise raise
             # UnicodeDecodeError and be caught below as CatTransportError.
             if any(byte < 0x20 or byte > 0x7E for byte in line_bytes):

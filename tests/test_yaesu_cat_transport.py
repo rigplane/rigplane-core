@@ -457,6 +457,32 @@ class TestYaesuCatTransport:
 
         assert response == "FA014074000"
 
+    @pytest.mark.parametrize("passes_after_delivery", [0, 1, 2])
+    async def test_readline_cancel_meeting_a_delivered_line_is_not_dropped(
+        self, mock_serial_connection: Any, passes_after_delivery: int
+    ) -> None:
+        """A cancel the read accepted ends it cancelled (MOR-6664).
+
+        Python 3.11's ``wait_for`` returned the line and dropped the cancel
+        when both met, so a poll loop kept running after its stop.
+        """
+        reader = asyncio.StreamReader()
+        mock_serial_connection.open_serial_connection = AsyncMock(
+            return_value=(reader, FakeStreamWriter())
+        )
+        transport = YaesuCatTransport(device="/dev/test")
+        await transport.connect()
+        task = asyncio.create_task(transport.readline())
+        await asyncio.sleep(0)  # the read parks on the empty stream
+        reader.feed_data(b"FA014074000;")
+        for _ in range(passes_after_delivery):
+            await asyncio.sleep(0)
+
+        accepted = task.cancel()
+
+        await asyncio.wait({task})
+        assert task.cancelled() is accepted
+
     async def test_readline_timeout_raises(self, mock_serial_connection: Any) -> None:
         """readline() raises CatTimeoutError on timeout."""
         reader = FakeStreamReader([])  # No responses = timeout
