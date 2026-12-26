@@ -74,6 +74,7 @@ from rigplane.backends.yaesu_cat.parser import CatCommandParser, format_command
 from rigplane.commands.command_spec import CatCommandSpec
 from rigplane.profiles.rig_loader import RigConfig, load_rig
 
+from rigplane_testkit.usb_audio import UsbPresenceListeners
 from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
 
 # The repo-root rigs/ directory. ``rigplane.profiles`` exports no
@@ -121,7 +122,7 @@ _IF_NEUTRAL = "0"
 _REJECT = "?;"  # the Yaesu CAT "command not recognized" answer
 
 
-class FakeCatRadio:
+class FakeCatRadio(UsbPresenceListeners):
     """A stateful FTX-1-style CAT radio on a local TCP server.
 
     State changes only through the wire or the explicit test-setup
@@ -200,6 +201,7 @@ class FakeCatRadio:
         self._garble_verb: str | None = None
         self._silent_until = 0.0
         self._echo = False
+        self._vanished = False
         self._pending_burst_verbs: list[str] = []
         self._held: dict[str, tuple[str, dict[str, str]]] = {}
 
@@ -311,6 +313,27 @@ class FakeCatRadio:
         """Echo every request line verbatim before answering it."""
         self._echo = True
 
+    @property
+    def vanished(self) -> bool:
+        """Whether the radio's USB is currently vanished (``usb_vanish``)."""
+        return self._vanished
+
+    def usb_vanish(self) -> None:
+        """Make the device disappear: live clients drop, new ones close at once."""
+        if self._vanished:
+            return
+        self._vanished = True
+        for writer in list(self._clients):
+            writer.close()
+        self._notify_usb_presence(False)
+
+    def usb_reappear(self) -> None:
+        """Make the device openable again."""
+        if not self._vanished:
+            return
+        self._vanished = False
+        self._notify_usb_presence(True)
+
     def auto_info_burst(self, verb: str) -> None:
         """Push the current info line for *verb* to every client, now.
 
@@ -347,6 +370,9 @@ class FakeCatRadio:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if self._vanished:
+            writer.close()
+            return
         self._clients.add(writer)
         try:
             while True:

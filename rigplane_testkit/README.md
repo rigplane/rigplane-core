@@ -198,6 +198,22 @@ What the IC-7610 fakes reproduce and what they do not: `docs/internals/ic7610-fa
   native handler, for replays that must reproduce a capture's bytes. The echo default comes from the table's `echo` fact unless
   `echo=` is passed explicitly. The implementation lives
   in `rigplane_testkit/serial/civ_serial.py`.
+- `rigplane_testkit.usb_audio` — `SimulatedRadioUsbAudioBackend`, a simulated
+  radio USB sound device that follows the simulated radio's USB presence
+  (MOR-6689). It is a `RefreshingFakeAudioBackend` holding one radio sound
+  device supplied as data (`AudioDeviceInfo`, so it works for any serial fake
+  radio, not only one model), bound to the fake with `bind_usb_presence`: on
+  `usb_vanish` the device leaves the device list, a new open on it fails, and
+  an already open capture stream dies the way a pulled USB sound card does
+  (no more frames, while the stream still reads as running — the production
+  silence path); on `usb_reappear` it is listed again and a new open delivers
+  again. While present and running, its capture and duplex streams deliver
+  non-silent PCM frames at the opened cadence with no test injecting frames.
+  The serial fakes (`CivSerialFake`, `YaesuCatSerialFake`, `FakeCatRadio`)
+  carry the presence seam (`add_usb_presence_listener`). Pinned by
+  `tests/testkit/test_simulated_usb_audio.py`; the browser end-to-end use is
+  `tests/e2e/journey_sim_audio_web_server.py` with
+  `frontend/tests/e2e/journey/sim-audio-usb-vanish.spec.ts`.
 - `rigplane_testkit.serial.recorder` — `SerialCivRecorder`, a TCP↔serial
   bridge that opens the real USB CI-V device through the production
   `open_serial_port` open (DTR/RTS deasserted) and serves it on
