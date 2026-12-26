@@ -158,8 +158,11 @@ async def _ask_until_answered(radio: IcomRadio) -> None:
     """Return once the radio answers discovery; sends no login."""
     while True:
         await asyncio.sleep(_SILENT_RADIO_ASK_INTERVAL_S)
+        # Resolved each time: the local interface may have changed.
         if await IcomTransport().radio_answers(
-            radio._host, radio._port, local_host=radio._local_bind_host
+            radio._host,
+            radio._port,
+            local_host=radio._control_phase._resolve_local_bind_host(),
         ):
             return
 

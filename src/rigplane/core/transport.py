@@ -5,6 +5,7 @@ and retransmit requests using asyncio.DatagramProtocol.
 """
 
 import asyncio
+import contextlib
 import logging
 import socket
 import struct
@@ -512,13 +513,16 @@ class IcomTransport:
         except (_DiscoveryTimeout, OSError):  # no answer, or no route
             return False
         finally:
-            if self._udp_transport is not None:
-                self._udp_transport.close()
-                self._udp_transport = None
-                await self._udp_close_event.wait()
+            udp, self._udp_transport = self._udp_transport, None
             self.state = ConnectionState.DISCONNECTED
+            if udp is not None:
+                # Nothing to flush: a close that waited on a send would hold
+                # the caller's pause open.
+                udp.abort()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._udp_close_event.wait(), 1.0)
 
-    async def _discover(self, *, attempts: int = DISCOVERY_RETRIES) -> None:
+    async def _discover(self, *, attempts: int | None = None) -> None:
         """Send 'Are You There' and wait for 'I Am Here' to learn remote_id.
 
         Sub-streams that never send I-Am-Here (MOR-4436) ping the client
@@ -538,6 +542,7 @@ class IcomTransport:
             DiscoveryTimeout: If radio does not respond after retries (a
                 TimeoutError subclass; the message is unchanged).
         """
+        attempts = DISCOVERY_RETRIES if attempts is None else attempts
         ping_event = asyncio.Event()
         self._discover_ping_event = ping_event
         self._discovery_ping_sender = None

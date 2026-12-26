@@ -1446,10 +1446,12 @@ class CoreRadioSessionLifecycle:
         (the radio answers but CI-V does not, or no control session is
         kept) counts against ``max_recovery_attempts``.
 
-        The first counted failure of an attempt that began with the radio
-        answering gives the kept session up, so the next one logs in afresh
-        (MOR-6716).  An attempt already running when the radio came back
-        does not: the one after it may still resume.
+        After the control channel has been silent, the first counted failure
+        of an attempt that began with the radio answering again gives the
+        kept session up, so the next one logs in afresh (MOR-6716).  An
+        attempt already running when the radio came back does not: the one
+        after it may still resume.  A link whose control channel never went
+        silent keeps the session as before.
         """
         from rigplane.runtime._control_phase import ControlPhaseRuntime
 
@@ -1458,6 +1460,7 @@ class CoreRadioSessionLifecycle:
         attempt = 0
         counted = 0
         forgotten = False
+        went_silent = False
         heard = self._mech.last_control_packet_at()
         while counted < self._max_recovery_attempts:
             attempt += 1
@@ -1501,16 +1504,17 @@ class CoreRadioSessionLifecycle:
                 )
                 now = time.monotonic()
                 last_packet = self._mech.last_control_packet_at()
+                answering = (
+                    heard_before is not None
+                    and started - heard_before <= 2 * PING_PERIOD
+                )
+                went_silent = went_silent or not answering
                 if last_packet is None or last_packet != heard:
                     # Heard since the previous attempt, not only during this
                     # one: an attempt that fails at once hears nothing.
                     heard = last_packet
                     counted += 1
-                    if (
-                        not forgotten
-                        and heard_before is not None
-                        and started - heard_before <= 2 * PING_PERIOD
-                    ):
+                    if answering and went_silent and not forgotten:
                         forgotten = True
                         await self._mech.forget_kept_session()
                     continue

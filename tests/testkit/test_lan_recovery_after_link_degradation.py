@@ -559,6 +559,30 @@ async def test_a_resume_running_when_the_link_returns_costs_no_login(
     assert run.sim.login_count == logins, run.diagnostic()
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_civ_only_outage_costs_no_login(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6716: a control channel that never went silent keeps its session."""
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    run.sim.fault_plan = FaultPlan(
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+    await run.clock.elapse_until(
+        lambda: sum(state == "recovering" for _, state, _, _ in run.lifecycle) >= 2,
+        limit=40.0,
+        description="a failed resume",
+    )
+    await _usable_after_return(run, 20.0)
+
+    assert run.sim.login_count == logins, run.diagnostic()
+
+
 async def _ready_after_power_on(run: _RunningRadio, down_for: float) -> float:
     """Virtual seconds from power-on until a frequency is read again."""
     restored_hz = run.frequency + 1_000

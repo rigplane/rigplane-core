@@ -1764,7 +1764,29 @@ async def test_instant_failures_beside_a_live_control_channel_end(
 
     assert mech.soft_reconnect_calls <= 7
     assert clock.now - 1_000.0 <= 7.0
-    # MOR-6716: the kept session is given up once in a run, not per failure.
+    # MOR-6716: never silent, so the kept session is not given up early.
+    assert mech.forget_calls == 0
+
+
+async def test_a_link_that_answers_again_gives_the_kept_session_up_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silent for 30 s, then answering while every resume still fails."""
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    lc._recovery_backoff_s = (0.0,)
+    silent_from = clock.now
+    back_at = silent_from + 30.0
+    monkeypatch.setattr(
+        mech,
+        "last_control_packet_at",
+        lambda: silent_from if clock.now < back_at else clock.now - 0.25,
+    )
+    mech.set_soft_reconnect_failures(10_000)
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
     assert mech.forget_calls == 1
 
 
