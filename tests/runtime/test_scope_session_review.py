@@ -298,17 +298,23 @@ async def test_sdk_frames_stay_visible_when_web_pauses(sdk):
             await grant(ws, fps=0)
             arrivals = asyncio.Queue()
             radio._scope_stream_callbacks.append(arrivals.put_nowait)
+
+            def health():
+                # A short silence window would measure the runner's scheduling,
+                # not the scope (MOR-6789).
+                return radio.scope_session().health(
+                    civ_flowing=True, silence_seconds=_STUCK_S
+                )
+
+            before = health().last_frame_at
             try:
                 for _ in range(3):
                     await asyncio.wait_for(arrivals.get(), _STUCK_S)
-                # The three arrivals prove the flow. A short silence window here
-                # would measure the runner's scheduling, not the scope (MOR-6789).
-                assert (
-                    radio.scope_session()
-                    .health(civ_flowing=True, silence_seconds=_STUCK_S)
-                    .hidden
-                    is False
-                )
+                after = health()
+                assert after.hidden is False
+                # The session itself still sees frames after the web pause.
+                assert after.last_frame_at is not None
+                assert before is None or after.last_frame_at > before
             finally:
                 radio._scope_stream_callbacks.remove(arrivals.put_nowait)
 
