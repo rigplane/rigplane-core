@@ -34,6 +34,8 @@ const SIM_AUDIO_URL = `http://127.0.0.1:${SIM_AUDIO_PORT}`;
 // Playwright outputDir the journey config wipes at the start of each run,
 // and keeps the port in its name so parallel runs do not share one.
 const SEAM_FILE = path.join(tmpdir(), `mor-6689-usb-seam-${SIM_AUDIO_PORT}`);
+// Measured on the defective 3.6.10rc1 page: refusals recur at about 0, 3, 4, 8, 10, 15 and 16 s, so returning after the first refusal can let a pending retry succeed and mask the defect.
+const MIN_AUDIO_START_REFUSALS_DURING_OUTAGE = 6;
 
 interface WsAudioErrorRecord {
   message: string;
@@ -119,7 +121,7 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
   test.use({ baseURL: SIM_AUDIO_URL });
 
   test('LIVE audio is refused while the radio USB is gone and returns on its own', async ({ page }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(300_000);
     await rm(SEAM_FILE, { force: true });
     await installAudioInterceptor(page);
     await installPlaybackWitness(page);
@@ -159,13 +161,13 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       // report the radio as not ready while the USB is gone.
       await expect.poll(radioReady, { timeout: 30_000 }).toBe(false);
 
-      // (a) At least one audio_start is refused while the radio is away.
+      // (a) Enough audio_start refusals while the radio is away.
       // The poll succeeding is also what holds the outage open for seconds:
       // the refusal only arrives after the station's reconnect attempts
       // re-ask for audio against a radio that is not connected.
       await expect
-        .poll(async () => (await audioStartRefusals(page)).length, { timeout: 60_000 })
-        .toBeGreaterThanOrEqual(1);
+        .poll(async () => (await audioStartRefusals(page)).length, { timeout: 90_000 })
+        .toBeGreaterThanOrEqual(MIN_AUDIO_START_REFUSALS_DURING_OUTAGE);
       const startsDuringOutage = (await audioStarts(page)).length - startsBeforeOutage;
       // MOR-6695 will assert on this number; here it is only recorded.
       console.log(
