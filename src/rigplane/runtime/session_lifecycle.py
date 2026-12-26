@@ -63,7 +63,7 @@ from rigplane.core.exceptions import (
     RadioSessionBusyError,
     RadioSessionHeldError,
 )
-from rigplane.core.transport import DISCOVERY_TIMEOUT
+from rigplane.core.transport import DISCOVERY_TIMEOUT, PING_PERIOD
 from rigplane.runtime.reconnect_pause import ReconnectPause
 
 __all__ = [
@@ -668,6 +668,13 @@ class SessionMechanism(Protocol):
         """Monotonic time of the kept control session's last packet.
 
         ``None`` when no control session is kept.
+        """
+        ...
+
+    async def forget_kept_session(self) -> None:
+        """Give the kept control session back without ending the recovery.
+
+        The next :meth:`soft_reconnect_once` then logs in afresh.
         """
         ...
 
@@ -1438,6 +1445,11 @@ class CoreRadioSessionLifecycle:
         that returns earlier needs no login (MOR-6378).  Every other failure
         (the radio answers but CI-V does not, or no control session is
         kept) counts against ``max_recovery_attempts``.
+
+        The first counted failure of an attempt that began with the radio
+        answering gives the kept session up, so the next one logs in afresh
+        (MOR-6716).  An attempt already running when the radio came back
+        does not: the one after it may still resume.
         """
         from rigplane.runtime._control_phase import ControlPhaseRuntime
 
@@ -1445,6 +1457,7 @@ class CoreRadioSessionLifecycle:
         waited = False
         attempt = 0
         counted = 0
+        forgotten = False
         heard = self._mech.last_control_packet_at()
         while counted < self._max_recovery_attempts:
             attempt += 1
@@ -1462,6 +1475,7 @@ class CoreRadioSessionLifecycle:
                 await self.reconnect_pause.wait(backoff)
             waited = False
             started = time.monotonic()
+            heard_before = self._mech.last_control_packet_at()
             try:
                 await self._mech.soft_reconnect_once()
             except RadioSessionBusyError as exc:
@@ -1492,6 +1506,13 @@ class CoreRadioSessionLifecycle:
                     # one: an attempt that fails at once hears nothing.
                     heard = last_packet
                     counted += 1
+                    if (
+                        not forgotten
+                        and heard_before is not None
+                        and started - heard_before <= 2 * PING_PERIOD
+                    ):
+                        forgotten = True
+                        await self._mech.forget_kept_session()
                     continue
                 if (
                     now - last_packet
