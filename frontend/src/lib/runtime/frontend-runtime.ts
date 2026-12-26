@@ -97,8 +97,8 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
-  /** MOR-6056: the last receive start was asked while the radio was away. */
-  private _rxAskedWhileAway = false;
+  /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
+  private _rxRadioWasAway = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -154,8 +154,7 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          this._rxAskedWhileAway = radio.current?.connection?.radioReady !== true;
-          audioManager.startRx();
+          this._startRxAudio();
           return audioManager;
         },
         stop: () => {
@@ -550,22 +549,38 @@ class FrontendRuntime {
     };
   }
 
+  private _startRxAudio(): void {
+    this._rxRadioWasAway = radio.current?.connection?.radioReady !== true;
+    audioManager.startRx();
+  }
+
+  /** LIVE is still wanted but not running: the station refused the start. */
+  private _rxStoppedUnderDemand(): boolean {
+    return this._rxAudioLease !== null && !audioManager.rxEnabled
+      && presentationResources.snapshot('rx-audio').activeHandle !== undefined;
+  }
+
   /**
-   * MOR-6056: a new provider generation restarts LIVE audio while the radio is
-   * still away, and the station refuses that start. Ask once more when the
-   * radio is back; nothing else tells the page to.
+   * MOR-6056: a start asked while the radio is away is refused, and the control
+   * socket may stay open through the outage (MOR-6111), so no reconnect asks
+   * again. Ask once when the radio state says the radio is ready again.
    */
   private _resumeRxAfterRadioReturn(state: ServerState | null): void {
-    if (!this._rxAskedWhileAway || state?.connection?.radioReady !== true) return;
-    if (this._rxAudioLease === null || audioManager.rxEnabled) return;
-    this._rxAskedWhileAway = false;
-    audioManager.startRx();
+    if (state?.connection?.radioReady !== true) {
+      this._rxRadioWasAway = true;
+      return;
+    }
+    if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
+    this._startRxAudio();
   }
 
   setRxLive(live: boolean): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
+      } else if (!this._ended && getAudioState().rxError && this._rxStoppedUnderDemand()) {
+        // A LIVE press after a refusal asks again.
+        this._startRxAudio();
       }
       return;
     }
