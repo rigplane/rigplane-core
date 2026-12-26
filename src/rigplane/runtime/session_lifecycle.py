@@ -63,7 +63,7 @@ from rigplane.core.exceptions import (
     RadioSessionBusyError,
     RadioSessionHeldError,
 )
-from rigplane.core.transport import DISCOVERY_TIMEOUT
+from rigplane.core.transport import DISCOVERY_TIMEOUT, PING_PERIOD
 from rigplane.runtime.reconnect_pause import ReconnectPause
 
 __all__ = [
@@ -596,6 +596,8 @@ class RadioSessionLifecycle(Protocol):
 _STATUS_RETRY_PAUSE = 10.0  # civ_port==0 (not ready) cooldown, seconds
 _STATUS_REJECT_COOLDOWN = 30.0  # 0xFFFFFFFF (busy reject) cooldown, seconds
 _MAX_RECONNECTS = 3  # soft-reconnect attempts before CLOSING
+# MOR-6716: after a failed fresh login in a recovery, before the next one.
+_REPEAT_LOGIN_PAUSE = 2.0
 _RECONNECT_BACKOFF: tuple[float, ...] = (45.0, 60.0, 60.0)
 # A bounded resident-retry cap so connect() cannot truly spin forever in a
 # pathological foreign-hold scenario while still being "resident" for the
@@ -668,6 +670,13 @@ class SessionMechanism(Protocol):
         """Monotonic time of the kept control session's last packet.
 
         ``None`` when no control session is kept.
+        """
+        ...
+
+    async def forget_kept_session(self) -> None:
+        """Give the kept control session back without ending the recovery.
+
+        The next :meth:`soft_reconnect_once` then logs in afresh.
         """
         ...
 
@@ -1438,6 +1447,15 @@ class CoreRadioSessionLifecycle:
         that returns earlier needs no login (MOR-6378).  Every other failure
         (the radio answers but CI-V does not, or no control session is
         kept) counts against ``max_recovery_attempts``.
+
+        After the control channel has been silent, the first counted failure
+        of an attempt that began with the radio answering again gives the
+        kept session up, so the next one logs in afresh (MOR-6716).  An
+        attempt already running when the radio came back does not: the one
+        after it may still resume.  The radio must still be answering when
+        that attempt fails, so the release reaches it.  A link whose control
+        channel never went silent keeps the session as before.  If the fresh
+        login fails, the next one waits.
         """
         from rigplane.runtime._control_phase import ControlPhaseRuntime
 
@@ -1445,6 +1463,8 @@ class CoreRadioSessionLifecycle:
         waited = False
         attempt = 0
         counted = 0
+        forgotten = False
+        went_silent = False
         heard = self._mech.last_control_packet_at()
         while counted < self._max_recovery_attempts:
             attempt += 1
@@ -1462,6 +1482,7 @@ class CoreRadioSessionLifecycle:
                 await self.reconnect_pause.wait(backoff)
             waited = False
             started = time.monotonic()
+            heard_before = self._mech.last_control_packet_at()
             try:
                 await self._mech.soft_reconnect_once()
             except RadioSessionBusyError as exc:
@@ -1487,11 +1508,27 @@ class CoreRadioSessionLifecycle:
                 )
                 now = time.monotonic()
                 last_packet = self._mech.last_control_packet_at()
+                answering = (
+                    heard_before is not None
+                    and started - heard_before <= 2 * PING_PERIOD
+                )
+                went_silent = went_silent or not answering
                 if last_packet is None or last_packet != heard:
                     # Heard since the previous attempt, not only during this
                     # one: an attempt that fails at once hears nothing.
                     heard = last_packet
                     counted += 1
+                    if forgotten:
+                        waited = True
+                        await self.reconnect_pause.wait(_REPEAT_LOGIN_PAUSE)
+                    elif (
+                        answering
+                        and went_silent
+                        and last_packet is not None
+                        and now - last_packet <= 2 * PING_PERIOD
+                    ):
+                        forgotten = True
+                        await self._mech.forget_kept_session()
                     continue
                 if (
                     now - last_packet

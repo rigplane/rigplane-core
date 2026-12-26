@@ -490,7 +490,14 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
     ("cut_s", "new_logins", "back_within_s"),
-    [(45.0, 0, 2.0), (60.0, 0, 2.0), (80.0, 0, 2.0), (110.0, 1, 15.0)],
+    [
+        (10.0, 0, 2.0),
+        (42.0, 0, 2.0),
+        (45.0, 0, 2.0),
+        (60.0, 0, 2.0),
+        (80.0, 0, 2.0),
+        (110.0, 1, 15.0),
+    ],
 )
 async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     running_radio: _RunningRadio, cut_s: float, new_logins: int, back_within_s: float
@@ -512,6 +519,178 @@ async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
     assert took <= back_within_s, stages
     assert run.sim.login_count == logins + new_logins, run.diagnostic()
     assert run.sim.busy_rejects == busy_rejects, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_resume_running_when_the_link_returns_costs_no_login(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6716: a resume that spans the link's return proves nothing.
+
+    It started on a silent link and fails, the next one resumes the session
+    the radio still holds.
+    """
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    run.sim.fault_plan = _cut_link()
+
+    def resumes() -> int:
+        return sum(state == "recovering" for _, state, _, _ in run.lifecycle)
+
+    await run.clock.elapse_until(
+        lambda: resumes() >= 2, limit=40.0, description="a second resume"
+    )
+    await run.clock.elapse(5.0)
+    # The control channel is back, CI-V not yet: the running resume fails.
+    run.sim.fault_plan = FaultPlan(
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+    running = resumes()
+    await run.clock.elapse_until(
+        lambda: resumes() > running, limit=15.0, description="the next resume"
+    )
+    await _usable_after_return(run, 20.0)
+
+    assert resumes() == running + 1, run.diagnostic()
+    assert run.sim.login_count == logins, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_civ_only_outage_costs_no_login(
+    running_radio: _RunningRadio,
+) -> None:
+    """MOR-6716: a control channel that never went silent keeps its session."""
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    run.sim.fault_plan = FaultPlan(
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+    await run.clock.elapse_until(
+        lambda: sum(state == "recovering" for _, state, _, _ in run.lifecycle) >= 2,
+        limit=40.0,
+        description="a failed resume",
+    )
+    await _usable_after_return(run, 20.0)
+
+    assert run.sim.login_count == logins, run.diagnostic()
+
+
+async def _ready_after_power_on(run: _RunningRadio, down_for: float) -> float:
+    """Virtual seconds from power-on until a frequency is read again."""
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    await run.observe(down_for)
+    powered_on_at = run.clock()
+    with run.failure_diagnostics():
+        await run.clock.elapse_until(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            limit=150.0,
+            description="usable radio after power-on",
+        )
+    return run.clock() - powered_on_at
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("stale_renewal", ["refused", "accepted"])
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_restarted_radio_gets_a_fresh_login_after_one_failed_resume(
+    running_radio: _RunningRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_renewal: str,
+) -> None:
+    """MOR-6716: a radio that answers but forgot the session is logged in anew.
+
+    The radio is off for 42 s and comes back without our session. One failed
+    resume shows that; three of them kept the sound away for about 30 s. A
+    refused token renewal already ends the resume early; a radio that answers
+    the old token with OK gives no such sign.
+    """
+    run = running_radio
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    if stale_renewal == "accepted":
+        monkeypatch.setattr(run.sim, "_renewal_live", lambda token: True)
+    run.sim.reboot(at=0.0, down_for=42.0, busy_for=0.0)
+
+    took = await _ready_after_power_on(run, 42.0)
+
+    print(f"took={took} {run.diagnostic()}")
+    assert took <= 15.0, run.diagnostic()
+    assert run.sim.login_count == logins + 1, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_radio_switched_on_during_a_long_pause_is_back_within_seconds(
+    running_radio: _RunningRadio, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6716: the reconnect pause ends as soon as the radio answers again.
+
+    A radio switched off by its button says the session is free and goes
+    silent. The pause between attempts doubles up to 60 s, so one switched on
+    just after an attempt waited most of a minute.
+    """
+    run = running_radio
+    await run.observe(2.0)
+    logins = run.sim.login_count
+    with caplog.at_level("WARNING", logger="rigplane.runtime.radio_reconnect"):
+        run.sim.reboot(at=0.0, down_for=3600.0, busy_for=0.0, notice=True)
+        await run.clock.elapse_until(
+            lambda: "Reconnect attempt 5 failed" in caplog.text,
+            limit=300.0,
+            description="the fifth reconnect attempt to fail",
+        )
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    powered_on_at = run.clock() + 2.0
+    run.sim._down_until = run.sim._busy_until = powered_on_at
+
+    with run.failure_diagnostics():
+        # The discovery question crosses a worker thread, so the clock is
+        # given out at about the pace of real time.
+        await await_until_released(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            run.clock,
+            timeout=45.0,
+            step=0.05,
+            interval=0.05,
+            description="usable radio after power-on",
+        )
+
+    print(f"took={run.clock() - powered_on_at} {run.diagnostic()}")
+    assert run.clock() - powered_on_at <= 10.0, run.diagnostic()
+    assert run.sim.login_count == logins + 1, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("busy_for", [20.0, 40.0, 60.0])
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
+async def test_a_restarted_radio_that_answers_busy_is_asked_every_cooldown(
+    running_radio: _RunningRadio, busy_for: float
+) -> None:
+    """MOR-6716 keeps MOR-6378: a refused fresh login waits the busy cooldown."""
+    run = running_radio
+    await run.observe(2.0)
+    logins, refusals = run.sim.login_count, run.sim.busy_rejects
+    run.sim.reboot(at=0.0, down_for=42.0, busy_for=busy_for)
+
+    took = await _ready_after_power_on(run, 42.0)
+
+    print(
+        f"took={took} logins={run.sim.login_count - logins} "
+        f"refusals={run.sim.busy_rejects - refusals} {run.diagnostic()}"
+    )
+    cooldown = _control_phase.ControlPhaseRuntime._STATUS_REJECT_COOLDOWN
+    assert took <= busy_for + cooldown + 5.0, run.diagnostic()
+    assert run.sim.login_count - logins <= busy_for // cooldown + 2, run.diagnostic()
 
 
 def _cut_link() -> FaultPlan:
