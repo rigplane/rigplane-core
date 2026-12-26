@@ -1320,15 +1320,13 @@ class ManagedTxAuthority:
                 ActuationOperation.FORCE_RECEIVE,
                 EffectToken(
                     provider_generation=generation,
-                    # Fresh epoch: the lane turns away a token it already
-                    # holds and retires older ones, so this one dispatches.
-                    effect_epoch=self._state.effect_epoch + 1,
+                    effect_epoch=self._state.effect_epoch,
                     attempt_id=self._attempt_id_locked(),
                 ),
             )
             deadline = self._clock() + SHUTDOWN_RELEASE_TIMEOUT_S
-        settled = await self._lane.settle(
-            effect, deadline_monotonic=deadline, is_current=None
+        settled = await self._lane.settle_release_once(
+            effect, deadline_monotonic=deadline
         )
         if settled is not None:
             _log_release_attempt(settled)
@@ -1706,6 +1704,10 @@ class ManagedTxAuthority:
             self._abort_fence.unrecorded_tx = False
             # MOR-6652: the epoch this release began at; the last write
             # counts only attempts at or after it.
+            self._owed_release_epoch = self._state.effect_epoch
+        if isinstance(event, ForceOff):
+            # Every later stop moves it too (MOR-6652): a release still
+            # pending from an earlier stop must not suppress the last write.
             self._owed_release_epoch = self._state.effect_epoch
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None

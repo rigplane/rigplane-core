@@ -688,3 +688,92 @@ async def test_older_release_is_never_dropped_for_a_newer_key(
     # A duplicate of the old release after the new key completed never
     # reaches the wire again.
     assert await lane.settle(old, deadline_monotonic=deadline) is None
+
+
+@pytest.mark.asyncio
+async def test_last_write_actuates_once_and_returns_at_bound_during_isolation(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-6652: the one-shot last write actuates exactly once at its bound.
+
+    A key is displaced by a release while its isolation never finishes; the
+    one-shot write still dispatches exactly once and returns when its bound
+    passes, without repeating for the pending isolation. Routing this write
+    through ``settle`` instead repeats the actuation and reports the
+    isolation, so this row fails on that routing.
+    """
+    actuator = FakeActuator()
+    on_started, on_release = asyncio.Event(), asyncio.Event()
+    actuator.actions[ActuationOperation.PTT_ON] = blocking_action(
+        on_started, on_release, resist_cancellation=True
+    )
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = blocking_action(
+        asyncio.Event(), asyncio.Event()
+    )
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    on = asyncio.create_task(
+        lane.settle(effect(attempt="on"), deadline_monotonic=virtual_clock() + 100)
+    )
+    await virtual_clock.elapse(0)
+    assert on_started.is_set()
+    first_off = asyncio.create_task(
+        lane.settle(
+            effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="off-1"),
+            deadline_monotonic=virtual_clock() + 100,
+        )
+    )
+    try:
+        await virtual_clock.elapse_until(
+            lambda: len(actuator.calls) == 2, limit=1, description="both dispatches"
+        )
+        assert lane._isolation is not None and not lane._isolation[1].done()
+        last = effect(ActuationOperation.FORCE_RECEIVE, epoch=5, attempt="last")
+        pending = asyncio.create_task(
+            lane.settle_release_once(last, deadline_monotonic=virtual_clock() + 0.25)
+        )
+        await virtual_clock.elapse_until(
+            lambda: len(actuator.calls) == 3, limit=1, description="the last write"
+        )
+        assert not pending.done()
+        await virtual_clock.elapse(0.24)
+        assert not pending.done()
+        await virtual_clock.elapse(0.02)
+        settled = await pending
+        assert settled.result is ActuationResult.UNCERTAIN
+        assert settled.error == "attempt deadline expired"
+        assert actuator.calls == [
+            (effect(attempt="on").token, ActuationOperation.PTT_ON),
+            (
+                effect(
+                    ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="off-1"
+                ).token,
+                ActuationOperation.FORCE_RECEIVE,
+            ),
+            (last.token, last.operation),
+        ]
+    finally:
+        on_release.set()
+        for task in (on, first_off):
+            task.cancel()
+        await asyncio.gather(on, first_off, return_exceptions=True)
+        if lane._isolation is not None:
+            await lane._isolation[1]
+
+
+@pytest.mark.asyncio
+async def test_older_release_attempt_does_not_replace_newer_record(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-6652: a late re-send of an older release keeps the newest record."""
+    actuator = FakeActuator()
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    new = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="new")
+    assert (
+        await lane.settle(new, deadline_monotonic=virtual_clock() + 1)
+    ).result is ActuationResult.ACCEPTED
+    assert lane._force_receive_started == new.token
+    old = effect(ActuationOperation.FORCE_RECEIVE, epoch=3, attempt="old")
+    assert (
+        await lane.settle(old, deadline_monotonic=virtual_clock() + 1)
+    ).result is ActuationResult.ACCEPTED
+    assert lane._force_receive_started == new.token

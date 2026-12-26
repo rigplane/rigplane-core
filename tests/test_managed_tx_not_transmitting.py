@@ -114,6 +114,17 @@ class FakeLane:
             if effect.operation is ActuationOperation.FORCE_RECEIVE
         )
 
+    async def settle_release_once(
+        self,
+        effect: ManagedTxEffect,
+        *,
+        deadline_monotonic: float,
+    ) -> ActuationSettled:
+        """The one-shot last write: one recorded effect, never retried."""
+        return await self.settle(
+            effect, deadline_monotonic=deadline_monotonic, is_current=None
+        )
+
 
 class FakeProbe:
     """One readback register: only the latest observation counts.

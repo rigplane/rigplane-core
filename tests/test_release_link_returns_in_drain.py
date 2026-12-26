@@ -679,11 +679,11 @@ async def test_shutdown_deadline_writes_owed_release_on_returned_link(
     )
     assert not clean, "the drain was recorded clean while the release was owed"
     assert not rig.keyed(), "RADIO LEFT KEYED: the last write never reached the radio"
-    assert rig.offs() > offs, "no PTT-off reached the returned link"
+    assert rig.offs() == offs + 1, "no single new PTT-off reached the returned link"
     assert rig.ons() == ons, "a key was sent on the returned link"
-    assert gen1 in seen, (
-        "the old dead-link attempt counts after all: no write on the new link, "
-        f"saw {seen}"
+    assert seen.count(gen1) == 1, (
+        "the old dead-link attempt counts after all: no single write on the new "
+        f"link, saw {seen}"
     )
     if "ic7300" in request.node.callspec.id:
         assert gen0 in seen, (

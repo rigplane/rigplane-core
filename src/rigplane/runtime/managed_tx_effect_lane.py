@@ -219,6 +219,28 @@ class ManagedTxEffectLane:
             and started.effect_epoch >= min_epoch
         )
 
+    async def settle_release_once(
+        self,
+        effect: ManagedTxEffect,
+        *,
+        deadline_monotonic: float,
+    ) -> ActuationSettled:
+        """Run one last FORCE_RECEIVE with no claim bookkeeping (MOR-6652)."""
+        claim = _Claim(
+            effect.token,
+            effect.operation,
+            deadline_monotonic,
+            asyncio.get_running_loop().create_future(),
+        )
+        outcome = await self._actuate(claim)
+        return ActuationSettled(
+            effect.token,
+            effect.operation,
+            outcome.result,
+            outcome.error,
+            outcome.refusal_reason,
+        )
+
     async def _settle(
         self,
         token: EffectToken,
@@ -364,7 +386,9 @@ class ManagedTxEffectLane:
                 return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
             if claim.operation is ActuationOperation.FORCE_RECEIVE:
-                self._force_receive_started = claim.token
+                started = self._force_receive_started
+                if started is None or claim.token.effect_epoch >= started.effect_epoch:
+                    self._force_receive_started = claim.token
             cancellation = AttemptCancellation()
             context_token = attempt_cancellation.set(cancellation)
             try:

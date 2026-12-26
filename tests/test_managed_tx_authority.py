@@ -185,6 +185,17 @@ class FakeLane:
             if effect.operation is ActuationOperation.FORCE_RECEIVE
         )
 
+    async def settle_release_once(
+        self,
+        effect: ManagedTxEffect,
+        *,
+        deadline_monotonic: float,
+    ) -> ActuationSettled:
+        """The one-shot last write: one recorded effect, never retried."""
+        return await self.settle(
+            effect, deadline_monotonic=deadline_monotonic, is_current=None
+        )
+
 
 def authority(
     *,
@@ -2117,6 +2128,41 @@ async def test_shutdown_last_write_ignores_an_earlier_overs_attempt() -> None:
     assert written[1].provider_generation == 7
     await managed._write_release_after_drain_deadline()
     assert len(forces()) == 2
+    await managed._finish_abort_cleanup()
+    with pytest.raises(RuntimeError, match="clean RX state"):
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_later_stop_moves_owed_epoch_for_last_write() -> None:
+    """MOR-6652: a later stop while a release is pending moves the epoch.
+
+    The key stops and its release attempt reaches the actuator but is never
+    confirmed, so the release stays owed. Our CW ends meanwhile, so a later
+    stop lands on the still-owed release. That stop's own effect never
+    reaches the actuator, yet its epoch — not the earlier attempt's — is
+    what the shutdown's last write counts: exactly one new FORCE_RECEIVE on
+    the current state epoch. Without the ForceOff move the earlier attempt
+    suppresses the write and nothing new is recorded.
+    """
+    managed, _, _, _, _, lane = authority(generation=7)
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    lane.results.append(ActuationResult.UNCERTAIN)
+    assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.release_required
+    owed = managed._owed_release_epoch
+    assert len(lane.effects) == 2
+    managed._abort_fence.unrecorded_tx = True
+    async with managed._lock:
+        managed._force_off_locked()
+    assert managed._owed_release_epoch == managed._state.effect_epoch > owed
+    before = len(lane.effects)
+    await managed._write_release_after_drain_deadline()
+    written = lane.effects[before:]
+    assert len(written) == 1
+    assert written[0].operation is ActuationOperation.FORCE_RECEIVE
+    assert written[0].token.provider_generation == 7
+    assert written[0].token.effect_epoch == managed._state.effect_epoch
     await managed._finish_abort_cleanup()
     with pytest.raises(RuntimeError, match="clean RX state"):
         await managed.close()
