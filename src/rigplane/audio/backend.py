@@ -2000,12 +2000,8 @@ class _PortAudioTxStream:
                 )
                 self._adaptive_dry_fill_bytes = None
                 self._adaptive_dry_frames = 0
-            self._adaptive_min_ratio = min(
-                self._adaptive_min_ratio, self._drift_ratio
-            )
-            self._adaptive_max_ratio = max(
-                self._adaptive_max_ratio, self._drift_ratio
-            )
+            self._adaptive_min_ratio = min(self._adaptive_min_ratio, self._drift_ratio)
+            self._adaptive_max_ratio = max(self._adaptive_max_ratio, self._drift_ratio)
         elif self._adaptive_dry_fill_bytes is not None:
             self._adaptive_dry_frames += frames
         else:
