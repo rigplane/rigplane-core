@@ -415,6 +415,7 @@ class FrontendRuntime {
     let stopController = () => {};
 
     let stopScopePower: (() => void) | undefined;
+    let stopRxResume: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
@@ -422,6 +423,7 @@ class FrontendRuntime {
       cleanupInFlight = (async () => {
         stopController();
         stopScopePower?.();
+        stopRxResume?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -486,6 +488,11 @@ class FrontendRuntime {
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
         this._resumeRxAfterRadioReturn(state);
       });
+      // A refusal may arrive after the radio is already back; look again then.
+      // Deferred: the manager still latches the refusal after it notifies.
+      stopRxResume = audioManager.onChange(
+        () => queueMicrotask(() => this._resumeRxAfterRadioReturn(radio.current)),
+      );
       transport.connect('/api/v1/ws');
       systemController.connect();
       transport.sendRaw({ type: 'subscribe', streams: ['events'] });
@@ -571,6 +578,8 @@ class FrontendRuntime {
       return;
     }
     if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
+    // A disconnect in progress still delivers state; it must not restart audio.
+    if (!systemController.clientConnected) return;
     this._startRxAudio();
   }
 

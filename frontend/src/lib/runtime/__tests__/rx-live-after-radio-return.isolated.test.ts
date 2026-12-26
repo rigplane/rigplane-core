@@ -131,13 +131,17 @@ async function openPending(): Promise<void> {
   await settle();
 }
 
-function refuse(socket: MockWebSocket): void {
+function refuse(socket: MockWebSocket, reason = 'other'): void {
   socket.simulateMessage(JSON.stringify({
     type: 'error',
     message: 'audio_start: RX audio failed to start: Radio not connected',
-    reason: 'radio_not_connected',
+    reason,
   }));
 }
+
+/** Anything the page sent that could key the radio or open transmit audio. */
+const transmitFrames = () => instances.flatMap((socket) => socket.sent).filter(
+  (raw) => /"direction":"tx"|"name":"(ptt|transmit)/.test(raw));
 
 describe('LIVE receive audio across a radio power cycle', () => {
   let originalWebSocket: typeof WebSocket;
@@ -181,6 +185,15 @@ describe('LIVE receive audio across a radio power cycle', () => {
     await openPending();
   }
 
+  async function radioReturns(updates = 1): Promise<void> {
+    for (let i = 0; i < updates; i += 1) {
+      sendState(control(), true);
+      await settle();
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    await openPending();
+  }
+
   it('asks again when the radio is back on a control socket that stayed open', async () => {
     const runtime = await listening();
     await attemptStarts();
@@ -188,13 +201,37 @@ describe('LIVE receive audio across a radio power cycle', () => {
     await settle();
     const asked = rxStarts();
 
-    // The port opens; the same socket carries the good news.
-    sendState(control(), true);
-    control().simulateMessage(JSON.stringify({
-      type: 'event', name: 'connection_status', data: { state: 'connected' },
-    }));
-    await vi.advanceTimersByTimeAsync(10_000);
+    await radioReturns(3);
+
+    expect(rxStarts()).toBe(asked + 1);
+    expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('asks again when the refusal arrives after the radio is already back', async () => {
+    const runtime = await listening();
+    await attemptStarts();
+    const asked = rxStarts();
+    await radioReturns();
+    refuse(audio());
+    await settle();
     await openPending();
+
+    expect(rxStarts()).toBe(asked + 1);
+    expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('asks again when the refused start came from the audio socket reconnecting', async () => {
+    const runtime = await listening();
+    sendState(control(), false);
+    await settle();
+    audio().simulateClose(1006, '');
+    await vi.advanceTimersByTimeAsync(3_000);
+    await openPending();
+    refuse(audio());
+    await settle();
+    const asked = rxStarts();
+
+    await radioReturns();
 
     expect(rxStarts()).toBe(asked + 1);
     expect(runtime.rxEnabled).toBe(true);
@@ -211,5 +248,59 @@ describe('LIVE receive audio across a radio power cycle', () => {
 
     expect(rxStarts()).toBe(2);
     expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('a LIVE press after a refusal asks again', async () => {
+    const runtime = await listening();
+    const { makeRxAudioHandlers } = await import('../commands/panel-commands');
+    refuse(audio(), 'format');
+    await settle();
+    const asked = rxStarts();
+
+    makeRxAudioHandlers().onMonitorModeChange('live');
+    await settle();
+    await openPending();
+
+    expect(rxStarts()).toBe(asked + 1);
+    expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('does not re-ask on its own after a refusal while the radio is there', async () => {
+    const runtime = await listening();
+    refuse(audio(), 'format');
+    await settle();
+    const asked = rxStarts();
+
+    await radioReturns(5);
+
+    expect(rxStarts()).toBe(asked);
+    expect(runtime.rxEnabled).toBe(false);
+  });
+
+  it('asks nothing when the user left LIVE while the radio was away', async () => {
+    const runtime = await listening();
+    const { makeRxAudioHandlers } = await import('../commands/panel-commands');
+    await attemptStarts();
+    refuse(audio());
+    await settle();
+    makeRxAudioHandlers().onMonitorModeChange('radio');
+    await settle();
+    const asked = rxStarts();
+
+    await radioReturns(3);
+
+    expect(rxStarts()).toBe(asked);
+    expect(runtime.rxEnabled).toBe(false);
+  });
+
+  it('sends nothing for transmit across the outage and the return (MOR-6111)', async () => {
+    await listening();
+    await attemptStarts();
+    refuse(audio());
+    await settle();
+
+    await radioReturns(3);
+
+    expect(transmitFrames()).toEqual([]);
   });
 });
