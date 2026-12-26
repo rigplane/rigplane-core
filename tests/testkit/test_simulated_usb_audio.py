@@ -36,9 +36,7 @@ def _backend() -> SimulatedRadioUsbAudioBackend:
 
 
 async def _frames_until(stream_frames: list[bytes], count: int) -> None:
-    await asyncio.wait_for(
-        _wait_for_frames(stream_frames, count), timeout=5.0
-    )
+    await asyncio.wait_for(_wait_for_frames(stream_frames, count), timeout=5.0)
 
 
 async def _wait_for_frames(frames: list[bytes], count: int) -> None:

@@ -148,7 +148,7 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
       await expect.poll(async () => (await audioStarts(page)).filter((d) => d === 'rx').length)
         .toBeGreaterThanOrEqual(1);
-      await expect.poll(audioBinaryFrames, { timeout: 30_000 }).toBeGreaterThan(0);
+      await expect.poll(() => audioBinaryFrames(page), { timeout: 30_000 }).toBeGreaterThan(0);
       expect(await audioStartRefusals(page)).toEqual([]);
 
       // Vanish the whole USB for several seconds: CAT port and sound device.
@@ -176,7 +176,7 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       // (b) Audio frames arrive again on their own.
       await expect.poll(radioReady, { timeout: 60_000 }).toBe(true);
       await expect
-        .poll(audioBinaryFrames, { timeout: 60_000 })
+        .poll(() => audioBinaryFrames(page), { timeout: 60_000 })
         .toBeGreaterThan(framesBeforeReturn);
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
     } finally {

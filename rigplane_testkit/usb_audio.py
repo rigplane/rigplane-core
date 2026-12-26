@@ -108,7 +108,8 @@ class _PcmToneGenerator:
         values: list[int] = []
         for index in range(samples):
             sample = round(
-                _TONE_AMPLITUDE * math.sin(2.0 * math.pi * _TONE_HZ * index / sample_rate)
+                _TONE_AMPLITUDE
+                * math.sin(2.0 * math.pi * _TONE_HZ * index / sample_rate)
             )
             values.extend([sample] * channels)
         return struct.pack(f"<{len(values)}h", *values)
