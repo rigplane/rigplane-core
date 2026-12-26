@@ -57,6 +57,7 @@ __all__ = [
     "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "VfoReadback",
     "VfoReadbackByTransport",
+    "VfoPutbackSettleByTransport",
     "PreampBandGroup",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
@@ -572,6 +573,33 @@ VfoReadback: TypeAlias = Literal["absolute", "selected_unselected", "none"]
 
 
 @dataclass(frozen=True)
+class VfoPutbackSettleByTransport:
+    """``[vfo].putback_settle_seconds_by_transport`` per control transport (MOR-6728).
+
+    How long the radio needs after leaving a frequency before a write that
+    returns to it is applied instead of dropped: before writing a value this
+    VFO held and moved away from less than this long ago, the write path
+    waits until the time has passed. A field left ``None`` means the link
+    applies a put-back write at once (no waiting); ``remote``/``unknown``
+    always mean that, so profiles without the table behave exactly as
+    before.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: float | None = None
+    lan: float | None = None
+
+    def for_transport(self, transport: RadioTransport) -> float | None:
+        """The settle time for *transport* (``None`` = no waiting)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
+@dataclass(frozen=True)
 class VfoReadbackByTransport:
     """``[vfo].readback_by_transport`` per control transport (MOR-5463).
 
@@ -757,6 +785,12 @@ class RadioProfile:
     # the base readback on every transport.
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport, kw_only=True
+    )
+    # MOR-6728: ``[vfo].putback_settle_seconds_by_transport`` — per-transport
+    # put-back settle times; all-``None`` (every profile without the table)
+    # waits nowhere.
+    vfo_putback_settle_by_transport: VfoPutbackSettleByTransport = field(
+        default_factory=VfoPutbackSettleByTransport, kw_only=True
     )
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
@@ -1240,6 +1274,17 @@ class RadioProfile:
         """
         override = self.vfo_readback_by_transport.for_transport(transport)
         return override if override is not None else self.vfo_readback
+
+    def vfo_putback_settle_for_transport(
+        self, transport: RadioTransport
+    ) -> float | None:
+        """Put-back settle time for the link in use (MOR-6728).
+
+        ``None`` — no table entry, or the ``remote``/``unknown`` transports
+        — means this link applies a put-back write at once: the write path
+        waits nowhere, exactly as before.
+        """
+        return self.vfo_putback_settle_by_transport.for_transport(transport)
 
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0

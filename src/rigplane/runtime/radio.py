@@ -242,6 +242,7 @@ from rigplane.core.tx_safety import (
     TxSafetySnapshot,
     TxSource,
 )
+from rigplane.runtime.frequency_readback import FrequencyPutbackGuard
 from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.command_map import CommandMap
@@ -615,6 +616,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # generation selected and the radio acknowledged (None: unknown).
         self._absolute_vfo_slot: str | None = None
         self._absolute_frequency_lock = asyncio.Lock()
+        # MOR-6728: the shared put-back guard for every CI-V frequency
+        # write path (absolute slot, plain 0x05, relative 0x25). Fresh per
+        # radio object; cleared with the selection on a new CI-V
+        # generation (see ``_forget_selection``).
+        self._freq_putback_guard = FrequencyPutbackGuard()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         # MOR-5861: recognises a panel change that ends our memory claim.

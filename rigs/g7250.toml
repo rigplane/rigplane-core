@@ -430,6 +430,16 @@ scheme = "ab"
 # profile declares the table, so every other radio keeps its base
 # [vfo].readback on every transport.
 readback_by_transport = { lan = "absolute", serial = "selected_unselected" }
+# MOR-6728 (bench 2026-12-26, G7250 LAN vs USB witness): a frequency write
+# that puts back the value the VFO held before the previous write, sent
+# shortly after it, is acknowledged (FB) and reported by reads at once but
+# NOT applied — the radio stays on the first value. Pause after the first
+# RPRT 0 vs second-write-applied (10 runs each): 0/50/100/150/200/300 ms all
+# lost 10/10, 500 ms lost 1/10, 1000 ms lost 0/10, and ten one-way steps at
+# 50/200/600/1000 ms all landed on the last value. 1.2 s keeps a put-back
+# past the worst measured window with margin; over USB serial it was not
+# measured, so serial declares nothing and waits nowhere.
+putback_settle_seconds_by_transport = { lan = 1.2 }
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-3 / page 3:
 # selected-VFO ATT read 11 A, write only A=00 OFF or 20 ON; any other

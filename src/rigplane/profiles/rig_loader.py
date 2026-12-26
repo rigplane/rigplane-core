@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import tempfile
 import tomllib
 import warnings
@@ -103,6 +104,7 @@ from rigplane.profiles import (
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
+    VfoPutbackSettleByTransport,
     VfoReadback,
     VfoReadbackByTransport,
     selector_one_is_sub,
@@ -938,6 +940,11 @@ class RigConfig:
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport
     )
+    # MOR-6728: ``[vfo].putback_settle_seconds_by_transport``; see
+    # ``VfoPutbackSettleByTransport``.
+    vfo_putback_settle_by_transport: VfoPutbackSettleByTransport = field(
+        default_factory=VfoPutbackSettleByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1192,6 +1199,7 @@ class RigConfig:
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
             vfo_readback_by_transport=self.vfo_readback_by_transport,
+            vfo_putback_settle_by_transport=self.vfo_putback_settle_by_transport,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -3194,6 +3202,57 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+def _parse_vfo_putback_settle_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> VfoPutbackSettleByTransport:
+    """Parse ``[vfo].putback_settle_seconds_by_transport`` (MOR-6728).
+
+    An inline table keyed by control transport (``serial``, ``lan``) with
+    positive finite second values; a transport left out — and the whole
+    table when absent — means that link waits nowhere. A closed key set
+    (the same two transports ``readback_by_transport`` accepts): an
+    unknown key, a non-numeric value, or a non-positive one is a load
+    error, exactly as for the sibling table. A ``lan`` entry needs
+    ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].putback_settle_seconds_by_transport"
+    raw: Any = vfo.get("putback_settle_seconds_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].putback_settle_seconds_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, float | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0.0
+        ):
+            raise RigLoadError(
+                f"{key} must be a positive finite number of seconds, "
+                f"got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = float(value)
+    return VfoPutbackSettleByTransport(
+        serial=values["serial"], lan=values["lan"]
+    )
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3917,6 +3976,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
     vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
+    vfo_putback_settle_by_transport = _parse_vfo_putback_settle_by_transport(
         filename, vfo, has_lan=bool(radio["has_lan"])
     )
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
@@ -5044,6 +5106,7 @@ def load_rig(path: Path) -> RigConfig:
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         vfo_readback_by_transport=vfo_readback_by_transport,
+        vfo_putback_settle_by_transport=vfo_putback_settle_by_transport,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,

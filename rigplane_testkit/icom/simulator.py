@@ -617,7 +617,19 @@ class MockIcomRadio(AudioPortMixin):
             exactly as an applied write would be — FB, or the request
             echo when ``write_confirmation="echo"`` — while running no
             handler, so no state changes (default empty: everything
-            dispatches as today). Recorded Xiegu G7250 "wfview" mode
+            dispatches as today).
+        freq_apply_delay_s: delayed frequency application (MOR-6728,
+            default None = today's immediate apply). Bench 2026-12-26
+            (G7250 over LAN): a frequency write is acknowledged and
+            reported by reads at once but applied to the radio's real
+            frequency after a delay, and a write equal to the current real
+            frequency changes nothing — so a quick put-back is dropped
+            while the pending first write still applies. With the knob on,
+            each 0x05/0x25 SET updates the reported frequency at once and
+            ACKs, but moves the applied one (``applied_frequency``) only
+            after the delay; a SET equal to the applied frequency schedules
+            nothing, so an earlier pending apply still lands. Reads keep
+            answering the last written value, exactly like the bench. Recorded Xiegu G7250 "wfview" mode
             (MOR-4436): ``05 <freq>`` is confirmed but NOT applied, while
             ``25 00 <freq>`` is applied (the native 0x25 SET already
             updates the frequency). Same ``(cmd, sub|None)`` matching as
@@ -709,6 +721,7 @@ class MockIcomRadio(AudioPortMixin):
         open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
         ignored_civ_commands: Iterable[tuple[int, int | None]] | None = None,
+        freq_apply_delay_s: float | None = None,
         span_preset_semantics: Literal["half_width", "full_width"] | None = None,
         scope_span_value_bytes: int = 5,
     ) -> None:
@@ -756,7 +769,24 @@ class MockIcomRadio(AudioPortMixin):
         # builder in rigplane_testkit/sim/serve.py sets it, MOR-3907).
         self.model_id: bytes = b"\x98"
         self.identity_source: str = "recorded"
+        if freq_apply_delay_s is not None and (
+            isinstance(freq_apply_delay_s, bool)
+            or not isinstance(freq_apply_delay_s, (int, float))
+            or not 0.0 <= float(freq_apply_delay_s) < float("inf")
+        ):
+            raise ValueError(
+                "freq_apply_delay_s must be None or a finite non-negative "
+                f"number of seconds, got {freq_apply_delay_s!r}"
+            )
+        self.freq_apply_delay_s: float | None = (
+            None if freq_apply_delay_s is None else float(freq_apply_delay_s)
+        )
         self._frequency: int = 14_074_000
+        # The applied ("real") registers behind the reported ones (MOR-6728):
+        # with ``freq_apply_delay_s`` on, a SET reports at once and moves
+        # these only after the delay. Off: kept equal to the reported ones.
+        self._applied_frequency: int = self._frequency
+        self._freq_apply_handles: set[asyncio.TimerHandle] = set()
         self._mode: int = 0x01  # USB
         self._filter: int = 1
         # Split state (0x0F). A simulator choice; the reply shape is the
@@ -786,6 +816,7 @@ class MockIcomRadio(AudioPortMixin):
         # a recorded factory state.
         self._data_mode: int = 0  # selected receiver DATA-mode flag: 0=OFF
         self._unselected_frequency: int = 7_074_000  # Hz
+        self._applied_unselected_frequency: int = self._unselected_frequency
         self._unselected_mode: int = 0x01  # USB
         self._unselected_data_mode: int = 0  # 0=OFF
         self._unselected_filter: int = 1  # FIL1
@@ -1725,8 +1756,69 @@ class MockIcomRadio(AudioPortMixin):
     # ------------------------------------------------------------------
 
     def set_frequency(self, hz: int) -> None:
-        """Set the radio's current frequency (Hz)."""
+        """Set the radio's current frequency (Hz).
+
+        Ground-truth reset: moves the reported and the applied
+        (MOR-6728) registers together and drops pending delayed applies.
+        """
+        for pending in self._freq_apply_handles:
+            pending.cancel()
+        self._freq_apply_handles.clear()
         self._frequency = hz
+        self._applied_frequency = hz
+
+    @property
+    def applied_frequency(self) -> int:
+        """The selected register's real frequency (MOR-6728).
+
+        What the radio is actually on; reads answer the reported
+        register instead, which is why the bench read-back lied while the
+        put-back was dropped.
+        """
+        return self._applied_frequency
+
+    @property
+    def applied_unselected_frequency(self) -> int:
+        """The unselected register's real frequency (MOR-6728)."""
+        return self._applied_unselected_frequency
+
+    def _set_applied_freq(self, hz: int, selected: bool) -> None:
+        """Land one delayed frequency apply on the real register."""
+        if selected:
+            self._applied_frequency = hz
+        else:
+            self._applied_unselected_frequency = hz
+
+    def _store_freq_write(self, hz: int, *, selected: bool) -> None:
+        """Report a frequency SET at once; apply it to the real one later.
+
+        MOR-6728, only when ``freq_apply_delay_s`` is on: the reported
+        register (what the 0x03/0x25 reads answer) moves at once and the
+        write ACKs, while the applied register moves after the delay. A
+        write equal to the applied frequency schedules nothing, so an
+        earlier pending apply still lands — the bench put-back shape.
+        Off: today's immediate apply, exactly as before.
+        """
+        if selected:
+            self._frequency = hz
+            applied = self._applied_frequency
+        else:
+            self._unselected_frequency = hz
+            applied = self._applied_unselected_frequency
+        delay = self.freq_apply_delay_s
+        if delay is None:
+            self._set_applied_freq(hz, selected)
+        elif hz != applied:
+            loop = asyncio.get_running_loop()
+            handle: asyncio.TimerHandle | None = None
+
+            def _fire() -> None:
+                if handle is not None:
+                    self._freq_apply_handles.discard(handle)
+                self._set_applied_freq(hz, selected)
+
+            handle = loop.call_later(delay, _fire)
+            self._freq_apply_handles.add(handle)
 
     def set_mode(self, mode: int) -> None:
         """Set mode byte (e.g. 0x01=USB, 0x00=LSB)."""
@@ -2891,6 +2983,10 @@ class MockIcomRadio(AudioPortMixin):
             self._unselected_frequency,
             self._frequency,
         )
+        self._applied_frequency, self._applied_unselected_frequency = (
+            self._applied_unselected_frequency,
+            self._applied_frequency,
+        )
         self._mode, self._unselected_mode = (
             self._unselected_mode,
             self._mode,
@@ -2928,7 +3024,7 @@ class MockIcomRadio(AudioPortMixin):
 
         if cmd == _CMD_FREQ_SET:  # 0x05 set
             if len(payload) == 5:
-                self._frequency = bcd_decode(payload)
+                self._store_freq_write(bcd_decode(payload), selected=True)
             return self._civ_ack(to, frm)
 
         # --- Mode ---
@@ -3045,10 +3141,10 @@ class MockIcomRadio(AudioPortMixin):
                 )
             if len(payload) == 6 and payload[0] in (0x00, 0x01):  # SET
                 freq = bcd_decode(payload[1:6])
-                if self._selector_is_selected(payload[0]):
-                    self._frequency = freq  # shared with 0x03/0x05
-                else:
-                    self._unselected_frequency = freq
+                # The selected register is shared with 0x03/0x05.
+                self._store_freq_write(
+                    freq, selected=self._selector_is_selected(payload[0])
+                )
                 return self._civ_ack(to, frm)
             return self._civ_nak(to, frm)
 
