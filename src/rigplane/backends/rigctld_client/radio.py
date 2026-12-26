@@ -1276,6 +1276,11 @@ class RigctldClientRadio:
         return self._transport.connected
 
     @property
+    def control_connected(self) -> bool:
+        """The link to rigctld is up; a silent radio shows in ``radio_ready``."""
+        return self._transport.connected
+
+    @property
     def serial_no_reply(self) -> bool:
         """Whether a safety-critical read went unanswered past the attempt limit.
 

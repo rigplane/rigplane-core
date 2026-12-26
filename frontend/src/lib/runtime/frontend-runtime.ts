@@ -97,6 +97,8 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
+  /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
+  private _rxRadioWasAway = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -152,7 +154,7 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          audioManager.startRx();
+          this._startRxAudio();
           return audioManager;
         },
         stop: () => {
@@ -413,6 +415,7 @@ class FrontendRuntime {
     let stopController = () => {};
 
     let stopScopePower: (() => void) | undefined;
+    let stopRxResume: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
@@ -420,6 +423,7 @@ class FrontendRuntime {
       cleanupInFlight = (async () => {
         stopController();
         stopScopePower?.();
+        stopRxResume?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -482,7 +486,13 @@ class FrontendRuntime {
       });
       stopScopePower = subscribeRadioState(state => {
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
+        this._resumeRxAfterRadioReturn(state);
       });
+      // A refusal may arrive after the radio is already back; look again then.
+      // Deferred: the manager still latches the refusal after it notifies.
+      stopRxResume = audioManager.onChange(
+        () => queueMicrotask(() => this._resumeRxAfterRadioReturn(radio.current)),
+      );
       transport.connect('/api/v1/ws');
       systemController.connect();
       transport.sendRaw({ type: 'subscribe', streams: ['events'] });
@@ -546,10 +556,40 @@ class FrontendRuntime {
     };
   }
 
+  private _startRxAudio(): void {
+    this._rxRadioWasAway = radio.current?.connection?.radioReady !== true;
+    audioManager.startRx();
+  }
+
+  /** LIVE is still wanted but not running: the station refused the start. */
+  private _rxStoppedUnderDemand(): boolean {
+    return this._rxAudioLease !== null && !audioManager.rxEnabled
+      && presentationResources.snapshot('rx-audio').activeHandle !== undefined;
+  }
+
+  /**
+   * MOR-6056: a start asked while the radio is away is refused, and the control
+   * socket may stay open through the outage (MOR-6111), so no reconnect asks
+   * again. Ask once when the radio state says the radio is ready again.
+   */
+  private _resumeRxAfterRadioReturn(state: ServerState | null): void {
+    if (state?.connection?.radioReady !== true) {
+      this._rxRadioWasAway = true;
+      return;
+    }
+    if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
+    // A disconnect in progress still delivers state; it must not restart audio.
+    if (!systemController.clientConnected) return;
+    this._startRxAudio();
+  }
+
   setRxLive(live: boolean): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
+      } else if (!this._ended && getAudioState().rxError && this._rxStoppedUnderDemand()) {
+        // A LIVE press after a refusal asks again.
+        this._startRxAudio();
       }
       return;
     }

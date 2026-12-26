@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.6.10] - 2026-12-25
 
+### Fixed
+
+- LIVE sound comes back by itself after a USB radio is switched off and on, and pressing LIVE after a failed start asks for the sound again. (MOR-6690)
+
+## [3.6.10rc1] - 2026-12-25
+
 ### Added
 
 - New radio Memory window: the radio's channels with search and recall by click, Store and Clear for radio channels, a way back to the VFO, an "In RigPlane" list kept in the browser with save, edit, rename and undo, and CSV export and import of that list. (MOR-6204)
