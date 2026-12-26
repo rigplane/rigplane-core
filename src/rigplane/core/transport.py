@@ -1356,6 +1356,18 @@ class IcomTransport:
         self._overflow_logged_at = now
         self._overflow_evicted = 0
 
+    def _handle_disconnect_packet(
+        self, data: bytes, length: int, seq: int, sender_id: int
+    ) -> bool:
+        """Log a DISCONNECT from the radio. Returns False: routing is unchanged."""
+        if len(data) == CONTROL_SIZE:
+            peer = self._udp_peer_addr
+            logger.warning(
+                "radio sent DISCONNECT (radio port %s)",
+                "unknown" if peer is None else peer[1],
+            )
+        return False
+
     # Dispatch table: ptype → handler returning True if consumed.
     # Falls through to ``_handle_data_packet`` when no entry matches or a
     # handler returns False (e.g. PING with non-canonical size).
@@ -1364,6 +1376,7 @@ class IcomTransport:
     ] = {
         0x01: _handle_retransmit_packet,
         PacketType.PING: _handle_ping_packet,
+        PacketType.DISCONNECT: _handle_disconnect_packet,
     }
 
     async def _ping_loop(self) -> None:
