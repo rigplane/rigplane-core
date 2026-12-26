@@ -66,6 +66,7 @@ on each state change while on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,9 @@ class FakeCatRadio(UsbPresenceListeners):
         self._held: dict[str, tuple[str, dict[str, str]]] = {}
 
         self._server: asyncio.Server | None = None
+        self._closing_server: asyncio.Server | None = None
+        self._bound_port: int | None = None
+        self._rebind_task: asyncio.Task[None] | None = None
         self._clients: set[asyncio.StreamWriter] = set()
         self._commands: list[str] = []
 
@@ -215,10 +219,16 @@ class FakeCatRadio(UsbPresenceListeners):
 
     @property
     def port(self) -> int:
-        """The bound TCP port (``start()`` must have run)."""
-        if self._server is None:
-            raise RuntimeError("FakeCatRadio is not started")
-        return self._server.sockets[0].getsockname()[1]
+        """The bound TCP port (``start()`` must have run).
+
+        While vanished the listener is closed, but the port it will listen
+        on again after ``usb_reappear`` is still this one.
+        """
+        if self._server is not None:
+            return self._server.sockets[0].getsockname()[1]
+        if self._bound_port is not None:
+            return self._bound_port
+        raise RuntimeError("FakeCatRadio is not started")
 
     @property
     def device_url(self) -> str:
@@ -262,18 +272,39 @@ class FakeCatRadio(UsbPresenceListeners):
         """Bind the TCP server on 127.0.0.1, ephemeral port."""
         if self._server is not None:
             return
-        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        if self._rebind_task is not None and not self._rebind_task.done():
+            await self._rebind_task
+            return
+        self._server = await asyncio.start_server(
+            self._handle_client, "127.0.0.1", self._bound_port or 0
+        )
+        self._bound_port = self._server.sockets[0].getsockname()[1]
+        if self._vanished:
+            server, self._server = self._server, None
+            server.close()
+            await server.wait_closed()
 
     async def stop(self) -> None:
-        """Close the server and every connected client."""
+        """Close the server and every connected client, awaiting the close."""
+        rebind, self._rebind_task = self._rebind_task, None
+        if rebind is not None and rebind is not asyncio.current_task():
+            rebind.cancel()
+            await asyncio.gather(rebind, return_exceptions=True)
         server, self._server = self._server, None
-        if server is None:
-            return
-        for writer in list(self._clients):
-            writer.close()
+        closing, self._closing_server = self._closing_server, None
+        self._bound_port = None
+        writers = list(self._clients)
         self._clients.clear()
-        server.close()
-        await server.wait_closed()
+        for writer in writers:
+            writer.close()
+        for writer in writers:
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        if closing is not None:
+            await closing.wait_closed()
 
     # ------------------------------------------------------------------
     # Scriptable faults
@@ -319,20 +350,57 @@ class FakeCatRadio(UsbPresenceListeners):
         return self._vanished
 
     def usb_vanish(self) -> None:
-        """Make the device disappear: live clients drop, new ones close at once."""
+        """Make the device disappear: live clients drop and the port closes.
+
+        The listener closes with the clients, so opening the CAT port
+        fails the way a missing port does (nothing accepts on the port)
+        until ``usb_reappear`` listens on the same port again.
+        """
         if self._vanished:
             return
         self._vanished = True
         for writer in list(self._clients):
             writer.close()
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+            self._closing_server = server
         self._notify_usb_presence(False)
 
     def usb_reappear(self) -> None:
-        """Make the device openable again."""
+        """Make the device openable again on the same port."""
         if not self._vanished:
             return
         self._vanished = False
         self._notify_usb_presence(True)
+        self._schedule_rebind()
+
+    def _schedule_rebind(self) -> None:
+        if self._server is not None or self._bound_port is None:
+            return
+        if self._rebind_task is not None and not self._rebind_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # a later start() binds the remembered port
+        self._rebind_task = loop.create_task(self._rebind())
+
+    async def _rebind(self) -> None:
+        closing, self._closing_server = self._closing_server, None
+        if closing is not None:
+            await closing.wait_closed()
+        while not self._vanished and self._server is None:
+            if self._bound_port is None:
+                return
+            try:
+                self._server = await asyncio.start_server(
+                    self._handle_client, "127.0.0.1", self._bound_port
+                )
+            except OSError:
+                await asyncio.sleep(0.05)  # the old listener is still closing
+            else:
+                return
 
     def auto_info_burst(self, verb: str) -> None:
         """Push the current info line for *verb* to every client, now.
@@ -372,6 +440,8 @@ class FakeCatRadio(UsbPresenceListeners):
     ) -> None:
         if self._vanished:
             writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
             return
         self._clients.add(writer)
         try:
@@ -389,6 +459,8 @@ class FakeCatRadio(UsbPresenceListeners):
         finally:
             self._clients.discard(writer)
             writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
     async def _on_line(self, body: str, writer: asyncio.StreamWriter) -> None:
         if time.monotonic() < self._silent_until:

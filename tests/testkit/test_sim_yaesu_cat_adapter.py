@@ -146,27 +146,36 @@ async def test_silence_consumes_lines_without_answering_or_applying() -> None:
         await endpoint.stop()
 
 
-async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear() -> None:
+async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -> None:
     fake = _fake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.port)
+        port = endpoint.port
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
         fake.usb_vanish()  # at=0: fires on the next loop tick
         # The live connection drops: EOF, never data, never a hang.
         assert await asyncio.wait_for(reader.read(), 5.0) == b""
         writer.close()
 
-        # While vanished, a new client is accepted then closed at once.
-        gone_reader, gone_writer = await asyncio.open_connection(
-            "127.0.0.1", endpoint.port
-        )
-        assert await asyncio.wait_for(gone_reader.read(), 5.0) == b""
-        gone_writer.close()
+        # While vanished nothing accepts on the port: a new open is refused
+        # by the kernel, the way a missing serial port fails to open.
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", port)
+        assert endpoint.port == port
 
         fake.usb_reappear(after=0.05)
         await _until(lambda: not fake._vanished)
-        reader2, writer2 = await asyncio.open_connection("127.0.0.1", endpoint.port)
+        reader2 = writer2 = None
+        deadline = time.monotonic() + 5.0
+        while reader2 is None:
+            try:
+                reader2, writer2 = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.01)
+        assert endpoint.port == port
         writer2.write(b"ID;")
         await writer2.drain()
         assert await asyncio.wait_for(reader2.readuntil(b";"), 5.0) == b"ID0840;"
