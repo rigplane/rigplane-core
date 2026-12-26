@@ -1652,19 +1652,22 @@ class TestPortAudioTxFillTargetAndDrift:
         difference must not be overwritten with silence (MOR-6741)."""
         stream, callbacks = self._make_stream()
         await stream.start()
-        pcm = np.full(self.FRAME_SAMPLES, 1000, dtype=np.int16).tobytes()
-        for _ in range(self.PRIMING_BLOCKS):
-            await stream.write(pcm)
-        outdata = bytearray(self.FRAME_BYTES)
-        for _ in range(10):  # drain to a fill well under the target
-            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+        try:
+            pcm = np.full(self.FRAME_SAMPLES, 1000, dtype=np.int16).tobytes()
+            for _ in range(self.PRIMING_BLOCKS):
+                await stream.write(pcm)
+            outdata = bytearray(self.FRAME_BYTES)
+            for _ in range(10):  # drain to a fill well under the target
+                callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
 
-        for _ in range(1500):
-            await stream.write(pcm)
-            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
-            assert bytes(outdata) == pcm
+            for _ in range(1500):
+                await stream.write(pcm)
+                callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+                assert bytes(outdata) == pcm
 
-        assert stream._drift_ratio < 1.0
+            assert stream._drift_ratio < 1.0
+        finally:
+            await stream.stop()
 
     @pytest.mark.asyncio()
     async def test_matched_clocks_hold_fill_target_with_bit_exact_copy(
