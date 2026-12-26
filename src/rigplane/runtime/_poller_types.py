@@ -24,6 +24,7 @@ from rigplane.runtime.controller_authority import ControllerAuthority, Controlle
 from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
 )
 
 __all__ = [
@@ -1207,6 +1208,12 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     settlement = await receipt.wait_settlement()
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
+    if (
+        settlement is not None
+        and settlement.result is ActuationResult.UNCERTAIN
+        and not settlement.superseded
+    ):
+        raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
 
 
 async def execute_command_queue_entry(

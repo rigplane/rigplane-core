@@ -402,7 +402,10 @@ async def test_ptt_pressed_while_radio_away_never_keys_on_return(
     try:
         _, holder = _attach(server, "holder")
         _radio_answers(server.command_state_store)
-        await _http_tx_command(server, "transmit_on")
+        # The ON outlives its attempt budget on the held lane, so the press is
+        # refused, not accepted (MOR-6617).
+        status, _ = await _tx_raw(server, "transmit_on")
+        assert status == 409
         await await_until(actuator.on_started.is_set, description="PTT reaches lane")
         server.command_state_store.begin_provider_generation()
         with pytest.raises(ControllerError):
