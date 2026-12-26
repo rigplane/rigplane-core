@@ -182,6 +182,7 @@ from .api_contract import (  # noqa: TID251
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    FrontPanelVfoChangeCapability,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
@@ -894,9 +895,26 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
 def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
     effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
     # Keep the existing presentation for absolute frequency-only links.
-    if effective == "absolute" and profile.vfo_readback == "none":
+    if effective == "unlabeled" or (
+        effective == "absolute" and profile.vfo_readback == "none"
+    ):
         return "none"
     return effective
+
+
+def _serialize_front_panel_vfo_change(
+    profile: "RadioProfile", radio: object
+) -> FrontPanelVfoChangeCapability:
+    """Publish the profile's VFO-change fact for the live link (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is present, and ``True``, only when
+    ``[vfo].front_panel_vfo_change_by_transport`` says ``"unreported"`` for
+    the control transport of the radio in use, never from the model name
+    or ``has_lan``. A link with no entry gets no key.
+    """
+    if not profile.front_panel_vfo_change_unreported(control_transport_of(radio)):
+        return {}
+    return {"frontPanelVfoChangeUnreported": True}
 
 
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
@@ -5079,6 +5097,7 @@ class WebServer:
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -6032,6 +6051,7 @@ class WebServer:
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}

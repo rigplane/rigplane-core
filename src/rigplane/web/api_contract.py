@@ -25,6 +25,19 @@ class UnappliedWritesCapability(TypedDict, total=False):
     unappliedWrites: dict[str, str]
 
 
+class FrontPanelVfoChangeCapability(TypedDict, total=False):
+    """Optional VFO-link fact in the capabilities body (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is ``True`` only when the profile
+    declares ``[vfo].front_panel_vfo_change_by_transport`` ``"unreported"``
+    for the live link's control transport: a VFO change made on the radio
+    does not reach Core over that link. Omitted when the profile claims
+    nothing for the link, which does not mean the radio reports it.
+    """
+
+    frontPanelVfoChangeUnreported: bool
+
+
 class PreampBandGroup(TypedDict):
     """A preamp domain for the half-open frequency range [minHz, maxHz)."""
 
@@ -700,6 +713,9 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "rttyTones",
             "preBandGroups",
             "memory",
+            # MOR-4565: present only when the profile declares that the live
+            # link does not report a VFO change made on the radio.
+            "frontPanelVfoChangeUnreported",
         ),
     },
     "/api/v1/managed-transmit": {

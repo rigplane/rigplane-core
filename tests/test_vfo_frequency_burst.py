@@ -1,4 +1,4 @@
-"""MOR-5751 frequency bursts through the native backends and shipped profiles."""
+"""MOR-5751 frequency bursts through the native backends."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ from rigplane.runtime._poller_types import (
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.web.radio_poller import RadioPoller
+
+from _g7250_absolute_profile import absolute_g7250
 
 _RIGS = Path(__file__).resolve().parents[1] / "rigs"
 _INITIAL_A = 14_000_000
@@ -61,7 +63,10 @@ class LaggingFrequency:
 def _civ_radio(
     rig: str, fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
 ) -> CoreRadio:
-    profile = load_rig(_RIGS / f"{rig}.toml").to_profile()
+    # The absolute tests exercise acknowledged and cached slot identity.
+    profile = (
+        absolute_g7250() if rig == "g7250" else load_rig(_RIGS / f"{rig}.toml").to_profile()
+    )
     radio = CoreRadio("127.0.0.1", profile=profile)
 
     async def exchange(frame: bytes, **_: object) -> CivFrame:

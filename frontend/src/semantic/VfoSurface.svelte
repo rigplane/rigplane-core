@@ -216,6 +216,18 @@
    *  for that readout. False keeps the readout with no selector. */
   abSelectionOnReadout?: boolean;
     relativeVfoReadback?: boolean;
+    /**
+     * MOR-4565 — a PLAIN boolean, not a capability lookup (the
+     * `hasDualReceiver` precedent: this surface stays capability-blind, so
+     * the caller that holds `runtime.caps` decides). `true` when the live
+     * link does not report a VFO change made on the radio's own front
+     * panel (the Xiegu G7250 over LAN): the readout can then be a VFO the
+     * radio has since left. The frequency readout and the VFO name carry
+     * one tooltip saying so, and the A/B resolver keys state it ahead of
+     * their own unknown-identity reason. A tooltip only: nothing here is
+     * disabled, withheld or blocked by it. Defaults to `false`.
+     */
+    frontPanelVfoChangeUnreported?: boolean;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -273,6 +285,7 @@
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
     relativeVfoReadback = false,
+    frontPanelVfoChangeUnreported = false,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -315,6 +328,17 @@
   let relativeSelectionPending = $state(false);
   const relativeSelectionHelp = 'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
   const ABSOLUTE_SELECT_IDS = ['A', 'B'] as const;
+  /**
+   * MOR-4565 — the ONE localized sentence for a link that does not report a
+   * VFO change made on the radio, or `undefined` on every other link. It is
+   * the `title` of the frequency readout and of the VFO name, and the A/B
+   * resolver keys state it ahead of `relativeSelectionHelp`: a link that
+   * cannot follow the panel makes "select this VFO" a claim about the radio
+   * the operator should check first.
+   */
+  let linkReason = $derived(
+    frontPanelVfoChangeUnreported ? t('core.vfo.link.vfoChangeUnreported') : undefined,
+  );
 
   /** MOR-1481: this instance's id prefix for disabled-reason
    *  `aria-describedby` targets (mirrors `TxAuxSurface`'s `reasonIdPrefix`). */
@@ -353,6 +377,21 @@
    *  key instead of reusing the resolver buttons' English-only literal. */
   function identityOnlyReasonText(): string | undefined {
     return relativeIdentityUnknown ? t('core.vfo.ops.identityUnknownReason') : undefined;
+  }
+
+  /**
+   * MOR-4565 — the Standard header's own reason (`VfoPanel` draws
+   * `headerReason ?? linkReason`). The resolver keys' order: a header that
+   * cannot be selected (an unknown slot) keeps its reason, while the
+   * identity-unknown reason gives way to the link's sentence, the more
+   * useful claim on a link that cannot follow the radio.
+   */
+  function panelHeaderReason(fixed: VfoViewModel | undefined): string | undefined {
+    if (fixed?.slot.kind === 'unknown') return selectReasonText(fixed);
+    if (fixed?.slot.kind === 'relative' && linkReason === undefined) {
+      return identityOnlyReasonText();
+    }
+    return undefined;
   }
 
   function localVfoOperationInput(): VfoOperationProjectionInput {
@@ -945,11 +984,13 @@
           class="vfo-role"
           class:vfo-role-unlit={vfo.slot.kind === 'unknown'}
           style:min-width="var(--vfo-role-width)"
+          title={linkReason}
         >{roleLabel(vfo)}</span>
         <span
           class="vfo-freq" class:display-unknown={displayHz === null && pendingHz === null}
           class:vfo-freq-unlit={!hasDigitReadout(vfo) && displayHz === null}
           {...(appearance === 'semantic' ? freq?.attributes ?? {} : {})}
+          title={linkReason}
           data-vfo-freq
           data-freq-tunable={!readoutDisabled(vfo)}
           data-display-state={vfo.display?.frequencyHz.state}
@@ -1068,14 +1109,16 @@
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="A"
-        title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO A"
+        title={absoluteReason ?? linkReason
+          ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="B"
-        title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO B"
+        title={absoluteReason ?? linkReason
+          ?? (knownPairSelectors ? undefined : relativeSelectionHelp)} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('B')}
@@ -1148,7 +1191,8 @@
       <div class="standard-vfo-selectors" aria-label="Select VFO">
         {#each ABSOLUTE_SELECT_IDS as id (id)}
           <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
-            title={absoluteReason ?? (knownPairSelectors ? undefined : relativeSelectionHelp)}
+            title={absoluteReason ?? linkReason
+              ?? (knownPairSelectors ? undefined : relativeSelectionHelp)}
             describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
             data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
             onclick={() => selectAbsoluteSlot(id)}
@@ -1273,9 +1317,8 @@
           }}
           onSelectHeader={fixed?.slot.kind === 'slotted' && isSelectable(fixed) && !disabled
             ? () => selectVfo(fixed) : undefined}
-          headerReason={fixed?.slot.kind === 'unknown'
-            ? selectReasonText(fixed)
-            : fixed?.slot.kind === 'relative' ? identityOnlyReasonText() : undefined}
+          headerReason={panelHeaderReason(fixed)}
+          linkReason={linkReason}
         />
       </div>
     </section>

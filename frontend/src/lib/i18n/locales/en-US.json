@@ -716,6 +716,7 @@
   "core.vfo.split.unknownReason": "The radio has not confirmed the split state yet.",
   "core.vfo.dualWatch.unknownReason": "The radio has not confirmed the dual watch state yet.",
   "core.vfo.ops.identityUnknownReason": "The radio has not confirmed which VFO is A and which is B yet — press Select VFO A or Select VFO B first.",
+  "core.vfo.link.vfoChangeUnreported": "The network link does not report a VFO change made on the radio. Check the VFO on the radio before you transmit.",
   "core.band.tx.reason.outOfBand": "your transmit frequency is outside the ranges listed for this radio model — the radio decides whether it transmits",
   "core.band.tx.reason.targetUnknown": "the radio has not confirmed the frequency it would transmit on",
   "core.band.tx.reason.rangesNotConfigured": "no transmit ranges are listed for this radio model, so there is nothing to compare the frequency with — the radio decides whether it transmits",

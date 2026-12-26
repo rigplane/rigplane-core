@@ -716,6 +716,7 @@
   "core.vfo.split.unknownReason": "Радио ещё не подтвердило состояние split.",
   "core.vfo.dualWatch.unknownReason": "Радио ещё не подтвердило состояние dual watch.",
   "core.vfo.ops.identityUnknownReason": "Радио ещё не подтвердило, какой VFO — A, а какой — B. Сначала нажмите Select VFO A или Select VFO B.",
+  "core.vfo.link.vfoChangeUnreported": "Сетевое подключение не сообщает о смене VFO, сделанной на самом радио. Перед передачей проверьте VFO на радио.",
   "core.band.tx.reason.outOfBand": "ваша частота передачи вне диапазонов, перечисленных для этой модели радио — передавать или нет, решает само радио",
   "core.band.tx.reason.targetUnknown": "радио не подтвердило частоту, на которой оно будет передавать",
   "core.band.tx.reason.rangesNotConfigured": "для этой модели радио не перечислены диапазоны передачи, поэтому сравнивать частоту не с чем — передавать или нет, решает само радио",

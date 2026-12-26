@@ -77,6 +77,7 @@ from rigplane.commands.command_spec import (
 )
 from rigplane.profiles import (
     SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_FRONT_PANEL_VFO_CHANGE,
     VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
     ControlDomainSpec,
@@ -88,6 +89,8 @@ from rigplane.profiles import (
     FilterWidthRule,
     FilterWidthSegment,
     FreqRangeInfo,
+    FrontPanelVfoChange,
+    FrontPanelVfoChangeByTransport,
     IqLanSpec,
     KeyboardBinding,
     KeyboardConfig,
@@ -170,7 +173,7 @@ VALID_KEYBOARD_MODIFIERS = {"SHIFT", "CTRL", "ALT", "META"}
 VALID_AUDIO_SAMPLE_RATES_HZ = {8000, 12000, 16000, 24000, 48000}
 VALID_BROWSER_RX_TRANSPORTS = {"auto", "pcm", "opus"}
 VALID_RX_AUDIO_CHANNELS = {"mix", "left", "right"}
-VALID_VFO_READBACK = {"absolute", "selected_unselected", "none"}
+VALID_VFO_READBACK = {"absolute", "unlabeled", "selected_unselected", "none"}
 VALID_SPLIT_TX_TARGETS = {"none", "main_unselected", "sub_receiver"}
 # How a transceiver-wide reply (no receiver of its own) names the
 # transmitting receiver. ``main_unless_split``: MAIN, or SUB while a FRESH
@@ -939,6 +942,12 @@ class RigConfig:
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport
     )
+    # MOR-4565: ``[vfo].front_panel_vfo_change_by_transport``; see
+    # ``FrontPanelVfoChangeByTransport``. Keyword-only: added after callers
+    # that build a ``RigConfig`` positionally up to here.
+    front_panel_vfo_change_by_transport: FrontPanelVfoChangeByTransport = field(
+        default_factory=FrontPanelVfoChangeByTransport, kw_only=True
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1194,6 +1203,9 @@ class RigConfig:
             vfo_readback=self.vfo_readback,
             vfo_front_panel_exchange=self.vfo_front_panel_exchange,
             vfo_readback_by_transport=self.vfo_readback_by_transport,
+            front_panel_vfo_change_by_transport=(
+                self.front_panel_vfo_change_by_transport
+            ),
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -3196,6 +3208,48 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+def _parse_front_panel_vfo_change_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> FrontPanelVfoChangeByTransport:
+    """Parse ``[vfo].front_panel_vfo_change_by_transport`` (MOR-4565).
+
+    The same shape and rules as ``[vfo].readback_by_transport``: an inline
+    table keyed by control transport (``serial``, ``lan``); a transport
+    left out, and the whole table when absent, claims nothing. A closed key
+    and value set (``VALID_FRONT_PANEL_VFO_CHANGE``): an unknown key or
+    value is a load error. A ``lan`` entry needs ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].front_panel_vfo_change_by_transport"
+    raw: Any = vfo.get("front_panel_vfo_change_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].front_panel_vfo_change_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, FrontPanelVfoChange | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_FRONT_PANEL_VFO_CHANGE:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_FRONT_PANEL_VFO_CHANGE)}, "
+                f"got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = cast(FrontPanelVfoChange, value)
+    return FrontPanelVfoChangeByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3919,6 +3973,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
     vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
+    front_panel_vfo_change_by_transport = _parse_front_panel_vfo_change_by_transport(
         filename, vfo, has_lan=bool(radio["has_lan"])
     )
     front_panel_exchange = vfo.get("front_panel_exchange")
@@ -5049,6 +5106,7 @@ def load_rig(path: Path) -> RigConfig:
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         vfo_readback_by_transport=vfo_readback_by_transport,
+        front_panel_vfo_change_by_transport=front_panel_vfo_change_by_transport,
         vfo_front_panel_exchange=front_panel_exchange,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,

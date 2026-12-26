@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from _g7250_absolute_profile import absolute_g7250
 from rigplane.backends.ic705.serial import XieguSerialRadio
 from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.acquisition_scheduler import (
@@ -93,7 +94,13 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
     radio = (
         XieguSerialRadio(device="/dev/null", model=model)
         if scenario == "usb"
-        else IcomRadio("127.0.0.1", model=model)
+        else IcomRadio(
+            "127.0.0.1",
+            model=model,
+            # MOR-4565: no shipped G7250 link is absolute any more; the
+            # synthetic profile of MOR-5291 keeps the "absolute" scenario.
+            profile=absolute_g7250() if scenario == "absolute" else None,
+        )
     )
     if scenario == "usb":
         assert control_transport_of(radio) is RadioTransport.SERIAL

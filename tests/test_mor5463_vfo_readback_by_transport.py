@@ -4,12 +4,17 @@ Bench sweep MOR-5458 (2026-12-07, G7250 firmware V1.0.1): over LAN
 25 00/01 address VFO A/B ("absolute", MOR-5291); over USB serial they
 address the selected/unselected VFO. With the MOR-5291 code a USB user who
 selected VFO B got the next tune written as 25 01 — the UNSELECTED VFO on
-serial — retuning VFO A and failing the 03 readback. The profile now
-declares ``[vfo].readback_by_transport = { lan = "absolute",
-serial = "selected_unselected" }`` and the ONE shared mechanism
+serial — retuning VFO A and failing the 03 readback. The profile declares
+``[vfo].readback_by_transport`` and the ONE shared mechanism
 (``callable_support._vfo_readback_for_transport`` /
 ``RadioProfile.vfo_readback_for_transport``) resolves it from the live
 backend's transport — never from the model name or ``has_lan``.
+
+MOR-4565 (bench G7250, firmware 2.0.1, 2026-12-25): over LAN ``25 00``
+follows the VFO selected when the session connected, not VFO A, so the LAN
+entry is ``"unlabeled"``: the table is now
+``{ lan = "unlabeled", serial = "selected_unselected" }`` and the LAN link
+polls only the selected readout.
 """
 
 from __future__ import annotations
@@ -36,12 +41,14 @@ from rigplane.runtime.callable_support import (
     _vfo_readback_for_transport,
 )
 
+from _g7250_absolute_profile import absolute_g7250
 from test_g7250_local_api import _station
 
 RIGS_DIR = Path(__file__).parents[1] / "rigs"
 _CIV_ADDR = 0xA0
 
 _ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+_ACTIVE_MODE = FieldPath.active("0", "freq_mode", "mode")
 _UNSELECTED_FREQ = FieldPath.unselected("0", "freq_mode", "freq_hz")
 _UNSELECTED_MODE = FieldPath.unselected("0", "freq_mode", "mode")
 _SLOT_A = FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz")
@@ -52,10 +59,10 @@ _SLOT_B = FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")
 
 
 class TestReadbackByTransportProfileData:
-    def test_g7250_declares_lan_absolute_serial_selected_unselected(self) -> None:
+    def test_g7250_declares_lan_unlabeled_serial_selected_unselected(self) -> None:
         profile = get_radio_profile("G7250")
         assert profile.vfo_readback == "none"
-        assert profile.vfo_readback_for_transport(RadioTransport.LAN) == "absolute"
+        assert profile.vfo_readback_for_transport(RadioTransport.LAN) == "unlabeled"
         assert (
             profile.vfo_readback_for_transport(RadioTransport.SERIAL)
             == "selected_unselected"
@@ -68,7 +75,7 @@ class TestReadbackByTransportProfileData:
         for model, rig in sorted(discover_rigs(RIGS_DIR).items()):
             by_transport = rig.vfo_readback_by_transport
             if model == "G7250":
-                assert by_transport.lan == "absolute"
+                assert by_transport.lan == "unlabeled"
                 assert by_transport.serial == "selected_unselected"
             else:
                 assert by_transport.serial is None, model
@@ -214,23 +221,16 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
     serial = acquisition_query_resolver_for_profile(
         profile, transport=RadioTransport.SERIAL
     )
-    # LAN: A/B slots are 25 00/01, the selected readout is plain 03, and no
-    # unselected read goes out.
-    for path, selector in ((_SLOT_A, 0), (_SLOT_B, 1)):
-        query = lan(path)
-        assert query is not None
-        assert (query.command, query.data) == (0x25, bytes([selector]))
-    assert lan(_ACTIVE) is not None and lan(_ACTIVE).command == 0x03
-    # LAN 26 01 answers the selected VFO (LIVE 2026-12-07), so 0x26 is no
-    # selected/unselected pair there: the selected mode is read with 04.
-    lan_mode = lan(FieldPath.active("0", "freq_mode", "mode"))
+    # LAN (MOR-4565: `unlabeled`): the selected readout is 03 / 04 and
+    # nothing else is read — no A/B slot, no unselected pair.
+    for path in (_SLOT_A, _SLOT_B, _UNSELECTED_FREQ, _UNSELECTED_MODE):
+        assert lan(path) is None, path
+    selected = lan(_ACTIVE)
+    assert selected is not None
+    assert (selected.command, selected.data) == (0x03, b"")
+    lan_mode = lan(_ACTIVE_MODE)
     assert lan_mode is not None
     assert (lan_mode.command, lan_mode.data) == (0x04, b"")
-    serial_mode = serial(FieldPath.active("0", "freq_mode", "mode"))
-    assert serial_mode is not None
-    assert (serial_mode.command, serial_mode.data) == (0x26, b"\x00")
-    assert lan(_UNSELECTED_FREQ) is None
-    assert lan(_UNSELECTED_MODE) is None
     # Serial: no slot reads; selected is 25 00, unselected is 25 01/26 01.
     assert serial(_SLOT_A) is None
     assert serial(_SLOT_B) is None
@@ -245,6 +245,23 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
     assert (unselected_mode.command, unselected_mode.data) == (0x26, b"\x01")
 
 
+def test_absolute_slot_queries_follow_the_profile_that_declares_them() -> None:
+    """MOR-4565: the absolute A/B read stays profile data on a synthetic link."""
+    profile = absolute_g7250()
+    for transport in (RadioTransport.LAN, RadioTransport.SERIAL, None):
+        resolve = acquisition_query_resolver_for_profile(profile, transport=transport)
+        for path, selector in ((_SLOT_A, 0), (_SLOT_B, 1)):
+            query = resolve(path)
+            assert query is not None, (transport, path)
+            assert (query.command, query.data) == (0x25, bytes([selector]))
+        # 03 is the selected readout there, and no unselected read goes out.
+        current = resolve(_ACTIVE)
+        assert current is not None
+        assert current.command == 0x03
+        assert resolve(_UNSELECTED_FREQ) is None
+        assert resolve(_UNSELECTED_MODE) is None
+
+
 def test_g7250_declares_only_the_vfo_leaves_its_link_can_read() -> None:
     """Each link polls (and the startup gate waits for) only its own leaves.
 
@@ -252,6 +269,10 @@ def test_g7250_declares_only_the_vfo_leaves_its_link_can_read() -> None:
     10 s optional-read deadline for A/B leaves no read could answer, and a
     LAN session for the unselected pair, and every poll cycle recorded the
     unresolvable reads as failed.
+
+    MOR-4565: no link of the radio reads VFO A/B, so the slot leaves are no
+    longer declared at all; the LAN link (`unlabeled`) drops the unselected pair
+    that the serial link reads.
     """
     profile = get_radio_profile("G7250")
     raw = profile.state_acquisition
@@ -261,13 +282,14 @@ def test_g7250_declares_only_the_vfo_leaves_its_link_can_read() -> None:
     unselected = {
         FieldPath.unselected("main", "freq_mode", name) for name in ("freq_hz", "mode")
     }
-    assert slots | unselected <= declared
+    assert not slots & declared
+    assert unselected <= declared
 
     lan = acquisition_profile_for_transport(profile, RadioTransport.LAN)
     serial = acquisition_profile_for_transport(profile, RadioTransport.SERIAL)
     assert lan is not None and serial is not None
     assert declared - set(lan.pollable_paths()) == unselected
-    assert declared - set(serial.pollable_paths()) == slots
+    assert declared - set(serial.pollable_paths()) == set()
     for transport in (RadioTransport.UNKNOWN, RadioTransport.REMOTE, None):
         assert acquisition_profile_for_transport(profile, transport) is raw
 
@@ -302,8 +324,16 @@ def _observations(radio, command: int, data: bytes):  # noqa: ANN001, ANN202
     return radio._civ_runtime._observations_from_frame(frame)
 
 
-def test_g7250_lan_25_answers_are_absolute_slots() -> None:
+def test_g7250_lan_selector_replies_do_not_publish_state() -> None:
     radio = IcomRadio(host="192.0.2.1", model="G7250")
+    for selector in (0, 1):
+        assert _observations(radio, 0x25, bytes([selector]) + bcd_encode(7_100_000)) == ()
+        assert _observations(radio, 0x26, bytes([selector, 1, 0, 2])) == ()
+
+
+def test_absolute_25_answers_are_slots_on_a_profile_that_declares_it() -> None:
+    """The absolute decode is profile data (MOR-4565: a synthetic link)."""
+    radio = IcomRadio(host="192.0.2.1", model="G7250", profile=absolute_g7250())
     (observed,) = _observations(radio, 0x25, b"\x00" + bcd_encode(7_100_000))
     assert (observed.path, observed.value) == (_SLOT_A, 7_100_000)
     (observed,) = _observations(radio, 0x25, b"\x01" + bcd_encode(14_200_000))
