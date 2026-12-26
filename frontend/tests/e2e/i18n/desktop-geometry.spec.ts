@@ -672,24 +672,45 @@ test.describe('MOR-2424 Standard v2.11.1 outer grid', () => {
     });
   }
 
-  // MOR-6727: the two-VFO header below 1600 px — the absolute (A/B known)
-  // pair keeps its two full cards, the unknown-identity pair renders one
-  // full card plus the compact second row. Both must keep every readout
-  // inside its own card at the 1280 and 1000 px decks.
-  for (const width of [1280, 1000] as const) {
-    for (const pair of ['absolute', 'unknown-identity'] as const) {
+  // MOR-6727: the two-VFO header at 1600 px and below — the absolute (A/B
+  // known) pair keeps its two full cards, the unknown-identity pair renders
+  // one full card plus the compact second row, or the card alone when the
+  // second record is empty. All must keep every readout inside its own card
+  // at the 1600, 1280 and 1000 px decks.
+  for (const width of [1600, 1280, 1000] as const) {
+    for (const pair of ['absolute', 'unknown-identity', 'unknown-identity-empty-second'] as const) {
       test(`Standard ${width} two-VFO header ${pair} pair keeps every readout inside its card`, async ({ page }, info) => {
         await boot(page, 'standard', width, true, 'studioline', false, undefined, {
           height: 1000, extraCapabilities: ALL_STRUCTURAL_ACTION_CAPS, absoluteVfoPair: pair === 'absolute',
+          patch: pair !== 'unknown-identity-empty-second' ? undefined : (state) => {
+            delete state.main.unselectedVfo;
+            for (const path of Object.keys(state.fieldStatus!)) {
+              if (path.startsWith('main.unselectedVfo')) delete state.fieldStatus![path];
+            }
+          },
         });
         const panel = page.getByTestId('vfo-instrument-panel');
         await expect(panel).toBeVisible();
         if (pair === 'absolute') {
           await expect(page.locator('[data-standard-vfo-slot]')).toHaveCount(2);
           await expect(page.locator('[data-compact-secondary]')).toHaveCount(0);
-        } else {
+        } else if (pair === 'unknown-identity') {
           await expect(page.locator('[data-standard-vfo-slot]')).toHaveCount(0);
           await expect(page.locator('[data-compact-secondary]')).toHaveCount(1);
+          // The compact readout is whole but never competes with the active one.
+          const size = (target: Locator) => target.evaluate(e => parseFloat(getComputedStyle(e).fontSize));
+          expect(await size(panel.locator('[data-compact-secondary] .vfo-freq')))
+            .toBeLessThan(await size(panel.locator('[data-vfo-active="true"] .vfo-freq')));
+          if (width === 1000) {
+            const active = (await panel.locator('[data-vfo-active="true"]').boundingBox())!;
+            const row = (await panel.locator('[data-compact-secondary]').boundingBox())!;
+            expect(row.y, 'the compact row takes its own line').toBeGreaterThanOrEqual(active.y + active.height);
+          }
+        } else {
+          // The pair layout with an empty second record: no column, no tile.
+          await expect(panel.locator('.standard-pair-bridge')).toHaveCount(1);
+          await expect(page.locator('[data-compact-secondary]')).toHaveCount(0);
+          await expect(panel.locator('[data-vfo-tile]')).toHaveCount(1);
         }
         const deck = await standardGeometry(page);
         const deckBoxes = deck.boxes as Record<string, DOMRect>;
@@ -741,7 +762,8 @@ test.describe('MOR-2424 Standard v2.11.1 outer grid', () => {
         });
         await info.attach(`two-vfo-header-${pair}-${width}`, { body: JSON.stringify(geometry), contentType: 'application/json' });
         expect.soft(geometry.overflow, 'the VFO pair does not overflow its row').toBe(false);
-        expect.soft(geometry.cardOverflow, 'both pair rows fit without clipped descendants').toEqual([[], []]);
+        expect.soft(geometry.cardOverflow, 'both pair rows fit without clipped descendants')
+          .toEqual(pair === 'unknown-identity-empty-second' ? [[]] : [[], []]);
         expect.soft(geometry.bridgeOverflow, 'every bridge item fits its assigned cell').toEqual([]);
         expect(await page.evaluate(() => (window as unknown as { geometryCommands: { type: string }[] })
           .geometryCommands.filter(c => c.type === 'cmd'))).toEqual([]);

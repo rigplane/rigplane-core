@@ -1740,26 +1740,30 @@
     border-color: var(--v2-accent-cyan, #00d4ff); color: var(--v2-accent-cyan, #00d4ff);
   }
   /* MOR-6727 — the unknown-identity pair's second record. One quiet row:
-     the name, the mode, the compact readout right-aligned. The readout
-     never paints outside its own row (`overflow: hidden` with an ellipsis
-     is the backstop, not the layout: the row's content is one short line
-     at every width the deck renders). Shared with every non-absolute
-     pair that has something to show; the absolute (A/B known) pair keeps
-     its two full cards. The compact column is a compact width — never the
-     half header the shared `.receiver-instrument` flex basis would give it;
-     with no second record the card and the bridge simply use that width. */
+     the name, the mode, the compact readout right-aligned. The readout is
+     always whole: the column is 300 px and grows with its row instead of
+     clipping it (never the half header the shared `.receiver-instrument`
+     flex basis would give it); with no second record the card and the
+     bridge simply use that width. Where the deck wraps (1050 px and below)
+     the row takes its own line under the active card, like the second card
+     of the absolute (A/B known) pair, with its readout beside the mode. */
   .standard-compact-secondary { justify-content: center; }
   [data-vfo-appearance='standard'] .standard-compact-secondary {
-    flex: 0 1 300px;
+    flex: 0 0 auto; min-width: 300px;
   }
   .vfo-compact-row {
-    display: flex; align-items: baseline; gap: 8px; min-width: 0;
+    display: flex; align-items: baseline; gap: 8px;
   }
   .standard-compact-secondary .vfo-role { flex: none; }
   .standard-compact-secondary .vfo-mode { flex: none; font-size: 12px; }
-  .standard-compact-secondary .vfo-freq {
-    margin: 0 0 0 auto; min-width: 0; max-width: 100%;
+  /* The attribute selector outranks the design languages' `.vfo-freq` size
+     (34 px), which would make this readout as large as the active one. */
+  [data-vfo-appearance='standard'] .standard-compact-secondary .vfo-freq {
+    flex: none; margin: 0 0 0 auto;
     font-size: 18px; line-height: 1.2; text-align: right; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis;
+  }
+  @media (max-width: 1050px) {
+    [data-vfo-appearance='standard'] .standard-compact-secondary { flex-basis: 100%; }
+    [data-vfo-appearance='standard'] .standard-compact-secondary .vfo-freq { margin-left: 0; }
   }
 </style>
