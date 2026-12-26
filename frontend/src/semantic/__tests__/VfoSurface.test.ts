@@ -3305,3 +3305,172 @@ describe('MOR-2688 S4c — the Standard chips read through the entry points', ()
     expect(mainRfg.getAttribute('data-lit')).toBe('true');
   });
 });
+
+// ── MOR-4565 — a link that does not report a VFO change made on the radio ──
+//
+// The Xiegu G7250 over LAN answers the VFO that was selected when the
+// session connected, and a later A/B press on the panel reaches no LAN read
+// (bench 2026-12-25). The fact arrives as a PLAIN boolean from the caller
+// (`frontPanelVfoChangeUnreported`, the `hasDualReceiver` precedent: this
+// surface is capability-blind), and this surface does exactly one thing
+// with it: a `title` on the frequency readout and on the VFO name, stated
+// ahead of the resolver keys' own unknown-identity reason (MOR-6630's path).
+// No badge, no text in the window, and nothing disabled.
+describe('MOR-4565 — a link that does not report a VFO change made on the radio', () => {
+  const LINK_KEY = 'core.vfo.link.vfoChangeUnreported';
+  const LINK = 'The network link does not report a VFO change made on the radio. '
+    + 'Check the VFO on the radio before you transmit.';
+  const UNKNOWN_IDENTITY =
+    'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
+
+  /** One receiver, two VFOs, no A/B identity: the shape the LAN link serves. */
+  function unknownIdentity(): RadioViewModel {
+    const base = withReceiverIndicators('1/ab');
+    return {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+  }
+  const titles = (root: HTMLElement, selector: string): string[] =>
+    Array.from(root.querySelectorAll<HTMLElement>(selector), (node) => node.title);
+  /** The VFO name: the tile's role plaque, or the Standard card's header. */
+  const names = (root: HTMLElement): string[] => titles(root, '.vfo-role, .panel-header');
+  /** Every frequency readout of the surface. */
+  const readouts = (root: HTMLElement): string[] => titles(root, '[data-vfo-freq]');
+
+  it('ships the one required sentence in every catalog', () => {
+    const en = enUS as unknown as Record<string, string>;
+    const ru = ruRU as unknown as Record<string, string>;
+    const ja = jaJP as unknown as Record<string, string>;
+    expect(en[LINK_KEY]).toBe(LINK);
+    // "VFO" is a glossary token and stays; the rig is радио, never трансивер.
+    expect(ru[LINK_KEY]).toBe('Сетевое подключение не сообщает о смене VFO, '
+      + 'сделанной на самом радио. Перед передачей проверьте VFO на радио.');
+    expect(ja[LINK_KEY]).toBeTruthy();
+    expect(ja[LINK_KEY]).not.toBe(LINK);
+    expect(ru[LINK_KEY]).not.toMatch(/трансивер|радиостанц/iu);
+  });
+
+  it('puts the sentence on the readout and the VFO name, and nowhere else', () => {
+    const root = mountSurface({ viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true });
+    expect(names(root)).toEqual([LINK, LINK]);
+    expect(readouts(root)).toEqual([LINK, LINK]);
+    // A tooltip is an attribute, never text in the window: no badge, no
+    // banner, no second copy of the words.
+    expect(root.textContent).not.toContain('network link');
+  });
+
+  it('states the link ahead of the resolver keys\' own unknown-identity reason', () => {
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, onSelectVfo,
+    });
+    const keys = root.querySelectorAll<HTMLButtonElement>('[data-vfo-select-absolute]');
+    expect(keys).toHaveLength(2);
+    for (const key of keys) {
+      expect(key.title).toBe(LINK);
+      expect(key.title).not.toBe(UNKNOWN_IDENTITY);
+      // A tooltip only: the key stays enabled.
+      expect(key.disabled).toBe(false);
+    }
+    // ... and its intent is the one it had before (MOR-6630).
+    keys[1].click();
+    expect(onSelectVfo).toHaveBeenCalledExactlyOnceWith({
+      receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' },
+    });
+  });
+
+  it('keeps a disabled or pending key\'s own reason ahead of the link', () => {
+    const pending = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, onSelectVfo: vi.fn(),
+    });
+    pending.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="A"]')!.click();
+    flushSync();
+    const key = pending.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
+    expect(key.disabled).toBe(true);
+    expect(key.title).toBe(t('core.vfo.select.pendingReason'));
+
+    const off = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, disabled: true,
+    });
+    const offKey = off.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
+    expect(offKey.disabled).toBe(true);
+    expect(offKey.title).toBe(t('core.vfo.select.receiverUnavailableReason'));
+  });
+
+  it.each(['standard', 'sdr'] as const)(
+    'carries the sentence on the %s face name, readout and resolver keys',
+    (appearance) => {
+      const root = mountSurface({
+        viewModel: unknownIdentity(), appearance, frontPanelVfoChangeUnreported: true,
+      });
+      // Two fixed cards (MOR-2342): each one header, each one readout.
+      expect(names(root)).toEqual([LINK, LINK]);
+      expect(readouts(root)).toEqual([LINK, LINK]);
+      // The name is drawn, not replaced: the tooltip rides on it, and no
+      // letter is invented.
+      const drawn = Array.from(root.querySelectorAll('.vfo-label'), (node) => node.textContent?.trim());
+      expect(drawn).toContain(t('core.vfo.role.active'));
+      expect(drawn.some((label) => /[AB]$/.test(label ?? ''))).toBe(false);
+      expect(titles(root, '[data-vfo-select-absolute]')).toEqual([LINK, LINK]);
+      expect(root.textContent).not.toContain('network link');
+    },
+  );
+
+  it('lets the link sentence replace the Standard header\'s identity-unknown reason only', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [base.vfos[0], { ...base.vfos[1], slot: { kind: 'unknown' } }],
+    };
+    const root = mountSurface({
+      viewModel, appearance: 'standard', frontPanelVfoChangeUnreported: true,
+    });
+    // A header that cannot be selected keeps its own reason, like a
+    // disabled resolver key.
+    const unknownHeader = root.querySelector<HTMLElement>('[data-vfo-slot="unknown"] .panel-header')!;
+    expect(unknownHeader.title).toBe(t('core.vfo.select.unknownSlotReason'));
+    expect(unknownHeader.title).not.toBe(LINK);
+    // The readout of the same card has no reason of its own: it says the link.
+    expect(readouts(root)).toEqual([LINK, LINK]);
+  });
+
+  it('adds nothing on a link where the profile makes no claim', () => {
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({ viewModel: unknownIdentity(), onSelectVfo });
+    expect(names(root)).toEqual(['', '']);
+    expect(readouts(root)).toEqual(['', '']);
+    expect(titles(root, '[data-vfo-select-absolute]')).toEqual([UNKNOWN_IDENTITY, UNKNOWN_IDENTITY]);
+    // The Standard face keeps MOR-6630's look exactly: the header still
+    // says the identity is unknown, the readout says nothing.
+    const standard = mountSurface({
+      viewModel: unknownIdentity(), appearance: 'standard', onSelectVfo,
+    });
+    expect(names(standard)).toEqual([
+      t('core.vfo.ops.identityUnknownReason'), t('core.vfo.ops.identityUnknownReason'),
+    ]);
+    expect(readouts(standard)).toEqual(['', '']);
+    expect(titles(standard, '[data-vfo-select-absolute]')).toEqual([UNKNOWN_IDENTITY, UNKNOWN_IDENTITY]);
+  });
+
+  it('follows the active locale, like every other reason of this surface', () => {
+    const root = mountSurface({ viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true });
+    expect(names(root)).toEqual([LINK, LINK]);
+    setLocale('ru-RU');
+    flushSync();
+    try {
+      const ru = (ruRU as unknown as Record<string, string>)[LINK_KEY];
+      expect(ru).not.toBe(LINK);
+      expect(names(root)).toEqual([ru, ru]);
+      expect(readouts(root)).toEqual([ru, ru]);
+      expect(titles(root, '[data-vfo-select-absolute]')).toEqual([ru, ru]);
+    } finally {
+      _resetLocale();
+    }
+    flushSync();
+    expect(names(root)).toEqual([LINK, LINK]);
+  });
+});

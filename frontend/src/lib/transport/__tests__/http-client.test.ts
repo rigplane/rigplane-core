@@ -155,6 +155,26 @@ describe('fetchCapabilities', () => {
     await expect(fetchCapabilities()).resolves.not.toHaveProperty('vfoReadback');
   });
 
+  // MOR-4565: the VFO-change fact of the live link is an optional boolean
+  // (present only where the profile declares it, the G7250 over LAN). An
+  // older server sends no such key, and anything but a boolean is refused
+  // at its own path — never coerced into the tooltip's claim.
+  it('accepts the declared front-panel VFO-change fact and an older absent field', async () => {
+    const { fetchCapabilities } = await import('../http-client');
+    mockCapabilities(makeCapabilities({ frontPanelVfoChangeUnreported: true }));
+    await expect(fetchCapabilities()).resolves.toMatchObject({
+      frontPanelVfoChangeUnreported: true,
+    });
+    mockCapabilities(makeCapabilities({ frontPanelVfoChangeUnreported: false }));
+    await expect(fetchCapabilities()).resolves.toMatchObject({
+      frontPanelVfoChangeUnreported: false,
+    });
+
+    mockCapabilities(makeCapabilities());
+    const older = await fetchCapabilities();
+    expect(older).not.toHaveProperty('frontPanelVfoChangeUnreported');
+  });
+
   it.each([
     ['null', null],
     ['an explicit empty list', []],
@@ -191,6 +211,9 @@ describe('fetchCapabilities', () => {
     ['$.vfoScheme', { vfoScheme: 'unknown' }],
     ['$.vfoScheme', { vfoScheme: 'single', receivers: 2 }],
     ['$.vfoReadback', { vfoReadback: 'relative' }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: 'true' }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: 1 }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: null }],
     ['$.freqRanges[0]', { freqRanges: [null] }],
     ['$.freqRanges[0].start', { freqRanges: [{}] }],
     ['$.freqRanges[0].start', { freqRanges: [{ start: true, end: 2, label: 'HF' }] }],
