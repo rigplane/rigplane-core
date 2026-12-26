@@ -706,7 +706,8 @@ async def test_teardown_shuts_the_door_before_it_starts_retiring_sessions(
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("same_session", [False, True], ids=["tcp", "session-channels"])
 async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
-    managed_ingress: Any, same_session: bool
+    managed_ingress: Any,  # noqa: F811
+    same_session: bool,
 ) -> None:
     rig = managed_ingress
     owner = "controller-session" if same_session else "rigctld-client-2"

@@ -326,7 +326,10 @@ def _send(ws: _FakeWs, lines: str) -> None:
 
 
 @pytest.fixture
-def blocked_tuner(managed_ingress: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+def blocked_tuner(
+    managed_ingress: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
     entered, release = asyncio.Event(), asyncio.Event()
     original = managed_ingress.radio.set_tuner_status
 
@@ -342,7 +345,7 @@ def blocked_tuner(managed_ingress: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 @pytest.mark.parametrize("ending", ["unkey", "close"])
 async def test_keyer_releases_while_the_siblings_write_blocks_the_queue(
-    managed_ingress: Any,
+    managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
     ending: str,
@@ -387,7 +390,7 @@ async def test_keyer_releases_while_the_siblings_write_blocks_the_queue(
 
 @pytest.mark.parametrize("close_pending", [False, True])
 async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
-    managed_ingress: Any,
+    managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
@@ -442,7 +445,7 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
 
 async def test_close_discards_only_that_channels_queued_writes(
-    managed_ingress: Any,
+    managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
 ) -> None:
@@ -476,7 +479,8 @@ async def test_close_discards_only_that_channels_queued_writes(
 
 
 async def test_failed_key_does_not_reserve_the_session_or_release_its_next_key(
-    managed_ingress: Any, virtual_clock: VirtualClock
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
 ) -> None:
     rig = managed_ingress
     failed, sibling = _FakeWs(), _FakeWs()
