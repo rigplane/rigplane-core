@@ -364,8 +364,8 @@ describe('no antenna command leaves the tree while the transmitter is not idle',
       // sentence is on the disabled controls' `title`, built off the same
       // block codes the gate uses.
       expect(el('blocked')).toBeNull();
-      expect(btn('port-2')!.title).toBe(sentence);
-      expect(btn('rx-toggle')!.title).toBe(sentence);
+      expect(btn('port-2')!.title.split('\n')[1]).toBe(sentence);
+      expect(btn('rx-toggle')!.title.split('\n')[1]).toBe(sentence);
     },
   );
 
@@ -377,7 +377,7 @@ describe('no antenna command leaves the tree while the transmitter is not idle',
     render();
     // MOR-2691: the reason is the disabled control's `title`, as a catalog
     // sentence — the removed `antenna-blocked` list was the only ATU text.
-    expect(btn('port-2')!.title).toBe('Waiting for the tuner to confirm it is idle');
+    expect(btn('port-2')!.title.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
     forceClick(btn('port-2')!);
     expect(sendCommand).not.toHaveBeenCalled();
   });
@@ -494,7 +494,7 @@ describe('the persistent host admits on CURRENT facts, not on rendered props', (
     flushSync();
 
     // Host admission is still open: no blocked reason, the port still enabled.
-    expect(btn('port-2')!.title).toBe('');
+    expect(btn('port-2')!.title).not.toContain('\n');
     expect(btn('port-2')!.disabled).toBe(false);
     forceClick(btn('port-2')!);
     expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_antenna_2', { on: false });

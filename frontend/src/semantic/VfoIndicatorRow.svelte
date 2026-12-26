@@ -68,6 +68,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
@@ -347,6 +348,7 @@
         aria-label={gainText ? `RF gain ${gainText}` : undefined}
         aria-hidden={gainText ? undefined : 'true'}
         data-empty={gainText ? undefined : 'true'}
+        title={gainText ? controlTooltip('rfGainReduced') : undefined}
         style:min-inline-size={`${FACT_SLOT_RESERVATIONS['rf-gain']}ch`}
       >{gainText ? `RFG ${gainText}` : ''}</span>
     {/if}

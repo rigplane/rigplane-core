@@ -14,6 +14,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import { disabledFieldReasonText } from './disabled-reason';
@@ -94,8 +95,9 @@
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }}
         aria-pressed={behavior.confirmed} disabled={!behavior.available}
         data-shortcut-hint={(kind === 'rit' ? ritShortcut() : xitShortcut()) ?? undefined}
-        title={(activeKnown ? disabledFieldReasonText(field) : undefined)
-          ?? (kind === 'rit' ? ritShortcut() : xitShortcut()) ?? undefined}
+        title={controlTooltip(kind === 'rit' ? 'ritToggle' : 'xitToggle',
+          activeKnown ? disabledFieldReasonText(field) : undefined,
+          kind === 'rit' ? ritShortcut() : xitShortcut())}
         onclick={() => behavior.invoke()}>{label}</button>
     {/if}
   {/if}
@@ -112,7 +114,7 @@
     {:else}
       <button type="button" data-testid="ritxit-clear" disabled={!clearAction.available}
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }}
-        data-shortcut-hint={clearShortcut() ?? undefined} title={clearShortcut() ?? undefined}
+        data-shortcut-hint={clearShortcut() ?? undefined} title={controlTooltip('ritXitClear', undefined, clearShortcut())}
         onclick={() => clearAction.invoke()}>CLEAR</button>
     {/if}
   {/if}

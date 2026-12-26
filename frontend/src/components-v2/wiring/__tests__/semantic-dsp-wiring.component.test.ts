@@ -850,7 +850,7 @@ describe('no Notch width control for an undeclared field (MOR-2726)', () => {
     };
   }
   const openNotchSettings = (): HTMLElement => {
-    q<HTMLButtonElement>('button[title="Open NOTCH settings"]')!.click();
+    q<HTMLButtonElement>('button[aria-label="NOTCH settings"]')!.click();
     flushSync();
     return q('#dsp-notch-settings')!;
   };
@@ -1103,20 +1103,20 @@ describe('persistent finite DSP composition and authority (MOR-2425)', () => {
     h.selectedFiniteAppearance = finiteAppearance;
     h.state = liveState(true);
     renderHosted();
-    const open = q<HTMLButtonElement>('button[title="Open NB settings"]')!;
+    const open = q<HTMLButtonElement>('button[aria-label="NB settings"]')!;
     expect(open.textContent).toContain('▾');
     expect(open.getAttribute('aria-label')).toBe('NB settings');
     expect(open.getAttribute('aria-expanded')).toBe('false');
     expect(open.getAttribute('aria-controls')).toBe('dsp-nb-settings');
     expect(open.closest('.compact-dsp-button')?.getAttribute('data-expanded')).toBe('false');
-    expect(q('button[title="Open NR settings"]')).not.toBeNull();
-    expect(q('button[title="Open NOTCH settings"]')).not.toBeNull();
-    expect(q('button[title*="A-NOTCH settings"]')).toBeNull();
+    expect(q('button[aria-label="NR settings"]')).not.toBeNull();
+    expect(q('button[aria-label="NOTCH settings"]')).not.toBeNull();
+    expect(q('button[aria-label*="A-NOTCH settings"]')).toBeNull();
 
     open.click();
     flushSync();
     expect(q('[data-testid="dsp-nbLevel"]')).not.toBeNull();
-    const close = q<HTMLButtonElement>('button[title="Close NB settings"]')!;
+    const close = q<HTMLButtonElement>('button[aria-label="NB settings"]')!;
     expect(close.textContent).toContain('▴');
     expect(close.getAttribute('aria-expanded')).toBe('true');
     expect(q(`#${close.getAttribute('aria-controls')}`)).not.toBeNull();
@@ -1133,13 +1133,13 @@ describe('persistent finite DSP composition and authority (MOR-2425)', () => {
     expect(q('[data-testid="dsp-nbLevel"]')).toBeNull();
     expect(h.nbToggle).not.toHaveBeenCalled();
 
-    q<HTMLButtonElement>('button[title="Open NR settings"]')!.click();
+    q<HTMLButtonElement>('button[aria-label="NR settings"]')!.click();
     flushSync();
     expect(target.querySelectorAll('#dsp-nr-settings .vc-hbar.hw-illum')).toHaveLength(1);
     expect(target.querySelectorAll('#dsp-nr-settings .vc-label')).toHaveLength(1);
     expect(target.querySelectorAll('#dsp-nr-settings .vc-value')).toHaveLength(1);
-    q<HTMLButtonElement>('button[title="Close NR settings"]')!.click();
-    q<HTMLButtonElement>('button[title="Open NOTCH settings"]')!.click();
+    q<HTMLButtonElement>('button[aria-label="NR settings"]')!.click();
+    q<HTMLButtonElement>('button[aria-label="NOTCH settings"]')!.click();
     flushSync();
     expect(target.querySelectorAll('#dsp-notch-settings .vc-hbar.hw-illum')).toHaveLength(2);
     expect(target.querySelectorAll('#dsp-notch-settings .vc-label')).toHaveLength(2);

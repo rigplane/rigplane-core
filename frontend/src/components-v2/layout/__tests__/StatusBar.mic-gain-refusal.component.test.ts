@@ -71,7 +71,7 @@ it('replays the FTX-1 mic-gain refusal and recovery into the desktop controls', 
     await tick();
     const slider = () => target.querySelector('[data-testid="tx-aux-micGain"] [role="slider"]');
     expect(slider()?.getAttribute('aria-disabled')).toBe('true');
-    expect(target.querySelector<HTMLElement>('[data-testid="tx-aux-micGain"]')?.title).toBe(refusal.message);
+    expect(target.querySelector<HTMLElement>('[data-testid="tx-aux-micGain"]')?.title.split('\n')[1]).toBe(refusal.message);
     const description = slider()?.getAttribute('aria-describedby')!;
     expect(description).toBeTruthy();
     expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(refusal.message);

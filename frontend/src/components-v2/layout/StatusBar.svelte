@@ -101,6 +101,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onMount } from 'svelte';
   import { Radio, Cable, Activity, Volume2, ArrowDownUp, Power, Unplug, Palette, Monitor, Tv, SlidersHorizontal, Bug } from 'lucide-svelte';
@@ -493,7 +494,7 @@
 
   <div class="status-info">
     {#if nowPlaying}
-      <button type="button" class="now-playing" onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
+      <button type="button" class="now-playing" title={controlTooltip('nowPlaying')} onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
         <span class="np-icon">📻</span>
         <span class="np-station">{nowPlaying.station}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
@@ -601,7 +602,7 @@
         class:power-unknown={radioPowerOn === null}
         disabled={radioPowerOn === null}
         onclick={handlePowerToggle}
-        title={powerTooltip || undefined}
+        title={powerTooltip || t('core.settings.power.disabledReason')}
         aria-label={radioPowerOn === null ? undefined : powerTooltip}
       >
         <Power size={14} strokeWidth={2} />
@@ -812,20 +813,19 @@
     border: 0;
   }
 
-  .control-btn:hover {
+  .control-btn:hover:not(:disabled) {
     background: var(--v2-bg-card, #252540);
     border-color: var(--v2-accent-cyan, #06b6d4);
     color: var(--v2-text-primary, #fff);
   }
 
-  .control-btn:active {
+  .control-btn:active:not(:disabled) {
     transform: scale(0.95);
   }
 
   .control-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-    pointer-events: none;
   }
 
   .power-toggle-btn {

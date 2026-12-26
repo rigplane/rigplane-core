@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from '$lib/i18n';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { getAudioRetryHandler } from '$lib/runtime/adapters/audio-retry-adapter';
   import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
@@ -91,7 +92,7 @@
     {#if !block || refusal === null}
       <span class="message" data-testid="rx-audio-restore-message">{t('core.statusbar.audio.restoreFailed')}</span>
     {/if}
-    <button type="button" disabled={pending} onclick={retry}>{t('core.statusbar.audio.retry')}</button>
+    <button type="button" title={controlTooltip('audioRetry')} disabled={pending} onclick={retry}>{t('core.statusbar.audio.retry')}</button>
     {#if refusal === 'failed'}
       <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryFailed')}</span>
     {:else if refusal?.reason === 'unsupported'}

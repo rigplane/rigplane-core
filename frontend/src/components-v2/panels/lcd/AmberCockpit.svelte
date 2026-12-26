@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
   import { audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
@@ -533,8 +534,8 @@
         ? sMeterStopTitle(sMeterStop(caps, vfoAActive ? rx : radioState?.main)) : undefined}>
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <!-- The row's AGC-off note belongs to the meter, not to this key. -->
-          <button class="lcd-meter-src-btn" title="" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <!-- The row's AGC-off note belongs to the meter; this key has its own tooltip. -->
+          <button class="lcd-meter-src-btn" title={controlTooltip('meterSource')} onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 

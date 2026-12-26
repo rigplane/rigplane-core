@@ -23,6 +23,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import '../components-v2/controls/control-button.css';
   import { HardwareButton } from '$lib/Button';
@@ -155,7 +156,7 @@
     active={memory.status === 'known' && memory.value}
     ariaLabel={switchLabel(t('core.vfo.toggleVfoMemory'), memory)}
     describedBy={id}
-    title={functionReason(functions.vfoMemory) ?? t('core.vfo.toggleVfoMemory')}
+    title={[t('core.vfo.toggleVfoMemory'), functionReason(functions.vfoMemory)].filter(Boolean).join('\n')}
     disabled={!functions.vfoMemory.availability.operational}
     data={{ 'vfo-memory': true }}
     onclick={() => emit({ kind: 'toggle-vfo-memory' })}
@@ -196,7 +197,7 @@
                 color="cyan"
                 ariaLabel={vfoSwapLabel(scheme)}
                 describedBy={id}
-                title={projection.swap.availability.reason}
+                title={controlTooltip('vfoSwap', projection.swap.availability.reason)}
                 disabled={!projection.swap.availability.operational}
                 data={{ 'vfo-swap': true, 'dual-action': 'swap', op: 'swap', color: 'muted', [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 onclick={() => emit({ kind: 'swap' })}
@@ -211,7 +212,7 @@
                 color="cyan"
                 ariaLabel={vfoEqualLabel(scheme)}
                 describedBy={id}
-                title={projection.equalize.availability.reason}
+                title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)}
                 disabled={!projection.equalize.availability.operational}
                 data={{ 'vfo-equalize': true, 'dual-action': 'equalize', op: 'copy', color: 'muted', [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 onclick={() => emit({ kind: 'equalize' })}
@@ -240,7 +241,7 @@
                 active={projection.split.reading.status === 'known' && projection.split.reading.value}
                 ariaLabel={switchLabel(t('core.vfo.split.label'), projection.split.reading)}
                 describedBy={splitReasonId}
-                title={projection.split.availability.reason}
+                title={controlTooltip('split', projection.split.availability.reason)}
                 disabled={!projection.split.availability.operational}
                 data={{ 'vfo-split': true, op: 'split', color: 'cyan', [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
                 onclick={() => emit({ kind: 'toggle-split' })}
@@ -258,7 +259,7 @@
                 active={projection.dualWatch.reading.status === 'known' && projection.dualWatch.reading.value}
                 ariaLabel={switchLabel(t('core.vfo.dualWatch.label'), projection.dualWatch.reading)}
                 describedBy={dualWatchReasonId}
-                title={projection.dualWatch.availability.reason}
+                title={controlTooltip('dualWatch', projection.dualWatch.availability.reason)}
                 disabled={!projection.dualWatch.availability.operational}
                 data={{ 'vfo-dual-watch': true, op: 'dw', color: 'green' }}
                 onclick={() => emit({ kind: 'toggle-dual-watch' })}
@@ -287,7 +288,7 @@
                   ? 'Tuner'
                   : `Tuner: ${tunerStateWord(functions.tuner)}`}
                 describedBy={id}
-                title={functionReason(functions.tuner)}
+                title={controlTooltip('tuner', functionReason(functions.tuner))}
                 disabled={!functions.tuner.availability.operational}
                 data={{ 'vfo-tuner': true, [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.atu.id }}
                 onclick={() => emit({ kind: 'toggle-tuner' })}
@@ -306,7 +307,7 @@
                 active={vox.status === 'known' && vox.value}
                 ariaLabel={switchLabel('VOX', vox)}
                 describedBy={id}
-                title={functionReason(functions.vox)}
+                title={controlTooltip('vox', functionReason(functions.vox))}
                 disabled={!functions.vox.availability.operational}
                 data={{ 'vfo-vox': true, [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vox.id }}
                 onclick={() => emit({ kind: 'toggle-vox' })}
@@ -325,7 +326,7 @@
                 active={lock.status === 'known' && lock.value}
                 ariaLabel={switchLabel('Lock', lock)}
                 describedBy={id}
-                title={functionReason(functions.dialLock)}
+                title={controlTooltip('dialLock', functionReason(functions.dialLock))}
                 disabled={!functions.dialLock.availability.operational}
                 data={{ 'vfo-lock': true }}
                 onclick={() => emit({ kind: 'toggle-dial-lock' })}
@@ -354,7 +355,7 @@
         aria-checked={checkedState(projection.split.reading)}
         aria-label={switchLabel(t('core.vfo.split.label'), projection.split.reading)}
         aria-describedby={splitReasonId}
-        title={projection.split.availability.reason}
+        title={controlTooltip('split', projection.split.availability.reason)}
         disabled={!projection.split.availability.operational}
         onclick={() => emit({ kind: 'toggle-split' })}
       >SPLIT</button>
@@ -375,7 +376,7 @@
         aria-checked={checkedState(projection.dualWatch.reading)}
         aria-label={switchLabel(t('core.vfo.dualWatch.label'), projection.dualWatch.reading)}
         aria-describedby={dualWatchReasonId}
-        title={projection.dualWatch.availability.reason}
+        title={controlTooltip('dualWatch', projection.dualWatch.availability.reason)}
         disabled={!projection.dualWatch.availability.operational}
         onclick={() => emit({ kind: 'toggle-dual-watch' })}
       >DW</button>
@@ -411,7 +412,7 @@
           data-op="copy" data-color="muted" data-active="false"
           data-vfo-equalize data-dual-action="equalize" aria-label={vfoEqualLabel(scheme)}
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-          aria-describedby={id} title={projection.equalize.availability.reason} disabled={!projection.equalize.availability.operational}
+          aria-describedby={id} title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)} disabled={!projection.equalize.availability.operational}
           onclick={() => emit({ kind: 'equalize' })}>{vfoEqualLabel(scheme)}</button>
         {#if id}<span {id} class="sr-only">{projection.equalize.availability.reason}</span>{/if}
       {/if}
@@ -422,7 +423,7 @@
           data-op="swap" data-color="muted" data-active="false"
           data-vfo-swap data-dual-action="swap" aria-label={vfoSwapLabel(scheme)}
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-          aria-describedby={id} title={projection.swap.availability.reason} disabled={!projection.swap.availability.operational}
+          aria-describedby={id} title={controlTooltip('vfoSwap', projection.swap.availability.reason)} disabled={!projection.swap.availability.operational}
           onclick={() => emit({ kind: 'swap' })}>{vfoSwapLabel(scheme)}</button>
         {#if id}<span {id} class="sr-only">{projection.swap.availability.reason}</span>{/if}
       {/if}

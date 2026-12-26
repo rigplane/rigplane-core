@@ -97,6 +97,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onMount, onDestroy, untrack } from 'svelte';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -193,7 +194,7 @@
           {#each ANTENNA_PORTS as port (port)}
             <button type="button" role="radio" class="antenna-choice"
               data-testid={`antenna-port-${port}`} data-port={port}
-              aria-checked={lease.view?.selected === port} title={layout.blockedTitle}
+              aria-checked={lease.view?.selected === port} title={controlTooltip('txAntenna', layout.blockedTitle)}
               disabled={!lease.view?.available} onclick={() => lease.invoke(port)}>ANT {port}</button>
           {/each}
           <output class="antenna-value" class:sr-only={compact} data-testid="antenna-port-value">{textOf(ant.txAntenna)}</output>
@@ -212,7 +213,7 @@
         <div class="antenna-row" data-testid="antenna-rx" data-observed={usable(ant.rxAnt)}
           {@attach () => () => lease.dispose()}>
           <button type="button" class="antenna-choice" data-testid="antenna-rx-toggle"
-            aria-pressed={lease.view?.confirmed} title={layout.blockedTitle}
+            aria-pressed={lease.view?.confirmed} title={controlTooltip('rxAntenna', layout.blockedTitle)}
             disabled={!lease.view?.available} onclick={() => lease.invoke()}>
             {compact ? 'RX ANT' : `RX-ANT:${textOf(ant.rxAnt) ? ` ${textOf(ant.rxAnt)}` : ''}`}</button>
           {#if compact}<output class="sr-only" data-testid="antenna-rx-value">{textOf(ant.rxAnt)}</output>{/if}

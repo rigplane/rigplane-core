@@ -5,7 +5,7 @@
    */
   import { t } from '$lib/i18n';
 
-  type ChipItem = { id: string; label: string; dialog?: boolean };
+  type ChipItem = { id: string; label: string; title: string; dialog?: boolean };
 
   interface Props {
     chips: ChipItem[];
@@ -29,6 +29,7 @@
       aria-selected={chip.dialog ? undefined : chip.id === activeId}
       aria-controls={chip.dialog ? undefined : `m-chip-panel-${chip.id}`}
       aria-haspopup={chip.dialog ? 'dialog' : undefined}
+      title={chip.title}
       onclick={(event) => onSelect(chip.id, event.currentTarget)}
     >
       {chip.label}

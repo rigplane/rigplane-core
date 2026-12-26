@@ -11,6 +11,7 @@
   colors. Idle receiving and unknown states do not reserve an indicator row.
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import '../components-v2/controls/control-button.css';
@@ -220,7 +221,7 @@
       data-surface="hardware" data-indicator-style="dot" data-indicator-color="red" data-active={pressed}
       disabled={keyUnavailable && !held} aria-pressed={pressed}
       aria-describedby={blockedDescription ? blockedId : undefined}
-      aria-label={holdLabel} title={holdLabel}
+      aria-label={holdLabel} title={controlTooltip('pttHold', blockedDescription)}
       use:pttButton
     ><span class="rx-tx-hold-label">{holdLabel}</span></button>
     {:else}
@@ -231,7 +232,7 @@
       disabled={keyUnavailable} aria-pressed={pressed}
       aria-describedby={blockedDescription ? blockedId : undefined}
       onclick={onRequestKey}
-      aria-label="Key transmitter"
+      aria-label="Key transmitter" title={controlTooltip('ptt', blockedDescription)}
     >{standard ? 'PTT' : 'Key transmitter'}</button>
     {/if}
     <!-- Unkey is never gated (NEVER_GUARDED.unkey): no capability attribute,
@@ -240,7 +241,7 @@
       {...{ [UNKEY_ATTRIBUTE]: '' }}
       type="button" class="rx-tx-unkey v2-control-button v2-control-button--pill" data-testid="rx-tx-unkey"
       data-surface="hardware"
-      aria-label="Unkey transmitter"
+      aria-label="Unkey transmitter" title={controlTooltip('unkey')}
       use:unkeyButton
     >{standard ? 'UNKEY' : 'Unkey transmitter'}</button>
   </div>

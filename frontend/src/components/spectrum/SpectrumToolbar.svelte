@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { getTuningStep, adjustTuningStep, isAutoStep, setAutoStep, formatStep } from '../../lib/stores/tuning.svelte';
   import { t } from '$lib/i18n';
@@ -374,7 +375,7 @@
 {#snippet displayKey(id: string, quick: string, pressed: boolean, toggle: (event: MouseEvent) => void,
   inMore: boolean, testid?: string, unavailable?: boolean)}
   {@const reason = id === 'stacked' && unavailable ? stackedTraceTitle : undefined}
-  {@const title = reason ?? (inMore ? moreText(`${id}.hint`) : id === 'stacked' ? stackedTraceTitle : undefined)}
+  {@const title = reason ?? (!inMore && id === 'stacked' ? stackedTraceTitle : moreText(`${id}.hint`))}
   <div class:more-screen-row={inMore} class:more-quick-key={!inMore}>
     {#if inMore}{@render moreCopy(id, reason)}{/if}
     <button type="button" class="scope-flat-key" class:stacked-trace-key={id === 'stacked'} class:scope-demand-toggle={id === 'live'}
@@ -400,17 +401,17 @@
        receiver). BANDS keeps its lit state; its layers stay in More. -->
   <span class="scope-stepper scope-capsule" data-overflow="step" data-testid="toolbar-row-step">
     <button type="button" class="scope-step-key" onclick={cycleStepDown}
-      title="Decrease tuning step" aria-label="Decrease tuning step">&#8249;</button>
+      title={moreText('step.hint')} aria-label="Decrease tuning step">&#8249;</button>
     <button type="button" class="scope-step-key step-cycler" onclick={cycleStep}
-      oncontextmenu={cycleStepDown} title="Click to step up, right-click to step down">
+      oncontextmenu={cycleStepDown} title={`${moreText('step.hint')} ${moreText('step.cycle')}`}>
       <span class="scope-name">STEP</span>
       <span class="scope-step-value step-wide-value">{stepLabel}</span>
     </button>
     <button type="button" class="scope-step-key" onclick={cycleStep}
-      title="Increase tuning step" aria-label="Increase tuning step">&#8250;</button>
+      title={moreText('step.hint')} aria-label="Increase tuning step">&#8250;</button>
   </span>
   <button type="button" class="scope-flat-key" data-lit={showBandPlan} aria-pressed={showBandPlan}
-    onclick={() => (showBandPlan = !showBandPlan)} title="Show/hide band plan overlay">BANDS</button>
+    onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>BANDS</button>
   <div class="toolbar-spacer"></div>
   <div class="toolbar-group" data-overflow="quick" data-testid="toolbar-quick-keys">
     {@render avgPeakKeys()}
@@ -633,12 +634,12 @@
       <div class="toolbar-sub-separator hide-mobile"></div>
       <div class="toolbar-group hide-mobile" data-testid="scope-toolbar-ref-offset">
         <span class="toolbar-label">{useAutoFloor ? moreText('waterfallOffset') : 'REF'}</span>
-        <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(-5)}>−</button>
+        <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(-5)} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')}>−</button>
         <!-- MOR-2658: an unread REF renders EMPTY in the reserved `.ref-value`
              slot — never a '—'. MOR-4605: while AUTO is on the slot carries
              the local offset from the tracked floor, not the radio readback. -->
         <span class="toolbar-value ref-value">{refText}</span>
-        <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(5)}>+</button>
+        <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(5)} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')}>+</button>
         <!-- MOR-4605: AUTO tracks the waterfall noise floor; REF is then an
              offset from that floor, adjusted client-side. View option,
              never a scope intent — it stays live with REF unread. -->
@@ -670,17 +671,17 @@
         disabled={stackedTraceUnavailable} title={stackedTraceTitle}
         onclick={() => setStackedTraceEnabled(!stackedTrace)}>3D</button>
       {#if !stackedTrace}
-        <button class="toolbar-btn" class:active={enableAvg} onclick={() => (enableAvg = !enableAvg)}>AVG</button>
-        <button class="toolbar-btn" class:active={enablePeakHold} onclick={() => (enablePeakHold = !enablePeakHold)}>PEAK</button>
+        <button class="toolbar-btn" class:active={enableAvg} title={moreText('average.hint')} onclick={() => (enableAvg = !enableAvg)}>AVG</button>
+        <button class="toolbar-btn" class:active={enablePeakHold} title={moreText('peak.hint')} onclick={() => (enablePeakHold = !enablePeakHold)}>PEAK</button>
       {/if}
-      <button class="toolbar-btn" class:active={enableSmooth} onclick={() => (enableSmooth = !enableSmooth)}>SMTH</button>
+      <button class="toolbar-btn" class:active={enableSmooth} title={moreText('smooth.hint')} onclick={() => (enableSmooth = !enableSmooth)}>SMTH</button>
     </div>
     <div class="toolbar-sub-separator hide-mobile"></div>
     <div class="toolbar-group hide-mobile">
       <span class="toolbar-label">BRT</span>
-      <button class="toolbar-btn small" onclick={() => (brtLevel = clampBrt(brtLevel, -5))}>−</button>
+      <button class="toolbar-btn small" title={moreText('brightness.hint')} onclick={() => (brtLevel = clampBrt(brtLevel, -5))}>−</button>
       <span class="toolbar-value ref-value">{brtLevel > 0 ? '+' : ''}{brtLevel}</span>
-      <button class="toolbar-btn small" onclick={() => (brtLevel = clampBrt(brtLevel, 5))}>+</button>
+      <button class="toolbar-btn small" title={moreText('brightness.hint')} onclick={() => (brtLevel = clampBrt(brtLevel, 5))}>+</button>
     </div>
     <div class="toolbar-group display-gear-group show-mobile">
       <button
@@ -728,7 +729,7 @@
     </div>
     <div class="toolbar-sub-separator"></div>
     <div class="toolbar-group">
-        <select class="toolbar-select" bind:value={colorScheme}>
+        <select class="toolbar-select" title={moreText('colours.hint')} bind:value={colorScheme}>
         <option value="classic">Classic</option>
         <option value="thermal">Thermal</option>
         <option value="grayscale">Gray</option>
@@ -736,7 +737,7 @@
     </div>
     <div class="toolbar-sub-separator"></div>
     <div class="toolbar-group bands-group">
-    <button class="toolbar-btn" class:active={showBandPlan} onclick={() => (showBandPlan = !showBandPlan)} title="Show/hide band plan overlay">
+    <button class="toolbar-btn" class:active={showBandPlan} onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>
       BANDS
     </button>
     {#if showBandPlan && availableLayers.length > 1}
@@ -788,7 +789,7 @@
     <div class="toolbar-separator"></div>
     <!-- Group E: Settings (no wash) -->
     <div class="toolbar-group settings-group">
-      <button class="toolbar-btn small" onclick={() => showSettings = !showSettings} title="Scope settings">&#9881;</button>
+      <button class="toolbar-btn small" onclick={() => showSettings = !showSettings} title={moreText('title')}>&#9881;</button>
       {#if showSettings}
         <ScopeSettingsPopover onClose={() => showSettings = false} />
       {/if}

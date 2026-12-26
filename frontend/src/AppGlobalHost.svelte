@@ -11,6 +11,7 @@
   ("render safety/status overlays outside the selected layout").
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import Toast from './components/shared/Toast.svelte';
@@ -252,7 +253,7 @@
       {...{ [UNKEY_ATTRIBUTE]: '' }}
       type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
       data-tx-force-off
-      aria-label="Unkey transmitter" title="Unkey transmitter"
+      aria-label="Unkey transmitter" title={controlTooltip('unkey')}
       use:unkeyButton
     >UNKEY</button>
   {/if}

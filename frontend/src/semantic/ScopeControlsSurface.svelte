@@ -91,6 +91,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { keepMoreOpenThroughHold, takeHeldMoreOpen } from '../lib/stores/scope-hold.svelte';
   import type { Snippet } from 'svelte';
@@ -111,6 +112,11 @@
     type FiniteRendererContext, type ToggleRendererSeat,
   } from '../primitives/control-instruments/control-instrument-renderer.svelte';
   import type { RadioViewModel } from './radio-view-model';
+
+  /** MOR-6159: a row key explains itself with the hint its MORE row shows,
+   *  followed by the reason while it is unavailable. */
+  const scopeRowTooltip = (field: 'mode' | 'span' | 'ref' | 'hold' | 'receiver', reason?: string): string =>
+    [moreText(`${field}.hint`), reason].filter(Boolean).join('\n');
 
   interface ExistingProps {
     view: RadioViewModel;
@@ -376,7 +382,7 @@
         {/if}
       {/each}
       {#if field === 'span' && spanFixedBlocked}
-        <button type="button" class="scope-flat-key" data-testid="scope-overflow-span-ctr"
+        <button type="button" class="scope-flat-key" data-testid="scope-overflow-span-ctr" title={controlTooltip('scopeSwitchToCtr')}
           aria-label={t('core.overlay.scopeSwitchToCtr')} onclick={() => onChoiceChange?.('mode', 0)}>{moreText('mode.option.0')}</button>
       {/if}
     </div>
@@ -468,7 +474,7 @@
               <ScopeFlatKey kind="choice" {label} testid="scope-mode-row-{v}"
                 width={hosted ? undefined : '42px'}
                 lit={modeKnown === undefined ? null : modeKnown === v}
-                title={disabledFieldReasonText(sc.mode)} disabled={!modeQuick.available} onclick={() => modeQuick.invoke(v)} />
+                title={scopeRowTooltip('mode', disabledFieldReasonText(sc.mode))} disabled={!modeQuick.available} onclick={() => modeQuick.invoke(v)} />
             {/each}
           </span>
         {/if}
@@ -477,17 +483,17 @@
           {@const spanDown = spanInstrument(-1)}
           {@const spanUp = spanInstrument(1)}
           <span class="scope-stepper" class:scope-capsule={hosted} data-overflow="span" data-testid="scope-span"
-            title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : undefined}>
+            title={scopeRowTooltip('span', spanFixedBlocked ? t('core.scope.spanWorksInCtr') : undefined)}>
             <span class="scope-name">SPAN</span>
             <button type="button" class="scope-step-key" aria-label="Decrease scope span"
-              title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span)} disabled={!spanDown.available} onclick={() => spanDown.invoke()}>&#8249;</button>
+              title={scopeRowTooltip('span', spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span))} disabled={!spanDown.available} onclick={() => spanDown.invoke()}>&#8249;</button>
             <output class="scope-step-value" data-testid="scope-span-value">{spanText}</output>
             <button type="button" class="scope-step-key" aria-label="Increase scope span"
-              title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span)} disabled={!spanUp.available} onclick={() => spanUp.invoke()}>&#8250;</button>
+              title={scopeRowTooltip('span', spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span))} disabled={!spanUp.available} onclick={() => spanUp.invoke()}>&#8250;</button>
           </span>
           {#if spanFixedBlocked}
             <button type="button" class="scope-step-key" data-testid="scope-span-ctr"
-              title={t('core.scope.spanWorksInCtr')}
+              title={controlTooltip('scopeSwitchToCtr')}
               aria-label={t('core.overlay.scopeSwitchToCtr')}
               onclick={() => onChoiceChange?.('mode', 0)}>CTR</button>
           {/if}
@@ -497,14 +503,14 @@
           {@const refDown = refInstrument(-5)}
           {@const refUp = refInstrument(5)}
           <span class="scope-stepper" class:scope-capsule={hosted} class:scope-offset={!!refOffset} data-overflow="ref" data-testid="scope-ref">
-            <span class="scope-name" title={refOffset ? moreText('waterfallOffset') : undefined}>
+            <span class="scope-name" title={moreText(refOffset ? 'waterfallOffset' : 'ref.hint')}>
               {refOffset ? moreText('waterfallOffset.short') : 'REF'}
             </span>
             <button type="button" class="scope-step-key" aria-label={refOffset ? moreText('decrease', { control: moreText('waterfallOffset') }) : 'Decrease scope reference'}
-              title={refOffset ? moreText('waterfallOffset.hint') : disabledFieldReasonText(sc.refDb)} disabled={!refDown.available} onclick={() => refDown.invoke()}>&#8249;</button>
+              title={refOffset ? moreText('waterfallOffset.hint') : scopeRowTooltip('ref', disabledFieldReasonText(sc.refDb))} disabled={!refDown.available} onclick={() => refDown.invoke()}>&#8249;</button>
             <output class="scope-step-value" data-testid="scope-ref-value">{refText}</output>
             <button type="button" class="scope-step-key" aria-label={refOffset ? moreText('increase', { control: moreText('waterfallOffset') }) : 'Increase scope reference'}
-              title={refOffset ? moreText('waterfallOffset.hint') : disabledFieldReasonText(sc.refDb)} disabled={!refUp.available} onclick={() => refUp.invoke()}>&#8250;</button>
+              title={refOffset ? moreText('waterfallOffset.hint') : scopeRowTooltip('ref', disabledFieldReasonText(sc.refDb))} disabled={!refUp.available} onclick={() => refUp.invoke()}>&#8250;</button>
           </span>
         {/if}
 
@@ -512,7 +518,7 @@
           {@const hold = toggleInstrument('hold')}
           <span class="scope-key-group" data-overflow="hold">
             <ScopeFlatKey label="HOLD" testid="scope-hold" width={hosted ? undefined : '52px'}
-              lit={hold.confirmed ?? null} title={disabledFieldReasonText(sc.hold)} disabled={!hold.available} onclick={() => hold.invoke()} />
+              lit={hold.confirmed ?? null} title={scopeRowTooltip('hold', disabledFieldReasonText(sc.hold))} disabled={!hold.available} onclick={() => hold.invoke()} />
           </span>
         {/if}
 
@@ -524,7 +530,7 @@
               <ScopeFlatKey kind="choice" {label} testid="scope-receiver-{v}"
                 width={hosted ? undefined : '48px'}
                 lit={receiverValue === undefined ? null : receiverValue === v}
-                title={disabledFieldReasonText(sc.receiver)} disabled={!receiverChoice.available} onclick={() => receiverChoice.invoke(v)} />
+                title={scopeRowTooltip('receiver', disabledFieldReasonText(sc.receiver))} disabled={!receiverChoice.available} onclick={() => receiverChoice.invoke(v)} />
             {/each}
           </span>
         {/if}
@@ -533,7 +539,7 @@
 
         <span class="scope-more-anchor">
           <ScopeFlatKey kind="action" label={moreLabel} ariaLabel={moreText('title')}
-            title={hosted ? moreLabel : undefined} ariaExpanded={moreOpen} lit={moreOpen ? true : null}
+            title={moreText('title')} ariaExpanded={moreOpen} lit={moreOpen ? true : null}
             testid="scope-more" width={hosted ? undefined : '30px'}
             bind:element={moreKeyEl} onclick={() => { moreOpen = !moreOpen; }} />
           {#snippet menu()}

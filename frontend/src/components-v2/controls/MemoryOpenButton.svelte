@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from '$lib/i18n';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import {
     isMemoryWindowOpen, openMemoryWindow,
   } from '$lib/runtime/memory-window-state.svelte';
@@ -17,6 +18,7 @@
     testid="memory-open"
     haspopupDialog
     expanded={isMemoryWindowOpen()}
+    title={controlTooltip('memoryOpen')}
     onclick={() => openMemoryWindow()}
   >{#snippet children()}{t('core.memory.open')}{/snippet}</UiButton>
 </div>

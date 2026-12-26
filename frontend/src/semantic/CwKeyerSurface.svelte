@@ -98,6 +98,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { disabledFieldReasonText } from './disabled-reason';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, untrack } from 'svelte';
@@ -443,7 +444,7 @@
               aria-pressed={cw.breakIn.reading.status === 'known'
                 ? cw.breakIn.reading.value === decode : undefined}
               aria-describedby={breakInPosture(cw.breakIn) === 'unknown' ? undefined : breakInPostureId}
-              title={disabledFieldReasonText(cw.breakIn)}
+              title={controlTooltip('breakIn', disabledFieldReasonText(cw.breakIn))}
               disabled={!usable(cw.breakIn)}
               onclick={() => (standard && decode !== 'off'
                 ? toggleBreakIn(decode!, choice.value) : setBreakIn(choice.value))}
@@ -484,7 +485,7 @@
               {min} max={delaySteps === null ? max : delaySteps.length - 1} {step}
               value={delaySliderValue(breakInDelayView.displayed)
                 ?? (hasBreakInDelayFeedback ? undefined : min)}
-              title={disabledFieldReasonText(f)}
+              title={controlTooltip('breakInDelay', disabledFieldReasonText(f))}
               disabled={hasBreakInDelayFeedback ? !breakInDelayView.editable : !usable(f)}
               data-command-phase={hasBreakInDelayFeedback
                 ? breakInDelayView.presentation.attributes['data-command-phase'] : undefined}
@@ -537,7 +538,7 @@
         type="button" class="cw-keyer-toggle" data-testid="cw-keyer-reverse-paddle"
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
         aria-pressed={pressedOf(cw.reversePaddle)}
-        title={disabledFieldReasonText(cw.reversePaddle)}
+        title={controlTooltip('reversePaddle', disabledFieldReasonText(cw.reversePaddle))}
         disabled={!reversePaddleToggle.available}
         onclick={() => reversePaddleToggle.invoke()}
       >Reverse paddle</button>
@@ -578,7 +579,7 @@
               type="button" class="cw-keyer-toggle" data-testid="cw-keyer-apf-on"
               aria-pressed={apfChoice.selected === undefined ? undefined : apfChoice.isSelected(true)}
               aria-describedby={mutexed('apf') ? 'cw-keyer-apf-reason' : undefined}
-              title={mutexed('apf') ? MUTEX_LABEL.apf : disabledFieldReasonText(cw.apf)}
+              title={controlTooltip('apf', mutexed('apf') ? MUTEX_LABEL.apf : disabledFieldReasonText(cw.apf))}
               disabled={!apfChoice.available}
               onclick={() => apfChoice.invoke(!apfChoice.isSelected(true))}
             >APF</button>
@@ -589,7 +590,7 @@
                 data-testid={`cw-keyer-apf-${label}`}
                 aria-checked={apfChoice.isSelected(on)}
                 aria-describedby={mutexed('apf') ? 'cw-keyer-apf-reason' : undefined}
-                title={mutexed('apf') ? MUTEX_LABEL.apf : disabledFieldReasonText(cw.apf)}
+                title={controlTooltip('apf', mutexed('apf') ? MUTEX_LABEL.apf : disabledFieldReasonText(cw.apf))}
                 disabled={!apfChoice.available}
                 onclick={() => apfChoice.invoke(on)}
               >APF {label}</button>
@@ -613,7 +614,7 @@
             type="button" class="cw-keyer-toggle" data-testid="cw-keyer-twin-peak-toggle"
             aria-pressed={pressedOf(cw.twinPeak)}
             aria-describedby={mutexed('twinPeak') ? 'cw-keyer-twin-peak-reason' : undefined}
-            title={mutexed('twinPeak') ? MUTEX_LABEL.twinPeak : disabledFieldReasonText(cw.twinPeak)}
+            title={controlTooltip('twinPeak', mutexed('twinPeak') ? MUTEX_LABEL.twinPeak : disabledFieldReasonText(cw.twinPeak))}
             disabled={!twinPeakToggle.available}
             onclick={() => twinPeakToggle.invoke()}
           >TPF</button>
@@ -632,7 +633,7 @@
 
     {#if autoTuneAvailable}
       <button
-        type="button" class="cw-keyer-toggle" data-testid="cw-keyer-auto-tune"
+        type="button" class="cw-keyer-toggle" data-testid="cw-keyer-auto-tune" title={controlTooltip('cwAutoTune')}
         onclick={requestRxFrequencyCorrection}
       >{standard ? 'AUTO TUNE' : 'RX frequency correction'}</button>
     {/if}
@@ -649,7 +650,7 @@
     {#if standard && (cw.reversePaddle.availability.structural
       || cw.breakInDelay.availability.structural || view.txAux !== undefined)}
       <button type="button" class="cw-keyer-toggle cw-extra-toggle"
-        aria-label="CW additional settings" aria-expanded={extraOpen}
+        aria-label="CW additional settings" aria-expanded={extraOpen} title={controlTooltip('cwSettings')}
         aria-controls="cw-extra-settings"
         onclick={() => (extraOpen = !extraOpen)}
       >SETTINGS {extraOpen ? '▴' : '▾'}</button>

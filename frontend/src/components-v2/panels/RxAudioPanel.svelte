@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { t } from '$lib/i18n';
   import { HardwareButton } from '$lib/Button';
@@ -91,7 +92,7 @@
             active={rxProps.monitorMode === option.value}
             indicator="edge-left"
             color="cyan"
-            title={monitorShortcut}
+            title={controlTooltip('monitorMode', null, monitorShortcut)}
             onclick={() => handlers.onMonitorModeChange(option.value as string)}
           >
             {option.label}
@@ -106,7 +107,7 @@
         displayFn={formatAfLevelDisplay}
         accentColor="var(--v2-accent-cyan-alt)"
         shortcutHint={afShortcut}
-        title={afShortcut}
+        title={controlTooltip('afLevel', null, afShortcut)}
         variant="hardware-illuminated"
       />
       <div class="output-indicator" class:audio-disconnected={showDisconnected}>

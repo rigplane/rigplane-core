@@ -426,7 +426,7 @@ for (const inset of [0, 48]) {
     await page.setViewportSize({ width: 375, height: 500 });
     await open(page, '/fixtures/mobile-witness.html?fixture=topology-2-main-sub--phone', inset);
     await page.locator('[aria-controls="m-chip-panel-dsp"]').click();
-    const nr = page.getByTitle('NR — click to toggle; long-press for settings', { exact: true });
+    const nr = page.getByTitle(/^Reduces steady hiss using the radio itself\./);
     await nr.dispatchEvent('pointerdown');
     const dialog = page.getByRole('dialog', { name: 'Noise reduction settings', exact: true });
     await expect(dialog).toBeVisible();

@@ -4,6 +4,7 @@ import { mount, unmount, flushSync } from 'svelte';
 import { formatOffset, formatOffsetKHz, shouldShowPanel } from '../rit-utils';
 import type { ControlDomain } from '$lib/types/capabilities';
 import { toRitXitProps } from '$lib/runtime/props/panel-props';
+import { controlTooltip } from '$lib/i18n/control-tooltip';
 
 const exactRitDomain: ControlDomain = {
   mapping: 'identity', raw_min: -9999, raw_max: 9999, raw_step: 1, raw_origin: 0,
@@ -458,7 +459,7 @@ describe('XIT while the other side transmits (MOR-6307)', () => {
     const key = (name: string) => [...target.querySelectorAll('button')]
       .find((button) => button.textContent?.trim() === name)!;
     expect(key('XIT').disabled).toBe(true);
-    expect(key('XIT').title).toBe(reason);
+    expect(key('XIT').title).toBe(controlTooltip('xitToggle', reason, key('XIT').dataset.shortcutHint));
     expect(key('RIT').disabled).toBe(false);
   });
 });

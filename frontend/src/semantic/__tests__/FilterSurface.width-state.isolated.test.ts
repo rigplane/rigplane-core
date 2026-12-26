@@ -146,7 +146,7 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     const row = mountRow(widthView({ state: 'known', hz: 3000, stale: false }, KNOWN_WIDTH));
     expect(row.dataset.widthState).toBe('known');
     expect(row.dataset.disabledReason).toBeUndefined();
-    expect(row.getAttribute('title')).toBeNull();
+    expect(row.getAttribute('title')).not.toContain('\n');
     expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('3000');
     expect(row.querySelector<HTMLInputElement>('input')!.disabled).toBe(false);
   });
@@ -161,7 +161,7 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     const row = mountRow(widthView({ state: 'radio-default' }, NULL_WIDTH));
     expect(row.dataset.widthState).toBe('radio-default');
     expect(row.dataset.disabledReason).toBe('radio-default');
-    expect(row.getAttribute('title')).toBe(
+    expect(row.getAttribute('title')?.split('\n')[1]).toBe(
       'The radio is using its own default width for this mode and does not report it in Hz.',
     );
     expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('Radio default');
@@ -177,7 +177,7 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     const row = mountRow(widthView({ state: 'narrow' }, WITHHELD_WIDTH));
     expect(row.dataset.widthState).toBe('narrow');
     expect(row.dataset.disabledReason).toBe('narrow');
-    expect(row.getAttribute('title')).toBe(
+    expect(row.getAttribute('title')?.split('\n')[1]).toBe(
       'NARROW is on, so the radio uses its own narrow width, which is not reported in Hz.',
     );
     expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('Narrow (radio)');
@@ -188,7 +188,7 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     const row = mountRow(widthView({ state: 'unknown', reason: 'not-reported' }, NULL_WIDTH));
     expect(row.dataset.widthState).toBe('not-reported');
     expect(row.dataset.disabledReason).toBe('not-reported');
-    expect(row.getAttribute('title')).toBe(
+    expect(row.getAttribute('title')?.split('\n')[1]).toBe(
       'The radio does not report a filter width for this mode.',
     );
     expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('');
@@ -199,7 +199,7 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     const row = mountRow(widthView({ state: 'unknown', reason: 'not-observed' }, WITHHELD_WIDTH));
     expect(row.dataset.widthState).toBe('not-observed');
     expect(row.dataset.disabledReason).toBe('field-not-observed');
-    expect(row.getAttribute('title')).toBe('Not yet observed');
+    expect(row.getAttribute('title')?.split('\n')[1]).toBe('Not yet observed');
     expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('');
     expect(row.querySelector<HTMLInputElement>('input')!.disabled).toBe(true);
   });

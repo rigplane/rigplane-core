@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { HardwareButton } from '$lib/Button';
   import { getShortcutHint } from '../layout/shortcut-hints';
@@ -100,7 +101,7 @@
           disabled={!modeKnown}
           indicator="edge-left"
           color="cyan"
-          title={modeShortcut(mode)}
+          title={controlTooltip('mode', null, modeShortcut(mode))}
           shortcutHint={modeShortcut(mode)}
           armed={isArmed}
           describedBy={isArmed ? armedId : undefined}
@@ -122,7 +123,7 @@
         disabled={!dataModeKnown}
         indicator="edge-left"
         color="red"
-        title={dataShortcut}
+        title={controlTooltip('dataMode', null, dataShortcut)}
         shortcutHint={dataShortcut}
         armed={dataModeArmed.armed}
         describedBy={dataModeArmed.armed ? dataArmedId : undefined}
@@ -146,7 +147,7 @@
             disabled={!dataModeKnown}
             indicator="edge-left"
             color="cyan"
-            title={dataShortcut}
+            title={controlTooltip('dataMode', null, dataShortcut)}
             shortcutHint={dataShortcut}
             armed={isDataArmed}
             describedBy={isDataArmed ? dataArmedId : undefined}
@@ -173,7 +174,7 @@
           data-testid="mod-input-select"
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
           aria-label={t('core.modePanel.modInputAria')}
-          title={t('core.modePanel.modInputAria')}
+          title={controlTooltip('modInput')}
           value={modInputSource === null ? '' : String(modInputSource)}
           disabled={modInputSource === null}
           onchange={(e) => onModInputChange(Number(e.currentTarget.value))}

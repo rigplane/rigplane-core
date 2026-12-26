@@ -1342,7 +1342,7 @@ describe('single composition operational disable (MOR-1342)', () => {
     );
     expect(sub).not.toBeNull();
     expect(sub!.disabled).toBe(true);
-    expect(sub!.title).toBe("This receiver is not available right now, so it can't be selected.");
+    expect(sub!.title.split('\n')[1]).toBe("This receiver is not available right now, so it can't be selected.");
     expect(target.querySelectorAll('[data-vfo-receiver="MAIN"] [data-vfo-select]')).toHaveLength(0);
     expect(target.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]')!.disabled).toBe(false);
   });

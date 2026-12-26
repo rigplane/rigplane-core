@@ -330,7 +330,7 @@ describe('antenna switching is gated while the transmitter is not provably idle'
     const r = render(base(), tx);
     expect(r.el('blocked')).toBeNull();
     for (const id of ['port-1', 'port-2', 'rx-toggle']) {
-      expect(r.title(id)).toBe(sentence);
+      expect(r.title(id)?.split('\n')[1]).toBe(sentence);
       expect(r.btn(id)!.getAttribute('aria-describedby')).toBeNull();
     }
     r.dispose();
@@ -344,8 +344,8 @@ describe('antenna switching is gated while the transmitter is not provably idle'
     const onToggleRxAnt = vi.fn();
     const r = render(base(), RECEIVING, { onSelectPort, onToggleRxAnt });
     expect(r.btn('port-2')!.disabled).toBe(false);
-    expect(r.btn('port-2')!.title).toBe('');
-    expect(r.btn('rx-toggle')!.title).toBe('');
+    expect(r.btn('port-2')!.title).not.toContain('\n');
+    expect(r.btn('rx-toggle')!.title).not.toContain('\n');
     expect(r.root()!.dataset.switchBlocked).toBe('false');
     r.btn('port-2')!.click();
     flushSync();
@@ -440,8 +440,8 @@ describe('ATU readiness comes from txAux.atu and fails closed (CF1, CF2)', () =>
     expect(tunerIdle(view)).toBe(false);
     const r = render(view, RECEIVING);
     expect(r.btn('port-1')!.disabled).toBe(true);
-    expect(r.title('port-1')).toBe('Waiting for the tuner to confirm it is idle');
-    expect(r.title('rx-toggle')).toBe('Waiting for the tuner to confirm it is idle');
+    expect(r.title('port-1')?.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
+    expect(r.title('rx-toggle')?.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
     r.dispose();
   });
 

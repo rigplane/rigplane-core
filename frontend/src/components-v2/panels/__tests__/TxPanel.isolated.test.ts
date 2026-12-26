@@ -137,6 +137,7 @@ vi.mock('$lib/runtime/adapters/mod-input-auto.svelte', () => ({
   setAutoLanModInputEnabled: mockSetAutoLan,
 }));
 
+import { runtime } from '$lib/runtime';
 import TxPanel from '../TxPanel.svelte';
 import txPanelSource from '../TxPanel.svelte?raw';
 import { toTxProps } from '$lib/runtime/props/panel-props';
@@ -606,6 +607,22 @@ describe('PTT via the App TX controller (MOR-1011)', () => {
     const t = mountPanel();
     down(t);
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  // MOR-6159: the PTT key promises what the gesture really does — the
+  // latch-capable style names the double-tap lock, the momentary style
+  // keeps the hold text. Kill-mutation: always title the key `pttHold`.
+  it.each([
+    ['latch', 'Transmits while held; double-tap to stay on transmit.'],
+    ['momentary', 'Transmits while held; release to receive.'],
+  ] as const)('PTT tooltip promises a lock only in the %s style', (style, title) => {
+    const pttStyle = vi.spyOn(runtime, 'pttStyle', 'get').mockReturnValue(style);
+    try {
+      const t = mountPanel();
+      expect(button(t).title).toBe(title);
+    } finally {
+      pttStyle.mockRestore();
+    }
   });
 
   it('keeps transmitting when the pointer leaves the PTT button, until the lift (MOR-3817)', () => {

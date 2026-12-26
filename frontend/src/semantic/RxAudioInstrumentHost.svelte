@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, onMount, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
@@ -474,7 +475,7 @@
     variant={hardware ? 'hardware-illuminated' : 'modern'}
     accentColor={hardware ? 'var(--v2-accent-cyan-alt)' : 'var(--v2-accent-cyan)'}
     shortcutHint={afShortcut}
-    title={reason ?? afShortcut ?? undefined}
+    title={controlTooltip('afLevel', reason, afShortcut)}
     accessibility={{ description: reason ?? null }}
   />
 {/snippet}
@@ -490,7 +491,7 @@
           seat={splitToggleSeat} renderer={finiteAppearance.toggle}
         />{/key}{/key}
       {:else}
-        <button type="button" class="rx-audio-choice" data-testid="rx-audio-split-toggle" title={disabledFieldReasonText(rx.routingSplit)}
+        <button type="button" class="rx-audio-choice" data-testid="rx-audio-split-toggle" title={controlTooltip('stereoSplit', disabledFieldReasonText(rx.routingSplit))}
           aria-pressed={splitBehavior.selected}
           disabled={!splitBehavior.available || splitBehavior.selected === undefined}
           onclick={() => splitBehavior.selected !== undefined
@@ -542,6 +543,7 @@
             <button
               type="button" role="radio" class="rx-audio-choice"
               data-testid={`rx-audio-monitor-${mode}`} data-mode={mode}
+              title={controlTooltip('monitorMode')}
               data-live-link={mode === 'live' ? rx.liveAudio.operational : undefined}
               aria-checked={monitorBehavior.isSelected(mode)}
               disabled={!monitorBehavior.available}
@@ -585,6 +587,7 @@
           <button
             type="button" role="radio" class="rx-audio-choice"
             data-testid={`rx-audio-focus-${focus}`}
+            title={controlTooltip('audioFocus')}
             aria-checked={focusBehavior.isSelected(focus)}
             disabled={!focusBehavior.available}
             onclick={() => focusBehavior.invoke(focus)}
@@ -606,6 +609,7 @@
         {...feedbackIntegratedControl}
         binding={channelGainBindings[channel]}
         label={`${channel.toUpperCase()} gain in decibels`}
+        title={controlTooltip('channelGain')}
         renderer="hbar" showLabel={false} showValue={false} compact={true}
         variant={hardware ? 'hardware-illuminated' : 'modern'}
         accentColor={hardware ? 'var(--v2-accent-cyan-alt)' : 'var(--v2-accent-cyan)'}
@@ -633,6 +637,7 @@
           <button
             type="button" role="radio" class="rx-audio-choice"
             data-testid={`rx-audio-split-${label}`}
+            title={controlTooltip('stereoSplit')}
             aria-checked={splitBehavior.isSelected(value)}
             disabled={!splitBehavior.available}
             onclick={() => splitBehavior.invoke(value)}
@@ -663,7 +668,7 @@
         <label class="rx-audio-mod-selector">
           <span>{t('core.modePanel.modInputLabel')}</span>
           <select
-            data-testid="rx-audio-mod-select" title={disabledFieldReasonText(rx.modInputSource)}
+            data-testid="rx-audio-mod-select" title={controlTooltip('modInput', disabledFieldReasonText(rx.modInputSource))}
             aria-label={t('core.modePanel.modInputAria')}
             value={modInputValue}
             disabled={!modInputBehavior.available}
@@ -704,7 +709,7 @@
       <!-- The one-click remedy, same command path as ModInputTxWarning's
            "Set LAN" (rule: a mismatch must never be a dead end). -->
       <button
-        type="button" data-testid="rx-audio-mod-set-lan"
+        type="button" data-testid="rx-audio-mod-set-lan" title={controlTooltip('setLan')}
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
         disabled={!setLanBehavior.available} onclick={() => setLanBehavior.invoke()}
       >Set LAN</button>

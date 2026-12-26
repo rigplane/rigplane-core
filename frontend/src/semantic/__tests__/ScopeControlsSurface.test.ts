@@ -230,7 +230,7 @@ describe('unread leaves render honestly, never fabricated (MOR-2545 owner rules)
   it.each(['The provider refused the scope hold state.', undefined])('explains unavailable scope hold %j', (message) => {
     const r = render(withSc({ hold: unread({ structural: true, operational: false, message }) }));
     expect(r.el('scope-hold')?.hasAttribute('disabled')).toBe(true);
-    expect(r.el('scope-hold')?.title).toBe(message ?? 'Not yet observed');
+    expect(r.el('scope-hold')?.title.split('\n')[1]).toBe(message ?? 'Not yet observed');
     r.dispose();
   });
   // `centerType` has no mode-applicability gate (unlike `mode` itself), so
@@ -371,7 +371,7 @@ describe('the hosted row look (MOR-2545 PR3 round 4, owner style B — HOSTED mo
     const r = render(base(), {}, { rowTail: true });
     const more = r.el('scope-more')!;
     expect(more.textContent).toBe('More ▾'); // en catalog: core.scope.more.button
-    expect(more.getAttribute('title')).toBe('More ▾');
+    expect(more.getAttribute('title')).toBe('More scope controls');
     expect(more.getAttribute('aria-label')).toBe('More scope controls');
     expect(r.el('scope-more-panel')).toBeNull();
     r.openMore();
@@ -408,7 +408,7 @@ describe('the hosted row look (MOR-2545 PR3 round 4, owner style B — HOSTED mo
     const more = r.el('scope-more')!;
     expect(more.textContent).toBe('⋯');
     expect(more.getAttribute('style')).toBe('--scope-key-width: 30px;');
-    expect(more.getAttribute('title')).toBeNull();
+    expect(more.getAttribute('title')).toBe('More scope controls');
     r.dispose();
   });
 
@@ -799,10 +799,10 @@ describe('handler guards are pinned independently of `disabled` (MOR-1304 F3)', 
   it.each([1, 3])('names why span is disabled in scope mode %i and offers one-tap CTR, in the row and in More', (mode) => {
     const onChoiceChange = vi.fn();
     const r = render(withSc({ mode: known(mode) }), { onChoiceChange });
-    expect(r.el('scope-span')!.title).toBe('SPAN works in CTR');
+    expect(r.el('scope-span')!.title.split('\n')[1]).toBe('SPAN works in CTR');
     const rowKey = r.el('scope-span-ctr')!;
     expect(rowKey.textContent).toBe('CTR');
-    expect(rowKey.title).toBe('SPAN works in CTR');
+    expect(rowKey.title).toBe('Follows your frequency so the span can be changed.');
     expect(rowKey.getAttribute('aria-label')).toBe('Switch to CTR');
     rowKey.click();
     flushSync();
@@ -819,7 +819,7 @@ describe('handler guards are pinned independently of `disabled` (MOR-1304 F3)', 
 
   it.each([0, 2])('no reason and no CTR key while span is usable in scope mode %i', (mode) => {
     const r = render(withSc({ mode: known(mode) }));
-    expect(r.el('scope-span')!.title).toBe('');
+    expect(r.el('scope-span')!.title).not.toContain('\n');
     expect(r.el('scope-span-ctr')).toBeNull();
     r.dispose();
   });

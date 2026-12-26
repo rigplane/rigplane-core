@@ -23,6 +23,7 @@
   Part of #837 / epic #818 LCD telemetry strip.
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { deriveAmberTelemetryProps } from '$lib/runtime/adapters/panel-adapters';
   import { formatVolts, formatAmps } from '../meter-utils';
   import AmberSparkline from './AmberSparkline.svelte';
@@ -77,7 +78,7 @@
 </script>
 
 <div class="amber-telemetry-strip">
-  <div class="tile" class:tile-empty={vdRaw === null}>
+  <div class="tile" class:tile-empty={vdRaw === null} title={controlTooltip('supplyVoltage')}>
     <div class="tile-head">
       <span class="tile-tag">VD</span>
       <span class="tile-value">{vdLabel(vdRaw)}</span>
@@ -87,7 +88,7 @@
     </div>
   </div>
 
-  <div class="tile" class:tile-empty={idRaw === null}>
+  <div class="tile" class:tile-empty={idRaw === null} title={controlTooltip('drainCurrent')}>
     <div class="tile-head">
       <span class="tile-tag">ID</span>
       <span class="tile-value">{idLabel(idRaw)}</span>

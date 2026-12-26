@@ -31,6 +31,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { ControlButton } from '$lib/Button';
   import { t } from '$lib/i18n';
@@ -93,6 +94,7 @@
           <div class="repeater-key">
             <ControlButton surface="hardware" indicatorStyle="edge-left" indicatorColor="cyan"
               active={toneBehavior.isSelected(mode)} disabled={!toneBehavior.available}
+              title={controlTooltip('repeaterTone')}
               data={{ testid: `repeater-tone-${mode}` }}
               role="radio" ariaChecked={toneBehavior.isSelected(mode)}
               armed={isPending} describedBy={isPending ? `${pendingId}-tone` : undefined}
@@ -109,6 +111,7 @@
           <div class="repeater-key">
             <ControlButton surface="hardware" indicatorStyle="edge-left" indicatorColor="cyan"
               active={shiftBehavior.isSelected(shift)} disabled={!shiftBehavior.available}
+              title={controlTooltip('repeaterShift')}
               data={{ testid: `repeater-shift-${shift}` }}
               role="radio" ariaChecked={shiftBehavior.isSelected(shift)}
               armed={isPending} describedBy={isPending ? `${pendingId}-shift` : undefined}
@@ -122,13 +125,13 @@
       <div class="repeater-stepper" data-testid="repeater-tone-freq">
         <span class="repeater-name">CTCSS</span>
         <button type="button" class="repeater-step-key scope-step-key" aria-label="Decrease CTCSS tone"
-          data-testid="repeater-tone-freq-down" disabled={!stepAvailable} onclick={() => step(-1)}>&#8249;</button>
+          data-testid="repeater-tone-freq-down" title={controlTooltip('repeaterToneFrequency')} disabled={!stepAvailable} onclick={() => step(-1)}>&#8249;</button>
         <output class="repeater-step-value" data-testid="repeater-tone-freq-value"
           data-pending={rxPending?.toneFreq === true}
           aria-describedby={rxPending?.toneFreq ? `${pendingId}-freq` : undefined}
         >{readingText(rx.toneFreq, formatToneHz)}</output>
         <button type="button" class="repeater-step-key scope-step-key" aria-label="Increase CTCSS tone"
-          data-testid="repeater-tone-freq-up" disabled={!stepAvailable} onclick={() => step(1)}>&#8250;</button>
+          data-testid="repeater-tone-freq-up" title={controlTooltip('repeaterToneFrequency')} disabled={!stepAvailable} onclick={() => step(1)}>&#8250;</button>
         {#if rxPending?.toneFreq}<span id={`${pendingId}-freq`} class="sr-only">{t('core.repeater.pendingAnnouncement')}</span>{/if}
       </div>
     {/if}
@@ -136,13 +139,13 @@
       <div class="repeater-stepper" data-testid="repeater-offset">
         <span class="repeater-name">OFFSET</span>
         <button type="button" class="repeater-step-key scope-step-key" aria-label="Decrease duplex offset"
-          data-testid="repeater-offset-down" disabled={!offsetStepAvailable} onclick={() => stepOffset(-1)}>&#8249;</button>
+          data-testid="repeater-offset-down" title={controlTooltip('repeaterOffset')} disabled={!offsetStepAvailable} onclick={() => stepOffset(-1)}>&#8249;</button>
         <output class="repeater-step-value" data-testid="repeater-offset-value"
           data-pending={rxPending?.offsetHz === true}
           aria-describedby={rxPending?.offsetHz ? `${pendingId}-offset` : undefined}
         >{readingText(rx.offsetHz, formatOffsetHz)}</output>
         <button type="button" class="repeater-step-key scope-step-key" aria-label="Increase duplex offset"
-          data-testid="repeater-offset-up" disabled={!offsetStepAvailable} onclick={() => stepOffset(1)}>&#8250;</button>
+          data-testid="repeater-offset-up" title={controlTooltip('repeaterOffset')} disabled={!offsetStepAvailable} onclick={() => stepOffset(1)}>&#8250;</button>
         {#if rxPending?.offsetHz}<span id={`${pendingId}-offset`} class="sr-only">{t('core.repeater.pendingAnnouncement')}</span>{/if}
       </div>
     {/if}

@@ -196,13 +196,13 @@ test('IC-7610: FIX names the disabled SPAN reason and returns to CTR in one tap 
     const spanStepper = page.getByTestId('scope-span').first();
     const spanUp = page.getByRole('button', { name: 'Increase scope span', exact: true }).first();
     await expect(spanUp).toBeEnabled();
-    await expect(spanStepper).not.toHaveAttribute('title', /./);
+    await expect(spanStepper).not.toHaveAttribute('title', /\n/);
     // Enter FIX: SPAN disables by design (MOR-4392) and now SAYS why.
     await clickPanorama(page, page.getByRole('radio', { name: 'FIX' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(1);
     await expect(spanUp).toBeDisabled();
-    await expect(spanStepper).toHaveAttribute('title', 'SPAN works in CTR');
+    await expect(spanStepper).toHaveAttribute('title', /\nSPAN works in CTR$/);
     const ctr = page.getByTestId('scope-span-ctr').first();
     await expect(ctr).toBeVisible();
     // The one-tap return writes scope mode 0 through the ordinary mode

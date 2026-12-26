@@ -314,7 +314,7 @@ describe('ActiveReceiverToggle', () => {
       const reasonId = sub.getAttribute('aria-describedby');
       expect(sub.disabled).toBe(true);
       expect(sub.hasAttribute('tabindex')).toBe(false);
-      expect(sub.title).toBe('SUB is unavailable');
+      expect(sub.title.split('\n')[1]).toBe('SUB is unavailable');
       expect(t.querySelector(`#${reasonId}`)?.textContent).toBe('SUB is unavailable');
       sub.disabled = false;
       sub.click();

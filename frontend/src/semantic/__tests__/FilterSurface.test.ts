@@ -171,7 +171,7 @@ describe('PBT held-reading explanations (MOR-4829)', () => {
         const input = s.input(`filter-${field}`)!;
         expect(input).not.toBeNull();
         expect(input.disabled).toBe(true);
-        expect(input.getAttribute('title')).toBe(message?.trim() ? message : null);
+        expect(input.getAttribute('title')?.split('\n')[1]).toBe(message?.trim() ? message : undefined);
       });
     }
   });
