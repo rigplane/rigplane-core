@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+
 ## [3.6.10] - 2026-12-25
 
 ### Fixed

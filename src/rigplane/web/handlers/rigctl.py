@@ -45,7 +45,7 @@ class _LineReader:
         self._lines: collections.deque[bytes] = collections.deque()
         self._limit = limit
         self._datachannel = datachannel
-        self._eof = False
+        self._eof = asyncio.Event()
         self._changed = asyncio.Event()
 
     async def _wait(self) -> None:
@@ -57,22 +57,22 @@ class _LineReader:
         if lines[-1] == "":
             lines.pop()
         for line in lines:
-            while len(self._lines) >= self._limit and not self._eof:
+            while len(self._lines) >= self._limit and not self._eof.is_set():
                 await self._wait()
-            if self._eof:
+            if self._eof.is_set():
                 return
             self._lines.append(line.encode("utf-8") + b"\n")
             self._changed.set()
 
-    def feed_eof(self) -> None:
-        self._eof = True
-        if self._datachannel:
+    def feed_eof(self, *, discard_pending: bool = False) -> None:
+        self._eof.set()
+        if self._datachannel or discard_pending:
             self._lines.clear()
         self._changed.set()
 
     async def readline(self) -> bytes:
         while not self._lines:
-            if self._eof:
+            if self._eof.is_set():
                 return b""
             await self._wait()
         line = self._lines.popleft()
@@ -98,7 +98,11 @@ class _MessageWriter:
         self._buffer = bytearray()
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        return self._peername if name == "peername" else default
+        if name == "peername":
+            return self._peername
+        if name == "rigctl_channel_closed":
+            return self._reader._eof
+        return default
 
     def write(self, data: bytes) -> None:
         if (
@@ -127,7 +131,7 @@ class _MessageWriter:
 
     def close(self) -> None:
         # What a closed socket does to its own reader: the loop sees EOF.
-        self._reader.feed_eof()
+        self._reader.feed_eof(discard_pending=True)
 
     async def wait_closed(self) -> None:
         await self._ws.close()
@@ -219,11 +223,10 @@ class RigctlChannelHandler:
         except (EOFError, OSError, WebSocketError):
             pass
         finally:
-            server_closed = reader._eof
-            reader.feed_eof()
+            server_closed = reader._eof.is_set()
+            reader.feed_eof(discard_pending=True)
             if (
-                self._datachannel
-                and not server_closed
+                not server_closed
                 and not session.done()
                 and not session.cancelling()
             ):
