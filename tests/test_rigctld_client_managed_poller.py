@@ -327,8 +327,10 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
             tasks.append(request)
             if on:
                 await await_until(
-                    lambda: rig.queue.has_commands
-                    or bool(gate._waiters[ExchangeTier.URGENT]),
+                    lambda: (
+                        rig.queue.has_commands
+                        or bool(gate._waiters[ExchangeTier.URGENT])
+                    ),
                     description="CAT key reaching the command queue or exchange gate",
                 )
             else:
@@ -343,8 +345,10 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
             max_reads = 2 if on else 1
             wire_deadline = clock() + max_reads * delay + 0.05
             await await_until_released(
-                lambda: command in rig.fake.commands_seen[offset:]
-                or clock() >= wire_deadline,
+                lambda: (
+                    command in rig.fake.commands_seen[offset:]
+                    or clock() >= wire_deadline
+                ),
                 clock,
                 step=0.005,
                 description="the PTT write on the wire",
@@ -355,10 +359,12 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
             completion_deadline = clock() + 2.0
             await await_until_released(
                 lambda: (
-                    request.done()
-                    and (not confirm or "U NB 1" in rig.fake.commands_seen[offset:])
-                )
-                or clock() >= completion_deadline,
+                    (
+                        request.done()
+                        and (not confirm or "U NB 1" in rig.fake.commands_seen[offset:])
+                    )
+                    or clock() >= completion_deadline
+                ),
                 clock,
                 step=0.01,
                 description="the CAT reply and any command queued behind confirmation",
