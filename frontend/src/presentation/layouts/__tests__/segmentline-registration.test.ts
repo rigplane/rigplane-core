@@ -57,7 +57,7 @@ describe('the peer-split entrypoint is registered in the real registry', () => {
   });
 });
 
-describe('the additional segmentline directions are registered for production', () => {
+describe('Panadapter First is registered for production', () => {
   it.each([
     [panadapterFirstLayout, panadapterFirstGlassGroup, 594],
   ] as const)('registers $id with its own fixed-native group', (layout, group, nativeH) => {

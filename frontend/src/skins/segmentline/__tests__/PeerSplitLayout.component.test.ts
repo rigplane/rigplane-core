@@ -204,7 +204,7 @@ const q = <T extends HTMLElement>(sel: string) => target.querySelector(sel) as T
 // its own, unrelated fixture reasons (a `__tests__` file, excluded from the
 // production "declared once" scan in `presentation/groups/__tests__/
 // contract.test.ts`).
-function render(displayVariant: 'peer' | 'dominant' | 'centerstage' | 'panadapter' = 'peer'): void {
+function render(displayVariant: 'peer' | 'centerstage' | 'panadapter' = 'peer'): void {
   target = document.createElement('div');
   document.body.appendChild(target);
   component = mount(PeerSplitLayout, {
@@ -261,7 +261,6 @@ describe('the peer-split chassis mounts', () => {
 
   it.each([
     ['peer', 'peer-split-display'],
-    ['dominant', 'dominant-unified-display'],
     ['centerstage', 'centerstage-display'],
     ['panadapter', 'panadapter-display'],
   ] as const)('routes the %s display through the same passive glass host', (displayVariant, testId) => {
@@ -269,7 +268,7 @@ describe('the peer-split chassis mounts', () => {
     const glass = q('[data-testid="peer-split-glass"]');
     expect(glass!.querySelector(`[data-testid="${testId}"]`)).not.toBeNull();
     expect(glass!.querySelectorAll(
-      '[data-testid="peer-split-display"], [data-testid="dominant-unified-display"], '
+      '[data-testid="peer-split-display"], '
       + '[data-testid="centerstage-display"], [data-testid="panadapter-display"]',
     )).toHaveLength(1);
     const expectedResource = displayVariant === 'panadapter'
@@ -392,8 +391,8 @@ describe('the selected segmentline face owns exactly one LCD source declaration 
   const source = readFileSync('src/skins/segmentline/PeerSplitLayout.svelte', 'utf8');
   const markup = source.replace(/<script[\s\S]*?<\/script>/, '').replace(/<style>[\s\S]*?<\/style>/, '');
 
-  it('maps the four display variants to the host-owned source contract', () => {
-    expect(source).toMatch(/displayVariant === 'dominant'\s*\|\|\s*displayVariant === 'centerstage'\s*\?\s*'audio-fft'/);
+  it('maps the three display variants to the host-owned source contract', () => {
+    expect(source).toMatch(/displayVariant === 'centerstage'\s*\?\s*'audio-fft'/);
     expect(source).toMatch(/displayVariant === 'panadapter'\s*\?\s*'hardware'/);
     expect(source).toMatch(/:\s*undefined/);
 
@@ -406,7 +405,6 @@ describe('the selected segmentline face owns exactly one LCD source declaration 
   it('keeps authority at the semantic host and forwards shared streams unchanged', () => {
     expect(source).toContain("import type { LcdSpectrumSource } from './lcd-display-contract';");
     expect(source).toMatch(/\{#snippet readonlyDisplay\(view: RadioViewModel, scopeStream: ScopeStream \| null, audioScopeStream: ScopeStream \| null\)\}/);
-    expect(source).toMatch(/<DominantUnifiedDisplay\s+\{model\}\s+\{scopeStream\}\s*\/>/);
     expect(source).toMatch(/<CenterstageDisplay\s+\{model\}\s+\{scopeStream\}\s*\/>/);
     expect(source).toMatch(/<PanadapterDisplay\s+\{model\}\s+\{scopeStream\}\s+\{audioScopeStream\}\s*\/>/);
     expect(source).toMatch(/\{#snippet peer\(\)\}<PeerSplitDisplay \{model\} scopeStream=\{audioScopeStream\} \/>\{\/snippet\}/);

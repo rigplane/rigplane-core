@@ -548,8 +548,6 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/skins/flagship-probe/__tests__/FlagshipProbe.component.test.ts::the panorama sits between the two rails, in both arrangements > template %i (%s) puts rx-tx first in the right rail",
   "src/skins/flagship-probe/__tests__/FlagshipProbe.component.test.ts::the rail floor > declares the measured one-key floor, and a rail width equal to it",
   "src/skins/flagship-probe/__tests__/FlagshipProbe.component.test.ts::the rail floor > never declares a rail width below the floor",
-  "src/skins/segmentline/__tests__/DominantUnifiedDisplay.component.test.ts::DominantUnifiedDisplay > forwards the selected shared stream into the receiver-qualified AF leaf",
-  "src/skins/segmentline/__tests__/DominantUnifiedDisplay.component.test.ts::DominantUnifiedDisplay > keeps stage geometry and state treatment styles in the owning component",
   "src/skins/segmentline/__tests__/LcdRfPanadapter.component.test.ts::LcdRfPanadapter > is passive and keeps resource ownership outside the renderer",
   "src/skins/segmentline/__tests__/PanadapterDisplay.component.test.ts::PanadapterDisplay > ghosts unknown frequency/facts and hides unsupported facts",
   "src/skins/segmentline/__tests__/PanadapterDisplay.component.test.ts::PanadapterDisplay > is passive and does not cross into resource or command ownership",
@@ -560,6 +558,6 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/skins/segmentline/__tests__/PeerSplitLayout.component.test.ts::the glass bezel keeps its own CSS after the chassis class it used to wear died (#2968) > keeps the wiring host passive and clipped to the native glass",
   "src/skins/segmentline/__tests__/PeerSplitLayout.component.test.ts::the glass forwards the shell-resolved scale floor to its stage (MOR-2259) > passes minScale to ScaledStage in the markup",
   "src/skins/segmentline/__tests__/PeerSplitLayout.component.test.ts::the selected segmentline face owns exactly one LCD source declaration (MOR-2328) > keeps authority at the semantic host and forwards shared streams unchanged",
-  "src/skins/segmentline/__tests__/PeerSplitLayout.component.test.ts::the selected segmentline face owns exactly one LCD source declaration (MOR-2328) > maps the four display variants to the host-owned source contract",
+  "src/skins/segmentline/__tests__/PeerSplitLayout.component.test.ts::the selected segmentline face owns exactly one LCD source declaration (MOR-2328) > maps the three display variants to the host-owned source contract",
   "src/skins/segmentline/__tests__/lcd-display-helpers.test.ts::LCD display helpers > reserves every census slot structurally against the widest text it can render",
 ]);

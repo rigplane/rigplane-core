@@ -14,7 +14,7 @@
  *   &theme=v2|none   load the components-v2 theme layer (default `v2`)
  *   &language=<id>   opt into a design language (MOR-1073; default: none)
  *   &mode=light      the language's light variant (explicit; dark is primary)
- *   &display=<id>    peer|dominant|centerstage|panadapter for peer-split glass
+ *   &display=<id>    peer|centerstage|panadapter for peer-split glass
  *
  * `theme=none` is not a styling preference — it is the honest reading of what
  * the cockpit gets today: `components-v2/theme/index` is imported by
@@ -56,7 +56,7 @@ const id = params.get('fixture') ?? 'topology-2-main-sub';
 const fixture = fixtureById(id);
 if (!fixture) throw new Error(`MOR-1070 harness: unknown fixture id "${id}"`);
 const displayParam = params.get('display') ?? 'peer';
-const displayVariants = ['peer', 'dominant', 'centerstage', 'panadapter'] as const;
+const displayVariants = ['peer', 'centerstage', 'panadapter'] as const;
 if (!displayVariants.includes(displayParam as typeof displayVariants[number])) {
   throw new Error(`MOR-2309 harness: unknown display variant "${displayParam}"`);
 }

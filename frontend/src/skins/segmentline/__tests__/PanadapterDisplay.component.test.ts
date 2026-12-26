@@ -44,7 +44,7 @@ const model: PeerSplitDisplayModel = {
   activeReceiver: receivers[0],
   top: {
     vox: indicator(), compressor: indicator(), split: indicator(), rit: indicator(),
-    tx: indicator(), tune: indicator(), atu: indicator(), antenna: known(1),
+    tx: indicator(), tune: indicator(), atu: indicator(),
   },
   offsets: {
     rit: { state: 'inactive', offsetHz: 0 },
@@ -73,6 +73,14 @@ function hardwareFrame(overrides: Partial<LcdSpectrumFrame> = {}): LcdSpectrumFr
   };
 }
 
+function audioFrame(overrides: Partial<LcdSpectrumFrame> = {}): LcdSpectrumFrame {
+  return {
+    source: 'audio-fft', receiver: 'MAIN', freshness: 'fresh',
+    startHz: 0, endHz: 24_000, pixels: new Uint8Array([0, 128, 255]),
+    ...overrides,
+  };
+}
+
 let component: ReturnType<typeof mount> | null = null;
 
 afterEach(() => {
@@ -83,7 +91,7 @@ afterEach(() => {
 
 function render(
   displayModel: PeerSplitDisplayModel = model,
-  pixelsByReceiver?: Partial<Record<'MAIN' | 'SUB', Uint8Array>>,
+  afFrame?: LcdSpectrumFrame,
   rfFrame?: unknown,
   rfPassband?: ScopePassbandDisplay,
 ): HTMLElement {
@@ -91,8 +99,7 @@ function render(
   document.body.appendChild(target);
   component = mount(PanadapterDisplay, {
     target, props: { model: { ...displayModel, rfPassband }, scopeStream: lcdStreamFixture(rfFrame),
-      audioScopeStream: pixelsByReceiver?.MAIN ? lcdStreamFixture({ source: 'audio-fft', receiver: 'MAIN',
-        freshness: 'fresh', startHz: 0, endHz: 24_000, pixels: pixelsByReceiver.MAIN }) : null },
+      audioScopeStream: lcdStreamFixture(afFrame) },
   });
   flushSync();
   return target;
@@ -239,26 +246,44 @@ describe('PanadapterDisplay', () => {
     expect(target.querySelector('.rf-passband')).toBeNull();
   });
 
-  it('preserves LcdAfFft safe-empty semantics in the active-receiver inset', () => {
-    const empty = render();
-    expect(empty.querySelector('[data-testid="lcd-af-fft"]')
-      ?.getAttribute('data-fft-mode')).toBe('safe-empty');
+  it.each(['MAIN', 'SUB'] as const)('renders one receiver-qualified AF inset with %s active', (receiver) => {
+    const activeModelReceivers: PeerSplitDisplayModel['receivers'] = [
+      { ...receivers[0], activity: receiver === 'MAIN' ? 'active' : 'inactive' },
+      { ...receivers[1], activity: receiver === 'SUB' ? 'active' : 'inactive',
+        operational: receiver === 'SUB', spectrum: receiver === 'SUB' ? 'waiting' : 'inactive' },
+    ];
+    const activeReceiver = activeModelReceivers[receiver === 'MAIN' ? 0 : 1];
+    const target = render({ ...model, receivers: activeModelReceivers, activeReceiver },
+      audioFrame({ receiver }), hardwareFrame({ receiver }));
 
-    if (component) unmount(component);
-    component = null;
-    document.body.innerHTML = '';
-
-    const rfOnly = render(model, { MAIN: new Uint8Array([0, 128, 255]) }, hardwareFrame());
-    expect(rfOnly.querySelectorAll('[data-testid="lcd-af-fft"]')).toHaveLength(1);
-    expect(rfOnly.querySelector('[data-testid="lcd-af-fft"]')
+    expect(target.querySelector(`[data-receiver="${receiver}"]`)?.getAttribute('data-column-activity')).toBe('active');
+    expect(target.querySelectorAll('[data-testid="lcd-filter-envelope"]')).toHaveLength(1);
+    expect(target.querySelector('[data-testid="lcd-filter-envelope"]')?.getAttribute('aria-label'))
+      .toBe(`${receiver} passive filter envelope`);
+    expect(target.querySelectorAll('[data-testid="lcd-af-fft"]')).toHaveLength(1);
+    expect(target.querySelector('[data-testid="lcd-af-fft"]')
       ?.getAttribute('data-fft-mode')).toBe('live');
-    expect(rfOnly.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
-    expect(rfOnly.querySelectorAll('[data-rf-bin]')).toHaveLength(4);
+    expect(target.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
+    expect(target.querySelectorAll('[data-rf-bin]')).toHaveLength(4);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['stale', audioFrame({ freshness: 'stale' })],
+    ['source mismatch', audioFrame({ source: 'hardware' })],
+    ['receiver mismatch', audioFrame({ receiver: 'SUB' })],
+    ['malformed', audioFrame({ endHz: 0, pixels: new Uint8Array([0]) })],
+  ] as const)('keeps the AF inset safe-empty for %s input', (_label, frame) => {
+    const target = render(model, frame);
+
+    expect(target.querySelector('[data-testid="lcd-af-fft"]')
+      ?.getAttribute('data-fft-mode')).toBe('safe-empty');
   });
 
   it('keeps AF geometry safe-empty when active receiver identity is unknown', () => {
-    const target = render({ ...model, activeReceiver: null });
+    const target = render({ ...model, activeReceiver: null }, audioFrame());
 
+    expect(target.querySelector('[data-testid="lcd-filter-envelope"]')).toBeNull();
     expect(target.querySelector('[data-testid="lcd-af-fft"]')
       ?.getAttribute('data-fft-mode')).toBe('safe-empty');
     expect(target.querySelector('[data-testid="lcd-rf-panadapter"]')

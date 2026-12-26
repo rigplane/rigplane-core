@@ -48,7 +48,7 @@ describe('registry sync — the pinned id spaces still match their live owners',
     expect(normalizeWorkspaceLayoutId('dual-receiver-cockpit')).toBe('auto');
   });
 
-  it('the MOR-1042 alias table has exactly the 4 known aliases', () => {
+  it('the MOR-1042 alias table has exactly the 5 known aliases', () => {
     expect(Object.keys(LEGACY_LAYOUT_ALIASES).length).toBe(5);
   });
 

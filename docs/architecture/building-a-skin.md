@@ -102,7 +102,7 @@ Register one for your own skin too, whichever shape it takes.
 No scaffold skin exists. The shapes in evidence: delegate into
 `RadioLayout`'s generic, manifest-driven mechanism (`sdr-test`,
 `desktop-v2`); delegate into `LcdLayout`'s variants (`lcd-cockpit`,
-`lcd-scope` and the three segmentline LCD skins); or compose your own, the way
+`lcd-scope`, `peer-split` and `panadapter-first`); or compose your own, the way
 `frontend/src/skins/dual-receiver-cockpit/DualReceiverCockpit.svelte`,
 `frontend/src/skins/dual-sdr-face/DualSdrFaceSkin.svelte` and
 `frontend/src/skins/flagship-probe/FlagshipProbeSkin.svelte` do, none of
@@ -118,7 +118,7 @@ its manifest declares. The QA-only `flagship-probe` skin, which declares most
 of them, touched 27 files when it landed (5f9acdee, #3398: "8 code + 19
 census tables"). Four places fail silently rather than loudly, each described
 below: a mode missing from `CANONICAL_LAYOUT_MODES` (step 5), a missing
-`StatusBar.svelte` picker entry (step 5), a canonical mode with no
+entry in the shared `skinOptions` list (step 5), a canonical mode with no
 `resolveSkinId` branch, which falls through to `DEFAULT_SKIN_ID` (step 5),
 and a `WIDTH_FOR` value that duplicates another skin's (step 2).
 
@@ -224,8 +224,9 @@ preference, and one of its links has no check behind it at all.
      required keys — include it.
    - **`frontend/src/lib/local-extensions/host-ui.ts`**. Add your layout to
      `skinOptions`, which supplies the StatusBar, Workspace Settings and
-     local-extension layout lists. `StatusBar.skin-options.test.ts` checks
-     visibility and display labels for the shared list.
+     local-extension layout lists. The array has no compile-time completeness
+     check. `StatusBar.skin-options.test.ts` checks visibility and display
+     labels for the shared list.
    - **`frontend/src/skins/registry.ts`**: add a branch to `resolveSkinId`.
      Read its existing doc comment first — the resolution order there is
      deliberate. A canonical mode with no branch falls through to
