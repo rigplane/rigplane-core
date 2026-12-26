@@ -3569,4 +3569,32 @@ describe('MOR-6727 — the unknown-identity pair is one clear card plus one comp
     });
     expect(none.querySelector('[data-standard-select-vfo][data-active="true"]')).toBeNull();
   });
+
+  it('keeps the compact readout out of keyboard reach and marked non-tunable', () => {
+    const onOpenFrequencyEntry = vi.fn();
+    const onTuneFrequency = vi.fn();
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({
+      viewModel: relativePair(7150000), appearance: 'standard',
+      onOpenFrequencyEntry, onTuneFrequency, onSelectVfo,
+    });
+    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
+    const readout = compact.querySelector<HTMLElement>('[data-vfo-freq]')!;
+    // The hooks the full card's readout carried: `KeyboardHandler` reads
+    // `data-freq-tunable="false"` to treat a readout as inert.
+    expect(readout.getAttribute('data-freq-tunable')).toBe('false');
+    expect(readout.getAttribute('data-display-state')).toBe('current');
+    expect(compact.querySelector('button, input, [tabindex], [role="button"]')).toBeNull();
+    for (const key of ['Enter', ' ', 'ArrowUp']) {
+      readout.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }
+    expect(onOpenFrequencyEntry).not.toHaveBeenCalled();
+    expect(onTuneFrequency).not.toHaveBeenCalled();
+    expect(onSelectVfo).not.toHaveBeenCalled();
+    // The active card's readout stays the keyboard's way to direct entry.
+    const active = root.querySelector<HTMLElement>(
+      '[data-vfo-active="true"] [data-vfo-freq][tabindex="0"]')!;
+    active.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(onOpenFrequencyEntry).toHaveBeenCalledTimes(1);
+  });
 });

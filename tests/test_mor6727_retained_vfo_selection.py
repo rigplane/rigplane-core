@@ -8,16 +8,20 @@ re-read on that link. It stays FRESH until something contradicts it:
 * a new CI-V session (reconnect) clears the whole store;
 * a failed select withdraws the claim;
 * a different select overwrites it;
-* a verified write that resolves differently drops it (the write path's
-  mismatch / failure handling).
+* a write whose verification contradicts the selection drops it (mismatch,
+  "neither register", failed probe). A verified write never renames it: on
+  this link the CI-V registers carry no A/B identity.
 
 Every other radio and link keeps the expiring observation it always had.
 """
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -41,29 +45,34 @@ def _ttl(model: str, path: FieldPath, transport: RadioTransport | None) -> float
 
 class TestRetainedSelectionTtl:
     @pytest.mark.parametrize("transport", list(RadioTransport))
-    def test_g7250_lan_selection_never_expires(
-        self, transport: RadioTransport
-    ) -> None:
+    def test_g7250_lan_selection_never_expires(self, transport: RadioTransport) -> None:
         ttl = _ttl("G7250", _ACTIVE_SLOT, transport)
         if transport is RadioTransport.LAN:
             assert ttl is None
         else:
-            assert ttl == _OBSERVATION_MAX_AGE_SECONDS[
-                ("receiver", "vfo", "active_slot")
-            ]
+            assert (
+                ttl == _OBSERVATION_MAX_AGE_SECONDS[("receiver", "vfo", "active_slot")]
+            )
 
     def test_g7250_lan_selection_without_transport_keeps_the_old_ttl(self) -> None:
         # Profile-only callers (no live link) cannot know the link, so they
         # keep the expiring stamp they always had.
-        assert _ttl("G7250", _ACTIVE_SLOT, None) == _OBSERVATION_MAX_AGE_SECONDS[
-            ("receiver", "vfo", "active_slot")
-        ]
+        assert (
+            _ttl("G7250", _ACTIVE_SLOT, None)
+            == _OBSERVATION_MAX_AGE_SECONDS[("receiver", "vfo", "active_slot")]
+        )
 
     def test_g7250_lan_other_leaves_still_expire(self) -> None:
         # The retention is scoped to the selection leaf: the selected
         # frequency keeps whatever stamp it always had (never None here).
-        assert _ttl("G7250", FieldPath.active("0", "freq_mode", "freq_hz"),
-                     RadioTransport.LAN) is not None
+        assert (
+            _ttl(
+                "G7250",
+                FieldPath.active("0", "freq_mode", "freq_hz"),
+                RadioTransport.LAN,
+            )
+            is not None
+        )
 
     @pytest.mark.parametrize("model", ["IC-7300", "IC-705", "IC-9700", "X6100"])
     @pytest.mark.parametrize(
@@ -72,9 +81,10 @@ class TestRetainedSelectionTtl:
     def test_other_radios_keep_the_expiring_selection(
         self, model: str, transport: RadioTransport | None
     ) -> None:
-        assert _ttl(model, _ACTIVE_SLOT, transport) == _OBSERVATION_MAX_AGE_SECONDS[
-            ("receiver", "vfo", "active_slot")
-        ]
+        assert (
+            _ttl(model, _ACTIVE_SLOT, transport)
+            == _OBSERVATION_MAX_AGE_SECONDS[("receiver", "vfo", "active_slot")]
+        )
 
     @pytest.mark.parametrize("model", ["IC-7300", "IC-705", "G7250"])
     def test_only_the_g7250_declares_an_unreported_link(self, model: str) -> None:
@@ -191,5 +201,156 @@ async def test_lan_select_keeps_a_fresh_selection_past_the_old_ttl(
 
         # A reconnect (a new CI-V session) contradicts the kept selection.
         store.begin_provider_generation()
+        with pytest.raises(KeyError):
+            store.snapshot().field(_ACTIVE_SLOT)
+
+
+def _ab_fake(slot_hz: tuple[int, int]):
+    """The G7250 register fake with A/B registers and fixed selectors."""
+    from test_g7250_local_api import _G7250OperatorFake  # noqa: PLC0415
+
+    fake = _G7250OperatorFake()
+    fake._slot_hz = slot_hz  # noqa: SLF001
+    fake.frequency_hz = slot_hz[0]
+    return fake
+
+
+def _panel_selects_a(fake) -> None:  # noqa: ANN001
+    fake._selected = 0  # noqa: SLF001
+    fake.frequency_hz = fake._slot_hz[0]  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "contradiction", ["mismatch", "neither register", "failed probe"]
+)
+async def test_lan_write_that_contradicts_the_selection_drops_the_letter(
+    monkeypatch: pytest.MonkeyPatch, contradiction: str
+) -> None:
+    from test_g7250_local_api import _addr, _http_state, _station  # noqa: PLC0415
+
+    slot_hz = (
+        (14_200_000, 14_200_000)
+        if contradiction == "failed probe"
+        else (7_138_000, 14_200_000)
+    )
+    fake = _ab_fake(slot_hz)
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        store = poller._state_store  # noqa: SLF001
+        await radio.set_vfo_slot("B")
+        assert store.snapshot().field(_ACTIVE_SLOT).value == "B"
+
+        if contradiction == "mismatch":
+            # A panel A/B press lands between the write and its readback.
+            fake._after_slot_write = lambda: _panel_selects_a(fake)
+            match = "the VFO selection changed on the radio"
+        elif contradiction == "neither register":
+            fake.frequency_hz = 21_000_000
+            match = "is neither"
+        else:
+            # The write is acknowledged and not applied.
+            def revert() -> None:
+                fake._slot_hz = slot_hz
+                fake.frequency_hz = slot_hz[1]
+
+            fake._after_slot_write = revert
+            match = "during the selection probe"
+
+        with pytest.raises(CommandError, match=match):
+            await radio.set_freq(14_234_000)
+        with pytest.raises(KeyError):
+            store.snapshot().field(_ACTIVE_SLOT)
+        served = await _http_state(*_addr(web))
+        assert served["fieldStatus"]["main.activeSlot"]["observed"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [TimeoutError, asyncio.CancelledError, CommandRejectedError]
+)
+async def test_lan_write_that_proves_nothing_keeps_the_letter(
+    monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    from test_g7250_local_api import _station  # noqa: PLC0415
+
+    async with _station(
+        monkeypatch, lan=True, fake=_ab_fake((7_138_000, 14_200_000))
+    ) as (_web, radio, _fake, _entries, _executed, poller):
+        store = poller._state_store  # noqa: SLF001
+        await radio.set_vfo_slot("B")
+
+        async def fail(slot: str, freq_hz: int) -> None:
+            raise failure()
+
+        monkeypatch.setattr(radio, "_write_absolute_slot_frequency", fail)
+        with pytest.raises(failure):
+            await radio.set_freq(14_234_000)
+        assert store.snapshot().field(_ACTIVE_SLOT).value == "B"
+
+
+@pytest.mark.asyncio
+async def test_lan_stale_contradiction_keeps_a_newer_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_g7250_local_api import _station  # noqa: PLC0415
+
+    fake = _ab_fake((7_138_000, 14_200_000))
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        _web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        store = poller._state_store  # noqa: SLF001
+        await radio.set_vfo_slot("B")
+
+        def newer_selection() -> None:
+            _panel_selects_a(fake)
+            # A later select has entered and left while this write was out.
+            radio._vfo_selection_epoch += 2  # noqa: SLF001
+
+        fake._after_slot_write = newer_selection
+        with pytest.raises(CommandError, match="selection changed on the radio"):
+            await radio.set_freq(14_234_000)
+        assert store.snapshot().field(_ACTIVE_SLOT).value == "B"
+
+
+@pytest.mark.asyncio
+async def test_lan_select_ack_from_before_a_reconnect_publishes_no_letter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_g7250_local_api import _station  # noqa: PLC0415
+
+    async with _station(monkeypatch, lan=True) as (
+        _web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        store = poller._state_store  # noqa: SLF001
+        send = radio._send_civ_expect  # noqa: SLF001
+
+        async def reconnect_after_ack(civ: bytes, **kwargs: object) -> object:
+            response = await send(civ, **kwargs)
+            # The caller resumes in the next CI-V generation.
+            radio._civ_epoch += 1  # noqa: SLF001
+            radio._forget_selection()  # noqa: SLF001
+            store.begin_provider_generation()
+            return response
+
+        with monkeypatch.context() as patch:
+            patch.setattr(radio, "_send_civ_expect", reconnect_after_ack)
+            await radio.set_vfo_slot("B")
         with pytest.raises(KeyError):
             store.snapshot().field(_ACTIVE_SLOT)

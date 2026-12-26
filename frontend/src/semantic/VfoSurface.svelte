@@ -1406,7 +1406,10 @@
       >
         <span class="vfo-role" title={nameReason}>{roleLabel(record)}</span>
         <span class="vfo-mode" class:vfo-mode-unlit={mode === null}>{mode ?? ''}{filter ? ` / ${filter}` : ''}</span>
-        <span class="vfo-freq" data-vfo-freq title={linkReason}
+        <span class="vfo-freq" data-vfo-freq data-freq-tunable="false"
+          data-display-state={record.display?.frequencyHz.state
+            ?? (record.frequencyHz == null ? 'unknown' : 'current')}
+          title={linkReason}
           >{formatFrequency(observationValue(record.display?.frequencyHz, record.frequencyHz))}</span>
       </div>
     </section>

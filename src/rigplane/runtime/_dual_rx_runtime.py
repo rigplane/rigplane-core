@@ -578,6 +578,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         is not an operator slot — a panel change re-points it behind our
         back — so the write routing stays probe-first and nothing is
         remembered here, even though the verified write resolved a slot.
+        That slot names a CI-V register, not VFO A or B (the registers are
+        unlabeled on this link), so it does not move the displayed letter
+        either; only a contradiction drops the letter.
         """
         transport = control_transport_of(self)
         absolute = _absolute_vfo_frequency_readback(self._profile, transport)
@@ -628,15 +631,26 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
+        def contradicted(error: CommandError) -> CommandError:
+            # The radio's answers no longer fit the selection, so the kept
+            # letter is dropped, unless a newer select or CI-V generation
+            # has settled it since.
+            self._remember_absolute_slot(
+                None, civ_epoch=civ_epoch, selection_epoch=selection_epoch
+            )
+            return error
+
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
             slot_b = await self._read_absolute_slot_frequency("B")
             if selected not in (slot_a, slot_b):
-                raise CommandError(
-                    f"the selected frequency {selected} Hz is neither "
-                    f"{self._absolute_slot_label('A')} ({slot_a} Hz) nor "
-                    f"{self._absolute_slot_label('B')} ({slot_b} Hz)"
+                raise contradicted(
+                    CommandError(
+                        f"the selected frequency {selected} Hz is neither "
+                        f"{self._absolute_slot_label('A')} ({slot_a} Hz) nor "
+                        f"{self._absolute_slot_label('B')} ({slot_b} Hz)"
+                    )
                 )
             if slot_a != slot_b:
                 slot = "A" if selected == slot_a else "B"
@@ -653,9 +667,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     if probed == freq_hz:
                         return "A", probe_ack
                     if await self._read_absolute_slot_frequency("A") != freq_hz:
-                        raise CommandError(
-                            f"{self._absolute_slot_label('A')} did not take {freq_hz} Hz "
-                            "during the selection probe"
+                        raise contradicted(
+                            CommandError(
+                                f"{self._absolute_slot_label('A')} did not take "
+                                f"{freq_hz} Hz during the selection probe"
+                            )
                         )
                 except BaseException:
                     # The probe's own failure is the one reported; a failed
@@ -683,7 +699,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
         observed = await FrequencyReadback.settle(freq_hz, read_selected)
         if observed != freq_hz:
-            raise mismatch(observed)
+            raise contradicted(mismatch(observed))
         return slot, ack
 
     async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
@@ -1487,20 +1503,19 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             rx_state.active_slot = norm_slot
             if civ_epoch == self._civ_epoch:
                 self._note_vfo_slot_selected(response)
-            if absolute:
+            if retain:
                 self._remember_absolute_slot(
                     norm_slot,
                     civ_epoch=civ_epoch,
                     selection_epoch=None,
                     frame=response,
                 )
-            elif unreported:
-                # MOR-6727: the display letter only. The ACK proves which
-                # slot the operator chose; the write routing stays
-                # probe-first (`_absolute_vfo_slot` cleared below) because
-                # on this link a selector is not an operator slot.
-                self._publish_absolute_slot(norm_slot, frame=response)
-                self._absolute_vfo_slot = None
+                if not absolute:
+                    # MOR-6727: the display letter only. The ACK proves which
+                    # slot the operator chose; the write routing stays
+                    # probe-first because on this link a selector is not an
+                    # operator slot.
+                    self._absolute_vfo_slot = None
 
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
