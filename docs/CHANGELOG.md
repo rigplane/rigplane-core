@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- LIVE receive audio restarts once when the radio comes back after an outage. (MOR-6695)
+
 ## [3.6.10rc2] - 2026-12-25
 
 ### Fixed

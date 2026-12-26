@@ -12,7 +12,7 @@
  */
 
 import { radio, subscribeRadioState } from '$lib/stores/radio.svelte';
-import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 import {
   getConnectionStatus,
   isConnected,
@@ -97,8 +97,8 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
-  /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
-  private _rxRadioWasAway = false;
+  /** MOR-6056: track an outage until LIVE has been asked on a ready radio. */
+  private _rxRadioWasAway: boolean | 'started-while-degraded' = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -154,7 +154,8 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          this._startRxAudio();
+          // acquire() calls the driver synchronously before storing a new LIVE lease.
+          this._startRxAudio(this._rxAudioLease !== null);
           return audioManager;
         },
         stop: () => {
@@ -556,39 +557,61 @@ class FrontendRuntime {
     };
   }
 
-  private _startRxAudio(): void {
-    this._rxRadioWasAway = radio.current?.connection?.radioReady !== true;
+  private _rxRadioCanStart(state: ServerState | null): boolean {
+    if (!state?.connection || !capabilitiesMatchGeneration(state.providerGeneration)) return false;
+    // A connected backend can serve RX even if its command stream is degraded.
+    const cause = state.radioHealth?.likelyCause;
+    return state.connection.radioReady || (
+      state.connection.rigConnected
+      && cause !== 'radio_not_connected'
+      && cause !== 'radio_powered_off_likely'
+      && cause !== 'operator_disconnected'
+    );
+  }
+
+  private _startRxAudio(automatic = false): void {
+    if (this._ended || !systemController.clientConnected) return;
+    // A provider rollover can republish capabilities before its state is committed.
+    const state = radio.current;
+    const canStart = this._rxRadioCanStart(state);
+    this._rxRadioWasAway = !canStart;
+    if (automatic && !canStart) return;
+    if (canStart && state?.connection.radioReady === false) {
+      this._rxRadioWasAway = 'started-while-degraded';
+    }
     audioManager.startRx();
   }
 
-  /** LIVE is still wanted but not running: the station refused the start. */
+  /** LIVE is still wanted and its resource driver has started. */
   private _rxStoppedUnderDemand(): boolean {
-    return this._rxAudioLease !== null && !audioManager.rxEnabled
-      && presentationResources.snapshot('rx-audio').activeHandle !== undefined;
+    if (this._rxAudioLease === null || audioManager.rxEnabled) return false;
+    const resource = presentationResources.snapshot('rx-audio');
+    // The matching state can arrive before the host adopts the driver's handle.
+    return resource.activeHandle !== undefined || resource.pending?.kind === 'start';
   }
 
   /**
-   * MOR-6056: a start asked while the radio is away is refused, and the control
-   * socket may stay open through the outage (MOR-6111), so no reconnect asks
-   * again. Ask once when the radio state says the radio is ready again.
+   * Resume LIVE after a deferred resource restart or a refused start during
+   * an outage, even when the control socket stayed open (MOR-6111).
    */
   private _resumeRxAfterRadioReturn(state: ServerState | null): void {
-    if (state?.connection?.radioReady !== true) {
+    if (!this._rxRadioCanStart(state)) {
       this._rxRadioWasAway = true;
       return;
     }
     if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
-    // A disconnect in progress still delivers state; it must not restart audio.
-    if (!systemController.clientConnected) return;
-    this._startRxAudio();
+    // A degraded link can get one attempt. After a refusal, wait for readiness.
+    if (this._rxRadioWasAway === 'started-while-degraded' && state?.connection.radioReady !== true) return;
+    this._startRxAudio(true);
   }
 
   setRxLive(live: boolean): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
-      } else if (!this._ended && getAudioState().rxError && this._rxStoppedUnderDemand()) {
-        // A LIVE press after a refusal asks again.
+      } else if (!this._ended && (getAudioState().rxError || this._rxRadioWasAway)
+        && this._rxStoppedUnderDemand()) {
+        // A LIVE press asks immediately even if the automatic restart was deferred.
         this._startRxAudio();
       }
       return;
