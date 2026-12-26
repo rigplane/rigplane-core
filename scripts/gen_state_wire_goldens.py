@@ -46,7 +46,7 @@ state payloads are left out to keep the committed file small.
   only here. The frontend companion
   ``semantic-scope-projection.component.test.ts`` replays both documents
   through the real ws-client and scope wiring. MOR-4565: the shipped G7250
-  is ``none`` over LAN (no A/B identity, and the capabilities body says the
+  has ``unlabeled`` registers over LAN (no A/B identity, and the capabilities body says the
   link does not report a VFO change made on the radio), so the
   ``connectedLanAbsolute*`` entries are produced on the synthetic absolute
   profile of MOR-5291 (``tests/_g7250_absolute_profile.py``) and keep

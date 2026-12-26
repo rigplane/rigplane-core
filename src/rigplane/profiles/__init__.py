@@ -571,7 +571,7 @@ class FilterWidthEncodingByTransport:
 
 
 #: Values ``[vfo].readback`` and ``[vfo].readback_by_transport`` may name.
-VfoReadback: TypeAlias = Literal["absolute", "selected_unselected", "none"]
+VfoReadback: TypeAlias = Literal["absolute", "unlabeled", "selected_unselected", "none"]
 
 
 @dataclass(frozen=True)
@@ -1283,6 +1283,10 @@ class RadioProfile:
         """
         override = self.vfo_readback_by_transport.for_transport(transport)
         return override if override is not None else self.vfo_readback
+
+    def vfo_registers_unlabeled(self, transport: RadioTransport) -> bool:
+        """Whether CI-V selector registers have no stable VFO identity on this link."""
+        return self.vfo_readback_for_transport(transport) == "unlabeled"
 
     def front_panel_vfo_change_unreported(self, transport: RadioTransport) -> bool:
         """Whether *transport* does not report a VFO change made on the radio.

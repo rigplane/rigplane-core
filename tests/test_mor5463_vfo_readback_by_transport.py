@@ -12,8 +12,8 @@ backend's transport — never from the model name or ``has_lan``.
 
 MOR-4565 (bench G7250, firmware 2.0.1, 2026-12-25): over LAN ``25 00``
 follows the VFO selected when the session connected, not VFO A, so the LAN
-entry is ``"none"``: the table is now
-``{ lan = "none", serial = "selected_unselected" }`` and the LAN link
+entry is ``"unlabeled"``: the table is now
+``{ lan = "unlabeled", serial = "selected_unselected" }`` and the LAN link
 polls only the selected readout.
 """
 
@@ -59,10 +59,10 @@ _SLOT_B = FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")
 
 
 class TestReadbackByTransportProfileData:
-    def test_g7250_declares_lan_none_serial_selected_unselected(self) -> None:
+    def test_g7250_declares_lan_unlabeled_serial_selected_unselected(self) -> None:
         profile = get_radio_profile("G7250")
         assert profile.vfo_readback == "none"
-        assert profile.vfo_readback_for_transport(RadioTransport.LAN) == "none"
+        assert profile.vfo_readback_for_transport(RadioTransport.LAN) == "unlabeled"
         assert (
             profile.vfo_readback_for_transport(RadioTransport.SERIAL)
             == "selected_unselected"
@@ -75,7 +75,7 @@ class TestReadbackByTransportProfileData:
         for model, rig in sorted(discover_rigs(RIGS_DIR).items()):
             by_transport = rig.vfo_readback_by_transport
             if model == "G7250":
-                assert by_transport.lan == "none"
+                assert by_transport.lan == "unlabeled"
                 assert by_transport.serial == "selected_unselected"
             else:
                 assert by_transport.serial is None, model
@@ -221,16 +221,16 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
     serial = acquisition_query_resolver_for_profile(
         profile, transport=RadioTransport.SERIAL
     )
-    # LAN (MOR-4565: `none`): the selected readout is 25 00 / 26 00 and
+    # LAN (MOR-4565: `unlabeled`): the selected readout is 03 / 04 and
     # nothing else is read — no A/B slot, no unselected pair.
     for path in (_SLOT_A, _SLOT_B, _UNSELECTED_FREQ, _UNSELECTED_MODE):
         assert lan(path) is None, path
     selected = lan(_ACTIVE)
     assert selected is not None
-    assert (selected.command, selected.data) == (0x25, b"\x00")
+    assert (selected.command, selected.data) == (0x03, b"")
     lan_mode = lan(_ACTIVE_MODE)
     assert lan_mode is not None
-    assert (lan_mode.command, lan_mode.data) == (0x26, b"\x00")
+    assert (lan_mode.command, lan_mode.data) == (0x04, b"")
     # Serial: no slot reads; selected is 25 00, unselected is 25 01/26 01.
     assert serial(_SLOT_A) is None
     assert serial(_SLOT_B) is None
@@ -271,7 +271,7 @@ def test_g7250_declares_only_the_vfo_leaves_its_link_can_read() -> None:
     unresolvable reads as failed.
 
     MOR-4565: no link of the radio reads VFO A/B, so the slot leaves are no
-    longer declared at all; the LAN link (`none`) drops the unselected pair
+    longer declared at all; the LAN link (`unlabeled`) drops the unselected pair
     that the serial link reads.
     """
     profile = get_radio_profile("G7250")
@@ -324,12 +324,11 @@ def _observations(radio, command: int, data: bytes):  # noqa: ANN001, ANN202
     return radio._civ_runtime._observations_from_frame(frame)
 
 
-def test_g7250_lan_25_00_is_the_selected_readout() -> None:
-    """MOR-4565: over LAN ``25 00`` names no VFO A — it is the selected readout,
-    the same leaf it files under on the USB link."""
+def test_g7250_lan_selector_replies_do_not_publish_state() -> None:
     radio = IcomRadio(host="192.0.2.1", model="G7250")
-    (observed,) = _observations(radio, 0x25, b"\x00" + bcd_encode(7_100_000))
-    assert (observed.path, observed.value) == (_ACTIVE, 7_100_000)
+    for selector in (0, 1):
+        assert _observations(radio, 0x25, bytes([selector]) + bcd_encode(7_100_000)) == ()
+        assert _observations(radio, 0x26, bytes([selector, 1, 0, 2])) == ()
 
 
 def test_absolute_25_answers_are_slots_on_a_profile_that_declares_it() -> None:

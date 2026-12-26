@@ -420,22 +420,12 @@ fixed = true
 
 [vfo]
 scheme = "ab"
-# MOR-5463 (bench sweep MOR-5458, 2026-12-07): CI-V 0x25/0x26 selectors
-# mean different things per link — over USB serial they address the
-# selected/unselected VFO (so 25 00 is the selected VFO, as in v3.6.1).
-# MOR-4565 (bench G7250, firmware 2.0.1, 2026-12-25) withdrew the LAN
-# "absolute" of MOR-5291: over LAN `25 00` follows the VFO that was
-# selected when the session connected, not VFO A. A session opened with B
-# selected reads B's frequency in `25 00` and A's in `25 01`. A later A/B
-# change made on the radio's panel is not reported and is visible in no
-# LAN read: in one short transmission the radio transmitted on the
-# panel's VFO while LAN still read the old one. The LAN link therefore
-# names no A/B identity ("none": the selected frequency without a
-# letter) and polls no A/B slot and no unselected leaf. USB serial is
-# unaffected. The shared runtime resolves this per connection transport;
-# no other profile declares the table, so every other radio keeps its
-# base [vfo].readback on every transport.
-readback_by_transport = { lan = "none", serial = "selected_unselected" }
+# USB serial exposes selected/unselected registers (MOR-5463).
+# On LAN the 25 selectors are fixed across 07 on V1.0.1, but follow the
+# session's selection on 2.0.1. Neither provides a stable A/B identity.
+# Read the selected frequency and mode with 03/04. To tune it, match 03
+# against both 25 registers and verify the write with 03 (MOR-5291, MOR-4565).
+readback_by_transport = { lan = "unlabeled", serial = "selected_unselected" }
 # MOR-4565: the links that do not report a VFO change made on the radio.
 # Declared for LAN only, for the reason above. USB serial is not listed:
 # its selected/unselected readings trade places after a panel A/B press,

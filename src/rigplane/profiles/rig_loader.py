@@ -173,7 +173,7 @@ VALID_KEYBOARD_MODIFIERS = {"SHIFT", "CTRL", "ALT", "META"}
 VALID_AUDIO_SAMPLE_RATES_HZ = {8000, 12000, 16000, 24000, 48000}
 VALID_BROWSER_RX_TRANSPORTS = {"auto", "pcm", "opus"}
 VALID_RX_AUDIO_CHANNELS = {"mix", "left", "right"}
-VALID_VFO_READBACK = {"absolute", "selected_unselected", "none"}
+VALID_VFO_READBACK = {"absolute", "unlabeled", "selected_unselected", "none"}
 VALID_SPLIT_TX_TARGETS = {"none", "main_unselected", "sub_receiver"}
 # How a transceiver-wide reply (no receiver of its own) names the
 # transmitting receiver. ``main_unless_split``: MAIN, or SUB while a FRESH

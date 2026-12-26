@@ -1441,8 +1441,13 @@ def command_intent_from_request(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
+    publish_vfo_slot: bool = True,
 ) -> CommandIntent:
-    """Normalize a production command request into a backend-neutral intent."""
+    """Normalize a production command request into a backend-neutral intent.
+
+    For a link with unlabeled VFO registers, a slot selection is a command
+    without an optimistic active-slot value.
+    """
 
     if command_descriptor(name) is not None:
         return bind_command_intent(
@@ -1532,7 +1537,9 @@ def command_intent_from_request(
         raw_vfo = normalized.get("vfo", "A")
         receiver_count = _receiver_count_value(normalized)
         active_slot = _active_slot_value(raw_vfo, receiver_count=receiver_count)
-        if active_slot is not None:
+        if not publish_vfo_slot:
+            normalized.pop("active_slot", None)
+        elif active_slot is not None:
             normalized["active_slot"] = active_slot
         active = _active_receiver_value(raw_vfo, receiver_count=receiver_count)
         if active is not None:

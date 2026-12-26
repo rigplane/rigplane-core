@@ -2280,6 +2280,10 @@ class ControlHandler:
                 power_max_watts=power_max_watts,
                 power_min_watts=power_min_watts,
                 power_write_quantum=power_write_quantum,
+                publish_vfo_slot=not (
+                    isinstance(profile, RadioProfile)
+                    and profile.vfo_registers_unlabeled(control_transport_of(self._radio))
+                ),
             )
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":

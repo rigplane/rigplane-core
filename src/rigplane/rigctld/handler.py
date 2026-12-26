@@ -45,6 +45,7 @@ from ..core.radio_protocol import (
     RelativeVfoReadbackCapable,
 )
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
+from ..core.radio_transport import control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from ..core.state_pipeline_contracts import (
     CommandIntent,
@@ -2732,7 +2733,16 @@ class RigctldHandler:
             return
         raise ValueError(f"Unknown VFO arg: {vfo_arg!r}")
 
+    def _vfo_registers_unlabeled(self) -> bool:
+        profile = getattr(self._radio, "profile", None)
+        return isinstance(profile, RadioProfile) and profile.vfo_registers_unlabeled(
+            control_transport_of(self._radio)
+        )
+
     async def _cmd_get_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
+        if self._vfo_registers_unlabeled():
+            self._radio_state()
+            return RigctldResponse(values=["currVFO"])
         active_vfo = self._project_active_vfo_name()
         if active_vfo is None:
             # The active-VFO projection is not fresh yet (or absent). On a CAT
@@ -2767,6 +2777,7 @@ class RigctldHandler:
             source="rigctld",
             command_id=f"rigctld-set-vfo-{time.monotonic_ns()}",
             session_id=self._session_id(),
+            publish_vfo_slot=not self._vfo_registers_unlabeled(),
         )
         if self._managed_tx_authority is None:
             dropped = self._defer_write_gate(intent)

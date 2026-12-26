@@ -895,7 +895,9 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
 def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
     effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
     # Keep the existing presentation for absolute frequency-only links.
-    if effective == "absolute" and profile.vfo_readback == "none":
+    if effective == "unlabeled" or (
+        effective == "absolute" and profile.vfo_readback == "none"
+    ):
         return "none"
     return effective
 

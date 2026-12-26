@@ -159,11 +159,15 @@ class _G7250OperatorFake(CivSerialFake):
         # The slot `07 00` / `07 01` selected (0 = A, 1 = B). With `_slot_hz`
         # set, `03` answers that slot and `25 0x` + BCD writes slot x only.
         self._selected = 0
+        self._selectors_follow_selection = False
         # Called after a `25 0x` + BCD write is applied (another client's
         # select landing between a write and its `03` readback).
         self._after_slot_write: Any = None
         self._after_select: Any = None
         self._after_frequency_read: Any = None
+
+    def _selector_slot(self, selector: int) -> int:
+        return selector ^ self._selected if self._selectors_follow_selection else selector
 
     def _apply_slot_write(self, slot: int, hz: int) -> None:
         assert self._slot_hz is not None
@@ -201,7 +205,9 @@ class _G7250OperatorFake(CivSerialFake):
                 and parsed.data[0] in (0, 1)
                 and self._slot_hz is not None
             ):
-                self._apply_slot_write(parsed.data[0], bcd_decode(parsed.data[1:]))
+                self._apply_slot_write(
+                    self._selector_slot(parsed.data[0]), bcd_decode(parsed.data[1:])
+                )
                 return self._ack()
             if parsed.command == 0x11:
                 if parsed.data:
@@ -257,7 +263,9 @@ class _G7250OperatorFake(CivSerialFake):
                     CONTROLLER_ADDR,
                     self._civ_addr,
                     0x25,
-                    data=bytes(parsed.data) + bcd_encode(self._slot_hz[parsed.data[0]]),
+                    data=bytes(parsed.data) + bcd_encode(
+                        self._slot_hz[self._selector_slot(parsed.data[0])]
+                    ),
                 )
             # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
             # stores the frequency (the radio applies it and answers FB,
@@ -286,6 +294,7 @@ async def _station(
     lan: bool = False,
     manual_consumer: bool = True,
     profile: RadioProfile | None = None,
+    fake: _G7250OperatorFake | None = None,
 ) -> AsyncIterator[
     tuple[WebServer, Any, _G7250OperatorFake, list[Any], asyncio.Event, RadioPoller]
 ]:
@@ -299,7 +308,8 @@ async def _station(
     profile (MOR-4565: the absolute A/B link of MOR-5291, which no shipped
     transport declares any more — see ``_absolute_g7250``).
     """
-    fake = _G7250OperatorFake()
+    if fake is None:
+        fake = _G7250OperatorFake()
     if lan:
         from rigplane.backends.ic705.serial import XieguSerialRadio
 
@@ -707,11 +717,12 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
     assertion and the no-``05`` assertion below both fail there, while
     the served readback alone would stay green.
 
-    MOR-4565: over LAN the selector is not VFO A. Whatever VFO was
-    selected first, the tune is ``25 00`` (the VFO the session started
-    on), never ``25 01`` read as "B".
+    This fake follows the session's selection with selector 00.
     """
-    async with _station(monkeypatch, lan=True) as (
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (7_138_000, 14_200_000)
+    fake._selectors_follow_selection = True
+    async with _station(monkeypatch, lan=True, fake=fake) as (
         web,
         _radio,
         fake,
@@ -729,7 +740,9 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         # FE FE A0 E0 25 00 00 00 28 07 00 FD on the wire. 0x25 carries no
         # sub-command byte, so the frame parses with sub None and the 00
         # selector rides in the payload ahead of the 5 BCD bytes.
-        written = _single_set(fake, 0x25, None)
+        (written,) = [
+            frame for frame in fake.commands if frame.command == 0x25 and len(frame.data) == 6
+        ]
         assert written.to_addr == _CIV_ADDR
         assert written.sub is None
         assert bytes(written.data) == b"\x00" + bcd_encode(7_280_000)

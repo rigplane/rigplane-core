@@ -1,7 +1,6 @@
 """The Xiegu G7250 as the absolute A/B link of MOR-5291: a synthetic profile.
 
-Shared by ``tests/test_g7250_local_api.py`` and
-``scripts/gen_state_wire_goldens.py`` so both build the same radio.
+Shared by the absolute A/B tests and state-wire golden generator.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ def absolute_g7250() -> RadioProfile:
     """The G7250 with the declaration it had in MOR-5291.
 
     MOR-4565: no transport of the shipped G7250 reads VFO A/B any more
-    (LAN is ``none``, USB serial selected/unselected), so the absolute code
+    (LAN registers are ``unlabeled``, USB serial selected/unselected), so the absolute code
     path has no shipped profile left. The tests keep covering it on this
     radio with the declaration it had then: absolute on every transport
     (so both the serial-wire fake behind a LAN-declared backend and the
