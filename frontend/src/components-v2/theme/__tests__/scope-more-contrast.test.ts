@@ -47,10 +47,26 @@ function declared(body: string, property: string): string {
   return match![1].replace('!important', '').trim();
 }
 
-/** Follow var() and its fallback to a literal. */
+/** Present in the tokens of a light theme only. */
+const LIGHT_SCHEME = '--test-light-scheme';
+
+/** `light-dark(A, B)` paints A in a light theme and B in a dark one. */
+function branch(value: string, tokens: Tokens): string {
+  const inner = value.match(/^light-dark\(([\s\S]*)\)$/)?.[1];
+  if (inner === undefined) return value;
+  let open = 0;
+  const comma = [...inner].findIndex((c) => {
+    open += c === '(' ? 1 : c === ')' ? -1 : 0;
+    return c === ',' && open === 0;
+  });
+  return (LIGHT_SCHEME in tokens ? inner.slice(0, comma) : inner.slice(comma + 1)).trim();
+}
+
+/** Follow light-dark(), var() and its fallback to a literal. */
 function literal(value: string, tokens: Tokens, depth = 0): string {
-  const ref = value.trim().match(/^var\(\s*(--[\w-]+)\s*(?:,\s*([\s\S]+))?\)$/);
-  if (!ref) return value.trim();
+  const text = branch(value.trim(), tokens);
+  const ref = text.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*([\s\S]+))?\)$/);
+  if (!ref) return text;
   const next = tokens[ref[1]] ?? ref[2];
   expect(next && depth < 9, `cannot resolve ${value}`).toBeTruthy();
   return literal(next, tokens, depth + 1);
@@ -105,7 +121,9 @@ const base = {
 const themes = readdirSync(join(THEME_DIR, 'themes')).filter((f) => f.endsWith('.css')).map((file) => {
   const id = file.replace(/\.css$/, '');
   const own = tokensOf(readFileSync(join(THEME_DIR, 'themes', file), 'utf8'));
-  return { id, own, tokens: { ...base, ...own }, light: getAvailableThemes().find((t) => t.id === id)?.category === 'light' };
+  const light = getAvailableThemes().find((t) => t.id === id)?.category === 'light';
+  const tokens: Tokens = { ...base, ...own, ...(light ? { [LIGHT_SCHEME]: 'light' } : {}) };
+  return { id, own, tokens, light };
 });
 const all = [{ id: ':root', own: {} as Tokens, tokens: base as Tokens, light: false }, ...themes];
 const light = all.filter((t) => t.light);
