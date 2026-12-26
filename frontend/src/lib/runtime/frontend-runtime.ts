@@ -131,14 +131,17 @@ class FrontendRuntime {
   });
 
   constructor() {
-    // TX audio failures reach the operator through the existing notification
-    // bus; lib/audio must not import transport directly
+    // Audio failures reach the operator through the existing notification
+    // bus; lib/audio must not import the notification transport directly
     // (radio-authority/structural-boundary), so the sink is injected here.
     audioManager.setOperatorNotifier((level, message, code, params) => (
       params
         ? transport.emitLocalNotification(level, message, code, params)
         : transport.emitLocalNotification(level, message, code)
-    ));
+    ), {
+      retryPending: () => this._rxRestartPending(),
+      clearFailures: (codes) => transport.clearLocalNotifications(codes),
+    });
 
     presentationResources.configure('hardware-scope', {
       available: false,
@@ -579,7 +582,7 @@ class FrontendRuntime {
     if (canStart && state?.connection.radioReady === false) {
       this._rxRadioWasAway = 'started-while-degraded';
     }
-    audioManager.startRx();
+    audioManager.startRx({ automatic });
   }
 
   /** LIVE is still wanted and its resource driver has started. */
@@ -588,6 +591,11 @@ class FrontendRuntime {
     const resource = presentationResources.snapshot('rx-audio');
     // The matching state can arrive before the host adopts the driver's handle.
     return resource.activeHandle !== undefined || resource.pending?.kind === 'start';
+  }
+
+  private _rxRestartPending(): boolean {
+    return !this._ended && systemController.clientConnected
+      && this._rxRadioWasAway !== false && this._rxStoppedUnderDemand();
   }
 
   /**
@@ -599,7 +607,7 @@ class FrontendRuntime {
       this._rxRadioWasAway = true;
       return;
     }
-    if (!this._rxRadioWasAway || !this._rxStoppedUnderDemand()) return;
+    if (!this._rxRestartPending()) return;
     // A degraded link can get one attempt. After a refusal, wait for readiness.
     if (this._rxRadioWasAway === 'started-while-degraded' && state?.connection.radioReady !== true) return;
     this._startRxAudio(true);
