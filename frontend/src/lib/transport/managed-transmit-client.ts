@@ -11,7 +11,7 @@ export class ManagedTransmitError extends Error {
 }
 
 export class ManagedTransmitClient {
-  async snapshot(): Promise<ManagedTransmitDocument> { const response = await apiFetch(BASE, { headers: getAuthHeaders() }); if (!response.ok) throw new Error(`managed transmit snapshot: ${response.status}`); return validateManagedTransmitDocument(await response.json()); }
+  async snapshot(): Promise<ManagedTransmitDocument> { const response = await apiFetch(BASE, { headers: getAuthHeaders(), cache: 'no-store' }); if (!response.ok) throw new Error(`managed transmit snapshot: ${response.status}`); return validateManagedTransmitDocument(await response.json()); }
   async command(operation: 'transmit_on' | 'force_off'): Promise<'accepted' | 'rejected'> {
     if (operation === 'transmit_on') {
       controllerClient.assertHostAction();

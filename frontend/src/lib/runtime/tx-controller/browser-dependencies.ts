@@ -1,13 +1,13 @@
 import { getTxAudioControl } from '$lib/runtime/adapters/tx-adapter';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitIsStale,
-  managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
+  managedTransmitRemainingMs, managedTransmitSnapshot, receiveManagedTransmitSnapshot, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 import { ControllerClientError } from '$lib/transport/controller-client';
-import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
+import { managedTxRefusalToastCode, validateManagedTransmitDocument } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
 import {
@@ -220,6 +220,19 @@ export function createManagedBrowserDependencies() {
         if (message.type !== 'event') return;
         if ((message as { name?: unknown }).name !== 'managed_transmit_changed') return;
         if (getControlSession().state !== 'connected') return;
+        // The event carries the same document as the snapshot GET: apply
+        // it at once so the page shows it before the refetch answers. The
+        // store drops a document older than the one shown.
+        const data = (message as { data?: unknown }).data;
+        if (data === undefined) {
+          console.warn('[tx] Managed transmit event carried no document; refetching');
+        } else {
+          try {
+            receiveManagedTransmitSnapshot(validateManagedTransmitDocument(data));
+          } catch {
+            console.warn('[tx] Managed transmit event carried an unusable document; refetching');
+          }
+        }
         handler();
       })),
     startAudio: () => disposed

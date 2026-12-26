@@ -102,7 +102,9 @@ export class ManagedTxController {
     this.#state = dependencies.snapshot();
     this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true, ownOnly: true }); });
     this.#offPresentationTick = dependencies.onPresentationTick?.(() => this.#publish()) ?? (() => {});
-    this.#offAuthorityChanged = dependencies.onAuthorityChanged?.(() => { void this.refresh(); })
+    // The event document is already in the store when this fires, so publish
+    // it at once; the refetch that follows only confirms it.
+    this.#offAuthorityChanged = dependencies.onAuthorityChanged?.(() => { this.#publish(); void this.refresh(); })
       ?? (() => {});
   }
 

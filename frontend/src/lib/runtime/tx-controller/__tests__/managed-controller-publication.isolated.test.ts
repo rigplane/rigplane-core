@@ -9,20 +9,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ManagedTransmitDocument, ManagedTransmitIntent, TxReadbackSupport,
 } from '$lib/types/managed-transmit';
+import { validateManagedTransmitDocument } from '$lib/types/managed-transmit';
 import {
-  invalidateManagedTransmit, managedTransmitAppliedRevision, receiveManagedTransmitSnapshot,
+  invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitSnapshot, receiveManagedTransmitSnapshot,
 } from '$lib/stores/managed-transmit.svelte';
 import { createManagedBrowserDependencies } from '../browser-dependencies';
 import { ManagedTxController } from '../managed-controller';
 import { projectManagedTx, type ManagedTxState } from '../managed-state';
 import { txClaim } from '../../../../semantic/rx-tx-surface';
 
+const wsHarness = vi.hoisted(() => ({
+  messages: new Set<(message: { type?: string; name?: string; data?: unknown }) => void>(),
+  sessionState: 'connected' as 'connected' | 'disconnected',
+}));
 vi.mock('$lib/transport/ws-client', () => ({
   sendCommand: () => true,
   onCommandDelivery: () => () => {},
   onControlSessionTransition: () => () => {},
-  onMessage: () => () => {},
-  getControlSession: () => ({ state: 'connected', epoch: 4 }),
+  onMessage: (handler: (message: { type?: string; name?: string; data?: unknown }) => void) => {
+    wsHarness.messages.add(handler);
+    return () => { wsHarness.messages.delete(handler); };
+  },
+  getControlSession: () => ({ state: wsHarness.sessionState, epoch: 4 }),
 }));
 vi.mock('$lib/runtime/adapters/tx-adapter', () => ({ getTxAudioControl: () => ({
   onTxAudioDied: () => () => {},
@@ -359,5 +367,104 @@ describe('managed TX presentation tick with the real browser ticker and store (M
 
     expect(seen.map((state) => [state.radioTx, state.remainingMs]))
       .toEqual([['on', 4750], ['on', 4500], ['off', null]]);
+  });
+
+  describe('authority event document (MOR-6705)', () => {
+    let fetchMock!: ReturnType<typeof vi.fn>;
+    let pendingFetches!: Array<(response: unknown) => void>;
+    const emitAuthority = (data?: unknown) => {
+      for (const handler of [...wsHarness.messages]) {
+        handler({ type: 'event', name: 'managed_transmit_changed', data });
+      }
+    };
+
+    beforeEach(() => {
+      wsHarness.messages.clear();
+      wsHarness.sessionState = 'connected';
+      pendingFetches = [];
+      fetchMock = vi.fn(() => new Promise((resolve) => { pendingFetches.push(resolve); }));
+      vi.stubGlobal('fetch', fetchMock);
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('applies a keyed event document at once while the refetch is still pending', async () => {
+      const { controller, seen } = start();
+      const keyed = validateManagedTransmitDocument(document(PTT_ON));
+      const before = managedTransmitSnapshot();
+
+      emitAuthority(keyed);
+
+      expect(managedTransmitSnapshot()).not.toBe(before);
+      expect(managedTransmitSnapshot()?.txObservation.observedPtt).toBe('on');
+      expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      expect(seen[seen.length - 1]).toMatchObject({ intent: 'momentary', radioTx: 'on' });
+      expect(fetchMock.mock.calls.length).toBe(1);
+
+      pendingFetches.shift()?.({ ok: true, status: 200, json: async () => keyed });
+      await vi.waitFor(() => {
+        expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      });
+      expect(fetchMock.mock.calls.length).toBe(1);
+    });
+
+    it('an older receive event never moves the page off a newer keyed document', () => {
+      // Built first so its sampledAt predates the keyed document below.
+      const olderRx = document({ observedPtt: 'off' });
+      const { controller, seen } = start();
+      const newerKeyed = validateManagedTransmitDocument(document(PTT_ON));
+      emitAuthority(newerKeyed);
+      expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      const revision = managedTransmitAppliedRevision();
+
+      emitAuthority(validateManagedTransmitDocument(olderRx));
+
+      expect(managedTransmitSnapshot()?.txObservation.observedPtt).toBe('on');
+      expect(managedTransmitAppliedRevision()).toBe(revision);
+      expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'momentary', radioTx: 'on' });
+      expect(seen[seen.length - 1]).toMatchObject({ intent: 'momentary', radioTx: 'on' });
+      expect(fetchMock.mock.calls.length).toBe(2);
+    });
+
+    it('an invalid or missing event document applies nothing and still refetches', () => {
+      const { controller } = start();
+      const stateBefore = controller.snapshot();
+      const before = managedTransmitSnapshot();
+      const revision = managedTransmitAppliedRevision();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        emitAuthority({ schemaVersion: 1, sampledAt: 'not-a-date', managedTransmit: null, txObservation: null });
+        emitAuthority();
+
+        expect(managedTransmitSnapshot()).toBe(before);
+        expect(managedTransmitAppliedRevision()).toBe(revision);
+        expect(controller.snapshot()).toBe(stateBefore);
+        expect(fetchMock.mock.calls.length).toBe(2);
+        expect(warn).toHaveBeenCalledTimes(2);
+        for (const call of warn.mock.calls) {
+          expect(String(call[0])).not.toContain('not-a-date');
+          expect(String(call[0])).not.toContain('managedTransmit');
+        }
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('ignores the event while the control session is not connected', () => {
+      const { controller } = start();
+      emitAuthority(validateManagedTransmitDocument(document(PTT_ON)));
+      expect(controller.snapshot()).toMatchObject({ intent: 'momentary', radioTx: 'on' });
+      const shown = managedTransmitSnapshot();
+      const calls = fetchMock.mock.calls.length;
+
+      wsHarness.sessionState = 'disconnected';
+      // Newer than the keyed document above: only the gate keeps it out.
+      emitAuthority(validateManagedTransmitDocument(document({ observedPtt: 'off' })));
+
+      expect(managedTransmitSnapshot()).toBe(shown);
+      expect(controller.snapshot()).toMatchObject({ intent: 'momentary', radioTx: 'on' });
+      expect(fetchMock.mock.calls.length).toBe(calls);
+    });
   });
 });
