@@ -1,8 +1,19 @@
-import type { CanonicalLayoutMode } from '$lib/stores/layout.svelte';
+import type { CanonicalLayoutMode, LayoutMode } from '../../presentation/layout-mode';
+import type { Capabilities } from '$lib/types/capabilities';
 import { LOCAL_SUPERVISOR_META_NAME } from './manifest';
 import { runtime } from '$lib/runtime';
 import { getRadioPowerOn } from '$lib/stores/connection.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
+import { derivePresentationCapabilities } from '$lib/runtime/adapters/presentation-capabilities';
+import { followFallbackChain, getLayout, TOPOLOGY_CLASSES, type TopologyClass } from '../../presentation/layouts/contract';
+// Side-effect import, the same idiom `skins/registry.ts` uses for the same
+// registry: it populates the layout manifests the receiver-aware filter
+// below reads against. Imported here as well so the filter cannot silently
+// become admit-everything wherever the composition root has not pulled the
+// barrel in yet — an unregistered id is admitted, so without this the gate
+// would disappear along with the manifests.
+import '../../presentation/layouts/declarations';
+import { t } from '$lib/i18n';
 
 export function powerRequestAllowed(on: boolean, origin?: 'powered-off-overlay'): boolean {
   if (runtime.remoteController) return false;
@@ -120,7 +131,7 @@ function channel<T>(initial: T) {
   };
 }
 
-const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'auto', theme: 'default', radioLinkNotice: null });
+const host = channel<HostSnapshot>({ connected: false, power: null, powerSupported: false, layout: 'standard', theme: 'default', radioLinkNotice: null });
 const listening = channel<ListeningSnapshot>({ mode: 'local', level: null, target: 'radio', enabled: false, maxLevel: 1 });
 export const getHostSnapshot = host.get;
 export const publishHostSnapshot = (next: Omit<HostSnapshot, 'radioLinkNotice'>): void =>
@@ -133,17 +144,76 @@ export const getListening = listening.get;
 export const publishListening = listening.publish;
 export const subscribeListening = listening.subscribe;
 
-const skinOptions: Array<{ value: CanonicalLayoutMode; label: string }> = [
-  { value: 'auto', label: 'AUTO' },
-  { value: 'standard', label: 'Standard' },
-  { value: 'lcd-cockpit', label: 'LCD Cockpit' },
-  { value: 'lcd-scope', label: 'LCD Scope' },
-  { value: 'peer-split', label: 'LCD Peer Split' },
-  { value: 'unified-instrument', label: 'LCD Unified Instrument' },
-  { value: 'panadapter-first', label: 'LCD Panadapter' },
-  { value: 'sdr-test', label: 'SDR Screen (test)' },
-  { value: 'dual-sdr-face', label: 'Dual SDR Face' },
+const skinOptions: Array<{ value: CanonicalLayoutMode; label: string; hintKey: string }> = [
+  // MOR-6667: a single Standard entry — 'auto' and 'standard' open the same
+  // desktop screen today (`resolveSkinId` in `skins/registry.ts`), and a
+  // saved 'auto' keeps working: it is still an accepted id (the validator,
+  // the workspace store and the extension `setLayout` all still take it)
+  // and every selector shows it as Standard (`resolveLayoutSelection`
+  // below). Stored values are never rewritten for this.
+  { value: 'standard', label: 'Standard', hintKey: 'core.layout.hint.standard' },
+  { value: 'lcd-cockpit', label: 'LCD Cockpit', hintKey: 'core.layout.hint.lcd-cockpit' },
+  { value: 'lcd-scope', label: 'LCD Scope', hintKey: 'core.layout.hint.lcd-scope' },
+  { value: 'peer-split', label: 'LCD Peer Split', hintKey: 'core.layout.hint.peer-split' },
+  { value: 'unified-instrument', label: 'LCD Unified Instrument', hintKey: 'core.layout.hint.unified-instrument' },
+  { value: 'panadapter-first', label: 'LCD Panadapter', hintKey: 'core.layout.hint.panadapter-first' },
+  { value: 'sdr-test', label: 'SDR Screen (test)', hintKey: 'core.layout.hint.sdr-test' },
+  { value: 'dual-sdr-face', label: 'Dual SDR Face', hintKey: 'core.layout.hint.dual-sdr-face' },
 ];
+
+/**
+ * MOR-6667 — the value a selector binds for a layout mode: a saved 'auto'
+ * (and the legacy 'lcd' alias) has no entry of its own, so it shows as the
+ * entry that opens the same screen. Display-only: the stored value, the
+ * `getLayoutMode()` resolution and the extension `setLayout('auto')`
+ * acceptance are untouched.
+ */
+export function resolveLayoutSelection(mode: LayoutMode): CanonicalLayoutMode {
+  if (mode === 'auto') return 'standard';
+  if (mode === 'lcd') return 'lcd-cockpit';
+  return mode as CanonicalLayoutMode;
+}
+
+/**
+ * MOR-6667 — the layout id a selector binds for a stored `mode`: the first
+ * id down the stored id's declared `fallbackLayoutId` chain that the shared
+ * option list offers. A saved two-receiver layout on a one-receiver radio
+ * therefore shows LCD Cockpit (what `skins/registry.ts` mounts there)
+ * instead of a blank select. A chain with no offered id shows Standard,
+ * including one that ends at the internal desktop-v2 id.
+ */
+export function resolveLayoutDisplay(
+  mode: LayoutMode,
+  development = import.meta.env.DEV,
+  capabilities: Capabilities | null = null,
+): CanonicalLayoutMode {
+  const selected = resolveLayoutSelection(mode);
+  const listed = (id: string): boolean =>
+    isLayoutOffered(id, development) && admitsLiveTopology(id, capabilities);
+  const shown = followFallbackChain(selected, listed);
+  return shown === null ? 'standard' : (shown as CanonicalLayoutMode);
+}
+
+/**
+ * MOR-6667 — whether the option `value` may open on the radio
+ * `capabilities` describe: the same live-topology admission the fallback in
+ * `skins/registry.ts` (`admitsLiveTopology`) already uses, applied here as
+ * the one rule of the shared option list — never a per-model check, so any
+ * future manifest that excludes one-receiver classes is filtered the same
+ * way. An id with no registered manifest (Standard) cannot exclude a radio,
+ * and while capabilities are not known yet (or not derivable) nothing is
+ * dropped.
+ */
+function admitsLiveTopology(value: string, capabilities: Capabilities | null): boolean {
+  const manifest = getLayout(value);
+  if (manifest === undefined) return true;
+  if (TOPOLOGY_CLASSES.every((topologyClass) => manifest.compatibleTopologies.includes(topologyClass))) return true;
+  if (capabilities === null) return true;
+  const topology = derivePresentationCapabilities(capabilities).topology;
+  if (topology === null) return true;
+  const live = `${topology.structuralCount}/${topology.scheme}` as TopologyClass;
+  return manifest.compatibleTopologies.includes(live);
+}
 
 /**
  * MOR-6565 — layouts hidden from the shipped selector. The skin code, its
@@ -178,7 +248,7 @@ export function hasHiddenLayoutOptIn(): boolean {
   }
 }
 
-/** Whether `value` is offered by `getLayoutOptions` under the same terms. */
+/** Catalogue membership and release visibility, before radio topology filtering. */
 export function isLayoutOffered(value: unknown, development = import.meta.env.DEV): value is CanonicalLayoutMode {
   if (typeof value !== 'string') return false;
   if (!skinOptions.some(option => option.value === value)) return false;
@@ -187,6 +257,11 @@ export function isLayoutOffered(value: unknown, development = import.meta.env.DE
   return true;
 }
 
-export function getLayoutOptions(development = import.meta.env.DEV) {
-  return skinOptions.filter(option => isLayoutOffered(option.value, development)).map(option => ({ ...option }));
+export function getLayoutOptions(
+  development = import.meta.env.DEV,
+  capabilities: Capabilities | null = null,
+) {
+  return skinOptions
+    .filter(option => isLayoutOffered(option.value, development) && admitsLiveTopology(option.value, capabilities))
+    .map(option => ({ value: option.value, label: option.label, hint: t(option.hintKey) }));
 }
