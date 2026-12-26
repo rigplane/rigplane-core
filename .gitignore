@@ -78,9 +78,10 @@ mockups/
 # release-validation runner below can be un-ignored — git never descends
 # into a directory excluded by a trailing-slash pattern.
 scripts/*
-# Track the reproducible audio FFT capture without exposing other bench scripts.
+# Allow the bench README and reproducible audio FFT capture.
 !scripts/bench/
 scripts/bench/*
+!scripts/bench/README.md
 !scripts/bench/audio_zoom_captures.py
 # But the release-validation runner is tracked (MOR-648).
 !scripts/validate-release.sh
