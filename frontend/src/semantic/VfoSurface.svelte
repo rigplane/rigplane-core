@@ -379,6 +379,21 @@
     return relativeIdentityUnknown ? t('core.vfo.ops.identityUnknownReason') : undefined;
   }
 
+  /**
+   * MOR-4565 — the Standard header's own reason (`VfoPanel` draws
+   * `headerReason ?? linkReason`). The resolver keys' order: a header that
+   * cannot be selected (an unknown slot) keeps its reason, while the
+   * identity-unknown reason gives way to the link's sentence, the more
+   * useful claim on a link that cannot follow the radio.
+   */
+  function panelHeaderReason(fixed: VfoViewModel | undefined): string | undefined {
+    if (fixed?.slot.kind === 'unknown') return selectReasonText(fixed);
+    if (fixed?.slot.kind === 'relative' && linkReason === undefined) {
+      return identityOnlyReasonText();
+    }
+    return undefined;
+  }
+
   function localVfoOperationInput(): VfoOperationProjectionInput {
     return {
       hasVfoPair,
@@ -1302,9 +1317,7 @@
           }}
           onSelectHeader={fixed?.slot.kind === 'slotted' && isSelectable(fixed) && !disabled
             ? () => selectVfo(fixed) : undefined}
-          headerReason={fixed?.slot.kind === 'unknown'
-            ? selectReasonText(fixed)
-            : fixed?.slot.kind === 'relative' ? identityOnlyReasonText() : undefined}
+          headerReason={panelHeaderReason(fixed)}
           linkReason={linkReason}
         />
       </div>
