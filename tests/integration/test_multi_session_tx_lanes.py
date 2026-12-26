@@ -187,6 +187,11 @@ class _Arena:
         await rig._writer.drain()  # noqa: SLF001
         return (await asyncio.wait_for(rig._reader.readline(), 10.0)).decode()  # noqa: SLF001
 
+    async def cat_line(self, cat: _RigctldKeyClient | _WsKeyClient, line: str) -> str:
+        if isinstance(cat, _RigctldKeyClient):
+            return await self.tcp_line(cat, line)
+        return await cat.rigctl(line + "\n")
+
     def holder(self) -> str | None:
         return self.authority.tx_holder_nowait()
 
@@ -990,6 +995,102 @@ async def test_path12_web_connection_cap_does_not_stop_the_holder_lease_ending(
 # ---------------------------------------------------------------------------
 # Path 13: the WSJT-X path — rigctl over WS ``T 1`` plus cable audio
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("same_session", [False, True], ids=["tcp", "session-channels"])
+@pytest.mark.parametrize("release", ["unkey", "close"])
+async def test_path13_cat_clients_cannot_take_over_or_release_each_others_key(
+    tmp_path: Path, same_session: bool, release: str
+) -> None:
+    async with _Arena(tmp_path) as arena:
+        keyer: _RigctldKeyClient | _WsKeyClient
+        sibling: _RigctldKeyClient | _WsKeyClient
+        if same_session:
+            session = await arena.session(cat=True)
+            assert session.cat is not None
+            keyer = session.cat
+            sibling = await arena.ws(session.key, "/api/v1/rigctl")
+            owner = session.owner
+        else:
+            keyer, sibling = await arena.tcp(), await arena.tcp()
+            owner = "rigctld-client-1"
+
+        assert await arena.cat_line(keyer, "T 1") == _CAT_OK
+        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        assert arena.holder() == owner
+        before = list(arena.sim.ptt_set_writes)
+        assert await arena.cat_line(sibling, r"\set_ptt 1") == _CAT_REFUSED
+        assert await arena.cat_line(sibling, r"\set_ptt 0") == _CAT_OK
+        await sibling.close()
+        await await_until(
+            lambda: arena.stack.rigctld._client_count == 1,  # noqa: SLF001
+            timeout=_LEASE_BUDGET_S,
+            description="the refused CAT client retired",
+        )
+        assert arena.holder() == owner and arena.sim.ptt_on
+        assert arena.sim.ptt_set_writes == before
+
+        if release == "unkey":
+            assert await arena.cat_line(keyer, r"\set_ptt 0") == _CAT_OK
+        else:
+            await keyer.close()
+        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await arena.released()
+        assert len(arena.on_writes()) == 1
+
+
+@pytest.mark.parametrize("release", ["window", "stop", "session-end"])
+async def test_path13_external_release_ends_a_rigctl_channel_key(
+    tmp_path: Path, release: str
+) -> None:
+    async with _Arena(tmp_path) as arena:
+        session = await arena.session(cat=True)
+        assert session.cat is not None
+        sibling = await arena.ws(session.key, "/api/v1/rigctl")
+        assert await session.cat_key()
+        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+
+        if release == "window":
+            assert (await session.primary.command("window-up", "ptt_off"))["ok"]
+        elif release == "stop":
+            status, _ = await _http_json(
+                arena.port, "POST", _MANAGED, {"operation": "force_off"}
+            )
+            assert status == 202
+        else:
+            status, _ = await _http_json(
+                arena.port, "DELETE", "/api/v1/controller", key=session.key
+            )
+            assert status == 200
+        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await arena.released()
+
+        if release == "session-end":
+            session = await arena.session()
+            sibling = await arena.ws(session.key, "/api/v1/rigctl")
+        else:
+            # The original CAT keyer must still be open when its sibling keys.
+            assert await sibling.rigctl("T 1\n") == _CAT_OK
+            assert await sibling.rigctl("T 0\n") == _CAT_OK
+            await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+            await arena.released()
+            assert await session.primary.key("new-window-key")
+            await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+            await session.cat.close()
+            await await_until(
+                lambda: arena.stack.rigctld._client_count == 1,  # noqa: SLF001
+                timeout=_LEASE_BUDGET_S,
+                description="the original CAT keyer retired",
+            )
+            assert arena.holder() == session.owner and arena.sim.ptt_on
+            await arena.unkey(session)
+
+        assert await sibling.rigctl("T 1\n") == _CAT_OK
+        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        assert arena.holder() == session.owner
+        assert await sibling.rigctl("T 0\n") == _CAT_OK
+        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await arena.released()
 
 
 async def test_path13_wsjtx_path_second_client_is_refused_on_rigctl_audio_and_tcp(

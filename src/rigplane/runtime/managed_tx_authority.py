@@ -57,6 +57,7 @@ from rigplane.runtime.managed_tx_state import (
 logger = logging.getLogger(__name__)
 
 ManagedTxChangeListener = Callable[[], None]
+_PttHold = Callable[[bool], bool]
 
 
 class RadioTxProbe(Protocol):
@@ -407,6 +408,9 @@ class ManagedTxAuthority:
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        _track_hold: Callable[[_PttHold], None] | None = None,
+        _channel_closed: asyncio.Event | None = None,
+        _if_held: Callable[[], bool] | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
         """Start a managed-ingress submission with membership installed.
 
@@ -434,9 +438,13 @@ class ManagedTxAuthority:
                 started=started,
                 expires_at_monotonic=expires_at_monotonic,
                 before_on=before_on,
+                track_hold=_track_hold,
+                channel_closed=_channel_closed,
             )
             if on
-            else self._begin_ptt_operation(False, owner, ready=ready, _started=started)
+            else self._begin_ptt_operation(
+                False, owner, ready=ready, _started=started, if_held=_if_held
+            )
         )
         return self._publish_started_submission(worker, admitted, started)
 
@@ -479,6 +487,8 @@ class ManagedTxAuthority:
         started: asyncio.Future[None] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        track_hold: Callable[[_PttHold], None] | None = None,
+        channel_closed: asyncio.Event | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
         """Register one cancellable positive transition before it can admit."""
         if action not in ("ptt_down", "transmit_on"):
@@ -507,11 +517,31 @@ class ManagedTxAuthority:
             raise TypeError("positive TX readiness must be an existing Future or Task")
         generation = self._provider_generation
         token = self._abort_fence.issue()
+        key_epoch: int | None = None
+
+        def holds(include_pending: bool) -> bool:
+            # Fence membership ends synchronously, including on an external
+            # unkey while admission is still waiting for the command queue.
+            if (
+                include_pending
+                and self._abort_fence._is_pending(token)
+                and not worker.done()
+                and not worker.cancelling()
+                and (channel_closed is None or not channel_closed.is_set())
+            ):
+                return True
+            # An idempotent key has no effect of its own. The epoch also
+            # distinguishes a later key from the same controller session.
+            return key_epoch == self._state.effect_epoch and self._key_intact_locked(
+                owner
+            )
+
         admitted: asyncio.Future[ManagedTxTransition] = (
             asyncio.get_running_loop().create_future()
         )
 
         async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
+            nonlocal key_epoch
             execution: asyncio.Task[ActuationSettled | None] | None = None
             try:
                 if started is not None:
@@ -534,6 +564,7 @@ class ManagedTxAuthority:
                             self._provider_generation == generation
                             and self._abort_fence.is_current(token)
                             and self._abort_fence.remove(token)
+                            and (channel_closed is None or not channel_closed.is_set())
                         ):
                             return ManagedTxTransition(
                                 self._state, ManagedTxOutcome.REJECTED
@@ -555,6 +586,8 @@ class ManagedTxAuthority:
                                 ManagedTxOutcome.REJECTED,
                                 reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
                             )
+                        if track_hold is not None and transition.effects:
+                            key_epoch = transition.state.effect_epoch
                     hook_ran = False
                     if (
                         before_on is not None
@@ -631,6 +664,8 @@ class ManagedTxAuthority:
 
         try:
             self._abort_fence.register(token, cancel_pending, scope=owner)
+            if track_hold is not None:
+                track_hold(holds)
         except BaseException:
             worker.cancel()
             raise
@@ -754,6 +789,7 @@ class ManagedTxAuthority:
         *,
         ready: asyncio.Future[Any] | None = None,
         _started: asyncio.Future[None] | None = None,
+        if_held: Callable[[], bool] | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
         """Build the one cancellable operation and its admission signal."""
         if type(on) is not bool or type(owner) is not str:
@@ -783,6 +819,10 @@ class ManagedTxAuthority:
                     await asyncio.wait((ready,))
                 async with self._lock:
                     self._require_ingress_open_locked()
+                    if if_held is not None and not if_held():
+                        return ManagedTxTransition(
+                            self._state, ManagedTxOutcome.REJECTED
+                        ), None
                     if token is not None and not (
                         self._provider_generation == generation
                         and self._abort_fence.is_current(token)
@@ -981,7 +1021,13 @@ class ManagedTxAuthority:
         )
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
-        self.cancel_pending_ptt(owner)
+        return await self._disconnect_owner(owner)
+
+    async def _disconnect_owner(
+        self, owner: str, *, if_held: Callable[[], bool] | None = None
+    ) -> ManagedTxOutcome:
+        if if_held is None:
+            self.cancel_pending_ptt(owner)
         async with self._lock:
             if (
                 self._shutdown_requested
@@ -992,7 +1038,9 @@ class ManagedTxAuthority:
             ):
                 return ManagedTxOutcome.REJECTED
             self._require_ingress_open_locked()
-            if self.tx_holder_nowait() != owner:
+            if self.tx_holder_nowait() != owner or (
+                if_held is not None and not if_held()
+            ):
                 return ManagedTxOutcome.REJECTED
             transition = self._force_off_locked()
             self._wakeup.wake()

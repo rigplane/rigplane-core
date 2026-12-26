@@ -18,6 +18,7 @@ from typing import Any, Iterable
 
 import pytest
 
+from rigplane.rigctld.server import _MAX_RIGCTL_CHANNELS_PER_SESSION
 from rigplane.testing.timing import await_until
 from rigplane.web.api_channel import (
     ApiMessageType,
@@ -144,7 +145,9 @@ async def test_golden_documents_replay_through_real_handlers(
         tx_format_doc = docs["audio_tx_format_opus"]
         assert fmt is not None and fmt == tx_format_doc.decoded, fmt
 
-        for reply_name in ("attach_ack_rigctl", "attach_error_rigctl_busy"):
+        rigctl_replies = ["attach_ack_rigctl"] * _MAX_RIGCTL_CHANNELS_PER_SESSION
+        rigctl_replies.append("attach_error_rigctl_busy")
+        for reply_name in rigctl_replies:
             cat = peer.open_kind("rigctl")["rigctl"]
             await await_until(
                 lambda: cat.readyState == "open", timeout=5.0, description="CAT open"

@@ -69,6 +69,9 @@ class TxAbortFence:
     def remove(self, token: TxAbortToken) -> bool:
         return self._cancellations.pop(token, None) is not None
 
+    def _is_pending(self, token: TxAbortToken) -> bool:
+        return token in self._cancellations
+
     def force_off(self) -> Coroutine[Any, Any, TxAbortResult]:
         """Invalidate immediately; await the returned coroutine to finish cleanup."""
         self._epoch += 1
