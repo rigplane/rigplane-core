@@ -726,6 +726,7 @@
   let headerBottomWriter: HTMLElement | null = null;
   function overlayColumnBottom(column: HTMLElement) {
     const host = document.documentElement;
+    const landscape = column.classList.contains('m-ls-overlay');
     // Only the VISIBLE parts of the column count: the restoring line keeps
     // its layout space during its 1 s delayed appearance
     // (`visibility: hidden`), and a recovery that ends before that must
@@ -736,6 +737,8 @@
         if (getComputedStyle(part).visibility === 'hidden') continue;
         bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
       }
+      // MOR-6398: the extension host reads the landscape edge from the document.
+      if (landscape) host.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
       host.style.setProperty('--m-header-bottom', `${bottom}px`);
       headerBottomWriter = column;
     };
@@ -767,6 +770,7 @@
         resize?.disconnect();
         mutations.disconnect();
         column.removeEventListener('animationend', sync);
+        if (landscape) host.style.removeProperty('--m-ls-overlay-bottom');
         // MOR-6352: the document-scoped edge must not outlive the bar —
         // without this a toast on a later page would keep the old floor —
         // but a rotated-away bar must not take the new bar's value with it.
@@ -2269,6 +2273,19 @@
 
   .m-content::-webkit-scrollbar {
     display: none;
+  }
+
+  /* MOR-6398: put the pills' band outside the scrollport while they are visible. */
+  :global(:root:has(.local-extension-panel--collapsed):not(:has(.m-sheet-backdrop))) .m-content {
+    margin-bottom: 48px;
+  }
+
+  /* The picker is anchored to the strip, below the in-flow MOD notice. */
+  :global(:root:has(.local-extension-panel--collapsed):not(:has(.m-sheet-backdrop))) .m-step-picker {
+    margin-bottom: calc(48px + var(--m-mod-notice-height, 0px));
+    max-height: calc(100dvh - var(--rp-chrome-top, 0px) - env(safe-area-inset-top, 0px)
+      - var(--rp-bottom-bar-height) - var(--m-mod-notice-height, 0px) - 48px);
+    overflow-y: auto;
   }
 
   /* ── Spectrum ──

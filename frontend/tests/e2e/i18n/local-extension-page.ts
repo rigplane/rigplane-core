@@ -24,6 +24,8 @@ const managedTransmit = {
 
 export interface ExtensionPageOptions {
   extensions: LocalExtensionDescriptor[];
+  /** Give each expanded fixture panel tall content for scroll and placement checks. */
+  contentHeight?: number;
   /** A stored dock layout (v1 or v2); omitted means a fresh profile. */
   layout?: { version: 1; extensions: Record<string, { mode: LocalExtensionDockMode }> }
     | LocalExtensionDockLayoutState;
@@ -31,7 +33,7 @@ export interface ExtensionPageOptions {
 
 /** Serve the built app with stubbed Core routes and the given local extensions; returns radio writes. */
 export async function prepareExtensionPage(page: Page, options: ExtensionPageOptions): Promise<string[]> {
-  const { extensions, layout: storedLayout } = options;
+  const { extensions, contentHeight, layout: storedLayout } = options;
   const manifest: LocalExtensionManifest = { version: 1, host_api: '3.0', extensions };
   const writes: string[] = [];
   if (storedLayout) {
@@ -80,7 +82,17 @@ export async function prepareExtensionPage(page: Page, options: ExtensionPageOpt
     const id = new URL(route.request().url()).pathname.split('/').pop()?.replace(/\.js$/, '') ?? 'unknown';
     const title = extensions.find((extension) => extension.id === id)?.title ?? id;
     await route.fulfill({ status: 200, contentType: 'text/javascript',
-      body: `window.rigplaneExtensionHost.register({ id: ${JSON.stringify(id)}, title: ${JSON.stringify(title)}, render: function () {} });` });
+      body: `window.rigplaneExtensionHost.register({
+        id: ${JSON.stringify(id)},
+        title: ${JSON.stringify(title)},
+        render: function (container) {
+          const height = ${JSON.stringify(contentHeight ?? 0)};
+          if (!height) return;
+          const filler = document.createElement('div');
+          filler.style.height = height + 'px';
+          container.appendChild(filler);
+        },
+      });` });
   });
   await page.routeWebSocket(/.*/, (socket) => {
     socket.onMessage((message) => {

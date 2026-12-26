@@ -280,8 +280,8 @@
 
   /**
    * Keep every panel without a saved place off the PTT and UNKEY buttons
-   * (MOR-6412): move it to a clear place or, where there is none, collapse it
-   * unless the user opened it in this session.
+   * (MOR-6412): move it to a clear place or collapse it on narrow screens
+   * or where there is no clear place, unless the user opened it in this session.
    */
   function keepTransmitButtonsVisible(): void {
     // Moving one panel shifts the rest of the default stack, so look again.
@@ -297,7 +297,8 @@
           .filter((button) => !host.contains(button))
           .map((button) => visibleRect(button, host.getBoundingClientRect()))
           .filter((rect) => rect !== null);
-        if (!buttons.some((button) => localExtensionRectsOverlap(covers, button))) {
+        if (!buttons.length || ((viewport.width >= FREE_PLACEMENT_MIN_WIDTH || openedByUser.has(id))
+          && !buttons.some((button) => localExtensionRectsOverlap(covers, button)))) {
           continue;
         }
         const others = renderedExtensions
@@ -1098,6 +1099,67 @@
     /* Touch and narrow layouts keep the sheet behavior: no mouse resize. */
     .local-extension-resize {
       display: none;
+    }
+  }
+
+  /* MOR-6398: keep expanded panels between the phone's bars. Portrait
+     also reserves the MOD-input notice above the tuning strip. */
+  :global(:root:has(.m-tuning-strip)) .local-extension-host {
+    --lx-top-edge: var(--rp-chrome-top, 0px);
+    --lx-bottom-edge: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px));
+  }
+
+  :global(:root:has(.m-landscape)) .local-extension-host {
+    --lx-top-edge: var(--m-ls-overlay-bottom, calc(var(--rp-chrome-top, 0px) + 56px));
+    --lx-bottom-edge: 0px;
+  }
+
+  :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-host {
+    --lx-available-height: max(0px, calc(100dvh - var(--lx-top-edge) - var(--lx-bottom-edge) - 18px));
+  }
+
+  :global(:root:has(.m-tuning-strip)) .local-extension-stack:not(.local-extension-stack--collapsed) {
+    bottom: calc(var(--lx-bottom-edge) + 8px);
+  }
+
+  /* Leave gaps in the landscape floating stack tappable on the scope. */
+  :global(:root:has(.m-landscape)) .local-extension-stack--floating {
+    pointer-events: none;
+  }
+
+  @media (max-width: 760px) {
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack:not(.local-extension-stack--collapsed),
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel:not(.local-extension-panel--collapsed) {
+      min-height: 0;
+      max-height: min(52dvh, 420px, var(--lx-available-height));
+    }
+  }
+
+  @media (min-width: 761px) {
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-right,
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-left {
+      top: calc(var(--lx-top-edge) + 6px);
+    }
+
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating,
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating .local-extension-panel {
+      min-height: 0;
+      max-height: var(--lx-available-height);
+    }
+
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-bottom,
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--dock-bottom .local-extension-panel {
+      min-height: min(180px, 45dvh, var(--lx-available-height));
+      max-height: min(360px, 45dvh, var(--lx-available-height));
+    }
+
+    /* A panel the user moved keeps its place between the same two edges. */
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-stack--floating .local-extension-panel--free {
+      top: clamp(
+        var(--lx-top-edge) + 6px,
+        var(--rp-chrome-top, 0px) + var(--lx-y, 0px),
+        100dvh - var(--lx-bottom-edge) - 12px - min(var(--lx-h, 0px), var(--lx-available-height))
+      );
     }
   }
 </style>
