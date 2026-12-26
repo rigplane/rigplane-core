@@ -2,7 +2,7 @@
 
 import asyncio
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
@@ -258,6 +258,53 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
     assert "T 0" in rig.fake.commands_seen
 
 
+async def _finish_with_clock(
+    operation: Awaitable[object], clock: VirtualClock, *, description: str
+) -> None:
+    """Advance the loop clock until the operation finishes or the real deadline expires."""
+    task = asyncio.ensure_future(operation)
+    try:
+        await await_until_released(task.done, clock, description=description)
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+async def _stop_cat_case(
+    rig: SimpleNamespace,
+    cat: RigctldServer,
+    close_client: Callable[[], Awaitable[None]],
+    tasks: list[asyncio.Task],
+    clock: VirtualClock,
+    reply_delay: float,
+) -> None:
+    for task in tasks:
+        task.cancel()
+    try:
+        # Clearing the fake's delay configuration leaves sleeps already in flight.
+        await clock.elapse(reply_delay)
+        await _finish_with_clock(
+            asyncio.gather(*tasks, return_exceptions=True),
+            clock,
+            description="cancelled CAT test tasks",
+        )
+    finally:
+        try:
+            await _finish_with_clock(
+                close_client(), clock, description="CAT client close"
+            )
+        finally:
+            try:
+                await _finish_with_clock(
+                    cat.stop(), clock, description="CAT server stop"
+                )
+            finally:
+                await _finish_with_clock(
+                    rig.poller.stop(), clock, description="external poller stop"
+                )
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("on", "confirm"),
@@ -297,9 +344,11 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
     gate = rig.radio._transport._exchange_gate
     tasks = []
     delay = 0.25
-    try:
-        await client.connect()
-        async with VirtualClock.on_running_loop() as clock:
+    async with VirtualClock.on_running_loop() as clock:
+        try:
+            await _finish_with_clock(
+                client.connect(), clock, description="CAT client connect"
+            )
             if not on:
                 # Prime the CAT session's lease before introducing polling traffic.
                 key = asyncio.create_task(client.key())
@@ -354,6 +403,9 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
                 description="the PTT write on the wire",
             )
             assert command in rig.fake.commands_seen[offset : offset + max_reads + 1]
+            await await_until_released(
+                active_read.done, clock, step=0.005, description="the delayed mode read"
+            )
             await active_read
 
             completion_deadline = clock() + 2.0
@@ -388,14 +440,9 @@ async def test_cat_ptt_latency_with_both_external_polls_waiting(
                 # The next slot may already have been handed to a poll when
                 # the release ACK arrives and the confirmation queues.
                 assert "t" in rig.fake.commands_seen[offset + 2 : offset + 4]
-    finally:
-        rig.fake.behavior.response_delay = 0.0
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await client.close()
-        await cat.stop()
-        await rig.poller.stop()
+        finally:
+            rig.fake.behavior.response_delay = 0.0
+            await _stop_cat_case(rig, cat, client.close, tasks, clock, delay)
 
 
 @pytest.mark.timeout(30)
@@ -414,15 +461,20 @@ async def test_cat_unkey_retires_key_waiting_behind_external_read(managed):
         "127.0.0.1", cat._server.sockets[0].getsockname()[1]
     )
     gate = rig.radio._transport._exchange_gate
-    rig.fake.behavior.command_delays["m"] = 0.25
+    delay = 0.25
+    rig.fake.behavior.command_delays["m"] = delay
     offset = len(rig.fake.commands_seen)
     tasks = []
 
     async def read_replies():
         return await reader.readline(), await reader.readline()
 
-    try:
-        async with VirtualClock.on_running_loop() as clock:
+    async def close_client() -> None:
+        writer.close()
+        await writer.wait_closed()
+
+    async with VirtualClock.on_running_loop() as clock:
+        try:
             active_read = asyncio.create_task(rig.radio.get_mode())
             tasks.append(active_read)
             await await_until_released(
@@ -447,23 +499,35 @@ async def test_cat_unkey_retires_key_waiting_behind_external_read(managed):
 
             replies = asyncio.create_task(read_replies())
             tasks.append(replies)
-            await await_until_released(replies.done, clock, step=0.005)
+            await await_until_released(
+                lambda: "T 0" in rig.fake.commands_seen[offset:],
+                clock,
+                step=0.005,
+                description="the CAT release on the wire",
+            )
+            await await_until_released(
+                replies.done, clock, step=0.005, description="both CAT replies"
+            )
             _, unkey_reply = await replies
             assert unkey_reply == b"RPRT 0\n"
+            await await_until_released(
+                active_read.done, clock, step=0.005, description="the delayed mode read"
+            )
             await active_read
-            commands = rig.fake.commands_seen[offset:]
-            assert "T 0" in commands
-            assert "T 1" not in commands
+
+            # Let the next exchange run after the release and the delayed read.
+            late_key_deadline = clock() + 2 * delay
+            await await_until_released(
+                lambda: clock() >= late_key_deadline,
+                clock,
+                step=0.01,
+                description="the window for a late CAT key",
+            )
+            assert "T 1" not in rig.fake.commands_seen[offset:]
             assert rig.fake.state.ptt == 0
-    finally:
-        rig.fake.behavior.command_delays.pop("m", None)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        writer.close()
-        await writer.wait_closed()
-        await cat.stop()
-        await rig.poller.stop()
+        finally:
+            rig.fake.behavior.command_delays.pop("m", None)
+            await _stop_cat_case(rig, cat, close_client, tasks, clock, delay)
 
 
 _COMMAND_PATH = "/api/v1/managed-transmit/command"
@@ -1208,8 +1272,8 @@ async def test_stop_with_write_in_flight_does_not_send_queued_ptt_on():
         reply = asyncio.get_running_loop().create_future()
         queue.put_ordered(SetNB(on=True), future=reply)
         queue.put_ordered(PttOn())
-        try:
-            async with VirtualClock.on_running_loop() as clock:
+        async with VirtualClock.on_running_loop() as clock:
+            try:
                 await poller.start()
                 await await_until_released(
                     lambda: "U NB 1" in fake.commands_seen,
@@ -1219,10 +1283,21 @@ async def test_stop_with_write_in_flight_does_not_send_queued_ptt_on():
                 )
                 assert not reply.done()
                 assert queue.pending_count == 1
-                await poller.stop()
+                await _finish_with_clock(
+                    poller.stop(),
+                    clock,
+                    description="poller stop with a write in flight",
+                )
                 assert reply.cancelled()
                 assert "T 1" not in fake.commands_seen
                 assert fake.state.ptt == 0
-        finally:
-            await poller.stop()
-            await radio.disconnect()
+            finally:
+                fake.behavior.silent_commands.discard("U NB 1")
+                try:
+                    await _finish_with_clock(
+                        poller.stop(), clock, description="poller cleanup"
+                    )
+                finally:
+                    await _finish_with_clock(
+                        radio.disconnect(), clock, description="provider disconnect"
+                    )
