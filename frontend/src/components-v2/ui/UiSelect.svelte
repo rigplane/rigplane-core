@@ -12,10 +12,12 @@
     options: UiSelectOption[];
     /** Guarded (aria-disabled), never native disabled: stays under the pointer so its title shows. */
     disabled?: boolean;
-    /** Test hook (`data-testid`), the repo convention for component tests. */
-    testid?: string;
+    /** Extra description (e.g. the id of a reason paragraph) for the native select. */
+    describedby?: string;
     title?: string;
     id?: string;
+    /** Test hook (`data-testid`), the repo convention for component tests. */
+    testid?: string;
     onchange?: (value: string) => void;
   }
 
@@ -26,9 +28,10 @@
     ariaLabel,
     options,
     disabled = false,
-    testid,
+    describedby,
     title,
     id = autoId,
+    testid,
     onchange,
   }: Props = $props();
 
@@ -62,6 +65,7 @@
       onkeydown={guard}
       aria-label={name}
       aria-disabled={disabled ? 'true' : undefined}
+      aria-describedby={describedby}
       {title}
     >
       {#each options as option (option.value)}

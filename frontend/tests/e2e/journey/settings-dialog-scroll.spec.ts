@@ -1,8 +1,9 @@
 /**
- * MOR-5908 verifies that desktop Settings panels stay unclipped and the dialog
- * body scrolls to the TX input help. Viewports stay at or above 640 px in both
- * dimensions: below that the app mounts the mobile skin, which has no desktop
- * Settings dialog.
+ * MOR-6325 verifies the rebuilt desktop Settings dialog stays unclipped:
+ * the dialog and its page never scroll sideways, and the body scrolls down
+ * to the TX input device help. Viewports stay at or above 640 px in both
+ * dimensions: below that the app mounts the mobile skin, which has no
+ * desktop Settings dialog.
  */
 import { expect, test } from '@playwright/test';
 
@@ -13,58 +14,74 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
     .toBeVisible({ timeout: 5_000 });
   await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 5_000 });
 
-  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-  const panelRegions = dialog.locator(
-    '.collapsible-panel, .collapsible-panel[data-collapsed="false"] > .panel-content',
-  );
+  const dialog = page.getByRole('dialog', { name: 'RigPlane / Settings', exact: true });
+  const panel = page.getByTestId('ui-dialog-panel');
+  const sheet = page.getByTestId('settings-dialog');
   const help = dialog.getByRole('group', { name: 'TX input device', exact: true })
     .getByText(/^The device this browser captures for transmission\./);
   await expect(dialog).toBeVisible({ timeout: 5_000 });
-  await expect(help).toBeVisible({ timeout: 5_000 });
+  await expect(help).toBeAttached({ timeout: 5_000 });
 
   for (const height of [720, 800, 660]) {
     await test.step(`Settings at 1280×${height}`, async () => {
       await page.setViewportSize({ width: 1280, height });
 
-      await expect.poll(
-        () => panelRegions.evaluateAll((regions) => regions
-          .filter((region) => region.scrollHeight > region.clientHeight + 1)
-          .map((region) => region.closest('.collapsible-panel')?.getAttribute('data-panel-id'))),
-        { timeout: 5_000, message: 'Panel roots and expanded panel contents fit their content' },
-      ).toEqual([]);
+      // Nothing needs sideways scrolling: the dialog, the sheet and the
+      // page all fit their own width.
+      for (const region of [panel, sheet, dialog]) {
+        await expect
+          .poll(
+            () => region.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+            { timeout: 5_000, message: 'Settings never scrolls sideways' },
+          )
+          .toBe(true);
+      }
 
-      await expect.poll(
-        () => help.evaluate((element, requireScroll) => {
-          const body = element.closest<HTMLElement>('.settings-content');
-          const modal = body?.closest('.settings-modal');
-          if (!body || !modal) throw new Error('TX input device help is outside the desktop Settings body');
+      // Dialog fits the viewport.
+      const panelBox = await panel.boundingBox();
+      expect(panelBox, 'dialog box').not.toBeNull();
+      expect(panelBox!.x, 'dialog left').toBeGreaterThanOrEqual(0);
+      expect(panelBox!.y, 'dialog top').toBeGreaterThanOrEqual(0);
+      expect(panelBox!.x + panelBox!.width, 'dialog right').toBeLessThanOrEqual(1280);
+      expect(panelBox!.y + panelBox!.height, 'dialog bottom').toBeLessThanOrEqual(height);
 
-          body.scrollTop = body.scrollHeight;
-          const bodyRect = body.getBoundingClientRect();
-          const modalRect = modal.getBoundingClientRect();
-          const helpRect = element.getBoundingClientRect();
-          const { innerWidth, innerHeight } = window;
+      // The body scrolls down to the TX input device help.
+      await panel.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+      const scrolledBox = (await panel.boundingBox())!;
+      const helpBox = await help.boundingBox();
+      expect(helpBox, 'help box').not.toBeNull();
+      expect(helpBox!.x, 'help left').toBeGreaterThanOrEqual(scrolledBox.x - 1);
+      expect(helpBox!.y, 'help top').toBeGreaterThanOrEqual(scrolledBox.y - 1);
+      expect(helpBox!.x + helpBox!.width, 'help right')
+        .toBeLessThanOrEqual(scrolledBox.x + scrolledBox.width + 1);
+      expect(helpBox!.y + helpBox!.height, 'help bottom')
+        .toBeLessThanOrEqual(scrolledBox.y + scrolledBox.height + 1);
 
-          return {
-            viewport: { width: innerWidth, height: innerHeight },
-            dialogFits: modalRect.top >= 0 && modalRect.bottom <= innerHeight &&
-              modalRect.left >= 0 && modalRect.right <= innerWidth,
-            helpFits: helpRect.top >= Math.max(bodyRect.top, modalRect.top, 0) &&
-              helpRect.bottom <= Math.min(bodyRect.bottom, modalRect.bottom, innerHeight) &&
-              helpRect.left >= Math.max(bodyRect.left, modalRect.left, 0) &&
-              helpRect.right <= Math.min(bodyRect.right, modalRect.right, innerWidth),
-            bodyScrollsWhenRequired: !requireScroll ||
-              (body.scrollHeight > body.clientHeight && body.scrollTop > 0 &&
-                ['auto', 'scroll'].includes(getComputedStyle(body).overflowY)),
-          };
-        }, height === 660, { timeout: 5_000 }),
-        { timeout: 5_000, message: 'Settings stays in the viewport and its body scrolls to the TX input help' },
-      ).toEqual({
-        viewport: { width: 1280, height },
-        dialogFits: true,
-        helpFits: true,
-        bodyScrollsWhenRequired: true,
-      });
+      if (height === 660) {
+        // At 660px the page is taller than the dialog, so the user must be
+        // able to scroll it: setting scrollTop alone also works when the
+        // dialog hides its overflow.
+        const scrolled = await panel.evaluate((element) => ({
+          overflowing: element.scrollHeight > element.clientHeight,
+          position: element.scrollTop,
+          overflowY: getComputedStyle(element).overflowY,
+        }));
+        expect(scrolled.overflowing, 'taller than the dialog at 660px').toBe(true);
+        expect(scrolled.position, 'body scrolled').toBeGreaterThan(0);
+        expect(['auto', 'scroll'], 'the user can scroll').toContain(scrolled.overflowY);
+      }
+
+      if (height === 800) {
+        // The Transmit page fits without scrolling at 800px. At 720px it
+        // depends on the platform's font metrics (no scroll on macOS, 6px on
+        // Linux), and at 660px it needs a short vertical scroll.
+        const scrolled = await panel.evaluate((element) => ({
+          extra: element.scrollHeight - element.clientHeight,
+          position: element.scrollTop,
+        }));
+        expect(scrolled.extra, 'pixels to scroll at 800px').toBe(0);
+        expect(scrolled.position, 'body not scrolled').toBe(0);
+      }
     });
   }
 });

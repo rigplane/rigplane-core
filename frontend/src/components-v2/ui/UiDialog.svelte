@@ -20,8 +20,12 @@
     open: boolean;
     /** Window title; also the accessible name. */
     title: string;
+    /** Optional content before the title in the heading. */
+    mark?: Snippet;
     /** 606px transfer width instead of 556px. */
     wide?: boolean;
+    /** 920px settings width instead of 556px (MOR-6325: menu + page). */
+    xwide?: boolean;
     closeLabel?: string;
     returnFocus?: HTMLElement | null;
     onClose: () => void;
@@ -34,7 +38,9 @@
   let {
     open,
     title,
+    mark,
     wide = false,
+    xwide = false,
     closeLabel,
     returnFocus = null,
     onClose,
@@ -169,6 +175,7 @@
     <div
       class="ui-dialog"
       class:is-wide={wide}
+      class:is-xwide={xwide}
       data-testid="ui-dialog-panel"
       role="dialog"
       aria-modal="true"
@@ -177,7 +184,7 @@
       bind:this={panel}
     >
       <header class="ui-header">
-        <h1 id={titleId}>{title}</h1>
+        <h1 id={titleId}>{@render mark?.()}{title}</h1>
         {#if meta}<span class="ui-meta">{@render meta()}</span>{/if}
         <UiButton
           icon
@@ -186,7 +193,7 @@
           testid="ui-dialog-close"
           onclick={onClose}
         >
-          {#snippet children()}<span aria-hidden="true" class="ui-cross">×</span>{/snippet}
+          {#snippet children()}<svg class="ui-cross" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>{/snippet}
         </UiButton>
       </header>
       <div class="ui-body">{@render children()}</div>
@@ -226,6 +233,10 @@
     width: min(606px, 100%);
   }
 
+  .ui-dialog.is-xwide {
+    width: min(920px, 100%);
+  }
+
   .ui-header {
     display: flex;
     align-items: center;
@@ -250,8 +261,9 @@
   }
 
   .ui-cross {
-    font-size: 16px;
-    line-height: 1;
+    width: 14px;
+    height: 14px;
+    flex: none;
   }
 
   .ui-body {

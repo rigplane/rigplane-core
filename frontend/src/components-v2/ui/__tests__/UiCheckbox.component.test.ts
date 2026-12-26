@@ -50,6 +50,33 @@ describe('UiCheckbox', () => {
     expect(box(target).checked).toBe(true);
   });
 
+  it('switch appearance keeps the same label, tooltip and toggle', async () => {
+    const onchange = vi.fn();
+    const { target, values } = setup({
+      appearance: 'switch',
+      label: 'Step follows mode',
+      title: 'Picks a sensible step',
+      onchange,
+    });
+    expect(target.querySelector('.ui-checkbox')?.classList.contains('is-switch')).toBe(true);
+    expect(box(target).getAttribute('aria-label')).toBe('Step follows mode');
+    expect(target.querySelector('label')?.getAttribute('title')).toBe('Picks a sensible step');
+    target.querySelector('label')!.click();
+    await tick();
+    expect(values.checked).toBe(true);
+    expect(onchange).toHaveBeenCalledWith(true);
+  });
+
+  it('switch appearance refuses toggles while guarded', () => {
+    const onchange = vi.fn();
+    const { target, values } = setup({ appearance: 'switch', disabled: true, onchange });
+    expect(target.querySelector('.ui-checkbox')?.classList.contains('is-switch')).toBe(true);
+    expect(box(target).getAttribute('aria-disabled')).toBe('true');
+    target.querySelector('label')!.click();
+    expect(values.checked).toBe(false);
+    expect(onchange).not.toHaveBeenCalled();
+  });
+
   it('disabled boxes stay under the pointer and refuse toggles', () => {
     const onchange = vi.fn();
     const { target, values } = setup({

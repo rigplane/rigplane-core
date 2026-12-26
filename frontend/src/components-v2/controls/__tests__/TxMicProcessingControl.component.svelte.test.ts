@@ -136,6 +136,15 @@ describe('TX mic processing: control -> AudioManager -> getUserMedia (MOR-4596)'
     });
   });
 
+  it('renders both default phone rows and help with their styling hooks', async () => {
+    await loadPage();
+
+    // core-window-gaps.spec.ts checks the applied styles in Chromium.
+    const group = target.querySelector('fieldset[data-testid="tx-mic-processing"]');
+    expect(group?.querySelectorAll('label.tx-mic-processing-row')).toHaveLength(2);
+    expect(group?.querySelectorAll('p.tx-mic-processing-help')).toHaveLength(1);
+  });
+
   it('gives each mounted copy its own radio group (phone sheet + nested dialog)', async () => {
     await loadPage();
     const { default: Control } = await import('../TxMicProcessingControl.svelte');

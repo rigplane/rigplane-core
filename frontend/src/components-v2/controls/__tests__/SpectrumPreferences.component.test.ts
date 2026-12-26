@@ -80,11 +80,13 @@ function element<T extends Element>(selector: string): T {
   return found;
 }
 const byId = <T extends HTMLElement>(testid: string): T => element<T>(`[data-testid="${testid}"]`);
-const group = (id: string): HTMLDetailsElement => byId<HTMLDetailsElement>(`spectrum-pref-group-${id}`);
+// MOR-6325: the step and scope cards stay open; only the 3D detail card folds,
+// through the same shared collapse store. `GROUPS` keeps the card order.
+const group = (id: string): HTMLElement => byId<HTMLElement>(`spectrum-pref-group-${id}`);
 const tune = (key: string): HTMLInputElement => element<HTMLInputElement>(`[data-setting="${key}"]`);
 const regionError = (): HTMLElement | null => target.querySelector('[data-testid="spectrum-pref-region-error"]');
 const confirmDialog = (): HTMLElement | null => document.querySelector<HTMLElement>('[role="alertdialog"]');
-const groupsOpen = (): boolean[] => GROUPS.map((id) => group(id).open);
+const depthOpen = (): boolean => (group('depth') as HTMLDetailsElement).open;
 
 function change(control: HTMLSelectElement | HTMLInputElement, value: string): void {
   control.value = value;
@@ -230,17 +232,19 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
 
     expect(target.querySelector('[data-testid="spectrum-pref-colours"]')).toBeNull();
     // The rows left are the two step rows, the region, the 3D view and one per adjustment, each with its own control.
-    const rows = [...target.querySelectorAll<HTMLElement>('.pref-row')];
+    const rows = [...target.querySelectorAll<HTMLElement>('.sp-row')];
     expect(rows).toHaveLength(4 + TUNE_KEYS.length);
     for (const row of rows) expect(row.querySelector('input, select'), row.textContent ?? '').not.toBeNull();
   });
 
-  it('keeps the 3D view row disabled with its reason when the browser has no WebGL2', async () => {
+  it('keeps the 3D view row guarded with its reason when the browser has no WebGL2', async () => {
     await open((stores) => stores.stacked.markStackedTraceUnavailable());
 
     const stacked = byId<HTMLInputElement>('spectrum-pref-stacked');
     const reason = byId('spectrum-pref-stacked-reason');
-    expect(stacked.disabled).toBe(true);
+    // Guarded, never natively disabled: the control stays under the pointer
+    // so its tooltip shows (the shared-element contract).
+    expect(stacked.getAttribute('aria-disabled')).toBe('true');
     expect(reason.textContent).toBe('3D view is not available: this browser provides no WebGL2');
     expect(stacked.getAttribute('aria-describedby')).toBe(reason.id);
     // The adjustments are a stored preference: they stay editable for a browser that has the view.
@@ -331,7 +335,7 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     change(select, 'IARU-R1');
 
     // One change at a time: the list waits for the answer.
-    expect(select.disabled).toBe(true);
+    expect(select.getAttribute('aria-disabled')).toBe('true');
     await vi.waitFor(() => expect(stores.region.getBandPlanRegion()).toBe('IARU-R1'));
     svelte.flushSync();
 
@@ -339,7 +343,7 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     expect(post).toEqual([CONFIG_URL, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ region: 'IARU-R1' }),
     }]);
-    expect(select.disabled).toBe(false);
+    expect(select.hasAttribute('aria-disabled')).toBe(false);
     expect(select.value).toBe('IARU-R1');
     expect(regionError()).toBeNull();
   });
@@ -356,7 +360,7 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
 
     expect(stores.region.getBandPlanRegion()).toBe('US');
     expect(select.value).toBe('US');
-    expect(select.disabled).toBe(false);
+    expect(select.hasAttribute('aria-disabled')).toBe(false);
     const alert = regionError()!;
     expect(alert.getAttribute('role')).toBe('alert');
     expect(alert.textContent).toBe('The band plan region did not change. Try again.');
@@ -395,45 +399,46 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
 
     const select = byId<HTMLSelectElement>('spectrum-pref-region');
     expect([...select.options].map((option) => option.textContent)).toEqual(['Loading band plan…']);
-    expect(select.disabled).toBe(true);
+    expect(select.getAttribute('aria-disabled')).toBe('true');
 
     answer(reply({}));
     await vi.waitFor(() => expect(select.options[0].textContent).toBe('Could not load the band plan'));
 
     expect(select.options).toHaveLength(1);
-    expect(select.disabled).toBe(true);
+    expect(select.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('the 3D adjustments start folded and each group remembers its state through the shared collapse store', async () => {
+  it('the 3D adjustments start folded and remember their state through the shared collapse store', async () => {
     await open();
-    expect(groupsOpen()).toEqual([true, true, false]);
+    // The step and scope cards stay open; only the 3D card folds.
+    expect(group('step').tagName).toBe('SECTION');
+    expect(group('scope').tagName).toBe('SECTION');
+    expect(depthOpen()).toBe(false);
 
-    group('step').querySelector('summary')!.click();
-    svelte.flushSync();
     group('depth').querySelector('summary')!.click();
     svelte.flushSync();
 
-    expect(groupsOpen()).toEqual([false, true, true]);
+    expect(depthOpen()).toBe(true);
     expect(JSON.parse(localStorage.getItem(STORAGE.collapsed)!)).toEqual({
-      'settings-spectrum-step': true, 'settings-spectrum-depth': false,
+      'settings-spectrum-depth': false,
     });
   });
 
-  it('a group left collapsed on an earlier visit opens that way', async () => {
+  it('a 3D card left open on an earlier visit opens that way', async () => {
     localStorage.setItem(STORAGE.collapsed, JSON.stringify({
-      'settings-spectrum-scope': true, 'settings-spectrum-depth': false,
+      'settings-spectrum-depth': false,
     }));
     await open();
 
-    expect(groupsOpen()).toEqual([true, false, true]);
+    expect(depthOpen()).toBe(true);
   });
 
   it('every control is a tab stop with a name of its own', async () => {
     await open();
 
     const controls = [...target.querySelectorAll<HTMLElement>('summary, input, select, button')];
-    // Three group headings, two switches, ten sliders, two lists and the reset key.
-    expect(controls).toHaveLength(18);
+    // One folding heading, two switches, ten sliders, two lists and the reset key.
+    expect(controls).toHaveLength(16);
     for (const control of controls) {
       // Nothing is pinned out of the tab order (the Settings dialog itself uses tabindex="-1").
       expect(control.getAttribute('tabindex'), control.outerHTML).not.toBe('-1');
@@ -481,11 +486,11 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     }
   });
 
-  it('RadioLayout mounts the preferences inside the Settings dialog', () => {
-    const source = readFileSync(resolve(testDirectory, '../../layout/RadioLayout.svelte'), 'utf8');
+  it('DesktopSettingsDialog mounts the preferences on the Appearance page', () => {
+    const source = readFileSync(resolve(testDirectory, '../../layout/DesktopSettingsDialog.svelte'), 'utf8');
 
     expect(source).toContain("import SpectrumPreferences from '../controls/SpectrumPreferences.svelte';");
-    const dialogAt = source.indexOf('class="settings-modal"');
+    const dialogAt = source.indexOf('data-testid="settings-dialog"');
     const mountAt = source.indexOf('<SpectrumPreferences />');
     expect(dialogAt).toBeGreaterThan(-1);
     expect(mountAt).toBeGreaterThan(dialogAt);

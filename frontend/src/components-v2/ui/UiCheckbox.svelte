@@ -3,10 +3,22 @@
     checked?: boolean;
     /** Visible label; also the accessible name. */
     label: string;
+    /**
+     * MOR-6325 — the Settings dialog pictures on/off settings ("Step follows
+     * mode", "3D view") as switches. `switch` keeps the same input, the same
+     * label (accessible name and tooltip) and the same guarded behaviour; only
+     * the drawn box becomes a track with a knob. The default stays the box, so
+     * every other caller looks as before.
+     */
+    appearance?: 'box' | 'switch';
     /** Guarded (aria-disabled), never native disabled: stays under the pointer so its title shows. */
     disabled?: boolean;
+    /** Extra description (e.g. the id of a reason paragraph) for the native input. */
+    describedby?: string;
     title?: string;
     id?: string;
+    /** Test hook (`data-testid`), the repo convention for component tests. */
+    testid?: string;
     onchange?: (checked: boolean) => void;
   }
 
@@ -14,9 +26,12 @@
   let {
     checked = $bindable(false),
     label,
+    appearance = 'box',
     disabled = false,
+    describedby,
     title,
     id = autoId,
+    testid,
     onchange,
   }: Props = $props();
 
@@ -30,11 +45,13 @@
   }
 </script>
 
-<div class="ui-checkbox" class:is-disabled={disabled}>
+<div class="ui-checkbox" class:is-disabled={disabled} class:is-switch={appearance === 'switch'}>
   <label for={id} {title}>
     <input
       {id}
       type="checkbox"
+      data-testid={testid}
+      aria-describedby={describedby}
       bind:checked
       onchange={handleChange}
       onclick={handleClick}
@@ -112,6 +129,56 @@
 
   .ui-caption {
     min-width: 0;
+  }
+
+  /* MOR-6325 switch appearance: the same input, label and guarded behaviour,
+     drawn as a track with a knob. The row copy shows the title; the caption
+     stays in the tree (screen-reader text, label association) but takes no
+     space. Only --ui-* tokens, as the window-tokens test requires. */
+  .ui-checkbox.is-switch .ui-caption {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .ui-checkbox.is-switch .ui-box {
+    width: 44px;
+    height: 24px;
+    padding: 2px;
+    border-color: transparent;
+    border-radius: 999px;
+    background: var(--ui-edge);
+    justify-content: flex-start;
+    transition: background-color 120ms ease-in-out;
+  }
+
+  .ui-checkbox.is-switch .ui-box svg {
+    display: none;
+  }
+
+  .ui-checkbox.is-switch .ui-box::after {
+    content: '';
+    width: 18px;
+    height: 18px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--ui-on-solid);
+    transform: translateX(0);
+    transition: transform 120ms ease-in-out;
+  }
+
+  .ui-checkbox.is-switch input:checked + .ui-box {
+    background: var(--ui-solid);
+    border-color: transparent;
+    color: transparent;
+  }
+
+  .ui-checkbox.is-switch input:checked + .ui-box::after {
+    transform: translateX(20px);
   }
 
   @media (hover: none), (pointer: coarse) {

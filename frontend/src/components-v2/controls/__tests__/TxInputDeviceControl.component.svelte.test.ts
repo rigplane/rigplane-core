@@ -417,4 +417,22 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
     expect(target.querySelector('[data-testid="tx-input-device"]')).toBeNull();
     expect(enumerateDevices).not.toHaveBeenCalled();
   });
+
+  it('both looks (phone sheet and bare dialog) render exactly one chevron next to the select (MOR-6325)', async () => {
+    const { Control } = await loadPage();
+    const bareRoot = document.createElement('div');
+    document.body.append(bareRoot);
+    const bareMount = svelte.mount(Control, { target: bareRoot, props: { bare: true } });
+    await settle();
+
+    for (const root of [target, bareRoot]) {
+      const chevrons = root.querySelectorAll('.tx-input-device-chevron');
+      expect(chevrons).toHaveLength(1);
+      const selectElement = root.querySelector<HTMLSelectElement>('[data-testid="tx-input-device-select"]')!;
+      expect(selectElement.nextElementSibling).toBe(chevrons[0]);
+    }
+
+    svelte.unmount(bareMount);
+    bareRoot.remove();
+  });
 });

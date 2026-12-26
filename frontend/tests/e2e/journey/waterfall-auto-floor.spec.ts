@@ -333,24 +333,31 @@ async function importWorkspaceJson(page: Page, json: string) {
   await page.evaluate(() => window.waterfallSweepBuffer.hold());
   try {
     await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-    // MOR-5791 (C1): the section that holds the workspace controls is titled 'Appearance and tuning'.
-    const workspace = settings.getByRole('button', { name: 'Appearance and tuning', exact: true });
-    if (await workspace.getAttribute('aria-expanded') === 'false') {
-      await workspace.click({ timeout: 10_000 });
-    }
+    const settings = page.getByRole('dialog', { name: 'RigPlane / Settings', exact: true });
+    // MOR-6325: the workspace controls live on the 'Appearance and tuning' page of the section menu.
+    await settings.getByRole('button', { name: 'Appearance and tuning', exact: true }).click({ timeout: 10_000 });
 
-    const textarea = settings.getByTestId('workspace-import-textarea');
-    const importButton = settings.getByTestId('workspace-import-button');
+    const fileInput = settings.getByTestId('workspace-import-file');
+    const fileName = settings.getByTestId('workspace-import-file-name');
     const rejection = settings.getByTestId('workspace-import-rejected');
-    await textarea.fill(json);
+    // A successful import shows nothing, so wait for the read that carries it:
+    // 'loadend' fires after the panel's 'load' handler has imported the text.
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsText;
+      document.documentElement.dataset.workspaceImport = 'pending';
+      FileReader.prototype.readAsText = function (blob: Blob, encoding?: string) {
+        FileReader.prototype.readAsText = read;
+        this.addEventListener('loadend', () => { document.documentElement.dataset.workspaceImport = 'read'; });
+        read.call(this, blob, encoding);
+      };
+    });
+    await fileInput.setInputFiles({
+      name: 'workspace.json', mimeType: 'application/json', buffer: Buffer.from(json),
+    });
 
+    await expect(page.locator('html')).toHaveAttribute('data-workspace-import', 'read', { timeout: 10_000 });
+    await expect(fileName).toHaveValue('workspace.json');
     await pageAnswers(page);
-    await importButton.click({ timeout: 10_000 });
-    await expect.poll(async () => {
-      if (await rejection.isVisible()) return 'rejected';
-      return (await textarea.inputValue()) === '' ? 'imported' : 'pending';
-    }, { timeout: 10_000 }).not.toBe('pending');
     if (await rejection.isVisible()) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
 
     await page.keyboard.press('Escape');

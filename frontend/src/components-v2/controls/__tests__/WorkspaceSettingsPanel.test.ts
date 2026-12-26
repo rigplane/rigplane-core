@@ -122,13 +122,17 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     unmount(component);
   });
 
-  it('every select is wrapped in a <label> with visible text', () => {
+  it('every select carries a visible row title as its accessible name', () => {
+    // MOR-6325: the shared select owns its field; the visible row title is a
+    // sibling, so the name travels on aria-label instead of a wrapping label.
     const { target, component } = setup();
     for (const testid of ['workspace-layout-select', 'workspace-language-select', 'workspace-theme-select']) {
       const sel = target.querySelector(`[data-testid="${testid}"]`) as HTMLSelectElement;
-      const label = sel.closest('label');
-      expect(label, `${testid} must be inside a <label>`).not.toBeNull();
-      expect(label!.textContent?.trim().length).toBeGreaterThan(0);
+      expect(sel.getAttribute('aria-label')?.trim().length, `${testid} needs a name`).toBeGreaterThan(0);
+      const row = sel.closest('.ws-row');
+      expect(row?.querySelector('.ws-row-title')?.textContent?.trim()).toBe(
+        sel.getAttribute('aria-label')?.trim(),
+      );
     }
     unmount(component);
   });
