@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sys
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from rigplane.audio.backend import (
     RxStream,
     TxStream,
     TxStreamHealth,
+    _PortAudioTxStream,
 )
 from rigplane.testing.timing import VirtualClock
 
@@ -1176,8 +1178,8 @@ class TestPortAudioBackendDeps:
     ) -> None:
         """Enqueue overrun trims the ring once back to the fill target.
 
-        The hard cap is fill target (150 ms) + headroom (100 ms) = 250 ms.
-        Each overflowing write drops the stalest audio back down to the 150 ms
+        The hard cap is fill target (300 ms) + headroom (300 ms) = 600 ms.
+        Each overflowing write drops the stalest audio back down to the 300 ms
         target in ONE trim (MOR-4013) instead of the old per-write frame drop
         that pinned a free-running 1 s ring at capacity. Adaptive is the
         default; TX-to-radio streams pass ``playout="immediate"`` explicitly
@@ -1214,21 +1216,18 @@ class TestPortAudioBackendDeps:
         for _ in range(180):
             await stream.write(frame)
 
-        # 180 × 320 audio frames = 57600 frames in. The cap is 250 ms
-        # (12000 frames): writes 1-37 fill to 12160 -> write 38 trims back
-        # to the 150 ms target; from there every 16th write (54, 70, ...,
-        # 166) trims 5120 frames. 9 trims, 45920 frames (956.7 ms) dropped,
-        # 143 whole write-frames dropped, 11680 frames (243.3 ms) buffered.
+        # The cap fits 90 writes of 320 samples. Writes 91 and 137 trim
+        # 46 writes each, leaving 180 - 92 = 88 writes buffered at the end.
         # Health ms fields are rounded to 3 decimals, so compare with a
         # 1e-3 absolute tolerance.
         health = stream.write_health
-        assert health.fill_target_ms == 150.0
+        assert health.fill_target_ms == 300.0
         assert health.frames_queued == 180
-        assert health.frames_dropped == 143
-        assert health.overrun_events == 9
-        assert health.buffered_audio_ms == pytest.approx(11_680 / 48.0, abs=1e-3)
-        assert health.dropped_audio_ms == pytest.approx(45_920 / 48.0, abs=1e-3)
-        assert health.overrun_audio_ms == pytest.approx(45_920 / 48.0, abs=1e-3)
+        assert health.frames_dropped == 92
+        assert health.overrun_events == 2
+        assert health.buffered_audio_ms == pytest.approx(28_160 / 48.0, abs=1e-3)
+        assert health.dropped_audio_ms == pytest.approx(29_440 / 48.0, abs=1e-3)
+        assert health.overrun_audio_ms == pytest.approx(29_440 / 48.0, abs=1e-3)
 
         await stream.stop()
 
@@ -1348,11 +1347,8 @@ class TestPortAudioBackendDeps:
         the dry block counts a single underrun/refill event and later silent
         blocks count nothing until the ring refills to the target (MOR-4013).
 
-        The drain cannot pin the exact dry block: the drift controller slows
-        the read as the fill falls below the target (ratio clamped at
-        0.97, so every block still consumes at least
-        floor(960 x 0.97) = 931 frames). The loop therefore drains until the
-        ONE dry event fires, bounded well above 6720/931 blocks.
+        Each 960-sample block consumes at least floor(960 x 0.9998) = 959
+        samples while primed. Drain until the first dry event fires.
         """
         created: list[object] = []
 
@@ -1385,18 +1381,17 @@ class TestPortAudioBackendDeps:
         await stream.start()
         callback = created[0].callback  # type: ignore[attr-defined]
 
-        # Prime with 8 × 20 ms frames (160 ms >= the 150 ms fill target).
-        for idx in range(8):
+        # Prime with exactly 300 ms of audio (15 × 20 ms).
+        for idx in range(15):
             await stream.write(frame(idx))
 
         outdata = bytearray(960 * 2 * 2)
-        # Fill sits inside the drift deadband (7680 vs 7200 frames = +480
-        # <= 960), so the first block takes the exact bit-copy path.
+        # At the target, the first block takes the exact copy path.
         callback(outdata, 960, None, None)  # type: ignore[operator]
         assert bytes(outdata) == frame(0)
 
         # Drain without replenishing until the ring goes dry ONCE.
-        for _ in range(10):
+        for _ in range(16):
             callback(outdata, 960, None, None)  # type: ignore[operator]
             if stream.write_health.refill_events == 1:
                 break
@@ -1416,13 +1411,12 @@ class TestPortAudioBackendDeps:
         assert health.playback_read_ratio == 1.0
 
         # Drop the dry leftover, refill to the target: playback resumes from
-        # the next written frame bit-exact (the fill is back inside the
-        # deadband: +480 frames) and no new events are counted.
+        # the next written frame bit-exact and no new events are counted.
         await stream.discard_queued()
-        for idx in range(8, 16):
+        for idx in range(15, 30):
             await stream.write(frame(idx))
         callback(outdata, 960, None, None)  # type: ignore[operator]
-        assert bytes(outdata) == frame(8)
+        assert bytes(outdata) == frame(15)
 
         health = stream.write_health
         assert health.underrun_events == 1
@@ -1590,40 +1584,21 @@ class TestPortAudioBackendDeps:
 
 
 class TestPortAudioTxFillTargetAndDrift:
-    """A fill-target playback ring (the DEFAULT policy every RX playback
-    sink uses) holds a small fill target and compensates device clock drift
-    instead of free-running at the 1 s capacity (MOR-4013).
-
-    Every test in this class opens with the default ``playout="adaptive"``;
-    the TX-to-radio streams pass ``playout="immediate"`` explicitly, keep
-    the free-running contract, and are pinned in TestPortAudioBackendDeps /
-    TestPortAudioTxDiscardQueued.
-
-    Field evidence (IC-705 over bursty Wi-Fi): the producer delivers 50 Hz
-    frames in bursts while the cable device callback runs at 49.1-49.5 Hz
-    (1-2% slow), so a free-running ring pins at capacity and drops a frame
-    per write (overrun 96.9 s / 9503 events) or drains to per-block
-    zero-fill underruns (124.2 s / 6723 events).
-    """
+    """Exercise default adaptive RX playback with a simulated device clock."""
 
     FRAME_SAMPLES = 960  # 20 ms @ 48 kHz mono
     FRAME_BYTES = FRAME_SAMPLES * 2
-    PRODUCER_RATIO = 50.0 / 49.25  # ≈ 1.5228% producer surplus (device slow)
+    PRIMING_BLOCKS = 15
 
-    def _make_stream(self) -> tuple[PortAudioBackend, object, list[object]]:
-        """Open a fill-target stream; returns (backend, stream, created).
-
-        The FakeSd OutputStream (and its captured callback) is constructed
-        by ``stream.start()``, so callers must start the stream BEFORE
-        reading ``created[0].callback``.
-        """
-        created: list[object] = []
+    def _make_stream(self) -> tuple[_PortAudioTxStream, list[Callable[..., None]]]:
+        callbacks: list[Callable[..., None]] = []
 
         class FakeSd:
             class OutputStream:
-                def __init__(self, **kw: object) -> None:
-                    self.callback = kw["callback"]
-                    created.append(self)
+                def __init__(
+                    self, *, callback: Callable[..., None], **kw: object
+                ) -> None:
+                    callbacks.append(callback)
 
                 def start(self) -> None:
                     pass
@@ -1641,38 +1616,58 @@ class TestPortAudioTxFillTargetAndDrift:
             channels=1,
             frame_ms=20,
         )
-        return backend, stream, created
+        assert isinstance(stream, _PortAudioTxStream)
+        return stream, callbacks
 
     def _delivery_schedule(
         self,
         blocks: int,
-        stall_start: int | None,
-        stall_blocks: int,
+        *,
+        producer_ratio: float = 1.0,
+        delay_blocks: Callable[[int], int],
     ) -> dict[int, list[int]]:
-        """Virtual-time producer: frame j is generated at device block
-        ``ceil((j+1)/R) - 1`` and delivered one block later on every second
-        frame (deterministic ±40 ms jitter, 2-frame catch-up bursts). Frames
-        whose delivery lands inside the long stall are held and flushed at
-        its end. Delivery order always equals generation order (a real
-        producer never reorders frames), so a delayed odd frame and the
-        even frame behind it arrive together as one catch-up burst."""
+        """Generate PCM frames at the producer cadence and deliver in order."""
         schedule: dict[int, list[int]] = {}
-        j = 0
         last_block = 0
-        while True:
-            gen = math.ceil((j + 1) / self.PRODUCER_RATIO) - 1
-            if gen >= blocks:
+        for index in range(math.floor(blocks * producer_ratio)):
+            generated = math.ceil((index + 1) / producer_ratio) - 1
+            last_block = max(last_block, generated + delay_blocks(index))
+            if last_block >= blocks:
                 break
-            block = max(gen + (j % 2), last_block)
-            if (
-                stall_start is not None
-                and stall_start <= block < stall_start + stall_blocks
-            ):
-                block = stall_start + stall_blocks
-            last_block = block
-            schedule.setdefault(block, []).append(j)
-            j += 1
+            schedule.setdefault(last_block, []).append(index)
         return schedule
+
+    @staticmethod
+    def _swinging_delay(index: int) -> int:
+        phase = index % 600  # 12 s @ 50 blocks/s
+        return min(phase, 600 - phase) // 30  # 0–10 blocks (0–200 ms)
+
+    @staticmethod
+    def _assert_ratio_limited(stream: _PortAudioTxStream) -> None:
+        assert 1.0 - 200e-6 <= stream._drift_ratio <= 1.0 + 200e-6
+
+    @pytest.mark.asyncio()
+    async def test_a_slowed_read_fills_the_whole_block(self) -> None:
+        """Below ratio 1.0 a block consumes fewer frames than it plays; the
+        difference must not be overwritten with silence (MOR-6741)."""
+        stream, callbacks = self._make_stream()
+        await stream.start()
+        try:
+            pcm = np.full(self.FRAME_SAMPLES, 1000, dtype=np.int16).tobytes()
+            for _ in range(self.PRIMING_BLOCKS):
+                await stream.write(pcm)
+            outdata = bytearray(self.FRAME_BYTES)
+            for _ in range(10):  # drain to a fill well under the target
+                callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+
+            for _ in range(1500):
+                await stream.write(pcm)
+                callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+                assert bytes(outdata) == pcm
+
+            assert stream._drift_ratio < 1.0
+        finally:
+            await stream.stop()
 
     @pytest.mark.asyncio()
     async def test_matched_clocks_hold_fill_target_with_bit_exact_copy(
@@ -1683,9 +1678,9 @@ class TestPortAudioTxFillTargetAndDrift:
         bit-identical copy path (ratio 1.0, MOR-4013). The producer
         replenishes one 20 ms frame per consumed block, so the fill error
         stays inside the drift deadband and no resampling ever engages."""
-        backend, stream, created = self._make_stream()
+        stream, callbacks = self._make_stream()
         await stream.start()
-        callback = created[0].callback  # type: ignore[attr-defined]
+        callback = callbacks[0]
 
         def frame(idx: int) -> bytes:
             out = bytearray()
@@ -1695,30 +1690,28 @@ class TestPortAudioTxFillTargetAndDrift:
             return bytes(out)
 
         blocks = 40
-        input_frames = [frame(idx) for idx in range(8 + blocks)]
+        priming = self.PRIMING_BLOCKS
+        input_frames = [frame(idx) for idx in range(priming + blocks)]
         output_frames: list[bytes] = []
 
-        # Prime with 8 frames (160 ms >= the 150 ms fill target), then keep
-        # the producer exactly matched with the device cadence: the fill
-        # sits at +480 frames inside the ±960-frame deadband before every
-        # block, so every block takes the exact copy path.
-        for pcm in input_frames[:8]:
+        # With matched clocks each callback sees exactly the priming depth.
+        for pcm in input_frames[:priming]:
             await stream.write(pcm)
-        assert stream.write_health.buffered_audio_ms == pytest.approx(160.0)
+        assert stream.write_health.buffered_audio_ms == 300.0
 
         for idx in range(blocks):
             outdata = bytearray(self.FRAME_BYTES)
-            callback(outdata, self.FRAME_SAMPLES, None, None)  # type: ignore[operator]
+            callback(outdata, self.FRAME_SAMPLES, None, None)
             output_frames.append(bytes(outdata))
-            await stream.write(input_frames[8 + idx])
-            assert stream.write_health.buffered_audio_ms == pytest.approx(160.0)
+            await stream.write(input_frames[priming + idx])
+            assert stream.write_health.buffered_audio_ms == 300.0
 
         assert b"".join(output_frames) == b"".join(input_frames[:blocks])
         assert [len(write) for write in output_frames] == [self.FRAME_BYTES] * blocks
 
         health = stream.write_health
-        assert health.fill_target_ms == 150.0
-        assert health.frames_queued == 8 + blocks
+        assert health.fill_target_ms == 300.0
+        assert health.frames_queued == priming + blocks
         assert health.frames_dropped == 0
         assert health.overrun_events == 0
         assert health.underrun_events == 0
@@ -1726,9 +1719,9 @@ class TestPortAudioTxFillTargetAndDrift:
         assert health.playback_read_ratio == 1.0
         assert health.write_attempts == blocks
         assert health.writes_completed == blocks
-        assert health.enqueued_audio_ms == pytest.approx((8 + blocks) * 20.0, abs=1e-3)
-        assert health.queued_audio_ms == pytest.approx((8 + blocks) * 20.0, abs=1e-3)
-        assert health.buffered_audio_ms == pytest.approx(160.0)
+        assert health.enqueued_audio_ms == (priming + blocks) * 20.0
+        assert health.queued_audio_ms == health.enqueued_audio_ms
+        assert health.buffered_audio_ms == 300.0
         assert health.callback_consumed_audio_ms == pytest.approx(
             blocks * 20.0, abs=1e-3
         )
@@ -1750,14 +1743,14 @@ class TestPortAudioTxFillTargetAndDrift:
         frames written after the discard re-prime the target and then play
         intact (MOR-4013). TX-to-radio streams keep the no-priming contract
         pinned by TestPortAudioTxDiscardQueued."""
-        backend, stream, created = self._make_stream()
+        stream, callbacks = self._make_stream()
         await stream.start()
-        callback = created[0].callback  # type: ignore[attr-defined]
+        callback = callbacks[0]
 
-        # 160 ms of neutral filler primes the target, then three
+        # 300 ms of neutral filler primes the target, then three
         # identifiable 20 ms frames queue behind it.
         filler = b"\x00" * self.FRAME_BYTES
-        for _ in range(8):
+        for _ in range(self.PRIMING_BLOCKS):
             await stream.write(filler)
         frame_a = b"\x11" * self.FRAME_BYTES
         frame_b = b"\x22" * self.FRAME_BYTES
@@ -1765,14 +1758,10 @@ class TestPortAudioTxFillTargetAndDrift:
         for pending in (frame_a, frame_b, frame_c):
             await stream.write(pending)
 
-        # The device clock drains the filler (16 x 480-sample blocks) and
-        # then consumes part of frame A. Constant-valued frames make the
-        # drift-controlled interpolation exact (neighbours are equal), so
-        # the splice point inside frame A is only bounded, not pinned.
+        # Drain the filler, then consume half of frame A.
         outdata = bytearray(960)
-        for _ in range(16):
-            callback(outdata, 480, None, None)  # type: ignore[operator]
-        callback(outdata, 480, None, None)  # type: ignore[operator]
+        for _ in range(2 * self.PRIMING_BLOCKS + 1):
+            callback(outdata, 480, None, None)
         assert bytes(outdata) == frame_a[:960]
 
         # Discard: the rest of frame A plus frames B and C — three queued
@@ -1783,23 +1772,20 @@ class TestPortAudioTxFillTargetAndDrift:
 
         # The next callback produces silence, not the discarded bytes.
         outdata = bytearray(self.FRAME_BYTES)
-        callback(outdata, self.FRAME_SAMPLES, None, None)  # type: ignore[operator]
+        callback(outdata, self.FRAME_SAMPLES, None, None)
         assert bytes(outdata) == b"\x00" * self.FRAME_BYTES
 
         health = stream.write_health
         assert health.discard_events == 1
-        # 3x20 ms queued minus what the drain left in frame A (~0.1 ms of
-        # drift-controlled overshoot): 50 ms within a small bound.
-        assert health.discarded_audio_ms == pytest.approx(50.0, abs=1.0)
+        assert health.discarded_audio_ms == 50.0
 
         # Frames written after the discard refill the target and then play
-        # next, intact (frame_d first, bit-exact: the fill is back inside
-        # the deadband at +480 frames).
+        # next, intact (frame_d first, bit-exact).
         frame_d = b"\x44" * self.FRAME_BYTES
-        for _ in range(8):
+        for _ in range(self.PRIMING_BLOCKS):
             await stream.write(frame_d)
         outdata = bytearray(self.FRAME_BYTES)
-        callback(outdata, self.FRAME_SAMPLES, None, None)  # type: ignore[operator]
+        callback(outdata, self.FRAME_SAMPLES, None, None)
         assert bytes(outdata) == frame_d
 
         # No dry stall happened anywhere in this scenario.
@@ -1809,110 +1795,177 @@ class TestPortAudioTxFillTargetAndDrift:
         await stream.stop()
 
     @pytest.mark.asyncio()
-    async def test_holds_fill_target_over_drift_bursts_and_long_stall(self) -> None:
-        """120 s of virtual time: a 1.52% fast producer feeding bursty writes
-        against a slow device clock stays banded around the 150 ms target —
-        no drift overruns, and one long stall counts exactly one refill."""
-        backend, stream, created = self._make_stream()
+    async def test_delay_swings_stay_within_buffer_and_ratio_limits(self) -> None:
+        stream, callbacks = self._make_stream()
         await stream.start()
-        callback = created[0].callback  # type: ignore[attr-defined]
-
-        blocks = 6_000  # 120 s of device time at 49.25 Hz
-        stall_start, stall_blocks = 3_000, 30  # one 600 ms producer stall
-        schedule = self._delivery_schedule(blocks, stall_start, stall_blocks)
-
-        def frame(idx: int) -> bytes:
-            return ((idx * 37) % 30_001 + 100).to_bytes(
-                2, "little"
-            ) * self.FRAME_SAMPLES
-
-        fills: list[float] = []
-        ratios: list[float] = []
+        blocks = 600 * 50  # ten minutes at 50 callbacks/s
+        schedule = self._delivery_schedule(blocks, delay_blocks=self._swinging_delay)
+        pcm = b"\x44\x44" * self.FRAME_SAMPLES
         outdata = bytearray(self.FRAME_BYTES)
-        pre_stall_overruns = -1
+        previous_ratio = 1.0
         for block in range(blocks):
-            for idx in schedule.get(block, ()):
-                await stream.write(frame(idx))
-            callback(outdata, self.FRAME_SAMPLES, None, None)  # type: ignore[operator]
-            fills.append(stream.write_health.buffered_audio_ms)
-            ratios.append(stream.write_health.playback_read_ratio)
-            if block == stall_start - 1:
-                pre_stall_overruns = stream.write_health.overrun_events
-
-        # Drift and jitter alone never overrun: the ring holds near the
-        # target instead of pinning at the 1 s capacity.
-        assert pre_stall_overruns == 0
-
-        warm = fills[250:]  # skip the priming ramp
-        assert max(fills) <= 250.0
-        assert float(np.percentile(warm, 95)) < 250.0
-        assert 120.0 <= float(np.median(warm)) <= 250.0
+            for _ in schedule.get(block, ()):
+                await stream.write(pcm)
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            self._assert_ratio_limited(stream)
+            assert abs(stream._drift_ratio - previous_ratio) <= 40e-6 * 0.020 + 1e-15
+            previous_ratio = stream._drift_ratio
 
         health = stream.write_health
         assert health.callback_errors == 0
-        assert health.fill_target_ms == 150.0
-        assert health.refill_events == 1
-        assert health.underrun_events == 1
-        assert health.overrun_events <= 5
-        # The instantaneous ratio swings between exact copy (1.0) and the
-        # slew-limited correction as the fill crosses the deadband; the
-        # controller's job is that its AVERAGE read rate tracks the producer
-        # surplus (here ≈ 1.52%) once the fill is held.
-        assert abs(float(np.mean(ratios[-1_000:])) - self.PRODUCER_RATIO) < 0.003
+        assert health.underrun_events == health.refill_events == 0
+        assert health.overrun_events == 0
+        assert health.callback_consumed_audio_ms > 599_000
+        await stream.stop()
 
+    @pytest.mark.parametrize("frequency", [1_000, 3_000])
+    @pytest.mark.asyncio()
+    async def test_delay_swings_keep_each_second_of_tone_in_tune(
+        self, frequency: int
+    ) -> None:
+        stream, callbacks = self._make_stream()
+        await stream.start()
+        blocks = 600 * 50
+        schedule = self._delivery_schedule(blocks, delay_blocks=self._swinging_delay)
+
+        rate = 48_000
+        # Both tones have a whole number of periods in a producer block.
+        phases = 2 * np.pi * frequency * np.arange(self.FRAME_SAMPLES) / rate
+        pcm = np.rint(12_000 * np.sin(phases)).astype(np.int16).tobytes()
+        window = bytearray()
+        outdata = bytearray(self.FRAME_BYTES)
+        started = False
+        for block in range(blocks):
+            for _ in schedule.get(block, ()):
+                await stream.write(pcm)
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            if not started:
+                started = any(outdata)
+                if not started:
+                    continue
+            window.extend(outdata)
+            if len(window) < rate * 2:
+                continue
+            played = np.frombuffer(window, dtype=np.int16).astype(np.float64)
+            window.clear()
+            assert np.sqrt(np.mean(played**2)) > 8_000
+            # Interpolate rising zero crossings for sub-sample timing.
+            edges = np.flatnonzero((played[:-1] <= 0) & (played[1:] > 0))
+            assert len(edges) > 1
+            crossings = edges - played[edges] / (played[edges + 1] - played[edges])
+            measured = rate * (len(crossings) - 1) / (crossings[-1] - crossings[0])
+            assert measured == pytest.approx(frequency, rel=0.0005), block // 50
+
+        health = stream.write_health
+        assert health.callback_errors == 0
+        assert health.underrun_events == health.refill_events == 0
+        assert health.overrun_events == 0
+        await stream.stop()
+
+    @pytest.mark.parametrize("mismatch_ppm", [-100, 100])
+    @pytest.mark.asyncio()
+    async def test_small_clock_mismatch_needs_no_one_shot_corrections(
+        self, mismatch_ppm: int
+    ) -> None:
+        stream, callbacks = self._make_stream()
+        await stream.start()
+        blocks = 1_200 * 50
+        schedule = self._delivery_schedule(
+            blocks,
+            producer_ratio=1 + mismatch_ppm * 1e-6,
+            delay_blocks=lambda _: 0,
+        )
+        pcm = b"\x44\x44" * self.FRAME_SAMPLES
+        outdata = bytearray(self.FRAME_BYTES)
+        for block in range(blocks):
+            for _ in schedule.get(block, ()):
+                await stream.write(pcm)
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            self._assert_ratio_limited(stream)
+            if block >= 50:
+                # A slower read still fills every output sample.
+                assert outdata == pcm
+
+        health = stream.write_health
+        assert health.callback_errors == 0
+        assert health.underrun_events == health.refill_events == 0
+        assert health.overrun_events == 0
+        assert health.playback_read_ratio == pytest.approx(
+            1.0 + mismatch_ppm * 1e-6, abs=40e-6
+        )
         await stream.stop()
 
     @pytest.mark.asyncio()
-    async def test_drift_compensation_keeps_sine_continuous(self) -> None:
-        """A continuous sine through the drift-compensated ring comes out
-        continuous: no splice discontinuities beyond the natural slope of
-        the (slightly resampled) tone, no silence gaps, no drops."""
-        backend, stream, created = self._make_stream()
+    async def test_stall_refills_and_trims_once_with_logs_from_write(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("INFO", logger="rigplane.audio.backend")
+        stream, callbacks = self._make_stream()
         await stream.start()
-        callback = created[0].callback  # type: ignore[attr-defined]
-
-        blocks = 4_500  # ~91 s of device time; enough for the old ring to pin
-        schedule = self._delivery_schedule(blocks, None, 0)
-
-        amplitude, frequency, rate = 12_000.0, 937.0, 48_000
-
-        def frame(idx: int) -> bytes:
-            start = idx * self.FRAME_SAMPLES
-            t = (start + np.arange(self.FRAME_SAMPLES, dtype=np.float64)) / rate
-            tone = np.rint(amplitude * np.sin(2 * np.pi * frequency * t))
-            return tone.astype(np.int16).tobytes()
-
-        outputs: list[bytes] = []
-        ratios: list[float] = []
+        pcm = b"\x44\x44" * self.FRAME_SAMPLES
         outdata = bytearray(self.FRAME_BYTES)
-        for block in range(blocks):
-            for idx in schedule.get(block, ()):
-                await stream.write(frame(idx))
-            callback(outdata, self.FRAME_SAMPLES, None, None)  # type: ignore[operator]
-            outputs.append(bytes(outdata))
-            ratios.append(stream.write_health.playback_read_ratio)
-
-        # Skip the priming silence (the ring primes at ~block 9, once the
-        # 8th frame has been delivered) plus a margin, so the silence→tone
-        # transition is not part of the check.
-        played = np.frombuffer(b"".join(outputs[20:]), dtype=np.int16).astype(
-            np.float64
-        )
-        deltas = np.abs(np.diff(played))
-        # Natural per-sample slope of a ~951 Hz tone at amplitude 12000 is
-        # ≈1493; a dropped or spliced frame jumps by ≈2×amplitude.
-        assert float(deltas.max()) < 1_700.0
-        assert float(np.sqrt(np.mean(played**2))) > 8_000.0
+        stall_start, stall_end = 750, 825  # 75 × 20 ms = 1.5 s
+        for block in range(3_500):
+            if block == stall_end:
+                # One catch-up write contains the held audio and the new block.
+                await stream.write(pcm * (stall_end - stall_start + 1))
+                assert stream.write_health.buffered_audio_ms == 300.0
+            elif block < stall_start or block > stall_end:
+                await stream.write(pcm)
+            records_before_callback = len(caplog.records)
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            assert len(caplog.records) == records_before_callback
+            self._assert_ratio_limited(stream)
 
         health = stream.write_health
         assert health.callback_errors == 0
-        assert health.refill_events == 0
-        assert health.underrun_events == 0
-        assert health.overrun_events == 0
-        # Average read rate (the instantaneous ratio swings across the
-        # deadband) tracks the producer surplus.
-        assert abs(float(np.mean(ratios[-1_000:])) - self.PRODUCER_RATIO) < 0.003
+        assert health.underrun_events == health.refill_events == 1
+        assert health.overrun_events == 1
+        messages = [record.getMessage() for record in caplog.records]
+        assert [msg for msg in messages if "adaptive dry" in msg] == [
+            "portaudio-tx: adaptive dry silence_ms=1220.000 fill_ms=0.000"
+        ]
+        assert [msg for msg in messages if "adaptive trim" in msg] == [
+            "portaudio-tx: adaptive trim dropped_ms=1220.000 fill_ms=300.000"
+        ]
+        summaries = [msg for msg in messages if "adaptive summary" in msg]
+        assert summaries == [
+            "portaudio-tx: adaptive summary ratio_min=1.0000000 ratio_max=1.0000000 "
+            "fill_min_ms=0.000 fill_max_ms=300.000 dry_events=1 trim_events=1",
+            "portaudio-tx: adaptive summary ratio_min=1.0000000 ratio_max=1.0000000 "
+            "fill_min_ms=280.000 fill_max_ms=300.000 dry_events=1 trim_events=1",
+        ]
+        await stream.stop()
 
+    @pytest.mark.asyncio()
+    async def test_slow_device_trims_occasionally_instead_of_pinning_at_capacity(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("INFO", logger="rigplane.audio.backend")
+        stream, callbacks = self._make_stream()
+        await stream.start()
+        blocks = 6_000
+        schedule = self._delivery_schedule(
+            blocks, producer_ratio=50 / 49.25, delay_blocks=lambda index: index % 2
+        )
+        pcm = b"\x44\x44" * self.FRAME_SAMPLES
+        outdata = bytearray(self.FRAME_BYTES)
+        fills: list[float] = []
+        for block in range(blocks):
+            for _ in schedule.get(block, ()):
+                await stream.write(pcm)
+                assert stream.write_health.buffered_audio_ms <= 600.0
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            self._assert_ratio_limited(stream)
+            fills.append(stream.write_health.buffered_audio_ms)
+
+        health = stream.write_health
+        assert health.callback_errors == 0
+        assert health.underrun_events == health.refill_events == 0
+        assert 1 <= health.overrun_events <= 7
+        trim_records = [msg for msg in caplog.messages if "adaptive trim" in msg]
+        assert len(trim_records) == health.overrun_events
+        assert 300.0 < float(np.median(fills[250:])) < 600.0
         await stream.stop()
 
 

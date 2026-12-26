@@ -93,10 +93,21 @@ These counters live on the writable PortAudio TX stream itself and describe
 playback-side queue pressure after audio has already left the bridge queue.
 Playback policy is adaptive by default (MOR-4013): every RX playback sink
 (radio → speakers / virtual cable) opens with plain `open_tx(...)` /
-`open_duplex(...)` — playback starts once 150 ms of audio is buffered, a
-drift-compensated read ratio (`playback_read_ratio`) absorbs producer/device
-clock mismatch, a dry ring counts a single refill event per stall, and an
-enqueue above the fill target plus headroom trims once back to the target.
+`open_duplex(...)`. Playback starts or resumes once 300 ms of audio is
+buffered. The 1 s ring has a 600 ms enqueue cap. A write that would exceed
+that cap drops the oldest audio in one trim back to 300 ms. A dry ring
+counts one underrun and waits for the target before playing again.
+
+For adaptive playback, a 30 s filter smooths fill error. The read ratio
+targets exact copy inside the 20 ms filtered deadband and slews by at most
+40 ppm per second during playback, within ±200 ppm of unity. This keeps
+delivery jitter in the buffer and reserves speed adjustments for clock drift.
+The backend emits local info logs from `write()`. A dry event reports the
+duration of silence and the fill at the dry callback after playback resumes.
+A trim reports the dropped duration and the resulting fill. Each 30 s of
+played audio, the backend reports the observed ratio and fill ranges and
+the cumulative dry and trim counts.
+
 Every TX-to-radio stream (usb_driver, duplex TX leg) passes
 `playout="immediate"` / `tx_playout="immediate"` explicitly and keeps the
 free-running 1 s ring with next-callback promptness; on those streams
@@ -119,9 +130,9 @@ free-running 1 s ring with next-callback promptness; on those streams
 | `callback_output_audio_ms` | milliseconds | Total output duration the callback filled, including silence on underrun | Audio duration consumed from the queue |
 | `callback_underrun_events` | events | Dry-ring stalls: each time a primed fill-target playback ring runs dry the stream counts one underrun and goes silent until the fill target is refilled; a free-running TX stream counts one per starved callback block (MOR-4013) | Bridge queue overflow |
 | `callback_underrun_audio_ms` | milliseconds | Total input shortfall covered by silence at those dry points | Queue drops on producer overflow |
-| `refill_events` | events | Times fill-target playback re-armed after the ring refilled to the target following a dry stall (0 on free-running TX streams, MOR-4013) | Per-callback silence padding |
-| `playback_read_ratio` | ratio | Current drift-compensated read rate of a fill-target stream (1.0 = exact copy; clamped to ±3%) | Producer write rate |
-| `fill_target_ms` | milliseconds | Fill target the playback ring holds before playback starts/resumes; 150.0 on default adaptive streams, 0.0 on `immediate` TX streams (MOR-4013) | Hard enqueue cap |
+| `refill_events` | events | Times fill-target playback entered refill after a dry stall (0 on free-running TX streams, MOR-4013) | Per-callback silence padding |
+| `playback_read_ratio` | ratio | Current drift-compensated read rate of a fill-target stream (1.0 = exact copy, clamped to ±200 ppm) | Producer write rate |
+| `fill_target_ms` | milliseconds | Buffered audio required to start or resume playback (300.0 on default adaptive streams, 0.0 on `immediate` TX streams) | Hard enqueue cap |
 | `callback_calls_per_sec_ewma` | callbacks/sec | Smoothed callback cadence estimate for the active PortAudio stream | Producer write rate |
 | `callback_errors` | events | Callback-level errors while filling playback output | Bridge capture callback errors |
 | `callback_status_flags` | map | Per-flag totals such as `output_underflow` from PortAudio status callbacks | Bridge metrics or radio send errors |

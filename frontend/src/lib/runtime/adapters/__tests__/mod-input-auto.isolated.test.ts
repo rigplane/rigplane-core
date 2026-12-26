@@ -485,6 +485,38 @@ describe('confirmed restore after local TX audio stop (MOR-618, MOR-990, MOR-140
     expect(sendCommand).not.toHaveBeenCalled();
   });
 
+  it.each(['resolves', 'rejects'] as const)(
+    'lets a new start replace a cancelled start and keeps its mic when the old start %s',
+    async (settlement) => {
+      const firstMic = deferred<string | null>();
+      const secondMic = deferred<string | null>();
+      vi.mocked(runtime.startTx).mockReturnValueOnce(firstMic.promise).mockReturnValueOnce(secondMic.promise);
+      const control = getTxAudioControl();
+      const first = control.startManagedTx();
+      control.stopLocalAudio();
+      const second = control.startManagedTx();
+      try {
+        expect(runtime.startTx).toHaveBeenCalledTimes(2);
+        if (settlement === 'resolves') {
+          firstMic.resolve(null);
+          await expect(first).resolves.toBeNull();
+        } else {
+          const error = new Error('capture rejected');
+          firstMic.reject(error);
+          await expect(first).rejects.toBe(error);
+        }
+        expect(runtime.stopTx).toHaveBeenCalledTimes(1);
+        secondMic.resolve(null);
+        await expect(second).resolves.toBeNull();
+      } finally {
+        firstMic.resolve(null);
+        secondMic.resolve(null);
+        await Promise.allSettled([first, second]);
+        control.stopLocalAudio();
+      }
+    },
+  );
+
   it('retains cancellation and cleanup when a late start returns an error', async () => {
     const pendingStart = deferred<string | null>();
     vi.mocked(runtime.startTx).mockReturnValueOnce(pendingStart.promise);

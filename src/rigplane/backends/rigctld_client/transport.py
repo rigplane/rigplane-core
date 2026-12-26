@@ -421,9 +421,10 @@ class RigctldTransport:
 
     @asynccontextmanager
     async def _exchange(
-        self, *, urgent: bool = False
+        self, *, urgent: bool = False, tier: ExchangeTier | None = None
     ) -> AsyncIterator[tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]]:
-        tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
+        if tier is None:
+            tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
         async with self._exchange_gate.exchange(tier=tier):
             reader, writer = self._reader, self._writer
             try:
@@ -705,10 +706,11 @@ class RigctldTransport:
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
+        tier: ExchangeTier | None = None,
     ) -> None:
         """Send a write command and require ``RPRT 0`` success."""
         entry_reader, entry_writer = self._reader, self._writer
-        async with self._exchange(urgent=urgent) as (reader, writer):
+        async with self._exchange(urgent=urgent, tier=tier) as (reader, writer):
 
             def write_is_current() -> bool:
                 return (

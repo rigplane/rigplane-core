@@ -89,6 +89,8 @@ class ManagedTxCompositionPort(Protocol):
         self, identity: object, timeout: float, *, eligible: bool
     ) -> None: ...
 
+    async def retry_release_link_now(self) -> None: ...
+
     @property
     def command_path_identity(self) -> object | None: ...
 
@@ -206,6 +208,7 @@ class ManagedTxComposition:
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[ShutdownResult] | None = None
+        self._link_restore_task: asyncio.Task[None] | None = None
 
     @property
     def authority(self) -> ManagedTxAuthority:
@@ -353,6 +356,8 @@ class ManagedTxComposition:
         if self._live_transport_identity is not identity:
             return
         if self._active_provider is not None:
+            # A key still in flight is lost with the link, not superseded.
+            self._effect_lane.note_link_gone(self._active_provider.provider_generation)
             submission = await self._submit_automatic_release()
             await submission.wait_settlement()
         self._stale_transport_identities.append(identity)
@@ -756,6 +761,47 @@ class ManagedTxComposition:
                 self._shutdown_task = task
         return await asyncio.shield(task)
 
+    async def retry_release_link_now(self) -> None:
+        """Restart the shutdown link-restore loop so a fresh try starts at once.
+
+        Only while a shutdown is running, the actuator can reopen its release
+        link, our release is still owed and the link is down: the running
+        link-restore task is replaced with a new one. A try already in flight
+        is cancelled and joined before the new try opens the link. Otherwise
+        this does nothing. The normal path then writes and confirms PTT-off;
+        no write path, no second ownership judgement and no new retry live
+        here.
+
+        A link that is back before the drain deadline is released, unless the
+        backend's own open try is still stuck at that moment (a serial port
+        open has its own 5 s limit and is not interrupted); one that returns
+        later, inside the window, is best effort. The whole drain stays
+        within 4.0 s.
+        """
+        async with self._transition_lock:
+            if self._shutdown_task is None or self._shutdown_task.done():
+                return
+            actuator = self._actuator
+            if not isinstance(actuator, ReleaseLinkReopenable):
+                return
+            if not self.release_required or actuator.release_link_up:
+                return
+            old = self._link_restore_task
+            if old is None or old.done():
+                return
+            old.cancel()
+        await asyncio.gather(old, return_exceptions=True)
+        async with self._transition_lock:
+            if self._shutdown_task is None or self._shutdown_task.done():
+                return
+            if not self.release_required or actuator.release_link_up:
+                return
+            if self._link_restore_task is not old:
+                return
+            task = asyncio.create_task(self._restore_release_link())
+            task.add_done_callback(self._harvest)
+            self._link_restore_task = task
+
     async def _restore_release_link(self) -> None:
         """Bring a lost link back while the shutdown still owes a release.
 
@@ -808,12 +854,16 @@ class ManagedTxComposition:
                 self._abort_fence.unrecorded_tx = True
             link = asyncio.create_task(self._restore_release_link())
             link.add_done_callback(self._harvest)
+            self._link_restore_task = link
             try:
                 result = await self._authority.shutdown(
                     retire_provider=retire, termination=termination
                 )
             finally:
-                link.cancel()
+                current = self._link_restore_task
+                self._link_restore_task = None
+                if current is not None:
+                    current.cancel()
             terminal = self._active_provider
             self._active_provider = None
             self._live_transport_identity = None

@@ -90,7 +90,8 @@ uv run pytest tests/test_audio_pipeline_os_smoke.py -q -rs
 loopback pair such as the RigPlane Virtual Cable, Loopback, VB-Cable, or PipeWire if you want
 the generated tone to feed TX capture without WSJT-X. The smoke skips unless
 `RIGPLANE_OS_AUDIO_SMOKE=1` and explicit devices are provided. Set
-`RIGPLANE_OS_AUDIO_SMOKE_FRAMES=<count>` to override the default 12 frames.
+`RIGPLANE_OS_AUDIO_SMOKE_FRAMES=<count>` to override the default 20 frames
+(minimum 17, including 15 frames to prime adaptive playback).
 
 ---
 

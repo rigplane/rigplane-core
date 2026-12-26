@@ -18,6 +18,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
     ManagedTxIntentKind,
+    ManagedTxRefusalReason,
 )
 from rigplane.testing.timing import await_until
 from rigplane.web.api_contract import RESPONSE_FIELD_CONTRACTS
@@ -121,7 +122,16 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
             lambda: _clean(authority) and not ptt(),
             description="the first force_off to settle",
         )
-        await _command(web, "transmit_on")
+        # The gate holds this ON past the attempt budget, so the key is refused (MOR-6617).
+        status, body = await _http_json(
+            web.port, "POST", _PATH, {"operation": "transmit_on"}
+        )
+        assert status == 409 and body == dict(
+            ok=False,
+            operation="transmit_on",
+            result="rejected",
+            code=ManagedTxRefusalReason.OTHER,
+        )
         if gate.prewire:
             await await_until(
                 gate.before_wire.is_set, description="the second ON before the wire"

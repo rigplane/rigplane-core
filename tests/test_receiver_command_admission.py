@@ -1,5 +1,6 @@
 """Opt-in receiver admission for the three receive-level setters."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import YaesuCatTransport
 from rigplane.commands.command_spec import CatCommandSpec, CivCommandSpec
 from rigplane.core.exceptions import CommandError
+from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime.radio import CoreRadio
 
@@ -33,7 +35,15 @@ class RigctldCommandSink:
     def __init__(self):
         self.calls = []
 
-    async def command(self, command):
+    async def command(
+        self,
+        command: str,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        urgent: bool = False,
+        tier: ExchangeTier | None = None,
+    ) -> None:
+        del is_current, urgent, tier
         self.calls.append(command)
 
 

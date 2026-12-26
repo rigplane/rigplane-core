@@ -2,7 +2,7 @@
 
 import asyncio
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
@@ -35,8 +35,11 @@ from rigplane.core.command_dispatch import (
     enqueue_command_intent,
     prepare_command_intent,
 )
+from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.exceptions import CommandError
-from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
+from rigplane.rigctld.contract import RigctldConfig
+from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn, SetNB
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_authority import ShutdownResult
@@ -47,7 +50,7 @@ from rigplane.runtime.managed_tx_state import (
     EffectToken,
     ManagedTxOutcome,
 )
-from integration.test_tx_under_fault_matrix import _http_json
+from integration.test_tx_under_fault_matrix import _RigctldKeyClient, _http_json
 
 
 async def test_external_provider_managed_web_startup(tmp_path):
@@ -253,6 +256,278 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
     await off
     assert "T 1" not in rig.fake.commands_seen
     assert "T 0" in rig.fake.commands_seen
+
+
+async def _finish_with_clock(
+    operation: Awaitable[object], clock: VirtualClock, *, description: str
+) -> None:
+    """Advance the loop clock until the operation finishes or the real deadline expires."""
+    task = asyncio.ensure_future(operation)
+    try:
+        await await_until_released(task.done, clock, description=description)
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+async def _stop_cat_case(
+    rig: SimpleNamespace,
+    cat: RigctldServer,
+    close_client: Callable[[], Awaitable[None]],
+    tasks: list[asyncio.Task],
+    clock: VirtualClock,
+    reply_delay: float,
+) -> None:
+    for task in tasks:
+        task.cancel()
+    try:
+        # Clearing the fake's delay configuration leaves sleeps already in flight.
+        await clock.elapse(reply_delay)
+        await _finish_with_clock(
+            asyncio.gather(*tasks, return_exceptions=True),
+            clock,
+            description="cancelled CAT test tasks",
+        )
+    finally:
+        try:
+            await _finish_with_clock(
+                close_client(), clock, description="CAT client close"
+            )
+        finally:
+            try:
+                await _finish_with_clock(
+                    cat.stop(), clock, description="CAT server stop"
+                )
+            finally:
+                await _finish_with_clock(
+                    rig.poller.stop(), clock, description="external poller stop"
+                )
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("on", "confirm"),
+    [(True, False), (False, False), (True, True)],
+    ids=["key", "release", "key-with-confirmation"],
+)
+async def test_cat_ptt_latency_with_both_external_polls_waiting(
+    managed, monkeypatch, on, confirm
+):
+    rig = managed
+    confirmed = asyncio.Event()
+    if confirm:
+        actuate = rig.radio.actuate
+
+        async def actuate_and_confirm(token, operation, *, is_current):
+            result = await actuate(token, operation, is_current=is_current)
+            if operation is ActuationOperation.PTT_ON:
+                # The effect lane needs an ordinary read while the consumer
+                # is waiting for it and another queue entry remains pending.
+                rig.queue.put_ordered(SetNB(on=True))
+                if await rig.radio.get_ptt():
+                    confirmed.set()
+            return result
+
+        monkeypatch.setattr(rig.radio, "actuate", actuate_and_confirm)
+
+    cat = RigctldServer(
+        rig.radio,
+        RigctldConfig(host="127.0.0.1", port=0),
+        allow_not_ready=True,
+        managed_tx_authority=rig.authority,
+        command_queue=rig.queue,
+        command_service=rig.server.command_service,
+    )
+    await cat.start()
+    client = _RigctldKeyClient("127.0.0.1", cat._server.sockets[0].getsockname()[1])
+    gate = rig.radio._transport._exchange_gate
+    tasks = []
+    delay = 0.25
+    async with VirtualClock.on_running_loop() as clock:
+        try:
+            await _finish_with_clock(
+                client.connect(), clock, description="CAT client connect"
+            )
+            if not on:
+                # Prime the CAT session's lease before introducing polling traffic.
+                key = asyncio.create_task(client.key())
+                tasks.append(key)
+                await await_until(lambda: rig.queue.has_commands)
+                drain = asyncio.create_task(rig.poller._drain_commands())
+                tasks.append(drain)
+                await await_until_released(lambda: key.done() and drain.done(), clock)
+                assert await key
+                await drain
+
+            rig.fake.behavior.response_delay = delay
+            rig.fake.behavior.command_delays["T"] = 0.0
+            offset = len(rig.fake.commands_seen)
+            active_read = asyncio.create_task(rig.radio.get_mode())
+            tasks.append(active_read)
+            await await_until_released(
+                lambda: len(rig.fake.commands_seen) > offset, clock, step=0.005
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+            await rig.poller.start()
+            await await_until(lambda: len(gate._waiters[ExchangeTier.ORDINARY]) == 2)
+
+            request = asyncio.create_task(client.key() if on else client.unkey())
+            tasks.append(request)
+            if on:
+                await await_until(
+                    lambda: (
+                        rig.queue.has_commands
+                        or bool(gate._waiters[ExchangeTier.URGENT])
+                    ),
+                    description="CAT key reaching the command queue or exchange gate",
+                )
+            else:
+                await await_until(
+                    lambda: bool(gate._waiters[ExchangeTier.FORCE_RELEASE]),
+                    description="CAT unkey reaching the exchange gate",
+                )
+
+            command = f"T {int(on)}"
+            # Keying can miss the next slot while the consumer dispatches it.
+            # Release is already waiting at the gate in this row.
+            max_reads = 2 if on else 1
+            wire_deadline = clock() + max_reads * delay + 0.05
+            await await_until_released(
+                lambda: (
+                    command in rig.fake.commands_seen[offset:]
+                    or clock() >= wire_deadline
+                ),
+                clock,
+                step=0.005,
+                description="the PTT write on the wire",
+            )
+            assert command in rig.fake.commands_seen[offset : offset + max_reads + 1]
+            await await_until_released(
+                active_read.done, clock, step=0.005, description="the delayed mode read"
+            )
+            await active_read
+
+            completion_deadline = clock() + 2.0
+            await await_until_released(
+                lambda: (
+                    (
+                        request.done()
+                        and (not confirm or "U NB 1" in rig.fake.commands_seen[offset:])
+                    )
+                    or clock() >= completion_deadline
+                ),
+                clock,
+                step=0.01,
+                description="the CAT reply and any command queued behind confirmation",
+            )
+            if confirm:
+                assert confirmed.is_set()
+                assert "U NB 1" in rig.fake.commands_seen[offset:]
+            assert request.done()
+            assert await request
+            if on:
+                assert rig.fake.state.ptt == 1
+                request = asyncio.create_task(client.unkey())
+                tasks.append(request)
+                await await_until_released(request.done, clock, step=0.005)
+                assert await request
+            await await_until_released(
+                lambda: not rig.composition.release_required, clock, step=0.005
+            )
+            assert rig.fake.state.ptt == 0
+            if not on:
+                # The next slot may already have been handed to a poll when
+                # the release ACK arrives and the confirmation queues.
+                assert "t" in rig.fake.commands_seen[offset + 2 : offset + 4]
+        finally:
+            rig.fake.behavior.response_delay = 0.0
+            await _stop_cat_case(rig, cat, client.close, tasks, clock, delay)
+
+
+@pytest.mark.timeout(30)
+async def test_cat_unkey_retires_key_waiting_behind_external_read(managed):
+    rig = managed
+    cat = RigctldServer(
+        rig.radio,
+        RigctldConfig(host="127.0.0.1", port=0),
+        allow_not_ready=True,
+        managed_tx_authority=rig.authority,
+        command_queue=rig.queue,
+        command_service=rig.server.command_service,
+    )
+    await cat.start()
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", cat._server.sockets[0].getsockname()[1]
+    )
+    gate = rig.radio._transport._exchange_gate
+    delay = 0.25
+    rig.fake.behavior.command_delays["m"] = delay
+    offset = len(rig.fake.commands_seen)
+    tasks = []
+
+    async def read_replies():
+        return await reader.readline(), await reader.readline()
+
+    async def close_client() -> None:
+        writer.close()
+        await writer.wait_closed()
+
+    async with VirtualClock.on_running_loop() as clock:
+        try:
+            active_read = asyncio.create_task(rig.radio.get_mode())
+            tasks.append(active_read)
+            await await_until_released(
+                lambda: len(rig.fake.commands_seen) > offset, clock, step=0.005
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+            await rig.poller.start()
+
+            writer.write(b"T 1\n")
+            await writer.drain()
+            await await_until(
+                lambda: bool(gate._waiters[ExchangeTier.URGENT]),
+                description="the CAT key waiting for the active read",
+            )
+            writer.write(b"T 0\n")
+            await writer.drain()
+            await await_until(
+                lambda: bool(gate._waiters[ExchangeTier.FORCE_RELEASE]),
+                description="the CAT release waiting for the active read",
+            )
+            assert rig.fake.commands_seen[offset:] == ["m"]
+
+            replies = asyncio.create_task(read_replies())
+            tasks.append(replies)
+            await await_until_released(
+                lambda: "T 0" in rig.fake.commands_seen[offset:],
+                clock,
+                step=0.005,
+                description="the CAT release on the wire",
+            )
+            await await_until_released(
+                replies.done, clock, step=0.005, description="both CAT replies"
+            )
+            _, unkey_reply = await replies
+            assert unkey_reply == b"RPRT 0\n"
+            await await_until_released(
+                active_read.done, clock, step=0.005, description="the delayed mode read"
+            )
+            await active_read
+
+            # Let the next exchange run after the release and the delayed read.
+            late_key_deadline = clock() + 2 * delay
+            await await_until_released(
+                lambda: clock() >= late_key_deadline,
+                clock,
+                step=0.01,
+                description="the window for a late CAT key",
+            )
+            assert "T 1" not in rig.fake.commands_seen[offset:]
+            assert rig.fake.state.ptt == 0
+        finally:
+            rig.fake.behavior.command_delays.pop("m", None)
+            await _stop_cat_case(rig, cat, close_client, tasks, clock, delay)
 
 
 _COMMAND_PATH = "/api/v1/managed-transmit/command"
@@ -982,3 +1257,47 @@ async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():
         finally:
             await poller.stop()
             await radio.disconnect()
+
+
+@pytest.mark.timeout(30)
+async def test_stop_with_write_in_flight_does_not_send_queued_ptt_on():
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        queue = CommandQueue()
+        poller = radio.create_observation_poller(
+            callback=lambda _: None, command_queue=queue
+        )
+        fake.behavior.silent_commands.add("U NB 1")
+        reply = asyncio.get_running_loop().create_future()
+        queue.put_ordered(SetNB(on=True), future=reply)
+        queue.put_ordered(PttOn())
+        async with VirtualClock.on_running_loop() as clock:
+            try:
+                await poller.start()
+                await await_until_released(
+                    lambda: "U NB 1" in fake.commands_seen,
+                    clock,
+                    step=0.005,
+                    description="the first queued write on the wire",
+                )
+                assert not reply.done()
+                assert queue.pending_count == 1
+                await _finish_with_clock(
+                    poller.stop(),
+                    clock,
+                    description="poller stop with a write in flight",
+                )
+                assert reply.cancelled()
+                assert "T 1" not in fake.commands_seen
+                assert fake.state.ptt == 0
+            finally:
+                fake.behavior.silent_commands.discard("U NB 1")
+                try:
+                    await _finish_with_clock(
+                        poller.stop(), clock, description="poller cleanup"
+                    )
+                finally:
+                    await _finish_with_clock(
+                        radio.disconnect(), clock, description="provider disconnect"
+                    )

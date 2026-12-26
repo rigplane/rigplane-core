@@ -82,7 +82,7 @@ export const NON_DOM_TX_PATHS = {
   ] },
   ptt_on: { reason: 'Focused Space/Enter or a pointer hold starts PTT; its later release must remain usable.', triggers: [
     { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'const isPttKey' },
-    { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.pttOn();' },
+    { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.pttOn(' },
   ] },
   transmit_on: { reason: 'The managed double-tap gesture latches TX without another button click.', triggers: [
     { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.transmitOn();' },
