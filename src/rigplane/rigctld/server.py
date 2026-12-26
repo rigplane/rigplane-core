@@ -1259,6 +1259,14 @@ class RigctldServer:
         response_tasks: set[asyncio.Task[None]] = set()
         ptt_submissions: set[asyncio.Task[Any]] = set()
         channel_unkeys: set[asyncio.Task[Any]] = set()
+        # On WebSocket EOF, keep unkey execution alive and cancel reply I/O.
+        websocket_unkeys: dict[asyncio.Task[None], asyncio.Future[None]] = {}
+        close_waiter = (
+            loop.create_task(channel_closed.wait())
+            if channel_closed is not None
+            and not writer.get_extra_info("rigctl_datachannel", True)
+            else None
+        )
         ptt_tracker = ManagedPttTracker()
         authority = self._managed_tx_authority
         channel_keys: list[_PttHold] = []
@@ -1278,6 +1286,7 @@ class RigctldServer:
 
         def response_task_done(task: asyncio.Task[None]) -> None:
             response_tasks.discard(task)
+            websocket_unkeys.pop(task, None)
             error = None if task.cancelled() else task.exception()
             if error is not None:
                 logger.debug("client #%d response task failed: %s", client_id, error)
@@ -1333,6 +1342,8 @@ class RigctldServer:
             )
             task.add_done_callback(settle_unstarted)
             response_tasks.add(task)
+            if close_waiter is not None and cmd is not None and is_ptt_off(cmd):
+                websocket_unkeys[task] = execution
             task.add_done_callback(response_task_done)
             previous_execution = execution
             previous_retirement = retirement
@@ -1340,9 +1351,14 @@ class RigctldServer:
         queue_scope = _rigctl_channel_closed.set(channel_closed)
         try:
             while True:
-                while len(response_tasks) > _MAX_PENDING_CLIENT_RESPONSES:
+                while len(response_tasks) > _MAX_PENDING_CLIENT_RESPONSES and not (
+                    close_waiter is not None and peer_closed()
+                ):
+                    waiters = tuple(response_tasks)
+                    if close_waiter is not None:
+                        waiters += (close_waiter,)
                     await asyncio.wait(
-                        response_tasks,
+                        waiters,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 at_capacity = len(response_tasks) >= _MAX_PENDING_CLIENT_RESPONSES
@@ -1364,9 +1380,12 @@ class RigctldServer:
                 except ValueError as exc:
                     # Line too long or malformed framing — close connection.
                     logger.warning("client #%d framing error: %s", client_id, exc)
+                    if close_waiter is not None and peer_closed():
+                        continue
                     break
 
-                if raw is None or peer_closed():
+                closing = peer_closed()
+                if raw is None or (closing and close_waiter is None):
                     logger.info("client #%d EOF", client_id)
                     break
 
@@ -1386,6 +1405,8 @@ class RigctldServer:
                     cmd = proto.parse_line(raw, session)
                 except ValueError as exc:
                     logger.debug("client #%d unknown/bad command: %s", client_id, exc)
+                    if closing:
+                        continue
                     if at_capacity:
                         logger.warning(
                             "client #%d response capacity reached", client_id
@@ -1400,12 +1421,19 @@ class RigctldServer:
                     continue
                 except Exception as exc:
                     logger.warning("client #%d parse error: %s", client_id, exc)
+                    if closing:
+                        continue
                     if at_capacity:
                         logger.warning(
                             "client #%d response capacity reached", client_id
                         )
                         break
                     schedule_response(None, immediate_error=HamlibError.EPROTO)
+                    continue
+
+                # WebSocket EOF leaves buffered lines available for unkey only.
+                ptt_off = is_ptt_off(cmd)
+                if closing and not ptt_off:
                     continue
 
                 # ── quit ─────────────────────────────────────────────
@@ -1423,7 +1451,6 @@ class RigctldServer:
                 # every command. Only the queue jump in
                 # ``_execute_and_retire_client_command`` (``_is_managed_off``)
                 # stays bound to managed TX.
-                ptt_off = is_ptt_off(cmd)
                 if at_capacity and not ptt_off:
                     logger.warning("client #%d response capacity reached", client_id)
                     break
@@ -1522,15 +1549,20 @@ class RigctldServer:
             )
         finally:
             _rigctl_channel_closed.reset(queue_scope)
+            closing = peer_closed()
             if channel_closed is not None:
                 channel_closed.set()
             self._rate_windows.pop(client_id, None)
             if owner is None and self._command_queue is not None:
                 self._command_queue.unregister_session(session_id)
             tasks = tuple(response_tasks | ptt_submissions)
+            if close_waiter is not None:
+                tasks += (close_waiter,)
+            closing_unkeys = websocket_unkeys if closing else {}
             if not graceful_quit:
                 for task in tuple(response_tasks):
-                    if not task.done():
+                    execution = closing_unkeys.get(task)
+                    if not task.done() and (execution is None or execution.done()):
                         task.cancel()
             # The retirement below must survive the cancellation ``stop()``
             # sends: awaited bare, a cancel landing on the gather inside it
@@ -1543,7 +1575,11 @@ class RigctldServer:
                     session_id=session_id,
                     release_tx=release_on_close,
                     channel_hold=partial(_holds_ptt, channel_keys),
-                    unkeys=tuple(channel_unkeys) if graceful_quit else (),
+                    unkeys=(
+                        tuple(channel_unkeys)
+                        if graceful_quit
+                        else tuple(closing_unkeys.values())
+                    ),
                     client_id=client_id,
                     tasks=tasks,
                     writer=writer,
@@ -1565,7 +1601,7 @@ class RigctldServer:
         session_id: str,
         release_tx: bool,
         channel_hold: Callable[[], bool],
-        unkeys: tuple[asyncio.Task[Any], ...],
+        unkeys: tuple[asyncio.Future[Any], ...],
         client_id: int,
         tasks: tuple[asyncio.Task[Any], ...],
         writer: asyncio.StreamWriter,
@@ -1577,8 +1613,8 @@ class RigctldServer:
         the peer.
         """
         try:
-            # A protocol quit lets an explicit unkey finish admission. On
-            # disconnect, hand back the key without waiting on queued writes.
+            # Finish explicit unkeys before deciding whether handback is needed.
+            # Neither managed unkeys nor handback wait for queued writes.
             if unkeys:
                 await asyncio.gather(*unkeys, return_exceptions=True)
             if channel_hold():
@@ -1623,6 +1659,9 @@ class RigctldServer:
         started = time.monotonic()
         resp = immediate_response
         out = None
+        websocket = peer_closed is not None and not writer.get_extra_info(
+            "rigctl_datachannel", True
+        )
         try:
             try:
                 if immediate_error is not None:
@@ -1636,7 +1675,9 @@ class RigctldServer:
                             await asyncio.shield(predecessor_execution)
 
                         async def dispatch(inner: Any) -> Any:
-                            if peer_closed is not None and peer_closed():
+                            if peer_closed is not None and peer_closed() and (
+                                not websocket or not is_ptt_off(inner)
+                            ):
                                 raise asyncio.CancelledError
                             return await self._handler_execute_call(
                                 inner,
@@ -1687,12 +1728,16 @@ class RigctldServer:
                             if cancelled:
                                 raise asyncio.CancelledError
 
+                if websocket and peer_closed is not None and peer_closed():
+                    return
                 await asyncio.shield(predecessor_execution)
             finally:
                 if not execution.done():
                     execution.set_result(None)
 
             await asyncio.shield(predecessor_retirement)
+            if websocket and peer_closed is not None and peer_closed():
+                return
             if resp is not None:
                 if cmd.long_cmd == "chk_vfo" and resp.values == ["1"]:
                     session.vfo_mode = True

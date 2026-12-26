@@ -64,9 +64,9 @@ class _LineReader:
             self._lines.append(line.encode("utf-8") + b"\n")
             self._changed.set()
 
-    def feed_eof(self, *, discard_pending: bool = False) -> None:
+    def feed_eof(self) -> None:
         self._eof.set()
-        if self._datachannel or discard_pending:
+        if self._datachannel:
             self._lines.clear()
         self._changed.set()
 
@@ -102,6 +102,8 @@ class _MessageWriter:
             return self._peername
         if name == "rigctl_channel_closed":
             return self._reader._eof
+        if name == "rigctl_datachannel":
+            return self._datachannel
         return default
 
     def write(self, data: bytes) -> None:
@@ -131,7 +133,7 @@ class _MessageWriter:
 
     def close(self) -> None:
         # What a closed socket does to its own reader: the loop sees EOF.
-        self._reader.feed_eof(discard_pending=True)
+        self._reader.feed_eof()
 
     async def wait_closed(self) -> None:
         await self._ws.close()
@@ -224,7 +226,12 @@ class RigctlChannelHandler:
             pass
         finally:
             server_closed = reader._eof.is_set()
-            reader.feed_eof(discard_pending=True)
-            if not server_closed and not session.done() and not session.cancelling():
+            reader.feed_eof()
+            if (
+                self._datachannel
+                and not server_closed
+                and not session.done()
+                and not session.cancelling()
+            ):
                 # End queued execution even if rigctld is waiting for replies.
                 session.cancel()
