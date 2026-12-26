@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitSnapshot: () => null, managedTransmitIsStale: () => h.stale,
   managedTransmitRemainingMs: () => h.remainingMs, refreshManagedTransmit: h.refresh,
+  pendingManagedTransmitRefresh: () => null,
   invalidateManagedTransmit: vi.fn(), submitManagedTransmit: h.submit,
   setManagedTransmitTot: h.setTot, managedTransmitAppliedRevision: () => h.appliedRevision,
 }));

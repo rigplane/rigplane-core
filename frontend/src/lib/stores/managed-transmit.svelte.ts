@@ -5,6 +5,8 @@ let document = $state<ManagedTransmitDocument | null>(null); let countdown = $st
 let invalidationRevision = 0;
 let refreshRevision = 0;
 let appliedRevision = 0;
+// A superseded read is still in flight until it settles.
+const pendingRefreshes = new Set<Promise<void>>();
 const clock = () => globalThis.performance.now();
 const contextIsCurrent = (revision: number): boolean => revision === invalidationRevision;
 const applyManagedTransmitSnapshot = (value: ManagedTransmitDocument, receivedAt = clock()): void => {
@@ -27,9 +29,19 @@ export function invalidateManagedTransmit(): void {
   stale = true;
   countdown = null;
 }
-export async function refreshManagedTransmit(
+export function pendingManagedTransmitRefresh(): Promise<void> | null {
+  return pendingRefreshes.values().next().value ?? null;
+}
+export function refreshManagedTransmit(
   client: Pick<ManagedTransmitClient, 'snapshot'> = new ManagedTransmitClient(),
 ): Promise<void> {
+  const pending = readManagedTransmit(client);
+  pendingRefreshes.add(pending);
+  const clear = () => { pendingRefreshes.delete(pending); };
+  void pending.then(clear, clear);
+  return pending;
+}
+async function readManagedTransmit(client: Pick<ManagedTransmitClient, 'snapshot'>): Promise<void> {
   const invalidationAtStart = invalidationRevision;
   const refresh = ++refreshRevision;
   let value: ManagedTransmitDocument;

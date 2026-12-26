@@ -32,6 +32,7 @@ vi.mock('$lib/stores/managed-transmit.svelte', () => ({
   managedTransmitIsStale: () => h.stale,
   managedTransmitRemainingMs: () => null,
   managedTransmitAppliedRevision: () => h.appliedRevision,
+  pendingManagedTransmitRefresh: () => null,
   refreshManagedTransmit: () => {
     if (h.refreshError !== null) return Promise.reject(h.refreshError);
     if (h.supersedeRefresh > 0) {

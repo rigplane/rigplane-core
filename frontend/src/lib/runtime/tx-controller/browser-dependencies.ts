@@ -1,7 +1,7 @@
 import { getTxAudioControl } from '$lib/runtime/adapters/tx-adapter';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, managedTransmitIsStale,
-  managedTransmitRemainingMs, managedTransmitSnapshot, refreshManagedTransmit,
+  managedTransmitRemainingMs, managedTransmitSnapshot, pendingManagedTransmitRefresh, refreshManagedTransmit,
   setManagedTransmitTot, submitManagedTransmit,
 } from '$lib/stores/managed-transmit.svelte';
 import { isLiveRadioAvailable as isLiveRadioAvailableStore } from '$lib/stores/connection.svelte';
@@ -213,15 +213,37 @@ export function createManagedBrowserDependencies() {
     onRadioLinkRefusal: (operation) => reportRadioLinkRefusal(operation),
     setTot: setManagedTransmitTot,
     onPresentationTick,
-    onAuthorityChanged: (handler) => disposed
-      ? noop
-      : track(onMessage((message) => {
-        if (disposed) return;
+    onAuthorityChanged: (handler) => {
+      if (disposed) return noop;
+      let active = true;
+      let queued = false;
+      const flush = async (pending: Promise<void> | null) => {
+        while (pending !== null) {
+          await pending.catch(noop);
+          if (disposed || !active) return;
+          pending = pendingManagedTransmitRefresh();
+        }
+        queued = false;
+        if (getControlSession().state === 'connected') handler();
+      };
+      const unsubscribe = onMessage((message) => {
+        if (disposed || !active) return;
         if (message.type !== 'event') return;
         if ((message as { name?: unknown }).name !== 'managed_transmit_changed') return;
-        if (getControlSession().state !== 'connected') return;
-        handler();
-      })),
+        if (getControlSession().state !== 'connected' || queued) return;
+        const pending = pendingManagedTransmitRefresh();
+        if (pending === null) {
+          handler();
+          return;
+        }
+        queued = true;
+        void flush(pending);
+      });
+      return track(() => {
+        active = false;
+        unsubscribe();
+      });
+    },
     startAudio: () => disposed
       ? Promise.resolve('TX browser dependencies disposed')
       : audio.startManagedTx(),
