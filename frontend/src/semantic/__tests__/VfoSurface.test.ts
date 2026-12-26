@@ -3407,12 +3407,17 @@ describe('MOR-4565 — a link that does not report a VFO change made on the radi
       const root = mountSurface({
         viewModel: unknownIdentity(), appearance, frontPanelVfoChangeUnreported: true,
       });
-      // Two fixed cards (MOR-2342): each one header, each one readout.
+      // Two fixed cards (MOR-2342) on the Standard face, two tiles on the
+      // SDR face: each one name, each one readout.
       expect(names(root)).toEqual([LINK, LINK]);
       expect(readouts(root)).toEqual([LINK, LINK]);
       // The name is drawn, not replaced: the tooltip rides on it, and no
-      // letter is invented.
-      const drawn = Array.from(root.querySelectorAll('.vfo-label'), (node) => node.textContent?.trim());
+      // letter is invented. (A tile also keeps an sr-only copy of its
+      // record label for assistive tech; that is not the drawn name.)
+      const drawn = Array.from(
+        root.querySelectorAll('.vfo-role, .panel-header .vfo-label'),
+        (node) => node.textContent?.trim(),
+      );
       expect(drawn).toContain(t('core.vfo.role.active'));
       expect(drawn.some((label) => /[AB]$/.test(label ?? ''))).toBe(false);
       expect(titles(root, '[data-vfo-select-absolute]')).toEqual([LINK, LINK]);
