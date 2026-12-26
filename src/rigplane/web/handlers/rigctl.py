@@ -225,10 +225,6 @@ class RigctlChannelHandler:
         finally:
             server_closed = reader._eof.is_set()
             reader.feed_eof(discard_pending=True)
-            if (
-                not server_closed
-                and not session.done()
-                and not session.cancelling()
-            ):
+            if not server_closed and not session.done() and not session.cancelling():
                 # End queued execution even if rigctld is waiting for replies.
                 session.cancel()

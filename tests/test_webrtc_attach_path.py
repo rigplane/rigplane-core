@@ -3214,7 +3214,9 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
         cat = _DcRigctlClient(peer)
         assert await cat.attach(key) == ChannelAttachedAck("rigctl")
         for _ in range(3):
-            assert await _DcRigctlClient(peer).attach(key) == ChannelAttachedAck("rigctl")
+            assert await _DcRigctlClient(peer).attach(key) == ChannelAttachedAck(
+                "rigctl"
+            )
         assert await _DcRigctlClient(peer).attach(key) == RigctlAttachErrorV1(
             "rigctl_busy"
         )
