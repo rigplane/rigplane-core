@@ -2345,49 +2345,9 @@ class RigctldHandler:
         """
         token = self._void_key_down_backstop()
         self._key_down_backstop_session = session_id
-        # The arm instant is the causal reference the RX veto is measured
-        # against, not just the base of the deadline. See
-        # :meth:`_ptt_observed_after`.
         self._key_down_backstop_task = asyncio.get_running_loop().create_task(
             self._run_key_down_backstop(token, time.monotonic())
         )
-
-    def _ptt_observed_after(self, armed_at: float) -> bool:
-        """Was the PTT truth behind an ``RX`` read observed *after* ``armed_at``?
-
-        The veto has to be causal, not merely fresh. Our own key does not make
-        the last PTT observation stale — it makes it **wrong**: the observation
-        predates the command, still carries the pre-key ``ptt=False``, and stays
-        FRESH for its whole TTL (MOR-1892, ``core/command_service.py``, and the
-        confirmation it added is fire-and-queue, so it cannot land inside the
-        first tick). A veto that asked only "is RF RX?" would therefore void
-        every bound within a tick of arming on exactly the rigs whose PTT *is*
-        observable — the serial IC-7300 this exists for among them — and leave
-        the bound alive only where there is no RF truth at all. That is the
-        inverse of the intent, so ``RX`` may veto only once it rests on an
-        observation this seat's key could have caused.
-
-        :meth:`_resolve_rigctld_rf_state` discards the observation time, so the
-        causal half is read here from the same field it has already validated —
-        a sibling read of one snapshot, not a new consumer of RF state.
-        Both sides must share a clock domain. Every path that stamps this
-        field in production reads ``time.monotonic()`` — ``observation_adapter``
-        is the common one, not the only one — which is the clock the arm reads.
-        A source stamping *behind* that clock reads as "not after the arm" and
-        never vetoes, leaving the bound alive: the safe direction. A source
-        stamping *ahead* of it would restore the defect this method exists to
-        prevent, so a new observation source for this field must stamp on
-        ``time.monotonic()``. ``clock_domain`` cannot police that here — it is
-        ``None`` on the CI-V and Yaesu paths, so a check against it would be
-        vacuous.
-        """
-        try:
-            field = self._state_store.snapshot().field(
-                FieldPath.global_("tx_state", "ptt")
-            )
-        except KeyError:
-            return False
-        return field.last_observed_monotonic > armed_at
 
     def _void_key_down_backstop(self) -> int:
         """Invalidate any outstanding bound and return the fresh token.
@@ -2459,10 +2419,15 @@ class RigctldHandler:
         while True:
             if self._key_down_backstop_token != token:
                 return
-            rf_state = self._resolve_rigctld_rf_state()
-            if rf_state is tx_interlock.RfState.RX and self._ptt_observed_after(
-                armed_at
-            ):
+            # A pre-key RX can still be fresh. The veto needs a radio reading
+            # taken after arming, with both stamps on the same time.monotonic()
+            # clock (clock_domain is unset on the CI-V and Yaesu paths).
+            rf_state = tx_interlock.resolve_rf_state(
+                self._state_store.snapshot(),
+                readback_only=True,
+                observed_after=armed_at,
+            )
+            if rf_state is tx_interlock.RfState.RX:
                 logger.debug(
                     "rigctld: observed RX voided the key-down bound (session %s)",
                     self._key_down_backstop_session,

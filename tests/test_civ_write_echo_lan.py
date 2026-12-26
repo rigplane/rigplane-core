@@ -8,10 +8,19 @@ state store. The default FB mode is pinned unchanged.
 
 from __future__ import annotations
 
+import logging
+from typing import Literal
+
 import pytest
 
 from rigplane import IC_7610_ADDR
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_ack_nak
+from rigplane.core.tx_observation import (
+    OBSERVED_PTT_PATH,
+    ObservedPtt,
+    TxMeterLog,
+    project_observed_ptt,
+)
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.testing.timing import await_until
@@ -147,6 +156,7 @@ async def test_echo_confirming_write_also_updates_state() -> None:
                 "global.operator_controls.power_level"
             )
             assert field.value == pytest.approx(200 / 255)
+            assert field.source.source == "write_echo"
             assert await radio.get_rf_power() == 200
         finally:
             await radio.disconnect()
@@ -169,3 +179,67 @@ async def test_blocking_write_still_acks_with_fb() -> None:
     finally:
         await sim.stop()
     assert result.status == "ack"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "confirmation", "stays_keyed"),
+    [
+        pytest.param("IC-7610", "ack", False, id="fb"),
+        pytest.param("G7250", "echo", False, id="echo-releases"),
+        pytest.param("G7250", "echo", True, id="echo-stays-keyed"),
+    ],
+)
+async def test_ptt_write_confirmation_and_readback_have_distinct_sources(
+    model: str,
+    confirmation: Literal["ack", "echo"],
+    stays_keyed: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    profile = get_radio_profile(model)
+    sim = MockIcomRadio(
+        radio_addr=profile.civ_addr,
+        write_confirmation=confirmation,
+        stateful_ptt=True,
+        unsolicited_civ=False,
+    )
+    sim.model_id = bytes([profile.civ_addr])
+    await sim.start()
+    try:
+        radio = await _connect(sim, model=model)
+        caplog.set_level(logging.INFO, logger="rigplane.core.tx_observation")
+        meter_log = TxMeterLog()
+        unsubscribe = radio.state_store.subscribe_observations(meter_log.on_observation)
+        try:
+            keyed = await radio.send_civ(0x1C, 0x00, data=b"\x01")
+            assert keyed is not None and parse_ack_nak(keyed) is True
+            assert sim.ptt_on
+            if confirmation == "echo":
+                snapshot = radio.state_store.snapshot()
+                assert project_observed_ptt(snapshot) is ObservedPtt.ON
+                assert snapshot.field(OBSERVED_PTT_PATH).source.source == "write_echo"
+            if stays_keyed:
+                sim.ignored_civ_commands.add((0x1C, 0x00))
+            released = await radio.send_civ(0x1C, 0x00, data=b"\x00")
+            sim.ignored_civ_commands.clear()
+            assert released is not None and parse_ack_nak(released) is True
+            assert sim.ptt_on is stays_keyed
+            if confirmation == "echo":
+                snapshot = radio.state_store.snapshot()
+                assert project_observed_ptt(snapshot) is ObservedPtt.OFF
+                assert snapshot.field(OBSERVED_PTT_PATH).source.source == "write_echo"
+            assert "tx.meters.start" not in caplog.text
+            reading = await radio.read_transmit_state()
+            assert reading.verified_readback and reading.value is stays_keyed
+            snapshot = radio.state_store.snapshot()
+            assert project_observed_ptt(snapshot) is (
+                ObservedPtt.ON if stays_keyed else ObservedPtt.OFF
+            )
+            assert snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
+            assert ("tx.meters.start" in caplog.text) is stays_keyed
+        finally:
+            unsubscribe()
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await radio.disconnect()
+    finally:
+        await sim.stop()
