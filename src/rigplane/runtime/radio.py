@@ -6392,6 +6392,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         so a radio in VFO mode enters Memory on the requested channel.
         Each frame must be answered with an ACK: a NAK raises
         :class:`CommandRejectedError`, any other answer :class:`CommandError`.
+        A timeout withdraws the previous recall claim because a select may
+        have reached the radio.
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
         operating frequency and mode become the stored channel's.
@@ -6424,12 +6426,21 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         async with memory_slot_operation(self):
             generation = self._state_store.provider_generation
             operation = f"memory recall {group}/{channel}"
-            for civ in frames:
-                await self._expect_memory_ack(civ, operation)
-            ack = await self._expect_memory_ack(
-                self._commands.build_memory_mode_select(to_addr=self._radio_addr),
-                operation,
-            )
+            try:
+                for civ in frames:
+                    await self._expect_memory_ack(civ, operation)
+                ack = await self._expect_memory_ack(
+                    self._commands.build_memory_mode_select(to_addr=self._radio_addr),
+                    operation,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                if generation == self._state_store.provider_generation:
+                    self._last_memory_recall = None
+                    self._forget_commanded_tuning_state()
+                raise TimeoutError(
+                    f"{operation} was not confirmed. "
+                    "The radio may have changed channels."
+                ) from exc
             if generation == self._state_store.provider_generation:
                 self._last_memory_recall = (generation, group, channel)
                 self._publish_commanded_tuning_state(

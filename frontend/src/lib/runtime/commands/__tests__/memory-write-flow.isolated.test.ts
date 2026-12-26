@@ -355,7 +355,9 @@ describe.each([
         if (readback === 'unreadable') return { ...matching, status: 'unreadable' };
         return readback === 'matching' ? matching : different;
       });
-      const result = requestMutation({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+      const result = requestMutation({
+        group: null, channel: 5, frequencyHz: FREQ, mode: MODE, previousEntry: empty,
+      }, readSlot);
       if (reason === 'client deadline') {
         await vi.advanceTimersByTimeAsync(5_025);
       } else {
@@ -378,6 +380,32 @@ describe.each([
       expect(h.calls.map((call) => call.name)).toEqual([name]);
     },
   );
+
+  if (name === 'memory_write') {
+    it.each([
+      ['identical operating settings', {}, 'timed-out'],
+      ['name only', { name: 'Renamed' }, 'timed-out'],
+      ['no previous read', null, 'timed-out'],
+      ['unobserved previous tone', { toneCentiHz: undefined }, 'timed-out'],
+      ['changed tone', { toneCentiHz: 8_850 }, 'stored'],
+      ['changed filter', { filter: 2 }, 'stored'],
+      ['changed data mode', { dataMode: true }, 'stored'],
+    ] as const)('uses stored settings as timeout evidence for %s', async (_case, previous, outcome) => {
+      const current = { ...stored(0, 5), toneCentiHz: 10_000, filter: 1, dataMode: false };
+      const pending = requestRadioStore({
+        group: 0, channel: 5, frequencyHz: FREQ, mode: MODE,
+        ...(previous !== null && { previousEntry: { ...current, ...previous } }),
+      }, async () => current);
+      h.delivery!({
+        commandId: h.calls[0].id, kind: 'response-error', originalEpoch: 7, eventEpoch: 7,
+        errorCode: 'command_timeout', error: 'Timed out waiting for the radio',
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      const result = await pending;
+      await vi.advanceTimersByTimeAsync(6_000);
+      await expect(result.confirmation).resolves.toMatchObject({ outcome, entry: current });
+    });
+  }
 
   it.each(['radio_nak', 'memory_store_refused_restored', 'memory_store_refused', 'memory_store_refused_left_on_target'])(
     'preserves %s without a read-back', async (errorCode) => {

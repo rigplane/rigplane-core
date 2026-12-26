@@ -472,9 +472,15 @@ export class WsChannel {
             });
           this._emitCommandResult(raw, socketEpoch);
           const refusalCode = typeof raw.code === 'string' ? raw.code : null;
+          const recallTimedOut = raw.error === 'command_timeout'
+            && tracked?.eventEpoch === socketEpoch
+            && tracked.command.name === 'set_memory_mode'
+            && tracked.command.params?.recall === true;
           // MOR-6430: the radio left memory mode without its earlier VFO settings.
           const refusalToast = refusalCode !== null ? managedTxRefusalToastCode(refusalCode)
-            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored' : null;
+            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored'
+              : recallTimedOut ? 'memoryRecallUnconfirmed' : null;
+          const failureLevel = recallTimedOut ? 'warning' : 'error';
           const refusalFields = refusalToast === null ? {} : { code: refusalToast };
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);
           if (refusalCode !== null && (raw.ok === false || raw.type === 'error' || raw.status === 'error')) {
@@ -492,7 +498,7 @@ export class WsChannel {
           if (raw['status'] === 'error') {
             const errorMsg = refusalMessage ?? ((raw['message'] as string) || (raw['error'] as string) || 'Command failed');
             console.error(`[ws] error response:`, raw);
-            const errNote = { type: 'notification', level: 'error', message: errorMsg, ...refusalFields, category: 'command' } as any;
+            const errNote = { type: 'notification', level: failureLevel, message: errorMsg, ...refusalFields, category: 'command' } as any;
             this.messageHandlers.forEach((h) => h(errNote));
             return;
           }
@@ -500,13 +506,13 @@ export class WsChannel {
           this.messageHandlers.forEach((h) => h(msg));
           if (msg.type === 'error') {
             console.error(`[ws] error from server (id=${msg.id}): ${msg.message}`);
-            if (refusalMessage !== null) this.emitLocalNotification('error', refusalMessage, refusalToast!);
+            if (refusalMessage !== null) this.emitLocalNotification(failureLevel, refusalMessage, refusalToast!);
           } else if (msg.type === 'response') {
             if (msg.ok === false) {
               const errorMsg = refusalMessage ?? (msg.message || msg.error || 'Command failed');
               console.error(`[ws] command ${msg.id} failed (${msg.error ?? "command_failed"}): ${errorMsg}`);
               for (const h of this.messageHandlers) {
-                h({ type: 'notification', level: 'error', message: errorMsg, ...refusalFields, category: 'command' } as any);
+                h({ type: 'notification', level: failureLevel, message: errorMsg, ...refusalFields, category: 'command' } as any);
               }
             } else {
               console.debug(`[ws] command ${msg.id} ok`);

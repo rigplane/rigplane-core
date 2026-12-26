@@ -132,7 +132,7 @@ vi.mock('$lib/runtime/adapters/panel-adapters', async () => {
   // imports these unconditionally. This file does not exercise memory at
   // all, so the stubs only need to satisfy the import.
   deriveMemoryPanelProps: () => ({ activeFreqHz: Number.NaN, activeMode: '---', vfoIdentityKnown: false }),
-  getMemoryHandlers: () => ({ onRecall: () => false, onStore: () => false, onClear: () => false }),
+  getMemoryHandlers: () => ({ onRecall: () => false, onClear: () => false }),
   getMemoryActionState: () => ({ blockedReason: 'core.memory.window.connectionLost', reading: null }),
   });
 });
