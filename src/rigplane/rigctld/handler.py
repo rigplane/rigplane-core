@@ -144,6 +144,11 @@ _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
 _LINK_GAP_READ_AFTER: ContextVar[float | None] = ContextVar(
     "rigctld_link_gap_read_after", default=None
 )
+# Set when a command failed by raising a timeout or an I/O error, as opposed
+# to a handler answering one itself for a value it does not have.
+_LINK_READ_FAILED: ContextVar[bool] = ContextVar(
+    "rigctld_link_read_failed", default=False
+)
 _LINK_GAP_HELD_WRITE: ContextVar[bool] = ContextVar("rigctld_held_write", default=False)
 LINK_GAP_BUDGET_S = 10.0
 _LINK_GAP_RECHECK_S = 0.05
@@ -1494,6 +1499,7 @@ class RigctldHandler:
                 return await dispatch()
 
         gap = self._cat_link_gap()
+        _LINK_READ_FAILED.set(False)
         refusal = self._link_loss_refusal(cmd, log=False) if holdable else None
         if holdable and gap is not None and self._link_loss_reason() is None:
             # The transport can reopen before this generation answers.
@@ -1509,7 +1515,7 @@ class RigctldHandler:
             try:
                 response = await attempt()
             except TimeoutError:
-                current = self._cat_link_gap()
+                current = self._cat_link_gap(read_failed=holdable and not cmd.is_set)
                 if not holdable or cmd.is_set or current is None:
                     raise
                 response = _err(HamlibError.ETIMEOUT)
@@ -1518,6 +1524,7 @@ class RigctldHandler:
             if (
                 holdable
                 and not cmd.is_set
+                and _LINK_READ_FAILED.get()
                 and response.error
                 in (
                     HamlibError.ETIMEOUT,
@@ -2013,6 +2020,7 @@ class RigctldHandler:
                     )
                 return response
             except (RigplaneTimeoutError, TimeoutError, asyncio.TimeoutError):
+                _LINK_READ_FAILED.set(True)
                 if _LINK_GAP_READ_AFTER.get() is None:
                     logger.warning("Timeout executing %s", cmd.long_cmd)
                 return _err(HamlibError.ETIMEOUT)
@@ -2020,6 +2028,7 @@ class RigctldHandler:
                 if not isinstance(exc, ConnectionError) and not can_hold_for_link(cmd):
                     logger.exception("Internal error executing %s", cmd.long_cmd)
                     return _err(HamlibError.EINTERNAL)
+                _LINK_READ_FAILED.set(True)
                 if _LINK_GAP_READ_AFTER.get() is None:
                     logger.warning("I/O error executing %s", cmd.long_cmd)
                 return _err(HamlibError.EIO)

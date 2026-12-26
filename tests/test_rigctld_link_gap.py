@@ -70,7 +70,7 @@ class _Radio:
     async def get_freq(self, receiver: int = 0) -> int:
         failure, self.pending_failure = self.pending_failure, None
         if failure is not None:
-            self.connected = False
+            self.connected = failure == "silent"
             if failure == "io":
                 raise ConnectionResetError
             await asyncio.Future()
@@ -323,3 +323,37 @@ async def test_read_failing_on_a_talking_radio_is_not_held(radio: _Radio) -> Non
     async with _serve(radio) as server, _client(server) as (reader, writer):
         writer.write(b"t\n")
         assert await _reply(reader) == _ERROR
+
+
+async def test_read_cut_by_the_command_timeout_in_early_silence_is_held(
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=handler.__name__)
+    radio.radio_state.main.freq = 0  # Force the request onto the live path.
+    radio.pending_failure = "silent"  # Never answers; the link stays "connected".
+    radio.last_valid_frame_monotonic = time.monotonic() - 1.2
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        writer.write(b"f\n")
+        await _holding(caplog)
+        radio.restore_link()
+        assert await _reply(reader) == b"14074000\n"
+
+
+async def test_locally_missing_value_in_early_silence_opens_no_gap(
+    radio: _Radio,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def missing(
+        _handler: handler.RigctldHandler, _cmd: object
+    ) -> handler.RigctldResponse:
+        return handler._err(handler.HamlibError.ETIMEOUT)
+
+    caplog.set_level("INFO", logger=handler.__name__)
+    monkeypatch.setitem(handler.RigctldHandler._DISPATCH, "get_ptt", missing)
+    radio.last_valid_frame_monotonic = time.monotonic() - 1.2
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        writer.write(b"t\n")
+        assert await _reply(reader) == _ERROR
+    assert "link gap" not in caplog.text
