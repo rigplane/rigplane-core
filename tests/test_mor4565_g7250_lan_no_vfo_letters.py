@@ -230,6 +230,25 @@ def _assert_no_vfo_identity(state: dict) -> None:
         assert state["fieldStatus"].get(path, {}).get("observed") is not True, path
 
 
+def _assert_kept_selection(state: dict, slot: str) -> None:
+    """MOR-6727: the ACKed selection is kept, the slot leaves are not.
+
+    After our own select the served state still names no A/B or unselected
+    frequency — nothing on this link reads those — but ``activeSlot``
+    carries the kept selection, FRESH (the link cannot re-read it, so it
+    never expires until something contradicts it).
+    """
+    main = state["main"]
+    assert main.get("activeSlot") == slot
+    for key in ("vfoA", "vfoB", "unselectedVfo"):
+        assert (main.get(key) or {}).get("freqHz") is None
+    status = state["fieldStatus"]["main.activeSlot"]
+    assert status["observed"] is True
+    assert status["freshness"] == "fresh"
+    for path in ("main.vfoA.freqHz", "main.vfoB.freqHz", "main.unselectedVfo.freqHz"):
+        assert state["fieldStatus"].get(path, {}).get("observed") is not True, path
+
+
 @pytest.mark.asyncio
 async def test_lan_opened_with_b_serves_the_selected_readout_with_no_letter(
     monkeypatch: pytest.MonkeyPatch,
@@ -311,7 +330,7 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
             if slot == "B":
                 await _run(web, entries, executed, "set_vfo", {"vfo": slot})
                 assert (None, b"\x01") in _frames(fake, 0x07)
-                _assert_no_vfo_identity(await _http_state(host, port))
+                _assert_kept_selection(await _http_state(host, port), "B")
 
             selector = int(slot == "B" and not follows_select)
             mark = len(fake.commands)
@@ -326,8 +345,70 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
             ]
             assert [frame for frame in wire if frame[0] in (0x03, 0x05, 0x25)] == expected
             state = await _wait_served(host, port, ("main", "freqHz"), target)
-            _assert_no_vfo_identity(state)
+            if slot == "B":
+                # MOR-6727: the write keeps the select's letter; the slot
+                # leaves stay unobserved (the probe dance reads them but
+                # the link declares none of them).
+                _assert_kept_selection(state, "B")
+            else:
+                _assert_no_vfo_identity(state)
             assert fake._slot_hz == (7_280_000, 14_200_000 if slot == "A" else target)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follows_select", [False, True], ids=["fixed", "session-relative"])
+async def test_lan_write_after_a_panel_change_hits_the_now_selected_vfo(
+    monkeypatch: pytest.MonkeyPatch, follows_select: bool
+) -> None:
+    """MOR-6727 review (MOR-5606 restored): the LAN write routing stays probe-first.
+
+    Select A in the app, tune once, then change the radio's selection behind
+    the app's back (no LAN frame reports a panel A/B press). The next write
+    must land on the now-selected VFO only — a remembered selector would
+    steer it to the NOT selected VFO (and only then fail the read-back).
+    The served letter stays the select's: it is the display memory, never
+    the write routing.
+    """
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (7_138_000, 14_200_000)
+    fake._selectors_follow_selection = follows_select
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        web,
+        _radio,
+        _fake,
+        entries,
+        executed,
+        _poller,
+    ):
+        host, port = _addr(web)
+        await _run(web, entries, executed, "set_vfo", {"vfo": "A"})
+        assert (None, b"\x00") in _frames(fake, 0x07)
+        _assert_kept_selection(await _http_state(host, port), "A")
+
+        first = 7_280_000
+        await _run(web, entries, executed, "set_freq", {"freq": first, "receiver": 0})
+        state = await _wait_served(host, port, ("main", "freqHz"), first)
+        _assert_kept_selection(state, "A")
+        assert fake._slot_hz == (first, 14_200_000)
+
+        # The panel A/B press the link never reports.
+        fake._selected = 1
+        fake.frequency_hz = 14_200_000
+
+        second = 14_234_000
+        await _run(web, entries, executed, "set_freq", {"freq": second, "receiver": 0})
+        state = await _wait_served(host, port, ("main", "freqHz"), second)
+        # Only the now-selected VFO moved; the kept letter still names the
+        # app's own select.
+        assert fake._slot_hz == (first, second)
+        _assert_kept_selection(state, "A")
+        writes = [
+            bytes(frame.data)
+            for frame in fake.commands
+            if frame.command == 0x25 and len(frame.data) == 6
+        ]
+        expected_selector = 0 if follows_select else 1
+        assert writes[-1] == bytes([expected_selector]) + bcd_encode(second)
 
 
 @pytest.mark.asyncio
@@ -338,8 +419,9 @@ async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
 
     The unlabeled link upgrades ``set_vfo_slot`` to the confirmed path, so
     after the ACK ``get_vfo_slot()`` answers ``"B"`` (the regression left
-    it at ``"A"``). The store still carries no slot letter and no A/B
-    frequency: nothing on this link builds those from the legacy field.
+    it at ``"A"``). MOR-6727: the store keeps that ACKed selection letter
+    (it never expires on this link), but still no A/B frequency: nothing
+    on this link reads the slot leaves.
     """
     async with _station(monkeypatch, lan=True) as (
         web,
@@ -355,10 +437,10 @@ async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
         await radio.set_vfo_slot("B")
         assert (None, b"\x01") in _frames(fake, 0x07)
         assert await radio.get_vfo_slot() == "B"
-        _assert_no_vfo_identity(await _http_state(host, port))
+        _assert_kept_selection(await _http_state(host, port), "B")
         snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        assert snapshot.field(FieldPath.active_slot("0")).value == "B"
         for path in (
-            FieldPath.active_slot("0"),
             _SLOT_A,
             _SLOT_B,
         ):

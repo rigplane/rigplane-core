@@ -2918,13 +2918,18 @@ describe('MOR-2342 historical instrument presentations', () => {
       vfos: [base.vfos[0], { ...base.vfos[1], slot: { kind: 'unknown' } }],
     };
     const root = mountSurface({ viewModel, appearance: 'standard', onSelectVfo });
+    // MOR-6727: the active record keeps its one full card; the unknown
+    // record is a single compact row that still carries the tile hooks —
+    // no panel header, no select control at all.
     expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(2);
-    const unknown = root.querySelector<HTMLElement>('[data-vfo-slot="unknown"]')!;
-    expect(unknown).not.toBeNull();
-    const unknownHeader = unknown.querySelector<HTMLButtonElement>('.panel-header')!;
-    expect(unknownHeader.disabled).toBe(true);
-    expect(unknownHeader.title).toContain("has not confirmed this VFO's A/B identity");
-    unknownHeader.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
+    expect(compact).not.toBeNull();
+    expect(compact.querySelector('[data-vfo-tile]')).not.toBeNull();
+    expect(compact.querySelector('.panel-header')).toBeNull();
+    expect(compact.querySelector('button')).toBeNull();
+    expect(compact.querySelector<HTMLElement>('.vfo-role')?.title)
+      .toContain("has not confirmed this VFO's A/B identity");
+    compact.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onSelectVfo).not.toHaveBeenCalled();
   });
 
@@ -2939,12 +2944,14 @@ describe('MOR-2342 historical instrument presentations', () => {
       ],
     };
     const root = mountSurface({ viewModel, appearance: 'standard', onSelectVfo });
+    // MOR-6727: one full card plus one compact row (see above).
     expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(2);
-    const relative = root.querySelector<HTMLElement>('[data-vfo-slot="unselected"]')!;
-    expect(relative).not.toBeNull();
-    expect(relative.querySelector('.panel-header')?.getAttribute('disabled')).not.toBeNull();
+    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
+    expect(compact).not.toBeNull();
+    expect(compact.querySelector('.panel-header')).toBeNull();
+    expect(compact.querySelector('button')).toBeNull();
     expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(2);
-    relative.querySelector<HTMLElement>('.panel-header')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    compact.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onSelectVfo).not.toHaveBeenCalled();
   });
 
@@ -3434,12 +3441,13 @@ describe('MOR-4565 — a link that does not report a VFO change made on the radi
     const root = mountSurface({
       viewModel, appearance: 'standard', frontPanelVfoChangeUnreported: true,
     });
-    // A header that cannot be selected keeps its own reason, like a
-    // disabled resolver key.
-    const unknownHeader = root.querySelector<HTMLElement>('[data-vfo-slot="unknown"] .panel-header')!;
-    expect(unknownHeader.title).toBe(t('core.vfo.select.unknownSlotReason'));
-    expect(unknownHeader.title).not.toBe(LINK);
-    // The readout of the same card has no reason of its own: it says the link.
+    // MOR-6727: a record that cannot be selected keeps its own reason on
+    // its name — like a disabled resolver key — while its readout says
+    // the link. The record is the compact row now, not a second card.
+    const compactName = root.querySelector<HTMLElement>('[data-compact-secondary] .vfo-role')!;
+    expect(compactName.title).toBe(t('core.vfo.select.unknownSlotReason'));
+    expect(compactName.title).not.toBe(LINK);
+    // The readout of the same row has no reason of its own: it says the link.
     expect(readouts(root)).toEqual([LINK, LINK]);
   });
 
@@ -3477,5 +3485,116 @@ describe('MOR-4565 — a link that does not report a VFO change made on the radi
     }
     flushSync();
     expect(names(root)).toEqual([LINK, LINK]);
+  });
+});
+
+// ── MOR-6727 — one clear active frequency, a compact second VFO ─────────
+//
+// The unknown-identity Standard pair (slots not both observed: a link that
+// cannot name them, or a selection the radio never reported) renders the
+// active record's one full card plus the other record as a single compact
+// row — name, mode, dot-convention readout — instead of two full cards
+// that overflow each other below 1600 px. A record with nothing to show
+// (no frequency, no name, no mode) gets no column at all. The absolute
+// (A/B known) pair is untouched. jsdom pins the shape and the hooks here;
+// the absence of a visual overlap is the real-browser e2e geometry run.
+describe('MOR-6727 — the unknown-identity pair is one clear card plus one compact row', () => {
+  function relativePair(unselectedFreqHz: number | null) {
+    const base = withReceiverIndicators('1/ab');
+    return {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        {
+          ...base.vfos[1],
+          slot: { kind: 'relative', role: 'unselected' },
+          frequencyHz: unselectedFreqHz,
+          mode: unselectedFreqHz === null ? null : 'LSB',
+          filter: unselectedFreqHz === null ? null : 'NARROW',
+          display: undefined,
+        },
+      ],
+    } as RadioViewModel;
+  }
+
+  it('renders one full card and one compact row, and names no A/B letters', () => {
+    const root = mountSurface({ viewModel: relativePair(7150000), appearance: 'standard' });
+    expect(root.querySelectorAll('[data-receiver-instrument="MAIN"]')).toHaveLength(2);
+    // The compact row is the second VFO tile (hooks kept, compact look).
+    expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(2);
+    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
+    expect(compact).not.toBeNull();
+    expect(compact.querySelector('[data-vfo-tile]')).not.toBeNull();
+    // The active readout stays on the full card; the second VFO reads
+    // compactly, in the same dot convention as every tile.
+    expect(compact.querySelector('[data-vfo-freq]')?.textContent?.replace(/\s/g, ''))
+      .toBe('7.150.000');
+    const drawn = Array.from(root.querySelectorAll('.vfo-role, .panel-header .vfo-label'))
+      .map((node) => (node.textContent ?? '').trim());
+    expect(drawn.join(' ')).not.toMatch(/(?:^|\s)(?:MAIN\s+)?[AB](?:\s|$)/);
+  });
+
+  it('gives an empty second VFO no column: no block, one tile, hooks gone with it', () => {
+    const root = mountSurface({ viewModel: relativePair(null), appearance: 'standard' });
+    // MOR-6727: nothing to show (no frequency, no name, no mode/filter) →
+    // no empty block; the data hooks live only on the rendered block.
+    expect(root.querySelector('[data-compact-secondary]')).toBeNull();
+    expect(root.querySelectorAll('[data-vfo-tile]')).toHaveLength(1);
+    expect(root.querySelectorAll('[data-receiver-instrument="MAIN"]')).toHaveLength(1);
+    // The one clear active readout stays on the full card.
+    expect(root.querySelector('[data-vfo-freq]')?.textContent?.replace(/\s/g, ''))
+      .toBe('7.100.000');
+  });
+
+  it('lights the remembered A/B key only on a link that cannot re-read the panel', () => {
+    const viewModel = relativePair(7150000);
+    const flagged = mountSurface({
+      viewModel, appearance: 'standard',
+      frontPanelVfoChangeUnreported: true, retainedVfoSlot: 'A',
+    });
+    // The Standard-face keys are `HardwareButton`s: the remembered slot
+    // lights through `active=` (painted as `data-active`), not the plain
+    // button's `.is-selected-slot` class — assert what the user sees.
+    const keys = flagged.querySelectorAll<HTMLButtonElement>('[data-standard-select-vfo]');
+    expect(keys).toHaveLength(2);
+    expect(keys[0].getAttribute('data-active')).toBe('true');
+    expect(keys[1].getAttribute('data-active')).toBe('false');
+    const plain = mountSurface({
+      viewModel, appearance: 'standard', retainedVfoSlot: 'A',
+    });
+    expect(plain.querySelector('[data-standard-select-vfo][data-active="true"]')).toBeNull();
+    const none = mountSurface({
+      viewModel, appearance: 'standard',
+      frontPanelVfoChangeUnreported: true, retainedVfoSlot: null,
+    });
+    expect(none.querySelector('[data-standard-select-vfo][data-active="true"]')).toBeNull();
+  });
+
+  it('keeps the compact readout out of keyboard reach and marked non-tunable', () => {
+    const onOpenFrequencyEntry = vi.fn();
+    const onTuneFrequency = vi.fn();
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({
+      viewModel: relativePair(7150000), appearance: 'standard',
+      onOpenFrequencyEntry, onTuneFrequency, onSelectVfo,
+    });
+    const compact = root.querySelector<HTMLElement>('[data-compact-secondary]')!;
+    const readout = compact.querySelector<HTMLElement>('[data-vfo-freq]')!;
+    // The hooks the full card's readout carried: `KeyboardHandler` reads
+    // `data-freq-tunable="false"` to treat a readout as inert.
+    expect(readout.getAttribute('data-freq-tunable')).toBe('false');
+    expect(readout.getAttribute('data-display-state')).toBe('current');
+    expect(compact.querySelector('button, input, [tabindex], [role="button"]')).toBeNull();
+    for (const key of ['Enter', ' ', 'ArrowUp']) {
+      readout.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }
+    expect(onOpenFrequencyEntry).not.toHaveBeenCalled();
+    expect(onTuneFrequency).not.toHaveBeenCalled();
+    expect(onSelectVfo).not.toHaveBeenCalled();
+    // The active card's readout stays the keyboard's way to direct entry.
+    const active = root.querySelector<HTMLElement>(
+      '[data-vfo-active="true"] [data-vfo-freq][tabindex="0"]')!;
+    active.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(onOpenFrequencyEntry).toHaveBeenCalledTimes(1);
   });
 });

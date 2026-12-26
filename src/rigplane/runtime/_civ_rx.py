@@ -594,7 +594,11 @@ def _profile_path_for_observation(profile: Any, path: FieldPath) -> FieldPath:
 
 
 def _observation_max_age(
-    profile: Any, path: FieldPath, *, observed_active: str | None = None
+    profile: Any,
+    path: FieldPath,
+    *,
+    observed_active: str | None = None,
+    transport: Any | None = None,
 ) -> float | None:
     """Freshness TTL to stamp on one CI-V observation of ``path``.
 
@@ -616,7 +620,28 @@ def _observation_max_age(
     stamp is the profile's ``default_policy`` TTL
     (MOR-1815 residual: ``policy_for`` already answers that default for
     such a path).
+
+    MOR-6727: the selected-VFO leaf (``receiver.<rx>.vfo.active_slot``)
+    of a link whose profile says the radio's own panel changes never
+    reach Core (``[vfo].front_panel_vfo_change_by_transport``,
+    e.g. the Xiegu G7250 over LAN) is never re-readable on that link,
+    so an ACK-stamped selection never expires: the stamp is ``None`` and
+    the entry stays FRESH until something contradicts it (a new CI-V
+    generation clears the store, a failed select withdraws the claim, a
+    different select or a contradicting write overwrites it). Every other
+    link keeps the TTL above, byte for byte.
     """
+
+    if (
+        path.scope.value == "receiver"
+        and path.family.value == "vfo"
+        and path.name == "active_slot"
+        and transport is not None
+    ):
+        unreported = getattr(profile, "front_panel_vfo_change_unreported", None)
+        if callable(unreported):
+            if unreported(transport) is True:
+                return None
 
     acquisition = getattr(profile, "state_acquisition", None)
     if acquisition is not None:
@@ -4111,6 +4136,9 @@ class CivRuntime:
             observed_active=(
                 derive_active_receiver_value(store) if store is not None else None
             ),
+            # MOR-6727: the live link decides whether a stamped
+            # selection may age (an unre-readable link keeps it).
+            transport=control_transport_of(self._host),
         )
         if path == FieldPath.global_("tx_state", "tx_target"):
             # MOR-2223: single source shared with

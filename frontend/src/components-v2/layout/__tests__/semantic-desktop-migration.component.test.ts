@@ -506,7 +506,10 @@ describe('desktop-v2 resolves through the v3 path (MOR-1313)', () => {
     'renders the semantic vertical on the %s topology', (id) => {
       h.caps = capsFor(id);
       const t = render('desktop-v2');
-      expect(t.querySelectorAll('[data-vfo-tile]').length).toBe(topologyFixtures[id].vfos.length);
+      // MOR-6727: `liveState()` reads nothing for the single-receiver A/B
+      // pair's second VFO, and an empty record gets no tile.
+      const tiles = id === '1/ab' ? 1 : topologyFixtures[id].vfos.length;
+      expect(t.querySelectorAll('[data-vfo-tile]').length).toBe(tiles);
       expect(t.querySelectorAll('[data-testid="rx-tx-surface"]').length).toBe(1);
       expect(t.querySelector('.vfo-header')).toBeNull();
     },

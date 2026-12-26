@@ -445,6 +445,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         transport = control_transport_of(self)
         absolute = _absolute_vfo_frequency_readback(self._profile, transport)
         if absolute or self._profile.vfo_registers_unlabeled(transport):
+            # MOR-5606: on a link whose profile says the radio's own panel
+            # changes never reach Core a remembered selector stops meaning
+            # "the selected VFO" when A/B is changed on the radio, which we
+            # cannot see — so the write routing stays probe-first and
+            # nothing is remembered here.
             await self._set_absolute_slot_frequency(freq_hz, remember_slot=absolute)
             return
         civ = self._commands.set_freq(
@@ -567,7 +572,18 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         An absolute link can remember the acknowledged A/B selection. Otherwise
         use 0x03 to find which register holds the selected frequency. If both
         match, probe selector 00 and restore it if the selected readout stays put.
+
+        MOR-5606: on a link whose profile says the radio's own panel changes
+        never reach Core (``front_panel_vfo_change_unreported``) a selector
+        is not an operator slot — a panel change re-points it behind our
+        back — so the write routing stays probe-first and nothing is
+        remembered here, even though the verified write resolved a slot.
+        That slot names a CI-V register, not VFO A or B (the registers are
+        unlabeled on this link), so it does not move the displayed letter
+        either; only a contradiction drops the letter.
         """
+        transport = control_transport_of(self)
+        absolute = _absolute_vfo_frequency_readback(self._profile, transport)
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
         async with self._absolute_frequency_lock:
@@ -587,13 +603,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if written is None or not remember_slot:
                 return
             slot, verified_ack = written
-            self._remember_absolute_slot(
-                slot,
-                civ_epoch=civ_epoch,
-                selection_epoch=epoch,
-                frame=verified_ack,
-                written_hz=freq_hz,
-            )
+            if absolute:
+                self._remember_absolute_slot(
+                    slot,
+                    civ_epoch=civ_epoch,
+                    selection_epoch=epoch,
+                    frame=verified_ack,
+                    written_hz=freq_hz,
+                )
 
     async def _route_and_write_absolute_slot(
         self,
@@ -614,15 +631,26 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
+        def contradicted(error: CommandError) -> CommandError:
+            # The radio's answers no longer fit the selection, so the kept
+            # letter is dropped, unless a newer select or CI-V generation
+            # has settled it since.
+            self._remember_absolute_slot(
+                None, civ_epoch=civ_epoch, selection_epoch=selection_epoch
+            )
+            return error
+
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
             slot_b = await self._read_absolute_slot_frequency("B")
             if selected not in (slot_a, slot_b):
-                raise CommandError(
-                    f"the selected frequency {selected} Hz is neither "
-                    f"{self._absolute_slot_label('A')} ({slot_a} Hz) nor "
-                    f"{self._absolute_slot_label('B')} ({slot_b} Hz)"
+                raise contradicted(
+                    CommandError(
+                        f"the selected frequency {selected} Hz is neither "
+                        f"{self._absolute_slot_label('A')} ({slot_a} Hz) nor "
+                        f"{self._absolute_slot_label('B')} ({slot_b} Hz)"
+                    )
                 )
             if slot_a != slot_b:
                 slot = "A" if selected == slot_a else "B"
@@ -639,9 +667,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     if probed == freq_hz:
                         return "A", probe_ack
                     if await self._read_absolute_slot_frequency("A") != freq_hz:
-                        raise CommandError(
-                            f"{self._absolute_slot_label('A')} did not take {freq_hz} Hz "
-                            "during the selection probe"
+                        raise contradicted(
+                            CommandError(
+                                f"{self._absolute_slot_label('A')} did not take "
+                                f"{freq_hz} Hz during the selection probe"
+                            )
                         )
                 except BaseException:
                     # The probe's own failure is the one reported; a failed
@@ -669,7 +699,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
         observed = await FrequencyReadback.settle(freq_hz, read_selected)
         if observed != freq_hz:
-            raise mismatch(observed)
+            raise contradicted(mismatch(observed))
         return slot, ack
 
     async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
@@ -1435,9 +1465,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     ) -> None:
         # MOR-5291: an absolute A/B profile remembers the selected slot for
         # frequency writes, so it is only taken from the radio's ACK.
+        # MOR-6727: a link whose profile says the radio's own panel
+        # changes never reach Core remembers the same way — the link
+        # cannot re-read the selection, so the ACK is the only evidence.
         transport = control_transport_of(self)
         absolute = _absolute_vfo_frequency_readback(self._profile, transport)
         unlabeled = self._profile.vfo_registers_unlabeled(transport)
+        unreported = self._profile.front_panel_vfo_change_unreported(transport)
+        retain = absolute or unreported
         confirmed = confirmed or absolute or unlabeled
         operation = "set_vfo_slot_confirmed" if confirmed else "set_vfo_slot"
 
@@ -1468,19 +1503,27 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             rx_state.active_slot = norm_slot
             if civ_epoch == self._civ_epoch:
                 self._note_vfo_slot_selected(response)
-            if absolute:
+            if retain:
                 self._remember_absolute_slot(
                     norm_slot,
                     civ_epoch=civ_epoch,
                     selection_epoch=None,
                     frame=response,
                 )
+                if not absolute:
+                    # MOR-6727: the display letter only. The ACK proves which
+                    # slot the operator chose; the write routing stays
+                    # probe-first because on this link a selector is not an
+                    # operator slot.
+                    self._absolute_vfo_slot = None
 
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
         civ_epoch = self._civ_epoch
         with self._vfo_selection_change():
-            if absolute:
+            if retain:
                 self._publish_absolute_slot(None)
+                if unreported:
+                    self._absolute_vfo_slot = None
             await emit()
