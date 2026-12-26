@@ -338,8 +338,10 @@
         if (place) {
           firstOpen[id] = place;
         } else if (!openedByUser.has(id)) {
+          if (section.contains(document.activeElement)) {
+            releasePanelKeyboard(id);
+          }
           firstOpen[id] = 'collapsed';
-          releasePanelKeyboard(id);
         } else {
           touch(id);
           continue;
