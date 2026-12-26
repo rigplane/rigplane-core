@@ -935,7 +935,7 @@
   .np-schedule {
     font-size: 8px;
     font-weight: 700;
-    color: var(--v2-text-dim, #888);
+    color: var(--v2-text-schedule);
     background: var(--v2-bg-input, #1a1a2e);
     padding: 1px 4px;
     border-radius: 2px;
@@ -955,6 +955,8 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #ccc);
     background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
@@ -973,9 +975,8 @@
     border-bottom: 1px solid rgba(192, 132, 252, 0.2);
     font-size: 13px;
     font-weight: 600;
-    /* MOR-6393: the station name takes a readable theme colour in light
-       themes (unchanged purple in dark themes). */
-    color: light-dark(var(--v2-text-bright), #C084FC);
+    /* MOR-6393 / MOR-6436: a readable violet in light themes, today's purple in dark ones. */
+    color: light-dark(var(--v2-text-violet), #C084FC);
   }
 
   .np-close {
@@ -988,7 +989,7 @@
   }
 
   .np-close:hover {
-    color: #ff4444;
+    color: var(--v2-text-danger);
   }
 
   .np-source {

@@ -17,7 +17,7 @@
   --v2-border-panel: #d3cbb7;
 
   /* ── Colors: Accents ─────────────────────────────────────── */
-  --v2-accent-cyan: #2aa198;
+  --v2-accent-cyan: #1a665f;
   /* MOR-1232: solarized cyan is 2.17:1 against --v2-bg-input on this light
    * skin, under the WCAG 1.4.11 3:1 non-text minimum a focus indicator needs.
    * The ring reuses this skin's own darker teal (--v2-accent-cyan-teal value)
@@ -25,7 +25,7 @@
   --v2-focus-ring-color: #1a7068;
   --v2-accent-orange: #cb4b16;
   --v2-accent-red: #dc322f;
-  --v2-accent-green: #859900;
+  --v2-accent-green: #4f6300;
   --v2-accent-yellow: #b58900;
   --v2-accent-green-bright: #6d8c00;
   --v2-accent-green-medium: #758e00;
@@ -37,19 +37,26 @@
   --v2-accent-cyan-alt: #228a82;
 
   /* ── Colors: Text ────────────────────────────────────── */
-  --v2-text-primary: #657b83;
-  --v2-text-secondary: #586e75;
-  --v2-text-muted: #93a1a1;
+  --v2-text-primary: #43575e;
+  --v2-text-secondary: #475b62;
+  --v2-text-muted: #4c6067;
   --v2-text-header: #268bd2;
   --v2-text-bright: #073642;
   --v2-text-white: #000000;
-  --v2-text-light: #586e75;
+  --v2-text-light: #475b62;
   --v2-text-lighter: #4a6068;
-  --v2-text-dim: #93a1a1;
+  --v2-text-dim: #4c6067;
   --v2-text-dimmer: #a0acac;
   --v2-text-disabled: #c9c0ab;
-  --v2-text-subdued: #7d8e94;
+  --v2-text-subdued: #54666c;
   --v2-text-subtle: #8a9a9e;
+  --v2-text-amber: var(--v2-meter-source-power-text);
+  --v2-text-violet: #4a4f9c;
+  --v2-text-danger: var(--v2-meter-tx-text);
+  --v2-text-lcd-amber: var(--v2-meter-source-power-text);
+  --v2-text-popover: var(--v2-text-primary);
+  --v2-text-popover-muted: var(--v2-text-secondary);
+  --v2-text-schedule: var(--v2-text-dim);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -202,6 +209,21 @@
   --v2-control-button-gradient-top: rgba(245, 239, 217, 0.98);
   --v2-control-button-gradient-bottom: rgba(238, 232, 213, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.40);
+  /* Words on a button filled with the accent colour (MOR-6436). */
+  --btn-on-accent-text: #ffffff;
+  /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
+   * Dark themes leave both unset and keep the defaults of control-button.css. */
+  --btn-disabled-text: var(--v2-text-bright);
+  --btn-disabled-opacity: 0.6;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): a
+   * darkened teal, 5.0:1 on --v2-bg-darkest with the selection wash. */
+  --v2-text-selected: #155e57;
+  /* Disabled primary keys (MOR-6436 follow-up): the faded white-on-accent
+   * composites to 2.9:1 here, so the disabled key reads as an opaque quiet
+   * key (9.0:1) instead of a faded accent one. Dark themes leave both unset
+   * and keep the faded accent look. */
+  --btn-primary-disabled-bg: var(--v2-bg-input);
+  --btn-primary-disabled-opacity: 1;
   --v2-bipolar-gradient-edge: rgba(101, 123, 131, 0.06);
   --v2-bipolar-gradient-center: rgba(101, 123, 131, 0.03);
   --v2-bipolar-border: rgba(101, 123, 131, 0.10);

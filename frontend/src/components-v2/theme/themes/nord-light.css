@@ -17,7 +17,7 @@
   --v2-border-panel: #c4cad4;
 
   /* ── Colors: Accents ─────────────────────────────────────── */
-  --v2-accent-cyan: #88c0d0;
+  --v2-accent-cyan: #386474;
   /* MOR-1232: the frost accent is 1.48:1 against --v2-bg-input on this light
    * skin, far under the WCAG 1.4.11 3:1 non-text minimum a focus indicator
    * needs. nord10 (#5e81ac) still only reaches 2.98:1, so the ring uses a
@@ -25,7 +25,7 @@
   --v2-focus-ring-color: #4c6f96;
   --v2-accent-orange: #d08770;
   --v2-accent-red: #bf616a;
-  --v2-accent-green: #a3be8c;
+  --v2-accent-green: #4a6638;
   --v2-accent-yellow: #ebcb8b;
   --v2-accent-green-bright: #8fb573;
   --v2-accent-green-medium: #7dab62;
@@ -50,6 +50,13 @@
   --v2-text-disabled: #b8bfc8;
   --v2-text-subdued: #5e6e82;
   --v2-text-subtle: #6b7b90;
+  --v2-text-amber: var(--v2-meter-source-power-text);
+  --v2-text-violet: #6b4a66;
+  --v2-text-danger: var(--v2-meter-tx-text);
+  --v2-text-lcd-amber: var(--v2-meter-source-power-text);
+  --v2-text-popover: var(--v2-text-primary);
+  --v2-text-popover-muted: var(--v2-text-secondary);
+  --v2-text-schedule: var(--v2-text-dim);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -202,6 +209,21 @@
   --v2-control-button-gradient-top: rgba(229, 233, 240, 0.98);
   --v2-control-button-gradient-bottom: rgba(216, 222, 233, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.40);
+  /* Words on a button filled with the accent colour (MOR-6436). */
+  --btn-on-accent-text: #ffffff;
+  /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
+   * Dark themes leave both unset and keep the defaults of control-button.css. */
+  --btn-disabled-text: var(--v2-text-primary);
+  --btn-disabled-opacity: 0.6;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): a
+   * darkened steel blue, 5.1:1 on --v2-bg-darkest with the selection wash. */
+  --v2-text-selected: #335c6b;
+  /* Disabled primary keys (MOR-6436 follow-up): the faded white-on-accent
+   * composites to 2.8:1 here, so the disabled key reads as an opaque quiet
+   * key (9.3:1) instead of a faded accent one. Dark themes leave both unset
+   * and keep the faded accent look. */
+  --btn-primary-disabled-bg: var(--v2-bg-input);
+  --btn-primary-disabled-opacity: 1;
   --v2-bipolar-gradient-edge: rgba(76, 86, 106, 0.06);
   --v2-bipolar-gradient-center: rgba(76, 86, 106, 0.03);
   --v2-bipolar-border: rgba(76, 86, 106, 0.10);
