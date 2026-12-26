@@ -261,9 +261,7 @@ class FakeCatRadio:
         """Bind the TCP server on 127.0.0.1, ephemeral port."""
         if self._server is not None:
             return
-        self._server = await asyncio.start_server(
-            self._handle_client, "127.0.0.1", 0
-        )
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
 
     async def stop(self) -> None:
         """Close the server and every connected client, awaiting the close."""

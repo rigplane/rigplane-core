@@ -112,9 +112,10 @@ async def test_serial_fake_vanish_drives_the_sound_device() -> None:
 
     fake.usb_reappear(after=0.0)
     assert await await_until(
-        lambda: [device.id for device in backend.list_devices()] == [_DEVICE.id]
-        and backend.usb_present is True,
+        lambda: (
+            [device.id for device in backend.list_devices()] == [_DEVICE.id]
+            and backend.usb_present is True
+        ),
         timeout=5.0,
         description="the sound device to return with the serial fake",
     )
-

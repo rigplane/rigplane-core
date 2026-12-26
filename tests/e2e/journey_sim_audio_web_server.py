@@ -126,9 +126,7 @@ async def run() -> None:
         # radio must not start vanished because of that leftover, so clear
         # it before the watcher starts reading it.
         seam_file.unlink(missing_ok=True)
-        seam_task = asyncio.get_running_loop().create_task(
-            _usb_seam(fake, seam_file)
-        )
+        seam_task = asyncio.get_running_loop().create_task(_usb_seam(fake, seam_file))
         try:
             await server.serve_forever(
                 on_started=lambda: print(
