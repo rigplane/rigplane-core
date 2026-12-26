@@ -18,8 +18,8 @@ import { describe, expect, it } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
-import { validateRadioViewModel, type RadioViewModel } from '../../../semantic/radio-view-model';
-import { topologyFixtures } from '../../../semantic/fixtures/topologies';
+import { validateRadioViewModel, type RadioViewModel } from '../../../../semantic/radio-view-model';
+import { topologyFixtures } from '../../../../semantic/fixtures/topologies';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { G7250_CAPABILITIES, G7250_STATE } from '$lib/runtime/adapters/__tests__/fixtures/g7250-profile';
 import {
@@ -107,7 +107,7 @@ describe('MOR-6727 frequency entry on an unreported link', () => {
       G7250_STATE, LAN_CAPS, SESSION, model, selectedTarget(), options(false, false),
     );
     expect(capture).not.toBeNull();
-    const moved = { ...G7250_STATE, providerGeneration: G7250_STATE.providerGeneration + 1 };
+    const moved = { ...G7250_STATE, providerGeneration: (G7250_STATE.providerGeneration ?? 0) + 1 };
     expect(frequencyEntryCaptureAuthorityValid(moved, LAN_CAPS, SESSION, model, capture!)).toBe(false);
   });
 });
