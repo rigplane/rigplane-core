@@ -66,7 +66,6 @@ on each state change while on.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -264,19 +263,15 @@ class FakeCatRadio:
         self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
 
     async def stop(self) -> None:
-        """Close the server and every connected client, awaiting the close."""
+        """Close the server and every connected client."""
         server, self._server = self._server, None
-        if server is not None:
-            server.close()
-        writers = list(self._clients)
-        self._clients.clear()
-        for writer in writers:
+        if server is None:
+            return
+        for writer in list(self._clients):
             writer.close()
-        for writer in writers:
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
-        if server is not None:
-            await server.wait_closed()
+        self._clients.clear()
+        server.close()
+        await server.wait_closed()
 
     # ------------------------------------------------------------------
     # Scriptable faults
@@ -368,8 +363,6 @@ class FakeCatRadio:
         finally:
             self._clients.discard(writer)
             writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
 
     async def _on_line(self, body: str, writer: asyncio.StreamWriter) -> None:
         if time.monotonic() < self._silent_until:
