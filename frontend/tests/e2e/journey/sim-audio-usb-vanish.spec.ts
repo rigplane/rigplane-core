@@ -144,7 +144,7 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       // The simulated sound device sends a non-silent tone (see
       // rigplane_testkit/usb_audio.py), so an audible buffer also proves
       // the device itself is not sending all-zero PCM.
-      await liveChoice.click();
+      await liveChoice.click({ timeout: 10_000 });
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
       await expect.poll(async () => (await audioStarts(page)).filter((d) => d === 'rx').length)
         .toBeGreaterThanOrEqual(1);
