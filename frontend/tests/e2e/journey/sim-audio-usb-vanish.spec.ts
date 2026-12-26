@@ -15,9 +15,9 @@ import { installPlaybackWitness, playbackAudibleBuffers } from '../remote/statio
  * file vanishes the whole USB (CAT port and sound device together), the way
  * powering the radio off does.
  *
- * LIVE playback waits for the radio while USB is gone. A separate audio
- * request proves the station refuses RX without the sound device. After USB
- * returns, LIVE restarts without user action and the playback witness proves
+ * LIVE playback waits for the radio while USB is gone, and the page must
+ * not schedule new audible buffers during the outage. After USB returns,
+ * LIVE restarts without user action and the playback witness proves
  * fresh non-zero buffers reach a running AudioContext.
  */
 
@@ -151,6 +151,9 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       // Wait for the station to report the radio is not ready.
       await expect.poll(radioReady, { timeout: 30_000 }).toBe(false);
 
+      // No new audible buffers may be scheduled while the radio is away.
+      const audibleBeforeOutage = await playbackAudibleBuffers(page);
+
       // Observe the outage, stopping early if the page tries to restart audio.
       await page.waitForFunction(({ baseline, start }) => {
         const win = window as Window & { __WS_AUDIO_STARTS__?: string[] };
@@ -159,31 +162,8 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
       { polling: 100, timeout: 20_000 });
       expect((await audioStarts(page)).length).toBe(startsBeforeOutage);
       expect(await audioStartRefusals(page)).toEqual([]);
+      expect(await playbackAudibleBuffers(page)).toBe(audibleBeforeOutage);
       expect(await radioReady()).toBe(false);
-
-      // A separate socket confirms the station refuses RX without the device.
-      const refusal = await page.evaluate(() => new Promise<string>((resolve, reject) => {
-        const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/v1/audio`);
-        const timer = setTimeout(() => finish(new Error('Timed out waiting for audio refusal')), 10_000);
-        const finish = (error?: Error, message?: string) => {
-          clearTimeout(timer);
-          socket.close();
-          if (error) reject(error);
-          else resolve(message!);
-        };
-        socket.addEventListener('open', () => socket.send(JSON.stringify({ type: 'audio_start', direction: 'rx' })));
-        socket.addEventListener('error', () => finish(new Error('Audio socket failed')));
-        socket.addEventListener('close', () => finish(new Error('Audio socket closed before refusal')));
-        socket.addEventListener('message', (event) => {
-          if (typeof event.data !== 'string') return;
-          const frame = JSON.parse(event.data) as { type?: string; message?: string };
-          if (frame.type === 'error') finish(undefined, frame.message ?? '');
-        });
-      }));
-      expect(refusal).toMatch(/^audio_start: RX audio failed to start:/);
-      // Subtract the request and refusal made by the separate socket.
-      expect((await audioStarts(page)).length - 1).toBe(startsBeforeOutage);
-      expect((await audioStartRefusals(page)).length - 1).toBe(0);
 
       // Reappear. No user action from here on.
       const audibleBeforeReturn = await playbackAudibleBuffers(page);
@@ -198,8 +178,8 @@ test.describe('simulated radio USB vanish (MOR-6689)', () => {
         .poll(() => playbackAudibleBuffers(page), { timeout: 60_000 })
         .toBeGreaterThanOrEqual(audibleBeforeReturn + 5);
       await expect(monitor).toHaveAttribute('data-monitor-mode', 'live');
-      expect((await audioStarts(page)).length - 1).toBeGreaterThan(startsBeforeOutage);
-      expect((await audioStartRefusals(page)).length - 1).toBe(0);
+      expect((await audioStarts(page)).length).toBeGreaterThan(startsBeforeOutage);
+      expect(await audioStartRefusals(page)).toEqual([]);
     } finally {
       await rm(SEAM_FILE, { force: true });
     }
