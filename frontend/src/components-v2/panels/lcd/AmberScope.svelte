@@ -8,6 +8,7 @@
     toTxProps, toRitXitProps, toVfoOpsProps, toDspProps, toFilterProps,
     formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
+  import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
   import AmberFrequency from './AmberFrequency.svelte';
   import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
@@ -18,6 +19,8 @@
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { projectAgcReadback } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../../semantic/s-meter-stop-text';
   import { isFieldAvailable } from '$lib/state/field-status';
   import { levelFormatsBelowMax } from '../../../semantic/format-level';
   import { RF_FRONT_END_LEVELS } from '../../../semantic/rf-front-end-instruments';
@@ -218,8 +221,9 @@
       // IPO/AMP1) instead of hardcoding that Yaesu vocabulary for every
       // radio — most Icom profiles declare no preamp labels at all, so
       // this falls back to `formatPreLabel`'s generic OFF/P{n}, matching
-      // `toRfFrontEndProps`'s `preOptions` for the same radios.
-      label: formatPreLabel(rx?.preamp ?? 0, caps?.preLabels ?? {}),
+      // `toRfFrontEndProps`'s `preOptions` for the same radios. MOR-6247:
+      // resolved for this receiver's tuned frequency, like `preOptions`.
+      label: formatPreLabel(rx?.preamp ?? 0, preampChoicesFor(caps, rx?.freqHz).labels),
       active: true,
     }] : []),
   ]);
@@ -390,7 +394,7 @@
       <AmberIndStrip zone="global" tokens={globalTokens} />
     </div>
 
-    <div class="lcd-meter-row" style:grid-area="meter">
+    <div class="lcd-meter-row" style:grid-area="meter" title={sMeterStopTitle(sMeterStop(caps, rx))}>
       <AmberSmeter value={finiteValue(rx?.sMeter)} source="S" />
     </div>
 

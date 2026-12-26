@@ -19,17 +19,20 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from typing import cast
 
 __all__ = [
+    "PreampBandGroup",
     "control_display_band",
     "decode_control_domain",
     "decode_legacy_control",
     "encode_control_domain",
     "encode_legacy_control",
+    "preamp_band_group",
     "quantize_control_domain",
     "snap_control_domain",
     "validate_control_raw_value",
@@ -54,6 +57,39 @@ _SAFE_INTEGER_MAX = 2**53 - 1
 _Decimal = tuple[int, int]
 _Axis = tuple[_Decimal, _Decimal, _Decimal, _Decimal]
 _LookupPoint = tuple[int, str, _Decimal]
+
+
+@dataclass(frozen=True)
+class PreampBandGroup:
+    """One band group of a preamp command whose first digit is the band.
+
+    ``[min_hz, max_hz)`` is the tuning range the radio serves with this
+    group and ``group`` the digit its command carries for it;
+    ``values``/``labels`` are the steps the group accepts and their
+    display labels (``labels`` may be undeclared, as on a single-group
+    preamp).
+    """
+
+    group: int
+    min_hz: int
+    max_hz: int
+    values: tuple[int, ...]
+    labels: Mapping[str, str] | None
+
+
+def preamp_band_group(
+    groups: Sequence[PreampBandGroup], freq_hz: int
+) -> PreampBandGroup | None:
+    """The band group whose ``[min_hz, max_hz)`` range holds *freq_hz*.
+
+    The loader rejects overlapping ranges, so at most one group can hold
+    a frequency. ``None`` when none does: a profile without groups, or a
+    frequency outside every declared range.
+    """
+    for band_group in groups:
+        if band_group.min_hz <= freq_hz < band_group.max_hz:
+            return band_group
+    return None
 
 
 def _public_decimal(value: Decimal) -> str:

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { getContext, onDestroy, untrack } from 'svelte';
   import {
     TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings, type TxAuxScalarHandles, type TxAuxScalarPresentation,
@@ -28,10 +28,6 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { runtime } from '$lib/runtime';
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
-  import {
-    deriveAutoLanModInputProps,
-    setAutoLanModInputEnabled,
-  } from '$lib/runtime/adapters/mod-input-auto.svelte';
   import { faultMessage, txClaim } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
@@ -56,8 +52,6 @@
 
   const handlers = getTxHandlers();
   let p = $derived(deriveTxProps());
-  // MOR-618: opt-in auto LAN MOD-input toggle (shown in the settings modal).
-  let autoLan = $derived(deriveAutoLanModInputProps());
 
   let atuActive = $derived(p.atuActive);
   let atuTuning = $derived(p.atuTuning);
@@ -214,7 +208,7 @@
     },
   );
   const pttHold = createPttHold({
-    press: () => ptt.down(), release: () => ptt.up(), abort: () => ptt.abort(),
+    press: (at?: number) => ptt.down(at), release: (at?: number) => ptt.up(at), abort: () => ptt.abort(),
   });
   const pttButton = pttHold.attach;
 
@@ -233,6 +227,10 @@
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
   let latched = $derived(txState.fresh && txState.intent === 'latched');
+  // MOR-6189: an owed release (`releasing`) no longer marks the key
+  // disabled — the server admits the next key there, so the button never
+  // claims otherwise; the UNKEYING… label below stays as the owed-release
+  // lamp, exactly as before.
   let busy = $derived(txState.phase === 'releasing');
   // MOR-5433 round 2: the button follows the readback, not the command —
   // `TX` only once the readback says on, the keying wording while our key
@@ -326,9 +324,10 @@
     <button
       class="ptt-button"
       {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+      {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
       class:ptt-held={owned && !latched}
       class:ptt-latched={latched}
-      aria-disabled={starting || busy}
+      aria-disabled={starting}
       use:pttButton
     >
       {latched && claim === 'on-air' ? 'TX 🔒' : latched && claim === 'unconfirmed' ? 'TX… 🔒' : latched ? 'KEYING…' : starting ? 'MIC…' : keyed && claim === 'on-air' ? 'TX' : keyed ? (claim === 'unconfirmed' ? 'TX…' : 'MIC…') : busy ? 'UNKEYING…' : 'PTT'}
@@ -510,21 +509,6 @@
           {/if}
         {/if}
         </div>
-      {#if autoLan.available}
-        <!-- MOR-618: opt-in auto LAN MOD-input for web TX (default OFF) -->
-        <div class="auto-lan-section">
-          <label class="auto-lan-row">
-            <input
-              type="checkbox"
-              data-testid="auto-lan-toggle"
-              checked={autoLan.enabled}
-              onchange={(e) => setAutoLanModInputEnabled(e.currentTarget.checked)}
-            />
-            <span>{t('core.txGuard.autoLanLabel')}</span>
-          </label>
-          <p class="auto-lan-help">{t('core.txGuard.autoLanHelp')}</p>
-        </div>
-      {/if}
     </div>
     {#if openTxAudioSettings}
       <!-- Outside the capability-marked body on purpose: opening Settings is
@@ -700,32 +684,4 @@
     font-size: 11px;
   }
 
-  .auto-lan-section {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--v2-border);
-  }
-
-  .auto-lan-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--v2-text-primary, #e5e7eb);
-    cursor: pointer;
-  }
-
-  .auto-lan-row input {
-    margin: 0;
-    accent-color: var(--v2-accent-orange, #f59e0b);
-  }
-
-  .auto-lan-help {
-    margin: 0;
-    font-size: 10px;
-    line-height: 1.35;
-    color: var(--v2-text-dim, #888);
-  }
 </style>

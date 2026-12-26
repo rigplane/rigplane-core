@@ -18,6 +18,7 @@
 import type { VfoScheme } from '$lib/types/capabilities';
 import type { FieldStatusPublic, MemoryChannelTag } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
+import type { SMeterStop } from '$lib/radio/s-meter-stop';
 import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
 import { invalid, record, exactKeys, str } from './validator-primitives';
@@ -303,6 +304,8 @@ export interface MeterField {
    */
   domain?: MeterValueDomain;
   source?: MeterSourceIdentity | null;
+  /** MOR-6252: set on an S-meter that stands still for a known reason. */
+  stoppedBy?: SMeterStop;
 }
 
 export interface DisplayObservedMeterField extends MeterField {
@@ -683,10 +686,13 @@ export type RfFrontEndField<T> = TxAuxField<T>;
  * the choice sets below, both copied verbatim from `toRfFrontEndProps`.
  *
  * `preValues`/`attValues` are the capability-derived preamp-level and
- * attenuator-dB choice sets (`Capabilities.preValues`/`.attValues`,
- * verbatim) — plain lists, not field-wrapped, same reasoning as `dsp`'s
- * `agcModes`: a choice set is a structural fact about the radio MODEL, not a
- * live reading that can itself go stale. Per the X6200 lesson, these are
+ * attenuator-dB choice sets (`Capabilities.preValues`/`.attValues`) —
+ * plain lists, not field-wrapped, same reasoning as `dsp`'s `agcModes`: a
+ * choice set is a structural fact about the radio MODEL, not a live reading
+ * that can itself go stale. One exception: on a radio with preamp band
+ * groups (MOR-6247, `Capabilities.preBandGroups`) `preValues`/`preLabels`
+ * are those of the group holding the active receiver's tuned frequency, so
+ * they follow a band change. Per the X6200 lesson, these are
  * read from the `caps` ARGUMENT only — never a radio-specific fallback table
  * (the shipped panel's own `[0, 6, 12, 18]`/`[0, 1, 2]` UI-convenience
  * defaults are presentation, not a fact — the IC-7610's actual ATT ladder
@@ -711,8 +717,9 @@ export type RfFrontEndField<T> = TxAuxField<T>;
 export interface RfFrontEndViewModel {
   preamp: RfFrontEndField<number>;
   preValues: readonly number[];
-  /** `Capabilities.preLabels` verbatim, keyed by `String(level)`; absent when
-   *  the profile declares none. */
+  /** Preamp labels keyed by `String(level)` — `Capabilities.preLabels`, or
+   *  the matched band group's on a radio with preamp band groups (MOR-6247);
+   *  absent when the profile declares none. */
   preLabels?: Readonly<Record<string, string>>;
   attenuator: RfFrontEndField<number>;
   attValues: readonly number[];
@@ -767,6 +774,17 @@ export interface BandChoice {
 }
 
 /**
+ * One declared tuning range of the radio (`caps.freqRanges`), as a
+ * frequency-entry validation pair. The SAME ranges the adapter already
+ * summarizes as the `tuneMinHz`/`tuneMaxHz` envelope — here un-summarized so
+ * the entry can reject a value in a gap between ranges (MOR-6382).
+ */
+export interface TuneRange {
+  startHz: number;
+  endHz: number;
+}
+
+/**
  * Band facts (MOR-1262 decomposition slice 7A, MOR-1294): the current band,
  * the capability-derived band choice set with its per-band TX permits, and
  * the tuning envelope a frequency-entry surface validates against. Facts only
@@ -803,11 +821,17 @@ export interface BandChoice {
  * question from `bandChoices[].defaultHzTxPermit`, which is a point sample at
  * a band's default frequency, and the two must never be conflated.
  *
- * `tuneMinHz`/`tuneMaxHz` are the frequency-entry constraint: the envelope of
- * the declared `freqRanges` (range bounds, not band bounds — the gaps between
- * bands are still tunable). `null` when the radio declares no range at all;
- * never `primitives/frequency/frequency-tuning.ts::adjustFreqByDigit`'s
+ * `tuneMinHz`/`tuneMaxHz` are the tuning envelope of the declared
+ * `freqRanges` (range bounds, not band bounds). `null` when the radio
+ * declares no range at all; never `primitives/frequency/frequency-tuning.ts::adjustFreqByDigit`'s
  * fabricated `0 … 999 MHz` defaults.
+ *
+ * `tuneRanges` is the SAME declared `freqRanges` as an entry-validation
+ * allow-list, one `{ startHz, endHz }` pair per range, in capability order.
+ * A typed frequency is tunable only inside one of these pairs: a value in a
+ * gap between ranges (inside the `tuneMinHz`/`tuneMaxHz` envelope but in no
+ * pair) is rejected by the entry, and the range text names the pairs so it
+ * never claims the gap is tunable (MOR-6382).
  */
 export interface BandViewModel {
   currentBand: BandField<string>;
@@ -843,6 +867,7 @@ export interface BandViewModel {
   currentBandTx: TxPermit;
   tuneMinHz: number | null;
   tuneMaxHz: number | null;
+  tuneRanges: readonly TuneRange[];
 }
 
 /**
@@ -1306,6 +1331,8 @@ export interface ReceiverSMeterField extends ReceiverIndicatorField<number> {
   /** Same compatibility rule as `MeterField.domain`. */
   domain?: MeterValueDomain;
   source?: MeterSourceIdentity | null;
+  /** Same fact as `MeterField.stoppedBy`. */
+  stoppedBy?: SMeterStop;
 }
 export interface ReceiverIndicatorViewModel {
   receiver: ReceiverId;
@@ -1736,11 +1763,15 @@ function validateMeterSource(
   return source;
 }
 
+const S_METER_STOPS = ['agc-off'] as const satisfies readonly SMeterStop[];
+
 function validateMeterField(
   value: unknown, path: string, expectedSource: MeterSourceExpectation,
 ): MeterField {
   const v = record(value, path);
-  exactKeys(v, ['reading', 'availability', 'relevant', 'domain', 'source', 'presence'], path);
+  exactKeys(v, [
+    'reading', 'availability', 'relevant', 'domain', 'source', 'presence', 'stoppedBy',
+  ], path);
   const r = record(v.reading, `${path}.reading`);
   let reading: MeterReading;
   if (r.status === 'known') {
@@ -1758,6 +1789,8 @@ function validateMeterField(
       ['present', 'unavailable', 'absent'] as const, `${path}.presence`) } : {}),
     availability: validateAvailability(v.availability, `${path}.availability`),
     relevant: bool(v.relevant, `${path}.relevant`),
+    ...(v.stoppedBy !== undefined
+      ? { stoppedBy: oneOf(v.stoppedBy, S_METER_STOPS, `${path}.stoppedBy`) } : {}),
     ...(v.domain !== undefined
       ? { domain: validateMeterValueDomain(v.domain, `${path}.domain`, expectedSource) }
       : {}),
@@ -1886,10 +1919,14 @@ function validateReceiverSMeterField(
   value: unknown, path: string, receiver: ReceiverId,
 ): ReceiverSMeterField {
   const v = record(value, path);
-  exactKeys(v, ['reading', 'availability', 'domain', 'source'], path);
-  const strict = validateTxAuxField(
-    { reading: v.reading, availability: v.availability }, path, num,
-  );
+  exactKeys(v, ['reading', 'availability', 'domain', 'source', 'stoppedBy'], path);
+  const strict = {
+    ...validateTxAuxField(
+      { reading: v.reading, availability: v.availability }, path, num,
+    ),
+    ...(v.stoppedBy !== undefined
+      ? { stoppedBy: oneOf(v.stoppedBy, S_METER_STOPS, `${path}.stoppedBy`) } : {}),
+  };
   const domain = v.domain === undefined
     ? {} : { domain: validateMeterValueDomain(v.domain, `${path}.domain`, 'signal') };
   if (v.source === undefined) return { ...strict, ...domain };
@@ -1958,8 +1995,10 @@ function validateDualActionBlock(value: unknown, path: string): DualActionBlockV
  *  starting with `text`. */
 function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTag {
   const v = record(value, path);
-  exactKeys(v, ['channel', 'name', 'text', 'forms'], path);
-  const channel = num(v.channel, `${path}.channel`);
+  const marked = v.selectedByRigPlane !== undefined;
+  exactKeys(v, ['channel', 'name', 'text', 'forms', ...(marked ? ['selectedByRigPlane'] : [])], path);
+  if (marked && v.selectedByRigPlane !== true) invalid(`${path}.selectedByRigPlane`, 'true or absent');
+  const channel = v.channel === null ? null : num(v.channel, `${path}.channel`);
   const name = nullableString(v.name, `${path}.name`);
   const text = str(v.text, `${path}.text`);
   if (!Array.isArray(v.forms) || v.forms.length === 0) invalid(`${path}.forms`, 'a non-empty array');
@@ -1968,7 +2007,7 @@ function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTa
   if (forms[0] !== text || forms.some((form, i) => i > 0 && form.length > forms[i - 1].length)) {
     invalid(`${path}.forms`, 'the longest form first, starting with text');
   }
-  return { channel, name, text, forms };
+  return { channel, name, text, forms, ...(marked ? { selectedByRigPlane: true as const } : {}) };
 }
 
 function validateRadioWideIndicators(value: unknown, path: string): RadioWideIndicatorsViewModel {
@@ -2369,11 +2408,23 @@ function validateBandChoice(value: unknown, path: string): BandChoice {
   };
 }
 
-/** N4 again: exactly the six facts the adapter reads, no speculative keys.
+function validateTuneRange(value: unknown, path: string): TuneRange {
+  const v = record(value, path);
+  exactKeys(v, ['startHz', 'endHz'], path);
+  return { startHz: num(v.startHz, `${path}.startHz`), endHz: num(v.endHz, `${path}.endHz`) };
+}
+
+/** Same idea as `strArray`, for `BandViewModel.tuneRanges` — see its doc comment. */
+function tuneRangeArray(value: unknown, path: string): TuneRange[] {
+  if (!Array.isArray(value)) invalid(path, 'an array of tune ranges');
+  return value.map((item, i) => validateTuneRange(item, `${path}[${i}]`));
+}
+
+/** N4 again: exactly the seven facts the adapter reads, no speculative keys.
  *  See `radio-view-model-adapter.ts::deriveBand`. */
 function validateBand(value: unknown, path: string): BandViewModel {
   const v = record(value, path);
-  exactKeys(v, ['currentBand', 'receiverBands', 'bandChoices', 'currentBandTx', 'tuneMinHz', 'tuneMaxHz'], path);
+  exactKeys(v, ['currentBand', 'receiverBands', 'bandChoices', 'currentBandTx', 'tuneMinHz', 'tuneMaxHz', 'tuneRanges'], path);
   if (!Array.isArray(v.bandChoices)) invalid(`${path}.bandChoices`, 'an array');
   const bandsRecord = record(v.receiverBands, `${path}.receiverBands`);
   exactKeys(bandsRecord, ['main', 'sub'], `${path}.receiverBands`);
@@ -2396,6 +2447,7 @@ function validateBand(value: unknown, path: string): BandViewModel {
     currentBandTx,
     tuneMinHz: nullableNumber(v.tuneMinHz, `${path}.tuneMinHz`),
     tuneMaxHz: nullableNumber(v.tuneMaxHz, `${path}.tuneMaxHz`),
+    tuneRanges: tuneRangeArray(v.tuneRanges, `${path}.tuneRanges`),
   };
 }
 

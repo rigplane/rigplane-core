@@ -11,6 +11,7 @@
     toTxProps, toRitXitProps, toVfoOpsProps, toMeterProps,
     toDspProps, toFilterProps, formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
+  import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
   import AmberFrequency from './AmberFrequency.svelte';
   import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import { activeTuneReceiver } from '../../wiring/dual-receiver-strips';
@@ -24,6 +25,8 @@
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { projectAgcReadback } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../../semantic/s-meter-stop-text';
   import { isFieldAvailable } from '$lib/state/field-status';
   import { levelFormatsBelowMax } from '../../../semantic/format-level';
   import { RF_FRONT_END_LEVELS } from '../../../semantic/rf-front-end-instruments';
@@ -289,8 +292,9 @@
         // IPO/AMP1) instead of hardcoding that Yaesu vocabulary for every
         // radio — most Icom profiles declare no preamp labels at all, so
         // this falls back to `formatPreLabel`'s generic OFF/P{n}, matching
-        // `toRfFrontEndProps`'s `preOptions` for the same radios.
-        label: formatPreLabel(rxState?.preamp ?? 0, caps?.preLabels ?? {}),
+        // `toRfFrontEndProps`'s `preOptions` for the same radios. MOR-6247:
+        // resolved for this receiver's tuned frequency, like `preOptions`.
+        label: formatPreLabel(rxState?.preamp ?? 0, preampChoicesFor(caps, rxState?.freqHz).labels),
         active: true,
       }] : []),
       ...(hasCap('digisel') && rxAvailable(rxKey, 'digisel') ? [{
@@ -525,10 +529,12 @@
       </div>
 
       <!-- Meter A (main receiver) -->
-      <div class="lcd-meter-row">
+      <div class="lcd-meter-row" title={mainMeterSource === 'S'
+        ? sMeterStopTitle(sMeterStop(caps, vfoAActive ? rx : radioState?.main)) : undefined}>
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <button class="lcd-meter-src-btn" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <!-- The row's AGC-off note belongs to the meter, not to this key. -->
+          <button class="lcd-meter-src-btn" title="" onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 
@@ -570,7 +576,7 @@
         </div>
 
         <!-- Meter B (sub receiver — full-size, same as A) -->
-        <div class="lcd-meter-row">
+        <div class="lcd-meter-row" title={sMeterStopTitle(sMeterStop(caps, radioState?.sub))}>
           {#if !managedTxActive}
             <AmberSmeter value={subSValue} source="S" />
           {/if}

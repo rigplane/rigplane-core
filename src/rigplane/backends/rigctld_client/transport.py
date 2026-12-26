@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from ...exceptions import TimeoutError as RadioTimeoutError
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,236 @@ _ERROR_HINTS = {
     -6: "protocol error",
     -8: "communication bus error",
 }
+
+#: Choice lines a ``?`` query may answer before its status line. rigctld
+#: names its modes on one line; a peer that keeps sending lines and no
+#: status has stopped speaking the protocol.
+_CHOICE_LINES_MAX = 64
+
+#: Hard cap on the block lines of one ``+\dump_state`` reply. The
+#: recorded real-daemon blocks (``tests/fixtures/rigctld_dump_state_*``)
+#: run 41-81 lines; a peer past four times that has stopped speaking the
+#: protocol and the connection goes, as for an overlong choice reply.
+_DUMP_STATE_LINES_MAX = 256
+
+#: Line 1 of a ``+\dump_state`` block is the integer protocol version the
+#: daemon reports. Every recorded reply (Hamlib 4.6/4.7) and the live
+#: 4.7.2 daemon say ``"1"``; older replies say ``"0"`` and carry the same
+#: fields up to the six mask lines. Any integer version parses.
+_INTEGER_LINE = re.compile(r"[0-9]+")
+
+#: Scalar lines between the filter section end and the preamp line
+#: (max_rit, max_xit, max_ifshift, announces) in every recorded reply.
+_DUMP_STATE_SCALARS_AFTER_FILTERS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class DumpStateBlock:
+    """A complete ``+\\dump_state`` block and its preamp position.
+
+    The framing (the ``dump_state:`` echo and the closing ``RPRT``) is
+    stripped: ``lines`` is the same block as before, and the preamp list
+    is the fixed-tail line before the attenuator list: four scalar
+    lines after the filter section end, then preamp, then attenuator
+    (the recorded replies in ``tests/fixtures/rigctld_dump_state_*`` pin
+    every shape). The attenuator line is ``lines[preamp_index + 1]`` by
+    construction (MOR-3879). ``preamp_index`` is ``-1`` when the block's sections
+    never close: not a list.
+    """
+
+    lines: tuple[str, ...]
+    preamp_index: int
+
+
+def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | None:
+    """Return the preamp dB values of a capability block, in daemon order.
+
+    MOR-6232. RigPlane preamp level ``i`` selects ``values[i - 1]``;
+    level 0 is off. A bare ``0`` line and a blank line are both an empty
+    list: Hamlib prints an empty dB list as nothing before the newline
+    (``rigctl_parse.c``), so a radio with no such step has a blank preamp
+    line. Any non-integer token is not a list.
+    """
+
+    if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
+        return None
+    return _parse_dump_state_db_list(block.lines[block.preamp_index])
+
+
+def parse_dump_state_attenuator_values(block: DumpStateBlock) -> tuple[int, ...] | None:
+    """Return the attenuator dB values of a capability block, in daemon order.
+
+    MOR-3879. The list behind the preamp list, with the same reading rules.
+    """
+
+    if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
+        return None
+    return _parse_dump_state_db_list(block.lines[block.preamp_index + 1])
+
+
+def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
+    """Parse one ``\\dump_state`` preamp or attenuator line into dB values.
+
+    A blank line is an empty list, not a malformed block: Hamlib prints
+    an empty dB list as nothing before the newline.
+    """
+    tokens = line.split()
+    if not tokens:
+        return ()
+    values: list[int] = []
+    for token in tokens:
+        try:
+            value = int(token)
+        except ValueError:
+            return None
+        if value != 0:
+            values.append(value)
+    return tuple(values)
+
+
+#: Bit positions of the six controls MOR-181 gates, from Hamlib's
+#: ``include/hamlib/rig.h`` (4.7.2 tarball): ``RIG_LEVEL_PREAMP`` is bit 0
+#: (line 1070), ``RIG_LEVEL_ATT`` bit 1 (line 1071), ``RIG_LEVEL_AF``
+#: bit 3 (line 1073), ``RIG_LEVEL_RF`` bit 4 (line 1074);
+#: ``RIG_FUNC_NB`` bit 1 (line 1269), ``RIG_FUNC_NR`` bit 9
+#: (line 1277). ``CONSTANT_64BIT_FLAG(B)`` is ``(1ull << (B))``
+#: (line 154). ``RIG_FUNC_MUTE`` bit 17 (line 1285) is the cross-check:
+#: the FLEX-6500 masks carry MUTE only.
+_RIG_LEVEL_PREAMP = 1 << 0
+_RIG_LEVEL_ATT = 1 << 1
+_RIG_LEVEL_AF = 1 << 3
+_RIG_LEVEL_RF = 1 << 4
+_RIG_FUNC_NB = 1 << 1
+_RIG_FUNC_NR = 1 << 9
+
+#: MOR-6177: ``RIG_LEVEL_*`` bit positions from the same header (RFPOWER 12,
+#: SWR 28, STRENGTH 30, RFPOWER_METER 32).
+_RIG_LEVEL_RFPOWER = 1 << 12
+_RIG_LEVEL_SWR = 1 << 28
+_RIG_LEVEL_STRENGTH = 1 << 30
+_RIG_LEVEL_RFPOWER_METER = 1 << 32
+
+
+def _dump_state_masks(block: DumpStateBlock) -> tuple[int, int, int, int] | None:
+    """Validate the six mask lines and return the function and level masks."""
+    if block.preamp_index < 0:
+        return None
+    first = block.preamp_index + 2
+    if first + 6 > len(block.lines):
+        return None
+    try:
+        get_func, set_func, get_level, set_level, _get_parm, _set_parm = (
+            int(line.strip(), 16) for line in block.lines[first : first + 6]
+        )
+    except ValueError:
+        return None
+    return get_func, set_func, get_level, set_level
+
+
+@dataclass(frozen=True, slots=True)
+class RigctldControlSupport:
+    """Which of the six gated controls a daemon lists for both directions.
+
+    MOR-181. Parsed from the six mask lines of a ``+\\dump_state`` block
+    (``has_get_func``, ``has_set_func``, ``has_get_level``,
+    ``has_set_level``, ``has_get_parm``, ``has_set_parm``, in that order
+    right after the attenuator line -- the order
+    ``tests/rigctl_parse.c`` prints them in, lines 4786-4791). A control
+    counts as supported when the daemon lists both reading and setting
+    it; the parm masks are parsed so a misshapen tail is not mistaken
+    for a statement, but no control is gated on them.
+    """
+
+    preamp: bool
+    attenuator: bool
+    rf_gain: bool
+    af_level: bool
+    nb: bool
+    nr: bool
+
+
+def parse_dump_state_control_support(
+    block: DumpStateBlock,
+) -> RigctldControlSupport | None:
+    """Return which gated controls the block's mask lines list, or ``None``.
+
+    MOR-181. ``None`` when the block carries no masks to read (not yet
+    read, sections never closed, a short block, an unparsable mask):
+    missing information must not remove controls, so callers keep
+    declaring the six tags as today.
+    """
+
+    masks = _dump_state_masks(block)
+    if masks is None:
+        return None
+    get_func, set_func, get_level, set_level = masks
+    return RigctldControlSupport(
+        preamp=bool(get_level & _RIG_LEVEL_PREAMP and set_level & _RIG_LEVEL_PREAMP),
+        attenuator=bool(get_level & _RIG_LEVEL_ATT and set_level & _RIG_LEVEL_ATT),
+        rf_gain=bool(get_level & _RIG_LEVEL_RF and set_level & _RIG_LEVEL_RF),
+        af_level=bool(get_level & _RIG_LEVEL_AF and set_level & _RIG_LEVEL_AF),
+        nb=bool(get_func & _RIG_FUNC_NB and set_func & _RIG_FUNC_NB),
+        nr=bool(get_func & _RIG_FUNC_NR and set_func & _RIG_FUNC_NR),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RigctldLevelSupport:
+    """Meter/power levels a daemon lists, get and set apart (MOR-6177).
+
+    Same six mask lines as control support; meters are get-only, RFPOWER
+    is gated per direction so a read-only daemon offers no control.
+    """
+
+    strength: bool
+    power_meter: bool
+    swr: bool
+    rfpower_get: bool
+    rfpower_set: bool
+
+
+def parse_dump_state_level_support(
+    block: DumpStateBlock,
+) -> RigctldLevelSupport | None:
+    """Meter/power levels the block's mask lines list, or ``None``.
+
+    MOR-6177: no masks to read is no statement, as in control support.
+    """
+
+    masks = _dump_state_masks(block)
+    if masks is None:
+        return None
+    _, _, get_level, set_level = masks
+    return RigctldLevelSupport(
+        strength=bool(get_level & _RIG_LEVEL_STRENGTH),
+        power_meter=bool(get_level & _RIG_LEVEL_RFPOWER_METER),
+        swr=bool(get_level & _RIG_LEVEL_SWR),
+        rfpower_get=bool(get_level & _RIG_LEVEL_RFPOWER),
+        rfpower_set=bool(set_level & _RIG_LEVEL_RFPOWER),
+    )
+
+
+def _dump_state_preamp_index(lines: list[str]) -> int | None:
+    """Index of the preamp line in a complete ``+\\dump_state`` block.
+
+    Skips the two range sections (each closed by a seven-field zero
+    line) and the tuning-step and filter sections (each closed by
+    ``"0 0"``), then steps over the four scalar lines. ``None`` when the
+    sections never close: the block carries no preamp line.
+    """
+    index = 3  # protocol version, rig model, ITU region
+    for end in (
+        "0 0 0 0 0 0 0",
+        "0 0 0 0 0 0 0",
+        "0 0",
+        "0 0",
+    ):
+        while index < len(lines) and lines[index].strip() != end:
+            index += 1
+        if index >= len(lines):
+            return None
+        index += 1
+    return index + _DUMP_STATE_SCALARS_AFTER_FILTERS
 
 
 class RigctldCommandError(CommandError):
@@ -291,6 +523,125 @@ class RigctldTransport:
                 lines.append(line)
         return lines
 
+    async def query_choices(self, command: str) -> list[str]:
+        """Send a ``?`` query and return the choice lines the daemon names.
+
+        Hamlib answers such a query the way it answers the set command the
+        query belongs to: zero or more choice lines closed by the
+        ``RPRT`` status that ends every set-command reply. ``M ?`` on
+        rigctld 4.7.2 answers ``AM CW USB LSB RTTY FM WFM CWR RTTYR`` and
+        then ``RPRT 0``.
+
+        A status where the choices would be is a refusal (raised like any
+        failed command) or, for ``RPRT 0``, a daemon that names nothing: an
+        empty list. The closing status is read here with the ordinary read
+        budget and never left for the next command's stale drain: it can
+        arrive in a segment of its own, and a late leftover line would be
+        read as that command's answer.
+
+        A reply that cannot be read to its complete status line costs the
+        connection.
+        """
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
+            await self._write_line(command, reader, writer)
+            lines: list[str] = []
+            for _ in range(_CHOICE_LINES_MAX):
+                try:
+                    line = await self._read_line(
+                        command, reader, writer, require_trailing_newline=True
+                    )
+                except (CommandError, ValueError) as exc:
+                    # Unreadable or overlong: the rest of the reply is unknown.
+                    await self._close_connection(reader, writer)
+                    raise CommandError(
+                        f"External rigctld returned an unreadable reply to {command!r}."
+                    ) from exc
+                if line.startswith("RPRT "):
+                    code = _parse_rprt(line, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                    return lines
+                lines.append(line)
+            # No status behind a whole page of lines: the reply has no end
+            # the next command could be synced to, so the connection goes.
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned more than {_CHOICE_LINES_MAX} lines "
+                f"for query {command!r} without a status line."
+            )
+
+    async def query_dump_state(self) -> DumpStateBlock:
+        """Send ``+\\dump_state`` and read the whole capability block.
+
+        Extended response mode: the daemon echoes ``dump_state:``,
+        then the same block as before, closed by ``RPRT x``. Plain
+        commands that follow work as usual, so the connection sits
+        exactly at the next command afterwards, as after any other
+        read.
+
+        A peer that does not speak the extended form ends the read at
+        once: its first line is not the echo (a lone ``0``, a refusal),
+        so nothing is waited for -- a refusal raises as usual,
+        anything else raises :class:`CommandError` -- and the
+        connection is kept. Inside the block the normal failure
+        handling applies: a truncated reply retires the connection, as
+        any other read does. Any integer version parses -- older
+        daemons report ``0`` with the same fields. Callers apply the
+        usual read tolerance (a daemon that cannot answer must not
+        break connecting or control).
+        """
+        command = r"+\dump_state"
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
+            await self._write_line(command, reader, writer)
+            first = await self._read_line(
+                command, reader, writer, require_trailing_newline=True
+            )
+            if first != "dump_state:":
+                # No block behind the reply: a refusal raises as usual,
+                # anything else is a peer that does not speak the
+                # extended form. Either way the connection stays synced.
+                if first.startswith("RPRT "):
+                    code = _parse_rprt(first, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                raise CommandError(
+                    f"External rigctld returned no capability block for {command!r}."
+                )
+            lines: list[str] = []
+            for _ in range(_DUMP_STATE_LINES_MAX):
+                line = await self._read_line(
+                    command, reader, writer, require_trailing_newline=True
+                )
+                if line.startswith("RPRT "):
+                    code = _parse_rprt(line, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                    if not lines:
+                        raise CommandError(
+                            f"External rigctld returned no capability block "
+                            f"for {command!r}."
+                        )
+                    if not _INTEGER_LINE.fullmatch(lines[0].strip()):
+                        raise CommandError(
+                            f"External rigctld returned malformed dump_state "
+                            f"version line {lines[0]!r}."
+                        )
+                    preamp_index = _dump_state_preamp_index(lines)
+                    return DumpStateBlock(
+                        lines=tuple(lines),
+                        preamp_index=preamp_index if preamp_index is not None else -1,
+                    )
+                lines.append(line)
+            # No status behind a whole page of lines: the reply has no end
+            # the next command could be synced to, so the connection goes.
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned more than {_DUMP_STATE_LINES_MAX} "
+                f"lines for query {command!r} without a status line."
+            )
+
     async def query_decoded(
         self,
         command: str,
@@ -467,6 +818,7 @@ class RigctldTransport:
         *,
         require_trailing_newline: bool = False,
     ) -> str:
+        """Read one reply line, retiring the connection on failure."""
         if reader is None:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:

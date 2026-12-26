@@ -237,14 +237,18 @@ class SerialCivTransport:
         self.ping_seq = (self.ping_seq + 1) & 0xFFFF
         packet = _wrap_civ_frame(bytes(frame), seq=self.ping_seq)
         if isinstance(frame, SerialResponse):
-            return SerialResponse(packet, frame.record_response)
+            return SerialResponse(packet, frame.record_response, frame.record_refusal)
         if health is not None:
 
             def record_response() -> None:
                 if self.connected and health.generation == health_generation:
                     health.record_response()
 
-            return SerialResponse(packet, record_response)
+            def record_refusal(now: float, answer_window: float) -> None:
+                if self.connected and health.generation == health_generation:
+                    health.record_refusal(now, answer_window)
+
+            return SerialResponse(packet, record_response, record_refusal)
         return packet
 
     async def disconnect(self) -> None:

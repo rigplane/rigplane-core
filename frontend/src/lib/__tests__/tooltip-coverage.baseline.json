@@ -409,24 +409,6 @@
       "reason": "Filter control without tooltip"
     }
   },
-  "../../components-v2/panels/MemoryPanel.svelte": {
-    "button No": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "button Store": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "button Yes": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "input (no identity)": {
-      "count": 3,
-      "reason": "Memory panel control without tooltip"
-    }
-  },
   "../../components-v2/panels/ModInputTxWarning.svelte": {
     "button data-testid=\"mod-input-set-lan\"": {
       "count": 1,
@@ -573,10 +555,6 @@
     "button {latched && claim === 'on-air' ? 'TX 🔒' : latched && claim === 'unconfirmed' ? ": {
       "count": 1,
       "reason": "TX control without tooltip"
-    },
-    "input data-testid=\"auto-lan-toggle\"": {
-      "count": 1,
-      "reason": "TX control without tooltip"
     }
   },
   "../../components-v2/panels/VoxPanel.svelte": {
@@ -671,12 +649,6 @@
     "span aria-label={frequencyEntryButton ? `Set frequency — ${receiverLabel}` : undefined}": {
       "count": 1,
       "reason": "Frequency entry readout without tooltip"
-    }
-  },
-  "../../components-v2/wiring/SemanticRadioSurfaces.svelte": {
-    "button data-testid=\"memory-open\"": {
-      "count": 1,
-      "reason": "Memory browser opener without tooltip"
     }
   },
   "../../components/shared/Toast.svelte": {
@@ -878,7 +850,7 @@
       "count": 1,
       "reason": "CW keyer control with disabled-reason-only title"
     },
-    "input value={breakInDelayView.displayed ?? (hasBreakInDelayFeedback ? undefined : min)}": {
+    "input value={delaySliderValue(breakInDelayView.displayed) ?? (hasBreakInDelayFeedback ? undefined : min)}": {
       "count": 1,
       "reason": "CW keyer control with disabled-reason-only title"
     }

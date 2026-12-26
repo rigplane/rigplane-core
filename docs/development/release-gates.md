@@ -31,7 +31,7 @@ Every pull request to `main`, before it merges. `AGENTS.md`, section "Delivery b
 
 | Workflow | Trigger | Runner labels | What it runs | Status |
 |---|---|---|---|---|
-| `quick.yml` (jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests`, `quick`) | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review) and `merge_group`; documentation paths ignored on `pull_request` | `quick-frontend` and the `quick-frontend-e2e` legs `journey-1`–`journey-7`: `[self-hosted, Linux, build]` (arch-neutral: any ARM64 or X64 build runner may serve them, owner direction 2026-11-20); the `visual` leg: `[self-hosted, Linux, ARM64, queue-arm64]` on every event (its pixel baselines are arm64 Linux renders; on the build pool arch-neutral jobs took every ARM64 slot and starved it, 2026-11-25); `quick-python` and the `quick-python-tests` matrix (six plain shards and two release-interpreter legs): `[self-hosted, Linux, build]` (arch-neutral, same direction), all in parallel; on `merge_group` the same workers request the reserved queue lane instead — `[self-hosted, Linux, queue]` (queue runners carry no `build` label, so a merge group does not wait behind pull-request runs, MOR-4097) (not the 2 GiB gate pool: MOR-4214); `quick` (aggregator): `[self-hosted, linux, light]`; `classify`: `[self-hosted, linux, light]` | Path-selected. `quick-python`: Ruff, import-linter, three `validate --dry-run` golden gates and the workflow-control tests. `quick-python-tests` (core route only): `pytest tests/` balanced by recorded duration across six shards by `.github/scripts/pytest_shard.py` on Python 3.11 (MOR-5314), plus shard 1 of the same partition on Python 3.12 and 3.13 (`1-py3.12` and `1-py3.13`, matching `publish.yml` validate). `quick-frontend`: frontend lint, i18n check, type-check, Vitest, build. `quick-frontend-e2e` (frontend route): the Playwright tiers — i18n visual smoke, fixture-harness capture, placeholder-guard, chrome-top inset and FTX-1 RIT e2e (`visual`), operator journey sharded 7 ways by `playwright --shard=i/n` (tests per shard weighted by `QUICK_JOURNEY_SHARD_WEIGHTS` to balance duration), each leg shifting all journey server ports by `(shard - 1) * 400` so legs sharing a CI host cannot collide (`journey-1`–`journey-7`, MOR-4685). `quick` runs no checks: it fails unless every selected half and tier succeeded and every unselected one was skipped | Required (`quick`) |
+| `quick.yml` (jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests`, `quick`) | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review) and `merge_group`; documentation paths ignored on `pull_request` | `quick-frontend` and the `quick-frontend-e2e` legs `ui-i18n`, `ui-guards` and `journey-1`–`journey-7`: `[self-hosted, Linux, build]` (arch-neutral: any ARM64 or X64 build runner may serve them, owner direction 2026-11-20); the `visual` leg: `[self-hosted, Linux, ARM64, queue-arm64]` on every event (its pixel baselines are arm64 Linux renders; on the build pool arch-neutral jobs took every ARM64 slot and starved it, 2026-11-25); `quick-python` and the `quick-python-tests` matrix (six plain shards and two release-interpreter legs): `[self-hosted, Linux, build]` (arch-neutral, same direction), all in parallel; on `merge_group` the same workers request the reserved queue lane instead — `[self-hosted, Linux, queue]` (queue runners carry no `build` label, so a merge group does not wait behind pull-request runs, MOR-4097) (not the 2 GiB gate pool: MOR-4214); `quick` (aggregator): `[self-hosted, linux, light]`; `classify`: `[self-hosted, linux, light]` | Path-selected. `quick-python`: Ruff, import-linter, three `validate --dry-run` golden gates and the workflow-control tests. `quick-python-tests` (core route only): `pytest tests/` balanced by recorded duration across six shards by `.github/scripts/pytest_shard.py` on Python 3.11 (MOR-5314), plus shard 1 of the same partition on Python 3.12 and 3.13 (`1-py3.12` and `1-py3.13`, matching `publish.yml` validate). `quick-frontend`: frontend lint, i18n check, type-check, Vitest, build. `quick-frontend-e2e` (frontend route): the Playwright tiers — pixel-only i18n visual smoke (`visual`), the rest of the i18n suite (`ui-i18n`), fixture-harness capture, placeholder-guard and chrome-top inset (`ui-guards`), FTX-1 RIT e2e (`journey-1`), operator journey sharded 7 ways by `playwright --shard=i/n` (tests per shard weighted by `QUICK_JOURNEY_SHARD_WEIGHTS` to balance duration), each leg shifting all journey server ports by `(shard - 1) * 400` so legs sharing a CI host cannot collide (`journey-1`–`journey-7`, MOR-4685). `quick` runs no checks: it fails unless every selected half and tier succeeded and every unselected one was skipped | Required (`quick`) |
 | `docs-only-quick.yml` | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review); skips fork heads, whose read-only token cannot publish the status | `[self-hosted, linux, light]` | No tests. Publishes the `quick` status as success when every changed file passes `.github/scripts/docs-only-paths.js: allDocumentationFiles` | Required (`quick`), for documentation-only heads |
 | `agent-review-gate.yml` | `pull_request` (opened, reopened, synchronize, ready_for_review, labeled, unlabeled), `pull_request_review` (submitted, dismissed), `issue_comment` (created, edited, deleted) and `workflow_dispatch` (input `pr_number`, to re-evaluate after a review thread is resolved) | `[self-hosted, linux, light]` | Publishes `Agent Review Gate`: green when a trusted exact-head `Agent Review: PASS` directive (posted after the local Codex CLI review of that head) exists and no active BLOCKED directive does; the GitHub Codex bot review and its open threads are advisory text only | Required (`Agent Review Gate`) |
 | `agent-review-gate-v2.yml`, `quick-v2.yml` | `issue_comment` and `workflow_run` of `Tests (quick)` respectively (`pull_request_target` removed 2026-12-07: GitHub blocks the event by default in public repositories without an applicable Actions event policy) | `[self-hosted, linux, light]` | Publish the observation-only contexts `Agent Review Gate v2 observe` and `quick-v2-observe` | Informational; [base-controlled-required-gates.md](../internals/base-controlled-required-gates.md) says they must never be configured as required checks |
@@ -45,69 +45,6 @@ Every pull request to `main`, before it merges. `AGENTS.md`, section "Delivery b
 While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests` and `quick` (`quick.yml`) and `visual` (`visual.yml`) are skipped by their `if:` conditions (`github.event.pull_request.draft == false`). They start when the pull request is marked ready for review.
 
 `quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests. `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) run in the sharded `pytest tests/` steps of `quick` (`quick-python-tests`). The duration-balanced partition uses `tests/fixtures/pytest_durations.json` and falls back to crc32 if the timing data is missing or invalid. Both algorithms assign each selected test to exactly one of the six shards (MOR-5314). The Python 3.12 and 3.13 legs each run shard 1 (MOR-5174).
-
-For one week after rollout (MOR-5324), the `classify` job records which Python
-test files a mapped mode would select on `pull_request` runs. A separate
-`shadow-mapped-upload` job publishes the `shadow-mapped-tests` artifact.
-The existing workflow outputs still select the tests that actually run.
-
-Build `expected-runs.json` from the Actions list of `quick.yml` pull-request
-runs in the observation window, including cancelled runs and runs with no
-artifacts. Map each run ID to its attempts, in order starting at 1. Each attempt
-has a `conclusion` and a `shards` object mapping matrix labels to pytest exit
-codes (0 for success, the process exit code from a failed **Run tests** step,
-or `null` when the code is unknown). Use the jobs from each attempt and compare
-their timestamps to omit reused jobs from retries. Include a record for every
-attempt, even if its jobs or conclusion are unavailable. For example,
-`{"100":[{"conclusion":"failure","shards":{"1":0,"5":1}},{"conclusion":"success","shards":{"5":0}}]}`
-shows a partial initial record and a retry of shard 5. An empty `shards` object
-is unknown evidence, including for a retry with no recorded shard jobs; do not
-infer completeness from a successful workflow conclusion alone.
-
-To estimate runner minutes, also record `timing` on each attempt, keyed by each
-recorded shard: `{"job_seconds":40,"test_seconds":20}`. Derive job seconds
-from that job's Actions `started_at`/`completed_at`, and test seconds from the
-same attempt's **Run tests** step timestamps. Preserve the full JUnit XML with
-per-test `time` values and the list of all expected PR quick runs, including
-missing data. A missing, invalid, or incomplete timing makes that run's estimate
-unknown; never fill it with zero.
-
-Collect the shadow JSON under each run ID and download each shard artifact by
-its ID from the corresponding job's upload log, before the one-day retention
-expires. Both attempts can publish the same artifact name. Extract each under
-`<run-id>/attempt-<number>/shard-pytest-output-<matrix-label>/`.
-Run `python3 .github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
-of the week. Observed failures count across attempts, so a green retry keeps
-the initial failure. Coverage is unknown if the shadow is missing, an attempt
-was aborted, or expected shard evidence is incomplete. The reported misses are
-a lower bound and the selected file share uses only runs with complete evidence.
-
-In [quick run 47193983508, attempt 1][mor-5324-cost], the Actions timestamps
-showed 1 second for the mapping step and 14 seconds of runner time for the
-upload job, including setup and teardown. At that rate, 584 PR quick runs
-(the count for Nov 27 through Dec 3, 2026 UTC) would cost about 146 additional
-light runner-minutes per week if each run executes both once. Applying the same
-cost to all 632 attempts in that window would give about 158 runner-minutes.
-Both projections assume the same traffic and runner timings, exclude queue
-wait, and treat retries that reuse those jobs as free in the first projection.
-The selected file share measures file count. Runtime savings require timing data.
-The comparator estimates gross shard runner minutes by retaining each job's
-measured non-test time and scaling its measured test-step time by the fraction
-of JUnit testcase time belonging to selected files, separately for each shard
-and attempt. This assumes selected tests consume wall time in the same
-proportion as their summed testcase times; xdist scheduling and per-shard
-imbalance can change the actual result. It assumes all original shard jobs and
-their fixed setup still run, excludes the shadow overhead above and all other
-jobs, and is not a prediction of elapsed CI time. Sum the estimate over a full
-week of eligible PR pushes; report the number with complete timing and unknown
-runs alongside it. Subtract separately measured shadow overhead only when the
-same population and retry accounting are used. Missing data prevents a claim
-of total weekly savings.
-
-Remove the shadow step, upload job, and temporary CI test invocation after
-the observation window.
-
-[mor-5324-cost]: https://github.com/rigplane/rigplane-core/actions/runs/47193983508/attempts/1
 
 ## Merge queue
 
@@ -161,7 +98,7 @@ The release exists before this workflow starts, so a red `validate` or `build` s
 
 ### Radio-smoke receipts
 
-Both receipts are JSON objects written before the release is published and uploaded as release assets — `radio-smoke-rx.json` by the RX-only smoke procedure and `radio-smoke-tx.json` by the live TX smoke (Pro `qa/bench/dogfood/tx_smoke.py`, which keys an IC-705 into a dummy load). The format below is the contract between those producers and `scripts/release/check_radio_smoke.py`; the checker exits non-zero with one line per violation when any rule breaks.
+Both receipts are JSON objects written before the release is published and uploaded as release assets — `radio-smoke-rx.json` by the RX-only smoke procedure and `radio-smoke-tx.json` by the live TX smoke (Pro `qa/bench/dogfood/tx_smoke.py`, which keys the owner-approved radio checked against `~/bench/no-key.toml` on the bench host — today `--profile ftx1`; the tool default is `ic705`, so pass `--profile` explicitly). The format below is the contract between those producers and `scripts/release/check_radio_smoke.py`; the checker exits non-zero with one line per violation when any rule breaks. A TX PASS proves only what the fragment carries: all five `sequences` PASS, `stuck_tx` and `release_debt` false, `ended_rx` true; it says nothing about load, antenna, band or audio.
 
 | Field | Fragment | Type | Rule |
 |---|---|---|---|

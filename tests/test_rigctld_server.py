@@ -116,6 +116,11 @@ async def _read_all(reader: asyncio.StreamReader, *, timeout: float = 1.0) -> by
         return b""
 
 
+async def _read_eof(reader: asyncio.StreamReader) -> None:
+    """The server closed the connection; a socket left open fails the row."""
+    assert await asyncio.wait_for(reader.read(4096), timeout=5.0) == b""
+
+
 class _ContractPrewarmRadio:
     def __init__(self, mode: str, data_mode: bool = False) -> None:
         self.mode = mode
@@ -1951,6 +1956,12 @@ async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connectio
 
 
 class TestQuit:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_quit_closes_connection(
         self, server: RigctldServer, proto: MagicMock
     ) -> None:
@@ -1960,8 +1971,7 @@ class TestQuit:
         w.write(b"q\n")
         await w.drain()
 
-        data = await _read_all(r)
-        assert data == b""  # server closed the connection
+        await _read_eof(r)  # server closed the connection
         await _close(w)
 
     async def test_quit_decrements_client_count(
@@ -1970,13 +1980,12 @@ class TestQuit:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
+        await await_until(lambda: server._client_count == 1)
         w.write(b"q\n")
         await w.drain()
-        await _read_all(r)
+        await _read_eof(r)
 
-        # Give event loop a beat to run the done callback.
-        await asyncio.sleep(0.05)
-        assert server._client_count == 0
+        await await_until(lambda: server._client_count == 0)
         await _close(w)
 
 
@@ -2179,6 +2188,12 @@ class TestIdleTimeout:
 
 
 class TestMaxClients:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_max_clients_enforced(
         self, server: RigctldServer, cfg: RigctldConfig
     ) -> None:
@@ -2189,13 +2204,11 @@ class TestMaxClients:
             r, w = await _connect(server)
             connections.append((r, w))
 
-        # Give event loop a beat so all connections are registered.
-        await asyncio.sleep(0.05)
+        await await_until(lambda: server._client_count == cfg.max_clients)
 
         # One extra — should be rejected.
         r_extra, w_extra = await _connect(server)
-        data = await _read_all(r_extra)
-        assert data == b""  # immediate EOF
+        await _read_eof(r_extra)  # rejected: closed by the server
 
         for r, w in connections:
             await _close(w)
@@ -2207,15 +2220,13 @@ class TestMaxClients:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
-        await asyncio.sleep(0.05)
-        assert server._client_count == 1
+        await await_until(lambda: server._client_count == 1)
 
         w.write(b"q\n")
         await w.drain()
-        await _read_all(r)
-        await asyncio.sleep(0.05)
+        await _read_eof(r)
 
-        assert server._client_count == 0
+        await await_until(lambda: server._client_count == 0)
         await _close(w)
 
 
@@ -2280,6 +2291,12 @@ class TestConcurrentClients:
 
 
 class TestGracefulShutdown:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_stop_closes_active_clients(
         self,
         mock_radio: MagicMock,
@@ -2291,13 +2308,14 @@ class TestGracefulShutdown:
         await srv.start()
 
         r, w = await _connect(srv)
-        await asyncio.sleep(0.05)  # ensure task is running
+        # A reply proves the client's handler is running, not only registered.
+        w.write(b"f\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.read(4096), timeout=5.0)
 
         await srv.stop()
 
-        # Client should receive EOF after server stops.
-        data = await _read_all(r)
-        assert data == b""
+        await _read_eof(r)  # the stop closed the connection
         await _close(w)
 
     async def test_stop_cancels_all_tasks(
@@ -2311,12 +2329,10 @@ class TestGracefulShutdown:
         await srv.start()
 
         readers_writers = [await _connect(srv) for _ in range(2)]
-        await asyncio.sleep(0.05)
+        await await_until(lambda: srv._client_count == 2)
 
-        assert srv._client_count == 2
         await srv.stop()
-        # Allow done callbacks to fire after task cancellation
-        await asyncio.sleep(0.05)
+        # No wait: stop() returns only after each task's done callback has run.
         assert srv._client_count == 0
 
         for r, w in readers_writers:

@@ -27,6 +27,10 @@ _ClaimKey: TypeAlias = tuple[EffectToken, _Operation]
 _Slot: TypeAlias = str | AbortOperation
 _Clock: TypeAlias = Callable[[], float]
 _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
+#: Settlement errors of an attempt that may never have left for the radio.
+ATTEMPT_EXPIRED_ERROR = "attempt deadline expired"
+STALE_BEFORE_DISPATCH_ERROR = "stale before dispatch"
+
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
@@ -57,6 +61,32 @@ class ManagedTxActuator(Protocol):
         *,
         is_current: Callable[[], bool],
     ) -> ActuationResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseLinkTiming:
+    """How a backend's lost link is retried while a release is owed."""
+
+    retry_s: float  # pause between tries
+    attempt_s: float  # one try is cut off after this
+
+
+@runtime_checkable
+class ReleaseLinkReopenable(Protocol):
+    """Optional actuator surface: bring a lost link back for an owed release.
+
+    MOR-6465: only the managed-TX shutdown calls it, never the backend. A try
+    joins the backend's own reconnect, leaves an operator's disconnect alone,
+    may be cancelled, and hands a returned link to ``transport_ready``.
+    """
+
+    @property
+    def release_link_timing(self) -> ReleaseLinkTiming: ...
+
+    @property
+    def release_link_up(self) -> bool: ...
+
+    async def reopen_release_link(self) -> None: ...
 
 
 @runtime_checkable
@@ -318,7 +348,7 @@ class ManagedTxEffectLane:
     async def _actuate(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not self._is_current(claim):
-                return _Outcome(ActuationResult.REJECTED, "stale before dispatch")
+                return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
             cancellation = AttemptCancellation()
             context_token = attempt_cancellation.set(cancellation)
@@ -352,7 +382,7 @@ class ManagedTxEffectLane:
                     type(self._actuator).__name__,
                     self._clock() - dispatched_at,
                 )
-            return _Outcome(ActuationResult.UNCERTAIN, "attempt deadline expired", True)
+            return _Outcome(ActuationResult.UNCERTAIN, ATTEMPT_EXPIRED_ERROR, True)
         try:
             result = provider.result()
             if not isinstance(result, ActuationResult):

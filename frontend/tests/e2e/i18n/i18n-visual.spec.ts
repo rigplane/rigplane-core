@@ -53,6 +53,10 @@
 
 import { test, expect, type Page, type Route } from '@playwright/test';
 
+import enUsCatalog from '../../../src/lib/i18n/locales/en-US.json' with { type: 'json' };
+import jaJpCatalog from '../../../src/lib/i18n/locales/ja-JP.json' with { type: 'json' };
+import { pseudoize } from '../../../src/lib/i18n/pseudo';
+
 import {
   fulfillControllerRoute,
   mockCapabilities,
@@ -95,8 +99,18 @@ const VIEWPORTS: ViewportSpec[] = [
  * cannot honestly apply there.
  */
 const GLOSSARY_TOKENS_DESKTOP = ['MAIN', 'SUB', 'USB', 'LSB', 'RTTY'];
-/** Rendered by the memory surface, which lives in the memory dialog (MOR-4220). */
-const GLOSSARY_TOKENS_MEMORY_DIALOG = ['VFO'];
+/**
+ * The Memory window's heading is LOCALIZED (`core.memory.open`), so the
+ * dialog check asserts the active locale's own catalog string — never the
+ * literal English "Memory", which only en-US renders (MOR-6204). For
+ * `qps-ploc` the expectation is the real pseudo-locale transform of the
+ * en-US source, computed by the shipped `pseudoize` itself.
+ */
+const MEMORY_HEADING: Record<SupportedLocale, string> = {
+  'en-US': (enUsCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'ja-JP': (jaJpCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'qps-ploc': pseudoize((enUsCatalog as unknown as Record<string, string>)['core.memory.open']),
+};
 
 /**
  * Characters that can only come from the `qps-ploc` transform in
@@ -335,6 +349,7 @@ async function assertNoLookupMisses(page: Page, surfaceLabel: string): Promise<v
 async function assertGlossaryTokens(
   page: Page,
   viewport: ViewportSpec,
+  locale: SupportedLocale,
   surfaceLabel: string,
 ): Promise<void> {
   if (viewport.name !== 'desktop') return;
@@ -346,12 +361,12 @@ async function assertGlossaryTokens(
   }
   await page.getByTestId('memory-open').click();
   const dialog = page.getByRole('dialog');
-  for (const token of GLOSSARY_TOKENS_MEMORY_DIALOG) {
-    await expect(
-      dialog,
-      `${surfaceLabel}: glossary token "${token}" missing from the memory dialog`,
-    ).toContainText(token, { useInnerText: true });
-  }
+  // The window's heading is localized: assert the active locale's own
+  // catalog string, never the literal English word (MOR-6204).
+  await expect(
+    dialog,
+    `${surfaceLabel}: localized memory heading missing from the memory dialog`,
+  ).toContainText(MEMORY_HEADING[locale], { useInnerText: true });
   await page.keyboard.press('Escape');
   await expect(dialog, `${surfaceLabel}: memory dialog did not close`).toHaveCount(0);
 }
@@ -398,19 +413,25 @@ interface Rect { x: number; y: number; width: number; height: number }
 
 interface RadioLinkLineMeasure {
   line: Rect;
-  next: Rect | null;
-  nextClass: string | null;
+  parentClass: string | null;
+  parentBox: Rect | null;
+  prevSiblingClass: string | null;
+  bar: Rect | null;
   overlay: Rect | null;
   spectrum: Rect | null;
+  panorama: Rect | null;
+  content: Rect | null;
   hitIsLine: boolean;
   style: { fontFamily: string; fontSize: string; fontWeight: string; firstLetter: string };
 }
 
 /**
  * Geometry and typography of the phone's radio-link line, read in the page:
- * its box, the box of the element that follows it in the DOM, the landscape
- * overlay bar and spectrum, whether the line is what a hit test finds at its
- * own centre, and the computed style the operator sees (including the
+ * its box, its placement context (parent and previous sibling — the
+ * MOR-6056 status-line host in portrait, the `.m-ls-overlay` column under
+ * the bar row in landscape), the landscape bar row and spectrum, the
+ * portrait scrolling content, whether the line is what a hit test finds at
+ * its own centre, and the computed style the operator sees (including the
  * first-letter pseudo-element's text transform).
  */
 async function measureRadioLinkLine(page: Page): Promise<RadioLinkLineMeasure | null> {
@@ -427,10 +448,14 @@ async function measureRadioLinkLine(page: Page): Promise<RadioLinkLineMeasure | 
     const style = getComputedStyle(line);
     return {
       line: rect(line)!,
-      next: rect(line.nextElementSibling),
-      nextClass: line.nextElementSibling?.className ?? null,
+      parentClass: line.parentElement?.className ?? null,
+      parentBox: rect(line.parentElement),
+      prevSiblingClass: line.previousElementSibling?.className ?? null,
+      bar: rect(document.querySelector('.m-ls-bar')),
       overlay: rect(document.querySelector('.m-ls-overlay')),
       spectrum: rect(document.querySelector('.m-ls-spectrum')),
+      panorama: rect(document.querySelector('.m-spectrum')),
+      content: rect(document.querySelector('.m-content')),
       hitIsLine: hit !== null && line.contains(hit),
       style: {
         fontFamily: style.fontFamily,
@@ -488,7 +513,7 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
             `app-shell/${locale}/${viewport.name}: radio-link line shown while the link is healthy`,
           ).toHaveCount(0);
         }
-        await assertGlossaryTokens(page, viewport, `app-shell/${locale}/${viewport.name}`);
+        await assertGlossaryTokens(page, viewport, locale, `app-shell/${locale}/${viewport.name}`);
         await assertPseudoMarkers(page, locale, `app-shell/${locale}/${viewport.name}`);
       });
 
@@ -650,7 +675,7 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
     }
   }
 
-  test('radio-link line takes layout space and keeps one style — portrait and landscape', async ({ page }) => {
+  test('radio-link line takes no layout space and keeps one style — portrait and landscape', async ({ page }) => {
     const label = 'radio-link-line/en-US';
     await preparePage(page, 'en-US', { name: 'mobile', width: 390, height: 844 }, {
       state: mockDisconnectedState,
@@ -669,21 +694,38 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
       const found = m!;
       expect(found.line.height, `${label}/${name}: line has no height`).toBeGreaterThan(0);
       expect(found.hitIsLine, `${label}/${name}: something covers the line's centre`).toBe(true);
-      expect(found.next, `${label}/${name}: no element follows the line`).not.toBeNull();
-      expect(overlaps(found.line, found.next!), `${label}/${name}: line overlaps the next sibling`).toBe(false);
-      expect(found.line.y + found.line.height, `${label}/${name}: next sibling starts above the line's bottom edge`)
-        .toBeLessThanOrEqual(found.next!.y + 0.5);
       expect(parseFloat(found.style.fontSize), `${label}/${name}: font size`).toBeGreaterThanOrEqual(16);
       expect(found.style.firstLetter, `${label}/${name}: first-letter text transform`).toBe('uppercase');
     }
-    expect(portrait!.nextClass, 'radio-link-line/portrait: next sibling').toContain('m-content');
-    expect(landscape!.nextClass, 'radio-link-line/landscape: next sibling').toContain('m-ls-body');
-    expect(landscape!.overlay, 'radio-link-line/landscape: overlay bar missing').not.toBeNull();
-    expect(overlaps(landscape!.line, landscape!.overlay!), 'radio-link-line/landscape: line overlaps the overlay bar')
+    // MOR-6056 web part portrait: the line lives in the zero-height
+    // status-line host and is drawn over the LOWER edge of the panorama
+    // (over the waterfall, directly above the TX fault line and the chip
+    // row) instead of pushing anything.
+    expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-host');
+    expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-overlay');
+    expect(portrait!.parentBox, 'radio-link-line/portrait: host box').not.toBeNull();
+    expect(portrait!.parentBox!.height, 'radio-link-line/portrait: host takes layout space').toBe(0);
+    expect(portrait!.panorama, 'radio-link-line/portrait: panorama missing').not.toBeNull();
+    expect(overlaps(portrait!.line, portrait!.panorama!),
+      'radio-link-line/portrait: line not drawn over the panorama').toBe(true);
+    expect(Math.abs(portrait!.line.y + portrait!.line.height
+      - (portrait!.panorama!.y + portrait!.panorama!.height)),
+      'radio-link-line/portrait: line not at the lower edge of the panorama')
+      .toBeLessThanOrEqual(0.5);
+    // MOR-6056 landscape: the line lives in the .m-ls-overlay column directly
+    // under the bar row — it covers the scope, never a key of the bar.
+    expect(landscape!.overlay, 'radio-link-line/landscape: overlay column missing').not.toBeNull();
+    expect(landscape!.parentClass, 'radio-link-line/landscape: parent').toContain('m-ls-overlay');
+    expect(landscape!.prevSiblingClass, 'radio-link-line/landscape: previous sibling').toContain('m-ls-bar');
+    expect(landscape!.bar, 'radio-link-line/landscape: bar row missing').not.toBeNull();
+    expect(overlaps(landscape!.line, landscape!.bar!), 'radio-link-line/landscape: line overlaps the bar')
       .toBe(false);
+    expect(Math.abs(landscape!.line.y - (landscape!.bar!.y + landscape!.bar!.height)),
+      'radio-link-line/landscape: line not directly under the bar')
+      .toBeLessThanOrEqual(0.5);
     expect(landscape!.spectrum, 'radio-link-line/landscape: spectrum missing').not.toBeNull();
-    expect(overlaps(landscape!.line, landscape!.spectrum!), 'radio-link-line/landscape: line overlaps the spectrum')
-      .toBe(false);
+    expect(overlaps(landscape!.line, landscape!.spectrum!), 'radio-link-line/landscape: line not drawn over the spectrum')
+      .toBe(true);
     expect(landscape!.style, 'radio-link-line: one typography in both orientations').toEqual(portrait!.style);
   });
 });

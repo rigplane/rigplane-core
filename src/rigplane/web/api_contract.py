@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, NotRequired, TypedDict
+from typing import Final, Literal, NotRequired, TypeAlias, TypedDict
 
 from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -23,6 +23,20 @@ class UnappliedWritesCapability(TypedDict, total=False):
     """
 
     unappliedWrites: dict[str, str]
+
+
+class PreampBandGroup(TypedDict):
+    """A preamp domain for the half-open frequency range [minHz, maxHz)."""
+
+    group: int
+    minHz: int
+    maxHz: int
+    values: list[int]
+    labels: dict[str, str]
+
+
+class PreampBandGroupsCapability(TypedDict, total=False):
+    preBandGroups: list[PreampBandGroup]
 
 
 class MemoryCapability(TypedDict):
@@ -175,17 +189,26 @@ class ConnectionIdentityRecord(TypedDict):
     answeredId: str | None
 
 
+#: The operator's stop of the radio connection (MOR-6437): ``stopped`` — Core
+#: does not connect by itself; ``connecting`` — the operator asked again and
+#: that one connect is running; ``still_busy`` — the radio refused it as busy
+#: and Core is stopped again.
+OperatorStop: TypeAlias = Literal["stopped", "connecting", "still_busy"]
+
+
 class ConnectionSessionRecord(TypedDict):
     """The wire ``connection.session`` object of ``GET /api/v1/info`` and
     the public state payload (MOR-3391 part 2, pushed by MOR-4279).
 
     Always present: ``busy`` false and ``retryInSeconds`` null outside a
     start-up busy hold. Produced by ``_startup_busy_session_payload`` from
-    ``WebServer._startup_busy_hold``.
+    ``WebServer._startup_busy_hold``. ``operatorStop`` is null while no
+    operator stop is in force.
     """
 
     busy: bool
     retryInSeconds: float | None
+    operatorStop: OperatorStop | None
 
 
 class AudioDeviceCandidateRecord(TypedDict):
@@ -296,7 +319,9 @@ class AudioStartFailureDetailRecord(TypedDict):
     ``unclassified``. Receivers keep a value they do not know.
     ``candidates`` is what the OS lists for the radio, or ``None`` when no
     list was taken. ``pairingCheck`` is an optional machine-readable cause
-    for a pairing refusal.
+    for a pairing refusal. ``missingDirection`` (MOR-6241) is the direction
+    whose device is missing, ``rx`` or ``tx``, when the refusal is one
+    direction's own; absent for every other refusal.
 
     On ``device_in_use`` only, the keys of :class:`AudioBusyFactsRecord` are
     also present (MOR-5628): ``endpoint``, ``mode``, ``holderInfo`` and, when
@@ -318,6 +343,7 @@ class AudioStartFailureDetailRecord(TypedDict):
     reason: str
     candidates: list[AudioCandidateSummaryRecord] | None
     pairingCheck: NotRequired[str]
+    missingDirection: NotRequired[Literal["rx", "tx"]]
     treeReadCause: NotRequired[
         Literal["native_pending", "powershell_fallback", "pool_saturated"]
     ]
@@ -672,6 +698,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "ref_step_db",
             "unappliedWrites",
             "rttyTones",
+            "preBandGroups",
             "memory",
         ),
     },

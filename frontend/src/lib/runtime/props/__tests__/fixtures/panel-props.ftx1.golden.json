@@ -265,7 +265,8 @@
     "breakInChoices": [],
     "autoTuneAvailable": false,
     "cwPitchDomain": null,
-    "keySpeedDomain": null
+    "keySpeedDomain": null,
+    "breakInDelaySteps": null
   },
   "toMeterProps": {
     "sValue": -54,

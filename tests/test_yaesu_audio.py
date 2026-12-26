@@ -43,6 +43,9 @@ class FakeAudioDriver:
     def tx_running(self) -> bool:
         return self._tx_task is not None
 
+    def warm_usb_tree(self) -> None:
+        """Product code calls the typed method; the double carries it."""
+
     # -- lifecycle -----------------------------------------------------------
 
     async def start_rx(

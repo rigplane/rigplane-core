@@ -28,6 +28,16 @@ export const TRANSMIT_CAPABILITIES = {
   repeater: { id: 'tx-repeater', reason: 'Change transmit tone, duplex shift or repeater offset.' },
 } as const;
 
+/** Marks every control that only releases a transmission; it carries no capability id (NEVER_GUARDED.unkey). */
+export const UNKEY_ATTRIBUTE = 'data-rp-unkey';
+
+/** The PTT and UNKEY buttons of whichever layout is on screen. */
+export const TRANSMIT_KEY_CONTROLS_SELECTOR = [
+  `[${CAPABILITY_ATTRIBUTE}="${TRANSMIT_CAPABILITIES.txKey.id}"]`,
+  `[${CAPABILITY_ATTRIBUTE}="${TRANSMIT_CAPABILITIES.txHold.id}"]`,
+  `[${UNKEY_ATTRIBUTE}]`,
+].join(',');
+
 export type TransmitCapability =
   (typeof TRANSMIT_CAPABILITIES)[keyof typeof TRANSMIT_CAPABILITIES]['id'];
 
@@ -72,7 +82,7 @@ export const NON_DOM_TX_PATHS = {
   ] },
   ptt_on: { reason: 'Focused Space/Enter or a pointer hold starts PTT; its later release must remain usable.', triggers: [
     { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'const isPttKey' },
-    { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.pttOn();' },
+    { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.pttOn(' },
   ] },
   transmit_on: { reason: 'The managed double-tap gesture latches TX without another button click.', triggers: [
     { file: 'components-v2/wiring/managed-tx-gesture.ts', symbol: 'commands.transmitOn();' },

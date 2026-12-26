@@ -85,4 +85,19 @@ describe('connection readiness fields', () => {
 
     expect(isLiveRadioAvailable()).toBe(true);
   });
+
+  it('lets a key press out while the radio only looks switched off (MOR-5777)', () => {
+    const health = {
+      serverReachable: true, radioLink: 'connected', readiness: 'stalled',
+      likelyCause: 'radio_powered_off_likely', sinceMs: 0, lastError: null,
+    } as const;
+    setRadioHealth(health);
+    expect(isLiveRadioAvailable(true)).toBe(true);
+    expect(isLiveRadioAvailable()).toBe(false);
+
+    setRadioHealth({ ...health, radioLink: 'reconnecting' });
+    expect(isLiveRadioAvailable(true)).toBe(false);
+    setRadioHealth({ ...health, likelyCause: 'radio_not_responding' });
+    expect(isLiveRadioAvailable(true)).toBe(false);
+  });
 });

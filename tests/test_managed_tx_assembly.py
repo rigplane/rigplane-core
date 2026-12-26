@@ -239,6 +239,9 @@ class _Session:
     def __init__(self, radio: CoreRadio) -> None:
         self._radio, self.connects, self.closes = radio, 0, 0
 
+    def recovery_in_flight(self) -> bool:
+        return False
+
     async def connect(self) -> None:
         self.connects += 1
         self._radio._civ_port = 50002

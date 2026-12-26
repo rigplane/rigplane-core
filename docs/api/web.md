@@ -152,7 +152,7 @@ These routes are part of the Pro/supervisor compatibility surface:
 | `GET` | `/api/v1/eibi/status` | EiBi loader status |
 | `GET` | `/api/v1/eibi/stations` | EiBi station list (paged/filterable) |
 | `GET` | `/api/v1/eibi/segments?start=<hz>&end=<hz>&on_air=true` | EiBi overlay segments |
-| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Identify probable broadcast stations |
+| `GET` | `/api/v1/eibi/identify?freq=<hz>&tolerance=<hz>` | Broadcast stations scheduled now within `tolerance` of `freq` (default 2000 Hz); `on_air_for_s` is the time until an entry leaves the schedule |
 | `GET` | `/api/v1/eibi/bands` | EiBi frequency bands |
 | `POST` | `/api/v1/transport/webrtc/offer` | Gated WebRTC DataChannel SDP exchange |
 | `POST` | `/api/v1/transport/webrtc/ice-candidate` | Gated WebRTC ICE trickle for a negotiated session |
@@ -487,7 +487,7 @@ no radio is configured.
 
 Dispatcher and outage regression coverage is in
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`
-and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_no_lan_repair_applies`.
+and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_repair_preconditions_missing`.
 Receive-loop coverage is in
 `tests/test_audio_rebuild_demand.py: test_control_run_receives_while_audio_retry_connect_is_pending`;
 TX refusal coverage is in
@@ -1418,7 +1418,7 @@ audio-only repair attempt, the same field carries `stage: rx_recovery`,
 re-arming alone does not clear it; fresh RX frames must resume. The retained
 fact and WARNING log event `rx_audio_restore_failed` do not require an embedder
 callback (`src/rigplane/audio/session.py: AudioSession.mark_rx_restore_failed`,
-`src/rigplane/runtime/radio.py: CoreRadio._run_audio_silence_repair`,
+`src/rigplane/audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`,
 `src/rigplane/web/handlers/audio.py: AudioBroadcaster.rx_start_status`).
 Consumers should tolerate unfamiliar failure codes. Pairing refusals with candidates
 add this field to `failure`:
@@ -1478,7 +1478,13 @@ around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
 `no_tx_device`, `topology_mismatch`), the stream open (`audio_library_missing`,
 `open_timeout`, `device_in_use`, `device_access_denied`, `format`), or
 `unclassified` when Core has no typed reason
-(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). Receivers
+(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). One more
+value names a known cause behind the `device_in_use` category:
+`card_held_not_listed` (MOR-6256) — on Linux the radio's sound card is held by
+another program or by the computer's sound system, so PortAudio (which opens
+each card to read its capabilities and silently leaves a held one out) never
+listed it; what looked like `no_codec`, `override_not_found` or a missing
+direction is the held card instead. Receivers
 keep a value they do not know. `detail.candidates` is the list the refusal
 itself offered, or one taken after the failure through the on-demand candidate
 listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
@@ -1489,9 +1495,22 @@ and is empty. Each entry has `direction`, `hostApi`, `nearRadio` and
 `usb_audio_codec`, `usb_audio`, `icom`, `yaesu`, `kenwood`, `c_media`,
 `cmedia`, `ftdi`, `other` — and never a stable id, a device name or a path, so
 a support event may carry it (`src/rigplane/web/handlers/audio.py:
-audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
-carries the category, never the detail reason. This is an additive field; the
+audio_candidate_summary`). The `/api/v1/audio` error frame is unchanged apart
+from one additive key: a `device_in_use` frame whose cause says more than the
+category also carries `detailReason` (MOR-6256); every other frame carries
+the category, never the detail reason. This is an additive field; the
 schema version remains 1.
+
+When the refusal is one direction's own (MOR-6241), `detail` also carries
+`missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
+is present for `no_rx_device`, `no_tx_device`, `override_not_found`,
+`topology_mismatch`, and for `card_held_not_listed` only when the refusal it
+replaced carried one; it is absent for every other
+reason. It names no device. Receive and transmit select
+their device each on its own: a receive start asks only for a capture device, a
+transmit start only for a playback device, and each is refused with its own
+reason when that device is missing while the other direction keeps running
+(`src/rigplane/audio/usb_driver.py: _select_usb_audio_devices`).
 
 On `device_in_use` only, `detail` also says what the refusal saw (MOR-5628):
 
@@ -1535,7 +1554,10 @@ this OS, or found no active session; it is never guessed); keep a value you do
 not know. `holderInfo.exe` is the holder's executable file name and
 `holderInfo.pid` its process id, present only when a session was resolved — never
 a path, never a user name. `holder` keeps its meaning: the same file name, for
-receivers that read only it.
+receivers that read only it. The held-card refusal
+(`card_held_not_listed`, MOR-6256) is the one `device_in_use` without any of
+this: the card was never opened, so there is no `endpoint`, no `mode`, no
+`osError` and no `holder` — Core knows neither the device nor the program.
 
 Unlike the rest of `detail`, this local API (Core to the Pro app) carries the
 endpoint's name and index on purpose: the Pro app shows the name to the user,
@@ -1580,7 +1602,7 @@ error frame does not change. This is additive; the schema version remains 1
     "rigConnected": true,
     "radioReady": true,
     "controlConnected": true,
-    "session": { "busy": false, "retryInSeconds": null },
+    "session": { "busy": false, "retryInSeconds": null, "operatorStop": null },
     "wsClients": 2
   }
 }
@@ -1589,10 +1611,23 @@ error frame does not change. This is additive; the schema version remains 1
 `connection.session` is always present: it reports a start-up busy hold
 (`busy` with the hold's retry number in `retryInSeconds` — the live
 cooldown remainder while a re-login waits, else the hold's cooldown
-between attempts) and reads `{"busy": false, "retryInSeconds": null}`
+between attempts) and reads `busy` false with `retryInSeconds` null
 otherwise (pinned by
 `test_web_serves_session_busy_during_startup_busy_hold` and
 `test_granted_busy_hold_becomes_ready_and_marks_transport_once`).
+
+`connection.session.operatorStop` reports an operator's stop of the radio
+connection, the same to every client (pinned by `tests/test_operator_stop.py`):
+
+| Value | Meaning |
+|---|---|
+| `null` | No operator stop is in force. |
+| `"stopped"` | `POST /api/v1/radio/disconnect` ended the connection and its retries; the server does not connect by itself. |
+| `"connecting"` | `POST /api/v1/radio/connect` was sent after a stop and that connect is running. |
+| `"still_busy"` | The radio refused that connect as busy; the server is stopped again. |
+
+A connect after a stop that fails for another reason returns to `"stopped"`.
+Servers older than this field omit it.
 
 ## `GET /api/v1/state`
 
@@ -1704,7 +1739,7 @@ the classified health facts change.
 | `radio_network_lost` | Server is reachable, but the radio link is disconnected or reconnecting. |
 | `radio_remote_control_unreachable` | Server is reachable and the radio host answers, but its remote-control server is not listening; the link is disconnected or reconnecting. |
 | `radio_not_responding` | Radio link still exists, but CI-V/control data is delayed or stalled. |
-| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all. |
+| `radio_powered_off_likely` | Server is reachable and either the radio was previously available and repeated timeout/recovery evidence suggests it is off or unreachable, or the server started against a radio that has not answered at all, or the link is open and the radio refuses every request (CI-V `FA`, CAT `?;`) without answering one (`src/rigplane/core/serial_health.py: SerialLinkHealth.record_refusal`). |
 | `radio_not_connected` | Server is reachable. It started while the radio's serial port could not be opened, the latest attempt to open the port failed, and the radio has not answered since. |
 | `radio_session_busy` | The radio's LAN session is held by another client during a start-up busy hold; the first connect keeps retrying. |
 | `operator_disconnected` | The operator disconnected the radio on purpose; health readiness is `idle`, which appears only with this cause (`src/rigplane/web/runtime_helpers.py: classify_radio_health`). |
@@ -1868,8 +1903,27 @@ radio — e.g. a powered-off rig whose serial port is open but whose identity
 read never answered); it is assigned by the shared RX admission
 (`AudioBroadcaster._start_relay`), never per radio. Receivers must tolerate
 unknown categories with the generic failure handling. Exception text
-is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); the same category
+is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); a `device_in_use` frame
+whose cause says more than the category also carries `detailReason`
+(`card_held_not_listed` when the radio's sound card is held on Linux and was
+never listed, MOR-6256) — additive, older clients ignore it, and a plain
+in-use frame carries no such key; the same category
 appears under `audioReceive.failure.reason` in `GET /api/v1/info`.
+
+An `audio_start` with `direction: "tx"` that the device selection refuses for
+the transmit direction alone — the station computer lists no playback device
+for the radio (MOR-6241) — is answered on the same open socket with
+`{"type": "error", "message": "audio_start: TX audio failed to start: <category>", "reason": <detail reason>}`:
+`message` carries the publishable category (`other` for a missing device,
+`device_in_use` when the card is held, `usb_topology_unavailable` when
+several are listed and none can be chosen)
+and `reason` the typed detail reason behind it (`no_tx_device`,
+`override_not_found`, `topology_mismatch`, `unavailable`,
+`card_held_not_listed`), never exception
+text or a device name. It is decided by the refusal's type, not by text.
+The socket stays open and this client's receive goes on; the client ends
+only the transmit attempt. Every other transmit start failure keeps its
+earlier handling (the socket closes).
 
 ### `/api/v1/ws` command envelope
 
@@ -1970,7 +2024,7 @@ The closed producer vocabulary is
 | Code | Meaning |
 |------|---------|
 | `tx_held_by_other` | The refused admission identifies another TX holder. |
-| `release_in_progress` | A previous transmission still owes a release. |
+| `release_in_progress` | Kept for older servers; not sent since 3.6.9 (MOR-6189). |
 | `authority_unavailable` | Managed transmit authority is unavailable. |
 | `read_only` | The server is in read-only mode. |
 | `controller_refused` | Controller currency or remote-mode policy refused the request. |

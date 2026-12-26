@@ -245,6 +245,8 @@ export type ControlContract = Readonly<{
   displayToRaw: (display: number) => number | null;
   displayDomain: ControlDisplayDomain | null;
   acceptsRaw: (raw: number) => boolean;
+  /** Distance between neighbouring raw codes; `null` with no conversion. */
+  rawStep: number | null;
   hasControl: boolean;
   receivers: number | null;
 }>;
@@ -270,7 +272,8 @@ export type NrLevelProjection = Readonly<{
 }>;
 
 /** The `controls` entries served by the shared contract path (MOR-2475). */
-export type ControlDomainKey = 'nr_level' | 'manual_notch_freq' | 'nb_depth';
+export type ControlDomainKey =
+  'nr_level' | 'manual_notch_freq' | 'nb_depth' | 'break_in_delay';
 
 type ControlSpec = Readonly<{
   /** Capability tag whose declaration makes the control adjustable; `null`
@@ -285,6 +288,7 @@ const CONTROL_SPECS: Readonly<Record<ControlDomainKey, ControlSpec>> = {
   nr_level: { capability: 'nr', defaults: CONTROL_DEFAULTS.nr_level },
   manual_notch_freq: { capability: null, defaults: null },
   nb_depth: { capability: null, defaults: null },
+  break_in_delay: { capability: null, defaults: null },
 };
 
 const nrLevelContracts = new WeakMap<ControlDisplayRange, NrLevelContract>();
@@ -293,6 +297,7 @@ const EMPTY_CONTROL_CONTRACT: ControlContract = {
   displayToRaw: () => null,
   displayDomain: null,
   acceptsRaw: () => false,
+  rawStep: null,
   hasControl: false,
   receivers: null,
 };
@@ -363,6 +368,7 @@ function exactControlContract(
   return {
     hasControl, receivers,
     displayDomain,
+    rawStep: domain.raw_step,
     acceptsRaw: (raw) => {
       try {
         return displayDomain !== null && decodeControlDomain(domain, raw) !== null;
@@ -454,6 +460,7 @@ function legacyControlContract(
 ): ControlContract {
   return {
     hasControl, receivers,
+    rawStep: 1,
     displayDomain: {
       min: range.displayMin,
       max: range.displayMax,
@@ -520,6 +527,28 @@ export function resolveControlContract(
   } catch {
     return emptyControlContract();
   }
+}
+
+/** Every display value of a published control, smallest first, for a control
+ *  whose slider runs over the positions in this list. The codes are walked by
+ *  the published raw step, and may run against the display values. `null` when
+ *  the radio publishes nothing usable. */
+export function controlDisplaySteps(
+  caps: Capabilities | null | undefined,
+  key: ControlDomainKey,
+): number[] | null {
+  const { displayDomain: domain, rawStep, ...contract } = resolveControlContract(caps, key);
+  if (!domain || rawStep === null) return null;
+  const atMin = contract.displayToRaw(domain.min);
+  const atMax = contract.displayToRaw(domain.max);
+  if (atMin === null || atMax === null) return null;
+  const steps: number[] = [];
+  for (let raw = Math.min(atMin, atMax); raw <= Math.max(atMin, atMax); raw += rawStep) {
+    const value = contract.rawToDisplay(raw);
+    if (value === null) return null;
+    steps.push(value);
+  }
+  return atMin <= atMax ? steps : steps.reverse();
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */

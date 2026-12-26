@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
+import json
 from typing import Any
 
+import pytest
 from fake_rigctld import FakeRigctldServer
 
 from rigplane.backends.config import RigctldBackendConfig
@@ -27,6 +30,7 @@ from rigplane.validation import (
     RadioTarget,
     ValidationLevel,
 )
+from rigplane.validation.runner import HARDWARE_OPT_IN_ENV
 from rigplane.validation.schema import (
     SCHEMA_VERSION,
     TOOL_NAME,
@@ -1242,3 +1246,95 @@ def test_radio_validate_write_template_refuses_radio_unknown_to_hamlib(
     assert run.exit_code == 2
     assert "no [radio].hamlib_model_id" in run.stderr
     assert not out.exists()
+
+
+def _template_file(tmp_path: Any, model: str) -> str:
+    """A ``--template`` file for *model* holding only the identify check."""
+    template = _identify_template()
+    radio = RadioTarget(model=model, profile_id=get_radio_profile(model).id)
+    path = tmp_path / "template.json"
+    path.write_text(
+        json.dumps(dataclasses.replace(template, radio=radio).to_dict()),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize("model_arg", ["G7250", None])
+@pytest.mark.parametrize("provider", ["hamlib", "both"])
+@pytest.mark.parametrize("hardware", [False, True])
+def test_supplied_template_keeps_the_missing_number_check(
+    tmp_path: Any,
+    monkeypatch: Any,
+    capsys: Any,
+    model_arg: str | None,
+    provider: str,
+    hardware: bool,
+) -> None:
+    """MOR-6248: ``--template`` must not skip the refusal ``--model`` gets."""
+    monkeypatch.setenv(HARDWARE_OPT_IN_ENV, "1")
+    emitted: list[Any] = []
+    monkeypatch.setattr(
+        _validate, "_emit_artifact", lambda artifact, args: emitted.append(artifact)
+    )
+
+    rc = _validate.run(
+        _make_dry_run_args(
+            template=_template_file(tmp_path, "G7250"),
+            model=model_arg,
+            provider=provider,
+            hardware=hardware,
+            allow_hardware=hardware,
+        )
+    )
+
+    assert rc == 2
+    assert emitted == []
+    assert "no [radio].hamlib_model_id" in capsys.readouterr().err
+
+
+def test_provider_both_runs_the_supplied_template_on_both_legs(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """MOR-6248: ``--template --provider both --hardware`` crashed on no profile."""
+    monkeypatch.setenv(HARDWARE_OPT_IN_ENV, "1")
+    ran: list[tuple[str, list[str]]] = []
+
+    def leg(provider: str) -> Any:
+        async def run_leg(
+            args: Any, template: MatrixTemplate, safety: OperatorSafetyBlock
+        ) -> Any:
+            ran.append((provider, [e.check_id for e in template.entries]))
+            return 0, _validate._build_hamlib_artifact(
+                template,
+                _validate.dry_run_results(template, safety),
+                _validate.TransportInfo(backend="fixture"),
+                safety,
+                None,
+                None,
+            )
+
+        return run_leg
+
+    monkeypatch.setattr(_validate, "_run_hardware", leg("native"))
+    monkeypatch.setattr(_validate, "_run_hardware_hamlib", leg("hamlib"))
+    emitted: list[Any] = []
+    monkeypatch.setattr(
+        _validate, "_emit_artifact", lambda artifact, args: emitted.append(artifact)
+    )
+
+    rc = _validate.run(
+        _make_dry_run_args(
+            template=_template_file(tmp_path, "X6200"),
+            provider="both",
+            hardware=True,
+            allow_hardware=True,
+        )
+    )
+
+    assert rc == 0
+    assert ran == [
+        ("native", ["discovery.identify"]),
+        ("hamlib", ["discovery.identify"]),
+    ]
+    assert [a.metadata["generated_from"] for a in emitted] == ["template"]

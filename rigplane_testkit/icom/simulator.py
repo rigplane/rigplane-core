@@ -88,11 +88,13 @@ _DROP_NOTICE_DELAY_S = 0.1
 # answers discovery and pings for ~0.02 s before going dark.
 _POWER_OFF_NOTICE_WINDOW_S = 0.02
 
-# Default accelerated keepalive hold (D7). The IC-7610 holds a dead client's
-# session for 83.4-85.9 s (MOR-3391, fresh logins from separate ports); the fast
-# suite uses ~0.5 s so a dropped session frees quickly. A near-real value
-# (~45-60 s) can be passed for the one slow timing test.
-_DEFAULT_KEEPALIVE_HOLD_S = 0.5
+# Default keepalive hold: the recorded IC-7610 dead-session hold, 83.4-85.9 s
+# (MOR-3391, fresh logins from separate ports; MOR-6272). It was an
+# accelerated 0.5 s — one control ping period — so a live, pinging client
+# lost its session on ordinary ping jitter and its next 60 s token renewal
+# was rejected. Tests that need a fast turnover pass an explicit
+# keepalive_hold_s.
+_DEFAULT_KEEPALIVE_HOLD_S = 85.0
 
 # Retransmit-request cadence while a CI-V sequence gap is open: a round
 # (the request sent twice) follows a client tracked packet only when the
@@ -702,6 +704,7 @@ class MockIcomRadio(AudioPortMixin):
         rx_source: RxSource | None = None,
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
+        antenna_select: bool = False,
         civ_tx_seq_jump: int = 0,
         open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
@@ -761,6 +764,11 @@ class MockIcomRadio(AudioPortMixin):
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
         self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
+        # Antenna selection (CI-V 0x12, opt-in via antenna_select): 0=ANT1,
+        # 1=ANT2, with that connector's RX-ANT byte alongside.
+        self._antenna_select = antenna_select
+        self._antenna_selected: int = 0
+        self._antenna_rx: list[int] = [0, 0]
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -1037,6 +1045,15 @@ class MockIcomRadio(AudioPortMixin):
         # declared.
         self._fence_login_ip: str | None = None
         self._fence_login_civ_port: int | None = None
+        # Every CI-V address that the accepted conninfo of a logged-in client
+        # declared (port 0 = none declared, any port of that IP), the clients
+        # that logged in, and the strangers already logged. See
+        # ``_civ_stranger``.
+        self._logged_in: set[tuple[tuple[str, int], int]] = set()
+        self._declared_civ_addrs: dict[
+            tuple[tuple[str, int], int], set[tuple[str, int]]
+        ] = {}
+        self._civ_strangers: set[tuple[str, int]] = set()
         # The reboot fence also ignores CI-V-port pings; the drop_session fence
         # does not (recorded: the CI-V port keeps answering pings after a drop).
         self._fence_blocks_pings: bool = False
@@ -2037,6 +2054,7 @@ class MockIcomRadio(AudioPortMixin):
             if not self.auth_fail:
                 self._login_count += 1
                 self._last_login = (addr, sender_id)
+                self._logged_in.add(self._last_login)
                 # An accepted login starts a new radio session: past
                 # CI-V numbering no longer applies (MOR-3361).
                 self._civ_gap.clear()
@@ -2086,6 +2104,10 @@ class MockIcomRadio(AudioPortMixin):
                 struct.unpack_from(">I", data, 0x7C)[0] if own_conninfo else None
             )
             reply = self._conninfo_status(addr, sender_id)
+            if (addr, sender_id) in self._logged_in and _status_accepted(reply):
+                self._declared_civ_addrs.setdefault((addr, sender_id), set()).add(
+                    (addr[0], struct.unpack_from(">I", data, 0x7C)[0])
+                )
             if own_conninfo and declared_port is not None and _status_accepted(reply):
                 # The fresh login's own conninfo was accepted (CI-V port
                 # returned): that client — and only that
@@ -2122,6 +2144,8 @@ class MockIcomRadio(AudioPortMixin):
         # epoch, so later renewals with it are rejected.
         if n == _HEADER_SIZE and ptype == _PT_DISCONNECT:
             self._discovered_control_ids.discard(sender_id)
+            self._logged_in.discard((addr, sender_id))
+            self._declared_civ_addrs.pop((addr, sender_id), None)
             if self.single_owner and self._owner == (addr, sender_id):
                 self._release_session("disconnect")
                 self._retire_token()
@@ -2172,6 +2196,31 @@ class MockIcomRadio(AudioPortMixin):
         if self._fence_login_civ_port == 0:
             return True  # no port declared → fall back to the login's IP
         return addr[1] == self._fence_login_civ_port
+
+    def _civ_stranger(self, addr: tuple[str, int]) -> bool:
+        """True for a CI-V address that no logged-in client declared.
+
+        Fakes take their ports from the kernel, so a client of another fake,
+        in this or another test process, can dial a port that now belongs to
+        this one. Serving its OpenClose(open) would take the CI-V stream from
+        the logged-in client, whose scope commands are then refused
+        (MOR-5560). Only that open is ignored; discovery, pings, commands and
+        close are handled as for any client. Until a logged-in client has
+        declared an address, every open is served: tests that speak CI-V
+        over a bare socket never log in.
+        """
+        declared = set().union(*self._declared_civ_addrs.values())
+        if not declared or addr in declared or (addr[0], 0) in declared:
+            return False
+        if addr not in self._civ_strangers:
+            self._civ_strangers.add(addr)
+            logger.warning(
+                "sim CI-V port %d: ignoring the open of %s:%d, which never "
+                "logged in here",
+                self._actual_civ_port,
+                *addr,
+            )
+        return True
 
     def _handle_civ(
         self,
@@ -2255,6 +2304,11 @@ class MockIcomRadio(AudioPortMixin):
                     # unless the accepted client declared port 0, which
                     # falls back to the login's IP alone.
                     event["decision"] = "ignored_fenced_open"
+                    event["owner_after"] = (self._civ_owner_addr, self._civ_owner_id)
+                    event["scope_open_after"] = self._scope_owner_open
+                    return
+                if self._civ_stranger(addr):
+                    event["decision"] = "ignored_stranger_open"
                     event["owner_after"] = (self._civ_owner_addr, self._civ_owner_id)
                     event["scope_open_after"] = self._scope_owner_open
                     return
@@ -3150,6 +3204,28 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_ack(to, frm)
             if len(rest) == 2 and rest == b"\x00\x00":  # full SET: DATA OFF
                 self._data_mode = 0x00
+                return self._civ_ack(to, frm)
+            return self._civ_nak(to, frm)
+
+        # --- Antenna selection (0x12), opt-in via antenna_select ---
+        # A bare read answers the selected antenna plus that connector's
+        # RX-ANT byte (``12 <00|01> <00|01>``, the hamlib icom_get_ant
+        # form); ``12 <ant> <rx>`` selects and answers FB. Anything else
+        # NAKs with no state change. Without the flag the command keeps
+        # the unknown-command NAK fallthrough below.
+        if cmd == 0x12 and self._antenna_select:
+            if not payload:
+                selected = self._antenna_selected
+                return self._civ_frame(
+                    to, frm, 0x12, data=bytes((selected, self._antenna_rx[selected]))
+                )
+            if (
+                len(payload) == 2
+                and payload[0] in (0x00, 0x01)
+                and payload[1] in (0x00, 0x01)
+            ):
+                self._antenna_selected = payload[0]
+                self._antenna_rx[payload[0]] = payload[1]
                 return self._civ_ack(to, frm)
             return self._civ_nak(to, frm)
 

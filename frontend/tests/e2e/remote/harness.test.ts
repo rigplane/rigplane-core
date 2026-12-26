@@ -8,9 +8,11 @@ import {
   acquireControllerKey,
   buildFreqRequest,
   parseRelayedAnswer,
+  parseSimLatencyClock,
   parseSimState,
   unkeyLatencyMs,
   describeUnsettledUnkey,
+  type SimLatencyClock,
   type SimState,
 } from './station';
 
@@ -161,6 +163,17 @@ describe('unkeyLatencyMs: the unkey that answers this press/release', () => {
     );
     expect(latency).toBeCloseTo(600, 3);
   });
+
+  it('accepts SimLatencyClock with marks taken from the simulator clock', () => {
+    const pressedClockMs = 100.0 * 1000;
+    const releasedClockMs = 101.0 * 1000;
+    const clock: SimLatencyClock = {
+      now_s: 101.35,
+      ptt_on: false,
+      ptt_transitions: [[100.1, true], [101.25, false]],
+    };
+    expect(unkeyLatencyMs(clock, pressedClockMs, releasedClockMs)).toBeCloseTo(250, 3);
+  });
 });
 
 describe('describeUnsettledUnkey: what the simulator saw when a release never settled', () => {
@@ -295,14 +308,28 @@ describe('producer contracts consumed by the harness', () => {
     ptt_transitions: 'tuple[tuple[float, bool], ...]',
     tx_audio_signal_frames: 'int',
   };
+  const latencyClock = {
+    now_s: 'float',
+    ptt_on: 'bool',
+    ptt_transitions: 'tuple[tuple[float, bool], ...]',
+  };
   // The whole document `GET /sim/contract` serves: one entry per sidecar
-  // dataclass (SimSnapshot response, SimFreqRequest request).
-  const contract = { SimSnapshot: snapshot, SimFreqRequest: { hz: 'int' } };
+  // dataclass (SimSnapshot and SimLatencyClock responses, SimFreqRequest request).
+  const contract = {
+    SimSnapshot: snapshot,
+    SimLatencyClock: latencyClock,
+    SimFreqRequest: { hz: 'int' },
+  };
   const good = {
     ptt_on: false,
     freq_hz: 14_074_000,
     ptt_transitions: [[1.5, true]],
     tx_audio_signal_frames: 3,
+  };
+  const goodClock = {
+    now_s: 101.5,
+    ptt_on: false,
+    ptt_transitions: [[100.2, true], [101.4, false]],
   };
 
   it('accepts a sidecar response that matches the served contract', () => {
@@ -337,6 +364,23 @@ describe('producer contracts consumed by the harness', () => {
     );
     expect(() => parseSimState(contract, { ...good, extra: 1 })).toThrow('keys');
     expect(() => parseSimState(contract, { ptt_on: true })).toThrow('keys');
+  });
+
+  it('parses and validates SimLatencyClock against the served contract', () => {
+    expect(parseSimLatencyClock(contract, goodClock)).toEqual(goodClock);
+    expect(() =>
+      parseSimLatencyClock({ ...contract, SimLatencyClock: { ...latencyClock, now_s: 'int' } }, goodClock),
+    ).toThrow('contract drift');
+    const { now_s: _dropped, ...missingField } = latencyClock;
+    expect(() =>
+      parseSimLatencyClock({ ...contract, SimLatencyClock: missingField }, goodClock),
+    ).toThrow('contract drift');
+    expect(() => parseSimLatencyClock(contract, { ...goodClock, now_s: '101.5' })).toThrow('now_s');
+    expect(() => parseSimLatencyClock(contract, { ...goodClock, ptt_on: 'no' })).toThrow('ptt_on');
+    expect(() => parseSimLatencyClock(contract, { ...goodClock, ptt_transitions: [[1, 2]] })).toThrow(
+      'ptt_transitions',
+    );
+    expect(() => parseSimLatencyClock(contract, { ...goodClock, extra: 1 })).toThrow('keys');
   });
 
   it('types the relayed answer by its status alone; the browser validates the SDP', () => {

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -13,7 +12,8 @@ import pytest
 
 from rigplane.rigctld import protocol
 from rigplane.rigctld.contract import RigctldConfig
-from rigplane.rigctld.handler import RigctldHandler
+from rigplane.rigctld.dump_state import dump_state_with_radio_facts
+from rigplane.rigctld.handler import RigctldHandler, _CIV_DUMP_STATE
 from rigplane.rigctld.server import RigctldServer, _MAX_PENDING_CLIENT_RESPONSES
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.channel_attach import ChannelAttachedAck, RIGCTL_MAX_FRAME_BYTES
@@ -230,10 +230,8 @@ async def test_thousands_of_mixed_lines_use_real_parser_scheduler_and_carrier(
     carrier: _Carrier, virtual_clock: VirtualClock
 ) -> None:
     path = carrier
-    dump_lines = (
-        (Path(__file__).parent / "golden/dump_state_ic7610.txt")
-        .read_text()
-        .splitlines()
+    dump_lines = dump_state_with_radio_facts(
+        _CIV_DUMP_STATE, path.radio, None, hamlib_model_id=None
     )
     dump_lines[0] = "1"
     dump = "\n".join([*dump_lines, "targetable_vfo=0x3", "done"]) + "\n"

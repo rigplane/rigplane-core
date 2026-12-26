@@ -737,19 +737,67 @@ async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
         await _release(stack.authority)
 
 
-async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """MOR-5576: startup/link-loss debt keeps the release-specific refusal.
+async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
+    """MOR-5777: the link was lost while A held PTT, then A lets go.
 
-    Only an ordinary release admits a rapid re-key; a FORCE_RELEASE
-    debt still refuses with release_in_progress, and the queued
-    WebSocket path keeps the release-specific message instead of the
-    generic authority-unavailable one. The full envelope is pinned
-    against the shared wire fixture through the live queue.
+    The station already ended A's transmission and owes its release: A's
+    ``ptt_off`` is taken and writes nothing. It never reaches a newer
+    transmission of somebody else (MOR-5400).
     """
-    from rigplane.diagnostics._logging import _DIAGNOSTIC_FORMATTER
+    stack = _QueueStack()
+    try:
+        sockets = {
+            name: SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+            for name in "abc"
+        }
+        seats = {name: stack.handler(name, ws=ws) for name, ws in sockets.items()}
 
+        async def send(name: str, cmd_id: str, command: str) -> tuple[bool, str | None]:
+            answer = await _ws_command(
+                stack, seats[name], sockets[name], cmd_id, command
+            )
+            return answer["ok"], answer.get("code")
+
+        async def snapshot() -> tuple[ManagedTxIntent, bool]:
+            state = (await stack.authority.snapshot()).state
+            return state.intent, state.release_required
+
+        assert await send("a", "1", "ptt_on") == (True, None)
+        await stack.authority.provider_unavailable()
+        assert await snapshot() == (ManagedTxIntent.rx(), True)
+        written = list(stack.lane.effects)
+        assert await send("c", "2", "ptt_off") == (False, "other")
+        assert await send("a", "3", "ptt_off") == (True, None)
+        assert await snapshot() == (ManagedTxIntent.rx(), True)
+        assert stack.lane.effects == written
+
+        # The radio returns, the owed release is confirmed, and B keys.
+        await stack.authority.provider_available(8)
+        assert await snapshot() == (ManagedTxIntent.rx(), False)
+        assert await send("b", "4", "ptt_on") == (True, None)
+        written = list(stack.lane.effects)
+        assert await send("a", "5", "ptt_off") == (False, "tx_held_by_other")
+        assert await snapshot() == (ManagedTxIntent.ptt("websocket-b"), True)
+        assert stack.lane.effects == written
+
+        # The link is lost again: the release on the books is B's, not A's.
+        await stack.authority.provider_unavailable()
+        assert await send("a", "6", "ptt_off") == (False, "other")
+        assert await send("b", "7", "ptt_off") == (True, None)
+        assert stack.lane.effects == written
+
+        await stack.authority.provider_available(9)
+        assert await snapshot() == (ManagedTxIntent.rx(), False)
+    finally:
+        await _release(stack.authority)
+
+
+async def test_ws_key_down_during_a_force_release_debt_is_taken() -> None:
+    """MOR-6189: a missing confirmation never blocks the next key.
+
+    The queued WebSocket key is pressed while the forced release is still on
+    its way to the radio.
+    """
     stack = _QueueStack()
     gate: asyncio.Event | None = None
     unkey: ManagedTxSubmission | None = None
@@ -760,22 +808,12 @@ async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_plan is ReleasePlan.FORCE_RELEASE
         ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
-        refused = await _ws_command(
-            stack, stack.handler("b", ws=ws), ws, "refusal-1", "ptt_on"
+        answer = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "early-1", "ptt_on"
         )
-        assert refused == WIRE["wsReleasing"]
-        records = [
-            record
-            for record in caplog.records
-            if record.name == "rigplane.web.handlers.control"
-            and record.getMessage().startswith("control: command 'ptt_on' failed:")
-        ]
-        assert len(records) == 1
-        line = _DIAGNOSTIC_FORMATTER.format(records[0])
-        assert line.endswith(
-            f"control: command 'ptt_on' failed: {refused['message']}"
-            f" code={refused['code']}"
-        )
+        assert answer["ok"] is True
+        state = (await stack.authority.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.PTT
     finally:
         if gate is not None:
             gate.set()

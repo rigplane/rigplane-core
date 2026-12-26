@@ -20,6 +20,8 @@ const mockProps = {
   hasRit: true,
   hasXit: true,
   ritDomain: undefined as ControlDomain | null | undefined,
+  xitKnown: true,
+  xitUnavailableReason: undefined as string | undefined,
 };
 
 const mockHandlers = {
@@ -54,7 +56,7 @@ beforeEach(() => {
   Object.assign(mockProps, {
     ritActive: false, ritOffset: 0, xitActive: false, xitOffset: 0,
     hasRit: true, hasXit: true,
-    ritDomain: undefined,
+    ritDomain: undefined, xitKnown: true, xitUnavailableReason: undefined,
   });
   mockHandlers.onRitToggle = vi.fn();
   mockHandlers.onXitToggle = vi.fn();
@@ -446,5 +448,17 @@ describe('RitXitPanel — offset box geometry (MOR-2667)', () => {
     expect(widest).toBe('+10.00 kHz');
     expect(rule![1]).toContain(`min-inline-size: ${widest.length}ch`);
     expect(rule![1]).toContain('tabular-nums');
+  });
+});
+
+describe('XIT while the other side transmits (MOR-6307)', () => {
+  it('stays in the panel, greyed, with the reason as its tooltip', () => {
+    const reason = 'XIT works on the side that transmits. Select that side first.';
+    const target = mountPanel({ xitKnown: false, xitUnavailableReason: reason });
+    const key = (name: string) => [...target.querySelectorAll('button')]
+      .find((button) => button.textContent?.trim() === name)!;
+    expect(key('XIT').disabled).toBe(true);
+    expect(key('XIT').title).toBe(reason);
+    expect(key('RIT').disabled).toBe(false);
   });
 });

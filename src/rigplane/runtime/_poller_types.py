@@ -508,6 +508,7 @@ class PttOff:
 @dataclass(frozen=True, slots=True)
 class SetBand:
     band: int  # CI-V band code: 0x00=160m, 0x01=80m, ... 0x09=6m
+    receiver: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,7 +763,8 @@ class SetMemoryMode:
 
 @dataclass(frozen=True, slots=True)
 class MemoryWrite:
-    pass
+    channel: int | None = None
+    group: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

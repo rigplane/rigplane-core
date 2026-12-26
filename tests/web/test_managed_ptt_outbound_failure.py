@@ -188,27 +188,28 @@ def _exercise_key_up_outbound_failure(
         release_admitted = asyncio.Event()
         return_admission = asyncio.Event()
         releases: list[ManagedTxSubmission] = []
-        submit_ptt = authority.submit_ptt
+        start_ptt_submission = authority.start_ptt_submission
 
-        async def observe_release(
-            on: bool,
-            owner: str,
-            *,
-            ready: asyncio.Future[Any] | None = None,
-            expires_at_monotonic: float | None = None,
-        ) -> ManagedTxSubmission:
-            assert on is False
+        def observe_release(
+            on: bool, owner: str, **kwargs: Any
+        ) -> asyncio.Task[ManagedTxSubmission]:
+            pending = start_ptt_submission(on, owner, **kwargs)
+            if on:
+                return pending
+            assert owner == auxiliary.tx_owner
             release_started.set()
-            submission = await submit_ptt(
-                on, owner, ready=ready, expires_at_monotonic=expires_at_monotonic
-            )
-            releases.append(submission)
-            release_admitted.set()
-            # Hold only publication to the handler; admission/settlement stay real.
-            await return_admission.wait()
-            return submission
 
-        monkeypatch.setattr(authority, "submit_ptt", observe_release)
+            async def publish() -> ManagedTxSubmission:
+                submission = await pending
+                releases.append(submission)
+                release_admitted.set()
+                # Hold publication to the handler, after real admission.
+                await return_admission.wait()
+                return submission
+
+            return asyncio.create_task(publish())
+
+        monkeypatch.setattr(authority, "start_ptt_submission", observe_release)
 
         def command(
             command_id: str, command_name: str, values: dict[str, object]

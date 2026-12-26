@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
-  import { getHostUi } from '$lib/local-extensions/host-ui';
+  import { getHostUi, subscribeHostSnapshot, type RadioLinkNotice } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
   import { isStackedTraceEnabled, isStackedTraceUnavailable, setStackedTraceEnabled } from '$lib/stores/stacked-trace.svelte';
   import { hasTx, hasDualReceiver, hasAnyScope, hasSpectrum, hasCapability, receiverLabel } from '$lib/stores/capabilities.svelte';
@@ -39,12 +39,13 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
-  import { txClaim } from '../../semantic/rx-tx-surface';
+  import { isReleaseUnconfirmedNotice, txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
   import EssentialsPanel from '../panels/EssentialsPanel.svelte';
   import PttFab from '../controls/PttFab.svelte';
+  import { pttKeyLabel } from '../controls/ptt-key-label';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
   import { ValueControl } from '../controls/value-control';
   import { rfPowerDisplay, validRfPowerScale } from '../../primitives/scalar/value-control-core';
@@ -60,6 +61,7 @@
   import { getTxPermit } from '$lib/utils/tx-permit';
   import { getStepsForMode, formatStep, formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
   import { isSmeterCalibrated } from '../meters/smeter-scale';
+  import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
   // MOR-1409 A13a: reads come from the A11/A12-hardened canonical projections
   // and commands from the sanctioned adapter layer. The retired state-adapter
   // twin under components-v2 is the stale side of a 15-of-15 divergence (it
@@ -85,7 +87,7 @@
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { projectHeaderFrequency } from '$lib/runtime/adapters/tx-capabilities';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
-  import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
+  import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
   import { onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
@@ -99,6 +101,9 @@
   let radioPowerOn = $derived(getRadioPowerOn());
   let powerLabel = $derived(t(radioPowerOn === true ? 'core.statusbar.power.labelOff'
     : radioPowerOn === false ? 'core.statusbar.power.labelOn' : 'core.statusbar.power.labelUnknown'));
+  // The global host already gives the reason while its link notice is visible.
+  let radioLinkNotice = $state<RadioLinkNotice | null>(null);
+  onDestroy(subscribeHostSnapshot((snapshot) => { radioLinkNotice = snapshot.radioLinkNotice; }));
   // The reason text the desktop status bar adds to its radio indicator's
   // title; '' while no reason applies, which hides the line. While
   // `runtime.state` is null (no state has arrived) no reason is shown.
@@ -111,7 +116,10 @@
 
   // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
   // shared rule on `[data-link-fault]`); this layout has no status bar, its
-  // `.m-radio-link-line` states the fault and is exempt from the filter there.
+  // `.m-radio-link-line` states the fault. In landscape the line lives in the
+  // `.m-ls-overlay` column; app.css skips the column and filters its children
+  // instead, so the stale bar veils with the face and only the line keeps
+  // its colour.
   let linkFault = $derived(deriveLinkFault({
     everConnected: hasEverConnected(),
     wsConnected: getWsConnected(),
@@ -287,12 +295,14 @@
     // spectrum — the same `hasSpectrum()` gate as the panorama itself.
     ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope') }] : []),
     { id: 'scan', label: t('core.mobile.chip.scan') },
-    // MOR-4299 (item 3): the MEMORY chip carries the desktop's semantic
-    // Memory instrument (same controller/handlers/dialog). Ungated, like
-    // the desktop: the surface's own radio-side list keeps the
-    // `memory_read` gate (`memoryReadable` in SemanticRadioSurfaces), so a
-    // radio without it (e.g. IC-7300) still gets the memory channels here.
-    { id: 'memory', label: t('core.mobile.chip.memory') },
+    // MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the
+    // one Memory window directly instead of switching to a dead page. It
+    // never becomes the selected tab, so closing the window leaves the
+    // operator on the previous tab. Ungated, like the desktop: the window's
+    // own radio place keeps the `memory_read` gate (`memoryReadable` in
+    // SemanticRadioSurfaces), so a radio without it (e.g. IC-7300) still
+    // gets the number grid and the local channels.
+    { id: 'memory', label: t('core.mobile.chip.memory'), dialog: true },
     { id: 'rf', label: t('core.mobile.chip.rf') },
     // DSP chip carries the level/threshold controls that ESSENTIALS exposes
     // only as on/off toggles (codex P2 on PR #925 — removing the SETUP
@@ -309,6 +319,21 @@
       activeChipId = 'essentials';
     }
   });
+
+  /**
+   * MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the one
+   * Memory window directly instead of switching to a page. The selected tab
+   * never changes, so closing the window leaves the operator on the previous
+   * tab. The chip keeps focus so the dialog returns it here on close.
+   */
+  function selectChip(id: string, opener: HTMLElement): void {
+    if (id === 'memory') {
+      opener.focus();
+      openMemoryWindow();
+      return;
+    }
+    activeChipId = id;
+  }
 
   // ── Tuning strip ──
   // MOR-1486 ruling B: `tuningStep` here is local `$state`, disconnected
@@ -505,8 +530,9 @@
 
   let owned = $derived(txState.intent === 'momentary');
   // MOR-5457: a retained (stale) claim carries no intent; a stale snapshot
-  // from any other source must not read as latched either — it would hide
-  // the landscape PTT and route a new press to force-off.
+  // from any other source must not read as latched either — MOR-6429 keeps
+  // the landscape PTT mounted while locked, so a stale latch would read
+  // TX LOCK and route a new press to force-off instead of keying.
   let latched = $derived(txState.fresh && txState.intent === 'latched');
   // The server projection is the only displayed RF truth; stale never means RX.
   let managedTxRf: 'on' | 'off' | 'unknown' = $derived(
@@ -524,6 +550,12 @@
   // only once the readback says on, the unconfirmed mark where the radio
   // declares no TX readback.
   let pttFabClaim = $derived(txClaim(txState));
+  // MOR-6189: the repeats of our PTT-off ended and the radio still reports
+  // transmit. The release is no longer owed, so portrait must add UNKEY here
+  // or it would offer no way to send the release again.
+  let releaseGivenUpOnAir = $derived(
+    pttFabClaim === 'on-air' && isReleaseUnconfirmedNotice(txState.notice),
+  );
 
   // ── TX indicator color: the information channel (managed RF state, then
   // where the frequency sits against the listed ranges) ──
@@ -559,16 +591,22 @@
     cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   });
   const pttHold = createPttHold({
-    press: () => { vibrate('tap'); pttGesture.down(); },
-    release: () => pttGesture.up(),
+    press: (at?: number) => { vibrate('tap'); pttGesture.down(at); },
+    release: (at?: number) => pttGesture.up(at),
     abort: () => pttGesture.abort(),
   });
   const pttButton = pttHold.attach;
+  // MOR-5766: every stop control sends on the pointer's way
+  // down, through the one shared `createUnkeyPress` rule next to
+  // `createPttHold` — the element may be gone by release. The buttons keep
+  // their labels, titles, focus and tab order.
+  const unkeyPress = createUnkeyPress({ stop: () => { void txCtl.forceOff(); } });
+  const unkeyButton = unkeyPress.attach;
   // Losing TX capability ends the transmission even while the finger is down.
   $effect(() => {
     if (!txCapable) { pttHold.abort(); pttGesture.abort(); }
   });
-  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); });
+  onDestroy(() => { pttHold.destroy(); pttGesture.destroy(); unkeyPress.destroy(); });
 
   // ── ATU (long-press = tune) ──
   let atuTimer: ReturnType<typeof setTimeout> | null = null;
@@ -634,21 +672,154 @@
     finiteValue(meter.rfPower) !== null && finiteValue(meter.swr) !== null
       && finiteValue(meter.alc) !== null
   );
+  // MOR-6056 web part: keeps `--m-line-h` on the portrait overlay host at
+  // the live height of whichever status line it currently holds (the lines
+  // swap: link-loss paragraph ↔ RX-audio component ↔ none). The sticky
+  // anchor's `top` is computed from that height, so the line lets go of the
+  // panorama's lower edge exactly when its own top edge reaches the top of
+  // the scroll area. The host itself is zero-height, so a MutationObserver
+  // re-arms the ResizeObserver on each new line element.
+  function overlayLineHeight(host: HTMLElement) {
+    let observed: Element | null = null;
+    // ResizeObserver is absent in the component-test DOM (happy-dom): there
+    // the fallback 56 px stands; in the browser the observer keeps
+    // --m-line-h exact.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    const mutations = new MutationObserver(() => sync());
+    function sync() {
+      const child = host.firstElementChild;
+      if (child !== observed) {
+        resize?.disconnect();
+        observed = child;
+        if (child) resize?.observe(child);
+      }
+      host.style.setProperty('--m-line-h', `${child ? child.getBoundingClientRect().height : 56}px`);
+    }
+    mutations.observe(host, { childList: true });
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        mutations.disconnect();
+      },
+    };
+  }
+
+  // MOR-6056 web part, extended by MOR-6352: publishes the live LOWER edge
+  // of the phone's header as `--m-header-bottom`, in viewport pixels — in
+  // landscape the overlay column (the bar plus whichever status line
+  // shows), in portrait the header block (the frequency plus the
+  // mode/filter row below it). One property for both: only one orientation
+  // is mounted at a time. The bar stands at the safe-area inset, so the
+  // edge includes it. The toast stack reads it (below the frequency in
+  // either orientation — a notice never covers the digits) and so do the
+  // scope's own messages (SpectrumPanel's landscape rule keeps 6 px below
+  // it); no fixed number for a bar's or a line's height anywhere.
+  // MOR-6352: published on `document.documentElement`, not the layout
+  // root — the toast stack mounts outside that root and cannot inherit
+  // from it. Everything inside the page still inherits the value, so the
+  // landscape reader computes the same value as before.
+  // Rotation mounts the other orientation's publisher in the same flush
+  // the old one leaves in, in either order — the destroy below must not
+  // delete the value the new bar has just published. Only the column
+  // element that wrote last owns the property.
+  let headerBottomWriter: HTMLElement | null = null;
+  function overlayColumnBottom(column: HTMLElement) {
+    const host = document.documentElement;
+    // Only the VISIBLE parts of the column count: the restoring line keeps
+    // its layout space during its 1 s delayed appearance
+    // (`visibility: hidden`), and a recovery that ends before that must
+    // not move a scope message.
+    const sync = () => {
+      let bottom = column.getBoundingClientRect().top;
+      for (const part of Array.from(column.children)) {
+        if (getComputedStyle(part).visibility === 'hidden') continue;
+        bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
+      }
+      host.style.setProperty('--m-header-bottom', `${bottom}px`);
+      headerBottomWriter = column;
+    };
+    // The line's appearance changes no size, so the ResizeObserver stays
+    // silent then; its `animationend` bubbles to the column and the edge
+    // follows at once — no timer, no second copy of the 1 s.
+    // ResizeObserver is absent in the component-test DOM (happy-dom):
+    // there the edge is read once, on mount.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    // A line swapped for another of the same height changes no size and
+    // ends no animation either (the link-loss line replaces the restoring
+    // line while that is still hidden in its first second, and the removed
+    // line never fires `animationend`), so the swap itself is watched: the
+    // column's child list, the way the portrait host's action above does.
+    const mutations = new MutationObserver(() => sync());
+    resize?.observe(column);
+    // Portrait: the action stands on the `.m-vfo-meta` row, but the sticky
+    // `.m-vfo-bar` header above it can change height — the receiver
+    // selector comes and goes with `hasDualReceiver()`, the safe area and
+    // `--rp-chrome-top` move the block — and then the row moves without
+    // resizing, so its own observer stays silent. Watch that block too.
+    const above = column.closest('.m-layout')?.querySelector('.m-vfo-bar');
+    if (above && above !== column) resize?.observe(above);
+    mutations.observe(column, { childList: true });
+    column.addEventListener('animationend', sync);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        mutations.disconnect();
+        column.removeEventListener('animationend', sync);
+        // MOR-6352: the document-scoped edge must not outlive the bar —
+        // without this a toast on a later page would keep the old floor —
+        // but a rotated-away bar must not take the new bar's value with it.
+        if (headerBottomWriter === column) {
+          headerBottomWriter = null;
+          host.style.removeProperty('--m-header-bottom');
+        }
+      },
+    };
+  }
+  // MOR-6531: the live height of the notice above the tuning strip, 0 while
+  // none shows, as `--m-mod-notice-height` on the document element: the
+  // collapsed extension buttons float above the strip outside this layout and
+  // must stay above the notice too, or they would cover its close button.
+  function modNoticeHeight(host: HTMLElement) {
+    const root = document.documentElement;
+    const sync = () => root.style.setProperty('--m-mod-notice-height', `${host.getBoundingClientRect().height}px`);
+    // Absent in the component-test DOM, as above.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
+    resize?.observe(host);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+        root.style.removeProperty('--m-mod-notice-height');
+      },
+    };
+  }
 </script>
+
+<!-- MOR-6056: the ONE definition of a status line — the link-loss line or
+     the RX-audio line, never both; the link-loss line wins. Both
+     orientations render it: landscape from the overlay column directly
+     under the bar, portrait from one host (in the flow without a spectrum,
+     the zero-height sticky anchor over a spectrum). Same DOM and test ids
+     from either branch. -->
+{#snippet statusLine()}
+  {#if radioLinkLine}
+    {#if !radioLinkNotice}
+      <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {/if}
+  {:else}
+    <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+  {/if}
+{/snippet}
 
 {#if isLandscape}
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
 <div class="m-landscape" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
-  <!-- Radio-link reason line: in the layout flow, so .m-ls-body (spectrum and
-       overlay bar) starts below it. -->
-  {#if radioLinkLine}
-    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-  {/if}
-  <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   <div class="m-ls-body">
   <!-- MOR-2511 — a radio without a spectrum renders no stage at all; the
-       overlay below is absolutely positioned inside .m-ls-body and does not
+       overlay below is absolutely positioned over .m-ls-body and does not
        depend on this element. Pinned by the no-spectrum orientation tests in
        MobileRadioLayout.component.svelte.test.ts. -->
   {#if hasSpectrum()}
@@ -659,7 +830,7 @@
       <SemanticRadioSurfaces>
         {#snippet children(instruments: InstrumentComposition)}
           {#key getScopeViewEpoch()}
-          <SpectrumPanel hideAutoStepToggle={true}
+          <SpectrumPanel hideAutoStepToggle={true} messageLayer={true}
             scopeRegion={instruments.managedScope}
             scopeDemanded={instruments.managedScope?.demanded ?? true}
             onScopeDemandChange={instruments.managedScope?.setDemand} />
@@ -668,7 +839,18 @@
       </SemanticRadioSurfaces>
     </div>
   {/if}
-  <div class="m-ls-overlay">
+  </div>
+  <!-- MOR-6056: the top overlay is ONE absolutely positioned column holding
+       the bar first and, below it, whichever status line is showing — the
+       link-loss line or the RX-audio line, never both. The line takes no
+       layout space (it is drawn over the scope), so the bar — the mode keys,
+       tuning, UNKEY and PTT — never moves when a line shows or hides. -->
+  <div class="m-ls-overlay" use:overlayColumnBottom>
+    <div class="m-ls-bar">
+    <!-- MOR-6431: the readings and the mode keys share one wrapping box, so
+         on a phone too narrow for one row they go under each other instead
+         of over each other; the control keys beside it keep their place. -->
+    <div class="m-ls-info">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
@@ -698,6 +880,7 @@
       <span class="m-ls-dbm">{formatDbmDisplay(meter.signal)}</span>
     </div>
     {/if}
+    </div>
     <div class="m-ls-controls">
       <button class="m-ls-step-btn" onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
@@ -715,25 +898,47 @@
              cleared the live capability view. -->
         <button
           type="button"
+          {...{ [UNKEY_ATTRIBUTE]: '' }}
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
           title="Unkey transmitter"
-          onclick={() => txCtl.forceOff()}
+          use:unkeyButton
         >UNKEY</button>
-        {#if txCapable && !latched}
+        {#if txCapable && pttFabClaim !== 'owed-on-air'}
+          <!-- MOR-6189: a release that is only owed or unconfirmed (claim
+               'owed' — the radio does NOT report transmit) keeps PTT in
+               this row and working, with UNKEY beside it. MOR-6429: a
+               locked transmission keeps it too — the latch's second tap
+               must land on this same key (the portrait FAB never leaves
+               its place either), so the PTT stays mounted while locked.
+               The text is the shared `pttKeyLabel` rule, so the locked key
+               reads TX LOCK / TX… LOCK / KEYING… exactly like the FAB.
+               While locked the key only releases (title names the UNKEY
+               action; the text names the key, so no aria-label), and like
+               the FAB it carries no capability gate — Unkey is never
+               gated. Only while a release is still owed and the radio
+               itself REPORTS transmit (claim 'owed-on-air') does UNKEY
+               take PTT's place. The same ONE `txClaim` rule the portrait
+               control reads. -->
           <button
+            type="button"
             class="m-ls-ptt"
-            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
+            {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
             class:m-ptt-held={owned}
+            class:m-ptt-latched={latched}
             use:pttButton
-            title={t('core.mobile.tx.pushToTalk')}
+            title={latched ? t('core.mobile.tx.unkey') : t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
+            {pttKeyLabel(pttMode, pttFabClaim)}
           </button>
         {/if}
       {/if}
     </div>
-  </div>
+    </div>
+    <!-- MOR-6056: the one status line (the top-level `statusLine` snippet),
+         directly under the bar and never on top of a key of the bar. -->
+    {@render statusLine()}
   </div>
   {#if stepPickerOpen}
     <div
@@ -824,8 +1029,11 @@
       <!-- MOR-2852: the meta row lives inside this hosted snippet — only
            here do `instruments.receiverInstruments` exist. It keeps its
            old spot under the frequency: same bg, same gaps, followed by
-           the S-meter bar exactly as before the move. -->
-      <div class="m-vfo-meta">
+           the S-meter bar exactly as before the move.
+           MOR-6352: the row is also the portrait header publisher —
+           it is the header block's lowest part, so its lower edge is the
+           block's lower edge, published the way the landscape column is. -->
+      <div class="m-vfo-meta" use:overlayColumnBottom>
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
         {#if memoryTag}
@@ -862,12 +1070,17 @@
         {/if}
       </div>
 
-      <!-- Radio-link reason line: outside the scrolling .m-content, directly
-           under the S-meter bar. -->
-      {#if radioLinkLine}
-        <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+      <!-- MOR-6056 web part: the phone's status lines come from the ONE
+           top-level `statusLine` snippet and are rendered by ONE host at a
+           time. Without a spectrum the host keeps its old place in the
+           layout flow, directly under the S-meter bar: the first thing
+           below is the chip row and a line over it would cover keys. With a
+           spectrum the host is the zero-height sticky anchor inside
+           .m-content below — the two branches never render together, so
+           there is never a second copy of the line. -->
+      {#if !hasSpectrum()}
+        <div class="m-line-host">{@render statusLine()}</div>
       {/if}
-      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
 
       <!-- ═══ SCROLLABLE CONTENT ═══ -->
       <main class="m-content">
@@ -885,6 +1098,25 @@
               onScopeDemandChange={managedScopeRegion?.setDemand} />
             {/key}
           </section>
+          <!-- MOR-6056 web part: over a spectrum the one status line lives
+               at the LOWER edge of the panorama block, over the waterfall
+               (the bottom ≤80 px band, always waterfall thanks to
+               MIN_WATERFALL_HEIGHT), directly above the TX fault line and
+               the chip row. The host is a zero-height sticky anchor right
+               after the panorama: the line is bottom-anchored to it (bottom:
+               100%), takes no layout space and nothing moves when it comes
+               or goes — and the anchor sits OUTSIDE the keyed panel above,
+               so a scope remount never costs the line its state (pending
+               Retry, refusal). The anchor sticks at top: H (H = the live
+               line height in --m-line-h, kept current by the
+               overlayLineHeight action): while the panorama scrolls up the
+               line rides its lower edge, and once the line's own top edge
+               would pass the top of the scroll area the anchor sticks and
+               the line stays there like a sticky heading while the keys
+               scroll out from under it. -->
+          <div class="m-line-host m-line-overlay" use:overlayLineHeight>
+            {@render statusLine()}
+          </div>
         {/if}
 
         <!-- MOR-2816 (owner ruling 2026-09-28): the portrait VFO / RX-TX deck
@@ -901,7 +1133,7 @@
     <MobileChipBar
       chips={mobileChips}
       activeId={activeChipId}
-      onSelect={(id) => (activeChipId = id)}
+      onSelect={selectChip}
     />
 
     <!-- Active-chip content area (single panel mounted at a time) -->
@@ -999,19 +1231,6 @@
           <ScanPanel />
         </CollapsiblePanel>
       </section>
-    {:else if activeChipId === 'memory'}
-      <section class="m-section" id="m-chip-panel-memory" role="tabpanel">
-        <!-- MOR-4299 (item 3): the desktop's semantic Memory instrument —
-             the same MemoryListController, the same getMemoryHandlers()
-             intents, the same dialog (SemanticRadioSurfaces' memorySurface
-             snippet); its SemanticControlPanel frame carries the MEMORY
-             title, so no panel wrapper of this layout's own. The explicit
-             `true` (allowBare) is the MOR-2895 SCOPE-tab precedent: the
-             mobile manifest declares no `memory` zone, and the hosted
-             mount's allowBareSurfaces is false, so without it `zoned()`
-             rendered NOTHING here. -->
-        {@render instruments.memory(true)}
-      </section>
     {:else if activeChipId === 'rf'}
       <section class="m-section" id="m-chip-panel-rf" role="tabpanel">
         <CollapsiblePanel title="RF" panelId="m-rf-quick" collapsible={false}>
@@ -1106,8 +1325,8 @@
   </main>
   <!-- ═══ TX SETTINGS MODAL ═══ -->
   <BottomSheet bind:open={txSettingsOpen} title={t('core.mobile.sheet.txSettings')}>
-          <!-- MOR-1245 — while this sheet is open, the fixed overlay below
-               stays the one banner: TxPanel's inline copy is suppressed. -->
+          <!-- MOR-1245 — while this sheet is open, the layout's own notice
+               floats above it and stays the one banner: TxPanel's inline copy is suppressed. -->
           <TxPanel showManagedTotControl={true} suppressModInputTxWarning
             scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
           <!-- One home for the microphone controls on the phone: inline in this
@@ -1122,6 +1341,20 @@
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
+
+  <!-- MOR-617 / MOR-6531: the MOD-input TX notice, in the page flow between
+       the scrolling keys and the strip: the key area gets shorter and
+       scrolls, no key lies under the notice, and PTT keeps its place under
+       the finger that has just brought the notice up. Outside the scroller,
+       so an operator cannot scroll past it while keying (MOR-1094). While
+       the TX settings sheet is open it floats above that sheet instead: the
+       sheet has its own PTT, covers this row, and carries no notice of its
+       own (MOR-1245). -->
+  {#if txCapable}
+    <div class="m-mod-input-warning" class:m-mod-input-flow={!txSettingsOpen} use:modNoticeHeight>
+      <ModInputTxWarning />
+    </div>
+  {/if}
 
   <!-- ═══ TUNING STRIP ═══ -->
   <nav class="m-tuning-strip" data-bottom-bar>
@@ -1176,21 +1409,44 @@
          Both buttons attach the layout's one `pttHold`; the FAB adds
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
-    {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
-      <!-- MOR-5456 (round 4): the same ONE claim that keeps the
-           possible-TX lamp lit — while a release is owed/unconfirmed
-           the portrait control offers UNKEY through the existing
-           forceOff path, never PTT. Tapping releases; it never keys,
-           and nothing new blocks transmit. MOR-5457: this branch reads
-           the shared claim alone, so a real socket close (which clears
-           the live capability view) cannot remove the release action. -->
+    {#if pttFabClaim === 'owed' || releaseGivenUpOnAir}
+      <!-- MOR-6189: a release that is only owed or unconfirmed — the
+           radio does NOT report transmit — never takes PTT away (the
+           product owner's rule: an unconfirmed release never blocks
+           transmit). The same ONE claim (`txClaim` in
+           semantic/rx-tx-surface.ts, the rule the possible-TX lamp
+           already reads) drives this: UNKEY is offered IN ADDITION, a
+           compact key in this same strip ahead of the FAB's reserved
+           place — no new row, nothing below moves, both stay under the
+           thumb. Ungated, as Unkey always is (MOR-5457: a real socket
+           close clears the live capability view and must not remove
+           the release action). Tapping releases through the existing
+           forceOff path; it never keys. -->
       <button
         type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
+        class="m-strip-unkey"
+        aria-label="Unkey transmitter"
+        title={t('core.mobile.tx.unkey')}
+        data-testid="ptt-strip-unkey"
+        use:unkeyButton
+      >UNKEY</button>
+    {/if}
+    {#if pttFabClaim === 'owed-on-air'}
+      <!-- MOR-5456 (round 4), narrowed by MOR-6189: ONLY while the
+           radio itself REPORTS transmit does UNKEY take the FAB's own
+           72px place — never an idle PTT while the transmitter is
+           reported keyed. Tapping releases through the existing
+           forceOff path; it never keys, and nothing new blocks
+           transmit. Ungated, as above. -->
+      <button
+        type="button"
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-portrait-unkey"
         aria-label="Unkey transmitter"
         title="Unkey transmitter"
         data-testid="ptt-fab-unkey"
-        onclick={() => txCtl.forceOff()}
+        use:unkeyButton
       >UNKEY</button>
     {:else if txCapable}
       <PttFab
@@ -1302,11 +1558,12 @@
 <!-- Global feedback / power-health / TX indication are hosted by
      AppGlobalHost at the App composition root (MOR-1059). -->
 
-<!-- MOR-617: floating MOD-input TX warning — keying happens via the FAB or
-     the landscape strip, so the banner must be visible outside the TX
-     settings sheet (where TxPanel renders its inline copy). The wrapper is
-     pointer-transparent; the banner itself stays clickable. -->
-{#if txCapable}
+<!-- MOR-617: floating MOD-input TX warning, landscape only (MOR-6531: the
+     portrait one stands in the page flow above). Landscape has no flow to
+     stand in — a full-screen panorama under the bar — so it floats over the
+     waterfall, clear of the bar's keys. The wrapper is pointer-transparent;
+     the banner itself stays clickable. -->
+{#if txCapable && isLandscape}
   <div class="m-mod-input-warning">
     <ModInputTxWarning />
   </div>
@@ -1321,7 +1578,9 @@
 
   .m-radio-power {
     min-height: 44px;
-    margin: 12px;
+    /* MOR-6245: 14 px below — the button sits directly above the setup
+       sheet's first section card. */
+    margin: 12px 12px 14px;
     color: var(--v2-text-primary, #fff);
     background: var(--v2-bg-input, #1a1a2e);
     border: 1px solid var(--v2-border, #2a2a3e);
@@ -1337,16 +1596,28 @@
     bottom: calc(96px + env(safe-area-inset-bottom, 0px));
     z-index: 9000;
     pointer-events: none;
+    /* MOR-6531: the shared banner only tints what is behind it; on the phone
+       this opaque box is behind it, never the page. */
+    border-radius: 4px;
+    background: var(--v2-bg-card, #111);
   }
 
   .m-mod-input-warning > :global(*) {
     pointer-events: auto;
   }
 
-  @media (orientation: portrait) {
-    .m-mod-input-warning {
-      right: max(96px, calc(84px + env(safe-area-inset-right, 0px)));
-    }
+  /* MOR-6531: portrait — a plain row of the page. The spacing sits on the
+     banner, so the row has no height while there is none. */
+  .m-mod-input-warning.m-mod-input-flow {
+    position: static;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    border-radius: 0;
+  }
+
+  .m-mod-input-flow > :global(*) {
+    margin: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
   }
 
   /* ── Landscape layout ── */
@@ -1362,8 +1633,9 @@
     flex-direction: column;
   }
 
-  /* Everything below the radio-link line: the spectrum and, absolutely
-     positioned inside it, the overlay bar. */
+  /* The landscape body: the spectrum fills it. The overlay bar and the one
+     status line float above it (see .m-ls-overlay) — nothing inside this
+     box moves when a line shows or hides. */
   .m-ls-body {
     flex: 1;
     min-height: 0;
@@ -1386,31 +1658,75 @@
     border-radius: 0 !important;
   }
 
+  /* MOR-6056: the overlay is the one absolutely positioned top COLUMN — the
+     bar row (.m-ls-bar) first, then whichever status line is showing. The
+     placement is what the bar always had — safe-area insets, z-index — so
+     the bar keeps its place and size whether or not a line shows. The column
+     itself paints nothing and catches nothing: while the restoring line is
+     only `visibility: hidden` (its 1 s delayed appearance) it already has
+     height, and a black, tap-catching column would cover the top of the
+     scope for that second — the black strip and the taps belong to the
+     visible parts below, never to the column. */
   .m-ls-overlay {
     position: absolute;
     top: env(safe-area-inset-top, 0px);
     left: env(safe-area-inset-left, 0px);
     right: env(safe-area-inset-right, 0px);
     display: flex;
+    flex-direction: column;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  /* The visible parts of the column — the bar and whichever line shows —
+     take their own taps; a line that is only `visibility: hidden` hit-tests
+     nothing, so the tap there falls through to the scope. */
+  .m-ls-overlay > :global(*) {
+    pointer-events: auto;
+  }
+
+  .m-ls-bar {
+    display: flex;
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
-    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
-    background: rgb(0, 0, 0);
-    z-index: 60;
     pointer-events: auto;
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone;
+       stays dark in every theme — its text is hard-coded for a dark bar.
+       MOR-6056: the strip lives on the bar row, not the column, so the
+       not-yet-visible restoring line shows no band over the scope. */
+    background: rgb(0, 0, 0);
+  }
+
+  /* MOR-6431: wraps by content, not at a breakpoint — safe-area insets, a
+     longer step label or a fourth mode key change what fits. While it all
+     fits in one row (844 px and wider) the row is what it was. */
+  .m-ls-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .m-ls-vfo {
     display: flex;
     align-items: baseline;
     gap: 8px;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
   }
 
   .m-ls-vfo > :global(:first-child) {
     flex-shrink: 0;
+  }
+
+  /* The memory tag takes the room that is left and asks for none, so it
+     gives way (MOR-5853) before anything wraps. */
+  .m-ls-vfo > .m-vfo-memory {
+    flex: 1 1 0;
+    width: 0;
   }
 
   .m-ls-quick-modes {
@@ -1503,6 +1819,10 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    /* MOR-6431: full size and at the top right, however many lines the
+       readings beside it take: PTT and UNKEY never move or shrink. */
+    flex-shrink: 0;
+    align-self: flex-start;
   }
 
   .m-ls-step-btn {
@@ -1541,8 +1861,12 @@
     font-family: 'Roboto Mono', monospace;
     font-size: 11px;
     font-weight: 700;
-    min-width: 52px;
-    min-height: 44px;
+    /* MOR-6429: one fixed box in every state (PTT, TX, TX…, TX LOCK,
+       TX… LOCK, KEYING…) — the idle 52×44 box is unchanged, so UNKEY
+       and the bar keep their place; never narrower, never taller. */
+    width: 52px;
+    height: 44px;
+    flex-shrink: 0;
     padding: 4px 10px;
     border-radius: 4px;
     border: 2px solid var(--v2-accent-red, #ef4444);
@@ -1568,8 +1892,9 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* MOR-5456: the portrait UNKEY takes the FAB's own 72px place in the
-     tuning strip while a release is owed — same size, warning colours. */
+  /* MOR-5456 / MOR-6189: the portrait UNKEY takes the FAB's own 72px
+     place in the tuning strip only while the radio itself reports
+     transmit — same size, warning colours. */
   .m-portrait-unkey {
     width: 72px;
     height: 72px;
@@ -1585,10 +1910,54 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  /* MOR-6189: while a release is only owed (the radio does NOT report
+     transmit) UNKEY is offered IN ADDITION to PTT — a compact key inside
+     the one tuning strip, directly ahead of the FAB's reserved place.
+     No new row (nothing below moves), no overlap with PTT (a plain flex
+     sibling), both under the thumb, and the FAB keeps its exact place
+     and margins (the tuning keys give way before their 44px floor; this
+     key may shrink as the last resort, never the FAB). Warning colours,
+     as the FAB-place UNKEY. The portrait button floors give it the 16px
+     label and the 44px touch height every other phone key has. */
+  .m-strip-unkey {
+    flex: 0 1 auto;
+    min-width: 44px;
+    overflow: hidden;
+    align-self: center;
+    height: 44px;
+    padding: 0;
+    border-radius: 4px;
+    border: 2px solid #facc15;
+    background: rgba(250, 204, 21, 0.14);
+    color: #facc15;
+    font-family: 'Roboto Mono', monospace;
+    font-weight: 700;
+    letter-spacing: 0;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   .m-ls-ptt.m-ptt-held {
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
+  }
+
+  /* MOR-6429: the locked key wears the portrait latch colours (the dark
+     red of `.ptt-fab-latched`), so locked and held differ as they do on
+     the FAB. The locked labels wrap to two lines in the same 52×44 box —
+     the padding shrinks instead of the box, so TX LOCK, TX… LOCK and
+     KEYING… all fit; the idle look does not change by a pixel. */
+  .m-ls-ptt.m-ptt-latched {
+    background: #991b1b;
+    border-color: #7f1d1d;
+    color: #fff;
+    font-size: 10px;
+    line-height: 1.2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    padding: 2px 4px;
   }
 
   .m-ls-step-picker {
@@ -1804,6 +2173,66 @@
     padding: 0 4px;
     background: var(--v2-bg-darker, #0a0a14);
     border-bottom: 1px solid var(--v2-border-darker, #1a1a2e);
+  }
+
+  /* ── MOR-6056 web part: the phone status-line host ──
+     One wrapper holds whichever line is showing (link loss or the RX-audio
+     line). Without a spectrum it stays in the flow directly under the
+     S-meter bar, as before. With a spectrum it is a zero-height sticky
+     anchor directly after the panorama section: the line is bottom-anchored
+     to it — the lower edge of the 260 px panorama block, over the
+     waterfall, directly above the TX fault line and the chip row — and
+     takes no layout space, so nothing moves when a line comes or goes. The
+     anchor sticks at top: H (H = the live line height in --m-line-h, kept
+     current by the overlayLineHeight action): while the panorama scrolls up
+     the line rides its lower edge, and once the line's own top edge would
+     pass the top of the scroll area the anchor sticks and the line stays
+     there like a sticky heading while the keys scroll out from under it.
+     The host itself never catches taps — only the line inside it does. */
+  .m-line-host {
+    flex-shrink: 0;
+  }
+
+  .m-line-overlay {
+    position: sticky;
+    top: var(--m-line-h, 56px);
+    height: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  /* MOR-6056 web part: the TX-fault warning — the shared wiring's one
+     line (`txFaultRecovery`), mounted in the flow right after the
+     panorama — is painted ABOVE the pinned status line whenever the two
+     meet: with the page scrolled, the warning's place lies under the
+     pinned line, and a fault that appears then must not hide under it.
+     Same box, same size, same taps as before: only the paint order
+     changes (the line host is z-index 20). Done here, at the mount's
+     stylesheet, not in the shared wiring. */
+  .m-content :global(.tx-fault-recovery) {
+    position: relative;
+    z-index: 21;
+    /* MOR-6056 web part: opaque. Painted above the pinned line, a
+       transparent box let both texts show through each other. The page
+       behind it is the layout's gradient; the warning can meet the pinned
+       line only in the first line-height of the scroll area, where the
+       page shows the gradient's top stop — the token used here, so the
+       warning paints the page's own colour where the two meet. */
+    background: var(--v2-bg-gradient-start);
+  }
+
+  .m-line-overlay > :global(*) {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 100%;
+    /* The waterfall is always at least 80 px tall (MIN_WATERFALL_HEIGHT in
+       SpectrumPanel.svelte), and the e2e clearance suite caps every line's
+       real content at 80 px (scrollHeight and the box), so a line always
+       stays over the waterfall, also with the divider dragged fully down.
+       No max-height here: a fixed limit would HIDE an overflow instead of
+       preventing it — and would empty the 80 px test. */
+    pointer-events: auto;
   }
 
   /* ── Radio-link reason line: plain text, no icon, no animation ──
@@ -2105,16 +2534,22 @@
   }
 
   /* ── Tuning strip ── */
+  /* MOR-6379: the single source for the bottom-bar height. The strip uses it,
+     and collapsed extension pills read it (only while the strip is in the DOM)
+     to sit above the bar instead of over the PTT button. */
+  :global(:root) {
+    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
+       flex sibling of the tuning keys — the FAB's own reserved place in
+       the bottom chrome, outside the one scroller, so nothing can ever
+       scroll under it. */
+    --rp-bottom-bar-height: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
   .m-tuning-strip {
     position: relative;
     flex-shrink: 0;
     display: flex;
     align-items: stretch;
-    /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
-       flex sibling of the tuning keys — the FAB's own reserved place in
-       the bottom chrome, outside the one scroller, so nothing can ever
-       scroll under it. */
-    height: calc(76px + env(safe-area-inset-bottom, 0px));
+    height: var(--rp-bottom-bar-height);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--v2-bg-card, #111);
     border-top: 1px solid var(--v2-border-panel, #333);
@@ -2160,6 +2595,15 @@
   .m-tune-fast:active {
     background: var(--v2-accent-cyan, #22d3ee);
     color: var(--v2-bg-darkest, #000);
+  }
+
+  /* MOR-6352: on the narrowest phones the four tuning keys at their 44px
+     floor, UNKEY and PTT do not fit side by side, and PTT would stand
+     half outside the screen. The fast keys give way while UNKEY shows. */
+  @media (max-width: 359px) {
+    .m-tuning-strip:has(.m-strip-unkey) .m-tune-fast {
+      display: none;
+    }
   }
 
   .m-tune-step {
@@ -2262,6 +2706,20 @@
     border-radius: 0;
     border-left: none;
     border-right: none;
+  }
+
+  /* MOR-6245 — the setup sheet's ANTENNA section keeps the window's spacing
+     rules: 10 px between neighbouring buttons (ANT1/ANT2, ANT1/RX ANT and
+     the section heading above them) and 14 px from the last button to the
+     section below. Scoped to this sheet's panel: the same AntennaPanel in
+     the desktop sidebar keeps its own spacing. The attribute selector's
+     specificity beats the panel's scoped `.controls`/`.button-group`. */
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .controls) {
+    gap: 10px;
+    padding: 10px 10px 14px;
+  }
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .button-group) {
+    gap: 10px;
   }
 
   /* ── Mode grid (in modal) ── */

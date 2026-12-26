@@ -19,10 +19,15 @@ from ..core.state_store import (
     StateSnapshot,
     StateStore,
     is_immutable_value,
+    source_is_radio_answer,
 )
-from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
+from ..core.radio_protocol import (
+    RadioIdentityStatus,
+    RefusalObservable,
+    ReplyObservable,
+)
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
-from ..profiles import RadioProfile, resolve_radio_profile
+from ..profiles import RadioProfile, admit_memory_clear, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
 from ..radio_protocol import (
     AudioCapable,
@@ -50,6 +55,7 @@ __all__ = [
     "primary_receiver_snapshot_ids",
     "VFO_CAPABILITY_TAGS",
     "projected_af_level_sub_tag",
+    "projected_memory_write_tags",
     "projected_runtime_capabilities",
     "projected_tuning_source_tag",
     "projected_receiver_control_tags",
@@ -74,7 +80,7 @@ _SNAPSHOT_RECEIVER_IDS = {
 # ``global.vfo.*`` store paths projected to the top-level camelCase leaves, in
 # wire order with their unobserved value. ``tuning_source`` /
 # ``memory_channel`` / ``memory_channel_name`` are only what the radio itself
-# reported; ``last_commanded_source`` / ``last_recalled_channel`` are what we
+# reported; ``last_commanded_source`` / ``last_recalled_*`` are what we
 # last commanded (ACKed), never the radio's mode. The leaves live in the
 # StateStore only: no ``RadioState`` attribute backs them, so their null
 # defaults are pinned here rather than read off a default ``RadioState``.
@@ -83,6 +89,7 @@ _GLOBAL_VFO_STATE_DEFAULTS: dict[str, object] = {
     "memory_channel": None,
     "memory_channel_name": None,
     "last_commanded_source": None,
+    "last_recalled_group": None,
     "last_recalled_channel": None,
 }
 _GLOBAL_VFO_FIELDS = frozenset(_GLOBAL_VFO_STATE_DEFAULTS)
@@ -739,6 +746,7 @@ def projected_runtime_capabilities(
         | projected_af_level_sub_tag(radio, caps)
         | projected_tuning_source_tag(radio)
         | projected_receiver_control_tags(radio)
+        | projected_memory_write_tags(radio)
     )
 
 
@@ -777,6 +785,36 @@ def projected_tuning_source_tag(radio: "Radio | None") -> frozenset[str]:
         return frozenset()
     admitted = supports("select_tuning_source") is True
     return frozenset({"select_tuning_source"}) if admitted else frozenset()
+
+
+def projected_memory_write_tags(radio: "Radio | None") -> frozenset[str]:
+    """Return the channel-write tags this radio admits (MOR-6205): the
+    Memory window's Store and Clear.
+
+    ``memory_write`` is ``set_memory_mode`` (the select, carrying the
+    group on a grouped radio) plus ``memory_write`` — the old window's
+    Store path. ``memory_clear`` additionally passes
+    :func:`~rigplane.profiles.admit_memory_clear`, the same check the
+    command makes before it queues anything
+    (``web/handlers/control.py: _enqueue_rc_memory``) and the backend before
+    it sends. The decision reads the profile's declared data only, never a
+    model name. No observed reading enters the answer.
+    """
+    if not isinstance(radio, MemoryCapable):
+        return frozenset()
+    supports = getattr(radio, "supports_command", None)
+    if not callable(supports):
+        return frozenset()
+    if supports("set_memory_mode") is not True or supports("memory_write") is not True:
+        return frozenset()
+    tags = {"memory_write"}
+    if supports("memory_clear") is not True:
+        return frozenset(tags)
+    try:
+        admit_memory_clear(getattr(radio, "profile", None))
+    except Exception:
+        return frozenset(tags)
+    return frozenset(tags | {"memory_clear"})
 
 
 # Per-receiver control tags (MOR-2588) and the declared field path each one
@@ -1004,7 +1042,7 @@ def store_has_radio_observation(store: "StateStore") -> bool:
     """
 
     return any(
-        field.source.source != "local_reconcile" for field in store.snapshot().fields
+        source_is_radio_answer(field.source) for field in store.snapshot().fields
     )
 
 
@@ -1038,6 +1076,10 @@ def classify_radio_health(
     started while the radio's serial port could not be opened: the verdict
     is ``radio_not_connected`` while the latest port open failed
     (``last_error`` set), otherwise ``radio_powered_off_likely``.
+
+    ``radio.radio_refusing`` (MOR-5777) is the backend's own evidence for the
+    same verdict on an open link: the radio refuses every request
+    (``core/serial_health.py: SerialLinkHealth.record_refusal``).
 
     ``operator_disconnected`` (MOR-3452) is the web server's record of an
     intentional operator disconnect: the verdict is ``idle`` /
@@ -1151,6 +1193,20 @@ def classify_radio_health(
             "sinceMs": 0,
             "lastError": last_error_value,
             **os_error_field,
+        }
+
+    if (
+        control_connected
+        and isinstance(radio, RefusalObservable)
+        and radio.radio_refusing is True
+    ):
+        return {
+            "serverReachable": True,
+            "radioLink": radio_link,
+            "readiness": "stalled",
+            "likelyCause": "radio_powered_off_likely",
+            "sinceMs": 0,
+            "lastError": last_error_value,
         }
 
     if ready:

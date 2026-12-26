@@ -40,6 +40,7 @@ This page defines the **officially supported** public API of `rigplane`. Use the
 | Symbol | Description |
 |--------|-------------|
 | `build_hamlib_discovery_payload` | Build the stable Hamlib-assisted discovery JSON payload (`rigplane.discovery.hamlib.v1` schema). Promoted from internal `rigplane.cli` to public API in MOR-911. Canonical import: `from rigplane.backends.discovery import build_hamlib_discovery_payload` or `from rigplane import build_hamlib_discovery_payload`. |
+| `HamlibValidationPayload` | TypedDict of the `validation` object `build_hamlib_discovery_payload` emits under `hamlib.validation` when endpoints were probed: the read-only probe's facts, reported and not reconciled — `status`, `frequencyReadable`, `modeReadable`, `identityEvidence`, `audit`, `reportedModel` (the model number the endpoint gave, or `null`), `answered` (whether any read came back). Nested entries are `HamlibReportedModel` and `HamlibAuditPayload`. Canonical import: `from rigplane.backends.discovery import HamlibValidationPayload`. |
 
 ### LAN radio discovery
 
@@ -274,7 +275,18 @@ refused when unsupported, unknown, already at the requested state, or remote.
 Radio Controls opens the layout's controls dialog, or shared radio panels when
 the layout has no dialog. Layout/theme setters use
 the same workspace/theme writers as the UI; invalid IDs return `false`.
-Release layout lists exclude test layouts; development retains `sdr-test`.
+Release layout lists exclude the test layout (`sdr-test`) and the display-only
+`dual-sdr-face`, and `setLayout` returns `false` for them; development retains both.
+
+**Added in 3.6.10 (not yet released).** The host snapshot also carries
+`radioLinkNotice`: the message about the radio link that the page itself shows
+right now, so that an extension does not repeat it. `null` means none is
+visible. `switched_off`: the radio looks switched off; `powered_off`: the radio
+reports that it is off; `not_connected`: its port did not open; `radio_busy`:
+the radio is in use and the page counts down to the next attempt;
+`operator_stop`: the operator stopped the attempts (also while "Try again" is
+under way). Treat an unknown value as a visible message, and a missing field as an
+older version.
 
 Listening snapshots expose `mode` (`local`, `live`, `mute`), `level` (normalized
 radio AF or browser gain, `null` when unobserved), `target` (`radio` or
@@ -397,6 +409,8 @@ without a major version.
 - Hamlib discovery: `build_hamlib_discovery_payload` (canonical:
   `rigplane.backends.discovery`; also via `from rigplane import
   build_hamlib_discovery_payload`; promoted from internal CLI in MOR-911)
+  and its `validation` object type `HamlibValidationPayload` (canonical:
+  `rigplane.backends.discovery`)
 - LAN radio liveness: `probe_lan_radio` (canonical:
   `rigplane.backends.discovery`; also via `from rigplane import
   probe_lan_radio`; unicast "Are You There" for one known host, MOR-3669)

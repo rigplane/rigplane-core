@@ -252,7 +252,7 @@ function liveState(over: Partial<ServerState> = {}): ServerState {
 
 const liveCaps = (tags: readonly string[]): Capabilities => ({
   model: 'fixture', scope: false, audio: tags.includes('audio'), tx: true,
-  capabilities: tags, audioTxRequiredModInputSource: 5,
+  capabilities: tags, audioTx: true, audioTxRoute: 'lan', audioTxRequiredModInputSource: 5,
   receivers: 2, vfoScheme: 'main_sub', freqRanges: [], modes: [], filters: [],
   dataModeCount: 3,
   dataModeInputs: MOD_INPUT_SOURCES.map(({ value, label }) => ({ value, label })),

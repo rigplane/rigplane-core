@@ -536,7 +536,12 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
     assert all(sample["asyncioTasks"] is not None for sample in samples)
 
 
-async def test_soak_completes_when_reconnect_cycle_outlives_the_run() -> None:
+@pytest.mark.realtime(reason="a real server and radio link cross a real run deadline")
+# A spinning loop starves the event loop, and with it the wait_for below.
+@pytest.mark.timeout(120, method="thread")
+async def test_soak_completes_when_reconnect_cycle_outlives_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A cycle running past the deadline must not wedge the run.
 
     Past the deadline the periodic loops' capped wait goes negative and
@@ -546,21 +551,42 @@ async def test_soak_completes_when_reconnect_cycle_outlives_the_run() -> None:
     could never finish and no report was produced (reproduced on the
     test host: a 20 s run with ``fault_drop=1.0`` and a 25 s budget
     never returned and was killed externally). Here a real connect runs
-    under ``fault_drop=1.0`` with the cycle starting before and ending
-    after the 8 s deadline; the run must complete inside the bound.
+    under ``fault_drop=1.0``. The cycle counts as in flight from before the
+    periodic loops start and ends only after the deadline, so a stalled host
+    cannot end them before the cycle crosses it.
     """
+    duration_s = 8.0
+    finished: list[float] = []
+    wait_ready = soak_driver.SoakDriver._wait_ready
+    inner = soak_driver.SoakDriver._reconnect_cycle_inner
+
+    async def ready_with_a_cycle(driver: soak_driver.SoakDriver, *args: Any) -> bool:
+        ready = await wait_ready(driver, *args)
+        driver._cycle_active = True
+        return ready
+
+    async def cycle_at_once(driver: soak_driver.SoakDriver) -> None:
+        async with driver._exclusive:
+            await driver._reconnect_cycle()
+
+    async def past_the_deadline(driver: soak_driver.SoakDriver) -> None:
+        await asyncio.sleep(max(0.0, duration_s - driver._elapsed()))
+        await inner(driver)
+        finished.append(driver._elapsed())
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_wait_ready", ready_with_a_cycle)
+    monkeypatch.setattr(soak_driver.SoakDriver, "_reconnect_loop", cycle_at_once)
+    monkeypatch.setattr(
+        soak_driver.SoakDriver, "_reconnect_cycle_inner", past_the_deadline
+    )
     report = await asyncio.wait_for(
-        soak_driver.run_soak(
-            _smoke_config(
-                duration_s=8.0,
-                reconnect_interval_s=4.0,
-                fault_drop=1.0,
-            )
-        ),
+        soak_driver.run_soak(_smoke_config(duration_s=duration_s, fault_drop=1.0)),
         timeout=90.0,
     )
 
-    assert report["counts"]["forcedReconnects"] >= 1
+    [finished_s] = finished
+    assert finished_s >= duration_s
+    assert report["counts"]["forcedReconnects"] == 1
     assert report["verdict"] in ("PASS", "FAIL", soak_driver.VERDICT_INCOMPLETE)
 
 
@@ -927,7 +953,29 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
     and the cycle would report a violation for a release that did clear.
     The margins are wide on purpose: the holder's last beat is at most 0.8 s old when
     it stops, so its lease still has about 1.6 s left for a hold of 0.2 s.
+
+    MOR-6285: the lease here counts only the time the event loop was running. A CI
+    runner that stood still for longer than this short lease expired the waiting
+    session and failed a later cycle, which says nothing about the pair's wait.
     """
+    loop = asyncio.get_running_loop()
+    running_s = 0.0
+    tick_s = 0.05
+
+    def tick() -> None:
+        # One step per turn of the timer, however late it fires: a stalled
+        # loop adds one step, not the length of the stall.
+        nonlocal running_s, ticker
+        running_s += tick_s
+        ticker = loop.call_later(tick_s, tick)
+
+    ticker = loop.call_later(tick_s, tick)
+    real_init = soak_driver.ControllerAuthority.__init__
+
+    def init(self: Any, **kwargs: Any) -> None:
+        real_init(self, clock=lambda: running_s, **kwargs)
+
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "__init__", init)
     monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 2400)
     monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 800)
     monkeypatch.setattr(soak_driver, "TX_HOLD_S", 0.2)
@@ -948,9 +996,12 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
         return await real_command(self, name, timeout_s, params=params)
 
     monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
-    report = await soak_driver.run_soak(
-        _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
-    )
+    try:
+        report = await soak_driver.run_soak(
+            _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
+        )
+    finally:
+        ticker.cancel()
     assert len(refused) == 32, refused
     tx = report["criteria"]["txSessions"]
     assert tx["violations"] == [] and tx["status"] == "PASS", tx
@@ -2192,7 +2243,7 @@ async def test_adapter_reports_the_radios_audio_rebuild() -> None:
     session = radio.audio_session
     assert not adapter.audio_rebuilding()
 
-    repair = radio._start_audio_silence_repair()
+    repair = session._rx_repair._start_audio_silence_repair()
     assert adapter.audio_rebuilding()
     await repair
     assert not adapter.audio_rebuilding()

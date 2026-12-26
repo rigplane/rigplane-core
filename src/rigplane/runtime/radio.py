@@ -13,7 +13,6 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from .managed_tx_composition import release_managed_tx_before_retirement
 import logging
 import os
@@ -75,7 +74,9 @@ from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
+from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
+from rigplane.runtime.managed_tx_effect_lane import ReleaseLinkTiming
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -96,7 +97,12 @@ from rigplane.runtime._control_phase import (
     ControlPhaseRuntime,
     ControlPhaseSessionMechanism,
 )
-from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle, LifecycleEvent
+from rigplane.runtime.session_lifecycle import (
+    CoreRadioSessionLifecycle,
+    LifecycleErrorReason,
+    LifecycleEvent,
+    LifecycleState,
+)
 from rigplane.audio import AudioPacket, AudioState, AudioStream
 from rigplane.core.civ import CivRequestTracker
 from rigplane.commands.commander import IcomCommander, Priority
@@ -171,6 +177,7 @@ from rigplane.commands import (
     parse_memory_entry,
     parse_data_mode_response,
     parse_frequency_response,
+    parse_memory_layout_entry,
     parse_freq_offset_response,
     parse_level_response,
     parse_meter_response,
@@ -186,6 +193,11 @@ from rigplane.commands import (
     parse_powerstat,
     set_vfo,
 )
+from rigplane.commands._memory_layout import (
+    layout_decode_available,
+    memory_address_len,
+    record_built_from_reads,
+)
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
 from rigplane.commands import get_repeater_tsql as _get_repeater_tsql_cmd
@@ -194,6 +206,8 @@ from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
     ConnectionError,
+    MemoryStoreOutcome,
+    MemoryStoreRejectedError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
     StaleBeforeWireError,
@@ -234,8 +248,10 @@ from rigplane.commands.command_map import CommandMap
 from rigplane.commands.memory import _encode_memory_address
 from rigplane.profiles import (
     CwTextUnsupportedError,
+    MemoryProfile,
     RadioProfile,
     admit_cw_text,
+    admit_memory_clear,
     admit_memory_write,
     await_fenced_cw_text,
     cw_text_cancelled,
@@ -390,12 +406,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     WATCHDOG_CHECK_INTERVAL = 0.5
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
-    # Audio-only silence repair (MOR-3401): rebuild the LAN audio transport
-    # when the existing ``rx_silent`` liveness signal fires while CI-V stays
-    # healthy. Bounded per silence episode, with these backoff delays between
-    # the attempts (1 s before attempt 2, 2 s before attempt 3).
-    _LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS: int = 3
-    _LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S: tuple[float, ...] = (1.0, 2.0)
+    # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
+    # backoff live in ``audio/rx_repair.py: RxSilenceRepair`` (MOR-6056),
+    # owned by the radio's AudioSession.
 
     # The identity read is information only (MOR-4382): when the radio does
     # not answer, it is asked again after these delays, then left alone.
@@ -604,6 +617,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._absolute_frequency_lock = asyncio.Lock()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
+        # MOR-5861: recognises a panel change that ends our memory claim.
+        self._commanded_memory = CommandedMemoryWatch()
         self._token_task: asyncio.Task[None] | None = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_delay = reconnect_delay
@@ -646,29 +661,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_bus: Any = None
         # AudioSession — lazy-initialized radio-owned singleton (MOR-579)
         self._audio_session: Any = None
-        # Single-flight audio-silence repair task (MOR-3401); None when idle.
-        self._audio_silence_repair_task: asyncio.Task[None] | None = None
-        # Spent silence-repair attempts in the current episode (MOR-3401):
-        # EVERY round consumes one, failed or successful — only real RX
-        # frames (or a new CI-V epoch) close the episode. Reset on
-        # ``rx_resumed`` and on a new connect.
-        self._audio_silence_repair_attempts: int = 0
-        # Silence-episode markers (MOR-3401 r3): the CI-V epoch the episode
-        # began in, the bus RX heartbeat then, and the heartbeat as of the
-        # last settled point (episode open or last task end). A later
-        # ``rx_silent`` opens a new episode only if frames arrived since
-        # the baseline settled or the epoch moved; a successful round never
-        # touches these. Measuring from the settled baseline (not from each
-        # attempt start) absorbs one buffered pre-death frame landing
-        # mid-task: it must neither stop the task nor reopen the episode.
-        self._audio_silence_repair_episode_epoch: int | None = None
-        self._audio_silence_repair_episode_start_heartbeat: float | None = None
-        self._audio_silence_repair_baseline_heartbeat: float | None = None
-        # Monotonic time the last repair-round teardown completed (MOR-3401
-        # r3): the teardown itself flushes jitter-buffered pre-death frames
-        # into the bus, so only heartbeats NEWER than this prove audio
-        # really flows again.
-        self._audio_silence_repair_teardown_completed: float | None = None
         self._scope_assembler: ScopeAssembler = ScopeAssembler()
         self._scope_callback: Callable[[ScopeFrame], Any] | None = None
         # MOR-2222: last scope-display mode published from the waveform
@@ -703,6 +695,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # startup. Used headless without a server, this store never ages
         # fields to STALE.
         self._state_store: StateStore = StateStore()
+        self._last_memory_recall: tuple[int, int, int] | None = None
         # MOR-2544: last power command the radio ACKed (0xFB), retained
         # OUTSIDE the StateStore so it survives ``advance_generation``
         # (watchdog timeout, reconnect attempts, soft reconnects — all clear
@@ -814,11 +807,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # attempts is the radio's own keepalive window, and the lifecycle
             # already RELEASES the (partial) session before each retry, so no
             # client-side cooldown sleep is needed here.  The within-attempt
-            # conninfo retry pacing for reconnects and not-ready sessions
+            # conninfo retry pacing for a session that is not ready
             # still lives in ``_connect_once`` (``_STATUS_RETRY_PAUSE``).  The
             # longer-lived Pro service constructs the lifecycle with the
             # default 10/30 s cooldowns.
             not_ready_cooldown_s=0.0,
+            # Only the automatic paths — the reconnect task and the
+            # data-path recovery — wait the busy cooldown before a fresh
+            # login; they own that wait inside the lifecycle (MOR-6378).
             reject_cooldown_s=0.0,
             # Start-up busy-hold policy (MOR-3391, widened MOR-5490): on
             # the first connect a status-stage busy reject with a
@@ -829,8 +825,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # at or after first-busy plus the live-holder threshold proves
             # a LIVE session holds the radio (part 1b), which stops with
             # the honest busy error.
-            # Later connects keep the immediate attempts above; their
-            # status-stage busy path stays in ``_connect_once``.
+            # A user's later connect reports a busy radio at once; the
+            # automatic reconnect waits the busy cooldown (MOR-6378).
             first_connect_busy_cooldown_s=(ControlPhaseRuntime._STATUS_REJECT_COOLDOWN),
             first_connect_busy_budget_s=(
                 ControlPhaseRuntime.STARTUP_BUSY_HOLD_BUDGET_S
@@ -966,12 +962,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     @property
     def startup_busy_hold_event(self) -> asyncio.Event:
-        """Set during first-connect busy or silent-discovery retry cooldowns.
+        """Set during first-connect and automatic-reconnect busy cooldowns.
 
         Read-only for consumers: wait on it or probe ``is_set()``, never
         set or clear it. The session lifecycle sets it when the first
-        connect enters one of these cooldowns and clears it on
-        CONNECTED/DISCONNECTED; reconnect busy rejects never set it.
+        connect enters one of these cooldowns or retries an unanswered
+        discovery (no cooldown, so no retry countdown), and when an automatic
+        reconnect waits out a busy refusal (MOR-6378), and clears it on
+        CONNECTED/DISCONNECTED; a user Connect's busy retries never set it.
         Lets start-up serve not-ready while the same connect keeps running.
         """
         return self._session_lifecycle.startup_busy_hold_event
@@ -1018,6 +1016,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     @property
     def radio_ready(self) -> bool:
         """Whether CI-V stream is healthy enough for client operations."""
+        return self._civ_link_ready and self._civ_runtime.reply_health.responding
+
+    @property
+    def _civ_link_ready(self) -> bool:
+        """The CI-V stream delivers, whatever the radio answers.
+
+        A radio switched off by its button refuses every request over a
+        working link (MOR-5777): not ready, but a reconnect has recovered it.
+        """
         if not self.connected:
             return False
         if self._civ_recovering or not self._civ_stream_ready:
@@ -1028,7 +1035,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         last = getattr(self, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)):
             return False
+        if not self._civ_runtime.reply_health.link_alive:
+            return False
         return (time.monotonic() - float(last)) <= self._civ_ready_idle_timeout
+
+    @property
+    def radio_refusing(self) -> bool:
+        """The link is open and the radio refuses every request (MOR-5777)."""
+        return self._civ_runtime.reply_health.refusing
 
     #: MOR-3845: liveness source label for the ``connection.liveness`` web
     #: field — this backend family talks to the radio directly.
@@ -1160,6 +1174,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             and epoch == self._civ_epoch
             and generation == runtime.tx_snapshot.provider_generation
         )
+
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+
+    @property
+    def release_link_up(self) -> bool:
+        return self.connected
+
+    async def reopen_release_link(self) -> None:
+        """Have the running reconnect loop try now, over LAN or serial (MOR-6465)."""
+        self._session_lifecycle.reconnect_pause.cut()
 
     async def rearm_managed_tx(self) -> None:
         """Re-arm managed TX after a repaired CI-V path. The sole re-arm path.
@@ -1468,74 +1492,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return self._audio_session
 
     def _on_audio_session_event(self, event: Any) -> None:
-        """AudioSession listener: repair a LAN audio-only death (MOR-3401).
+        """AudioSession listener: hand the liveness event to the
+        session-owned repair loop
+        (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``).
 
-        Schedules ONE bounded repair task per ``rx_silent`` episode, where
-        an episode is defined by REAL RX frames — not by call success. The
-        observable is the bus RX heartbeat
-        (``AudioBus.last_rx_frame_monotonic``, the same timestamp
-        ``AudioSession._check_liveness_locked`` reads): a later
-        ``rx_silent`` opens a NEW episode with a fresh budget only if an RX
-        frame arrived since the baseline settled (episode open or last task
-        end), or the CI-V epoch moved since the episode began; otherwise
-        it is the SAME episode and the attempt count continues. Measuring
-        from the settled baseline absorbs one buffered pre-death frame
-        landing mid-task. A round whose ``reestablish()`` succeeds
-        therefore never resets the budget, so a leg that re-arms but stays
-        frameless still caps
-        at 3 attempts with one FAILED instead of looping forever. A second
-        ``rx_silent`` while the task runs schedules nothing.
-        An explicit client ``rx_reopened`` starts a fresh episode too.
-        ``rx_resumed`` is itself frame-based so it still ends the episode,
-        but only once its repair task is done: a stray resumed edge (e.g. a
-        buffered frame landing mid-repair) must not fund an extra round.
-        Non-LAN backends never schedule: serial Icom inherits this listener
-        but owns USB audio (``backend_id`` ``"icom_serial"``), while Yaesu
-        and rigctld are separate classes outside this path entirely.
+        One path for every backend (MOR-6056): the loop's own refusals —
+        a spent budget, a dead link, a running task — decide, and only a
+        radio offering the typed USB-capture surface gets the per-tick
+        offer (``AudioSession._check_liveness_locked``), so a LAN radio
+        keeps its edge-triggered path without a ``backend_id`` check here.
         """
-        reason = event.reason
-        if reason in ("rx_resumed", "rx_reopened"):
-            task = self._audio_silence_repair_task
-            if task is None or task.done():
-                self._reset_audio_silence_repair_episode()
-            return
-        if reason != "rx_silent":
-            return
-        self._schedule_audio_silence_repair()
-
-    def _schedule_audio_silence_repair(self) -> None:
-        """Admit automatic repair against the existing episode and demand."""
-        if self.backend_id != "rigplane":
-            return
-        task = self._audio_silence_repair_task
-        if task is not None and not task.done():
-            return
-        heartbeat = self._silence_repair_rx_heartbeat()
-        frames_since_settled = (
-            heartbeat is not None
-            and heartbeat != self._audio_silence_repair_baseline_heartbeat
-        )
-        epoch_moved = self._civ_epoch != self._audio_silence_repair_episode_epoch
-        if (
-            self._audio_silence_repair_attempts == 0
-            or frames_since_settled
-            or epoch_moved
-        ):
-            self._audio_silence_repair_attempts = 0
-            self._audio_silence_repair_episode_epoch = self._civ_epoch
-            self._audio_silence_repair_episode_start_heartbeat = heartbeat
-            self._audio_silence_repair_baseline_heartbeat = heartbeat
-        if self._silence_repair_budget_spent():
-            return
-        if not self._silence_repair_episode_current(
-            self._civ_epoch,
-            self._owner_stop_epoch,
-        ):
-            return
-        self._start_audio_silence_repair()
+        session = self._audio_session
+        if session is not None and session._rx_repair is not None:
+            session._rx_repair.handle_session_event(event.reason)
 
     async def retry_audio(self, *, wait: bool = True) -> bool:
-        """Start or join the bounded LAN audio repair with live RX demand.
+        """Start or join the bounded audio repair with live RX demand.
 
         An explicit retry renews a spent episode; automatic repair rounds
         retain their existing cap. Concurrent calls join the same task.
@@ -1544,83 +1516,51 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         With ``wait=False``, return as soon as the task is accepted/joined.
 
         Returns True for an accepted/joined task, not proof of fresh audio.
-        Returns False without LAN RX demand on a connected control session,
+        Returns False without RX demand on a connected control session,
         or while PTT, managed transmit intent or recent TX frames are active.
         """
-        if self.backend_id != "rigplane" or not self._silence_repair_preconditions_ok(
-            self._civ_epoch, self._owner_stop_epoch
-        ):
-            return False
-        task = self._audio_silence_repair_task
-        if task is None or task.done():
-            self._reset_audio_silence_repair_episode()
-            task = self._start_audio_silence_repair()
-        if wait:
-            await asyncio.shield(task)
-        return True
-
-    def _reset_audio_silence_repair_episode(self) -> None:
-        self._audio_silence_repair_attempts = 0
-        self._audio_silence_repair_episode_epoch = self._civ_epoch
-        heartbeat = self._silence_repair_rx_heartbeat()
-        self._audio_silence_repair_episode_start_heartbeat = heartbeat
-        self._audio_silence_repair_baseline_heartbeat = heartbeat
-        self._audio_silence_repair_teardown_completed = None
-
-    def _start_audio_silence_repair(self) -> asyncio.Task[None]:
-        task = asyncio.get_running_loop().create_task(
-            self._run_audio_silence_repair(
-                civ_epoch=self._civ_epoch,
-                owner_stop_epoch=self._owner_stop_epoch,
-            ),
-            name="audio-silence-repair",
-        )
-        self._audio_silence_repair_task = task
-        return task
-
-    def _silence_repair_rx_heartbeat(self) -> float | None:
-        """Bus RX heartbeat: monotonic stamp of the last arrived RX frame.
-
-        The same observable ``AudioSession._check_liveness_locked`` reads
-        (``AudioBus.last_rx_frame_monotonic``); None when no frame ever
-        arrived or the session is gone.
-        """
         session = self._audio_session
-        if session is None:
-            return None
-        return session._bus.last_rx_frame_monotonic
-
-    def _silence_repair_silence_over(self) -> bool:
-        """RX frames resumed and are still flowing: stop without teardown.
-
-        Newer than the episode start is not enough — one buffered
-        pre-death frame landing mid-task must not stop the repair. Only a heartbeat
-        that is both newer than the last teardown completion and fresher
-        than the session's own silence definition
-        (``RX_LIVENESS_TIMEOUT_S``, the same threshold
-        ``AudioSession._check_liveness_locked`` applies) proves audio
-        really flows again.
-        """
-        from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-
-        heartbeat = self._silence_repair_rx_heartbeat()
-        if heartbeat is None:
+        if session is None or session._rx_repair is None:
             return False
-        reference = self._audio_silence_repair_episode_start_heartbeat
-        completed = self._audio_silence_repair_teardown_completed
-        if completed is not None and (reference is None or completed > reference):
-            reference = completed
-        if reference is None or heartbeat <= reference:
-            return False
-        return asyncio.get_running_loop().time() - heartbeat < RX_LIVENESS_TIMEOUT_S
+        return await session._rx_repair.retry(wait=wait)
 
-    def _silence_repair_preconditions_ok(
-        self, civ_epoch: int, owner_stop_epoch: int
-    ) -> bool:
-        return (
-            self._silence_repair_episode_current(civ_epoch, owner_stop_epoch)
-            and not self._audio_repair_transmitting()
-        )
+    # ── RxRepairRadio: facts and actions for the session-owned loop ──────
+
+    def rx_repair_link_up(self) -> bool:
+        """RxRepairRadio: the radio link is up (CONNECTED)."""
+        return self._conn_state is RadioConnectionState.CONNECTED
+
+    def rx_repair_connection_generation(self) -> tuple[int, int]:
+        """RxRepairRadio: the ``(civ_epoch, owner_stop_epoch)`` generation."""
+        return (self._civ_epoch, self._owner_stop_epoch)
+
+    def rx_repair_transmitting(self) -> bool:
+        return self._audio_repair_transmitting()
+
+    async def rx_repair_teardown_transport(self) -> None:
+        await self._teardown_audio_transport()
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        await self._ensure_audio_transport(reestablish=False)
+
+    def rx_repair_tx_admission(self) -> asyncio.Lock:
+        return self._audio_tx_admission_lock
+
+    def rx_repair_report_failed(self) -> None:
+        report = self._on_audio_recovery
+        if report is not None:
+            try:
+                report(AudioRecoveryState.FAILED)
+            except Exception:
+                logger.warning(
+                    "audio-silence repair FAILED report failed",
+                    exc_info=True,
+                )
+
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: a network radio has no OS USB device list to
+        wait for — return at once."""
+        return None
 
     def _audio_repair_transmitting(self) -> bool:
         from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
@@ -1648,177 +1588,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             last is not None
             and asyncio.get_running_loop().time() - last < RX_LIVENESS_TIMEOUT_S
         )
-
-    def _silence_repair_episode_current(
-        self, civ_epoch: int, owner_stop_epoch: int
-    ) -> bool:
-        """Whether the silence repair may (still) run for a trigger episode.
-
-        RX demand must still be held.
-        The radio must be CONNECTED (not RECONNECTING or mid soft-reconnect),
-        and the CI-V / owner-stop epochs must still name the trigger
-        generation — any reconnect or owner stop since then aborts.
-        """
-        session = self._audio_session
-        return bool(
-            session is not None
-            and session.rx_demand > 0
-            and self._conn_state is RadioConnectionState.CONNECTED
-            and self._civ_epoch == civ_epoch
-            and self._owner_stop_epoch == owner_stop_epoch
-        )
-
-    def _silence_repair_budget_spent(self) -> bool:
-        """This silence episode already used every repair attempt."""
-        attempts = self._audio_silence_repair_attempts
-        return attempts >= self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
-
-    def _silence_repair_backoff_s(self) -> float:
-        """Backoff before the next retry (1 s, then 2 s)."""
-        backoff = self._LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S
-        step = min(self._audio_silence_repair_attempts - 1, len(backoff) - 1)
-        return backoff[step]
-
-    async def _run_audio_silence_repair(
-        self, *, civ_epoch: int, owner_stop_epoch: int
-    ) -> None:
-        """Rebuild the LAN audio transport for one ``rx_silent`` episode.
-
-        Up to ``_LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS`` teardown → ensure →
-        reestablish rounds (the phase-1 positive-control path, serialized on
-        ``_audio_ensure_lock`` inside ``_ensure_audio_transport``), with the
-        ``_LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S`` sleeps between rounds. Every
-        precondition is re-checked after each await. Every round consumes
-        one attempt. Re-establishing demand does NOT reset the budget:
-        only real RX frames (or a new CI-V epoch) close the episode, so a
-        leg that re-arms yet stays frameless
-        consumes the shared budget and retains the session's RX restoration
-        failure, also reporting FAILED through ``_on_audio_recovery``,
-        instead of looping with a fresh budget per
-        task. A successful final round observes frames for at most
-        ``RX_LIVENESS_TIMEOUT_S`` before reporting FAILED. Before every
-        round (after the backoff sleep) the task stops quietly when frames
-        have resumed and are still flowing: the
-        silence is over, nothing to tear down. Never raises — cancellation
-        from owner ``disconnect()`` propagates so the stop takes effect.
-        """
-        try:
-            while not self._silence_repair_budget_spent():
-                if self._audio_silence_repair_attempts:
-                    await asyncio.sleep(self._silence_repair_backoff_s())
-                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
-                    if self._silence_repair_silence_over():
-                        return
-                    if not self._audio_repair_transmitting():
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    return
-                if self._silence_repair_silence_over():
-                    return
-                if not self._silence_repair_preconditions_ok(
-                    civ_epoch,
-                    owner_stop_epoch,
-                ):
-                    return
-                try:
-                    async with self._audio_session._lock:
-                        async with self._audio_tx_admission_lock:
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._teardown_audio_transport()
-                            self._audio_silence_repair_teardown_completed = (
-                                asyncio.get_running_loop().time()
-                            )
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._ensure_audio_transport(reestablish=False)
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._audio_session._reestablish_locked()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "audio-silence repair attempt failed",
-                        exc_info=True,
-                    )
-                    self._audio_silence_repair_attempts += 1
-                    continue
-                self._audio_silence_repair_attempts += 1
-                if self._silence_repair_budget_spent():
-                    from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-
-                    deadline = asyncio.get_running_loop().time() + RX_LIVENESS_TIMEOUT_S
-                    while self._silence_repair_episode_current(
-                        civ_epoch, owner_stop_epoch
-                    ):
-                        if self._silence_repair_silence_over():
-                            return
-                        if self._audio_repair_transmitting():
-                            await asyncio.sleep(0.05)
-                            continue
-                        remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            break
-                        await asyncio.sleep(min(0.05, remaining))
-                    else:
-                        return
-                break
-            if self._silence_repair_budget_spent():
-                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
-                    if self._silence_repair_silence_over():
-                        return
-                    if not self._audio_repair_transmitting():
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    return
-                if (
-                    not self._silence_repair_preconditions_ok(
-                        civ_epoch, owner_stop_epoch
-                    )
-                    or self._silence_repair_silence_over()
-                ):
-                    return
-                self._audio_session.mark_rx_restore_failed()
-                report = self._on_audio_recovery
-                if report is not None:
-                    try:
-                        report(AudioRecoveryState.FAILED)
-                    except Exception:
-                        logger.warning(
-                            "audio-silence repair FAILED report failed",
-                            exc_info=True,
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("audio-silence repair task failed", exc_info=True)
-        finally:
-            # Settle the episode baseline: frames that arrived while this
-            # task ran (e.g. one buffered pre-death frame) must not reopen
-            # the episode later — only post-task frames do.
-            self._audio_silence_repair_baseline_heartbeat = (
-                self._silence_repair_rx_heartbeat()
-            )
-            if self._audio_silence_repair_task is asyncio.current_task():
-                self._audio_silence_repair_task = None
-                if (
-                    self._civ_epoch == civ_epoch
-                    and self._owner_stop_epoch == owner_stop_epoch
-                    and self._silence_repair_silence_over()
-                ):
-                    self._reset_audio_silence_repair_episode()
 
     @property
     def profile(self) -> RadioProfile:
@@ -1859,8 +1628,18 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"Unknown mode: {raw_mode!r}. Supported modes: {supported}"
             ) from exc
 
-    def _on_session_lifecycle_event(self, _event: LifecycleEvent) -> None:
+    def _on_session_lifecycle_event(self, event: LifecycleEvent) -> None:
         self._civ_runtime._notify_change("connection_facts_changed", {})
+        if (
+            event.to_state is LifecycleState.COOLDOWN
+            and event.reason is LifecycleErrorReason.SESSION_BUSY_REJECT
+            and self._session_lifecycle._reconnect_loop_caller
+        ):
+            # MOR-6378: the reconnect task's busy wait owns the link's only
+            # login loop; the attempt's release left conn_state
+            # DISCONNECTED. Read RECONNECTING through the wait, so a user
+            # Connect joins it.
+            self._conn_state = RadioConnectionState.RECONNECTING
 
     def set_state_change_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -1915,6 +1694,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if password is not None:
             self._password = password
 
+    def wake_recovery(self) -> bool:
+        """Make a running automatic recovery try again now (MOR-6378).
+
+        Returns whether one is running: the data-path recovery or the
+        reconnect task. ``False`` means a :meth:`connect` would log in.
+        """
+        if self.connected:
+            return False
+        reconnect = self._reconnect_task
+        if not self._session_lifecycle.recovery_in_flight() and (
+            reconnect is None or reconnect.done()
+        ):
+            return False
+        self._session_lifecycle.wake_recovery()
+        return True
+
     async def connect(self) -> None:
         """Open connection to the radio and authenticate.
 
@@ -1932,24 +1727,44 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         this connect just built, and it must not delay the state fetch every
         consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
         ``connect()`` returns with ``managed_tx`` published either way.
+
+        While an automatic recovery runs this only wakes it (see
+        :meth:`wake_recovery`) and returns; ``connected`` follows when the
+        recovery succeeds.
         """
+        on_reconnect_task = asyncio.current_task() is self._reconnect_task
+        if not on_reconnect_task and self.wake_recovery():
+            # MOR-6378: a recovery is running; no second login beside it. It
+            # holds the lock below for as long as the radio stays busy.
+            return
         async with self._connect_lock:
             if self.connected:
                 return
             # A new connect starts a fresh audio-silence episode (MOR-3401):
             # a repair budget exhausted on the old connection is forgotten.
-            self._audio_silence_repair_attempts = 0
-            self._audio_silence_repair_episode_epoch = None
-            self._audio_silence_repair_episode_start_heartbeat = None
-            self._audio_silence_repair_baseline_heartbeat = None
-            self._audio_silence_repair_teardown_completed = None
+            session = getattr(self, "_audio_session", None)
+            if session is not None and session._rx_repair is not None:
+                session._rx_repair.on_new_connection()
             self._reset_external_cat_session()
             # Per-attempt owner-stop epoch, captured before any await: the
             # tail below skips recovery when the owner tore the radio down
             # mid-connect (an owner disconnect during _fetch_initial_state
             # would otherwise recover against the torn-down radio).
             owner_stop_epoch = self._owner_stop_epoch
-            await self._session_lifecycle.connect()
+            # A connect running on the reconnect task is automatic recovery
+            # after our own link died (MOR-6378): the lifecycle paces its
+            # busy refusals and never gives up. Cleared below whatever happens.
+            self._session_lifecycle._reconnect_loop_caller = on_reconnect_task
+            # MOR-6437: the owner stopped this radio before, so this connect
+            # is one login on request, not the start of another busy wait.
+            self._session_lifecycle._after_owner_stop = (
+                owner_stop_epoch > 0 and not on_reconnect_task
+            )
+            try:
+                await self._session_lifecycle.connect()
+            finally:
+                self._session_lifecycle._reconnect_loop_caller = False
+                self._session_lifecycle._after_owner_stop = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop
@@ -1999,12 +1814,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # An owner stop supersedes any audio-silence repair still in flight
         # (MOR-3401): cancel it first so a backoff sleep cannot fire another
         # attempt while the teardown below runs.
-        repair_task = self._audio_silence_repair_task
-        self._audio_silence_repair_task = None
-        if repair_task is not None and not repair_task.done():
-            repair_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await repair_task
+        session = getattr(self, "_audio_session", None)
+        if session is not None and session._rx_repair is not None:
+            await session._rx_repair.cancel()
         transport = self._civ_transport
         async with release_managed_tx_before_retirement(
             self,
@@ -4905,7 +4717,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 is_current=is_current,
             )
 
-        await self._local_tx_work.run(send)
+        # Only tune transmits; ON stays under the fence but keys nothing.
+        await self._local_tx_work.run(send, keys_radio=value != 1)
 
     async def get_xfc_status(self) -> bool:
         """Read XFC (transmit frequency correction) status."""
@@ -5016,6 +4829,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         finally:
             self._receiver_select_inflight -= 1
         self._record_selection(vfo.upper())
+        if self._commanded_memory.active:
+            # The memory belongs to the receiver that was selected before.
+            self._forget_commanded_tuning_state()
 
     async def set_split(self, on: bool) -> None:
         """Enable or disable split mode (CI-V ``0x0F``)."""
@@ -5960,13 +5776,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_antenna_1(self, enabled: bool) -> None:
+    async def set_antenna_1(self, on: bool) -> None:
         """Select ANT1 (0x12 0x00 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_1(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_1(on, to_addr=self._radio_addr)
         )
 
     async def get_antenna_2(self) -> bool:
@@ -5978,13 +5794,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_antenna_2(self, enabled: bool) -> None:
+    async def set_antenna_2(self, on: bool) -> None:
         """Select ANT2 (0x12 0x01 <00|01>).
 
         IC-7610: data byte encodes RX-ANT OFF/ON.
         """
         await self._send_fire_and_forget(
-            self._commands.set_antenna_2(enabled, to_addr=self._radio_addr)
+            self._commands.set_antenna_2(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant1(self) -> bool:
@@ -5999,10 +5815,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x00,
         )
 
-    async def set_rx_antenna_ant1(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant1(self, on: bool) -> None:
         """Set RX ANT state for ANT1 (0x12 0x00 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant1(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant1(on, to_addr=self._radio_addr)
         )
 
     async def get_rx_antenna_ant2(self) -> bool:
@@ -6017,10 +5833,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=0x01,
         )
 
-    async def set_rx_antenna_ant2(self, enabled: bool) -> None:
+    async def set_rx_antenna_ant2(self, on: bool) -> None:
         """Set RX ANT state for ANT2 (0x12 0x01 <00|01>)."""
         await self._send_fire_and_forget(
-            self._commands.set_rx_antenna_ant2(enabled, to_addr=self._radio_addr)
+            self._commands.set_rx_antenna_ant2(on, to_addr=self._radio_addr)
         )
 
     # commands/config.py, migrated onto the bound command map (MOR-2006
@@ -6181,10 +5997,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             prefix=prefix,
         )
 
-    async def set_civ_output_ant(self, enabled: bool) -> None:
+    async def set_civ_output_ant(self, on: bool) -> None:
         """Set CI-V output (ANT) status."""
         await self._send_fire_and_forget(
-            self._commands.set_civ_output_ant(enabled, to_addr=self._radio_addr)
+            self._commands.set_civ_output_ant(on, to_addr=self._radio_addr)
         )
 
     async def get_system_date(self) -> tuple[int, int, int]:
@@ -6441,16 +6257,48 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     to_addr=self._radio_addr
                 )
             ack = await self._expect_memory_ack(frame, f"{source.name} mode selection")
+            if source is TuningSource.VFO:
+                self._last_memory_recall = None
             self._publish_commanded_tuning_state(
                 TuningSourceState.VFO.value
                 if source is TuningSource.VFO
                 else TuningSourceState.MEMORY.value,
-                None,
                 ack,
             )
 
+    def _note_vfo_slot_selected(self, ack: CivFrame | None) -> None:
+        """A VFO A/B select left memory mode (MOR-5861).
+
+        ``ack`` is the radio's acknowledgement. Without one the outcome is
+        unknown, so a standing memory claim is withdrawn and nothing is
+        claimed in its place.
+        """
+        self._last_memory_recall = None
+        if ack is None:
+            self._forget_commanded_tuning_state()
+        elif self.supports_command("select_tuning_source"):
+            self._publish_commanded_tuning_state(TuningSourceState.VFO.value, ack)
+
+    def _forget_commanded_tuning_state(self) -> None:
+        """Withdraw the commanded VFO/memory state: it may no longer hold."""
+        self._commanded_memory.stop()
+        changeset = self._state_store.discard(
+            FieldPath.global_("vfo", name)
+            for name in (
+                "last_commanded_source",
+                "last_recalled_group",
+                "last_recalled_channel",
+            )
+        )
+        self._civ_runtime._notify_state_store_changed(changeset)
+
     def _publish_commanded_tuning_state(
-        self, source: str, channel: int | None, frame: CivFrame
+        self,
+        source: str,
+        frame: CivFrame,
+        *,
+        group: int | None = None,
+        channel: int | None = None,
     ) -> None:
         """Retain the last VFO/memory state WE commanded (MOR-5759 A2).
 
@@ -6461,20 +6309,36 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ``memory_channel_name`` stay unknown on this backend family. What
         the radio DID answer is the ACK of our select/recall, published as
         ``command_response`` observations of the clearly separate
-        ``last_commanded_source`` / ``last_recalled_channel`` fields. A
-        front-panel V/M change we cannot see can silently invalidate them;
-        they are dropped on every provider-generation advance (reconnect,
-        watchdog recovery, power cycle) and aged stale by the freshness
-        service after the profile's TTL.
+        ``last_commanded_source`` / ``last_recalled_group`` /
+        ``last_recalled_channel`` fields. They are dropped on every
+        provider-generation advance (reconnect, watchdog recovery, power
+        cycle), on a panel change :class:`CommandedMemoryWatch` recognises,
+        and aged stale by the freshness service after the profile's TTL. A
+        panel change it cannot see leaves them standing.
 
-        Both leaves enter the store as one batch with one timestamp and one
+        On a profile whose other-VFO read is wrong in memory mode the
+        retained other-VFO readings are dropped as the claim starts.
+
+        The leaves enter the store as one batch with one timestamp and one
         provider generation, and one notification follows, so a synchronous
         listener never sees the new source next to the old channel
         (``tests/test_memory_recall.py::test_commanded_tuning_state_reaches_listeners_as_one_change``).
         """
+        if source == TuningSourceState.MEMORY.value:
+            self._commanded_memory.start()
+            memory = self._profile.memory
+            if memory is not None and not memory.other_vfo_readable:
+                self._civ_runtime._notify_state_store_changed(
+                    self._state_store.discard_unselected_vfo("0")
+                )
+        else:
+            self._commanded_memory.stop()
         generation = self._state_store.provider_generation
         source_observation = self._civ_runtime._observation(
             FieldPath.global_("vfo", "last_commanded_source"), source, frame=frame
+        )
+        group_observation = self._civ_runtime._observation(
+            FieldPath.global_("vfo", "last_recalled_group"), group, frame=frame
         )
         channel_observation = self._civ_runtime._observation(
             FieldPath.global_("vfo", "last_recalled_channel"), channel, frame=frame
@@ -6485,7 +6349,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 provider_generation=generation,
                 timestamp_monotonic=source_observation.timestamp_monotonic,
             )
-            for observation in (source_observation, channel_observation)
+            for observation in (
+                source_observation,
+                group_observation,
+                channel_observation,
+            )
         )
         changeset = self._state_store.apply_batch(observations)
         self._civ_runtime._notify_state_store_changed(changeset)
@@ -6519,11 +6387,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         With ``group`` this recalls a channel (MOR-3627, MOR-4219) on a
         profile whose ``[memory]`` section has ``recall = true``: the memory
         group (``08 A0``, group+channel addressing only, IC-705), the channel
-        (``08`` + channel), then the Memory mode (bare ``08``). Selecting the
-        channel alone leaves the radio in the VFO mode; the bare ``08`` is
-        what puts it on the channel, and it comes last so the radio goes
-        straight to the requested channel and a refused select leaves it
-        untouched. Each frame must be answered with an ACK: a NAK raises
+        (``08`` + channel), then the Memory mode (bare ``08``). Addressed
+        selects leave the tuning mode as it was. The bare ``08`` comes last
+        so a radio in VFO mode enters Memory on the requested channel.
+        Each frame must be answered with an ACK: a NAK raises
         :class:`CommandRejectedError`, any other answer :class:`CommandError`.
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
@@ -6543,47 +6410,305 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         channel, to_addr=self._radio_addr
                     )
                 )
+                if self._commanded_memory.active:
+                    # In memory mode this select moves the radio, unconfirmed.
+                    self._forget_commanded_tuning_state()
             return
         memory = self._profile.memory
         if memory is None or not memory.recall:
             raise CommandError(f"{self._profile.model} does not support memory recall")
         self._check_connected()
-        frames: list[bytes] = []
-        if memory.addressing == "group_channel":
+        if memory.addressing != "group_channel" and group != memory.first_group:
+            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+        frames = self._memory_slot_select_frames(memory, group, channel)
+        async with memory_slot_operation(self):
+            generation = self._state_store.provider_generation
+            operation = f"memory recall {group}/{channel}"
+            for civ in frames:
+                await self._expect_memory_ack(civ, operation)
+            ack = await self._expect_memory_ack(
+                self._commands.build_memory_mode_select(to_addr=self._radio_addr),
+                operation,
+            )
+            if generation == self._state_store.provider_generation:
+                self._last_memory_recall = (generation, group, channel)
+                self._publish_commanded_tuning_state(
+                    TuningSourceState.MEMORY.value, ack, group=group, channel=channel
+                )
+
+    def _memory_slot_select_frames(
+        self, memory: MemoryProfile | None, group: int | None, channel: int
+    ) -> list[bytes]:
+        frames = []
+        if memory is not None and memory.addressing == "group_channel":
+            assert group is not None
             frames.append(
                 self._commands.build_memory_group_set(
                     memory, group, to_addr=self._radio_addr
                 )
             )
-        elif group != memory.first_group:
-            raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         frames.append(
             self._commands.build_memory_mode_set(
                 channel, to_addr=self._radio_addr, memory=memory
             )
         )
-        frames.append(self._commands.build_memory_mode_select(to_addr=self._radio_addr))
-        async with memory_slot_operation(self):
-            ack: CivFrame | None = None
-            for civ in frames:
-                ack = await self._expect_memory_ack(
-                    civ, f"memory recall {group}/{channel}"
-                )
-            if ack is not None:
-                # The bare 08 came last and put the radio on the channel, so
-                # the ACKed recall is evidence for our last commanded
-                # source=memory + recalled channel (never the radio's own
-                # reported state).
-                self._publish_commanded_tuning_state(
-                    TuningSourceState.MEMORY.value, channel, ack
-                )
+        return frames
 
-    async def memory_write(self) -> None:
-        """Write current VFO state to selected memory channel."""
-        async with memory_slot_operation(self):
-            await self._send_fire_and_forget(
-                self._commands.build_memory_write(to_addr=self._radio_addr)
+    async def _restore_memory_recall(
+        self, memory: MemoryProfile | None, target_group: int | None, generation: int
+    ) -> MemoryStoreOutcome:
+        if self._last_memory_recall is None:
+            return "left_on_target"
+        recalled_generation, group, channel = self._last_memory_recall
+        if generation != recalled_generation:
+            return "left_on_target"
+        if (
+            memory is not None
+            and memory.addressing == "band_channel"
+            and group != target_group
+        ):
+            return "left_on_target"
+        sent_any = False
+        first = True
+        try:
+            for frame in self._memory_slot_select_frames(memory, group, channel):
+                if generation != self._state_store.provider_generation:
+                    return "unknown" if sent_any else "left_on_target"
+                sent_any = True
+                try:
+                    await self._expect_memory_ack(
+                        frame, f"memory restore {group}/{channel}"
+                    )
+                except CommandRejectedError:
+                    # Only a NAK to the first frame leaves the radio
+                    # certainly on the target slot; a later NAK lands
+                    # between the two select frames (old group, target
+                    # channel number), so the position is unknown.
+                    return "left_on_target" if first else "unknown"
+                first = False
+        except (
+            CommandError,
+            ConnectionError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+        ):
+            return "unknown"
+        return (
+            "restored"
+            if generation == self._state_store.provider_generation
+            else "unknown"
+        )
+
+    def _memory_band_for_frequency(
+        self, memory: MemoryProfile, freq_hz: int
+    ) -> int | None:
+        """The ``band_channel`` band whose range holds ``freq_hz``, if any.
+
+        The ranges come from the profile's ``[memory] frequency_ranges`` —
+        never from a model name.
+        """
+        for band, low, high in memory.frequency_ranges:
+            if low <= freq_hz <= high:
+                return band
+        return None
+
+    def _refuse_band_channel_mismatch(self, memory: MemoryProfile, group: int) -> None:
+        """Refuse a Store whose band is not the radio's current band.
+
+        On ``band_channel`` addressing there is no CI-V band select: the
+        write lands in the band the radio is on. A group that does not
+        match the band of the ACTIVE receiver's current frequency — or a
+        current frequency no profile range knows — refuses before any
+        frame is sent.
+        """
+        freq_hz = int(self._radio_state.receiver(self._radio_state.active).freq or 0)
+        band = self._memory_band_for_frequency(memory, freq_hz) if freq_hz > 0 else None
+        if band is None:
+            raise ValueError(
+                f"the radio's current frequency ({freq_hz} Hz) is in no "
+                "memory band; switch the radio to that band first"
             )
+        if band != group:
+            raise ValueError(
+                f"memory group {group} does not match the radio's current "
+                f"band (frequency {freq_hz} Hz is in band {band}); switch "
+                "the radio to that band first"
+            )
+
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
+        """Write current VFO state to a memory channel.
+
+        Without a channel this stores into the selected slot, exactly as
+        before. With a channel (and a group where the addressing names
+        one) the slot is selected first — the group frame (``08 A0``,
+        ``group_channel`` addressing only), the channel frame (``08`` +
+        channel, without switching the tuning mode), then
+        the write (``09``) — as ONE operation under the same memory-slot
+        lock, so no other command can change the selected slot in between.
+        A refused Store re-selects the last ACKed recall on this connection
+        when available, within the same lock. A refused select stops before
+        Store and does not trigger restoration.
+
+        Where fresh reads supply the profile's whole record (MOR-6402),
+        the record is written by number instead (``1A 00``): nothing is
+        selected, so the Store also works while the radio is in memory
+        mode and the dial and mode stay as they are. The select + ``09``
+        Store is refused before its first frame while a memory RigPlane
+        commanded is standing: it cannot store the dial from there.
+        """
+        if channel is None and group is None:
+            async with memory_slot_operation(self):
+                await self._send_fire_and_forget(
+                    self._commands.build_memory_write(to_addr=self._radio_addr)
+                )
+            return
+        if channel is None:
+            raise ValueError("channel is required when group is given")
+        self._check_connected()
+        memory = self._profile.memory
+        if memory is None:
+            if group is not None:
+                raise CommandError(f"{self._profile.model} declares no memory groups")
+            if not 1 <= channel <= 101:
+                raise ValueError(f"Channel must be 1-101, got {channel}")
+        elif group is None:
+            if memory.addressing != "channel":
+                raise ValueError(
+                    "a memory group/band is required to write a channel on this radio"
+                )
+            group = memory.first_group
+        if memory is not None:
+            assert group is not None
+            if memory.addressing == "group_channel" and not self.supports_command(
+                "set_memory_group"
+            ):
+                raise CommandError(
+                    f"{self._profile.model} cannot address a memory group over CI-V"
+                )
+            if memory.addressing == "channel" and group != memory.first_group:
+                raise ValueError(
+                    f"memory group must be {memory.first_group}, got {group}"
+                )
+        frames = self._memory_slot_select_frames(memory, group, channel)
+        write = self._commands.build_memory_write(to_addr=self._radio_addr)
+        address = f"{group}/{channel}" if group is not None else str(channel)
+        operation = f"memory write {address}"
+        async with memory_slot_operation(self):
+            if memory is not None and memory.addressing == "band_channel":
+                assert group is not None
+                self._refuse_band_channel_mismatch(memory, group)
+            generation = self._state_store.provider_generation
+            record_frame = await self._operating_state_record(memory, group, channel)
+            if generation != self._state_store.provider_generation:
+                raise ConnectionError(f"Connection changed during {operation}")
+            if record_frame is not None:
+                await self._expect_memory_ack(record_frame, operation)
+                return
+            if self._commanded_memory.active:
+                # The select below would move a radio in memory mode to the
+                # target channel, whose own content 09 then writes back: an
+                # empty target is refused, an occupied one is acknowledged
+                # unchanged. Nothing is sent, so the radio stays where it is.
+                raise MemoryStoreRejectedError(
+                    f"{operation} needs the radio in VFO mode", outcome="restored"
+                )
+            for frame in frames:
+                await self._expect_memory_ack(frame, operation)
+            try:
+                await self._expect_memory_ack(write, operation)
+            except CommandRejectedError as exc:
+                outcome = await self._restore_memory_recall(memory, group, generation)
+                raise MemoryStoreRejectedError(str(exc), outcome=outcome) from exc
+
+    async def _operating_state_record(
+        self, memory: MemoryProfile | None, group: int | None, channel: int
+    ) -> bytes | None:
+        """The ``1A 00`` SET frame storing what the radio is set to now.
+
+        Every value is read from the radio here, never from a cache, and
+        the slot's own name and select-memory mark are kept (MOR-6402).
+        ``None`` sends the caller to the select + ``09`` Store, which lets
+        the radio copy its own state: the layout has a field no read
+        supplies, the radio refuses one of the reads, the slot's record
+        cannot be decoded, a value does not fit the record, or split is on
+        -- the transmit half would need the other VFO, and Icom radios
+        answer that read wrongly while in memory mode (MOR-5861). A read
+        that gets no answer raises; nothing has been written then. The
+        caller holds the memory-slot lock.
+        """
+        command_map = self._profile.command_map
+        if (
+            memory is None
+            or group is None
+            or command_map is None
+            or not record_built_from_reads(memory, command_map.has)
+        ):
+            return None
+        to_addr = self._radio_addr
+        try:
+            stored, stored_record = await self._read_memory_slot(memory, group, channel)
+            if stored.unreadable:
+                return None
+            split = await self._send_civ_expect(
+                self._commands.get_split(to_addr=to_addr), label="get_split"
+            )
+            if split.data != b"\x00":
+                return None
+            frequency_hz = parse_frequency_response(
+                await self._send_civ_expect(
+                    self._commands.get_freq(to_addr=to_addr), label="get_freq"
+                )
+            )
+            mode, filter_num = parse_mode_response(
+                await self._send_civ_expect(
+                    self._commands.get_mode(to_addr=to_addr), label="get_mode"
+                )
+            )
+            if filter_num is None:
+                return None
+            data = await self._send_civ_expect(
+                self._commands.get_data_mode(to_addr=to_addr), label="get_data_mode"
+            )
+            parse_data_mode_response(data)  # refuses any other answer
+            tone_on = await self.get_repeater_tone()
+            tsql_on = await self.get_repeater_tsql()
+            tone_centihz = await self.get_tone_freq()
+            tsql_centihz = await self.get_tsql_freq()
+            if tone_on and tsql_on:
+                return None  # the record has one tone mode; do not pick for the user
+            return self._commands.build_memory_contents_set(
+                MemoryChannel(
+                    channel=channel,
+                    frequency_hz=frequency_hz,
+                    mode=int(mode),
+                    filter=filter_num,
+                    scan=0,
+                    datamode=data.data[0],
+                    tonemode=1 if tone_on else 2 if tsql_on else 0,
+                    tone_centihz=tone_centihz,
+                    tsql_centihz=tsql_centihz,
+                    group=group,
+                ),
+                memory,
+                to_addr=to_addr,
+                ctcss_tones_centihz=self._profile.ctcss_tones_centihz,
+                modes=self._profile.modes,
+                data_mode_count=self._profile.data_mode_count,
+                stored_record=stored_record,
+            )
+        except (ValueError, CommandRejectedError) as exc:
+            # Only reads happen above, so nothing has been written yet.
+            logger.info(
+                "memory store %s/%s: the record cannot be built from fresh reads "
+                "(%s); using select + write",
+                group,
+                channel,
+                exc,
+            )
+            return None
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""
@@ -6601,16 +6726,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         profile's memory is addressed by; a grouped radio REFUSES a clear
         without one (never silently group 0), the channel-only radios
         keep group 0. MOR-3644: refused unless the profile's ``[memory]``
-        section declares a verified write layout; the clear frame itself
-        is the profile's declared form; nothing is sent otherwise. The
-        clear awaits the radio's answer: a NAK raises
+        section declares a verified write layout with the documented clear
+        form (:func:`~rigplane.profiles.admit_memory_clear`); nothing is
+        sent otherwise. The clear awaits the radio's answer: a NAK raises
         :class:`CommandRejectedError`, silence a timeout -- a refused
         clear never reports success.
         """
         self._check_connected()
-        admit_memory_write(self._profile)
+        admit_memory_clear(self._profile)
         memory = self._profile.memory
-        assert memory is not None  # admit_memory_write just verified it
+        assert memory is not None  # admit_memory_clear just verified it
         async with memory_slot_operation(self):
             self._check_connected()
             resp = await self._send_civ_expect(
@@ -6689,59 +6814,82 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         band code (IC-9700) per the profile's ``[memory]`` section; an empty
         slot comes back as an empty entry. A slot the radio answered but
         whose record cannot be decoded comes back ``unreadable`` and the
-        rest of the page is still read (MOR-6209). Raises
-        :class:`CommandError` when the profile declares no memory channels
+        rest of the page is still read (MOR-6209). A channel-addressed
+        profile (IC-7300/MK2, IC-7610) decodes the reply from its own
+        write layout instead (MOR-6205). Raises :class:`CommandError` when
+        the profile declares no memory channels, no decodable read shape,
         or the radio answers a different slot than asked.
         """
         self._check_connected()
         memory = self._profile.memory
         if memory is None:
             raise CommandError(f"{self._profile.model} declares no memory channels")
-        if memory.addressing not in ("group_channel", "band_channel"):
-            # A channel-list profile (IC-7300, IC-7610) declares write-side
-            # data only: its 1A 00 read reply is not in the sourced
-            # manuals (MOR-3644), so the listing stays off rather than
-            # guessed.
+        grouped = memory.addressing in ("group_channel", "band_channel")
+        if not grouped and not layout_decode_available(memory):
+            # A channel-list profile (IC-7300, IC-7610) whose write record
+            # is not declared decodes nothing: no list, no single read.
             raise CommandError(
                 f"{self._profile.model} has no verified CI-V memory read layout"
             )
         entries: list[MemoryEntry] = []
         for channel in channels:
             async with memory_slot_operation(self):
-                civ = self._commands.build_memory_entry_read(
-                    memory, group, channel, to_addr=self._radio_addr
+                entry, _record = await self._read_memory_slot(
+                    memory, group, channel, priority=Priority.BACKGROUND
                 )
-                resp = await self._send_civ_expect(
-                    civ,
-                    label=f"read_memory_entry {group}/{channel}",
-                    priority=Priority.BACKGROUND,
-                )
-                try:
-                    entry = parse_memory_entry(resp.data, memory)
-                except ValueError as exc:
-                    # The parser raises the same ValueError for a corrupt
-                    # record and for an address outside the profile: only a
-                    # reply that carries the requested slot's own address
-                    # proves the slot is unreadable (MOR-6209). Anything
-                    # else -- another slot, or no address at all -- fails
-                    # the request, as before.
-                    expected = _encode_memory_address(memory, group, channel)
-                    if resp.data[: len(expected)] != expected:
-                        raise CommandError(
-                            f"radio answered another memory slot "
-                            f"to a read of {group}/{channel}"
-                        ) from exc
-                    entries.append(
-                        MemoryEntry(group=group, channel=channel, unreadable=True)
-                    )
-                    continue
-                if (entry.group, entry.channel) != (group, channel):
-                    raise CommandError(
-                        f"radio answered memory slot {entry.group}/{entry.channel} "
-                        f"to a read of {group}/{channel}"
-                    )
-                entries.append(entry)
+            entries.append(entry)
         return entries
+
+    async def _read_memory_slot(
+        self,
+        memory: MemoryProfile,
+        group: int,
+        channel: int,
+        *,
+        priority: Priority = Priority.NORMAL,
+    ) -> tuple[MemoryEntry, bytes | None]:
+        """One ``1A 00`` read: the decoded slot and its record bytes.
+
+        The bytes are those after the address; ``None`` for an empty slot.
+        A record that cannot be decoded comes back ``unreadable`` with its
+        bytes. The caller holds the memory-slot lock and has checked that
+        the profile has a readable record shape.
+        """
+        civ = self._commands.build_memory_entry_read(
+            memory, group, channel, to_addr=self._radio_addr
+        )
+        resp = await self._send_civ_expect(
+            civ, label=f"read_memory_entry {group}/{channel}", priority=priority
+        )
+        record = resp.data[memory_address_len(memory) :]
+        try:
+            if memory.addressing == "channel":
+                # The channel-listed reply carries the profile's own write
+                # record -- decode it from that layout, with the profile's
+                # data-mode bound.
+                entry = parse_memory_layout_entry(
+                    resp.data, memory, data_mode_count=self._profile.data_mode_count
+                )
+            else:
+                entry = parse_memory_entry(resp.data, memory)
+        except ValueError as exc:
+            # The parser raises the same ValueError for a corrupt record and
+            # for an address outside the profile: only a reply that carries
+            # the requested slot's own address proves the slot is unreadable
+            # (MOR-6209). Anything else -- another slot, or no address at
+            # all -- fails the request.
+            expected = _encode_memory_address(memory, group, channel)
+            if resp.data[: len(expected)] != expected:
+                raise CommandError(
+                    f"radio answered another memory slot to a read of {group}/{channel}"
+                ) from exc
+            return MemoryEntry(group=group, channel=channel, unreadable=True), record
+        if (entry.group, entry.channel) != (group, channel):
+            raise CommandError(
+                f"radio answered memory slot {entry.group}/{entry.channel} "
+                f"to a read of {group}/{channel}"
+            )
+        return entry, None if entry.empty else record
 
     async def get_bsr(self, band: int, register: int) -> BandStackRegister:
         """Read band stacking register (band 0-24, register 1-3).

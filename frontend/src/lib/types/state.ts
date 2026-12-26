@@ -64,6 +64,7 @@ export interface ServerStatePublic {
   memoryChannel?: number | null;
   memoryChannelName?: string | null;
   lastCommandedSource?: string | null;
+  lastRecalledGroup?: number | null;
   lastRecalledChannel?: number | null;
   yaesu?: {
     [k: string]: number | null;
@@ -321,13 +322,16 @@ export interface ConnectionIdentityPublic {
  * ``GET /api/v1/info`` and pushed on the control WS inside the state
  * payload's ``connection`` object (MOR-4279).
  *
- * Always ``{"busy": false, "retryInSeconds": null}`` outside a hold;
- * produced by the one producer ``_startup_busy_session_payload``.
- * Optional here: only the web server injects it.
+ * ``busy`` is false and ``retryInSeconds`` null outside a hold;
+ * ``operatorStop`` is null while no operator stop is in force (MOR-6437,
+ * ``api_contract.OperatorStop``). Produced by the one producer
+ * ``_startup_busy_session_payload``. Optional here: only the web server
+ * injects it.
  */
 export interface ConnectionSessionPublic {
   busy: boolean;
   retryInSeconds: number | null;
+  operatorStop: ("stopped" | "connecting" | "still_busy") | null;
 }
 /**
  * Radio connection detail. Carries ONLY ``status`` in the state payload.
@@ -504,11 +508,14 @@ export interface AudioDeviceCandidatePublic {
  * refusal. On ``device_in_use`` only, MOR-5628 adds the endpoint that was
  * opened (with its PortAudio device name), the modes, the raw error and
  * who holds it; see ``api_contract.AudioStartFailureDetailRecord``.
+ * ``missingDirection`` (MOR-6241) is the direction whose device is
+ * missing when the refusal is one direction's own.
  */
 export interface AudioStartFailureDetailPublic {
   reason: string;
   candidates: AudioCandidateSummaryPublic[] | null;
   pairingCheck?: string;
+  missingDirection?: "rx" | "tx";
   treeReadCause?: "native_pending" | "powershell_fallback" | "pool_saturated";
   treeReadDurationMs?: number;
   treeSource?: "last_good";
@@ -698,7 +705,8 @@ export interface ServerState extends ServerStatePublic {
  * nothing from `semantic/`. `$lib/types` is the layer both may read.
  */
 export interface MemoryChannelTag {
-  channel: number;
+  /** `null`: RigPlane selected the memory mode without naming a channel. */
+  channel: number | null;
   /** The radio's channel name, or `null` when it sent none. */
   name: string | null;
   /** The longest label (MOR-5853): `MEM 25 · Cape Coral`, or `MEM 25`
@@ -710,6 +718,9 @@ export interface MemoryChannelTag {
    *  (`lib/runtime/props/panel-props.ts::memoryChannelTag`); the shared
    *  `MemoryTag` unit draws the longest one that fits. Never empty. */
   forms: readonly [string, ...string[]];
+  /** MOR-5861: set when the radio does not report its memory mode and the
+   *  tag shows what RigPlane selected. Absent for the radio's own report. */
+  selectedByRigPlane?: true;
 }
 
 export interface UiState {

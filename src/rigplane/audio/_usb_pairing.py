@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from rigplane.audio._portaudio_enum import (
@@ -115,10 +115,16 @@ def candidate_stable_id(
 
 @dataclass(frozen=True, slots=True)
 class PairOk:
-    rx_index: int
-    tx_index: int
-    rx_id: str
-    tx_id: str
+    """The radio's codec and the PortAudio records that list its directions.
+
+    A side is ``None`` when the OS lists only the other direction of a codec
+    proven to be the radio's (MOR-6241): that direction then has no device.
+    """
+
+    rx_index: int | None
+    tx_index: int | None
+    rx_id: str | None
+    tx_id: str | None
     codec_node: str
     hostapi: str
     evidence: tuple[str, ...]
@@ -133,6 +139,8 @@ class PairRefused:
     candidates: tuple[AudioCandidate, ...]
     evidence: tuple[str, ...]
     pairing_check: PairingCheckFailure | None = None
+    unlisted_card: str | None = None
+    # MOR-6256: on ``no_codec``, the one proven card PortAudio did not list.
 
 
 class WindowsAudioTopologyError(RuntimeError):
@@ -411,6 +419,14 @@ def pair(
     front (MOR-4030: WASAPI for the exclusive capture mode); RX and TX always
     come from the same host API, and when the preferred one has no unique
     pair the usual order applies.
+
+    A codec listing both directions wins as before. When none does, a device
+    under the radio's hub listing ONE direction serves that direction only
+    when it is proven to be the radio's codec (MOR-6241): the profile declares
+    its VID:PID, or the OS itself says its card has both directions. A webcam
+    or a microphone on the same hub is never taken; without proof the refusal
+    is the one made before. A one-direction codec is not taken while the
+    serial port itself is ambiguous (MOR-6241): that deferred refusal stands.
     """
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
@@ -525,20 +541,66 @@ def pair(
                 ):
                     return refuse("serial_ambiguous")
                 observed_counts[(device.vid, device.pid)] += 1
-    codecs = [
-        node
-        for key, node in devices.items()
-        if {
+
+    def listed(key: str) -> set[Flow]:
+        return {
             endpoint.flow
             for endpoint in snapshot.endpoints
             if endpoint.owner.casefold() == key
         }
-        == {"capture", "render"}
+
+    declared = {o.casefold(): set(f) for o, f in snapshot.card_directions}
+    codec_ids = {(f.vid, f.pid) for f in getattr(identity, "audio_codec", ()) or ()}
+
+    def proven(key: str, node: UsbNode, unlisted: bool = False) -> bool:
+        """The MOR-6241 proof that a device is the radio's codec; with
+        ``unlisted`` (MOR-6256: the card is not listed at all) a declared
+        codec VID:PID is the only proof, the card's own two directions
+        count only without a declaration."""
+        both = declared.get(key) == {"capture", "render"}
+        if unlisted and codec_ids:
+            return (node.vid, node.pid) in codec_ids
+        return both or (node.vid, node.pid) in codec_ids
+
+    codecs = [
+        node for key, node in devices.items() if listed(key) == {"capture", "render"}
     ]
+    one_way: Flow | None = None
+    if not codecs and serial_refusal is None:
+        for key, node in devices.items():
+            flows = listed(key)
+            if len(flows) != 1:
+                continue
+            if proven(key, node):
+                codecs.append(node)
+                one_way = next(iter(flows))
+        if (
+            len(codecs) == 1
+            and not (identity and identity.audio_codec)
+            and sum(
+                1
+                for owner, flows in snapshot.card_directions
+                if set(flows) == {"capture", "render"}
+                and owner.casefold() in devices
+                and owner.casefold() != codecs[0].id.casefold()
+            )
+        ):
+            # With no declared codec the card's own two directions are the
+            # only proof, so a second such card on the hub leaves no choice.
+            return refuse("codec_ambiguous")
     if not codecs:
-        return serial_refusal or refuse(
-            "no_codec", "no_usb_owner_for_both_flows_in_hub"
-        )
+        if serial_refusal is not None:
+            return serial_refusal
+        # MOR-6256: PortAudio drops a card another program holds, so the one
+        # proven card that is not listed at all is named on the refusal for
+        # the held/not-held verdict; two possible cards give no verdict.
+        dropped = [
+            n for k, n in devices.items() if not listed(k) and proven(k, n, True)
+        ]
+        refusal = refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
+        if len(dropped) == 1:
+            refusal = replace(refusal, unlisted_card=dropped[0].id)
+        return refusal
     if len(codecs) != 1:
         return serial_refusal or refuse("codec_ambiguous")
     codec = codecs[0]
@@ -595,7 +657,7 @@ def pair(
             contested = True
             evidence.append("contested:" + api.name)
             continue
-        if len(inputs) == len(outputs) == 1:  # rule: S5
+        if one_way is None and len(inputs) == len(outputs) == 1:  # rule: S5
             rx, capture = inputs[0]
             tx, render = outputs[0]
             return PairOk(
@@ -606,6 +668,18 @@ def pair(
                 codec.id,
                 api.name,
                 (*evidence, "hostapi:" + api.name),
+            )
+        if one_way is not None and len(inputs) + len(outputs) == 1:
+            # The proven one-direction codec (MOR-6241): its listed direction only.
+            record, endpoints = (inputs or outputs)[0]
+            os_id = min(endpoint.os_id for endpoint in endpoints)
+            evidence.append("hostapi:" + api.name)
+            if one_way == "capture":
+                return PairOk(
+                    record.index, None, os_id, None, codec.id, api.name, (*evidence,)
+                )
+            return PairOk(
+                None, record.index, None, os_id, codec.id, api.name, (*evidence,)
             )
     if contested:
         return serial_refusal or refuse(

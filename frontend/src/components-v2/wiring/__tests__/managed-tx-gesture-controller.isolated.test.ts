@@ -33,7 +33,8 @@ describe('PTT gesture with managed microphone preparation', () => {
       lastOperation: null,
     };
     const sendPtt = vi.fn(async (_operation: PttOperation) => 'accepted' as const);
-    const submit = vi.fn(async (_operation: ManagedOperation) => 'accepted' as const);
+    const submit = vi.fn(async (_operation: ManagedOperation): Promise<'accepted' | 'rejected'> => 'accepted');
+    const onStopFailed = vi.fn();
     // Let a cancelled start settle late, as a browser permission request can.
     const startCapture = vi.mocked(runtime.startTx).mockImplementation(() => new Promise<null>((resolve) => {
       setTimeout(() => resolve(null), captureDelays.shift() ?? 0);
@@ -42,14 +43,15 @@ describe('PTT gesture with managed microphone preparation', () => {
     const stopLocalAudio = vi.fn(audio.stopLocalAudio);
     const controller = new ManagedTxController({
       snapshot: () => state, snapshotRevision: () => 0, refresh: async () => {}, invalidate: () => {},
-      sendPtt, submit, startAudio: audio.startManagedTx, stopLocalAudio,
+      sendPtt, submit, onStopFailed, startAudio: audio.startManagedTx, stopLocalAudio,
       setTot: async () => {}, onAudioDied: () => () => {},
     });
     const gesture = createManagedTxGesture({
       latched: () => false, transmitAvailable: () => controller.snapshot().fresh,
       latchAllowed: () => latchAllowed,
     }, {
-      pttOn: () => controller.pttOn(), pttOff: (options) => { void controller.pttOff(options); },
+      pttOn: (registerUnsentCancel) => controller.pttOn(registerUnsentCancel),
+      pttOff: (options) => { void controller.pttOff(options); },
       transmitOn: () => controller.transmitOn(), forceOff: () => { void controller.forceOff(); },
     }, {
       schedule: (callback, ms) => setTimeout(callback, ms),
@@ -57,7 +59,7 @@ describe('PTT gesture with managed microphone preparation', () => {
     });
     const hold = createPttHold({ press: gesture.down, release: gesture.up, abort: gesture.abort });
     cleanup = () => { hold.destroy(); gesture.destroy(); controller.dispose(); };
-    return { gesture, sendPtt, submit, startCapture, stopLocalAudio };
+    return { controller, gesture, state, sendPtt, submit, onStopFailed, startCapture, stopLocalAudio };
   }
 
   it('stops the mic at release and drops readiness 60 ms later', async () => {
@@ -93,6 +95,31 @@ describe('PTT gesture with managed microphone preparation', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
     expect(stopLocalAudio.mock.calls).toEqual([[{ automatic: false }]]);
+  });
+
+  it('cancels an unsent hold on lift and retries an earlier unconfirmed stop', async () => {
+    const { controller, gesture, state, sendPtt, submit, onStopFailed, startCapture, stopLocalAudio } = setup(true, 0, 80);
+    controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendPtt.mock.calls).toEqual([['ptt_on']]);
+    Object.assign(state, { phase: 'active', intent: 'momentary', radioTx: 'on', releaseRequired: true });
+    submit.mockResolvedValueOnce('rejected');
+    await controller.forceOff();
+    expect(submit.mock.calls).toEqual([['force_off']]);
+    expect(onStopFailed).toHaveBeenCalledOnce();
+    stopLocalAudio.mockClear();
+
+    gesture.down();
+    expect(startCapture).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(20);
+    gesture.up();
+    expect(stopLocalAudio.mock.calls).toEqual([[{ automatic: false }]]);
+    expect(sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    expect(submit.mock.calls).toEqual([['force_off']]);
+    expect(onStopFailed).toHaveBeenCalledOnce();
   });
 
   it('keys only the second hold after the double-tap window while the first mic start is pending', async () => {

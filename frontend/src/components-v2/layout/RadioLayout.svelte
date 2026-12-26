@@ -49,6 +49,8 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import StatusBar from './StatusBar.svelte';
   import MetersDockPanel from '../panels/MetersDockPanel.svelte';
+  import { sMeterStop } from '$lib/radio/s-meter-stop';
+  import { sMeterStopTitle } from '../../semantic/s-meter-stop-text';
   import { t } from '$lib/i18n';
   import {
     parseVfoLayoutScaleOverrides,
@@ -216,9 +218,12 @@
   }) : null;
   const standardRightDrag: PanelDragOwner | null = standardFaceAtMount ? createDragReorder({
     storageKey: 'rigplane:right-panel-order',
+    // RX AUDIO (with the AF level) comes first so the AF level stays
+    // in view; the Memory opener follows it, ahead of DSP and CW
+    // (it may still need a scroll on a short window).
     defaults: [
-      'semantic-rx-tx', 'semantic-rx-audio', 'semantic-dsp', 'semantic-cw',
-      'semantic-memory', 'semantic-tx-aux', 'audio-scope',
+      'semantic-rx-tx', 'semantic-rx-audio', 'semantic-memory', 'semantic-dsp',
+      'semantic-cw', 'semantic-tx-aux', 'audio-scope',
     ],
     containerSelector: '.standard-panel-owner-right',
   }) : null;
@@ -995,6 +1000,7 @@
            drawn — never a fabricated zero. -->
       <MetersDockPanel
         sValue={(radioState?.active === 'SUB' ? radioState?.sub?.sMeter : radioState?.main?.sMeter) ?? undefined}
+        sTitle={sMeterStopTitle(sMeterStop(caps, radioState?.active === 'SUB' ? radioState?.sub : radioState?.main))}
         powerMeter={radioState?.powerMeter ?? undefined}
         swrMeter={radioState?.swrMeter ?? undefined}
         alcMeter={radioState?.alcMeter ?? undefined}
@@ -1610,6 +1616,14 @@
     margin: 6px 8px;
     font-size: 10px;
     color: var(--v2-text-dim, #888);
+  }
+
+  /* MOR-6245: the Transmit section's microphone controls sat flush (0 px of
+     content clearance) against the section card's side edges; the sibling
+     sections pad their content the same 8 px. Scoped to the Settings window:
+     the phone TX settings sheet mounts its own #settings-tx-audio copy. */
+  .settings-modal :global(#settings-tx-audio) {
+    padding: 0 8px;
   }
 
   /* The per-panel disabled reason stays hidden until a control inside that

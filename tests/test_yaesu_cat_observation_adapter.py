@@ -568,7 +568,7 @@ class _SideEffectingYaesuRadio:
         self.radio_state.active = "SUB" if value else "MAIN"
         return value
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
+    async def read_clarifier(self, receiver: int | None = None) -> tuple[bool, bool]:
         return True, False
 
     async def get_clarifier(self, receiver: int = 0) -> tuple[bool, bool]:
@@ -577,7 +577,7 @@ class _SideEffectingYaesuRadio:
         self.radio_state.rit_tx = tx_clar
         return rx_clar, tx_clar
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int:
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int:
         return -250
 
     async def get_clarifier_freq(self, receiver: int = 0) -> int:
@@ -995,12 +995,14 @@ async def test_slow_poll_emits_declared_control_observations_only() -> None:
 
     observations = await adapter.poll_slow_controls()
 
-    # ATT/preamp are MAIN-only: the FTX-1 has no per-receiver CAT command
-    # for these front-end controls (no RA1/PA1), matching the legacy poller
-    # which only writes ``main.{att,preamp,agc}``. AGC is per-receiver
-    # (``GT0``/``GT1``, bench 2026-09-18, MOR-2511 comment 01:22Z). The
-    # attenuator ``read`` returns a bool; the int registry path receives the
-    # coerced ``int(True) == 1``.
+    # ATT is MAIN-only: the FTX-1 has no per-receiver CAT command for it
+    # (no RA1), matching the legacy poller's ``main.att``. The preamp's
+    # ``PA`` has no receiver digit but addresses the band group of a
+    # receiver's tuned frequency (MOR-6247), so SUB's preamp is its own
+    # read (``read_preamp(1)``, MOR-6307) following its MAIN twin. AGC is
+    # per-receiver (``GT0``/``GT1``, bench 2026-09-18, MOR-2511 comment
+    # 01:22Z). The attenuator ``read`` returns a bool; the int registry
+    # path receives the coerced ``int(True) == 1``.
     # IF-shift (operator_controls, gated on ``if_shift`` cap) and narrow
     # (operator_toggles, unconditional like AGC) are per-receiver DSP
     # controls (MOR-445/MOR-2511), each SUB read following its MAIN twin.
@@ -1025,6 +1027,7 @@ async def test_slow_poll_emits_declared_control_observations_only() -> None:
         ("receiver.sub.operator_controls.squelch", pytest.approx(_normalized_255(8))),
         ("receiver.main.operator_controls.att", 1),
         ("receiver.main.operator_controls.preamp", 2),
+        ("receiver.sub.operator_controls.preamp", 2),
         ("receiver.main.operator_controls.agc", 3),
         ("receiver.sub.operator_controls.agc", 3),
         ("receiver.main.operator_controls.if_shift", 200),
@@ -1100,7 +1103,7 @@ async def test_slow_poll_emits_declared_control_observations_only() -> None:
     assert radio.read_rf_gain.await_count == 2
     assert radio.read_squelch.await_count == 2
     assert radio.read_attenuator.await_count == 1
-    assert radio.read_preamp.await_count == 1
+    assert radio.read_preamp.await_count == 2
     assert radio.read_agc.await_count == 2
     assert radio.read_if_shift.await_count == 2
     assert radio.read_narrow.await_count == 2
@@ -1892,7 +1895,7 @@ async def test_read_clarifier_and_freq_are_pure_reads() -> None:
     state_before = radio.radio_state
 
     radio._query = AsyncMock(  # type: ignore[method-assign]
-        return_value={"rx": "1", "tx": "0"}
+        return_value={"receiver": 0, "rx": "1", "tx": "0"}
     )
     assert await radio.read_clarifier(0) == (True, False)
     assert radio.radio_state is state_before
@@ -1900,7 +1903,7 @@ async def test_read_clarifier_and_freq_are_pure_reads() -> None:
     assert radio.radio_state.rit_tx is False
 
     radio._query = AsyncMock(  # type: ignore[method-assign]
-        return_value={"sign": "-", "offset": 250}
+        return_value={"receiver": 0, "sign": "-", "offset": 250}
     )
     assert await radio.read_clarifier_freq(0) == -250
     assert radio.radio_state.rit_freq == 99
@@ -1962,8 +1965,8 @@ async def test_read_cw_keyer_family_are_pure_reads() -> None:
     assert await radio.read_break_in() is BreakInMode.SEMI
     assert radio.radio_state.break_in == 2
 
-    radio._query = AsyncMock(return_value={"delay": "300"})  # type: ignore[method-assign]
-    assert await radio.read_break_in_delay() == 300
+    radio._query = AsyncMock(return_value={"delay": 6})  # type: ignore[method-assign]
+    assert await radio.read_break_in_delay() == 300  # code 06 in the profile table
     assert radio.radio_state.break_in_delay == 888
 
     radio._query = AsyncMock(return_value={"state": "1"})  # type: ignore[method-assign]
@@ -2614,6 +2617,7 @@ async def test_happy_path_slow_poll_unchanged_when_all_reads_succeed() -> None:
         ("receiver.sub.operator_controls.squelch", pytest.approx(_normalized_255(8))),
         ("receiver.main.operator_controls.att", 1),
         ("receiver.main.operator_controls.preamp", 2),
+        ("receiver.sub.operator_controls.preamp", 2),
         ("receiver.main.operator_controls.agc", 3),
         ("receiver.sub.operator_controls.agc", 3),
         ("receiver.main.operator_controls.if_shift", 200),
@@ -3212,6 +3216,13 @@ _DEFECT_ROWS: tuple[tuple[str, str, int | None, str, tuple[str, ...]], ...] = (
         ("receiver.main.operator_controls.preamp",),
     ),
     (
+        "sub.preamp",
+        "read_preamp",
+        1,
+        "poll_slow_controls",
+        ("receiver.sub.operator_controls.preamp",),
+    ),
+    (
         "main.agc",
         "read_agc",
         0,
@@ -3368,14 +3379,14 @@ _DEFECT_ROWS: tuple[tuple[str, str, int | None, str, tuple[str, ...]], ...] = (
     (
         "clarifier",
         "read_clarifier",
-        0,
+        None,
         "poll_tx_controls",
         ("global.tx_state.rit_on", "global.tx_state.rit_tx"),
     ),
     (
         "clarifier_freq",
         "read_clarifier_freq",
-        0,
+        None,
         "poll_tx_controls",
         ("global.operator_controls.rit_freq",),
     ),
@@ -3866,6 +3877,7 @@ async def test_retry_is_generic_a_non_listed_label_rereads_too() -> None:
                 "Radio rejected command 'PA0;' (returned '?;')", command="PA0;"
             ),
             1,
+            1,
         ]
     )
 
@@ -3876,7 +3888,9 @@ async def test_retry_is_generic_a_non_listed_label_rereads_too() -> None:
 
     assert scheduler.startup_defect is None
     assert "receiver.main.operator_controls.preamp" in by_path
-    assert radio.read_preamp.await_args_list == [call(0), call(0)]
+    # The refusal retried once on MAIN (MOR-2584); SUB's own lane (MOR-6307)
+    # reads once, after MAIN's.
+    assert radio.read_preamp.await_args_list == [call(0), call(0), call(1)]
 
     radio.read_preamp = AsyncMock(
         side_effect=CatCommandRejected(
@@ -3893,10 +3907,17 @@ async def test_retry_is_generic_a_non_listed_label_rereads_too() -> None:
 
     assert scheduler2.startup_defect is None
     assert {str(path) for path in scheduler2.refused_paths()} == {
-        "receiver.main.operator_controls.preamp"
+        "receiver.main.operator_controls.preamp",
+        "receiver.sub.operator_controls.preamp",
     }
     assert "receiver.main.operator_controls.preamp" not in emitted
-    assert radio.read_preamp.await_args_list == [call(0), call(0)]
+    assert "receiver.sub.operator_controls.preamp" not in emitted
+    assert radio.read_preamp.await_args_list == [
+        call(0),
+        call(0),
+        call(1),
+        call(1),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -5094,6 +5115,75 @@ async def test_filter_width_cannot_bypass_exhausted_mode_read_budget(
 
 
 @pytest.mark.asyncio
+async def test_preamp_cannot_bypass_a_withheld_frequency_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6247: on a profile with preamp band groups the preamp read nests
+    an ``FA;`` (the PA band digit is the band group of the tuned
+    frequency). While the scheduler withholds the frequency path, the slow
+    lane must not slip that read past the deferral: the MOR-507 rule the
+    width's mode read follows above. Production path: the real FTX-1
+    backend on the CAT simulator, with ``FA;`` alone silent."""
+    loaded = load_rig(_FTX1_RIG)
+    assert loaded.state_acquisition is not None
+    scheduler = AcquisitionScheduler(profile=loaded.state_acquisition)
+    radio = YaesuCatRadio("/dev/fixture", profile=loaded)
+    radio._acquisition_scheduler = scheduler
+    radio._critical_read_timeouts = {}
+    fake = YaesuCatSerialFake.from_profile(_ROOT, _FTX1_SIM, rig_path=_FTX1_RIG)
+    wire: list[str] = []
+    handle = fake.model.handle_with_outcome
+
+    def logged(line: str) -> Any:
+        wire.append(line)
+        return (None, Ok()) if line == "FA;" else handle(line)
+
+    monkeypatch.setattr(fake.model, "handle_with_outcome", logged)
+
+    async def open_port(*args: Any, **kwargs: Any) -> Any:
+        return await fake.open_serial_connection()
+
+    monkeypatch.setattr(
+        "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
+    )
+    query = radio._transport.query
+
+    async def short_silent_query(command: str, **kwargs: Any) -> str:
+        if command == "FA;":
+            kwargs["timeout"] = 0.05
+        return await query(command, **kwargs)
+
+    monkeypatch.setattr(radio._transport, "query", short_silent_query)
+    freq = FieldPath.active("main", "freq_mode", "freq_hz")
+    preamp = FieldPath.receiver("main", "operator_controls", "preamp")
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 0.0)
+    await radio._transport.connect()
+    try:
+        for attempt in range(5):
+            assert await adapter._safe_read(
+                "main.freq",
+                lambda: radio.read_freq(0),
+                paths=(freq,),
+                contain_timeout=True,
+            ) == (False, None)
+            if attempt == 2:
+                # The readiness gate opens the path's retry window.
+                assert not scheduler.startup_read_retry_exhausted(
+                    freq, attempts=3, initial_budget=3, now=0.0
+                )
+        assert scheduler.declared_read_deferred((freq,), now=0.0)
+        fa_sends = wire.count("FA;")
+        assert fa_sends >= 3
+        observations = await adapter.poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    # The slow lane sent no FA of its own: the preamp read waited.
+    assert wire.count("FA;") == fa_sends
+    assert not any(item.path == preamp for item in observations)
+
+
+@pytest.mark.asyncio
 async def test_mor4828_invalid_shift_skips_field_but_publishes_siblings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5505,3 +5595,69 @@ async def test_mor4828_bad_shift_still_binds_and_serves_critical_paths(
         assert state.main.freqHz == 147_225_000
         assert state.main.mode == "FM"
         assert state.main.repeaterShift is None, "an invalid shift stays unknown"
+
+
+# ---------------------------------------------------------------------------
+# MOR-6307: SUB's preamp is the band group of SUB's tuned frequency
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sub_preamp_reads_the_band_group_of_subs_frequency() -> None:
+    """The SUB preamp lane reads ``read_preamp(1)`` — the group of SUB's
+    tuned frequency (MOR-6247) — after MAIN's, and publishes it on SUB's
+    path."""
+    radio = _make_radio()
+    radio.read_preamp = AsyncMock(
+        side_effect=lambda receiver=0: 2 if receiver == 0 else 1
+    )
+    adapter = YaesuObservationAdapter(
+        radio, profile=_profile_state_acquisition(), clock=_clock
+    )
+    observations = await adapter.poll_slow_controls()
+    by_path = {str(item.path): item.value for item in observations}
+    assert by_path["receiver.main.operator_controls.preamp"] == 2
+    assert by_path["receiver.sub.operator_controls.preamp"] == 1
+    assert radio.read_preamp.await_args_list == [call(0), call(1)]
+
+
+@pytest.mark.asyncio
+async def test_single_rx_radio_keeps_the_preamp_main_only() -> None:
+    """A radio without ``dual_rx`` emits no SUB preamp: what a radio offers
+    on SUB comes from its profile and runtime caps (MOR-6307)."""
+    radio = _make_radio()
+    radio.capabilities = radio.capabilities - {"dual_rx"}
+    adapter = YaesuObservationAdapter(
+        radio, profile=_profile_state_acquisition(), clock=_clock
+    )
+    observations = await adapter.poll_slow_controls()
+    by_path = {str(item.path): item.value for item in observations}
+    assert by_path["receiver.main.operator_controls.preamp"] == 2
+    assert "receiver.sub.operator_controls.preamp" not in by_path
+    assert radio.read_preamp.await_args_list == [call(0)]
+
+
+@pytest.mark.asyncio
+async def test_sub_preamp_waits_for_a_withheld_sub_frequency_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a profile with preamp band groups the SUB preamp read nests an
+    ``FB;``; while the scheduler withholds the SUB frequency path the lane
+    must wait, exactly like MAIN's lane waits for ``FA;`` (MOR-507 rule)."""
+    profile = _profile_state_acquisition()
+    scheduler = AcquisitionScheduler(profile=profile)
+    radio = _make_radio()
+    radio._poll_warned_fields = set()
+    radio._acquisition_scheduler = scheduler
+    adapter = YaesuObservationAdapter(radio, profile=profile, clock=_clock)
+    sub_freq = FieldPath.active("sub", "freq_mode", "freq_hz")
+    monkeypatch.setattr(
+        AcquisitionScheduler,
+        "declared_read_deferred",
+        lambda self, paths, *, now: sub_freq in paths,
+    )
+    observations = await adapter.poll_slow_controls()
+    by_path = {str(item.path): item.value for item in observations}
+    assert "receiver.sub.operator_controls.preamp" not in by_path
+    assert by_path["receiver.main.operator_controls.preamp"] == 2
+    assert radio.read_preamp.await_args_list == [call(0)]

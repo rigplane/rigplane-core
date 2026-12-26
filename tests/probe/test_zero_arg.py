@@ -315,14 +315,15 @@ async def _execute_default_out(
     return code, lines
 
 
-def test_default_save_goes_to_documents_with_dated_name(tmp_path, monkeypatch) -> None:
+def test_default_save_goes_to_documents_with_dated_name(
+    tmp_path, monkeypatch, probe_day
+) -> None:
     code, lines = asyncio.run(
         _execute_default_out(tmp_path, monkeypatch, documents=None)
     )
     assert code == 0
-    from datetime import datetime, timezone
 
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     matches = list((tmp_path / "Documents").glob(f"FT-991A-radio-probe-{stamp}.json"))
     assert len(matches) == 1
     assert not list(tmp_path.glob("*.json"))
@@ -330,10 +331,10 @@ def test_default_save_goes_to_documents_with_dated_name(tmp_path, monkeypatch) -
     assert str(matches[0].resolve()) in summary
 
 
-def test_default_save_never_overwrites_adds_suffix(tmp_path, monkeypatch) -> None:
-    from datetime import datetime, timezone
-
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def test_default_save_never_overwrites_adds_suffix(
+    tmp_path, monkeypatch, probe_day
+) -> None:
+    stamp = probe_day
     docs = tmp_path / "Documents"
     docs.mkdir(exist_ok=True)
     first = docs / f"FT-991A-radio-probe-{stamp}.json"
@@ -384,7 +385,9 @@ def test_default_save_continues_when_documents_resolver_fails(
     assert list(home.glob("FT-991A-radio-probe-*.json"))
 
 
-def test_default_save_uses_documents_when_cwd_is_gone(tmp_path, monkeypatch) -> None:
+def test_default_save_uses_documents_when_cwd_is_gone(
+    tmp_path, monkeypatch, probe_day
+) -> None:
     # P2-2: a removed current directory must not fail the run while
     # Documents is fine.
     docs = tmp_path / "Documents"
@@ -414,9 +417,8 @@ def test_default_save_uses_documents_when_cwd_is_gone(tmp_path, monkeypatch) -> 
         )
     )
     assert code == 0
-    from datetime import datetime, timezone
 
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     assert list(docs.glob(f"FT-991A-radio-probe-{stamp}.json"))
 
 

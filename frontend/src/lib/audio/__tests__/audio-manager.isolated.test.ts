@@ -493,22 +493,25 @@ describe('remote TX audio admission before managed PTT', () => {
     audioManager.startRx();
     const socket = FakeWebSocket.instances[0];
     socket.open();
-    let keyed = false;
+    let intent: 'momentary' | 'latched' | null = null;
     const sendPtt = vi.fn(async (operation: 'ptt_on' | 'ptt_off') => {
-      keyed = operation === 'ptt_on';
+      intent = operation === 'ptt_on' ? 'momentary' : null;
       return 'accepted' as const;
     });
     const submit = vi.fn(async (operation: 'transmit_on' | 'force_off') => {
-      keyed = operation === 'transmit_on';
+      intent = operation === 'transmit_on' ? 'latched' : null;
       return 'accepted' as const;
     });
     const controller = new ManagedTxController({
-      snapshot: () => ({
-        phase: keyed ? 'active' : 'idle', intent: keyed ? 'momentary' : null,
-        radioTx: keyed ? 'on' : 'off', txRisk: keyed ? 'confirmed-on' : 'none', fault: null,
-        faultDetail: null, fresh: true, releaseRequired: false,
-        configuredSeconds: 180, remainingMs: null, lastOperation: null,
-      }),
+      snapshot: () => {
+        const keyed = intent !== null;
+        return {
+          phase: keyed ? 'active' : 'idle', intent,
+          radioTx: keyed ? 'on' : 'off', txRisk: keyed ? 'confirmed-on' : 'none', fault: null,
+          faultDetail: null, fresh: true, releaseRequired: false,
+          configuredSeconds: 180, remainingMs: null, lastOperation: null,
+        };
+      },
       refresh: async () => {}, invalidate: vi.fn(), setTot: async () => {},
       sendPtt, submit, startAudio: () => audioManager.startTx(),
       stopLocalAudio: () => audioManager.stopTx(),
@@ -539,7 +542,7 @@ describe('remote TX audio admission before managed PTT', () => {
   });
 
   it.each(['controller_audio_busy', 'controller_invalid', 'audio_start: TX audio unavailable'])(
-    'stops refused capture through managed force_off without keying or replay: %s', async (message) => {
+    'stops refused capture without sending TX commands or replaying the start: %s', async (message) => {
       const r = await rig();
       r.controller.pttOn();
       await vi.advanceTimersByTimeAsync(0);
@@ -548,16 +551,16 @@ describe('remote TX audio admission before managed PTT', () => {
       expect(r.audioManager.txEnabled).toBe(false);
       expect(txStop).toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+      expect(r.submit).not.toHaveBeenCalled();
       serverText(r.socket, { type: 'error', message });
       serverText(r.socket, ack);
       await vi.advanceTimersByTimeAsync(0);
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledTimes(1);
+      expect(r.submit).not.toHaveBeenCalled();
     },
   );
 
-  it('settles unknown-codec admission through managed force_off without keying or replay', async () => {
+  it('settles unknown-codec admission without sending TX commands or replaying the start', async () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
@@ -581,7 +584,7 @@ describe('remote TX audio admission before managed PTT', () => {
       expect(txStop).toHaveBeenCalled();
       expect(txApplyServerCodec).not.toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+      expect(r.submit).not.toHaveBeenCalled();
       txSend?.(new ArrayBuffer(4));
       expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
 
@@ -589,7 +592,7 @@ describe('remote TX audio admission before managed PTT', () => {
       serverText(r.socket, ack);
       await vi.advanceTimersByTimeAsync(0);
       expect(r.sendPtt).not.toHaveBeenCalled();
-      expect(r.submit).toHaveBeenCalledTimes(1);
+      expect(r.submit).not.toHaveBeenCalled();
       expect(settled).toHaveBeenCalledTimes(1);
       expect(txApplyServerCodec).not.toHaveBeenCalled();
     } finally {
@@ -653,7 +656,8 @@ describe('remote TX audio admission before managed PTT', () => {
     await expect(starting).resolves.not.toBeNull();
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
-    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(r.sendPtt).not.toHaveBeenCalled();
+    expect(r.submit).not.toHaveBeenCalled();
   });
 
   it('does not release a pending positive after authority loss and a late acknowledgement', async () => {
@@ -668,7 +672,7 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.audioManager.txEnabled).toBe(false);
   });
 
-  it('uses managed force_off for a controller refusal after admission too', async () => {
+  it('releases held PTT with ptt_off for a controller refusal after admission', async () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
@@ -678,7 +682,50 @@ describe('remote TX audio admission before managed PTT', () => {
     serverText(r.socket, { type: 'error', message: 'controller_audio_busy' });
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
-    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(r.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    expect(r.submit).not.toHaveBeenCalled();
+  });
+
+  it('ends the transmission when the station reports its TX device missing mid-stream', async () => {
+    // MOR-6241: the acknowledgement named Opus, the radio keyed, then the
+    // first microphone frame found no playback device on the station
+    // computer. The server refuses on the open socket. The page releases its
+    // PTT with ptt_off, shows the station-device error, and keeps receive on.
+    const r = await rig();
+    const notify = vi.fn();
+    r.audioManager.setOperatorNotifier(notify);
+    r.controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    serverText(r.socket, ack);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
+    serverText(r.socket, {
+      type: 'error',
+      message: 'audio_start: TX audio failed to start: other',
+      reason: 'no_tx_device',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.audioManager.txEnabled).toBe(false);
+    expect(txStop).toHaveBeenCalled();
+    expect(r.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    expect(r.submit).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining('transmit sound device was not found'),
+      'txAudioStationDeviceMissing',
+    );
+    // Receive was on (rig starts it) and stays on: no rx demand was
+    // dropped and no audio_stop for rx left the page.
+    expect(r.audioManager.rxEnabled).toBe(true);
+    expect(r.socket.sent.filter((raw) => {
+      if (typeof raw !== 'string') return false;
+      try {
+        const msg = JSON.parse(raw as string) as { type?: unknown; direction?: unknown };
+        return msg.type === 'audio_stop' && msg.direction === 'rx';
+      } catch {
+        return false;
+      }
+    })).toEqual([]);
   });
 });
 
@@ -1113,6 +1160,73 @@ describe('AudioManager TX failure notifications (MOR-1783)', () => {
     expect(died).toHaveBeenCalledTimes(1);
     expect(audioManager.txEnabled).toBe(false);
     expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
+  });
+
+  // MOR-6241: the station computer lists no playback device for the radio.
+  // The server refuses the transmit start alone and says so on the open
+  // socket; the message has its own toast, not "the transmission ended early".
+  const TX_DEVICE_REFUSAL = 'audio_start: TX audio failed to start: other';
+
+  it('a TX start refused for want of the station playback device raises one own banner and ends TX through the died path', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const audioManager = await withNotifier();
+    const died = vi.fn();
+    audioManager.onTxAudioDied(died);
+    await audioManager.startTx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+
+    serverText(ws, { type: 'error', message: TX_DEVICE_REFUSAL, reason: 'no_tx_device' });
+    serverText(ws, { type: 'error', message: TX_DEVICE_REFUSAL, reason: 'no_tx_device' });
+
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenCalledWith(
+      'error', expect.stringContaining('transmit sound device was not found'), 'txAudioStationDeviceMissing',
+    );
+    expect(notifyOperator).toHaveBeenCalledWith('error', expect.any(String), 'txAudioStationDeviceMissing');
+    expect(died).toHaveBeenCalledTimes(1);
+    expect(audioManager.txEnabled).toBe(false);
+    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
+  });
+
+  it('the refused TX start does not stop RX, and the older messages keep their toasts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const audioManager = await withNotifier();
+    audioManager.startRx();
+    await audioManager.startTx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+
+    serverText(ws, {
+      type: 'error',
+      message: 'audio_start: TX audio failed to start: usb_topology_unavailable',
+      reason: 'unavailable',
+    });
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenLastCalledWith(
+      'error', expect.stringContaining('transmit sound device was not found'), 'txAudioStationDeviceMissing',
+    );
+    expect(audioManager.txEnabled).toBe(false);
+    expect(audioManager.rxEnabled).toBe(true);
+    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
+    expect(ws.sent).not.toContain(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
+    expect(rxStop).not.toHaveBeenCalled();
+
+    // The RX start refusal keeps its own toast and its own scope.
+    notifyOperator.mockClear();
+    serverText(ws, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device_in_use',
+      reason: 'device_in_use',
+    });
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenLastCalledWith(
+      'error', expect.stringContaining('audio input is in use'), 'rxAudioDeviceInUse',
+    );
+    expect(notifyOperator.mock.calls[0][2]).not.toBe('txAudioStationDeviceMissing');
+    audioManager.stopRx();
   });
 
   it('ignores audio-WS error envelopes that are not the TX refusal', async () => {

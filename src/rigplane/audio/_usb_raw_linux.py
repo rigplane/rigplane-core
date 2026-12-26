@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from ._usb_reader_failure import UsbReaderFailure
 
@@ -32,6 +32,59 @@ class RawLinux:
 
 def _read_asound_cards() -> str:
     return Path("/proc/asound/cards").read_text(encoding="utf-8")
+
+
+_ALSA_OPEN_STATE = re.compile(
+    r"^state\s*:\s*(OPEN|SETUP|PREPARED|RUNNING|XRUN|DRAINING|PAUSED|SUSPENDED)\s*$"
+)
+
+
+def alsa_direction_held(
+    row: dict[str, Any],
+    flow: Literal["capture", "render"],
+    *,
+    sysfs_root: str = "/sys",
+    proc_root: str = "/proc",
+) -> bool | None:
+    """Whether one direction of the ALSA card a tree sound row names is held now.
+
+    ``True`` held, ``False`` free, ``None`` unknown (MOR-6256). A substream
+    is open when its status's first line reads a recognised open state
+    (``state: RUNNING`` ...), free when it reads ``closed``; anything else
+    (empty, an error text) is unknown. Held = every ``sub*/status`` file is
+    open; a missing or unreadable file is ``None``. A card THIS process
+    holds is not held: one of ``/proc/self/fd/*`` then links to the
+    direction's ``/dev/snd/pcmC<N>D0c|p`` (the kernel's ``owner_pid`` is a
+    thread id and the opening thread may have ended, so it proves
+    nothing); ``/proc/self/fd`` unreadable is ``None``. The card number
+    may be stale (the USB tree is cached for minutes): when
+    ``/sys/class/sound/card<N>/device`` no longer resolves to the row's
+    path the answer is ``None``. Read at the moment of the failure;
+    nothing is stored in :class:`RawLinux` or the snapshot.
+    """
+    try:
+        number = int(str(row.get("device", "")).removeprefix("card"))
+        root = Path(sysfs_root)
+        node = (root / "class/sound" / f"card{number}" / "device").resolve(strict=True)
+        if "/sys/" + node.relative_to(root.resolve()).as_posix() != row.get("path"):
+            return None
+        suffix = "p" if flow == "render" else "c"
+        pcm = Path(proc_root) / f"asound/card{number}/pcm0{suffix}"
+        texts = [s.read_text(encoding="utf-8") for s in sorted(pcm.glob("sub*/status"))]
+        fds = (Path(proc_root) / "self/fd").iterdir()
+        own = {entry.readlink() for entry in fds if entry.is_symlink()}
+    except Exception:
+        return None
+    if Path(f"/dev/snd/pcmC{number}D0{suffix}") in own:
+        return False
+
+    def open_(text: str) -> bool | None:
+        first = text.split("\n", 1)[0].strip()
+        match = _ALSA_OPEN_STATE.match(first)
+        return False if first == "closed" else True if match else None
+
+    states = {open_(text) for text in texts}
+    return None if not states or None in states else all(states)
 
 
 def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux:
@@ -130,7 +183,8 @@ def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux
     }
     devices: dict[str, list[dict[str, Any]]] = {"tty": [], "sound": []}
     for kind in devices:
-        for entry in entries(root / "class" / kind, kind):
+        class_entries = entries(root / "class" / kind, kind)
+        for entry in class_entries:
             if kind == "sound" and not re.fullmatch(r"card\d+", entry.name):
                 continue
             try:
@@ -152,6 +206,12 @@ def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux
                 if kind == "sound":
                     row["id"] = read(entry / "id", optional=True)
                     row["name"] = names.get(int(entry.name[4:]))
+                    # The card's own directions, there whoever holds the device (MOR-6241).
+                    row["pcm"] = sorted(
+                        pcm.name
+                        for pcm in class_entries
+                        if re.fullmatch(rf"pcmC{entry.name[4:]}D0[cp]", pcm.name)
+                    )
                 devices[kind].append(row)
             except Exception as exc:
                 fail(kind, exc)

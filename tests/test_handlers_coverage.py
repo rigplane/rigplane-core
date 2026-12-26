@@ -1534,6 +1534,76 @@ async def test_enqueue_set_rf_power_yaesu_tags_watts_unit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_enqueue_set_rf_power_refused_without_daemon_set_listing() -> None:
+    """``set_rf_power`` is refused at admission when the set level is unlisted.
+
+    MOR-6177: the ``PowerControlCapable`` structural check passes for an
+    external rigctld radio whose daemon never listed the set level (its
+    methods all exist), so the daemon's own statement --
+    ``supports_command("set_rf_power")`` -- decides, asked only of a
+    provider-owned backend. The write never reaches the queue.
+    """
+    queue = _QueueRecorder()
+    radio = _capable_radio()
+    # The provider-owned markers of the external rigctld backend
+    # (``ProviderOwnedStateCapable``): the daemon's statement is consulted
+    # only for a backend that owns its capability contract.
+    radio.has_provider_owned_state = True
+    radio.provider_vfo_scheme = "single"
+    radio.supports_command = MagicMock(
+        side_effect=lambda command, **kwargs: command != "set_rf_power"
+    )
+    # Built directly: ``_control_handler`` reads the real clock on its
+    # ``ptt`` branch, which the realtime guard counts against its callers.
+    handler = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue, command_state_store=StateStore()),
+    )
+
+    with pytest.raises(ValueError, match="not supported"):
+        await handler._enqueue_command("set_rf_power", {"level": 0.5})
+
+    assert queue.items == []
+
+
+@pytest.mark.asyncio
+async def test_enqueue_set_rf_power_native_radio_never_asks_supports_command() -> None:
+    """A native radio sets power even when ``supports_command`` says False.
+
+    MOR-6177 regression: the daemon-listing refusal is meant for a
+    provider-owned backend (an external rigctld) whose methods all exist
+    whether or not the daemon listed the set level. A native backend's
+    ``supports_command`` never promised ``set_rf_power`` (the FTX-1
+    answers False there), so its admission stays the structural
+    ``PowerControlCapable`` check and the write reaches the queue exactly
+    as on ``origin/main``.
+    """
+    queue = _QueueRecorder()
+    radio = _capable_radio()
+    radio.supports_command = MagicMock(
+        side_effect=lambda command, **kwargs: command != "set_rf_power"
+    )
+    # Built directly: ``_control_handler`` reads the real clock on its
+    # ``ptt`` branch, which the realtime guard counts against its callers.
+    handler = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue, command_state_store=StateStore()),
+    )
+
+    await handler._enqueue_command("set_rf_power", {"level": 0.8})
+
+    assert isinstance(queue.items[-1], SetPower)
+    assert queue.items[-1].level == 204
+    assert queue.items[-1].unit == "raw_255"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("native_power_unit", "max_watts", "expected_power"),
     [
@@ -2142,6 +2212,9 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
         def __init__(self) -> None:
             self.disconnects: list[str] = []
 
+        def cancel_pending_ptt(self, session_id: str) -> None:
+            pass
+
         def owner_disconnect(self, session_id: str):
             self.disconnects.append(session_id)
             return self._release()
@@ -2170,16 +2243,25 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
             self.unregistered += 1
 
     ping = encode_json({"type": "ping"}).encode("utf-8")
+    pong_sent = asyncio.Event()
+
+    async def send_text(text: str) -> None:
+        if decode_json(text).get("type") == "pong":
+            pong_sent.set()
+
+    frames = iter(((WS_OP_TEXT, b"\xff\xfe{"), (WS_OP_TEXT, ping)))
+
+    async def recv() -> tuple[int, bytes]:
+        frame = next(frames, None)
+        if frame is not None:
+            return frame
+        await pong_sent.wait()
+        raise EOFError
+
     ws = SimpleNamespace(
         outbound_progress=0,
-        send_text=AsyncMock(),
-        recv=AsyncMock(
-            side_effect=[
-                (WS_OP_TEXT, b"\xff\xfe{"),
-                (WS_OP_TEXT, ping),
-                EOFError(),
-            ]
-        ),
+        send_text=AsyncMock(side_effect=send_text),
+        recv=recv,
     )
     radio = SimpleNamespace(connected=True, radio_ready=True)
     authority = _FakeTxAuthority()
@@ -2187,7 +2269,7 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
     handler = _control_handler(
         ws=ws, radio=radio, server=server, session_id="test-session"
     )
-    await handler.run()
+    await asyncio.wait_for(handler.run(), timeout=1.0)
 
     sent = [decode_json(call.args[0]) for call in ws.send_text.await_args_list]
     assert {"type": "pong"} in sent

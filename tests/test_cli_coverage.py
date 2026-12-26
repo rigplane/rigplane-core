@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import threading
@@ -43,7 +44,7 @@ from rigplane.cli import (
     main,
 )
 from rigplane.core.capabilities import CAP_ATTENUATOR
-from rigplane.discovery import RadioDiscoveryResult
+from rigplane.discovery import ProbeOptions, RadioDiscoveryResult
 from rigplane.profiles import get_radio_profile
 from rigplane.radio_protocol import (
     AdvancedControlCapable,
@@ -992,6 +993,56 @@ async def test_main_preamp_external_rigctld_wire_and_invalid_values(
             assert [
                 cmd for cmd in server.commands_seen if cmd.startswith("L PREAMP ")
             ] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        (
+            "status",
+            {
+                "frequency_hz": 14_074_000,
+                "frequency_mhz": 14.074,
+                "mode": "USB",
+                "s_meter": -40,
+                "power": "n/a",
+            },
+        ),
+        ("meter", {"s_meter": -40, "power": "n/a", "swr": 1.2}),
+        ("power", None),
+    ],
+)
+async def test_cli_external_rigctld_unsupported_power_setting(
+    command: str,
+    expected: dict[str, int | float | str] | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async with FakeRigctldServer() as server:
+        args = _build_parser().parse_args(
+            [
+                "--backend=rigctld",
+                f"--host={server.host}",
+                f"--control-port={server.port}",
+                command,
+                "--json",
+            ]
+        )
+        rc = await _run(args)
+        assert not any(
+            line.split()[:2] in (["l", "RFPOWER"], [r"\get_level", "RFPOWER"])
+            for line in server.commands_seen
+        )
+
+    output = capsys.readouterr()
+    if expected is None:
+        assert rc == 1
+        assert output.out == ""
+        assert output.err == "Error: this radio does not support reading power level.\n"
+    else:
+        assert rc == 0
+        assert output.err == ""
+        assert json.loads(output.out) == expected
 
 
 def _make_scope_capable_mock(base: MagicMock | None = None) -> MagicMock:
@@ -1988,6 +2039,13 @@ def _discover_hamlib(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
+    # These rows test what the replies mean, not the probe's read
+    # deadline: a loaded host outran it although the fake does answer. Here
+    # the deadline only ends a stuck run.
+    monkeypatch.setattr(
+        "rigplane.discovery.ProbeOptions",
+        functools.partial(ProbeOptions, command_timeout=10.0, target_timeout=30.0),
+    )
     run = run_main(
         [
             "--json",
@@ -2026,6 +2084,11 @@ def test_cmd_discover_hamlib_validation_confirms_reported_number_through_main(
 
     candidate = hamlib["candidates"][0]
     assert hamlib["validation"]["status"] == "confirmed"
+    assert hamlib["validation"]["answered"] is True
+    assert hamlib["validation"]["reportedModel"] == {
+        "modelId": 3073,
+        "name": "Icom IC-7300",
+    }
     assert candidate["suggestedModel"] == "3073 Icom IC-7300"
     assert candidate["confidence"] == "high"
     assert candidate["autoSelectable"] is True
@@ -2067,6 +2130,60 @@ def test_cmd_discover_hamlib_model_read_alone_is_partial_identity_evidence(
         if record["status"] == "ok"
     ] == ["read_model"]
     assert hamlib["candidates"][0]["confidence"] == "medium"
+
+
+def test_cmd_discover_hamlib_catalog_without_tool_reports_null_source_tool(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No local rigctl/rigctld: the catalog block carries a null source tool."""
+    from typing import get_args, get_type_hints
+
+    from rigplane.backends.discovery import (
+        HamlibCatalogPayload,
+        build_hamlib_discovery_payload,
+    )
+    from rigplane.backends.hamlib_models import HamlibModelCatalog
+    from rigplane.cli._discover_hamlib import print_hamlib_human
+
+    catalog = HamlibModelCatalog(
+        models={},
+        degraded_reason="hamlib model list unavailable: tool not found",
+    )
+    assert catalog.source_tool is None
+    payload = build_hamlib_discovery_payload(
+        catalog=catalog,
+        serial_radios=[],
+        serial_scan_enabled=False,
+        candidates_requested=False,
+        validation_results=[],
+    )
+    assert payload["catalog"]["sourceTool"] is None
+    hints = get_type_hints(HamlibCatalogPayload)
+    assert type(None) in get_args(hints["sourceTool"])
+    print_hamlib_human(payload)
+    assert "unavailable" in capsys.readouterr().out
+
+
+def test_cmd_discover_hamlib_model_read_alone_counts_as_answered(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the model read answers: the endpoint still counts as answered."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    behavior = FakeRigctldBehavior(unsupported_commands={r"\get_info", "f", "m"})
+    with _serving_rigctld(
+        FakeRigctldState(info="None", dump_state_model_id=3073), behavior
+    ) as server:
+        hamlib = _discover_hamlib(monkeypatch, capsys, server)
+
+    validation = hamlib["validation"]
+    assert validation["frequencyReadable"] is False
+    assert validation["modeReadable"] is False
+    assert validation["identityEvidence"] == "available"
+    assert validation["answered"] is True
+    assert validation["reportedModel"] == {
+        "modelId": 3073,
+        "name": "Icom IC-7300",
+    }
 
 
 def test_cmd_discover_hamlib_hint_disagreeing_with_reported_number_keeps_both(
@@ -2196,8 +2313,9 @@ async def test_cmd_discover_hamlib_validation_audit_shows_failed_read_model(
 ) -> None:
     """Without a usable number the validation payload still says why.
 
-    The CLI and the web server share ``build_hamlib_discovery_payload``,
-    whose ``validation.audit`` carries the failed ``read_model`` record.
+    ``build_hamlib_discovery_payload`` is shared by every consumer, and its
+    ``validation.audit`` carries the failed ``read_model`` record; whether the
+    desktop app saves such an endpoint is its own decision.
     """
     from fake_rigctld import FakeRigctldServer, FakeRigctldState
     from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
@@ -2297,6 +2415,233 @@ async def test_cmd_discover_hamlib_validation_keeps_ambiguous_candidates_manual(
         False
     }
     assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
+
+
+async def _hamlib_validation_json(
+    capsys: pytest.CaptureFixture[str],
+    catalog: object,
+    *,
+    host: str,
+    port: int,
+    model_id: int | None,
+) -> dict[str, Any]:
+    """The ``hamlib`` object of ``discover --json --hamlib-validate``.
+
+    Only the catalog lookup is faked: the probe and the payload run for real
+    against *host*:*port*, with *model_id* as the operator's selection.
+    """
+    args = SimpleNamespace(
+        serial_only=True,
+        lan_only=False,
+        timeout=0.1,
+        json=True,
+        hamlib_candidates=False,
+        hamlib_validate=True,
+        rigctld_host=host,
+        rigctld_port=port,
+        hamlib_model_id=model_id,
+    )
+    with (
+        patch(
+            "rigplane.discovery.discover_serial_radios",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "rigplane.backends.hamlib_models.load_hamlib_model_catalog",
+            return_value=catalog,
+        ),
+    ):
+        assert await _cmd_discover(None, args) == 0
+    return json.loads(capsys.readouterr().out)["hamlib"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_reports_number_other_than_selected(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The endpoint reports 2 while the operator selected 3073.
+
+    Both facts travel as they are: the number the endpoint gave, and nothing
+    reconciled with the selection. Nothing is confirmed; whether the selected
+    model may be saved anyway is the desktop app's decision.
+    """
+    from typing import get_type_hints
+
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+    from rigplane.backends.discovery import HamlibValidationPayload
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = HamlibModelCatalog(
+        models={
+            2: HamlibModelMetadata(model_id=2, name="Hamlib NET rigctl"),
+            3073: HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
+        },
+        source_tool="rigctld",
+    )
+    async with FakeRigctldServer(
+        state=FakeRigctldState(info="None", dump_state_model_id=2)
+    ) as server:
+        hamlib = await _hamlib_validation_json(
+            capsys, catalog, host=server.host, port=server.port, model_id=3073
+        )
+
+    validation = hamlib["validation"]
+    assert validation["reportedModel"] == {"modelId": 2, "name": "Hamlib NET rigctl"}
+    assert validation["answered"] is True
+    assert validation["status"] != "confirmed"
+    # Every key the payload carried before, plus the two new ones, and the
+    # declared contract names exactly those keys.
+    assert set(validation) == {
+        "status",
+        "readOnly",
+        "safeOperations",
+        "targetRefs",
+        "frequencyReadable",
+        "modeReadable",
+        "identityEvidence",
+        "audit",
+        "reportedModel",
+        "answered",
+    }
+    assert set(validation) == set(get_type_hints(HamlibValidationPayload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_catalog", [True, False], ids=["not-in-catalog", "no-catalog"]
+)
+async def test_cmd_discover_hamlib_validation_reports_number_no_catalog_names(
+    capsys: pytest.CaptureFixture[str],
+    with_catalog: bool,
+) -> None:
+    """A number the catalog does not have, or no catalog at all, is still reported."""
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = (
+        HamlibModelCatalog(
+            models={3073: HamlibModelMetadata(model_id=3073, name="Icom IC-7300")},
+            source_tool="rigctld",
+        )
+        if with_catalog
+        else HamlibModelCatalog(
+            models={}, degraded_reason="hamlib model list unavailable: tool not found"
+        )
+    )
+    async with FakeRigctldServer(
+        state=FakeRigctldState(info="None", dump_state_model_id=9999)
+    ) as server:
+        hamlib = await _hamlib_validation_json(
+            capsys, catalog, host=server.host, port=server.port, model_id=None
+        )
+
+    assert hamlib["validation"]["reportedModel"] == {"modelId": 9999, "name": None}
+    assert hamlib["validation"]["answered"] is True
+    assert hamlib["validation"]["status"] != "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_reports_no_number(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The endpoint refuses ``\\dump_state``: no number, but the reads answered."""
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = HamlibModelCatalog(
+        models={3073: HamlibModelMetadata(model_id=3073, name="Icom IC-7300")},
+        source_tool="rigctld",
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(info="None")) as server:
+        hamlib = await _hamlib_validation_json(
+            capsys, catalog, host=server.host, port=server.port, model_id=3073
+        )
+
+    assert hamlib["validation"]["reportedModel"] is None
+    assert hamlib["validation"]["answered"] is True
+
+
+@pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_nothing_listening_is_unanswered(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Nothing answers at the address: no read was answered, nothing to report."""
+    import socket
+
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = HamlibModelCatalog(
+        models={3073: HamlibModelMetadata(model_id=3073, name="Icom IC-7300")},
+        source_tool="rigctld",
+    )
+    # A bound socket that never listens: the stack itself refuses the
+    # connection on every host, and no other process can take the port
+    # mid-test (MOR-5534).
+    silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        silent.bind(("127.0.0.1", 0))
+        hamlib = await _hamlib_validation_json(
+            capsys,
+            catalog,
+            host="127.0.0.1",
+            port=silent.getsockname()[1],
+            model_id=3073,
+        )
+    finally:
+        silent.close()
+
+    validation = hamlib["validation"]
+    assert validation["answered"] is False
+    assert validation["reportedModel"] is None
+    assert validation["status"] == "unconfirmed"
+
+
+def test_print_hamlib_human_shows_reported_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The human validation block names the reported number when there is one."""
+    from rigplane.backends.discovery import (
+        HamlibDiscoveryPayload,
+        ProbeAuditRecord,
+        ProbeResult,
+        build_hamlib_discovery_payload,
+    )
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+    from rigplane.cli._discover_hamlib import print_hamlib_human
+
+    catalog = HamlibModelCatalog(
+        models={3073: HamlibModelMetadata(model_id=3073, name="Icom IC-7300")},
+        source_tool="rigctld",
+    )
+
+    def payload_for(reported_model_id: int | None) -> HamlibDiscoveryPayload:
+        result = ProbeResult(
+            target_ref="rigctld:0123456789ab",
+            candidates=[],
+            audit=[
+                ProbeAuditRecord(
+                    target_ref="rigctld:0123456789ab",
+                    operation="read_model",
+                    status="ok",
+                    duration_ms=1,
+                    detail="readable",
+                )
+            ],
+            reported_model_id=reported_model_id,
+        )
+        return build_hamlib_discovery_payload(
+            catalog=catalog,
+            serial_radios=[],
+            serial_scan_enabled=False,
+            candidates_requested=False,
+            validation_results=[result],
+        )
+
+    print_hamlib_human(payload_for(3073))
+    assert "Reported model: 3073 (Icom IC-7300)" in capsys.readouterr().out
+
+    print_hamlib_human(payload_for(None))
+    assert "Reported model" not in capsys.readouterr().out
 
 
 def test_main_branches(monkeypatch, capsys: pytest.CaptureFixture[str]) -> None:

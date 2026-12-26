@@ -221,7 +221,12 @@ describe('installed host API v3 with production UI handlers', () => {
   it.each([true, false])('keeps mounted pickers and the host catalogue synchronized with DEV=%s', async development => {
     vi.stubEnv('DEV', development);
     await start(2);
-    const expected = new Set([...CANONICAL_LAYOUT_MODES].filter(mode => development || mode !== 'sdr-test'));
+    // MOR-6565/MOR-6575: the shipped catalogue hides the development layouts
+    // (sdr-test and the display-only dual-sdr-face) and the three
+    // display-only segmentline layouts with the same gate.
+    const expected = new Set([...CANONICAL_LAYOUT_MODES]
+      .filter(mode => development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face'
+        && mode !== 'peer-split' && mode !== 'unified-instrument' && mode !== 'panadapter-first')));
     expect(new Set(host().getLayouts().map(option => option.value))).toEqual(expected);
     for (const layout of expected) {
       expect(host().setLayout(layout)).toBe(true);
@@ -384,5 +389,37 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(readHostDeclaration()).toEqual(declaration); meta.remove();
     expect(getLayoutOptions(false).map(x => x.value)).not.toContain('sdr-test');
     expect(getLayoutOptions(true).map(x => x.value)).toContain('sdr-test');
+    // MOR-6565: Dual SDR Face is display-only, so the shipped extension API
+    // hides it with the same development filter as sdr-test.
+    expect(getLayoutOptions(false).map(x => x.value)).not.toContain('dual-sdr-face');
+    expect(getLayoutOptions(true).map(x => x.value)).toContain('dual-sdr-face');
   });
+
+  it('offers hidden layouts in the shipped build only with the e2e opt-in key', async () => {
+    const { HIDDEN_LAYOUT_OPT_IN_KEY } = await import('../host-ui');
+    expect(getLayoutOptions(false).map(x => x.value)).not.toContain('dual-sdr-face');
+    localStorage.setItem(HIDDEN_LAYOUT_OPT_IN_KEY, '1');
+    try {
+      const offered = getLayoutOptions(false).map(x => x.value);
+      expect(offered).toContain('dual-sdr-face');
+      expect(offered).toContain('sdr-test');
+    } finally {
+      localStorage.removeItem(HIDDEN_LAYOUT_OPT_IN_KEY);
+    }
+    expect(getLayoutOptions(false).map(x => x.value)).not.toContain('dual-sdr-face');
+  });
+
+  // MOR-6575: the three display-only segmentline layouts are hidden behind
+  // the same development filter — the shipped extension API neither lists
+  // them nor accepts them, while lcd-cockpit stays offered.
+  it('refuses the display-only segmentline layouts through the shipped extension API', async () => {
+    vi.stubEnv('DEV', false);
+    await start(2);
+    for (const layout of ['peer-split', 'unified-instrument', 'panadapter-first'] as const) {
+      expect(host().getLayouts().map(x => x.value)).not.toContain(layout);
+      expect(host().setLayout(layout)).toBe(false);
+    }
+    expect(host().getLayouts().map(x => x.value)).toContain('lcd-cockpit');
+    expect(host().setLayout('lcd-cockpit')).toBe(true);
+  }, 30_000);
 });

@@ -82,13 +82,17 @@ _MAIN_DCD = FieldPath.receiver("main", "operator_toggles", "dcd")
 _SUB_AF = FieldPath.receiver("sub", "operator_controls", "af_level")
 _SUB_RF = FieldPath.receiver("sub", "operator_controls", "rf_gain")
 _SUB_SQL = FieldPath.receiver("sub", "operator_controls", "squelch")
-# RF front-end controls (MOR-443). ATT/preamp stay MAIN-only: the FTX-1 has
-# no per-receiver CAT command for them (no RA1/PA1), so emitting them for
+# RF front-end controls (MOR-443). ATT stays MAIN-only: the FTX-1 has
+# no per-receiver CAT command for it (no RA1), so emitting it for
 # the sub receiver would mislabel the shared front-end read. This mirrors the
-# legacy poller, which only writes ``main.{att,preamp,agc}``. AGC has the
-# SUB form ``GT1`` (bench 2026-09-18, MOR-2511 comment, 01:22Z).
+# legacy poller, which only writes ``main.{att,preamp,agc}``. The preamp is
+# different: ``PA`` carries no receiver digit but addresses the band group of
+# a receiver's tuned frequency (MOR-6247), so SUB has its own preamp — the
+# group of SUB's frequency — read through ``read_preamp(1)`` (MOR-6307).
+# AGC has the SUB form ``GT1`` (bench 2026-09-18, MOR-2511 comment, 01:22Z).
 _MAIN_ATT = FieldPath.receiver("main", "operator_controls", "att")
 _MAIN_PREAMP = FieldPath.receiver("main", "operator_controls", "preamp")
+_SUB_PREAMP = FieldPath.receiver("sub", "operator_controls", "preamp")
 _MAIN_AGC = FieldPath.receiver("main", "operator_controls", "agc")
 _SUB_AGC = FieldPath.receiver("sub", "operator_controls", "agc")
 _MAIN_S_METER = FieldPath.receiver("main", "meters", "s_meter")
@@ -175,7 +179,8 @@ _ACTIVE_INDEX_TO_STR = {0: "MAIN", 1: "SUB"}
 # backend publishes from CI-V 0x07 0xC2 (``runtime/_civ_rx.py``).
 _DUAL_WATCH = FieldPath.global_("tx_state", "dual_watch")
 # Clarifier (RIT/XIT) controls (MOR-454). GLOBAL slow-changing operator/TX
-# controls (CAT ``CF000``/``CF001``): ``rit_on``/``rit_tx`` are global tx_state
+# controls (CAT ``CF``; the selected side's on a radio with a clarifier per
+# side, MOR-6307): ``rit_on``/``rit_tx`` are global tx_state
 # bools (RX/TX clarifier flags), ``rit_freq`` is the global operator-control
 # signed Hz offset. Emitted in the global TX-control lane alongside split/VOX,
 # gated independently on the ``rit`` and ``xit`` runtime capabilities. The
@@ -312,7 +317,7 @@ class YaesuObservationRadio(Protocol):
 
     async def read_attenuator(self, receiver: int = 0) -> bool: ...
 
-    async def read_preamp(self, band: int = 0) -> int: ...
+    async def read_preamp(self, receiver: int = 0) -> int: ...
 
     async def read_agc(self, receiver: int = 0) -> int: ...
 
@@ -366,9 +371,11 @@ class YaesuObservationRadio(Protocol):
 
     async def read_vfo_select(self) -> int: ...
 
-    async def read_clarifier(self, receiver: int = 0) -> tuple[bool, bool]: ...
+    async def read_clarifier(
+        self, receiver: int | None = None
+    ) -> tuple[bool, bool]: ...
 
-    async def read_clarifier_freq(self, receiver: int = 0) -> int: ...
+    async def read_clarifier_freq(self, receiver: int | None = None) -> int: ...
 
     async def get_tuner_status(self) -> int: ...
 
@@ -459,6 +466,7 @@ class YaesuObservationAdapter:
                 observations.append(
                     adapter.observation(_SUB_FREQ, value, native_id="read_freq")
                 )
+        await self._follow_preamp_band_group(adapter, observations)
         sub_mode: str | None = None
         if (
             self._has_runtime_capability("dual_rx")
@@ -1156,7 +1164,7 @@ class YaesuObservationAdapter:
                 )
         # RF front-end + AGC (MOR-443). ATT/preamp gate on their runtime
         # capabilities (matching the legacy poller's ``attenuator`` /
-        # ``preamp`` gates) and stay MAIN-only (no RA1/PA1 form); AGC has
+        # ``preamp`` gates) and are read for MAIN; AGC has
         # no FTX-1 capability tag and is polled unconditionally (gated by
         # policy only), mirroring the legacy poller. The SUB AGC read
         # (MOR-2511) answers SUB's own value in single receive (bench
@@ -1181,16 +1189,8 @@ class YaesuObservationAdapter:
                         _MAIN_ATT, int(value), native_id="read_attenuator"
                     )
                 )
-        if self._has_runtime_capability("preamp") and self._can_poll(_MAIN_PREAMP):
-            ok, value = await self._safe_read(
-                "main.preamp",
-                lambda: self.radio.read_preamp(0),
-                paths=(_MAIN_PREAMP,),
-            )
-            if ok:
-                observations.append(
-                    adapter.observation(_MAIN_PREAMP, value, native_id="read_preamp")
-                )
+        await self._poll_preamp(adapter, observations, receiver=0)
+        await self._poll_preamp(adapter, observations, receiver=1)
         if self._can_poll(_MAIN_AGC):
             ok, value = await self._safe_read(
                 "main.agc",
@@ -1736,6 +1736,13 @@ class YaesuObservationAdapter:
                         quality=quality,
                     )
                 )
+        observations.extend(await self.poll_tuning_state())
+        return tuple(observations)
+
+    async def poll_tuning_state(self) -> tuple[Observation, ...]:
+        """Read the VFO/memory source and channel: slow lane, and after a return."""
+        adapter = self._adapter()
+        observations: list[Observation] = []
         # Tuning source + selected memory channel (MOR-5759 A2). One radio
         # read carries the whole fact triple: IF; P7 for the source, MC0;
         # for the channel (memory mode only), MT for the tag — and the radio
@@ -1875,7 +1882,8 @@ class YaesuObservationAdapter:
                     adapter.observation(_SPLIT, value, native_id="read_split")
                 )
         # Clarifier RIT/XIT (MOR-454) — GLOBAL slow-changing operator/TX
-        # controls (CAT ``CF000``/``CF001``). The status read is shared when
+        # controls (CAT ``CF``), the selected side's where the radio has a
+        # clarifier per side (MOR-6307). The status read is shared when
         # either capability is declared; each flag is emitted only for its
         # declared capability. The frequency is shared too.
         has_rit = self._has_runtime_capability("rit")
@@ -1883,7 +1891,7 @@ class YaesuObservationAdapter:
         if has_rit or has_xit:
             ok, clar = await self._safe_read(
                 "clarifier",
-                lambda: self.radio.read_clarifier(0),
+                lambda: self.radio.read_clarifier(),
                 paths=(_RIT_ON, _RIT_TX),
             )
             if ok and clar is not None:
@@ -1896,7 +1904,7 @@ class YaesuObservationAdapter:
                             native_id="read_clarifier",
                         )
                     )
-                if has_xit and self._can_poll(_RIT_TX):
+                if has_xit and self._can_poll(_RIT_TX) and self._available(_RIT_TX):
                     observations.append(
                         adapter.observation(
                             _RIT_TX,
@@ -1907,7 +1915,7 @@ class YaesuObservationAdapter:
             if self._can_poll(_RIT_FREQ):
                 ok, freq = await self._safe_read(
                     "clarifier_freq",
-                    lambda: self.radio.read_clarifier_freq(0),
+                    lambda: self.radio.read_clarifier_freq(),
                     paths=(_RIT_FREQ,),
                 )
                 if ok:
@@ -2301,6 +2309,77 @@ class YaesuObservationAdapter:
             transport="serial",
             clock=self.clock,
         )
+
+    async def _poll_preamp(
+        self,
+        adapter: ProviderObservationAdapter,
+        observations: list[Observation],
+        *,
+        receiver: int,
+    ) -> None:
+        """Read one receiver's preamp, where the profile declares that field.
+
+        PA's P1 is the band group of the tuned frequency, not a receiver
+        digit: the radio resolves it inside ``read_preamp`` from a fresh
+        frequency read (MOR-6247), so SUB's preamp is the group of SUB's
+        frequency (MOR-6307). On such a profile that nested read is an
+        unaccounted FA/FB, so it waits while the scheduler withholds the
+        frequency path, exactly as a table-index width waits for a withheld
+        mode read (MOR-507). A profile without groups sends no frequency read
+        and is ungated.
+        """
+        label, path, freq = (
+            ("main.preamp", _MAIN_PREAMP, _MAIN_FREQ)
+            if receiver == 0
+            else ("sub.preamp", _SUB_PREAMP, _SUB_FREQ)
+        )
+        if (
+            not self._has_runtime_capability("preamp")
+            or (receiver != 0 and not self._has_runtime_capability("dual_rx"))
+            or not self._can_poll(path)
+            or not self._available(path)
+            or (
+                self.radio.profile.pre_band_groups
+                and self._declared_read_deferred((freq,))
+            )
+        ):
+            return
+        ok, value = await self._safe_read(
+            label, lambda: self.radio.read_preamp(receiver), paths=(path,)
+        )
+        if ok:
+            observations.append(
+                adapter.observation(path, value, native_id="read_preamp")
+            )
+
+    async def _follow_preamp_band_group(
+        self,
+        adapter: ProviderObservationAdapter,
+        observations: list[Observation],
+    ) -> None:
+        """Publish the new band group's preamp together with the frequency.
+
+        The step labels follow the published frequency at once, the preamp
+        value only the slow lane: until its next read the previous group's
+        number would stand under the new group's labels (MOR-6284).
+        """
+        store = getattr(self.radio, "_state_store", None)
+        if not isinstance(store, StateStore):
+            return
+        if not self.radio.profile.pre_band_groups:
+            return
+        resolve = self.radio.profile.resolve_pre_band_group
+        tuned = {item.path: item.value for item in observations}
+        snapshot = store.snapshot()
+        for receiver, path in ((0, _MAIN_FREQ), (1, _SUB_FREQ)):
+            if path not in tuned:
+                continue
+            try:
+                published = snapshot.field(path).value
+            except KeyError:
+                continue
+            if resolve(published) != resolve(tuned[path]):
+                await self._poll_preamp(adapter, observations, receiver=receiver)
 
     def _can_poll(self, path: FieldPath) -> bool:
         capability = self.profile.capability_for(path)

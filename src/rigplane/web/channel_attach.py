@@ -21,7 +21,7 @@ control attach lands or the 5 s attach bound closes the channel.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Self, cast, get_args
 
@@ -225,6 +225,10 @@ def decode_rigctl_attach_result(
 #: attach path. The shared serve never branches on the connection's
 #: concrete type; the adapter states which transport it is.
 TransportKind = Literal["ws", "datachannel"]
+
+# Awaited before an audio handler serves an ``audio_start``: its direction, and
+# for RX the ``client_id`` it carried (None without one, and always for TX).
+AudioStartHook = Callable[[Literal["rx", "tx"], str | None], Awaitable[None]]
 
 #: Controller roles of the control-WebSocket query contract.
 ControllerRole = Literal["primary", "auxiliary"]

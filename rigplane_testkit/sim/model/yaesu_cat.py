@@ -29,6 +29,13 @@ Engine state keys are the capability profile's exact control names
 (rigs/ftx1.toml), no aliases: the levels ``af_level``/``rf_gain``/
 ``squelch``/``nb_level`` and the selectors ``agc``/``preamp``.
 
+PA P1 is a band group, not a receiver (MOR-6247, FTX-1 CAT OM 2508-C): group
+0 (HF/50 MHz) is the ``preamp`` selector and every other group the rig
+declares is its own ``preamp_band<N>`` selector, each with that group's
+steps as its engine domain. The model answers each group's own value at any
+tuned frequency, as the radio does; ``PA1;``/``PA2;`` are not in
+``NATIVE_READS`` because the recording holds no row for them.
+
 The engine stores whatever a scenario sets. The one wire-side guard is the
 S-meter: ``SetMeter`` is only checked to be an int, so the reply reports the
 reading clamped to the 000-255 wire domain, and seeding from a recording
@@ -205,6 +212,13 @@ def _validate_extra(extra: Mapping[str, object]) -> None:
         )
 
 
+class _PreampBandData(Protocol):
+    """The fields ``build_ftx1_engine`` reads from one band-group row."""
+
+    group: int
+    values: tuple[int, ...]
+
+
 class _RigData(Protocol):
     """The resolved rig data :func:`build_ftx1_engine` reads, structurally.
 
@@ -220,6 +234,7 @@ class _RigData(Protocol):
     mode_codes: tuple[str, ...] | None
     agc_readback_modes: tuple[int, ...] | None
     pre_values: tuple[int, ...] | None
+    pre_band_groups: tuple[_PreampBandData, ...]
     freq_ranges: tuple[Mapping[str, Any], ...]
 
 
@@ -283,9 +298,20 @@ _SELECTORS = (
     # rigs/ftx1.toml [agc]: 0-4 settable; 5/6 are AUTO-speed readbacks the
     # radio only answers with, so a SET of 5/6 is refused.
     _SelectorCodec("GT", "agc", (0, 1), 4),
-    _SelectorCodec("PA", "preamp", (0,), 2),  # HF/50 MHz only; 0 IPO, 1/2 AMP1/2
 )
 _SELECTOR_BY_VERB = {codec.verb: codec for codec in _SELECTORS}
+
+# FTX-1 CAT OM 2508-C, PA: P1 is the band group and P2 the step. HF/50 MHz
+# has three steps (0 IPO, 1 AMP1, 2 AMP2); VHF and UHF are off/on. The
+# model refuses a step the group does not have before the engine is
+# touched, like ``_selector`` does with ``set_max``; which groups a rig
+# declares is the engine's answer (an undeclared selector is refused).
+_PA_GROUP_STEPS = {0: (0, 1, 2), 1: (0, 1), 2: (0, 1)}
+
+
+def _pa_selector(band_group: int) -> str:
+    """The engine selector behind one PA band group (``preamp`` is group 0)."""
+    return "preamp" if band_group == 0 else f"preamp_band{band_group}"
 
 
 class YaesuCatModel:
@@ -357,6 +383,7 @@ class YaesuCatModel:
             self._handlers[codec.verb] = lambda body, c=codec: self._level(body, c)
         for codec in _SELECTORS:
             self._handlers[codec.verb] = lambda body, c=codec: self._selector(body, c)
+        self._handlers["PA"] = self._preamp
         if not support_if:
             # The loaded capability profile declares no IF read (FT-991A
             # v1): the verb stays unanswered instead of echoing a layout
@@ -384,6 +411,10 @@ class YaesuCatModel:
             # answering "?;" here.
             self._handlers["NA"] = self._narrow_state
             self._handlers["SH"] = self._width_code
+            # SD (MOR-6306): the break-in delay in ms. The manual names no
+            # power-on value; 200 is this sim's own choice.
+            self._handlers["SD"] = self._break_in_delay
+            self._break_in_delay_ms = 200
             self._narrow = [False, False]
             self._width = [0, 0]
 
@@ -640,6 +671,16 @@ class YaesuCatModel:
             return None
         return REFUSAL
 
+    def _break_in_delay(self, body: str) -> str | None:
+        """SD verb (MOR-6306), FT-991A CAT manual PDF p.17: 0030-3000 msec."""
+        digits = body[2:]
+        if not digits:
+            return f"SD{self._break_in_delay_ms:04d};"
+        if len(digits) != 4 or not digits.isdigit() or not 30 <= int(digits) <= 3000:
+            return REFUSAL
+        self._break_in_delay_ms = int(digits)
+        return None
+
     def _level(self, body: str, codec: _LevelCodec) -> str | None:
         rest = body[2:]
         if len(rest) == 1 and rest in "01":
@@ -652,17 +693,8 @@ class YaesuCatModel:
             return self._applied(SetLevel(int(rest[0]), codec.name, value))
         return REFUSAL
 
-    def _selector(self, body: str, codec: _SelectorCodec) -> str | None | _NotModelled:
+    def _selector(self, body: str, codec: _SelectorCodec) -> str | None:
         rest = body[2:]
-        # rigs/ftx1.toml set_preamp selects a band, not a receiver. Only
-        # band 0 (HF/50 MHz) is backed by the engine's preamp selector.
-        if (
-            codec.verb == "PA"
-            and len(rest) == 2
-            and rest[0] in "12"
-            and rest[1] in "012"
-        ):
-            return _NOT_MODELLED
         if len(rest) == 1 and rest.isdigit() and int(rest) in codec.sides:
             # The engine enforces the capability domain on every write, so
             # the one-digit readback field cannot widen.
@@ -678,6 +710,34 @@ class YaesuCatModel:
             if value > codec.set_max:
                 return REFUSAL
             return self._applied(SetSelector(int(rest[0]), codec.name, value))
+        return REFUSAL
+
+    def _preamp(self, body: str) -> str | None:
+        """PA verb: P1 is a band group and P2 the step (MOR-6247).
+
+        Each group the rig declares is its own engine selector on MAIN, so
+        a group keeps its setting whatever the radio is tuned to and the
+        engine refuses a step the group lacks. A group the rig does not
+        declare (``PA3;``, or every P1 but 0 on a profile without
+        ``[[preamp.band_groups]]``) is a native refusal.
+        """
+        rest = body[2:]
+        if len(rest) == 1 and rest.isdigit():
+            name = _pa_selector(int(rest[0]))
+            outcome = self._engine.read(f"selector:{name}", 0)
+            if isinstance(outcome, Ok) and type(outcome.value) is int:
+                return f"PA{rest}{outcome.value};"
+            return REFUSAL
+        if len(rest) == 2 and rest.isdigit():
+            band_group = int(rest[0])
+            name = _pa_selector(band_group)
+            # A refused line never reaches ``apply`` (no trace record): the
+            # step is checked against the manual's table and the group
+            # against the engine's declared selectors first.
+            if int(rest[1]) in _PA_GROUP_STEPS.get(band_group, ()) and isinstance(
+                self._engine.read(f"selector:{name}", 0), Ok
+            ):
+                return self._applied(SetSelector(0, name, int(rest[1])))
         return REFUSAL
 
     def _keying_memory_command(self, body: str) -> str | None | _NotModelled:
@@ -803,6 +863,17 @@ class YaesuCatModel:
             value = reply[3:-1]
             if len(value) == 1 and value.isdigit():
                 self._applied(SetSelector(int(request[2]), selector.name, int(value)))
+            return
+        if verb == "PA":
+            # PA P1 is a band group (MOR-6247); the answer echoes it.
+            value = reply[3:-1]
+            if (
+                request in ("PA0;", "PA1;", "PA2;")
+                and reply[:3] == request[:3]
+                and len(value) == 1
+                and value.isdigit()
+            ):
+                self._applied(SetSelector(0, _pa_selector(int(request[2])), int(value)))
 
     def _seed_information(self, reply: str) -> None:
         match = _IF_REPLY.fullmatch(reply)
@@ -853,15 +924,27 @@ def build_ftx1_engine(
     # 30 kHz, not the lowest profile range start (100 kHz).
     lo = 30_000
     hi = max(entry["end_hz"] for entry in rig.freq_ranges)
+    # PA band groups (MOR-6247): group 0 narrows the ``preamp`` selector to
+    # its own steps and every other declared group gets its own selector,
+    # so the engine holds one setting per group and refuses a step it lacks.
+    band_steps = {row.group: tuple(row.values) for row in rig.pre_band_groups}
+    selectors = {
+        "agc": tuple(rig.agc_readback_modes),
+        "preamp": band_steps.get(0, tuple(rig.pre_values)),
+    }
+    selectors.update(
+        {
+            _pa_selector(group): steps
+            for group, steps in band_steps.items()
+            if group != 0
+        }
+    )
     caps = Capabilities(
         receiver_count=rig.receiver_count,
         modes=tuple(rig.modes),
         frequency_range_hz=(lo, hi),
         levels={codec.name: (0, codec.maximum) for codec in _level_codecs(squelch_max)},
-        selectors={
-            "agc": tuple(rig.agc_readback_modes),
-            "preamp": tuple(rig.pre_values),
-        },
+        selectors=selectors,
     )
     if profile.initial.mode is not None and profile.initial.mode not in caps.modes:
         raise ValueError(f"initial mode {profile.initial.mode!r} not in {caps.modes}")

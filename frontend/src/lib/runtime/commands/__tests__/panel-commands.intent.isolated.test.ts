@@ -276,7 +276,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     h.unavailable.clear();
     h.caps = {
       capabilities: [
-        'pbt', 'agc', 'rit', 'xit', 'nr', 'nb', 'notch', 'af_level',
+        'pbt', 'agc', 'rit', 'xit', 'nr', 'nb', 'notch', 'af_level', 'data_mode',
         'tx', 'tuner', 'vox', 'compressor', 'monitor', 'drive_gain', 'audio',
         'cw', 'break_in', 'apf', 'twin_peak', 'rx_antenna',
         'split', 'dual_rx', 'dual_watch', 'main_sub_tracking',
@@ -462,7 +462,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
     expect(exactCalls()).toEqual([
       ['set_freq', { freq: 5_357_000, receiver: 1 }],
-      ['set_band', { band: 5 }],
+      ['set_band', { band: 5, receiver: 1 }],
       ['set_freq', { freq: 7_074_000, receiver: 1 }],
       ['set_mode', { mode: 'CW', filter: 1, receiver: 1 }],
     ]);
@@ -846,6 +846,47 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     ]);
     expectIntentTransport();
     expect(h.patchRadioState).not.toHaveBeenCalled();
+  });
+
+  it('sends on:false for an unknown RX-ANT bit and keeps a known true bit, on both ports', () => {
+    h.unavailable.add('rxAntenna1');
+    h.unavailable.add('rxAntenna2');
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: false }],
+      ['set_antenna_2', { on: false }],
+    ]);
+    expectIntentTransport();
+
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    h.unavailable.clear();
+    h.state = {
+      ...state(),
+      rxAntenna1: true,
+      rxAntenna2: true,
+    } as unknown as ServerState;
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: true }],
+      ['set_antenna_2', { on: true }],
+    ]);
+    expectIntentTransport();
+  });
+
+  it('sends no antenna select command with fewer than 2 antennas', () => {
+    h.caps = { ...(h.caps as Record<string, unknown>), antennas: 1 };
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(getCommandLifecycles()).toHaveLength(0);
   });
 
   it('dispatches all explicit scan commands with scan capability and no observed scan state', () => {
@@ -1961,6 +2002,13 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(h.sendCommand).not.toHaveBeenCalled();
     expect(h.setAudioConfig).not.toHaveBeenCalled();
     expect(getCommandLifecycles()).toHaveLength(0);
+  });
+
+  it('sends no DATA from the keyboard on a link that does not offer it', () => {
+    const tags = h.caps!.capabilities as string[];
+    h.caps = { ...h.caps!, capabilities: tags.filter((tag) => tag !== 'data_mode') };
+    expect(dispatchKeyboardRadioAction({ action: 'cycle_data_mode' })).toBe(true);
+    expect(h.sendCommand).not.toHaveBeenCalled();
   });
 
   it('delegates exactly the A03d1a keyboard radio families through typed non-optimistic intent', () => {

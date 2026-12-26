@@ -131,6 +131,7 @@ vi.mock('$lib/stores/radio.svelte', () => ({
   patchRadioState: vi.fn(), patchReceiver: vi.fn(),
 }));
 vi.mock('$lib/stores/connection.svelte', () => ({
+  isLiveRadioAvailable: vi.fn(() => true),
   getConnectionStatus: vi.fn(() => ({ connected: false })),
   getWsConnected: vi.fn(() => false),
   hasEverConnected: vi.fn(() => false),

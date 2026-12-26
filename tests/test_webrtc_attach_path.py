@@ -68,6 +68,7 @@ from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as server_module
 from rigplane.web.api_channel import api_channel_golden_documents_from_json
 from rigplane.web.channel_attach import (
+    AudioStartHook,
     RIGCTL_MAX_FRAME_BYTES,
     ChannelAttachedAck,
     ClientChannelParams,
@@ -1453,6 +1454,7 @@ async def test_close_dispatches_no_channel_arriving_during_teardown(
         *,
         transport: str,
         track_owners: set[str] | None = None,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         attached.append(kind)
         try:
@@ -1552,27 +1554,27 @@ class _ChannelSetPeer:
         """Create (or re-create) every channel of ``kind`` on this peer.
 
         A re-created kind starts with an empty inbox, so nothing from the
-        closed channels is mistaken for it. ``_channels`` and the per-label
+        earlier channels is mistaken for it. ``_channels`` and the per-label
         inbox are keyed by label (the newest pair wins).
         """
         opened: dict[str, Any] = {}
-        self.received[kind] = []
+        kind_messages: list[Any] = []
+        self.received[kind] = kind_messages
         for spec in data_channels_for(kind):
             kwargs: dict[str, Any] = {"ordered": spec.ordered}
             if spec.max_retransmits is not None:
                 kwargs["maxRetransmits"] = spec.max_retransmits
             channel = self._pc.createDataChannel(spec.label, **kwargs)
             self._channels[spec.label] = channel
-            self.received_by_label[spec.label] = []
+            label_messages: list[Any] = []
+            self.received_by_label[spec.label] = label_messages
             self.every_channel.append((spec.label, channel))
             opened[spec.label] = channel
 
             @channel.on("message")  # type: ignore[misc, no-untyped-call]
-            def _on_message(
-                message: Any, _kind: str = kind, _label: str = spec.label
-            ) -> None:
-                self.received[_kind].append(message)
-                self.received_by_label[_label].append(message)
+            def _on_message(message: Any, inbox: list[Any] = label_messages) -> None:
+                kind_messages.append(message)
+                inbox.append(message)
 
         return opened
 
@@ -1592,9 +1594,11 @@ class _ChannelSetPeer:
         kinds: tuple[str, ...],
         *,
         lone_labels: tuple[str, ...] = (),
+        may_close: tuple[str, ...] = (),
     ) -> None:
         """Open every production channel of each kind on one peer, plus
-        ``lone_labels`` as single ordered channels (a half without its pair)."""
+        ``lone_labels`` as single ordered channels (a half without its pair).
+        A label in ``may_close`` may be closed again by the time all are up."""
         from aiortc import RTCPeerConnection, RTCSessionDescription
 
         self._pc = RTCPeerConnection()
@@ -1613,7 +1617,11 @@ class _ChannelSetPeer:
             RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
         )
         await await_until(
-            lambda: all(c.readyState == "open" for c in self._channels.values()),
+            lambda: all(
+                c.readyState == "open"
+                or (label in may_close and c.readyState == "closed")
+                for label, c in self._channels.items()
+            ),
             timeout=15.0,
             description="data channels open",
         )
@@ -1946,13 +1954,9 @@ async def test_webrtc_audio_supersession_ends_stale_sender(
     its own healthy control channel kept the grant refreshed — the stale
     sender runs in parallel with the live session's sender.
 
-    The server-observable event in that story is the client's re-attach:
-    the peer opens a fresh audio pair and attaches it while control keeps
-    heartbeating (no close and no ``audio_stop`` ever arrive on the stale
-    pair). One peer holds one audio pair at a time, so serving the new
-    attachment aborts the stale one through its normal exit path: the
-    stale sender is cancelled and unsubscribed within a bound, while the
-    shared relay keeps running for the live attachment.
+    The peer opens a fresh audio pair and starts RX without a client_id,
+    just as it did on the stale pair. Control keeps heartbeating and the
+    stale pair receives neither a close nor an ``audio_stop``.
     """
     stack = await _stand_up_stack(tmp_path, audio=True)
     ghost = _ChannelSetPeer()
@@ -2014,6 +2018,276 @@ async def test_webrtc_audio_supersession_ends_stale_sender(
                 await asyncio.wait_for(keepalive, timeout=5.0)
         await ghost.close()
         await _tear_down_stack(stack)
+
+
+@pytest.fixture
+async def remote_audio_peer(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[_Stack, _ChannelSetPeer, str]]:
+    stack = await _stand_up_stack(tmp_path, audio=True)
+    peer = _ChannelSetPeer()
+    done = asyncio.Event()
+    keepalive: asyncio.Task[None] | None = None
+    try:
+        status, _ = await _http_post(
+            stack.web.port, "/api/v1/controller/mode", {"mode": "remote"}
+        )
+        assert status == 200, status
+        await peer.connect(stack.web, ("control", "audio"))
+        key = await _acquire_session(stack.web.port)
+        peer.send_text("control", _attach_text("control", key))
+        await _frame(peer, "control", "hello")
+        keepalive = asyncio.create_task(_keep_peer_alive(peer, done))
+        yield stack, peer, key
+    finally:
+        done.set()
+        if keepalive is not None:
+            await keepalive
+        await peer.close()
+        await _tear_down_stack(stack)
+
+
+async def _open_audio_pair(peer: _ChannelSetPeer) -> None:
+    pair = peer.open_kind("audio")
+    await await_until(
+        lambda: all(channel.readyState == "open" for channel in pair.values()),
+        timeout=10.0,
+        description="second audio pair open",
+    )
+
+
+@_webrtc
+async def test_remote_webrtc_audio_keeps_distinct_rx_consumers(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_and_serve_audio_rx(peer, key, client_id="browser-window")
+    browser_frames = peer.received_by_label["audio"]
+    await _open_audio_pair(peer)
+    await _attach_and_serve_audio_rx(peer, key)
+    bridge_frames = peer.received_by_label["audio"]
+
+    broadcaster = stack.web._audio_broadcaster  # noqa: SLF001
+    assert len(broadcaster._clients) == 2  # noqa: SLF001
+    assert all(conn.is_alive() for conn in broadcaster._client_ws.values())  # noqa: SLF001
+    assert len(_live_audio_senders()) == 2
+    # Count only fresh arrivals after both consumers have started RX.
+    browser_frames.clear()
+    bridge_frames.clear()
+    await await_until(
+        lambda: all(
+            any(isinstance(frame, bytes) for frame in inbox)
+            for inbox in (browser_frames, bridge_frames)
+        ),
+        timeout=10.0,
+        description="fresh RX audio frames for both consumers",
+    )
+    assert len(broadcaster._clients) == 2  # noqa: SLF001
+    assert len(_live_audio_senders()) == 2
+
+
+@_webrtc
+@pytest.mark.parametrize("arm_tx", [False, True], ids=["rx", "rx-and-tx"])
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        ("browser-window", "browser-window"),
+        ("browser-window", "reloaded-window"),
+        (None, None),
+    ],
+    ids=["same-id", "reloaded-window", "no-id"],
+)
+async def test_remote_webrtc_audio_replaces_same_rx_consumer(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+    first_id: str | None,
+    second_id: str | None,
+    arm_tx: bool,
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_and_serve_audio_rx(peer, key, client_id=first_id)
+    tx_start = json.dumps({"type": "audio_start", "direction": "tx"})
+    if arm_tx:
+        peer.send_text("audio", tx_start)
+        await _frame(peer, "audio", "audio_tx_format")
+
+    broadcaster = stack.web._audio_broadcaster  # noqa: SLF001
+    (stale_queue,) = broadcaster._clients.values()  # noqa: SLF001
+    stale_channel = peer.text_channel("audio")
+    await _open_audio_pair(peer)
+    await _attach_audio_pair(peer, key)
+    assert stale_channel.readyState == "open"
+    assert stale_queue in broadcaster._clients.values()  # noqa: SLF001
+
+    peer.send_text("audio", _rx_start_text(second_id))
+    if arm_tx:
+        # Queue the TX start immediately behind RX on the reliable channel.
+        peer.send_text("audio", tx_start)
+    await _frame(peer, "audio", "audio_format")
+    if arm_tx:
+        reply = await await_until(
+            lambda: peer.take("audio"), timeout=10.0, description="replacement TX reply"
+        )
+        assert reply["type"] == "audio_tx_format", reply
+
+    assert _registered(stack, "audio") == 1
+    assert len(_live_audio_senders()) == 1
+    assert len(broadcaster._clients) == 1  # noqa: SLF001
+    assert stale_queue not in broadcaster._clients.values()  # noqa: SLF001
+    await _channel_closed(stale_channel)
+
+
+@dataclass
+class _AudioConsumer:
+    """Handles on one audio pair that stay valid after a later pair opens."""
+
+    text: Any
+    channels: tuple[Any, ...]
+    messages: list[Any]
+    frames: list[Any]
+
+    async def reply(self) -> dict[str, Any]:
+        def _next() -> dict[str, Any] | None:
+            while self.messages:
+                message = self.messages.pop(0)
+                if isinstance(message, str):
+                    return dict(json.loads(message))
+            return None
+
+        return await await_until(_next, timeout=10.0, description="audio reply")
+
+    async def fresh_frame(self) -> None:
+        self.frames.clear()
+        await await_until(
+            lambda: any(isinstance(frame, bytes) for frame in self.frames),
+            timeout=10.0,
+            description="fresh RX audio frame",
+        )
+
+    def close(self) -> None:
+        for channel in self.channels:
+            channel.close()
+
+
+def _consumer(peer: _ChannelSetPeer) -> _AudioConsumer:
+    """The newest audio pair of ``peer``."""
+    return _AudioConsumer(
+        text=peer.text_channel("audio"),
+        channels=tuple(peer._channels[s.label] for s in data_channels_for("audio")),  # noqa: SLF001
+        messages=peer.received["audio"],
+        frames=peer.received_by_label["audio"],
+    )
+
+
+async def _window_and_bridge(
+    peer: _ChannelSetPeer, key: str
+) -> tuple[_AudioConsumer, _AudioConsumer]:
+    await _attach_and_serve_audio_rx(peer, key, client_id="browser-window")
+    window = _consumer(peer)
+    await _open_audio_pair(peer)
+    await _attach_and_serve_audio_rx(peer, key)
+    return window, _consumer(peer)
+
+
+_TX_START = json.dumps({"type": "audio_start", "direction": "tx"})
+
+
+@_webrtc
+async def test_remote_webrtc_window_claims_tx_after_the_bridge_closes(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+) -> None:
+    stack, peer, key = remote_audio_peer
+    window, bridge = await _window_and_bridge(peer, key)
+    bridge.text.send(_TX_START)
+    assert (await bridge.reply())["type"] == "audio_tx_format"
+
+    # One TX audio source per remote session: the bridge holds it (MOR-6376).
+    window.text.send(_TX_START)
+    refused = await window.reply()
+    assert (refused["type"], refused["message"]) == ("error", "controller_audio_busy")
+
+    bridge.close()
+    await await_until(
+        lambda: _registered(stack, "audio") == 1,
+        timeout=10.0,
+        description="bridge attachment gone",
+    )
+    window.text.send(_TX_START)
+    assert (await window.reply())["type"] == "audio_tx_format"
+    await window.fresh_frame()
+
+
+@_webrtc
+async def test_remote_webrtc_closing_one_consumer_leaves_the_other_alone(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+) -> None:
+    stack, peer, key = remote_audio_peer
+    # TX before RX start, as a single attachment may send it.
+    await _attach_audio_pair(peer, key)
+    window = _consumer(peer)
+    window.text.send(_TX_START)
+    assert (await window.reply())["type"] == "audio_tx_format"
+    window.text.send(_rx_start_text("browser-window"))
+    assert (await window.reply())["type"] == "audio_format"
+    claim = stack.web._controller._audio  # noqa: SLF001
+    assert claim is not None
+
+    await _open_audio_pair(peer)
+    await _attach_and_serve_audio_rx(peer, key)
+    bridge = _consumer(peer)
+    await bridge.fresh_frame()
+    bridge.close()
+    await await_until(
+        lambda: _registered(stack, "audio") == 1,
+        timeout=10.0,
+        description="bridge attachment gone",
+    )
+
+    await window.fresh_frame()
+    assert all(channel.readyState == "open" for channel in window.channels)
+    assert len(_live_audio_senders()) == 1
+    assert stack.web._controller._audio == claim  # noqa: SLF001
+
+
+@_webrtc
+@pytest.mark.parametrize("comeback", ["rx", "tx"])
+async def test_remote_webrtc_audio_replaces_a_tx_only_window(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str], comeback: str
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_audio_pair(peer, key)
+    stale = _consumer(peer)
+    stale.text.send(_TX_START)
+    assert (await stale.reply())["type"] == "audio_tx_format"
+
+    await _open_audio_pair(peer)
+    await _attach_audio_pair(peer, key)
+    fresh = _consumer(peer)
+    if comeback == "rx":
+        fresh.text.send(_rx_start_text("reloaded-window"))
+        assert (await fresh.reply())["type"] == "audio_format"
+    fresh.text.send(_TX_START)
+    assert (await fresh.reply())["type"] == "audio_tx_format"
+    assert _registered(stack, "audio") == 1
+    await _channel_closed(stale.text)
+
+
+@_webrtc
+async def test_remote_webrtc_bridge_rx_leaves_a_tx_only_window(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_audio_pair(peer, key)
+    window = _consumer(peer)
+    window.text.send(_TX_START)
+    assert (await window.reply())["type"] == "audio_tx_format"
+    claim = stack.web._controller._audio  # noqa: SLF001
+
+    await _open_audio_pair(peer)
+    await _attach_and_serve_audio_rx(peer, key)
+    await _consumer(peer).fresh_frame()
+    assert _registered(stack, "audio") == 2
+    assert all(channel.readyState == "open" for channel in window.channels)
+    assert stack.web._controller._audio == claim  # noqa: SLF001
 
 
 @_webrtc
@@ -2142,13 +2416,26 @@ async def test_webrtc_rx_rearm_with_tx_active_preserves_relay(
         await _tear_down_stack(stack)
 
 
-async def _attach_and_serve_audio_rx(peer: _ChannelSetPeer, key: str) -> None:
-    """Attach the audio kind and arm RX; assert the ``audio_format`` ack."""
+async def _attach_audio_pair(peer: _ChannelSetPeer, key: str) -> None:
     peer.send_text("audio", _attach_text("audio", key))
     assert await await_until(
         lambda: peer.take("audio"), timeout=10.0, description="audio ack"
     ) == {"type": "attached", "v": 1, "channel": "audio"}
-    peer.send_text("audio", json.dumps({"type": "audio_start", "direction": "rx"}))
+
+
+def _rx_start_text(client_id: str | None) -> str:
+    start = {"type": "audio_start", "direction": "rx"}
+    if client_id is not None:
+        start["client_id"] = client_id
+    return json.dumps(start)
+
+
+async def _attach_and_serve_audio_rx(
+    peer: _ChannelSetPeer, key: str, *, client_id: str | None = None
+) -> None:
+    """Attach the audio kind and arm RX; assert the ``audio_format`` ack."""
+    await _attach_audio_pair(peer, key)
+    peer.send_text("audio", _rx_start_text(client_id))
     assert (await _frame(peer, "audio", "audio_format"))["type"] == "audio_format"
 
 
@@ -3165,27 +3452,72 @@ async def test_split_attach_before_control_is_held_then_attaches(
         await _tear_down_stack(stack)
 
 
+def _hold_attach_start(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> tuple[asyncio.Event, list[Any]]:
+    """Keep the attach bound of ``kind`` from starting until the event is set.
+
+    The bound starts with ``_attach_and_serve``, when the server sees the
+    channel open. A test that shortens it has to get its own attach there
+    first: on a slow host the 1 s ran out between the channel opening and the
+    send, and the send raised ``InvalidStateError``. Returns the event and the
+    held connections.
+    """
+    from rigplane.web.transport import webrtc_session
+
+    release = asyncio.Event()
+    held: list[Any] = []
+    manager = webrtc_session.WebRtcSessionManager
+    serve = manager._attach_and_serve  # noqa: SLF001
+
+    async def hold(
+        self: Any, session_id: str, session: Any, conn: Any, conn_kind: str
+    ) -> None:
+        if conn_kind == kind:
+            held.append(conn)
+            await release.wait()
+        await serve(self, session_id, session, conn, conn_kind)
+
+    monkeypatch.setattr(manager, "_attach_and_serve", hold)
+    return release, held
+
+
+async def _attach_frame_arrived(held: list[Any]) -> None:
+    """Wait until the held connection has the client's frame queued."""
+    await await_until(
+        lambda: held and held[0]._queue.qsize(),  # noqa: SLF001
+        timeout=10.0,
+        description="the attach frame at the server",
+    )
+
+
 @_webrtc
-@pytest.mark.realtime(reason="waits for the real (patched 1 s) attach bound")
+@pytest.mark.timeout(60)
 async def test_split_attach_without_control_closes_at_the_attach_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A held attach never extends the attach bound: with no control attach
-    the scope pair is closed once the bound (patched to 1 s) runs out."""
+    the server still holds the scope pair just inside the bound (patched to
+    1 s) and has closed it just past it, on virtual time."""
     from rigplane.web.transport import webrtc_session
 
-    monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+    release, held = _hold_attach_start(monkeypatch, "scope")
     stack = await _stand_up_stack(tmp_path, audio=True)
     peer = _ChannelSetPeer()
     try:
         await peer.connect(stack.web, ("control", "scope"))
         key = await _acquire_session(stack.web.port)
-        loop = asyncio.get_running_loop()
-        started = loop.time()
         peer.send_text("scope", _attach_text("scope", key))  # once
+        await _attach_frame_arrived(held)
+        async with VirtualClock.on_running_loop() as clock:
+            monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+            release.set()
+            await clock.elapse(0.9)
+            assert held[0].is_alive()
+            await clock.elapse(0.2)
+            assert not held[0].is_alive()
         await _channel_closed(peer._channels["scope-text"])  # noqa: SLF001
         await _channel_closed(peer._channels["scope"])  # noqa: SLF001
-        assert loop.time() - started <= 1.0 + 2.0
         assert peer.take("scope") is None  # never acked
     finally:
         await peer.close()
@@ -3202,15 +3534,36 @@ async def test_split_half_without_its_pair_is_closed_at_the_attach_bound(
     from rigplane.web.transport import webrtc_session
 
     monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", 1.0)
+    # Control shares that bound, and it is not what is tested here.
+    release, held = _hold_attach_start(monkeypatch, "control")
+    armed: list[float] = []  # how long the lone half was given
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+
+    def recorded(delay: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        manager = webrtc_session.WebRtcSessionManager
+        if callback is manager._close_unpaired:  # noqa: SLF001
+            armed.append(delay)
+        return call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", recorded)
     stack = await _stand_up_stack(tmp_path)
     peer = _ChannelSetPeer()
     try:
-        await peer.connect(stack.web, ("control",), lone_labels=("scope-text",))
+        await peer.connect(
+            stack.web,
+            ("control",),
+            lone_labels=("scope-text",),
+            may_close=("scope-text",),
+        )
         lone = peer._channels["scope-text"]  # noqa: SLF001
         key = await _acquire_session(stack.web.port)
         peer.send_text("control", _attach_text("control", key))
+        await _attach_frame_arrived(held)
+        release.set()
         assert (await _frame(peer, "control", "hello"))["type"] == "hello"
         await _channel_closed(lone, timeout=1.0 + 5.0)
+        assert armed == [1.0]
         assert _registered(stack, "scope") == 0
         await _control_alive(peer)
     finally:

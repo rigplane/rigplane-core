@@ -96,6 +96,8 @@ def _make_mock_radio(mock_spec: dict) -> _MockRadio:
             method = key[:-5]
             exc = _EXC_MAP[value]
             setattr(radio, method, AsyncMock(side_effect=exc))
+        elif key == "model":
+            radio.model = value
         elif key == "get_mode_info":
             mode_int, filt = value[0], value[1]
             setattr(radio, key, AsyncMock(return_value=(Mode(mode_int), filt)))

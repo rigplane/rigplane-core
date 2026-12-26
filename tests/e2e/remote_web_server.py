@@ -13,10 +13,12 @@ server on --sim-port answers
 
     GET  /sim          -> SimSnapshot as JSON (ptt_on, freq_hz, ptt_transitions
                           [[unix_s, bool], ...]: the simulator's own PTT journal)
-    GET  /sim/contract -> the field annotations of SimSnapshot (the response)
-                          and SimFreqRequest (the request); the Node consumer
-                          validates every /sim response against the first and
-                          builds its /sim/freq body from the second
+    GET  /sim/clock    -> SimLatencyClock as JSON (now_s, ptt_on, ptt_transitions
+                          [[monotonic_s, bool], ...]: latency-measurement clock)
+    GET  /sim/contract -> the field annotations of SimSnapshot, SimLatencyClock
+                          (responses) and SimFreqRequest (the request); the Node
+                          consumer validates every response against the first two
+                          and builds its /sim/freq body from the third
     POST /sim/freq  -> SimFreqRequest {"hz": int} sets the simulator frequency
                        silently (the radio's state poller picks it up, ~2 s
                        cadence); a body that is not a SimFreqRequest is a 400
@@ -92,6 +94,35 @@ def sim_snapshot(sim: Any) -> SimSnapshot:
 
 
 @dataclasses.dataclass(frozen=True)
+class SimLatencyClock:
+    """The producer-owned shape of ``GET /sim/clock``.
+
+    This is the clock for latency measurements; ``/sim`` stamps are wall time
+    and must not be compared with a test's own clock.
+    """
+
+    now_s: float
+    ptt_on: bool
+    #: ``MockIcomRadio.ptt_transitions`` unchanged (monotonic seconds, keyed).
+    ptt_transitions: tuple[tuple[float, bool], ...]
+
+
+def sim_latency_clock(sim: Any) -> SimLatencyClock:
+    """Read the simulator's PTT state and journal on its own monotonic clock.
+
+    This is the clock for latency measurements; ``/sim`` stamps are wall time
+    and must not be compared with a test's own clock.
+    """
+    ptt_on = bool(sim.ptt_on)
+    transitions = tuple((stamp, keyed) for stamp, keyed in sim.ptt_transitions)
+    return SimLatencyClock(
+        now_s=time.monotonic(),
+        ptt_on=ptt_on,
+        ptt_transitions=transitions,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class SimFreqRequest:
     """The producer-owned shape of the ``POST /sim/freq`` body."""
 
@@ -119,7 +150,7 @@ def sim_contract() -> dict[str, dict[str, str]]:
     that cross the sidecar's HTTP boundary."""
     return {
         cls.__name__: {field.name: str(field.type) for field in dataclasses.fields(cls)}
-        for cls in (SimSnapshot, SimFreqRequest)
+        for cls in (SimSnapshot, SimLatencyClock, SimFreqRequest)
     }
 
 
@@ -129,7 +160,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", default=18780, type=int)
     parser.add_argument("--sim-port", default=None, type=int)
     parser.add_argument("--static-dir", default=ROOT / "frontend" / "dist", type=Path)
+    parser.add_argument(
+        "--refuse-file",
+        default=None,
+        type=Path,
+        help=(
+            "while this file exists the simulator refuses every CI-V request, as "
+            "a radio switched off by its own button does (MOR-5777); its keyed "
+            "state stays as it was"
+        ),
+    )
     return parser.parse_args()
+
+
+async def _refusal_seam(sim: Any, refuse_file: Path) -> None:
+    """Refuse every request while ``refuse_file`` exists, answer as before after."""
+    answering = set(sim.refused_civ_commands)
+    every = {(command, None) for command in range(256)}
+    while True:
+        sim.refused_civ_commands = every if refuse_file.exists() else answering
+        await asyncio.sleep(0.1)
 
 
 class _SimSidecar:
@@ -175,6 +225,10 @@ class _SimSidecar:
         if method == "GET" and path == "/sim":
             await self._respond(
                 writer, 200, dataclasses.asdict(sim_snapshot(self._sim))
+            )
+        elif method == "GET" and path == "/sim/clock":
+            await self._respond(
+                writer, 200, dataclasses.asdict(sim_latency_clock(self._sim))
             )
         elif method == "GET" and path == "/sim/contract":
             await self._respond(writer, 200, sim_contract())
@@ -238,6 +292,11 @@ async def run() -> None:
     sidecar = _SimSidecar(sim)
     sim_server: asyncio.AbstractServer | None = None
     web: WebServer | None = None
+    refusal_seam = (
+        asyncio.get_running_loop().create_task(_refusal_seam(sim, args.refuse_file))
+        if args.refuse_file is not None
+        else None
+    )
     try:
         config_path = (
             Path(tempfile.gettempdir()) / f"remote-e2e-managed-tx-{args.port}.json"
@@ -269,6 +328,8 @@ async def run() -> None:
             )
         )
     finally:
+        if refusal_seam is not None:
+            refusal_seam.cancel()
         if sim_server is not None:
             sim_server.close()
         if web is not None:

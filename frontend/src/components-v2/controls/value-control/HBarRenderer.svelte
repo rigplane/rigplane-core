@@ -212,6 +212,7 @@
   class="vc-hbar"
   class:compact
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hardware={variant === 'hardware'}
   class:hw-illum={variant === 'hardware-illuminated'}
   bind:this={containerEl}
@@ -342,7 +343,6 @@
 
   .disabled {
     opacity: 0.4;
-    pointer-events: none;
   }
 
   .vc-track-container {

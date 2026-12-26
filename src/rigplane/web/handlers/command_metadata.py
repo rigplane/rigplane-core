@@ -237,7 +237,7 @@ _TABLE: dict[str, CommandMetadata] = {
         _p("expected_active_slot", "vfo-slot"),
         _p("provider_generation", "integer"),
     ),
-    "set_band": _int("band"),
+    "set_band": _cmd(_SWITCH, _p("band", "integer"), _rx(required=False)),
     "set_mode": _cmd(
         _SWITCH,
         _p("mode", "string"),
@@ -452,7 +452,11 @@ _TABLE: dict[str, CommandMetadata] = {
         _p("recall", "boolean", required=False),
         _p("source", "tuning-source", required=False),
     ),
-    "memory_write": _cmd(_WRITE),
+    "memory_write": _cmd(
+        _WRITE,
+        _p("channel", "integer", required=False),
+        _p("group", "integer", required=False),
+    ),
     "memory_to_vfo": _int("channel"),
     "memory_clear": _cmd(
         _WRITE, _p("channel", "integer"), _p("group", "integer", required=False)

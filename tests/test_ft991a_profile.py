@@ -1251,14 +1251,17 @@ def test_ft991a_omits_contour_and_squelch_from_v1():
 
 
 @pytest.mark.asyncio
-async def test_preamp_write_fixes_p1_at_zero_with_nonzero_band(radio):
-    # Manual PDF p.13: PA P1 is 0 fixed, P2 selects IPO/AMP1/AMP2. The
-    # backend still passes band, but the template ignores it: a nonzero
-    # band must not reach the wire (PA11; would address no P1 on record).
-    await radio.set_preamp(1, band=1)
+async def test_preamp_write_keeps_p1_at_zero_without_reading_the_frequency(radio):
+    # Manual PDF p.13: PA P1 is 0 fixed, P2 selects IPO/AMP1/AMP2. This
+    # profile declares no [[preamp.band_groups]], so the band digit of
+    # MOR-6247 is the template's fixed 0 and no FA; precedes the write: the
+    # per-band preamp was shown on the FTX-1 only, and this radio keeps its
+    # one PA0 form in both directions.
+    await radio.set_preamp(1)
     await radio.set_preamp(2)
     writes = [c.args[0] for c in radio._transport.write.call_args_list]
     assert writes == ["PA01;", "PA02;"]
+    radio._transport.query.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1448,3 +1451,51 @@ def test_sim_refuses_squelch_for_ft991a_but_serves_ftx1():
     ftx1 = YaesuCatSerialFake.from_profile(ROOT)
     assert ftx1.model.handle("SQ0050;") is None
     assert ftx1.model.handle("SQ0;") == "SQ0050;"
+
+
+# ---------------------------------------------------------------------------
+# CW break-in delay (MOR-6305, MOR-6306): SD, manual PDF p.17
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_break_in_delay_is_published_and_written_in_milliseconds(radio):
+    """P1 is the delay itself, 0030-3000 msec, on menu 057's 10 ms step."""
+    domain = radio.profile.controls["break_in_delay"]
+    assert (domain["raw_min"], domain["raw_max"], domain["raw_step"]) == (30, 3000, 10)
+    assert domain["display_unit"] == "ms"
+
+    for frame, delay_ms in (("SD0030", 30), ("SD0260", 260), ("SD3000", 3000)):
+        radio._transport.query.return_value = frame
+        assert await radio.get_break_in_delay() == delay_ms
+        await radio.set_break_in_delay(delay_ms)
+        radio._transport.write.assert_awaited_with(f"{frame};")
+
+    radio._transport.write.reset_mock()
+    for off_domain in (20, 255, 3010):
+        with pytest.raises(ValueError, match="break_in_delay"):
+            await radio.set_break_in_delay(off_domain)
+    radio._transport.write.assert_not_awaited()
+
+
+@pytest.mark.realtime(
+    reason="real HTTP socket and the production backend poller/readback path"
+)
+@pytest.mark.asyncio
+async def test_break_in_delay_end_to_end_over_http_with_cat_sim(monkeypatch):
+    """MOR-6306: web command, CAT write and the read-back state are one path."""
+    station = await serve_ft991a_over_http(monkeypatch)
+    try:
+        await ft991a_wait_for_state_value(
+            station.host, station.port, "breakInDelay", 200
+        )
+        # Above 255 ms: the value the old 0..255 slider could not show.
+        await _http_post_command(
+            station.host, station.port, "set_break_in_delay", {"level": 1500}
+        )
+        await ft991a_wait_for_state_value(
+            station.host, station.port, "breakInDelay", 1500
+        )
+        assert "SD1500;" in station.wire
+    finally:
+        await station.aclose()

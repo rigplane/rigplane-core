@@ -31,6 +31,7 @@ from rigplane.audio.backend import (
 from rigplane.audio.usb_driver import (
     AudioCaptureOpenTimeoutError,
     AudioDeviceAmbiguousError,
+    AudioDeviceHeldCardError,
     AudioDeviceSelectionError,
     AudioFormatUnsupportedError,
     AudioTopologyUnavailableError,
@@ -365,6 +366,48 @@ async def test_in_use_refusal_names_the_holder_in_frame_and_status(holder, expec
             },
         }
         assert "private" not in json.dumps(frame)
+    finally:
+        await broadcaster._stop_relay()
+
+
+async def test_held_card_refusal_carries_the_detail_reason_and_no_name():
+    """MOR-6256: a start refused by the held card sends the client
+    ``reason: "device_in_use"`` with ``detailReason: "card_held_not_listed"``,
+    no ``holder`` and no device or program name in the frame; a plain busy
+    error sends a frame without ``detailReason``. Fails on main (the frame
+    carried no ``detailReason``)."""
+
+    class _HeldCardRadio(RefusingRadio):
+        async def start_rx(self, callback, *, jitter_depth=None):
+            raise AudioDeviceHeldCardError(
+                "The radio's sound card is in use and was not listed.",
+                missing_direction="rx",
+            )
+
+    radio = _HeldCardRadio()
+    server = WebServer(radio, WebConfig(radio_model="IC-7610"))
+    broadcaster = server._audio_broadcaster
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+            "detailReason": "card_held_not_listed",
+        }
+    finally:
+        await broadcaster._stop_relay()
+
+    server, _radio, broadcaster = await _busy_station(None)
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+        }
     finally:
         await broadcaster._stop_relay()
 
@@ -738,10 +781,13 @@ def test_topology_that_does_not_match_the_enumeration_names_it(monkeypatch):
         lambda *args, **kwargs: PairOk(41, 42, "rx", "tx", "codec", "MME", ()),
     )
     records = RawWindows.from_json_dict(_w1_session()["raw"]["windows"])
+    selection = UsbAudioDriver._select_topology_devices(driver, [], records, "COM3")
+    # MOR-6241: each direction carries the refusal; receive raises its own.
     with pytest.raises(AudioDeviceSelectionError) as raised:
-        UsbAudioDriver._select_topology_devices(driver, [], records, "COM3")
+        selection.device("rx")
     detail = classify_audio_start_failure(raised.value)
     assert (detail.reason, detail.detail_reason) == ("other", "topology_mismatch")
+    assert detail.missing_direction == "rx"
 
 
 def test_untyped_selection_error_stays_unclassified_and_a_typed_one_wins():

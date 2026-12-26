@@ -877,12 +877,13 @@ def test_data_field_domain_comes_from_the_profile() -> None:
         got = parse_frame(ic7610, bytes((0x26, 0x01, 0x01, data, 0x01)))
         assert got.value == ("USB", data, 1), data
     assert parse_frame(ic7610, bytes.fromhex("2601010401")) is None
-    for name in ("ic705", "ic7300"):
-        assert parse_frame(table_for(name), bytes.fromhex("2601010101")) is not None
-        assert parse_frame(table_for(name), bytes.fromhex("2601010201")) is None
-    g7250 = compile_table_for("g7250")
-    assert parse_frame(g7250, bytes.fromhex("2601010001")) is not None
-    assert parse_frame(g7250, bytes.fromhex("2601010101")) is None
+    for name in ("ic705", "ic7300", "g7250"):
+        table = compile_table_for(name)
+        assert parse_frame(table, bytes.fromhex("2601010101")) is not None
+        assert parse_frame(table, bytes.fromhex("2601010201")) is None
+    no_data = compile_table_for("g7250", data_modes=0)
+    assert parse_frame(no_data, bytes.fromhex("2601010001")) is not None
+    assert parse_frame(no_data, bytes.fromhex("2601010101")) is None
 
 
 def compile_table_for(name: str, **override):

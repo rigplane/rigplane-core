@@ -57,6 +57,7 @@ from ...env_config import (
 )
 from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
+from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
 from ..api_contract import (  # noqa: TID251
     AudioBusyFactsRecord,
@@ -815,8 +816,8 @@ def browser_tx_audio_facts(radio: "Radio | None") -> BrowserTxAudioFacts:
         }:
             return unavailable
         required = (
-            audio_route.rigctld_wsjtx_policy(route)[1]
-            if CAP_MOD_INPUT_ROUTING in caps
+            audio_route.mod_input_source_named(getattr(radio, "profile", None), "LAN")
+            if source is audio_route.TxAudioSource.LAN and CAP_MOD_INPUT_ROUTING in caps
             else None
         )
         if required is not None and (
@@ -848,6 +849,30 @@ def _is_benign_tx_restart(exc: RuntimeError) -> bool:
         return True
     text = str(exc).lower()
     return "already transmitting" in text or "already started" in text
+
+
+TX_DEVICE_REFUSAL_PREFIX = "audio_start: TX audio failed to start: "
+
+
+def tx_device_refusal(exc: BaseException) -> dict[str, str] | None:
+    """The error frame for a TX start refused for want of its own device.
+
+    MOR-6241: a USB radio's transmit start needs only its playback device.
+    When the device selection refused that direction alone — decided by
+    type, ``classify_audio_start_failure(exc).missing_direction == "tx"``,
+    never by text — the refusal is told to the client and the socket stays
+    open, so the same client's receive goes on. ``message`` carries the
+    publishable category and ``reason`` the typed detail reason behind it;
+    no exception text, so no device name. ``None`` for every other failure.
+    """
+    detail = classify_audio_start_failure(exc)
+    if detail.missing_direction != "tx":
+        return None
+    return {
+        "type": "error",
+        "message": TX_DEVICE_REFUSAL_PREFIX + detail.reason,
+        "reason": detail.detail_reason,
+    }
 
 
 def _parse_preferred_rx_codec(msg: dict[str, Any]) -> int | None:
@@ -1343,6 +1368,8 @@ class AudioBroadcaster:
             }
             if detail.pairing_check is not None:
                 payload["detail"]["pairingCheck"] = detail.pairing_check
+            if detail.missing_direction is not None:
+                payload["detail"]["missingDirection"] = detail.missing_direction
             if detail.tree_overrun is not None:
                 tree = detail.tree_overrun
                 payload["detail"]["treeReadCause"] = tree.cause
@@ -2409,6 +2436,8 @@ class AudioBroadcaster:
             reason = audio_start_failure_reason(exc)
         if holder is None:
             holder = audio_start_failure_holder(exc)
+        detail_reason = classify_audio_start_failure(exc).detail_reason
+        known_cause = reason == "device_in_use" and detail_reason != "device_in_use"
         payload = encode_json(
             {
                 "type": "error",
@@ -2421,6 +2450,9 @@ class AudioBroadcaster:
                 "reason": reason,
                 # The holding program's file name for the in-use category only.
                 **({"holder": holder} if holder else {}),
+                # MOR-6256: the cause behind the in-use category when it says
+                # more than "in use"; a plain in-use frame stays as before.
+                **({"detailReason": detail_reason} if known_cause else {}),
             }
         )
         for ws in [client] if client is not None else list(self._client_ws.values()):
@@ -2697,6 +2729,7 @@ class AudioHandler:
         | None = None,
         managed_tx_authority: ManagedTxAuthority | None = None,
         server: Any = None,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         self._ws = ws
         self._radio = radio
@@ -2709,6 +2742,7 @@ class AudioHandler:
         self._controller_audio_loss = controller_audio_loss
         self._controller_track_stop = controller_track_stop
         self._managed_tx_authority = managed_tx_authority
+        self._on_audio_start = on_audio_start
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
@@ -2859,14 +2893,19 @@ class AudioHandler:
                 if suppression is None:
                     await self._send_rx_noise_suppression_type_error(msg)
                     return
+                identity = _parse_client_identity(msg)
+                if self._on_audio_start is not None:
+                    await self._on_audio_start("rx", identity)
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
-                    identity=_parse_client_identity(msg),
+                    identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
                     listening_focus=_parse_listening_focus(msg) or "both",
                 )
             elif direction == "tx":
+                if self._on_audio_start is not None:
+                    await self._on_audio_start("tx", None)
                 if self._controller is not None and self._controller_ticket is not None:
                     try:
                         self._controller.validate(self._controller_ticket)
@@ -2916,6 +2955,7 @@ class AudioHandler:
                     if facts.path == "session":
                         if self._tx_lease is None or self._tx_lease.released:
                             self._tx_lease = await start("web")
+                            self._tx_lease.never_waits = True
                     elif facts.path == "pcm":
                         await start(sample_rate=self._tx_sample_rate())
                     else:
@@ -2925,6 +2965,20 @@ class AudioHandler:
                         logger.info("audio: TX already started by poller, reusing")
                     else:
                         await self._abort_tx_start(previous_facts, was_active)
+                        refusal = tx_device_refusal(exc)
+                        if refusal is not None:
+                            # MOR-6241: the station lists no playback device
+                            # for the radio. Said on the open socket; receive
+                            # on it goes on. The reason is typed, never a
+                            # device name.
+                            logger.warning(
+                                "audio: TX start refused — the radio's "
+                                "transmit audio device was not found "
+                                "(reason=%s)",
+                                refusal["reason"],
+                            )
+                            await self._send_json(refusal)
+                            return
                         raise
                 except BaseException:
                     await self._abort_tx_start(previous_facts, was_active)
@@ -3962,7 +4016,24 @@ class AudioHandler:
                         self._tx_frame_count,
                         tx_data_desc,
                     )
-            except Exception:
+            except Exception as exc:
+                refusal = tx_device_refusal(exc)
+                if refusal is not None:
+                    # MOR-6241: the lease was granted without opening the
+                    # device because nobody listens, so the first frame finds
+                    # it missing. Same ending as a refused start: clean up
+                    # first (lease, facts), then tell the client, so the
+                    # refusal meets a clean state. A cleanup failure is
+                    # logged — the refusal still reaches the client.
+                    try:
+                        await self._abort_tx_start(self._tx_facts, True)
+                    except Exception:
+                        logger.warning(
+                            "audio: TX cleanup failed during push refusal",
+                            exc_info=True,
+                        )
+                    await self._send_json(refusal)
+                    return
                 self._warn_tx_throttled(
                     "push_tx_error", "audio: push TX error", exc_info=True
                 )

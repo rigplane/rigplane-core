@@ -98,6 +98,18 @@ def resolve_audio_for_serial_port(
         result = pair(snapshot, serial_port, usb_identity)
         if isinstance(result, PairRefused):
             raise pairing_refusal_error(result)
+        if result.rx_index is None or result.tx_index is None:
+            # A codec listing one direction (MOR-6241) is no pair: the
+            # refusal that listing always got from the pairing rule.
+            raise pairing_refusal_error(
+                PairRefused(
+                    "endpoint_names",
+                    "usb_topology_unavailable",
+                    (),
+                    result.evidence,
+                    "no_unique_same_host_api_pair",
+                )
+            )
         return AudioDeviceMapping(result.rx_index, result.tx_index, serial_port)
     logger.info("usb-audio-resolve: platform %s has no USB topology adapter", system)
     return None

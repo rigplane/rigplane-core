@@ -294,13 +294,23 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
 
     def test_focused_checks_run_on_any_build_runner(self) -> None:
         # Owner 2026-12-16: a developer's test run must not wait for one host, so
-        # focused.yml takes home build runners and the DOKS build scale set.
+        # a non-pixel focused.yml dispatch takes home build runners and the
+        # DOKS build scale set; a pixel dispatch (visual, i18n) takes the
+        # ARM64 build pool its baselines were rendered on (MOR-6511).
         text = (ROOT / ".github" / "workflows" / "focused.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(
-            text.count("    runs-on: [self-hosted, linux, build]\n"), 1
-        )
+        runs_on = [
+            line
+            for line in text.splitlines()
+            if line.strip().startswith("runs-on:")
+        ]
+        self.assertEqual(len(runs_on), 1)
+        self.assertIn("frontend/tests/e2e/visual/", runs_on[0])
+        self.assertIn("frontend/tests/e2e/i18n/", runs_on[0])
+        self.assertIn('["self-hosted", "Linux", "ARM64", "build"]', runs_on[0])
+        self.assertIn('["self-hosted", "Linux", "build"]', runs_on[0])
+        self.assertIn("runs-on-allowlist:", text)
         self.assertNotIn("group: rigplane-ci", text)
         self.assertIn("  workflow_dispatch:", text)
 
@@ -312,6 +322,20 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         step = step.split("      - name:", 1)[0]
         self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", step)
         self.assertIn("npm run check", step)
+
+        # Every step of every workflow that type-checks the frontend: full.yml
+        # ran out of memory at Node's default limit (MOR-6597).
+        checking = []
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            for chunk in text.split("\n      - "):
+                lines = {line.strip() for line in chunk.splitlines()}
+                if not lines & {"npm run check", "run: npm run check"}:
+                    continue
+                checking.append(workflow.name)
+                with self.subTest(workflow=workflow.name):
+                    self.assertIn("NODE_OPTIONS: --max-old-space-size=3072", lines)
+        self.assertLessEqual({"full.yml", "publish.yml", "quick.yml"}, set(checking))
 
     def test_release_gate_changes_select_the_route_that_runs_receipt_tests(
         self,
@@ -589,7 +613,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             set(jobs),
             {
                 "classify",
-                "shadow-mapped-upload",
                 "quick-frontend",
                 "quick-frontend-e2e",
                 "quick-python",
@@ -733,8 +756,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             "quick-python-tests": selected
             + " && needs.classify.outputs.core == 'true'",
             "quick": selected,
-            # No status function, so the implicit success() already drops it.
-            "shadow-mapped-upload": None,
         }
         self.assertEqual(set(jobs), {*expected, "classify"})
         for name, block in jobs.items():
@@ -790,7 +811,8 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         assert legs is not None and group_matrix is not None
         self.assertEqual(
             legs.group(1).split(),
-            ["visual"] + [f"journey-{index}" for index in range(1, 8)],
+            ["visual", "ui-i18n", "ui-guards"]
+            + [f"journey-{index}" for index in range(1, 8)],
         )
         self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
@@ -896,7 +918,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
 
-    def test_relocated_guards_run_on_the_visual_leg(self) -> None:
+    def test_browser_guards_run_off_the_arm64_leg(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
@@ -904,22 +926,34 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         steps = re.split(r"(?m)(?=^      - )", steps_block)[1:]
         self.assertNotIn("'guards'", steps_block)
 
-        visual_condition = "matrix.group == 'visual'"
+        ui_guards_condition = "matrix.group == 'ui-guards'"
+        journey_1_condition = "matrix.group == 'journey-1'"
+        journey_condition = "startsWith(matrix.group, 'journey')"
         condition_pattern = r"(?m)^      (?:- |  )if: *(.*)$"
         ftx1_run = "        run: npx playwright test --project ftx1-rit"
-        for run in (
-            "        run: npm run test:e2e:placeholder-guard",
-            "        run: npm run test:e2e:chrome-top-inset",
-            ftx1_run,
+        for run, expected in (
+            ("        run: npm run test:e2e:placeholder-guard", ui_guards_condition),
+            ("        run: npm run test:e2e:chrome-top-inset", ui_guards_condition),
+            (ftx1_run, journey_1_condition),
         ):
-            matches = [step for step in steps if run in step.splitlines()]
-            self.assertEqual(len(matches), 1, run.strip())
+            with self.subTest(run=run.strip()):
+                matches = [step for step in steps if run in step.splitlines()]
+                self.assertEqual(len(matches), 1, run.strip())
+                (step,) = matches
+                self.assertEqual(
+                    re.findall(condition_pattern, step), [expected], run.strip()
+                )
+                self.assertNotRegex(
+                    step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                )
+
+        capture_run = "        run: node frontend/fixtures/capture.mjs"
+        with self.subTest(run="fixture-harness capture"):
+            matches = [step for step in steps if capture_run in step.splitlines()]
+            self.assertEqual(len(matches), 1)
             (step,) = matches
             self.assertEqual(
-                re.findall(condition_pattern, step), [visual_condition], run.strip()
-            )
-            self.assertNotRegex(
-                step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                re.findall(condition_pattern, step), [ui_guards_condition]
             )
 
         ftx1_index = next(
@@ -937,9 +971,45 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     if re.search(rf"(?m)^      (?:- |  ){setup}", step)
                 ]
                 self.assertEqual(len(matches), 1)
-                self.assertIn(
-                    re.findall(condition_pattern, matches[0]), ([], [visual_condition])
+                self.assertEqual(
+                    re.findall(condition_pattern, matches[0]), [journey_condition]
                 )
+
+        pixel = re.search(r"^      PIXEL_TEST_TITLE: '(.+)'$", quick, re.M)
+        self.assertIsNotNone(pixel, "quick.yml must define PIXEL_TEST_TITLE")
+        assert pixel is not None
+        pixel_title = pixel.group(1)
+        visual_step = next(
+            step for step in steps if "        id: i18n-visual\n" in step
+        )
+        self.assertIn("matrix.group == 'visual'", visual_step)
+        self.assertIn('--grep "$PIXEL_TEST_TITLE"', visual_step)
+        ui_step = next(
+            step
+            for step in steps
+            if "Frontend i18n smoke without pixel comparisons" in step
+        )
+        self.assertIn("matrix.group == 'ui-i18n'", ui_step)
+        self.assertIn('--grep-invert "$PIXEL_TEST_TITLE"', ui_step)
+        screenshot_count = 0
+        specs = sorted(
+            (ROOT / "frontend" / "tests" / "e2e" / "i18n").glob("*.spec.ts")
+        )
+        for spec in specs:
+            lines = spec.read_text(encoding="utf-8").splitlines()
+            for index, line in enumerate(lines):
+                if "toHaveScreenshot(" not in line:
+                    continue
+                screenshot_count += 1
+                with self.subTest(spec=spec.name, line=index + 1):
+                    preceding = [
+                        candidate
+                        for candidate in lines[:index]
+                        if re.search(r"\btest\(", candidate)
+                    ]
+                    self.assertTrue(preceding, "no preceding test() call")
+                    self.assertIn(pixel_title, preceding[-1])
+        self.assertGreater(screenshot_count, 0, "expected at least one pixel test")
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
@@ -1415,7 +1485,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # classify merge_group base_sha..head_sha.
         quick = QUICK_YML.read_text(encoding="utf-8")
         self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", quick)
-        self.assertEqual(quick.count("--merge-checkout --expect-head"), 2)
+        self.assertEqual(quick.count("--merge-checkout --expect-head"), 1)
         self.assertNotIn("github.event.pull_request.base.sha", quick)
         self.assertIn(
             "QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha"

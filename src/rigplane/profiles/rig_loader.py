@@ -51,6 +51,7 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.profiles.control_domain import (
+    PreampBandGroup,
     _on_control_lattice,
     _public_decimal,
     validate_control_raw_value,
@@ -897,11 +898,14 @@ class RigConfig:
     att_labels: dict[str, str] | None
     pre_values: tuple[int, ...] | None
     pre_labels: dict[str, str] | None
+    pre_band_groups: tuple[PreampBandGroup, ...]
+    pre_hamlib_db: dict[int, int] | None = field(default=None, kw_only=True)
     agc_modes: tuple[int, ...] | None
     agc_labels: dict[str, str] | None
     agc_readback_modes: tuple[int, ...] | None
     agc_auto_mode: int | None
     agc_auto_speed_labels: dict[str, str] | None
+    agc_s_meter_stops_mode: int | None
     break_in_modes: tuple[int, ...] | None = None
     break_in_labels: dict[str, str] | None = None
     notch_width_values: tuple[int, ...] | None = None
@@ -1230,11 +1234,14 @@ class RigConfig:
             att_labels=self.att_labels,
             pre_values=self.pre_values,
             pre_labels=self.pre_labels,
+            pre_band_groups=self.pre_band_groups,
+            pre_hamlib_db=self.pre_hamlib_db,
             agc_modes=self.agc_modes,
             agc_labels=self.agc_labels,
             agc_readback_modes=self.agc_readback_modes,
             agc_auto_mode=self.agc_auto_mode,
             agc_auto_speed_labels=self.agc_auto_speed_labels,
+            agc_s_meter_stops_mode=self.agc_s_meter_stops_mode,
             ctcss_tones_centihz=self.ctcss_tones_centihz,
             tone_squelch_types=(
                 None
@@ -1902,6 +1909,24 @@ def _reject_unknown_keys(
         )
 
 
+def _parse_hamlib_model_id(filename: str, radio: dict[str, Any]) -> int | None:
+    """Parse the optional ``[radio].hamlib_model_id`` (MOR-6248).
+
+    Declared per rig TOML or ``None``, never a default (MOR-6242). A value
+    of another type is refused rather than converted: ``int()`` turned
+    ``true`` into 1 (Hamlib's Dummy) and ``1051.9`` into 1051.
+    """
+    if "hamlib_model_id" not in radio:
+        return None
+    value = radio["hamlib_model_id"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise RigLoadError(
+            f"{filename}: [radio].hamlib_model_id must be a positive integer, "
+            f"got {value!r}"
+        )
+    return value
+
+
 def _parse_enumerated_domain(
     filename: str,
     section: str,
@@ -1965,6 +1990,125 @@ def _parse_enumerated_domain(
                     f"{filename}: {section}.{labels_key} values must be non-empty strings"
                 )
     return values, labels
+
+
+def _parse_pre_band_groups(
+    filename: str,
+    raw_groups: Any,
+    pre_values: tuple[int, ...] | None,
+) -> tuple[PreampBandGroup, ...]:
+    """Parse ``[[preamp.band_groups]]`` (MOR-6247).
+
+    Each group is one band the preamp command addresses by its first
+    digit: the digit (``group``), the tuning range it serves
+    (``[min_hz, max_hz)``) and its own ``values``/``labels`` domain.
+    Rejects a malformed row, a digit or a range shared by two groups
+    (either would make the digit ambiguous for one frequency), a group
+    declared without the radio-wide ``[preamp] values``, and a group step
+    outside that radio-wide domain, which the consumers without a tuned
+    frequency still use. An undeclared section is the group-less preamp
+    of every other profile.
+    """
+    if not isinstance(raw_groups, list):
+        raise RigLoadError(f"{filename}: [preamp].band_groups must be a list of tables")
+    groups: list[PreampBandGroup] = []
+    for index, raw in enumerate(raw_groups):
+        section = f"[preamp.band_groups[{index}]]"
+        if not isinstance(raw, dict):
+            raise RigLoadError(f"{filename}: {section} must be a table")
+        _reject_unknown_keys(
+            filename,
+            section,
+            raw,
+            frozenset({"group", "min_hz", "max_hz", "values", "labels"}),
+        )
+        digit = raw.get("group")
+        if isinstance(digit, bool) or not isinstance(digit, int) or not 0 <= digit <= 9:
+            raise RigLoadError(
+                f"{filename}: {section}.group must be an integer 0-9 (one wire digit)"
+            )
+        min_hz, max_hz = raw.get("min_hz"), raw.get("max_hz")
+        if (
+            any(
+                isinstance(bound, bool) or not isinstance(bound, int)
+                for bound in (min_hz, max_hz)
+            )
+            or min_hz < 0
+            or min_hz >= max_hz
+        ):
+            raise RigLoadError(
+                f"{filename}: {section}.min_hz/max_hz must be integers "
+                "with 0 <= min_hz < max_hz"
+            )
+        values, labels = _parse_enumerated_domain(
+            filename,
+            section,
+            {key: raw[key] for key in ("values", "labels") if key in raw},
+            require_complete_labels=True,
+        )
+        if values is None:
+            raise RigLoadError(
+                f"{filename}: {section}.values must be a non-empty list of integers"
+            )
+        if pre_values is None:
+            raise RigLoadError(
+                f"{filename}: {section} needs the radio-wide [preamp] values"
+            )
+        outside = sorted(set(values) - set(pre_values))
+        if outside:
+            raise RigLoadError(
+                f"{filename}: {section}.values {outside} are outside "
+                f"[preamp] values {sorted(pre_values)}"
+            )
+        groups.append(
+            PreampBandGroup(
+                group=digit,
+                min_hz=min_hz,
+                max_hz=max_hz,
+                values=values,
+                labels=labels,
+            )
+        )
+    if len({item.group for item in groups}) != len(groups):
+        raise RigLoadError(
+            f"{filename}: [preamp.band_groups] group digits must be unique"
+        )
+    ordered = sorted(groups, key=lambda item: item.min_hz)
+    for earlier, later in zip(ordered, ordered[1:]):
+        if earlier.max_hz > later.min_hz:
+            raise RigLoadError(
+                f"{filename}: [preamp.band_groups] groups {earlier.group} and "
+                f"{later.group} both cover {max(later.min_hz, earlier.min_hz)} Hz"
+            )
+    return tuple(groups)
+
+
+def _parse_pre_hamlib_db(
+    filename: str, raw: Any, pre_values: tuple[int, ...] | None
+) -> dict[int, int] | None:
+    """Parse ``[preamp].hamlib_db``: preamp step -> rigctld dB (MOR-3879).
+
+    Every key names a declared non-zero step and every number is a distinct
+    positive integer, so a number a client sends selects one step. A step may
+    be left out: it then has no number on the rigctld wire.
+    """
+    if raw is None:
+        return None
+    section = f"{filename}: [preamp].hamlib_db"
+    if not isinstance(raw, dict) or not raw:
+        raise RigLoadError(f"{section} must be a non-empty table of step = dB")
+    steps = {str(step): step for step in pre_values or () if step != 0}
+    unknown = sorted(set(raw) - set(steps))
+    if unknown:
+        raise RigLoadError(
+            f"{section} key {unknown[0]!r} is not a non-zero step of [preamp] values"
+        )
+    numbers = list(raw.values())
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in numbers):
+        raise RigLoadError(f"{section} numbers must be positive integers")
+    if len(set(numbers)) != len(numbers):
+        raise RigLoadError(f"{section} numbers must be distinct")
+    return {steps[key]: number for key, number in raw.items()}
 
 
 def _strict_policy_bool(
@@ -2043,8 +2187,30 @@ _ACQUISITION_POLICY_KEYS = frozenset(
 
 #: Operator keys an ``available_when`` clause may carry; a clause must use
 #: exactly one of them alongside its ``field``.
-_AVAILABILITY_OPERATOR_KEYS = ("in", "not_in", "min", "max", "equals")
-_AVAILABILITY_CLAUSE_KEYS = frozenset({"field", *_AVAILABILITY_OPERATOR_KEYS})
+_AVAILABILITY_OPERATOR_KEYS = (
+    "in",
+    "not_in",
+    "min",
+    "max",
+    "equals",
+    "same_receiver_as",
+)
+_AVAILABILITY_CLAUSE_KEYS = frozenset(
+    {"field", "only_while", *_AVAILABILITY_OPERATOR_KEYS}
+)
+
+
+def _clause_field_path(
+    filename: str, label: str, raw_clause: dict[str, Any], key: str
+) -> FieldPath:
+    if not isinstance(raw_clause.get(key), str):
+        raise RigLoadError(f"{filename}: {label}.{key} must be a field path string")
+    try:
+        return FieldPath.parse(raw_clause[key])
+    except ValueError as exc:
+        raise RigLoadError(
+            f"{filename}: {label}.{key} is not a field path: {exc}"
+        ) from exc
 
 
 def _parse_available_when(
@@ -2062,14 +2228,7 @@ def _parse_available_when(
         if not isinstance(raw_clause, dict):
             raise RigLoadError(f"{filename}: {label} must be a table")
         _reject_unknown_keys(filename, label, raw_clause, _AVAILABILITY_CLAUSE_KEYS)
-        if not isinstance(raw_clause.get("field"), str):
-            raise RigLoadError(f"{filename}: {label}.field must be a field path string")
-        try:
-            path = FieldPath.parse(raw_clause["field"])
-        except ValueError as exc:
-            raise RigLoadError(
-                f"{filename}: {label}.field is not a field path: {exc}"
-            ) from exc
+        path = _clause_field_path(filename, label, raw_clause, "field")
         present = [key for key in _AVAILABILITY_OPERATOR_KEYS if key in raw_clause]
         if len(present) != 1:
             raise RigLoadError(
@@ -2082,9 +2241,21 @@ def _parse_available_when(
             raise RigLoadError(f"{filename}: {label}.{operator} must be a list")
         if operator in ("min", "max"):
             operand = _strict_policy_float(filename, label, operator, operand)
+        if operator == "same_receiver_as":
+            operand = _clause_field_path(filename, label, raw_clause, operator)
+        only_while = (
+            _clause_field_path(filename, label, raw_clause, "only_while")
+            if "only_while" in raw_clause
+            else None
+        )
         try:
             clauses.append(
-                AvailabilityClause(field=path, operator=operator, value=operand)
+                AvailabilityClause(
+                    field=path,
+                    operator=operator,
+                    value=operand,
+                    only_while=only_while,
+                )
             )
         except ValueError as exc:
             raise RigLoadError(f"{filename}: {label} invalid: {exc}") from exc
@@ -2561,6 +2732,8 @@ _MEMORY_KEYS = frozenset(
         "offset_10mhz_groups",
         "frequency_ranges",
         "write_layout",
+        "other_vfo_readable",
+        "return_restores_vfo",
     }
 )
 _MEMORY_ADDRESSING = frozenset({"group_channel", "band_channel", "channel"})
@@ -2768,6 +2941,12 @@ def _parse_memory(
             f"{filename}: [memory].recall is only implemented for group_channel "
             "and channel addressing"
         )
+    mode_facts: dict[str, bool] = {}
+    for key in ("other_vfo_readable", "return_restores_vfo"):
+        fact = raw.get(key, True)
+        if not isinstance(fact, bool):
+            raise RigLoadError(f"{filename}: [memory].{key} must be a boolean")
+        mode_facts[key] = fact
     groups: dict[str, tuple[int, ...]] = {}
     for key in ("dd_groups", "offset_10mhz_groups"):
         values = raw.get(key, [])
@@ -2829,6 +3008,7 @@ def _parse_memory(
         frequency_ranges=tuple(frequency_ranges),
         **bounds,
         **groups,
+        **mode_facts,
     )
 
 
@@ -4194,6 +4374,9 @@ def load_rig(path: Path) -> RigConfig:
     pre_section = data.get("preamp", {})
     pre_values = tuple(pre_section["values"]) if "values" in pre_section else None
     pre_labels = dict(pre_section["labels"]) if "labels" in pre_section else None
+    pre_band_groups = _parse_pre_band_groups(
+        filename, pre_section.get("band_groups", []), pre_values
+    )
 
     agc_section = data.get("agc", {})
     if agc_section:
@@ -4208,6 +4391,7 @@ def load_rig(path: Path) -> RigConfig:
                     "readback_modes",
                     "auto_mode",
                     "auto_speed_labels",
+                    "s_meter_stops_mode",
                 }
             ),
         )
@@ -4254,6 +4438,15 @@ def load_rig(path: Path) -> RigConfig:
     ):
         raise RigLoadError(
             f"{filename}: [agc].auto_mode must match an entry in [agc].modes"
+        )
+    agc_s_meter_stops_mode = agc_section.get("s_meter_stops_mode")
+    if agc_s_meter_stops_mode is not None and (
+        type(agc_s_meter_stops_mode) is not int
+        or agc_modes is None
+        or agc_s_meter_stops_mode not in agc_modes
+    ):
+        raise RigLoadError(
+            f"{filename}: [agc].s_meter_stops_mode must match an entry in [agc].modes"
         )
     raw_agc_auto_speed_labels = agc_section.get("auto_speed_labels")
     if raw_agc_auto_speed_labels is not None and not isinstance(
@@ -4826,10 +5019,7 @@ def load_rig(path: Path) -> RigConfig:
         xiegu_model_id=xiegu_model_id,
         receiver_count=receiver_count,
         transceiver_count=int(radio.get("transceiver_count", 1)),
-        hamlib_model_id=(
-            # MOR-6242: declared per rig TOML or None — never a default.
-            int(radio["hamlib_model_id"]) if "hamlib_model_id" in radio else None
-        ),
+        hamlib_model_id=_parse_hamlib_model_id(filename, radio),
         has_lan=radio["has_lan"],
         has_wifi=radio["has_wifi"],
         default_baud=radio.get("default_baud", 19200),
@@ -4870,11 +5060,16 @@ def load_rig(path: Path) -> RigConfig:
         att_labels=att_labels,
         pre_values=pre_values,
         pre_labels=pre_labels,
+        pre_band_groups=pre_band_groups,
+        pre_hamlib_db=_parse_pre_hamlib_db(
+            filename, pre_section.get("hamlib_db"), pre_values
+        ),
         agc_modes=agc_modes,
         agc_labels=agc_labels,
         agc_readback_modes=agc_readback_modes,
         agc_auto_mode=agc_auto_mode,
         agc_auto_speed_labels=agc_auto_speed_labels,
+        agc_s_meter_stops_mode=agc_s_meter_stops_mode,
         ctcss_tones_centihz=ctcss_tones_centihz,
         tone_squelch_types=tone_squelch_types,
         break_in_modes=break_in_modes,
