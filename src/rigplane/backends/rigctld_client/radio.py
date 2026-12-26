@@ -163,6 +163,12 @@ class _FrequencyCheck:
     confirmed yet.
     """
 
+    # MOR-6471: no radio we serve resolves coarser than 10 Hz in any mode,
+    # so a requested change smaller than that — a 1 Hz move on a radio
+    # that tunes in 10 Hz steps — leaves the radio where it stood and is
+    # never reported as a refusal.
+    SUB_STEP_THRESHOLD_HZ = 10
+
     entry: "CommandQueueEntry"
     requested: int
     kept: frozenset[int]
@@ -608,13 +614,22 @@ class RigctldClientObservationPoller:
         Refused means the radio still stands where it stood before the
         write; a value rounded to the radio's own step is not a refusal.
         Two polls in a row must say so, because a radio may answer the
-        first read before it has finished moving.
+        first read before it has finished moving. MOR-6471: a requested
+        change below every served radio's tuning resolution is not a
+        refusal either — the radio cannot move it.
         """
         check = self._frequency_check
         if check is None or frequency.value is None:
             return
         observed = frequency.value
         if observed == check.requested or observed not in check.kept:
+            self._frequency_check = None
+            return
+        if abs(check.requested - observed) < check.SUB_STEP_THRESHOLD_HZ:
+            # MOR-6471: a change smaller than the threshold leaves the
+            # radio standing where it was — the 1 Hz scroll — and is not
+            # a refusal. The threshold itself or larger still reports: a
+            # radio that cannot move 10 Hz is genuinely stuck.
             self._frequency_check = None
             return
         if not check.seen_unchanged:

@@ -1328,7 +1328,7 @@ export interface CwProps {
    * lists (MOR-6253), or null when it publishes none; `CwPanel.svelte` then
    * keeps the 0..255 percent slider.
    */
-  breakInDelaySteps: number[] | null;
+  breakInDelaySteps: readonly number[] | null;
 }
 
 export function toCwProps(

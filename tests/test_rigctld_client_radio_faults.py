@@ -356,6 +356,38 @@ async def test_a_radio_that_moves_after_the_first_read_is_not_a_refusal() -> Non
             await rig.radio.disconnect()
 
 
+async def test_a_sub_10_hz_change_that_goes_nowhere_is_not_a_refusal() -> None:
+    """MOR-6471: +1 Hz on a radio that stays put says nothing, +10 Hz reports.
+
+    No radio we serve resolves coarser than 10 Hz in any mode, so a
+    requested change smaller than that leaves the radio where it stood
+    and is never a refusal — while a 10 Hz change the radio cannot move
+    is genuinely stuck and still reports.
+    """
+    stuck = _START + 10
+    state = FakeRigctldState(
+        frequency_hz=_START,
+        silently_refused_hz=frozenset({_START + 1, stuck}),
+    )
+    async with FakeRigctldServer(state=state) as server:
+        rig = _Rig(server)
+        await rig.radio.connect()
+        try:
+            await rig.poll()
+            await rig.set_freq("nudge", _START + 1)
+            await rig.poll()
+            await rig.poll()
+            assert rig.failures() == []
+            await rig.set_freq("stuck", stuck)
+            await rig.poll()
+            assert rig.failures() == []  # one read may be early
+            await rig.poll()
+            (failure,) = rig.failures()
+            assert failure.command_id == "stuck"
+        finally:
+            await rig.radio.disconnect()
+
+
 async def test_switching_the_vfo_drops_the_frequency_check() -> None:
     state = FakeRigctldState(
         frequency_hz=_START, silently_refused_hz=frozenset({_REFUSED})

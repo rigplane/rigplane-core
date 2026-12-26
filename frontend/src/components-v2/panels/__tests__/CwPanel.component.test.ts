@@ -29,7 +29,7 @@ const mockProps = {
   autoTuneAvailable: false,
   cwPitchDomain: null as ControlDisplayDomain | null,
   keySpeedDomain: null as ControlDisplayDomain | null,
-  breakInDelaySteps: null as number[] | null,
+  breakInDelaySteps: null as readonly number[] | null,
 };
 
 const mockHandlers = {

@@ -1996,6 +1996,24 @@ async def test_break_in_delay_code_off_the_table_is_a_bad_frame(connected_radio)
 
 
 @pytest.mark.asyncio
+async def test_cw_pitch_index_off_the_domain_is_a_bad_frame(connected_radio):
+    """MOR-6471: ``KP99;`` proves nothing about the link and names itself."""
+    # The pin below is the point: with a published domain the out-of-range
+    # index is a bad frame (on main it decoded, then raised ValueError).
+    assert "cw_pitch" in connected_radio.profile.controls
+    connected_radio._transport.last_valid_frame_monotonic = None
+    connected_radio._transport.query = AsyncMock(return_value="KP99")
+    with pytest.raises(CatReadParseError) as caught:
+        await connected_radio.read_cw_pitch()
+    assert (caught.value.command, caught.value.response) == ("KP;", "KP99;")
+    assert connected_radio._transport.last_valid_frame_monotonic is None
+
+    connected_radio._transport.query = AsyncMock(return_value="KP30")
+    assert await connected_radio.read_cw_pitch() == 600
+    assert connected_radio._transport.last_valid_frame_monotonic is not None
+
+
+@pytest.mark.asyncio
 async def test_break_in_delay_without_domain_passes_through():
     """MOR-6253: with no published domain the number goes through unchanged."""
     rig = load_rig(_RIGS_DIR / "ft991a.toml")

@@ -1894,6 +1894,21 @@ class YaesuCatRadio:
                 raise CatReadParseError(
                     read_cmd, CatParseError(parser.template, raw + ";", str(exc))
                 ) from exc
+        elif cmd_name == "get_key_pitch":
+            # MOR-6471: an index outside the profile's cw_pitch domain is
+            # a bad frame, the SD rule from MOR-6306: not credited as a
+            # valid reply, and the error names the command and the frame.
+            # With no published domain there is nothing to check
+            # against — the decode in read_cw_pitch still raises as
+            # before.
+            if self._published_control_domain("cw_pitch") is not None:
+                try:
+                    self._cw_pitch_hz_from_index(int(result["idx"]))
+                except ValueError as exc:
+                    raise CatReadParseError(
+                        read_cmd,
+                        CatParseError(parser.template, raw + ";", str(exc)),
+                    ) from exc
         elif cmd_name == "get_id":
             value = result.get("model")
             if isinstance(value, str):
