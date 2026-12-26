@@ -747,6 +747,7 @@
   "core.vfo.split.unknownReason": "無線機はまだ split の状態を確認していません。",
   "core.vfo.dualWatch.unknownReason": "無線機はまだ dual watch の状態を確認していません。",
   "core.vfo.ops.identityUnknownReason": "無線機はどちらの VFO が A でどちらが B かをまだ確認していません — 先に Select VFO A または Select VFO B を押してください。",
+  "core.vfo.link.vfoChangeUnreported": "ネットワーク接続では、無線機の側で行われた VFO の切り替えは通知されません。送信する前に無線機の VFO を確認してください。",
   "core.filter.passband.pendingChip": "保留中 {target} Hz",
   "core.filter.passband.control.pbtInner": "PBT inner",
   "core.filter.passband.control.pbtOuter": "PBT outer",
