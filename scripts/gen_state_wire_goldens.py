@@ -45,7 +45,12 @@ state payloads are left out to keep the committed file small.
   ``filter_width_readback`` and ``scope`` tags and the observed width exist
   only here. The frontend companion
   ``semantic-scope-projection.component.test.ts`` replays both documents
-  through the real ws-client and scope wiring.
+  through the real ws-client and scope wiring. MOR-4565: the shipped G7250
+  is ``none`` over LAN (no A/B identity, and the capabilities body says the
+  link does not report a VFO change made on the radio), so the
+  ``connectedLanAbsolute*`` entries are produced on the synthetic absolute
+  profile of MOR-5291 (``tests/_g7250_absolute_profile.py``) and keep
+  documenting that shape for the frontend's absolute path.
 - ``slottedAbBands`` / ``slottedAbBandsCapabilities`` (MOR-4711, IC-705): the
   capabilities body and the ``full`` envelope a radio-backed server builds
   after the compatibility poller projection
@@ -519,10 +524,15 @@ _CONNECTED_G7250_WIDTH_INDEX = 28  # LAN binary index -> 2400 Hz (SSB)
 def _build_connected_g7250_scenario(
     slot_frequencies: tuple[int | None, int | None] | None,
     confirmed_slot: str | None = None,
+    *,
+    profile: RadioProfile | None = None,
 ) -> dict[str, Any]:
     """One connected G7250 session, optionally with the 0x25 00/01 A/B replies
-    (a None slot never answered) and an acknowledged selected slot."""
-    radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250")
+    (a None slot never answered) and an acknowledged selected slot.
+
+    ``profile`` replaces the shipped G7250 profile: the absolute A/B cases
+    pass ``_absolute_g7250_profile()`` (MOR-4565)."""
+    radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250", profile=profile)
     server = WebServer(radio, WebConfig(radio_model="G7250"))
 
     def ingest(command: int, sub: int | None, data: bytes) -> None:
@@ -596,6 +606,18 @@ _G7250_CONFIRMED_CASES: dict[str, tuple[tuple[int | None, int | None], str]] = {
 }
 
 
+def _absolute_g7250_profile() -> RadioProfile:
+    """The G7250 as the absolute A/B link of MOR-5291, from the tests' helper.
+
+    MOR-4565: no shipped transport of the G7250 reads VFO A/B any more, so
+    the ``connectedLanAbsolute*`` cases run on this synthetic profile."""
+    test_paths = [str(_REPO_ROOT / "tests"), str(_REPO_ROOT)]
+    with mock.patch.object(sys, "path", [*test_paths, *sys.path]):
+        from _g7250_absolute_profile import absolute_g7250
+
+    return absolute_g7250()
+
+
 def _build_connected_g7250_goldens() -> dict[str, Any]:
     steady = _build_connected_g7250_scenario(None)
     golden: dict[str, Any] = {
@@ -603,12 +625,13 @@ def _build_connected_g7250_goldens() -> dict[str, Any]:
         "connectedLan": steady["connected"],
         "connectedLanPolled": steady["polled"],
     }
+    absolute = _absolute_g7250_profile()
     for name, slots in _G7250_SLOT_CASES.items():
-        case = _build_connected_g7250_scenario(slots)
+        case = _build_connected_g7250_scenario(slots, profile=absolute)
         golden[f"connectedLanAbsolute{name}"] = case["connected"]
         golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
     for name, (slots, confirmed) in _G7250_CONFIRMED_CASES.items():
-        case = _build_connected_g7250_scenario(slots, confirmed)
+        case = _build_connected_g7250_scenario(slots, confirmed, profile=absolute)
         golden[f"connectedLanAbsolute{name}"] = case["connected"]
         golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
     return golden

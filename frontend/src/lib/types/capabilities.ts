@@ -311,6 +311,14 @@ export interface Capabilities {
   vfoScheme: VfoScheme;
   /** Provider identity semantics; absent on older compatible servers. */
   vfoReadback?: VfoReadback;
+  /** MOR-4565: `true` only when the active profile declares
+   *  `[vfo].front_panel_vfo_change_by_transport` `"unreported"` for the live
+   *  link (the Xiegu G7250 over LAN): a VFO change made on the radio's own
+   *  front panel does not reach Core over that link, so the served VFO
+   *  readings can be those of a VFO the radio has since left. Absent when
+   *  the profile claims nothing for the link, which does not mean the radio
+   *  reports it. Absent on older servers. */
+  frontPanelVfoChangeUnreported?: boolean;
   freqRanges: FreqRange[];
   /** Resolved CTCSS chart in centiHz, in the profile table's own order.
    *  Present only when the profile declares `[ctcss]` (MOR-2111). */
@@ -863,6 +871,11 @@ export function validateCapabilities(value: unknown): Capabilities {
     if (!readbacks.includes(raw.vfoReadback as VfoReadback)) {
       invalid('$.vfoReadback', readbacks.join(' | '));
     }
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'frontPanelVfoChangeUnreported')) {
+    requireBoolean(
+      raw.frontPanelVfoChangeUnreported, '$.frontPanelVfoChangeUnreported',
+    );
   }
 
   if (!Array.isArray(raw.freqRanges)) invalid('$.freqRanges', 'an array');

@@ -34,7 +34,10 @@ from rigplane.core.state_pipeline_contracts import FieldFamily, FieldPath, VfoSl
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.profiles import RadioProfile
 
-from .callable_support import _absolute_vfo_frequency_readback
+from .callable_support import (
+    _absolute_vfo_frequency_readback,
+    _vfo_readback_for_transport,
+)
 
 _RECEIVER_IDS = {"0": 0, "main": 0, "1": 1, "sub": 1}
 _RECEIVER_TOGGLE_GETTERS = {
@@ -264,6 +267,27 @@ def read_identity_for_query(
     return read_identity_from_frame(parse_civ_frame(frame))
 
 
+def _reads_unselected_vfo(
+    profile: RadioProfile, transport: RadioTransport | None
+) -> bool:
+    """Whether this link's 0x25/0x26 selector 01 names the unselected VFO.
+
+    The decoder's own rule (``_civ_rx._observations_from_frame``): a
+    ``selected_unselected`` link on a single-receiver ``ab`` profile, or a
+    profile whose split TX lives on the unselected VFO inside MAIN. An
+    ``absolute`` link has no such role (MOR-5463), and neither has a
+    ``none`` one (MOR-4565: on the G7250 over LAN, selector 01 answers the
+    VFO that was not selected when the session connected, a VFO no leaf
+    of the state names).
+    """
+    if profile.split_tx_target == "main_unselected":
+        return True
+    return (
+        profile.receiver_count == 1
+        and _vfo_readback_for_transport(profile, transport) == "selected_unselected"
+    )
+
+
 def acquisition_query_resolver_for_profile(
     profile: RadioProfile,
     *,
@@ -295,10 +319,14 @@ def acquisition_query_resolver_for_profile(
         # MOR-5463: on an absolute link the unselected role does not exist —
         # 0x25/0x26 selectors there address A/B, so an unselected read must
         # never go out (its answer would be a slot's, or the selected
-        # VFO's, data under the wrong name).
+        # VFO's, data under the wrong name). MOR-4565: the same on a `none`
+        # link, where selector 01 names a VFO the state has no leaf for.
         if (
-            _absolute_vfo_frequency_readback(profile, transport)
-            and slot == "unselected"
+            slot == "unselected"
+            and (
+                _absolute_vfo_frequency_readback(profile, transport)
+                or not _reads_unselected_vfo(profile, transport)
+            )
         ):
             return None
         if (
@@ -422,14 +450,14 @@ def _unaddressable_vfo_role_paths(
 
     The same rule as :func:`acquisition_query_resolver_for_profile`: an
     absolute link has no unselected role, a selected/unselected link has
-    no A/B slot read.
+    no A/B slot read, and a ``none`` link (MOR-4565) has neither.
     """
-    absolute = _absolute_vfo_frequency_readback(profile, transport)
-    unaddressable = (
-        frozenset({VfoSlot.UNSELECTED})
-        if absolute
-        else frozenset({VfoSlot.A, VfoSlot.B})
-    )
+    if _absolute_vfo_frequency_readback(profile, transport):
+        unaddressable = frozenset({VfoSlot.UNSELECTED})
+    elif _reads_unselected_vfo(profile, transport):
+        unaddressable = frozenset({VfoSlot.A, VfoSlot.B})
+    else:
+        unaddressable = frozenset({VfoSlot.A, VfoSlot.B, VfoSlot.UNSELECTED})
     return frozenset(
         path
         for path in acquisition.pollable_paths()
