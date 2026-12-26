@@ -21,7 +21,7 @@ ENABLE_ENV = "RIGPLANE_OS_AUDIO_SMOKE"
 TX_DEVICE_ENV = "RIGPLANE_OS_AUDIO_TX_DEVICE"
 RX_DEVICE_ENV = "RIGPLANE_OS_AUDIO_RX_DEVICE"
 FRAME_COUNT_ENV = "RIGPLANE_OS_AUDIO_SMOKE_FRAMES"
-DEFAULT_FRAME_COUNT = 12
+DEFAULT_FRAME_COUNT = 20
 
 
 @dataclass(frozen=True)
@@ -232,10 +232,9 @@ def _frame_count() -> int:
         value = int(raw)
     except ValueError:
         pytest.skip(f"{FRAME_COUNT_ENV} must be an integer, got {raw!r}")
-    # MOR-4013: adaptive playback primes at a 150 ms fill target (8 frames
-    # at 20 ms), so fewer than 10 frames would capture silence by design.
-    if value < 10:
-        pytest.skip(f"{FRAME_COUNT_ENV} must be >= 10, got {value}")
+    # Supply at least two frames beyond the 300 ms priming depth (15 frames).
+    if value < 17:
+        pytest.skip(f"{FRAME_COUNT_ENV} must be >= 17, got {value}")
     return value
 
 

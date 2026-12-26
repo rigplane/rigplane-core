@@ -46,27 +46,24 @@ _TX_BUFFER_MS = 1_000
 # ``"adaptive"`` (the default) is the fill-target policy every RX playback
 # sink uses — the bridges' radio → speaker/virtual-cable leg, including
 # callers outside this repository that open a playback stream without a
-# policy: a ring held at a small fill target tolerates bursty delivery
+# policy. A 300 ms fill target absorbs delivery jitter in the ring
 # without pinning at the 1 s capacity. ``"immediate"`` is passed explicitly
 # by every host-to-radio TX caller (usb_driver): the free-running ring so a
 # freshly written frame plays on the very next callback (PTT-release
 # promptness), byte-identical to the pre-MOR-4013 behaviour.
-# Adaptive playback stays silent until ``_TX_FILL_TARGET_MS`` is buffered
-# (at least two ``frame_ms`` blocks), then holds that fill. A slow filtered
-# proportional controller skews the read rate (clamped to ±3%, field drift
-# is 1-2%) so a producer at 50 Hz feeding a 49.25 Hz device clock neither
-# pins the ring at capacity nor drains it. Headroom on top of the target
-# forms the hard enqueue cap: one burst above it trims once back to the
-# target with a short fade at the splice instead of dropping a frame per
-# write.
-_TX_FILL_TARGET_MS = 150
-_TX_OVERRUN_HEADROOM_MS = 100
-_TX_DRIFT_MAX_RATIO = 0.03
-_TX_DRIFT_KP = 1.0e-5
-_TX_DRIFT_FILTER_S = 2.0
-_TX_DRIFT_SLEW_PER_S = 0.01
+# The read ratio uses a 30 s filter over fill error and slews by at most
+# 40 ppm/s. Beyond the 20 ms deadband, 2.5 ppm/ms reaches the ±200 ppm
+# clamp at 100 ms of sustained fill error. A dry ring re-primes, and a
+# write above the 600 ms cap trims once to target with a short splice fade.
+_TX_FILL_TARGET_MS = 300
+_TX_OVERRUN_HEADROOM_MS = 300
+_TX_DRIFT_MAX_RATIO = 200e-6
+_TX_DRIFT_KP_PER_MS = 2.5e-6
+_TX_DRIFT_FILTER_S = 30.0
+_TX_DRIFT_SLEW_PER_S = 40e-6
 _TX_DRIFT_DEADBAND_MS = 20
 _TX_TRIM_FADE_MS = 5
+_TX_PLAYOUT_LOG_INTERVAL_S = 30
 _LINUX_ALSA_INPUT_LATENCY_S = 0.050
 
 # ---------------------------------------------------------------------------
@@ -79,8 +76,8 @@ AudioDeviceId = NewType("AudioDeviceId", int)
 TxPlayoutPolicy = Literal["adaptive", "immediate"]
 """Playback policy of a writable stream (MOR-4013).
 
-``"adaptive"`` (the default) holds a small fill target with drift
-compensation — the RX playback sinks (radio → speakers / virtual cable).
+``"adaptive"`` (the default) buffers delivery jitter and compensates slow
+device clock drift — the RX playback sinks (radio → speakers / virtual cable).
 ``"immediate"`` keeps the free-running ring so a freshly written frame
 plays on the very next callback — the host-to-radio TX paths.
 """
@@ -1411,10 +1408,9 @@ class _PortAudioTxStream:
     Two playback policies share this one ring, selected per stream via
     ``playout`` (MOR-4013):
 
-    - ``"adaptive"`` (the default; every RX playback sink): the ring is
-      held at a small fill target — playback starts only once the target is
-      buffered, a drift-compensated read ratio absorbs producer/device clock
-      mismatch (±3% clamp), a dry ring drops to unprimed for ONE refill
+    - ``"adaptive"`` (the default; every RX playback sink): playback starts
+      at 300 ms of buffered audio. The read ratio tracks slow clock drift
+      (±200 ppm clamp), a dry ring drops to unprimed for one refill
       event instead of per-block zero-fill underruns, and an enqueue above
       the target-plus-headroom cap trims once back to the target with a
       short fade at the splice.
@@ -1468,7 +1464,6 @@ class _PortAudioTxStream:
             self._fill_target_frames = 0
             self._fill_target_bytes = 0
             self._tx_cap_bytes = self._capacity_bytes
-        self._drift_deadband_frames = self._audio_frames_for_ms(_TX_DRIFT_DEADBAND_MS)
         self._trim_fade_frames = self._audio_frames_for_ms(_TX_TRIM_FADE_MS)
         self._stream: Any = None
         self._mta = _WindowsMtaLease()
@@ -1507,7 +1502,12 @@ class _PortAudioTxStream:
         self._refill_events: int = 0
         self._drift_ratio: float = 1.0
         self._drift_phase: float = 0.0
-        self._drift_filtered_error: float = 0.0
+        self._drift_filtered_error_ms: float = 0.0
+        if playout == "adaptive":
+            self._adaptive_dry_fill_bytes: int | None = None
+            self._adaptive_dry_frames = 0
+            self._adaptive_dry_report: tuple[int, int] | None = None
+            self._reset_adaptive_window()
 
     @property
     def running(self) -> bool:
@@ -1649,19 +1649,24 @@ class _PortAudioTxStream:
             data = data[incoming_drop_bytes:]
 
         dropped_bytes = incoming_drop_bytes
+        dropped_audio_ms = 0.0
+        dry_report = None
+        summary = None
         with self._lock:
             if self._playout == "adaptive":
                 overflowed = self._buffered_bytes + len(data) > self._tx_cap_bytes
                 if overflowed:
-                    excess_bytes = (
-                        self._buffered_bytes + len(data) - self._fill_target_bytes
+                    trim_bytes = self._align_byte_count(
+                        self._buffered_bytes + len(data) - self._fill_target_bytes,
+                        round_up=True,
                     )
-                    trim_bytes = min(
-                        self._align_byte_count(excess_bytes, round_up=True),
-                        self._buffered_bytes,
+                    queued_drop = self._drop_oldest_locked(trim_bytes)
+                    # A catch-up write can exceed the target all by itself.
+                    incoming_trim = self._align_byte_count(
+                        trim_bytes - queued_drop, round_up=True
                     )
-                    dropped_bytes += self._drop_oldest_locked(trim_bytes)
-                    self._apply_trim_fade_locked()
+                    data = data[incoming_trim:]
+                    dropped_bytes += queued_drop + incoming_trim
             else:
                 overflowed = self._buffered_bytes + len(data) > self._capacity_bytes
                 while (
@@ -1690,12 +1695,50 @@ class _PortAudioTxStream:
             self._frames_queued += 1
             self._queued_audio_ms += self._audio_ms_for_bytes(len(data))
 
-            log_drops = dropped_bytes and (
-                self._dropped_frames <= 3 or self._dropped_frames % 500 == 0
-            )
-            total_dropped = self._dropped_frames
+            if self._playout == "adaptive":
+                if dropped_bytes:
+                    self._apply_trim_fade_locked()
+                fill_bytes = self._buffered_bytes
+                dry_report, self._adaptive_dry_report = self._adaptive_dry_report, None
+                if self._adaptive_played_frames >= (
+                    _TX_PLAYOUT_LOG_INTERVAL_S * self._sample_rate
+                ):
+                    summary = (
+                        self._adaptive_min_ratio,
+                        self._adaptive_max_ratio,
+                        self._audio_ms_for_bytes(self._adaptive_min_fill_bytes),
+                        self._audio_ms_for_bytes(self._adaptive_max_fill_bytes),
+                        self._underrun_events,
+                        self._overrun_events,
+                    )
+                    self._reset_adaptive_window()
+            else:
+                log_drops = dropped_bytes and (
+                    self._dropped_frames <= 3 or self._dropped_frames % 500 == 0
+                )
+                total_dropped = self._dropped_frames
 
-        if log_drops:
+        if self._playout == "adaptive":
+            if dry_report is not None:
+                silent_frames, dry_fill_bytes = dry_report
+                logger.info(
+                    "portaudio-tx: adaptive dry silence_ms=%.3f fill_ms=%.3f",
+                    1000.0 * silent_frames / self._sample_rate,
+                    self._audio_ms_for_bytes(dry_fill_bytes),
+                )
+            if dropped_bytes:
+                logger.info(
+                    "portaudio-tx: adaptive trim dropped_ms=%.3f fill_ms=%.3f",
+                    dropped_audio_ms,
+                    self._audio_ms_for_bytes(fill_bytes),
+                )
+            if summary is not None:
+                logger.info(
+                    "portaudio-tx: adaptive summary ratio_min=%.7f ratio_max=%.7f "
+                    "fill_min_ms=%.3f fill_max_ms=%.3f dry_events=%d trim_events=%d",
+                    *summary,
+                )
+        elif log_drops:
             logger.warning(
                 "portaudio-tx: dropped stale playback frame (buffer full, total=%d)",
                 total_dropped,
@@ -1740,9 +1783,18 @@ class _PortAudioTxStream:
                     f"output buffer is {len(dest)} bytes, expected {byte_count}"
                 )
             with self._lock:
-                consumed_bytes = self._playback_block_locked(dest, frames)
-                if consumed_bytes < byte_count:
-                    dest[consumed_bytes:] = b"\x00" * (byte_count - consumed_bytes)
+                if self._playout == "adaptive":
+                    fill_before = self._buffered_bytes
+                    consumed_bytes = self._playback_block_locked(dest, frames)
+                    # Interpolation fills the entire output even when the
+                    # read clock consumes fewer input frames than requested.
+                    if not self._primed:
+                        dest[:] = b"\x00" * byte_count
+                    self._record_adaptive_block_locked(frames, fill_before)
+                else:
+                    consumed_bytes = self._read_ring_partial_locked(dest)
+                    if consumed_bytes < byte_count:
+                        dest[consumed_bytes:] = b"\x00" * (byte_count - consumed_bytes)
             self._record_callback_complete(
                 consumed_bytes=consumed_bytes,
                 output_bytes=byte_count,
@@ -1779,19 +1831,12 @@ class _PortAudioTxStream:
             self._last_error = f"{type(exc).__name__}: {exc}"
 
     def _playback_block_locked(self, dest: memoryview, frames: int) -> int:
-        """Fill one playback block from the ring; caller holds ``self._lock``.
+        """Read one adaptive playback block; caller holds ``self._lock``.
 
-        Returns the input bytes consumed (0 for a silent block). An
-        immediate stream takes the legacy path: copy what is buffered,
-        zero-fill the remainder, count one underrun per starved block. On
-        an adaptive stream: while unprimed the callback outputs silence
-        until the fill target is buffered again, and a primed ring that
-        cannot supply the block goes dry ONCE: one underrun plus one
-        refill event, then back to unprimed — a stall no longer produces a
-        partial-block zero-fill underrun per callback (MOR-4013).
+        Returns the input bytes consumed. A primed ring that cannot supply
+        a block counts one underrun and enters refill. The callback fills
+        silence until the ring reaches the target again.
         """
-        if self._playout == "immediate":
-            return self._read_ring_partial_locked(dest)
         if not self._primed:
             if self._buffered_bytes < self._fill_target_bytes:
                 return 0
@@ -1813,6 +1858,7 @@ class _PortAudioTxStream:
             self._refill_events += 1
             self._underrun_events += 1
             self._underrun_audio_ms += self._audio_ms_for_bytes(shortfall_bytes)
+            self._adaptive_dry_fill_bytes = self._buffered_bytes
             self._reset_drift_locked()
             return 0
         if ratio == 1.0:
@@ -1849,27 +1895,22 @@ class _PortAudioTxStream:
     def _drift_ratio_for_block_locked(self, frames: int) -> float:
         """Read ratio for this block from the fill error; caller holds the lock.
 
-        Slow filtered proportional controller: inside the deadband the exact
-        copy path runs (ratio 1.0); outside it the ratio is slew-limited and
-        clamped to ±3% so a 1-2% producer/device clock mismatch is absorbed
-        without letting the ring pin at the cap or drain (MOR-4013).
+        The deadband applies to the filtered fill error. The target ratio
+        is unity in the deadband and varies continuously outside it.
         """
         dt = frames / self._sample_rate
-        error_frames = (
-            self._buffered_bytes // self._bytes_per_audio_frame
-        ) - self._fill_target_frames
+        fill_frames = self._buffered_bytes // self._bytes_per_audio_frame
+        error_ms = 1000.0 * (fill_frames - self._fill_target_frames) / self._sample_rate
         alpha = 1.0 - math.exp(-dt / _TX_DRIFT_FILTER_S)
-        self._drift_filtered_error += alpha * (
-            error_frames - self._drift_filtered_error
+        self._drift_filtered_error_ms += alpha * (
+            error_ms - self._drift_filtered_error_ms
         )
-        if abs(error_frames) <= self._drift_deadband_frames:
-            self._drift_ratio = 1.0
-            return 1.0
-        target_ratio = 1.0 + _TX_DRIFT_KP * self._drift_filtered_error
-        target_ratio = min(
-            1.0 + _TX_DRIFT_MAX_RATIO,
-            max(1.0 - _TX_DRIFT_MAX_RATIO, target_ratio),
+        correction = min(
+            _TX_DRIFT_MAX_RATIO,
+            _TX_DRIFT_KP_PER_MS
+            * max(0.0, abs(self._drift_filtered_error_ms) - _TX_DRIFT_DEADBAND_MS),
         )
+        target_ratio = 1.0 + math.copysign(correction, self._drift_filtered_error_ms)
         max_step = _TX_DRIFT_SLEW_PER_S * dt
         if target_ratio > self._drift_ratio + max_step:
             target_ratio = self._drift_ratio + max_step
@@ -1940,7 +1981,39 @@ class _PortAudioTxStream:
     def _reset_drift_locked(self) -> None:
         self._drift_ratio = 1.0
         self._drift_phase = 0.0
-        self._drift_filtered_error = 0.0
+        self._drift_filtered_error_ms = 0.0
+
+    def _reset_adaptive_window(self) -> None:
+        self._adaptive_played_frames = 0
+        self._adaptive_min_ratio = math.inf
+        self._adaptive_max_ratio = -math.inf
+        self._adaptive_min_fill_bytes = self._capacity_bytes
+        self._adaptive_max_fill_bytes = 0
+
+    def _record_adaptive_block_locked(self, frames: int, fill_before: int) -> None:
+        if self._primed:
+            self._adaptive_played_frames += frames
+            if self._adaptive_dry_fill_bytes is not None:
+                self._adaptive_dry_report = (
+                    self._adaptive_dry_frames,
+                    self._adaptive_dry_fill_bytes,
+                )
+                self._adaptive_dry_fill_bytes = None
+                self._adaptive_dry_frames = 0
+            self._adaptive_min_ratio = min(
+                self._adaptive_min_ratio, self._drift_ratio
+            )
+            self._adaptive_max_ratio = max(
+                self._adaptive_max_ratio, self._drift_ratio
+            )
+        elif self._adaptive_dry_fill_bytes is not None:
+            self._adaptive_dry_frames += frames
+        else:
+            return  # initial priming is not a stall
+        self._adaptive_min_fill_bytes = min(
+            self._adaptive_min_fill_bytes, self._buffered_bytes
+        )
+        self._adaptive_max_fill_bytes = max(self._adaptive_max_fill_bytes, fill_before)
 
     def _apply_trim_fade_locked(self) -> None:
         """Short fade-in over the ring head after a trim so the splice where
@@ -2017,6 +2090,11 @@ class _PortAudioTxStream:
     def _clear_buffer(self) -> None:
         with self._lock:
             self._discard_locked()
+            if self._playout == "adaptive":
+                self._adaptive_dry_fill_bytes = None
+                self._adaptive_dry_frames = 0
+                self._adaptive_dry_report = None
+                self._reset_adaptive_window()
 
     def _discard_locked(self) -> None:
         """Reset the playback ring to empty; caller must hold ``self._lock``."""
