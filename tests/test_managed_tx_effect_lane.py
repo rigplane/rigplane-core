@@ -738,6 +738,7 @@ async def test_last_write_actuates_once_and_returns_at_bound_during_isolation(
         await virtual_clock.elapse(0.24)
         assert not pending.done()
         await virtual_clock.elapse(0.02)
+        assert pending.done()
         settled = await pending
         assert settled.result is ActuationResult.UNCERTAIN
         assert settled.error == "attempt deadline expired"
@@ -753,11 +754,54 @@ async def test_last_write_actuates_once_and_returns_at_bound_during_isolation(
         ]
     finally:
         on_release.set()
-        for task in (on, first_off):
+        for task in (on, first_off, pending):
             task.cancel()
-        await asyncio.gather(on, first_off, return_exceptions=True)
+        await asyncio.gather(on, first_off, pending, return_exceptions=True)
         if lane._isolation is not None:
             await lane._isolation[1]
+
+
+@pytest.mark.asyncio
+async def test_settle_release_once_guard_expires_at_bound(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-6652: the one-shot release guard retires at its bound.
+
+    The predicate handed to the actuator is current right after dispatch
+    and stale once the 0.25 s bound has passed, so a late Icom LAN resend
+    of the kept packet never reaches the wire. Without the claim's own
+    ``is_current`` the guard stays true for ever and the row below fails.
+    Deadlines come from the virtual clock, never the real one.
+    """
+    actuator = FakeActuator()
+    started, release = asyncio.Event(), asyncio.Event()
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = blocking_action(
+        started, release
+    )
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    last = effect(ActuationOperation.FORCE_RECEIVE, epoch=5, attempt="last-guard")
+    pending = asyncio.create_task(
+        lane.settle_release_once(last, deadline_monotonic=virtual_clock() + 0.25)
+    )
+    try:
+        await virtual_clock.elapse_until(
+            lambda: len(actuator.calls) == 1, limit=1, description="the last write"
+        )
+        assert started.is_set()
+        guard = actuator.guards[-1]
+        assert callable(guard), "lane did not supply a live claim predicate"
+        assert guard()
+        await virtual_clock.elapse(0.26)
+        assert pending.done()
+        assert not guard(), "release guard stayed current past its bound"
+        settled = await pending
+        assert settled.result is ActuationResult.UNCERTAIN
+        assert settled.error == "attempt deadline expired"
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio

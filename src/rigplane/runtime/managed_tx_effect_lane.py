@@ -231,6 +231,7 @@ class ManagedTxEffectLane:
             effect.operation,
             deadline_monotonic,
             asyncio.get_running_loop().create_future(),
+            is_current=lambda: self._clock() < deadline_monotonic,
         )
         outcome = await self._actuate(claim)
         return ActuationSettled(
