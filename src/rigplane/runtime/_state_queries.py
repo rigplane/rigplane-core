@@ -321,12 +321,9 @@ def acquisition_query_resolver_for_profile(
         # never go out (its answer would be a slot's, or the selected
         # VFO's, data under the wrong name). MOR-4565: the same on a `none`
         # link, where selector 01 names a VFO the state has no leaf for.
-        if (
-            slot == "unselected"
-            and (
-                _absolute_vfo_frequency_readback(profile, transport)
-                or not _reads_unselected_vfo(profile, transport)
-            )
+        if slot == "unselected" and (
+            _absolute_vfo_frequency_readback(profile, transport)
+            or not _reads_unselected_vfo(profile, transport)
         ):
             return None
         if (

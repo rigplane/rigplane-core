@@ -3225,9 +3225,7 @@ def _parse_front_panel_vfo_change_by_transport(
     where = f"{filename}: [vfo].front_panel_vfo_change_by_transport"
     raw: Any = vfo.get("front_panel_vfo_change_by_transport", {})
     if not isinstance(raw, dict):
-        raise RigLoadError(
-            f"{where} must be a table keyed by transport (serial, lan)"
-        )
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
     _reject_unknown_keys(
         filename,
         "[vfo].front_panel_vfo_change_by_transport",
@@ -3241,10 +3239,7 @@ def _parse_front_panel_vfo_change_by_transport(
         if value is None:
             values[transport] = None
             continue
-        if (
-            not isinstance(value, str)
-            or value not in VALID_FRONT_PANEL_VFO_CHANGE
-        ):
+        if not isinstance(value, str) or value not in VALID_FRONT_PANEL_VFO_CHANGE:
             raise RigLoadError(
                 f"{key} must be one of {sorted(VALID_FRONT_PANEL_VFO_CHANGE)}, "
                 f"got {value!r}"

@@ -31,7 +31,9 @@ def absolute_g7250() -> RadioProfile:
         FieldPath.unselected("main", "freq_mode", "freq_hz")
     )
     slots = tuple(
-        replace(unselected, path=FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz"))
+        replace(
+            unselected, path=FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz")
+        )
         for slot in "AB"
     )
     base = acquisition.without_paths(

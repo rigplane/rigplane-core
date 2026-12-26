@@ -624,9 +624,7 @@ class FrontPanelVfoChangeByTransport:
     serial: FrontPanelVfoChange | None = None
     lan: FrontPanelVfoChange | None = None
 
-    def for_transport(
-        self, transport: RadioTransport
-    ) -> FrontPanelVfoChange | None:
+    def for_transport(self, transport: RadioTransport) -> FrontPanelVfoChange | None:
         """The declaration for *transport* (``None`` = no claim)."""
         if transport is RadioTransport.SERIAL:
             return self.serial
