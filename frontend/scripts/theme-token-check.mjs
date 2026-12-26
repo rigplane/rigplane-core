@@ -26,6 +26,9 @@
  *    declarations read from the component style blocks. Translucent tints
  *    are composited over the opaque surface. Rows dimmed with opacity for
  *    off-air stations are out of scope: dimming is deliberate de-emphasis.
+ *    The five cyan rules resolve per theme (light-dark() light branch in
+ *    light themes, dark branch elsewhere), and every non-light theme must
+ *    show #00d4ff on them, the pre-MOR-6393 dark colour.
  * 4. State-coloured words that read badly on light surfaces take a readable
  *    theme colour in light themes through light-dark() (StatusBar reason /
  *    bad-link / codec-fallback words on the light status bar, the Now
@@ -273,14 +276,37 @@ function ruleBody(style, pattern, what) {
   return m[1];
 }
 
-function colorVar(body, what) {
+function colorDecl(body, what) {
   if (body === null) return null;
-  const m = body.match(/(?:^|[;\s{])color:\s*(var\(--[\w-]+(?:\s*,[^)]*)?\))/);
+  const m = body.match(/(?:^|[;\s{])color:\s*([^;]+);/);
   if (!m) {
-    fail(`${rel(EIBI_PATH)}: no var() color in ${what}`);
+    fail(`${rel(EIBI_PATH)}: no color declaration in ${what}`);
     return null;
   }
-  return m[1];
+  return m[1].trim().replace(/\s*!important\s*$/, '').trim();
+}
+
+/** Split a station-list colour into light/dark branches (a plain colour covers both). */
+function stationBranches(decl) {
+  if (decl === null) return null; // missing declaration already reported
+  const args = lightDarkArgs(decl);
+  if (args) return { light: args[0], dark: args[1] };
+  return { light: decl, dark: decl };
+}
+
+/** Resolve a branch (hex literal or var()) to sRGB plus its hex text. */
+function stationBranchPaint(expr, tokens, base, where) {
+  const vm = expr.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*([\s\S]+?))?\)$/);
+  const value = vm ? (resolve(vm[1], tokens, base) ?? vm[2]?.trim() ?? null) : expr;
+  if (!value) {
+    fail(`${where}: no resolvable colour in: ${expr}`);
+    return null;
+  }
+  if (!/^#[0-9a-fA-F]{3,6}$/.test(value)) {
+    fail(`${where}: not a hex literal: ${value}`);
+    return null;
+  }
+  return { rgb: rgbOf(value), hex: value.toLowerCase() };
 }
 
 function rgbaOf(body, what) {
@@ -379,12 +405,13 @@ function checkStationListContrast() {
   const eibiStyle = styleOf(EIBI_PATH);
 
   // Colours and backgrounds the component actually declares: a component
-  // that switches to an unreadable variable must fail here.
-  const colFreqRef = varRef(colorVar(ruleBody(eibiStyle, /\.col-freq\s*\{([^}]*)\}/, 'frequency column'), 'frequency column'));
-  const sortableHoverRef = varRef(colorVar(ruleBody(eibiStyle, /\.eibi-table\s+th\.sortable:hover\s*\{([^}]*)\}/, 'sortable header hover'), 'sortable header hover'));
-  const pageBtnHoverRef = varRef(colorVar(ruleBody(eibiStyle, /\.page-btn:hover:not\(:disabled\)\s*\{([^}]*)\}/, 'page button hover'), 'page button hover'));
-  const fetchBtnRef = varRef(colorVar(ruleBody(eibiStyle, /\.eibi-fetch-btn\s*\{([^}]*)\}/, 'fetch button'), 'fetch button'));
-  const tuneBtnRef = varRef(colorVar(ruleBody(eibiStyle, /\.tune-btn\s*\{([^}]*)\}/, 'tune button'), 'tune button'));
+  // that switches to an unreadable variable must fail here. The five cyan
+  // rules are light-dark(): light branch in light themes, #00d4ff elsewhere.
+  const colFreqBranches = stationBranches(colorDecl(ruleBody(eibiStyle, /\.col-freq\s*\{([^}]*)\}/, 'frequency column'), 'frequency column'));
+  const sortableHoverBranches = stationBranches(colorDecl(ruleBody(eibiStyle, /\.eibi-table\s+th\.sortable:hover\s*\{([^}]*)\}/, 'sortable header hover'), 'sortable header hover'));
+  const pageBtnHoverBranches = stationBranches(colorDecl(ruleBody(eibiStyle, /\.page-btn:hover:not\(:disabled\)\s*\{([^}]*)\}/, 'page button hover'), 'page button hover'));
+  const fetchBtnBranches = stationBranches(colorDecl(ruleBody(eibiStyle, /\.eibi-fetch-btn\s*\{([^}]*)\}/, 'fetch button'), 'fetch button'));
+  const tuneBtnBranches = stationBranches(colorDecl(ruleBody(eibiStyle, /\.tune-btn\s*\{([^}]*)\}/, 'tune button'), 'tune button'));
 
   const modalRef = varRef(bgVar(ruleBody(eibiStyle, /\.eibi-modal\s*\{([^}]*)\}/, 'modal surface'), 'modal surface'));
   const theadRef = varRef(bgVar(ruleBody(eibiStyle, /\.eibi-table\s+thead\s*\{([^}]*)\}/, 'table header'), 'table header'));
@@ -393,9 +420,10 @@ function checkStationListContrast() {
   const fetchBtnBg = rgbaOf(ruleBody(eibiStyle, /\.eibi-fetch-btn\s*\{([^}]*)\}/, 'fetch button'), 'fetch button');
   const tuneBtnBg = rgbaOf(ruleBody(eibiStyle, /\.tune-btn\s*\{([^}]*)\}/, 'tune button'), 'tune button');
 
-  const refs = [colFreqRef, sortableHoverRef, pageBtnHoverRef, fetchBtnRef, tuneBtnRef, modalRef, theadRef];
+  const decls = [colFreqBranches, sortableHoverBranches, pageBtnHoverBranches, fetchBtnBranches, tuneBtnBranches];
+  const refs = [modalRef, theadRef];
   const tints = [expandedBg, detailRowBg, fetchBtnBg, tuneBtnBg];
-  if (refs.some((r) => r === null) || tints.some((t) => t === null)) return; // missing declaration already reported
+  if (decls.some((d) => d === null) || refs.some((r) => r === null) || tints.some((t) => t === null)) return; // missing declaration already reported
 
   const base = parseTokens(readFileSync(join(THEME_DIR, 'tokens.css'), 'utf-8'));
   const skins = [
@@ -412,6 +440,8 @@ function checkStationListContrast() {
     fail(`only ${skins.length} themes discovered, expected more than 15 (guards against a silently empty matrix)`);
   }
 
+  const lightIds = new Set(lightThemeIds());
+
   for (const { id, tokens } of skins) {
     const paint = (ref) => {
       const v = resolve(ref.name, tokens, base) ?? ref.fallback;
@@ -425,11 +455,27 @@ function checkStationListContrast() {
       }
       return rgbOf(v);
     };
-    const colFreqFg = paint(colFreqRef);
-    const sortableHoverFg = paint(sortableHoverRef);
-    const pageBtnHoverFg = paint(pageBtnHoverRef);
-    const fetchFg = paint(fetchBtnRef);
-    const tuneFg = paint(tuneBtnRef);
+    // Each theme shows its own branch: the light one in light themes,
+    // the dark one everywhere else. Non-light themes must keep #00d4ff.
+    const isLight = lightIds.has(id);
+    const fgOf = (branch, label) => {
+      const painted = stationBranchPaint(
+        isLight ? branch.light : branch.dark,
+        tokens,
+        base,
+        `${id}: ${label}`,
+      );
+      if (painted === null) return null; // unresolvable colour already reported
+      if (!isLight && painted.hex !== '#00d4ff') {
+        fail(`${id}: ${label} shows ${painted.hex}, expected #00d4ff in dark themes`);
+      }
+      return painted.rgb;
+    };
+    const colFreqFg = fgOf(colFreqBranches, 'frequency column');
+    const sortableHoverFg = fgOf(sortableHoverBranches, 'sortable header hover');
+    const pageBtnHoverFg = fgOf(pageBtnHoverBranches, 'page button hover');
+    const fetchFg = fgOf(fetchBtnBranches, 'fetch button');
+    const tuneFg = fgOf(tuneBtnBranches, 'tune button');
     const modalRgb = paint(modalRef);
     const theadRgb = paint(theadRef);
     const fgs = [colFreqFg, sortableHoverFg, pageBtnHoverFg, fetchFg, tuneFg, modalRgb, theadRgb];
