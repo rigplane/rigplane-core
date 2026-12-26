@@ -146,6 +146,9 @@ async def test_silence_consumes_lines_without_answering_or_applying() -> None:
         await endpoint.stop()
 
 
+@pytest.mark.realtime(
+    reason="real TCP sockets: a refused connect, then the same port listening again"
+)
 async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -> None:
     fake = _fake()
     endpoint = TcpEndpoint(fake)

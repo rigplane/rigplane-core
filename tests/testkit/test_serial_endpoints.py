@@ -147,6 +147,9 @@ async def test_production_open_and_link_identity_through_socket_url() -> None:
         await endpoint.stop()
 
 
+@pytest.mark.realtime(
+    reason="real TCP sockets: a refused connect, then the same port listening again"
+)
 async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -> None:
     fake = CivSerialFake()
     endpoint = TcpEndpoint(fake)

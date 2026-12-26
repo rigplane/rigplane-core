@@ -269,6 +269,9 @@ async def test_auto_info_burst_pushes_an_unsolicited_line(
 
 
 @pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real TCP sockets: a refused connect, then the same port listening again"
+)
 async def test_vanish_refuses_new_opens_and_reappear_listens_on_same_port(
     fake: FakeCatRadio,
 ) -> None:
