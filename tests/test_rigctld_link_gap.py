@@ -407,6 +407,7 @@ async def test_held_mode_set_yields_to_a_change_made_meanwhile(
     writes: int,
 ) -> None:
     caplog.set_level("INFO", logger=handler.__name__)
+    radio.radio_state.main.filter = 1  # A connected radio's mirror has it.
     async with _serve(radio) as server, _client(server) as (reader, writer):
         radio.connected = False
         writer.write(b"M CW 500\n")
