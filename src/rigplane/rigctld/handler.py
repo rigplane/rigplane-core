@@ -19,7 +19,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..commands import build_civ_frame
@@ -151,6 +151,8 @@ _LINK_READ_FAILED: ContextVar[bool] = ContextVar(
 )
 _LINK_GAP_HELD_WRITE: ContextVar[bool] = ContextVar("rigctld_held_write", default=False)
 LINK_GAP_BUDGET_S = 10.0
+# A held set, and the read that shows whether its target moved meanwhile.
+_HELD_SET_READBACK = {"set_freq": "get_freq", "set_mode": "get_mode"}
 _LINK_GAP_RECHECK_S = 0.05
 # A read that fails after this much radio silence opens a gap before the link
 # is declared stale or down.
@@ -1485,6 +1487,43 @@ class RigctldHandler:
                 gap.holding_since = None
         return self._link_gap
 
+    def _value_before_held_set(self, cmd: RigctldCommand) -> list[str] | None:
+        """What a held set would overwrite, as last mirrored from the radio."""
+        state = getattr(self._radio, "radio_state", None)
+        if cmd.long_cmd not in _HELD_SET_READBACK or not isinstance(state, RadioState):
+            return None
+        try:
+            receiver = self._receiver_index_for(self._resolve_target_vfo(cmd.vfo_arg))
+        except ValueError:
+            return None
+        mirror = state.sub if receiver == 1 else state.main
+        if mirror.freq <= 0:
+            return None
+        if cmd.long_cmd == "set_freq":
+            return [str(mirror.freq)]
+        name = self._profile_mode_name(mirror.mode)
+        return [
+            self._mode_response_name(name, mirror.data_mode, receiver),
+            str(_filter_to_passband(mirror.filter)),
+        ]
+
+    async def _value_after_gap(
+        self, cmd: RigctldCommand, after: float
+    ) -> list[str] | None:
+        """The same value, observed since *after*; ``None`` until it is."""
+        name = _HELD_SET_READBACK[cmd.long_cmd]
+        token = _LINK_GAP_READ_AFTER.set(after)
+        try:
+            async with asyncio.timeout(self._config.command_timeout):
+                response = await self._DISPATCH[name](
+                    self, replace(cmd, long_cmd=name, args=(), is_set=False)
+                )
+        except Exception:
+            return None
+        finally:
+            _LINK_GAP_READ_AFTER.reset(token)
+        return response.values if response.ok else None
+
     async def execute_with_link_gap(
         self,
         cmd: RigctldCommand,
@@ -1550,6 +1589,7 @@ class RigctldHandler:
         if not gap.recovered and gap.holding_since is None:
             gap.holding_since = time.monotonic()
             logger.info("rigctld link gap: holding CAT commands")
+        before = self._value_before_held_set(cmd)
         token = _LINK_GAP_READ_AFTER.set(None if cmd.is_set else gap.after)
         write_token = _LINK_GAP_HELD_WRITE.set(cmd.is_set)
         deadline = asyncio.timeout(max(0, gap.deadline - time.monotonic()))
@@ -1569,19 +1609,33 @@ class RigctldHandler:
                     ):
                         break
                     if gap.recovered and current is None:
-                        try:
-                            result = await attempt()
-                        except TimeoutError:
-                            result = _err(HamlibError.ETIMEOUT)
-                        if abort.done() or time.monotonic() >= gap.deadline:
-                            break
-                        if cmd.is_set or result.ok:
-                            return result
-                        if result.error not in (
-                            HamlibError.EIO,
-                            HamlibError.ETIMEOUT,
-                            HamlibError.ENAVAIL,
-                        ):
+                        there = (
+                            None
+                            if before is None
+                            else await self._value_after_gap(cmd, gap.after)
+                        )
+                        if before is None or there == before:
+                            try:
+                                result = await attempt()
+                            except TimeoutError:
+                                result = _err(HamlibError.ETIMEOUT)
+                            if abort.done() or time.monotonic() >= gap.deadline:
+                                break
+                            if cmd.is_set or result.ok:
+                                return result
+                            if result.error not in (
+                                HamlibError.EIO,
+                                HamlibError.ETIMEOUT,
+                                HamlibError.ENAVAIL,
+                            ):
+                                break
+                        elif there is not None:
+                            # The operator's change wins over the older CAT value.
+                            logger.info(
+                                "rigctld link gap: dropped %s, changed meanwhile",
+                                cmd.long_cmd,
+                            )
+                            response = _err(HamlibError.ERJCTED)
                             break
                     await asyncio.sleep(_LINK_GAP_RECHECK_S)
         except TimeoutError:

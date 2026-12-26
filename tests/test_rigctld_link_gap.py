@@ -50,6 +50,8 @@ class _Radio:
         self.pending_failure: str | None = None
         self.drop_set_reply = False
         self.frequencies: list[int] = []
+        self.mode = "USB"
+        self.modes: list[object] = []
         self.ptt: list[bool] = []
 
     def restore_link(self) -> None:
@@ -85,6 +87,15 @@ class _Radio:
         if self.drop_set_reply:
             self.connected = False
             raise ConnectionResetError
+
+    async def get_mode(self, receiver: int = 0) -> tuple[str, int]:
+        return self.mode, self.radio_state.main.filter or 1
+
+    async def get_data_mode(self) -> bool:
+        return False
+
+    async def set_mode(self, mode: object, *args: object, **kwargs: object) -> None:
+        self.modes.append(mode)
 
     async def set_ptt(self, on: bool) -> None:
         self.ptt.append(on)
@@ -261,6 +272,7 @@ async def test_held_set_runs_once_only_for_a_live_client(
             await _holding(caplog)
             assert radio.frequencies == []
             if not disconnect:
+                radio.freq = _OLD_FREQ  # Nothing moved it during the gap.
                 radio.restore_link()
                 radio.observe(_PTT, False)
                 assert await _reply(reader) == _OK
@@ -357,3 +369,49 @@ async def test_locally_missing_value_in_early_silence_opens_no_gap(
         writer.write(b"t\n")
         assert await _reply(reader) == _ERROR
     assert "link gap" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("moved_to", "reply", "written"),
+    [(_OLD_FREQ, _OK, [14_076_000]), (_NEW_FREQ, b"RPRT -9\n", [])],
+    ids=["untouched", "operator-moved-the-dial"],
+)
+async def test_held_frequency_set_yields_to_a_change_made_meanwhile(
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+    moved_to: int,
+    reply: bytes,
+    written: list[int],
+) -> None:
+    caplog.set_level("INFO", logger=handler.__name__)
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        radio.connected = False
+        writer.write(b"F 14076000\n")
+        await _holding(caplog)
+        radio.freq = moved_to  # What the radio answers once it is back.
+        radio.restore_link()
+        assert await _reply(reader) == reply
+    assert radio.frequencies == written
+
+
+@pytest.mark.parametrize(
+    ("moved_to", "reply", "writes"),
+    [("USB", _OK, 1), ("LSB", b"RPRT -9\n", 0)],
+    ids=["untouched", "operator-changed-the-mode"],
+)
+async def test_held_mode_set_yields_to_a_change_made_meanwhile(
+    radio: _Radio,
+    caplog: pytest.LogCaptureFixture,
+    moved_to: str,
+    reply: bytes,
+    writes: int,
+) -> None:
+    caplog.set_level("INFO", logger=handler.__name__)
+    async with _serve(radio) as server, _client(server) as (reader, writer):
+        radio.connected = False
+        writer.write(b"M CW 500\n")
+        await _holding(caplog)
+        radio.mode = moved_to  # What the radio answers once it is back.
+        radio.restore_link()
+        assert await _reply(reader) == reply
+    assert len(radio.modes) == writes
