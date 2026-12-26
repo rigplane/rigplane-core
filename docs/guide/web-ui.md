@@ -708,14 +708,17 @@ and lazy-loaded through `skins/registry.ts`:
    - `lcd-scope` -> LCD Scope skin (IC-7300-style scope-dominant)
    - `standard` -> desktop-v2 skin
    - `sdr-test` -> SDR Screen test skin (development only, hidden in shipped builds)
-   - `peer-split`, `unified-instrument`, `panadapter-first` -> hidden in the shipped build (see below); a saved value opens the declared manifest fallback (`lcd-cockpit`) on any radio
+   - `peer-split`, `panadapter-first` -> hidden in the shipped build (see below); a saved value opens the declared manifest fallback (`lcd-cockpit`) on any radio
    - `dual-sdr-face` -> dual-receiver SDR instrument face (development only, hidden in shipped builds: the face is display-only — its controls are disabled and it sends no command)
    - `auto` -> desktop-v2 unconditionally; scope availability does not affect this resolution.
 
 `normalizeLayoutMode()` (`frontend/src/presentation/layout-mode.ts`, re-exported from `lib/stores/layout.svelte.ts` for existing
 callers) normalizes legacy persisted values so old localStorage entries
-keep resolving: `amber-lcd`/`lcd` -> `lcd-cockpit`, `spectrum`/`desktop-v2`
--> `standard`.
+keep resolving. The aliases `amber-lcd`, `lcd` and the retired `unified-instrument`
+resolve to `lcd-cockpit`. The aliases `spectrum` and `desktop-v2` resolve to
+`standard`. A workspace saved with `unified-instrument` opens LCD Cockpit and
+shows it in both layout selectors. Local extensions can still call
+`setLayout('unified-instrument')` to select LCD Cockpit.
 
 The status bar layout control (`StatusBar.svelte`) is a `<select>` dropdown.
 The persistent ID vocabulary is `CANONICAL_LAYOUT_MODES` in
@@ -724,14 +727,14 @@ IDs (`standard` maps to `desktop-v2`). The QA-only `dual-receiver-cockpit`
 query override is not a persistable workspace choice.
 
 The shipped build does not offer the hidden layouts (`sdr-test`,
-`dual-sdr-face`, `peer-split`, `unified-instrument`, `panadapter-first`) in that
+`dual-sdr-face`, `peer-split`, `panadapter-first`) in that
 dropdown, in the workspace settings panel, or in the local-extension API:
 `getLayoutOptions()` (`frontend/src/lib/local-extensions/host-ui.ts`)
 filters them with one shared gate, and the e2e specs re-offer them with the
 `rigplane:show-hidden-layouts` localStorage opt-in. The extension API's
 `setLayout()` returns `false` for them. In the shipped build `getLayoutMode()`
-reads a saved `sdr-test` or `dual-sdr-face` as `auto`, and a saved `peer-split`,
-`unified-instrument` or `panadapter-first` as `lcd-cockpit`, their declared
+reads a saved `sdr-test` or `dual-sdr-face` as `auto`, and a saved `peer-split`
+or `panadapter-first` as `lcd-cockpit`, their declared
 manifest fallback. The stored workspace value is kept in both cases.
 
 ### Workspace settings, import and export

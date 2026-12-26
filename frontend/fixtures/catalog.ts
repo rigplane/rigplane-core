@@ -466,16 +466,16 @@ export interface Fixture {
    * `toReferenceFixture()` below derives every `--reference` id from its
    * cockpit sibling; `peer-split` fixtures have no such derivation.
    */
-  layout?: 'cockpit' | 'reference' | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+  layout?: 'cockpit' | 'reference' | 'peer-split' | 'panadapter-first';
   /**
    * Fixed-native LCD proof metadata. The harness mounts the real skin route;
    * this only gives the visual-spec lane one declared expectation to compare
    * to the mounted DOM/resource seam rather than duplicating it per capture.
    */
   lcd?: Readonly<{
-    variant: 'unified-instrument' | 'panadapter-first';
-    canvas: Readonly<{ w: 1280; h: 540 | 594 }>;
-    source: 'audio-fft' | 'hardware';
+    variant: 'panadapter-first';
+    canvas: Readonly<{ w: 1280; h: 594 }>;
+    source: 'hardware';
   }>;
   /**
    * MOR-1355. `true` ⇒ `fixtures/main.ts` mounts this fixture with a REAL
@@ -1043,25 +1043,12 @@ const PEER_SPLIT_FIXTURES: readonly Fixture[] = [
 ];
 
 /**
- * MOR-2325 B/D are fixture-only acceptance cells for the two selectable LCD
- * directions. Both reuse the real dual MAIN/SUB shape and mutually coherent
- * provider/capability generation 1. Their display-frame evidence is supplied
+ * The Panadapter fixture uses the dual MAIN/SUB shape and coherent
+ * provider/capability generation 1. Its display-frame evidence is supplied
  * by the runtime fixture seam as an honest null envelope: visible glass may
- * show a ghost/missing trace, never invented RF or AF samples.
+ * show a ghost/missing trace when RF samples are unavailable.
  */
 const LCD_DIRECTION_FIXTURES: readonly Fixture[] = [
-  {
-    id: 'lcd-unified-instrument',
-    what: 'LCD unified-instrument: 2/main_sub MAIN active, native 1280×540 group, audio-FFT '
-      + 'selection with no received envelope (truthful ghost), and fresh software TOT 180s.',
-    state: () => ({ ...(withMeters(mainSubState('MAIN')) as object), providerGeneration: 1 }) as ServerState,
-    caps: mainSubCaps,
-    tx: tx({ configuredSeconds: 180, remainingMs: null }),
-    layout: 'unified-instrument',
-    lcd: {
-      variant: 'unified-instrument', canvas: { w: 1280, h: 540 }, source: 'audio-fft',
-    },
-  },
   {
     id: 'lcd-panadapter-first',
     what: 'LCD panadapter-first: 2/main_sub MAIN active, native 1280×594 group, hardware '
@@ -1160,7 +1147,6 @@ const HARNESS_REACH_FACES: readonly HarnessReachFace[] = [
     caps: mainSubCaps, reuseAllUnread: 'connection-loss-state-null--reference',
   },
   { face: 'peer-split', page: 'index.html', layout: 'peer-split', caps: abSharedCaps },
-  { face: 'unified-instrument', page: 'index.html', layout: 'unified-instrument', caps: mainSubCaps },
   { face: 'panadapter-first', page: 'index.html', layout: 'panadapter-first', caps: mainSubCaps },
   { face: 'mobile', page: 'mobile-witness.html', caps: mainSubCaps },
   { face: 'lcd-cockpit', page: 'skin-witness.html', skin: 'lcd-cockpit', caps: mainSubCaps },

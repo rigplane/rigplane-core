@@ -6,12 +6,11 @@ import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import { topologyFixtures, withAudioOnlyScope } from '../../../semantic/fixtures/topologies';
 import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 import PeerSplitDisplay from '../PeerSplitDisplay.svelte';
-import DominantUnifiedDisplay from '../DominantUnifiedDisplay.svelte';
 import CenterstageDisplay from '../CenterstageDisplay.svelte';
 import PanadapterDisplay from '../PanadapterDisplay.svelte';
 
-const variants = [PeerSplitDisplay, DominantUnifiedDisplay, CenterstageDisplay, PanadapterDisplay];
-const names = ['Peer Split', 'Unified', 'Centerstage', 'Panadapter'];
+const variants = [PeerSplitDisplay, CenterstageDisplay, PanadapterDisplay];
+const names = ['Peer Split', 'Centerstage', 'Panadapter'];
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
   if (component) unmount(component);
@@ -94,7 +93,6 @@ describe('memory tag in every segmentline face (MOR-5759)', () => {
   const TAG = memoryTagFixture(CAPE_CORAL);
   const MAIN_BOX = [
     '[data-testid="lcd-peer-column"][data-receiver="MAIN"]',
-    '[data-testid="lcd-dominant-main"]',
     '[data-testid="centerstage-hero"]',
     '[data-testid="panadapter-frequency-column"][data-receiver="MAIN"]',
   ];
@@ -110,8 +108,8 @@ describe('memory tag in every segmentline face (MOR-5759)', () => {
   const tagIn = (root: HTMLElement) => [...root.querySelectorAll('[data-memory-tag]')];
 
   // Centerstage's hero is the ACTIVE receiver, so MAIN's tag shows there only
-  // while MAIN is active; the three production faces label MAIN's own column.
-  const cases = names.flatMap((name, index) => (index === 2 ? ['MAIN'] : ['MAIN', 'SUB'])
+  // while MAIN is active. Peer Split and Panadapter label MAIN's own column.
+  const cases = names.flatMap((name, index) => (name === 'Centerstage' ? ['MAIN'] : ['MAIN', 'SUB'])
     .map((active) => [name, index, active] as [string, number, 'MAIN' | 'SUB']));
 
   it.each(cases)('%s: exactly one MAIN tag while %s is active, drawn by the shared unit', (_name, index, active) => {
@@ -125,7 +123,7 @@ describe('memory tag in every segmentline face (MOR-5759)', () => {
     expect(tags[0].getAttribute('data-memory-tag-form')).toBe('full');
     expect(tags[0].getAttribute('title')).toBe('MEM 25 · Cape Coral');
     expect(tags[0].closest(MAIN_BOX[index])).not.toBeNull();
-    expect(tags[0].closest('[data-testid="lcd-dominant-sub"], [data-testid="centerstage-secondary"]')).toBeNull();
+    expect(tags[0].closest('[data-receiver="SUB"], [data-testid="centerstage-secondary"]')).toBeNull();
   });
 
   it.each(names.map((name, index) => [name, index] as [string, number]))('%s: no tag in VFO mode', (_name, index) => {

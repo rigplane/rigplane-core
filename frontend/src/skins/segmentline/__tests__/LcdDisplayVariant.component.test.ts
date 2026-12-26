@@ -6,7 +6,7 @@ import LcdDisplayVariant, {
   type LcdDisplayVariantId,
 } from '../LcdDisplayVariant.svelte';
 
-const IDS = ['peer', 'dominant', 'centerstage', 'panadapter'] as const;
+const IDS = ['peer', 'centerstage', 'panadapter'] as const;
 
 const snippets = Object.fromEntries(IDS.map((id) => [
   id,
@@ -31,7 +31,6 @@ function render(variant: LcdDisplayVariantId | 'invalid'): HTMLElement {
     props: {
       variant: variant as LcdDisplayVariantId,
       peer: snippets.peer,
-      dominant: snippets.dominant,
       centerstage: snippets.centerstage,
       panadapter: snippets.panadapter,
     },

@@ -226,13 +226,13 @@ describe('installed host API v3 with production UI handlers', () => {
     await start(2);
     expect(host().getHostSnapshot().layout).toBe('standard');
     // MOR-6565/MOR-6575: the shipped catalogue hides the development layouts
-    // (sdr-test and the display-only dual-sdr-face) and the three
+    // (sdr-test and the display-only dual-sdr-face) and the
     // display-only segmentline layouts with the same gate. MOR-6667: the
     // list shows one Standard entry — 'auto' is accepted and stored but
     // displayed as Standard, never listed.
     const expected = new Set([...CANONICAL_LAYOUT_MODES]
       .filter(mode => mode !== 'auto' && (development || (mode !== 'sdr-test' && mode !== 'dual-sdr-face'
-        && mode !== 'peer-split' && mode !== 'unified-instrument' && mode !== 'panadapter-first'))));
+        && mode !== 'peer-split' && mode !== 'panadapter-first'))));
     expect(new Set(host().getLayouts().map(option => option.value))).toEqual(expected);
     for (const layout of expected) {
       expect(host().setLayout(layout)).toBe(true);
@@ -264,6 +264,34 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(standardOption?.title).toBe(standardHint);
   }, 30000);
 
+  it.each([true, false])('opens LCD Cockpit for a retired layout with DEV=%s', async development => {
+    vi.stubEnv('DEV', development);
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+      ...DEFAULT_WORKSPACE,
+      layout: 'unified-instrument',
+    }));
+    await start(2);
+
+    const expectCockpit = () => {
+      flushSync();
+      expect(document.querySelector('.amber-lcd')).not.toBeNull();
+      expect(document.querySelector<HTMLSelectElement>('select.skin-select')?.value).toBe('lcd-cockpit');
+      expect(host().getHostSnapshot().layout).toBe('lcd-cockpit');
+    };
+    await vi.waitFor(expectCockpit);
+
+    expect(host().setLayout('standard')).toBe(true);
+    await vi.waitFor(() => {
+      flushSync();
+      expect(document.querySelector('.radio-layout')).not.toBeNull();
+    });
+
+    expect(host().getLayouts().map(option => option.value)).not.toContain('unified-instrument');
+    expect(host().setLayout('unified-instrument')).toBe(true);
+    await vi.waitFor(expectCockpit);
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)!).layout).toBe('lcd-cockpit');
+  }, 30000);
+
   it('republishes the saved layout as LCD Cockpit when one-receiver capabilities arrive', async () => {
     vi.stubEnv('DEV', true);
     localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({ ...DEFAULT_WORKSPACE, layout: 'peer-split' }));
@@ -285,10 +313,9 @@ describe('installed host API v3 with production UI handlers', () => {
       expect(offered).toContain('standard');
       expect(offered).toEqual(expect.arrayContaining(['lcd-cockpit', 'lcd-scope']));
       if (receivers === 2) {
-        expect(offered).toEqual(expect.arrayContaining(['peer-split', 'unified-instrument', 'panadapter-first']));
+        expect(offered).toEqual(expect.arrayContaining(['peer-split', 'panadapter-first']));
       } else {
         expect(offered).not.toContain('peer-split');
-        expect(offered).not.toContain('unified-instrument');
         expect(offered).not.toContain('panadapter-first');
       }
     });
@@ -475,13 +502,13 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(getLayoutOptions(false).map(x => x.value)).not.toContain('dual-sdr-face');
   });
 
-  // MOR-6575: the three display-only segmentline layouts are hidden behind
+  // MOR-6575: the display-only segmentline layouts are hidden behind
   // the same development filter — the shipped extension API neither lists
   // them nor accepts them, while lcd-cockpit stays offered.
   it('refuses the display-only segmentline layouts through the shipped extension API', async () => {
     vi.stubEnv('DEV', false);
     await start(2);
-    for (const layout of ['peer-split', 'unified-instrument', 'panadapter-first'] as const) {
+    for (const layout of ['peer-split', 'panadapter-first'] as const) {
       expect(host().getLayouts().map(x => x.value)).not.toContain(layout);
       expect(host().setLayout(layout)).toBe(false);
     }

@@ -18,6 +18,7 @@ import type { SkinId } from '../../../skins/registry';
 import {
   DEFAULT_WORKSPACE, WORKSPACE_LAYOUT_IDS, WORKSPACE_SKIN_DESIGN_LANGUAGES, WORKSPACE_THEME_IDS,
 } from '../../../presentation/workspace/contract';
+import { WORKSPACE_STORAGE_KEY } from '../../../presentation/workspace/repository';
 import { getLayoutOptions } from '$lib/local-extensions/host-ui';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import type { Capabilities } from '$lib/types/capabilities';
@@ -93,7 +94,7 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
     expect(getWorkspace().layout).toBe('dual-sdr-face');
     unmount(component);
   });
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'MOR-6575: a saved display-only segmentline layout %s shows its fallback and stays stored',
     (layout) => {
       vi.stubEnv('DEV', false);
@@ -105,6 +106,23 @@ describe('WorkspaceSettingsPanel (MOR-1080)', () => {
       unmount(component);
     },
   );
+  it('selects LCD Cockpit for a saved retired layout without a workspace notice', () => {
+    storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+      ...DEFAULT_WORKSPACE,
+      layout: 'unified-instrument',
+      theme: 'nord',
+    }));
+    initWorkspaceStore(storage);
+
+    const { target, component } = setup();
+    const sel = target.querySelector<HTMLSelectElement>('[data-testid="workspace-layout-select"]')!;
+    expect(sel.value).toBe('lcd-cockpit');
+    expect(Array.from(sel.options, option => option.value)).not.toContain('unified-instrument');
+    expect(getWorkspace().theme).toBe('nord');
+    expect(target.querySelector('[data-testid="workspace-notice"]')).toBeNull();
+    unmount(component);
+  });
+
   it('enumerates exactly the registered layout ids minus auto, in order', () => {
     const { target, component } = setup();
     const sel = target.querySelector('[data-testid="workspace-layout-select"]') as HTMLSelectElement;

@@ -137,11 +137,7 @@ const WIDTH_FOR: Record<SkinId, number> = {
   'lcd-scope': 900,
   'sdr-test': 1400,
   'mobile': 390,
-  // MOR-2155: this file's TX-authority sweeps never request `peer-split`
-  // directly, so this entry is here only to satisfy `Record<SkinId, number>`
-  // exhaustiveness. 1600 is unused by every other entry in this table.
   'peer-split': 1600,
-  'unified-instrument': 1280,
   'panadapter-first': 1281,
   // Production entrypoint is readonly and receives no command callback.
   'dual-sdr-face': 1700,
@@ -350,8 +346,8 @@ describe('MOR-1086 — TX authority identity across a presentation switch', () =
     // which is why nothing re-captured above.
     expect(document.querySelector('.tx-controller-probe')).toBe(probeBefore);
 
-    // ── Leg 2: two committed hops, each a real destroy/recreate ──
-    for (const id of ['lcd-cockpit', 'unified-instrument', 'panadapter-first', 'desktop-v2'] as const) {
+    // ── Leg 2: committed hops, each a real destroy/recreate ──
+    for (const id of ['lcd-cockpit', 'peer-split', 'panadapter-first', 'desktop-v2'] as const) {
       resetCapturedController();
       await switchTo(id);
       expect(probeCount()).toBe(1);

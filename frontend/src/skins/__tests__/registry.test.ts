@@ -36,7 +36,6 @@ const entrypoints = vi.hoisted(() => {
     'lcd-scope': { name: 'lcd-scope' },
     'mobile': { name: 'mobile' },
     'peer-split': { name: 'peer-split' },
-    'unified-instrument': { name: 'unified-instrument' },
     'panadapter-first': { name: 'panadapter-first' },
     'sdr-test': { name: 'sdr-test' },
     'dual-receiver-cockpit': { name: 'dual-receiver-cockpit' },
@@ -53,7 +52,6 @@ const lazyImports = vi.hoisted(() => {
     'lcd-scope': vi.fn(() => ({ default: entrypoints['lcd-scope'] })),
     'mobile': vi.fn(() => ({ default: entrypoints['mobile'] })),
     'peer-split': vi.fn(() => ({ default: entrypoints['peer-split'] })),
-    'unified-instrument': vi.fn(() => ({ default: entrypoints['unified-instrument'] })),
     'panadapter-first': vi.fn(() => ({ default: entrypoints['panadapter-first'] })),
     'sdr-test': vi.fn(() => ({ default: entrypoints['sdr-test'] })),
     'dual-receiver-cockpit': vi.fn(() => ({ default: entrypoints['dual-receiver-cockpit'] })),
@@ -68,7 +66,6 @@ vi.mock('../lcd-cockpit/LcdCockpitSkin.svelte', () => lazyImports['lcd-cockpit']
 vi.mock('../lcd-scope/LcdScopeSkin.svelte', () => lazyImports['lcd-scope']());
 vi.mock('../mobile/MobileSkin.svelte', () => lazyImports['mobile']());
 vi.mock('../lcd-peer-split/LcdPeerSplitSkin.svelte', () => lazyImports['peer-split']());
-vi.mock('../lcd-unified-instrument/LcdUnifiedInstrumentSkin.svelte', () => lazyImports['unified-instrument']());
 vi.mock('../lcd-panadapter-first/LcdPanadapterFirstSkin.svelte', () => lazyImports['panadapter-first']());
 vi.mock('../sdr-test/SdrTestSkin.svelte', () => lazyImports['sdr-test']());
 vi.mock('../dual-receiver-cockpit/DualReceiverCockpit.svelte', () => lazyImports['dual-receiver-cockpit']());
@@ -144,14 +141,14 @@ describe('skin registry', () => {
     // MOR-2152: peer-split becomes a forced, selectable preference — the
     // resolveSkinId branch this ticket adds.
     ['peer-split', 'peer-split'],
-    ['unified-instrument', 'unified-instrument'],
+    ['unified-instrument', 'lcd-cockpit'],
     ['panadapter-first', 'panadapter-first'],
     ['dual-sdr-face', 'dual-sdr-face'],
   ] as const)('resolves forced %s preference to %s', (layoutPreference, skinId) => {
     expect(resolve({ layoutPreference, hasAnyScope: false, capabilities: MAIN_SUB })).toBe(skinId);
   });
 
-  // T198: the same table minus the three `segmentline` preferences, whose
+  // T198: the same table minus the two gated `segmentline` preferences, whose
   // manifests exclude a single-receiver radio. Every preference here resolves
   // with no live capabilities at all, because the manifest registered under
   // its id (or, for `dual-sdr-face`, the absence of one) excludes nothing.
@@ -162,6 +159,7 @@ describe('skin registry', () => {
     ['lcd-scope', 'lcd-scope'],
     ['sdr-test', 'sdr-test'],
     ['dual-sdr-face', 'dual-sdr-face'],
+    ['unified-instrument', 'lcd-cockpit'],
   ] as const)('resolves forced %s preference to %s before capabilities arrive', (layoutPreference, skinId) => {
     expect(resolve({ layoutPreference, capabilities: null })).toBe(skinId);
   });
@@ -198,7 +196,6 @@ describe('skin registry', () => {
     ['lcd-scope', entrypoints['lcd-scope'], lazyImports['lcd-scope']],
     ['mobile', entrypoints['mobile'], lazyImports['mobile']],
     ['peer-split', entrypoints['peer-split'], lazyImports['peer-split']],
-    ['unified-instrument', entrypoints['unified-instrument'], lazyImports['unified-instrument']],
     ['panadapter-first', entrypoints['panadapter-first'], lazyImports['panadapter-first']],
     ['sdr-test', entrypoints['sdr-test'], lazyImports['sdr-test']],
     ['dual-sdr-face', entrypoints['dual-sdr-face'], lazyImports['dual-sdr-face']],
@@ -320,7 +317,6 @@ describe('presentation resource plan', () => {
     // `AudioSpectrumPanel`-behind-`hasAudioFft()` — same producer
     // `lcd-cockpit`/`lcd-scope` already demand `audio-fft` for.
     'peer-split': ['audio-fft'],
-    'unified-instrument': ['audio-fft'],
     'panadapter-first': ['audio-fft', 'hardware-scope'],
     'sdr-test': ['audio-fft', 'hardware-scope'],
     'lcd-cockpit': ['audio-fft'],
@@ -365,7 +361,6 @@ describe('presentation host mode', () => {
     'lcd-scope': 'self-contained',
     'mobile': 'self-contained',
     'peer-split': 'self-contained',
-    'unified-instrument': 'self-contained',
     'panadapter-first': 'self-contained',
     'dual-sdr-face': 'self-contained',
     'flagship-probe': 'self-contained',
@@ -500,9 +495,7 @@ describe('layout-manifest topology gate', () => {
     'dual-receiver-cockpit': 'sdr-test',
     'flagship-probe': 'sdr-test',
     'peer-split': 'lcd-cockpit',
-    // `peer-split` is the declared fallback of both, and is itself refused on
-    // the same radio, so the walk continues to ITS fallback.
-    'unified-instrument': 'lcd-cockpit',
+    // Panadapter falls back through Peer Split, which also excludes these radios.
     'panadapter-first': 'lcd-cockpit',
   };
 
@@ -531,12 +524,11 @@ describe('layout-manifest topology gate', () => {
 
   // The refusal has to say what the user is looking at instead, or the report
   // explains a blank change of face with the name of a skin that is NOT on
-  // screen. `unified-instrument` on `1/single` is a (layout, class) pair no
-  // other case in this file consumes, so the throttle above cannot swallow it.
+  // screen. This Panadapter/topology pair has no earlier refusal to throttle.
   it('names the layout the walk actually mounted', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      expect(resolve({ layoutPreference: 'unified-instrument', capabilities: capsFor('single', 1) }))
+      expect(resolve({ layoutPreference: 'panadapter-first', capabilities: capsFor('single', 1) }))
         .toBe('lcd-cockpit');
       expect(warn).toHaveBeenCalledTimes(1);
       expect((warn.mock.calls[0] as [string])[0]).toContain('mounting "lcd-cockpit" instead');
@@ -548,7 +540,6 @@ describe('layout-manifest topology gate', () => {
   it('gates exactly the loadable skins whose manifest excludes a topology class', () => {
     expect([...GATED].sort()).toEqual([
       'dual-receiver-cockpit', 'flagship-probe', 'panadapter-first', 'peer-split',
-      'unified-instrument',
     ]);
     expect(Object.keys(MOUNTED_WHEN_REFUSED).sort()).toEqual([...GATED].sort());
     for (const mounted of new Set(Object.values(MOUNTED_WHEN_REFUSED))) {

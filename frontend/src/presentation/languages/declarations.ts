@@ -22,7 +22,7 @@
  * its three renderer slots below, the same way MOR-1073/1074 filled
  * studioline's and fieldline's.
  *
- * `layoutCompatibility` declares all three production segmentline layouts and `desktop-v2:
+ * `layoutCompatibility` declares both segmentline layouts and `desktop-v2:
  * false`. Activation matches the resolved `SkinId`, not a
  * `presentation/layouts/` manifest id: `App.svelte` calls
  * `designLanguageActivation(language, skinId)` (`../workspace/activation.ts`),
@@ -94,7 +94,6 @@ export const segmentline: DesignLanguageManifest = {
   density: { kind: 'clamped', supported: ['comfortable', 'compact'], default: 'comfortable' },
   layoutCompatibility: [
     { layoutId: 'peer-split', compatible: true },
-    { layoutId: 'unified-instrument', compatible: true },
     { layoutId: 'panadapter-first', compatible: true },
     {
       layoutId: 'desktop-v2',

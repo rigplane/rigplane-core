@@ -72,7 +72,6 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
   });
 
   it.each([
-    ['unified-instrument', 'LCD Unified Instrument'],
     ['panadapter-first', 'LCD Panadapter'],
   ])('lists production segmentline layout %s', (value, label) => {
     const source = readCatalogue();
@@ -103,6 +102,14 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     expect(resolveLayoutDisplay('auto', true, null)).toBe('standard');
   });
 
+  it('shows the retired layout preference as LCD Cockpit in either build', () => {
+    for (const development of [true, false]) {
+      const values = getLayoutOptions(development).map(option => option.value);
+      expect(values).not.toContain('unified-instrument');
+      expect(resolveLayoutDisplay('unified-instrument', development)).toBe('lcd-cockpit');
+    }
+  });
+
   it.each([null, 'desktop-v2'])('shows Standard when a hidden layout falls back to %s', fallbackLayoutId => {
     const originalFallback = sdrTestLayout.fallbackLayoutId;
     Object.assign(sdrTestLayout, { fallbackLayoutId });
@@ -114,7 +121,7 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
   });
 
   it('keeps two-receiver layouts while capabilities are unknown, drops them on a one-receiver radio', () => {
-    const dualOnly = ['peer-split', 'unified-instrument', 'panadapter-first'];
+    const dualOnly = ['peer-split', 'panadapter-first'];
     const oneReceiver = makeCapabilities({
       capabilities: ['scope', 'audio', 'tx'], vfoScheme: 'single', receivers: 1,
     });
@@ -133,7 +140,7 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
       capabilities: ['scope', 'audio', 'tx'], vfoScheme: 'single', receivers: 1,
     });
     const twoReceivers = makeCapabilities();
-    for (const layout of ['peer-split', 'unified-instrument', 'panadapter-first'] as const) {
+    for (const layout of ['peer-split', 'panadapter-first'] as const) {
       // What the selector shows: the fallback `skins/registry.ts` mounts.
       expect(resolveLayoutDisplay(layout, true, oneReceiver)).toBe('lcd-cockpit');
       // What the radio can open stays listed while capabilities are unknown
