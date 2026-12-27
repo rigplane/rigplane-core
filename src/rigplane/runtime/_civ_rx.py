@@ -1198,15 +1198,16 @@ class CivRuntime:
         # self-cancel guard).
         current = asyncio.current_task()
         pending = self._pending_replacement
-        lifecycle = self._host._session_lifecycle
         owned_recovery = rc_task is not None and (
-            lifecycle.is_current_recovery_awaited_by(rc_task)
+            self._host._session_lifecycle.is_current_recovery_awaited_by(rc_task)
             or (
                 pending is not None
                 and rc_task is pending[0]
                 and (
                     current is pending[1]
-                    or lifecycle.is_current_recovery_awaited_by(pending[1])
+                    or self._host._session_lifecycle.is_current_recovery_awaited_by(
+                        pending[1]
+                    )
                 )
             )
         )
@@ -1216,28 +1217,20 @@ class CivRuntime:
             and not owned_recovery
             and not rc_task.done()
         ):
-            # MOR-6836: since a waiting caller's cancellation no longer
-            # reaches the shared recovery it joined, stopping the watchdog
-            # ends that recovery here, as the cancel below used to through
-            # the await.  Read before the cancel: the waiter forgets the
-            # recovery as it unwinds.
-            joined_recovery = lifecycle.recovery_awaited_by(rc_task)
             rc_task.cancel()
             try:
                 await rc_task
             except asyncio.CancelledError:
                 pass
             self._reconnect_task = None
-            if joined_recovery:
-                await lifecycle.stop_recovery()
         elif rc_task is not current and not owned_recovery:
             self._reconnect_task = None
 
         # Forget the poller's in-flight fast-reconnect task without cancelling
         # it (MOR-2083). The task only awaits the lifecycle's shared
-        # ``_recover_task``, and as the caller that started that run it awaits
-        # the run directly — cancelling a task that awaits another task
-        # forwards the cancel to the awaited one, so cancelling here would
+        # ``_recover_task`` (``CoreRadioSessionLifecycle.soft_reconnect`` does
+        # ``await recovery``), and cancelling a task that awaits another task
+        # forwards the cancel to the awaited one — so cancelling here would
         # kill the shared recovery. This teardown can even run from inside
         # that very recovery: the stalled-transport branch of
         # ``ControlPhaseRuntime.soft_reconnect`` calls ``_force_cleanup_civ``
