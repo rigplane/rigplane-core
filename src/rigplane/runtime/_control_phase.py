@@ -1337,9 +1337,12 @@ class ControlPhaseRuntime:
         if result == self._RENEWAL_OK:
             self._renewal_answered_at = time.monotonic()
             holds = True
+            logger.info("token renewal answered: accepted")
         elif result == self._RENEWAL_REJECT:
             holds = False
+            logger.warning("token renewal answered: rejected")
         else:
+            logger.warning("token renewal answered: unknown result 0x%08X", result)
             return
         waiter = self._renewal_waiter
         if waiter is not None:
