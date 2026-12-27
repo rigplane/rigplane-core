@@ -3247,9 +3247,7 @@ class TestScanDefaultSendsNoGoodbye:
         ],
     )
     async def test_sends_probes_only(self, radios: list[tuple[str, int]]) -> None:
-        replies = [
-            (_i_am_here(radio_id), (host, 50001)) for host, radio_id in radios
-        ]
+        replies = [(_i_am_here(radio_id), (host, 50001)) for host, radio_id in radios]
         fake = _FakeUdpSocket({1: replies})
         with _patched_lan_socket(fake):
             result = await discover_lan_radios(timeout=3.0)
@@ -3538,8 +3536,7 @@ def _login(sender_id: int) -> bytes:
 
 
 @asynccontextmanager
-async def _session_on_this_host(
-) -> AsyncIterator[tuple[_BindingRadio, socket.socket]]:
+async def _session_on_this_host() -> AsyncIterator[tuple[_BindingRadio, socket.socket]]:
     """A started :class:`_BindingRadio` and a socket logged in to it.
 
     The socket stands for a program of this computer holding a session with
@@ -3629,9 +3626,10 @@ class TestProbeGoodbyeOnTheWire:
         self,
     ) -> None:
         async with _session_on_this_host() as (radio, _session):
-            assert await probe_lan_radio(
-                "127.0.0.1", radio.port, holds_no_session=True
-            ) is True
+            assert (
+                await probe_lan_radio("127.0.0.1", radio.port, holds_no_session=True)
+                is True
+            )
             await await_until(
                 lambda: radio.ended_sessions == 1,
                 description="the radio handled the probe's goodbye",
