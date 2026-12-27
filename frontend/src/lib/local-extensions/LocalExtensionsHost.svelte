@@ -6,7 +6,7 @@
   import { getLayoutMode } from '$lib/stores/layout.svelte';
   import { getTheme } from '../../components-v2/theme/theme-switcher';
   import { runtime } from '$lib/runtime';
-  import { bindHostUi, openHostRadioControls, powerRequestAllowed, publishHostSnapshot, publishListening } from './host-ui';
+  import { bindHostUi, openHostRadioControls, powerRequestAllowed, publishHostSnapshot, publishListening, resolveLayoutDisplay } from './host-ui';
   import { readListeningSnapshot } from './host-listening';
   import { t } from '$lib/i18n';
   import ConfirmDialog from '../../components-v2/dialogs/ConfirmDialog.svelte';
@@ -68,7 +68,7 @@
   $effect(() => {
     publishHostSnapshot({ connected: getConnectionStatus() === 'connected',
       power: getRadioPowerOn(), powerSupported: hasCapability('power_control') && !runtime.remoteController,
-      layout: getLayoutMode(), theme: getTheme() });
+      layout: resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps), theme: getTheme() });
     publishListening(readListeningSnapshot());
   });
   import {
