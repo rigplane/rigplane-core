@@ -1136,7 +1136,9 @@ class AudioSession:
 
     # ── Reconnect re-establishment (MOR-586, ADR §3.4 rule 4) ────────────
 
-    async def reestablish(self, *, is_current: Callable[[], bool] | None = None) -> None:
+    async def reestablish(
+        self, *, is_current: Callable[[], bool] | None = None
+    ) -> None:
         """Re-arm the radio RX/TX legs from LIVE demand after a reconnect.
 
         The radio-side reconnect (``runtime/_audio_recovery.py``) rebuilds

@@ -247,7 +247,9 @@ async def test_watchdog_reopens_while_previous_reconnect_audio_is_stalled(
     audio_release = asyncio.Event()
     start_rx = driver.start_rx
 
-    async def hold_first_start(callback: Callable[[bytes], None], **kwargs: int) -> None:
+    async def hold_first_start(
+        callback: Callable[[bytes], None], **kwargs: int
+    ) -> None:
         if not audio_entered.is_set():
             audio_entered.set()
             await audio_release.wait()
