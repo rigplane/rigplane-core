@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, cast
 
@@ -1128,7 +1128,6 @@ class ControlHandler:
         # (one handle per (session, key) — this session owns them all).
         self._cmd_flush_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_command_flushes: set[asyncio.Task[None]] = set()
-        # Also retains ingress replies that cannot block the reader.
         self._recall_response_tasks: set[asyncio.Task[None]] = set()
         # coalesce_key -> count of frames coalesced (superseded before they
         # could flush) in the current burst — reset once that burst flushes.
@@ -1207,7 +1206,7 @@ class ControlHandler:
                         exc_info=True,
                     )
 
-        def ingress_reply_failed() -> None:
+        def release_reply_failed() -> None:
             close_ingress()
             receive_task.cancel()
             # Both production transports can abort outstanding I/O. A
@@ -1217,7 +1216,7 @@ class ControlHandler:
                 abort()
 
         receive_task = asyncio.create_task(
-            self._receive_commands(commands, close_ingress, ingress_reply_failed)
+            self._receive_commands(commands, close_ingress, release_reply_failed)
         )
         event_task = asyncio.create_task(self._event_sender_loop())
         command_task = asyncio.create_task(self._run_commands(commands))
@@ -1296,7 +1295,7 @@ class ControlHandler:
         self,
         commands: asyncio.Queue[_PendingControlCommand | None],
         close_ingress: Callable[[], None],
-        ingress_reply_failed: Callable[[], None],
+        release_reply_failed: Callable[[], None],
     ) -> None:
         try:
             while True:
@@ -1309,7 +1308,7 @@ class ControlHandler:
                     logger.debug("control: invalid UTF-8: %s", exc)
                     continue
                 await self._handle_text(
-                    text, commands=commands, ingress_reply_failed=ingress_reply_failed
+                    text, commands=commands, release_reply_failed=release_reply_failed
                 )
         except EOFError:
             pass
@@ -1461,7 +1460,7 @@ class ControlHandler:
         text: str,
         *,
         commands: asyncio.Queue[_PendingControlCommand | None] | None = None,
-        ingress_reply_failed: Callable[[], None] | None = None,
+        release_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         try:
             msg = decode_json(text)
@@ -1469,13 +1468,10 @@ class ControlHandler:
             logger.debug("control: invalid JSON: %s", exc)
             return
 
-        if commands is None or msg.get("type") in (
-            "subscribe",
-            "unsubscribe",
-            "controller_heartbeat",
-        ):
-            # Subscriptions and lease renewal must work while the worker is busy.
-            await self._handle_message(msg, ingress_reply_failed=ingress_reply_failed)
+        if commands is None or msg.get("type") in ("subscribe", "unsubscribe"):
+            # Apply subscriptions on receipt so the sender can pick up the
+            # baseline even while the command worker is busy.
+            await self._handle_message(msg)
             return
 
         if msg.get("type") == "cmd":
@@ -1494,7 +1490,7 @@ class ControlHandler:
                     msg.get("id", ""),
                     name,
                     params,
-                    release_reply_failed=ingress_reply_failed,
+                    release_reply_failed=release_reply_failed,
                 )
                 return
         commands.put_nowait((msg, self._ptt_release))
@@ -1504,7 +1500,6 @@ class ControlHandler:
         msg: dict[str, Any],
         *,
         ptt_release: _PttRelease | None = None,
-        ingress_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         msg_type = msg.get("type")
         if msg_type == "subscribe":
@@ -1516,16 +1511,9 @@ class ControlHandler:
         elif msg_type == "controller_heartbeat":
             controller = getattr(self._radio, "_controller_authority", None)
             if isinstance(controller, ControllerAuthority):
-                reply = self._send_direct(
+                await self._send_direct(
                     encode_json(controller.heartbeat(controller.capture()))
                 )
-                if ingress_reply_failed is None:
-                    await reply
-                else:
-                    # Leave the reader free to accept PTT OFF during a stalled write.
-                    self._start_background_response(
-                        reply, on_failure=ingress_reply_failed
-                    )
         elif msg_type == "ping":
             await self._send_direct(encode_json({"type": "pong"}))
         else:
@@ -1964,40 +1952,33 @@ class ControlHandler:
                 )
                 self._ptt_release = ptt_release
                 self._last_ptt_on = False
-            self._start_background_response(
+            task = asyncio.create_task(
                 self._respond_to_command(
                     cmd_id, name, params, recall_queued=queued, ptt_release=ptt_release
-                ),
-                queued=queued,
-                on_failure=release_reply_failed,
+                )
             )
+            self._recall_response_tasks.add(task)
+
+            def finish(response: asyncio.Task[None]) -> None:
+                self._recall_response_tasks.discard(response)
+                if queued is not None:
+                    queued.set()
+                if (
+                    not response.cancelled()
+                    and (exc := response.exception()) is not None
+                ):
+                    logger.debug(
+                        "control: failed to send background command response",
+                        exc_info=exc,
+                    )
+                    if release_reply_failed is not None:
+                        release_reply_failed()
+
+            task.add_done_callback(finish)
             if queued is not None:
                 await queued.wait()
             return
         await self._respond_to_command(cmd_id, name, params, ptt_release=ptt_release)
-
-    def _start_background_response(
-        self,
-        reply: Coroutine[Any, Any, None],
-        *,
-        queued: asyncio.Event | None = None,
-        on_failure: Callable[[], None] | None = None,
-    ) -> None:
-        task = asyncio.create_task(reply)
-        self._recall_response_tasks.add(task)
-
-        def finish(response: asyncio.Task[None]) -> None:
-            self._recall_response_tasks.discard(response)
-            if queued is not None:
-                queued.set()
-            if not response.cancelled() and (exc := response.exception()) is not None:
-                logger.debug(
-                    "control: failed to send background response", exc_info=exc
-                )
-                if on_failure is not None:
-                    on_failure()
-
-        task.add_done_callback(finish)
 
     async def _respond_to_command(
         self,
