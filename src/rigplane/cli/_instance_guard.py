@@ -20,6 +20,13 @@ pid written into the lock file is only a hint for the refusal message — a
 stale pid is never treated as authority, and no lock file is ever deleted.
 A clean shutdown clears the hint (MOR-6200): the next start then knows that
 the last process left no transmission of its own behind.
+
+The verdict itself — cleared, or the pid of a holder that did not end
+cleanly — is the exit record, a file beside the lock. Every write lands it
+as one whole file (a temp file, then ``os.replace``): a process killed while
+writing leaves the previous verdict, never a blank record that reads as
+"no verdict" and forgets the crash. The lock file is never replaced, so
+the OS lock stays where it is.
 """
 
 from __future__ import annotations
@@ -158,6 +165,38 @@ def _read_holder_pid(path: Path) -> int | None:
         return None
 
 
+def _record_path(lock_path: Path) -> Path:
+    """The exit record beside its lock file: ``<digest>.exit`` for ``<digest>.lock``."""
+    return lock_path.with_suffix(".exit")
+
+
+def _read_record(record: Path) -> bytes:
+    """The record's first bytes; empty when none was ever written.
+
+    A PID is decimal and fits well within this bound; a longer record is
+    not one of ours and reads as invalid below.
+    """
+    try:
+        with open(record, "rb") as stream:
+            return stream.read(32)
+    except FileNotFoundError:
+        return b""
+
+
+def _replace_record(record: Path, data: bytes) -> None:
+    """Land *data* as the whole record: a temp file, then ``os.replace``.
+
+    A process killed anywhere in here leaves either the previous record or
+    this one, never a blank one: nothing ever truncates the live record.
+    """
+    temp = record.with_name(record.name + ".tmp")
+    with open(temp, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, record)
+
+
 class ResidentLock:
     """A locked per-radio exit record, held until closed or exit."""
 
@@ -166,12 +205,13 @@ class ResidentLock:
     ) -> None:
         self.identity = identity
         self.path = path
+        self.record = _record_path(path)
         self.pid = os.getpid()
         self._handle = handle
         self._closed = False
         self._started = not defer_start
         self._previous_exit_clean = _exchange_hint(
-            handle, None if defer_start else str(self.pid)
+            self._handle, self.record, None if defer_start else str(self.pid)
         )
 
     @property
@@ -191,13 +231,13 @@ class ResidentLock:
     def mark_session_started(self) -> None:
         """Replace the previous hint once the deferred session can use TX."""
         if not self._started:
-            _exchange_hint(self._handle, str(self.pid))
+            _exchange_hint(self._handle, self.record, str(self.pid))
             self._started = True
 
     def mark_clean_exit(self) -> None:
         """Clear the pid hint; the last step of a shutdown that owes nothing."""
         if self._started:
-            _exchange_hint(self._handle, "")
+            _exchange_hint(self._handle, self.record, "")
 
     def close(self) -> None:
         if not self._closed:
@@ -221,21 +261,25 @@ class ResidentLock:
         self.close()
 
 
-def _exchange_hint(handle: BinaryIO, hint: str | None) -> bool | None:
-    """Read the previous exit state and replace the hint if supplied.
+def _exchange_hint(handle: BinaryIO, record: Path, hint: str | None) -> bool | None:
+    """Read the previous exit state and replace the record if supplied.
 
-    Cleared is a file of exactly the locked byte: a new file is empty, and a
-    process that did not end cleanly leaves its pid.
+    Cleared is a record of exactly the offset byte; a new record is empty,
+    and a process that did not end cleanly leaves its pid. The record lands
+    as one whole file (:func:`_replace_record`), so a process killed while
+    writing it leaves the previous verdict, never a blank one. The lock file
+    is never replaced — the OS lock stays on it — so the pid rewritten in
+    place there is only the refusal message's hint, written after the record.
     """
     try:
-        handle.seek(0)
-        # A PID is decimal and fits well within this bound.
-        previous = handle.read(32)
+        previous = _read_record(record)
         if hint is not None:
-            # Empty first so a failed write cannot leave the previous clean hint.
+            data = bytes(_PID_OFFSET) + hint.encode("ascii")
+            _replace_record(record, data)
+            handle.seek(0)
             handle.truncate(0)
             handle.seek(0)
-            handle.write(bytes(_PID_OFFSET) + hint.encode("ascii"))
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
     except OSError as exc:
@@ -272,7 +316,9 @@ def acquire_resident_lock(
     path = lock_file_for_identity(identity, cache_dir=cache_dir)
     held = _HELD.get(str(path))
     if held is not None and not held.closed:
-        held._previous_exit_clean = _exchange_hint(held._handle, str(held.pid))
+        held._previous_exit_clean = _exchange_hint(
+            held._handle, held.record, str(held.pid)
+        )
         return held
     try:
         handle = _open_locked_file(path)

@@ -202,11 +202,12 @@ class ManagedTxComposition:
         self._retired_generations: set[int] = set()
         self._next_provider_generation = 0
         #: Whether a key left by a previous process is ruled out or released.
-        #: Answered once per process: a later one is not ours (MOR-6200). A
-        #: previous process that ended cleanly left none.
+        #: Answered once per process, by a connect or by a release the radio
+        #: confirmed as a link went away: a later key is not ours (MOR-6200).
+        #: A previous process that ended cleanly left none.
         self.startup_settled = previous_exit_clean
         self._release_unverified_startup_tx = release_unverified_startup_tx
-        #: A disconnect or drain settled an unresolved startup release.
+        #: A drain settled an unresolved startup release.
         self.shutdown_settled_startup = False
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
@@ -368,6 +369,13 @@ class ManagedTxComposition:
             confirmed = (
                 settlement is not None and settlement.result is ActuationResult.ACCEPTED
             )
+            if confirmed and not self.startup_settled:
+                # The radio confirmed PTT off, so whatever the previous
+                # process may have left is off the air. That answers the
+                # startup question exactly as a connect does: a key found at a
+                # later connect is not ours to release (MOR-6200), and the
+                # shutdown no longer counts an unknown key as ours.
+                self.startup_settled = True
         self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
         self._poison_active()
@@ -401,11 +409,7 @@ class ManagedTxComposition:
             async with self._transition_lock:
                 shutdown = self._shutdown_task
                 if shutdown is None:
-                    if (
-                        await self._release_transport_locked(identity)
-                        and not self.startup_settled
-                    ):
-                        self.shutdown_settled_startup = True
+                    await self._release_transport_locked(identity)
                     return
             await asyncio.shield(shutdown)
 

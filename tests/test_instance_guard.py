@@ -301,14 +301,60 @@ def test_a_clean_exit_belongs_to_its_own_radio(tmp_path: Path) -> None:
     two.close()
 
 
-def test_failed_pid_write_does_not_leave_a_clean_exit_hint() -> None:
+def test_failed_pid_write_does_not_leave_a_clean_exit_hint(tmp_path: Path) -> None:
     class FailingWrite(BytesIO):
         def write(self, _data: bytes, /) -> int:
             raise OSError("hint write failed")
 
+    record = tmp_path / "locks" / "abc.exit"
+    record.parent.mkdir(parents=True)
+    record.write_bytes(b"\0")  # the previous verdict: clean
     with FailingWrite(b"\0") as handle:
-        assert _exchange_hint(handle, "123") is None
+        assert _exchange_hint(handle, record, "123") is None
         assert handle.getvalue() == b""
+    # The record itself was landed first: the failed hint write cannot
+    # leave the earlier clean verdict behind.
+    assert record.read_bytes() == b"\0123"
+
+
+def _killed_before_landing(_source: object, _destination: object) -> None:
+    raise OSError("killed before the record landed")
+
+
+def test_a_verdict_that_did_not_land_keeps_the_previous_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6495 review: a write killed mid-way cannot blank the record.
+
+    The record used to be truncated before the new verdict was written, so a
+    SIGKILL between the two left it empty: the next start then read "no
+    verdict" and forgot the crash it should have recovered from. The verdict
+    now lands as one whole file. Here the process dies right before that
+    landing, while recording a clean exit: the clean verdict is not recorded
+    — the safe side — and the crash evidence stays.
+    """
+    endpoint = RigctldBackendConfig(host="example.test")
+
+    def take() -> ResidentLock:
+        lock = open_rigctld_exit_record(endpoint, cache_dir=tmp_path)
+        assert lock is not None
+        return lock
+
+    crashed = take()
+    crashed.close()  # nothing marked its exit clean: its pid stays
+
+    second = take()
+    assert second.previous_exit_unclean  # the crash evidence
+    with caplog.at_level(logging.WARNING, logger="rigplane.cli._instance_guard"):
+        with monkeypatch.context() as dying:
+            dying.setattr(os, "replace", _killed_before_landing)
+            second.mark_clean_exit()
+    second.close()
+    assert "radio exit record unavailable" in caplog.text
+
+    third = take()
+    assert third.previous_exit_unclean and not third.previous_exit_clean
+    third.close()
 
 
 def test_rigctld_exit_record_is_optional_and_endpoint_scoped(

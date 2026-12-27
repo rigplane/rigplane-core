@@ -69,6 +69,21 @@ class _Ftx1(_YaesuStartupFake):
             self.ptt_token = before
 
 
+class _Ftx1UnreadableStart(_Ftx1):
+    """The start cannot read PTT, as over a rigctld that refuses ``t``.
+
+    The release write and its readback answer, and PTT reads answer again
+    once ``unreadable`` is cleared.
+    """
+
+    unreadable = True
+
+    async def read_transmit_state(self) -> TxStateReading:
+        if self.unreadable:
+            return TxStateReading(value=None, failure="timeout")
+        return await _YaesuStartupFake.read_transmit_state(self)
+
+
 @dataclass
 class _Rig:
     composition: ManagedTxComposition
@@ -198,6 +213,64 @@ async def test_a_key_found_at_a_reconnect_is_read_but_not_released(
     await _reconnect(rig)
     assert found == [True]
     _assert_left_alone(rig, before)
+
+
+async def _retire_command_path(
+    composition: ManagedTxComposition, identity: object
+) -> None:
+    """The step every backend's disconnect runs before it closes the port."""
+    await composition.release_command_path(identity, 5.0, eligible=True)
+
+
+async def _park_link(composition: ManagedTxComposition, identity: object) -> None:
+    """The link goes away while its wire still answers, as a parked CI-V link."""
+    await composition.transport_unavailable(identity)
+
+
+@pytest.mark.parametrize(
+    "edge",
+    [
+        pytest.param(_retire_command_path, id="disconnect"),
+        pytest.param(_park_link, id="link-lost"),
+    ],
+)
+async def test_a_confirmed_release_ends_the_startup_release(
+    tmp_path: Path,
+    edge: Callable[[ManagedTxComposition, object], Awaitable[None]],
+) -> None:
+    """MOR-6495 review: a release the radio confirmed as the link went away
+    answers the start's open question, exactly as a connect does.
+
+    The start could not read PTT, so whether the previous process left a key
+    behind stayed open. The edge then wrote PTT-off and the radio confirmed
+    it: nothing of the previous process is on the air any more. A client that
+    keys the rig afterwards must not have its transmission cut by the next
+    connect.
+    """
+    fake = _Ftx1UnreadableStart()
+    store = StateStore()
+    store.begin_provider_generation()
+    composition = ManagedTxComposition(fake, config_path=tmp_path / "tx.json")
+    fake._local_tx_work = composition.local_tx_work_runner  # noqa: SLF001
+    try:
+        await composition.transport_ready(fake)
+        await composition.bind_state_store(store)
+        assert not composition.startup_settled, "SETUP: the start could not read PTT"
+
+        await edge(composition, fake)
+        assert fake.set_ptt_writes == ["0"], "SETUP: the edge released once, confirmed"
+
+        # Another client keys the rig while our link is down; we connect.
+        fake.unreadable = False
+        fake.ptt_token = "1"
+        store.begin_provider_generation()
+        await composition.transport_ready(object())
+        assert fake.set_ptt_writes == ["0"], (
+            "PTT-off written under the other client's TX"
+        )
+        assert fake.ptt_token == "1"
+    finally:
+        await composition.shutdown(asyncio.Event())
 
 
 @_AUTOMATIC
