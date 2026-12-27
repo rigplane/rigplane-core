@@ -4321,7 +4321,11 @@ async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task(
 
     async def _gated_silence() -> bytes | None:
         in_read.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            # A late device result wins the race with cancellation.
+            pass
         return None
 
     radio._read_serial_identity_payload = _gated_silence  # type: ignore[assignment]
@@ -4345,7 +4349,8 @@ async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task(
             step=0.01,
             description="the abandoned gate to return",
         )
-        await connect_task
+        with pytest.raises(ConnectionError):
+            await connect_task
 
     assert radio.conn_state is RadioConnectionState.DISCONNECTED
     assert radio.connection_identity is None
@@ -4372,7 +4377,11 @@ async def test_owner_disconnect_during_identity_gate_with_delayed_payload(
 
     async def _gated_payload() -> bytes | None:
         in_read.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            # A late device result wins the race with cancellation.
+            pass
         return b"\x94"  # valid IC-7300 payload
 
     radio._read_serial_identity_payload = _gated_payload  # type: ignore[assignment]
@@ -4396,7 +4405,8 @@ async def test_owner_disconnect_during_identity_gate_with_delayed_payload(
             step=0.01,
             description="the abandoned gate to return",
         )
-        await connect_task
+        with pytest.raises(ConnectionError):
+            await connect_task
 
     assert radio.conn_state is RadioConnectionState.DISCONNECTED
     assert radio.connection_identity is None
@@ -4421,7 +4431,11 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
 
     async def _gated_silence() -> bytes | None:
         in_read.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            # A late device result wins the race with cancellation.
+            pass
         return None
 
     radio._read_serial_identity_payload = _gated_silence  # type: ignore[assignment]
@@ -4444,7 +4458,8 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
             step=0.01,
             description="the abandoned gate to return",
         )
-        await soft_reconnect_task
+        with pytest.raises(ConnectionError):
+            await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4478,7 +4493,11 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
 
     async def _gated_payload() -> bytes | None:
         in_read.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            # A late device result wins the race with cancellation.
+            pass
         return b"\x94"
 
     radio._read_serial_identity_payload = _gated_payload  # type: ignore[assignment]
@@ -4501,7 +4520,8 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
             step=0.01,
             description="the abandoned gate to return",
         )
-        await soft_reconnect_task
+        with pytest.raises(ConnectionError):
+            await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4535,7 +4555,11 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
 
     async def _gated_error() -> bytes | None:
         in_read.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            # A late device result wins the race with cancellation.
+            pass
         raise OSError("write failed: device unplugged")
 
     radio._read_serial_identity_payload = _gated_error  # type: ignore[assignment]

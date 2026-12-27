@@ -1335,6 +1335,13 @@ class ManagedTxAuthority:
                     waiter.cancel()
             await asyncio.gather(drained, terminated, return_exceptions=True)
 
+    async def wait_for_pending_release(self) -> None:
+        """Observe an owed OFF without starting or cancelling shutdown."""
+        if self._shutdown_task is not None:
+            await asyncio.wait({self._shutdown_task})
+        else:
+            await self._wait_for_clean_release()
+
     async def _wait_for_clean_release(self) -> None:
         while True:
             await self._release_drained.wait()
