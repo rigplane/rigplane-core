@@ -27,6 +27,7 @@ from rigplane.backends.rigctld_client.radio import (
     RigctldClientObservationPoller,
     _float_to_level_255,
     _level_255_to_float,
+    _parse_swr,
     _preamp_db_to_level,
     _preamp_level_to_db,
 )
@@ -2886,6 +2887,19 @@ async def test_rigctld_meters_decode_hamlib_units() -> None:
             assert await radio.get_swr() == pytest.approx(1.5)
         finally:
             await radio.disconnect()
+
+
+def test_parse_swr_rejects_readings_below_unity() -> None:
+    """MOR-6449: an SWR below 1.0 is a broken daemon, not a reading.
+
+    ``get_swr`` promises a calibrated ratio of 1.0 or more; the parser
+    must refuse 0..1 instead of passing it through as a true ratio.
+    """
+    assert _parse_swr("1.0") == pytest.approx(1.0)
+    assert _parse_swr("1.5") == pytest.approx(1.5)
+    for bad in ("0.0", "0.5", "0.999", "-1.0", "nan", "inf", "-inf", "bogus", ""):
+        with pytest.raises(CommandError, match="[Ii]nvalid SWR|[Mm]alformed SWR"):
+            _parse_swr(bad)
 
 
 @pytest.mark.asyncio
