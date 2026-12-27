@@ -6429,6 +6429,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             try:
                 for civ in frames:
                     await self._expect_memory_ack(civ, operation)
+                    if generation != self._state_store.provider_generation:
+                        raise ConnectionError(f"Connection changed during {operation}")
                 ack = await self._expect_memory_ack(
                     self._commands.build_memory_mode_select(to_addr=self._radio_addr),
                     operation,
@@ -6628,6 +6630,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             for frame in frames:
                 await self._expect_memory_ack(frame, operation)
+                if generation != self._state_store.provider_generation:
+                    raise ConnectionError(f"Connection changed during {operation}")
             try:
                 await self._expect_memory_ack(write, operation)
             except CommandRejectedError as exc:

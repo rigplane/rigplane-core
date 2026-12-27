@@ -33,7 +33,7 @@ from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK, parse_civ_frame
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.command_dispatch import CommandUnsupportedError
-from rigplane.core.exceptions import CommandError, CommandRejectedError
+from rigplane.core.exceptions import CommandError, CommandRejectedError, ConnectionError
 from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
 from rigplane.core.radio_protocol import TuningSource
 from rigplane.core.state_store import FreshnessClock, StateSnapshot, StateStore
@@ -139,6 +139,36 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
     assert len(transport.sent_packets) == 3
     for packet, frame in zip(transport.sent_packets, expected, strict=True):
         assert packet.endswith(bytes.fromhex(frame))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["recall", "write"])
+@pytest.mark.parametrize("after_ack", [1, 2], ids=["group-select", "channel-select"])
+async def test_memory_operation_stops_sending_after_provider_changes(
+    monkeypatch: pytest.MonkeyPatch, operation: str, after_ack: int
+) -> None:
+    radio = _radio("IC-705", MockTransport())
+    sent: list[bytes] = []
+
+    async def acknowledge(frame: bytes, **_: object) -> CivFrame:
+        sent.append(frame)
+        if len(sent) == after_ack:
+            radio.state_store.begin_provider_generation()
+        return CivFrame(CONTROLLER_ADDR, 0xA4, _CMD_ACK, None, b"", 0x00)
+
+    monkeypatch.setattr(radio, "_send_civ_expect", acknowledge)
+    try:
+        with pytest.raises(
+            ConnectionError, match=f"Connection changed during memory {operation}"
+        ):
+            if operation == "recall":
+                await radio.set_memory_mode(4, group=12)
+            else:
+                await radio.memory_write(4, group=12)
+    finally:
+        radio._connected = False
+
+    assert [frame[4:-1].hex() for frame in sent] == ["08a00012", "080004"][:after_ack]
 
 
 @pytest.mark.asyncio
