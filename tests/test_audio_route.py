@@ -119,6 +119,46 @@ def test_network_mod_input_source_keeps_role_less_lan_profiles(tmp_path) -> None
     assert network_mod_input_source(role_wins) == 3
 
 
+def test_packet_mode_network_input_follows_the_typed_role_not_the_label(
+    tmp_path,
+) -> None:
+    """The WSJT-X (packet mode) route reads the same typed network role as
+    the browser gate: relabelling the role-carrying input of an IC-9700
+    profile (value 5 kept) must not change the DATA1_LAN write."""
+    from pathlib import Path
+
+    from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
+    from rigplane.radio import IcomRadio
+    from rigplane.rig_loader import load_rig
+
+    template = (
+        Path(__file__).resolve().parent.parent / "rigs" / "ic9700.toml"
+    ).read_text()
+    declared = '{ value = 5, name = "LAN", role = "network" }'
+    assert declared in template
+    radio = IcomRadio("192.0.2.1", model="IC-9700")
+    path = tmp_path / "ic9700-relabeled.toml"
+
+    # Same value, same role, another label: still the network input.
+    path.write_text(
+        template.replace(declared, '{ value = 5, name = "Ethernet", role = "network" }')
+    )
+    relabeled = load_rig(path).to_profile()
+    assert (5, "Ethernet") in relabeled.data_mode_inputs
+    assert (5, "LAN") not in relabeled.data_mode_inputs
+    assert relabeled.network_mod_input_source == 5
+    radio._profile = relabeled
+    assert rigctld_wsjtx_policy(resolve_audio_route(radio)) == (1, 5)
+
+    # Negative control: no role and no "LAN" label declares no network
+    # input, so the DATA1_LAN write is withheld.
+    path.write_text(template.replace(declared, '{ value = 5, name = "Ethernet" }'))
+    untyped = load_rig(path).to_profile()
+    assert untyped.network_mod_input_source is None
+    radio._profile = untyped
+    assert rigctld_wsjtx_policy(resolve_audio_route(radio)) == (None, None)
+
+
 def test_single_data_lan_requires_declared_supported_lan_input() -> None:
     from rigplane.audio.route import resolve_audio_route, rigctld_wsjtx_policy
 

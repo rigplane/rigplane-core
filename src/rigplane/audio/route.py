@@ -336,18 +336,21 @@ def resolve_audio_route(radio: "Radio") -> AudioRoute:
 
     if transport is RadioTransport.LAN:
         profile = getattr(radio, "profile", None)
-        inputs = getattr(profile, "data_mode_inputs", None) or ()
         supports_command = getattr(radio, "supports_command", None)
         data_policy = (
             DataModePolicy.DATA2_LAN
             if profile_data_mode_count(radio) >= 2
             else DataModePolicy.LEGACY
         )
-        # Deliberately narrower than the profile network role: only the
-        # radios that get the write today upgrade to DATA1_LAN.
+        # The same typed network role the browser gate reads
+        # (``network_mod_input_source``: role first, legacy "LAN" label
+        # next; nobody here matches the label), narrowed to the input the
+        # policy writes: ``rigctld_wsjtx_policy`` sends 5, so only a radio
+        # whose network input is 5 gets the DATA1_LAN write. Any other
+        # value keeps today's write set (no write).
         if (
             data_policy == DataModePolicy.LEGACY
-            and (5, "LAN") in inputs
+            and network_mod_input_source(profile) == 5
             and callable(supports_command)
             and supports_command("set_data1_mod_input") is True
         ):

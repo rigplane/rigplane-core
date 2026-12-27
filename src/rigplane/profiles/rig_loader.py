@@ -963,7 +963,9 @@ class RigConfig:
     # Value of the ``[data_mode].inputs`` entry with ``role = "network"``.
     # ``None`` when the profile declares no such role; the legacy "LAN"
     # label fallback lives in ``audio.route.network_mod_input_source``.
-    network_mod_input_source: int | None = None
+    # Keyword-only so no positional argument shifts (it sits between
+    # ``data_mode_inputs`` and ``data_mode_modes``).
+    network_mod_input_source: int | None = field(default=None, kw_only=True)
     # MOR-4036: ``[data_mode].modes`` — names from ``[modes].list`` of the
     # modes that can carry the DATA flag. ``None`` = undeclared (the runtime
     # keeps the current DATA flag on a mode change, the unchanged default).

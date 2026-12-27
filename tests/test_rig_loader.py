@@ -9,7 +9,7 @@ import json
 import re
 import textwrap
 import tomllib
-from dataclasses import astuple
+from dataclasses import astuple, fields
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -993,6 +993,17 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
         rig = load_rig(RIGS_DIR / name)
         assert rig.network_mod_input_source == expected
         assert rig.to_profile().network_mod_input_source == expected
+
+    @pytest.mark.parametrize("cls", [RigConfig, RadioProfile])
+    def test_network_mod_input_source_does_not_shift_positional_arguments(self, cls):
+        """The field is keyword-only: a positional ``data_mode_modes`` (and
+        every argument after it) keeps its assignment."""
+        by_name = {f.name: f for f in fields(cls)}
+        assert by_name["network_mod_input_source"].kw_only is True
+        positional = [f.name for f in fields(cls) if f.init and not f.kw_only]
+        assert "network_mod_input_source" not in positional
+        # The slot the field is declared in still binds data_mode_modes.
+        assert positional[positional.index("data_mode_inputs") + 1] == "data_mode_modes"
 
     @pytest.mark.parametrize(
         ("name", "expected"),
