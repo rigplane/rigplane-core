@@ -20,6 +20,7 @@ from ..core.acquisition_scheduler import (
     AcquisitionQuery,
     AcquisitionScheduler,
     DeclaredCommandDefect,
+    STARTUP_CRITICAL_READ_EXTRA_SECONDS,
     resolve_available_when,
 )
 from ..core.radio_transport import control_transport_of
@@ -27,6 +28,7 @@ from ..core.radio_protocol import (
     ObservationPollable,
     RadioIdentity,
     RadioIdentityStatus,
+    RefusalObservable,
     StatePollable,
     StateStoreCapable,
     serial_identity_hold,
@@ -380,6 +382,42 @@ def _link_answers_nothing(server: WebServer) -> bool:
     return not radio_observed and _radio_link_down(server)
 
 
+def _only_refusals_so_far(
+    server: WebServer,
+    scheduler: AcquisitionScheduler,
+    blocking: Sequence[FieldPath],
+    *,
+    initial: int,
+) -> bool:
+    """Whether refusals are all the radio said, on a backend that can say so.
+
+    MOR-6810: the counterpart of :func:`_link_answers_nothing` for a radio
+    that keeps its link and answers each request with a refusal (CI-V
+    ``FA``), as a radio switched off by its button does (MOR-5777). No
+    radio observation in the store, and no safety-critical read unanswered:
+    a timeout means the radio is silent on some reads, which is not "every
+    request", and that case keeps its abort (refusal wins over unanswered,
+    MOR-4972). Whether a radio that refused everything is switched off is
+    the backend's own verdict
+    (:class:`~rigplane.core.radio_protocol.RefusalObservable`,
+    ``radio_refusing``), so only a backend that owns that latch qualifies;
+    every other backend aborts a refused critical read as before.
+    """
+
+    radio = server._radio
+    return (
+        isinstance(radio, RefusalObservable)
+        and not any(
+            scheduler.startup_read_failed_attempts(path, initial=initial)
+            >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+            or scheduler.startup_read_retry_pending(path)
+            for path in blocking
+            if startup_critical_path(path)
+        )
+        and not store_has_radio_observation(server.command_state_store)
+    )
+
+
 def _serve_with_silent_link(server: WebServer) -> None:
     """Release the startup gate for a completely silent link (MOR-2841).
 
@@ -401,6 +439,43 @@ def _serve_with_silent_link(server: WebServer) -> None:
         "observed); serving in a radio-not-answering state — it may be "
         "switched off. Power ON from the UI stays available; transmit "
         "stays refused until the safety-critical fields are observed."
+    )
+
+
+def _serve_with_refusing_radio(
+    server: WebServer, path: FieldPath, *, refusals: int
+) -> None:
+    """Release the startup gate for a radio that refuses every request (MOR-6810).
+
+    The link is open and the radio answers each request with a refusal;
+    nothing else was answered, so no safety-critical field is observed.
+    The backend's own latch (``radio_refusing``, MOR-5777) names that
+    state — a switched-off radio on an open link, not a half-working
+    server — and the gate follows it the way it follows the link-down
+    detector for a silent one. Before, such a start aborted as a radio
+    that answers other reads but refuses one (MOR-4972), unless the latch
+    happened to trip before the server started.
+
+    Nothing is fabricated: the store stays empty, and the same durable
+    ``_served_with_silent_link`` mark
+    :func:`_serve_with_silent_link` sets holds the published
+    ``radioHealth`` on ``stalled`` / ``radio_powered_off_likely`` until the
+    radio's first observation. The poller keeps asking, so the station is
+    ready again when the radio answers.
+    """
+
+    if server._served_with_silent_link:
+        return
+    server._served_with_silent_link = True
+    logger.warning(
+        "startup gate: the radio refuses every request on an open link and "
+        "has answered nothing else (%s, command %s, refused %d times); "
+        "serving not-ready — it looks switched off or is still starting. "
+        "The reads keep going; the station is ready again when the radio "
+        "answers.",
+        path,
+        _startup_path_command(server, path),
+        refusals,
     )
 
 
@@ -673,7 +748,19 @@ async def _await_initial_state_acquisition(
       does not refuse transmit by itself (MOR-4456): the managed
       authority admits the local key, and only remote controller arming
       is refused with ``controller_not_ready`` while PTT stays
-      unobserved.
+      unobserved; and
+    * MOR-6810: refusals alone do not abort. A safety-critical path
+      whose refusals reach the budget on a radio that answered nothing
+      else — no radio observation, no critical read unanswered
+      (:func:`_only_refusals_so_far`) — is left to the backend's refusal
+      latch (MOR-5777). The latch needs one silence limit (twice the
+      answer window) to decide, so the gate waits for it under
+      MOR-5748's ten-second cap
+      (:data:`~rigplane.core.acquisition_scheduler.STARTUP_CRITICAL_READ_EXTRA_SECONDS`):
+      ``radio_refusing`` releases the gate as the silent link above (one
+      WARNING, served not-ready); a latch that does not decide in that
+      time aborts as refused, as before. A radio that answered some reads
+      and refuses a critical one keeps the MOR-2749/4972 abort.
 
     Before that decision there was no serve-anyway timeout: every declared,
     non-``tx_only`` path held the listener open forever.
@@ -746,10 +833,14 @@ async def _await_initial_state_acquisition(
     if poller is not None:
         poller._startup_gate_open = True
     initial_main_freq_read_sent = _initial_main_freq_read_sent(server)
+    # MOR-4995: the +1 stands for the initial fetch only when that fetch
+    # actually sent the main-frequency read; otherwise only real sends
+    # count, so the full budget is real attempts.
+    initial_reads = 1 if initial_main_freq_read_sent else 0
     try:
         scheduler.begin_startup_read_retry(
             initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
-            initial=1 if initial_main_freq_read_sent else 0,
+            initial=initial_reads,
         )
         _abort_on_startup_defect(scheduler)
         logger.info(
@@ -763,6 +854,10 @@ async def _await_initial_state_acquisition(
         #: Paths whose non-critical deadline has passed (MOR-2749); they stop
         #: blocking but stay unread — the poller keeps asking for them.
         expired: set[FieldPath] = set()
+        #: MOR-6810: when the gate first met a refused critical read on a
+        #: radio that said nothing else while the refusal latch had not
+        #: decided yet (``None`` while no such wait runs).
+        refusal_wait_started: float | None = None
         while outstanding:
             now = time.monotonic()
             if now - gate_started >= _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS:
@@ -793,6 +888,16 @@ async def _await_initial_state_acquisition(
                 for path in blocking
                 if startup_critical_path(path)
             )
+            # MOR-6810: refusals alone leave the verdict to the backend's
+            # refusal latch, which trips one silence limit after the first
+            # refusal — usually after the refused budget here. A pass that
+            # does not meet that state (the radio answered, a critical read
+            # went unanswered) starts the count afresh.
+            only_refusals = critical_refusal and _only_refusals_so_far(
+                server, scheduler, blocking, initial=initial_reads
+            )
+            if not only_refusals:
+                refusal_wait_started = None
             for path in blocking:
                 # MOR-4058: a refused read is a failed read too; the refusals
                 # include the initial fetch's own read, the timeouts do not.
@@ -802,14 +907,10 @@ async def _await_initial_state_acquisition(
                 if not startup_critical_path(path):
                     continue
                 attempts = scheduler.startup_read_failed_attempts(
-                    path, initial=1 if initial_main_freq_read_sent else 0
+                    path, initial=initial_reads
                 )
                 refusals = scheduler.consecutive_refusals(path)
                 failure = scheduler.startup_read_failure(path)
-                # MOR-4995: the +1 stands for the initial fetch only when
-                # that fetch actually sent the main-frequency read;
-                # otherwise only real sends count, so the full budget is
-                # real attempts.
                 unanswered = (
                     attempts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
                     or scheduler.startup_read_retry_pending(path)
@@ -829,6 +930,19 @@ async def _await_initial_state_acquisition(
                     reason_code = StartupAbortReason.DECLARED_READ_REFUSED
                 else:
                     reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
+                if refused and only_refusals:
+                    radio = server._radio
+                    if (
+                        isinstance(radio, RefusalObservable)
+                        and radio.radio_refusing is True
+                    ):
+                        _serve_with_refusing_radio(server, path, refusals=refusals)
+                        return
+                    if refusal_wait_started is None:
+                        refusal_wait_started = now
+                    if now - refusal_wait_started < STARTUP_CRITICAL_READ_EXTRA_SECONDS:
+                        # The latch has not had its silence limit yet.
+                        continue
                 # MOR-2841, at budget exhaustion as on main: this is
                 # the only silent-port decision point — there is no
                 # earlier per-pass release, so nothing serves before the
@@ -837,7 +951,9 @@ async def _await_initial_state_acquisition(
                 # critical path break the silence too. A radio that
                 # answers anything has a radio observation, breaks the
                 # silence in _link_answers_nothing, and still fails
-                # through the MOR-2749 defect below.
+                # through the MOR-2749 defect below. (A radio that
+                # answered nothing but refusals waited for the refusal
+                # latch above, MOR-6810.)
                 if not critical_refusal and _link_answers_nothing(server):
                     _serve_with_silent_link(server)
                     return

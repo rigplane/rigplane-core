@@ -48,6 +48,7 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.acquisition_scheduler import (
     AcquisitionRequest,
     AcquisitionScheduler,
+    STARTUP_CRITICAL_READ_EXTRA_SECONDS,
     resolve_available_when,
 )
 from rigplane.core.civ import CivFrame
@@ -3943,6 +3944,13 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     (``web_startup.py``) picks ``DECLARED_READ_REFUSED`` here, so
     dropping ``reason_code=reason_code`` at the call site would turn
     this red.
+
+    MOR-6810: the radio answered nothing else and the backend owns the
+    refusal latch, so before that abort the gate gives the latch its time
+    to say the radio refuses every request. Here the CI-V layer stamps no
+    refusal on the link health, the latch never decides, and the abort
+    comes when that time (MOR-5748's ten seconds) has passed — with the
+    defect it came with before.
     """
 
     FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
@@ -3953,13 +3961,19 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
     assert scheduler.unobserved_startup_paths(()) == (FREQ,)
 
+    budget_reached_at: list[float] = []
+
     def _re_read_with_refusal(now: float) -> None:
         # What the drain does with a refused cadence group: the CI-V
         # layer answers ``FA`` and records the refusal without a defect;
-        # the gate counts the refusals toward the attempt budget.
-        scheduler.record_read_refusal((FREQ,), now=now)
+        # the gate counts the refusals toward the attempt budget. After
+        # the third refusal the radio says nothing more.
+        if not budget_reached_at:
+            scheduler.record_read_refusal((FREQ,), now=now)
+            if scheduler.consecutive_refusals(FREQ) == 3:
+                budget_reached_at.append(now)
 
-    clock = _GateClock(stop_at=6.0)
+    clock = _GateClock(stop_at=30.0)
     clock.on_tick = _re_read_with_refusal
     with _fake_gate_clock(clock):
         with pytest.raises(RuntimeError) as caught:
@@ -3976,6 +3990,94 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     assert (
         parse_startup_abort_reason(message) is StartupAbortReason.DECLARED_READ_REFUSED
     )
+    # MOR-6810: one wait for the refusal latch, then the abort as before.
+    waited = caught.value.critical_read.elapsed_seconds - budget_reached_at[0]
+    assert STARTUP_CRITICAL_READ_EXTRA_SECONDS - 1e-9 <= waited <= 10.05 + 1e-6
+    assert not server._served_with_silent_link
+
+
+def _refusing_radio_profile() -> RadioAcquisitionProfile:
+    """The live frequency (safety-critical) and one optional read."""
+
+    return RadioAcquisitionProfile(
+        provider="test_provider",
+        capabilities=(
+            FieldCapability(path=FREQ, polling=True),
+            FieldCapability(path=STARTUP_OPTIONAL, polling=True),
+        ),
+        field_policies={
+            path: AcquisitionPolicy(cadence_seconds=1.0, freshness_ttl_seconds=15.0)
+            for path in (FREQ, STARTUP_OPTIONAL)
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("radio_behaviour", "serves"),
+    [("refuses-everything", True), ("answers-one-read", False)],
+)
+@pytest.mark.asyncio
+async def test_refused_critical_read_leaves_a_refusing_radio_to_the_latch(
+    radio_behaviour: str, serves: bool
+) -> None:
+    """MOR-6810: refusals alone are settled by the backend's refusal latch.
+
+    Both rows refuse the live frequency on every read.
+    ``refuses-everything``: nothing else answers either, and the CI-V layer
+    stamps every ``FA`` on the link health too. The latch (MOR-5777) trips
+    one silence limit after the first refusal, and the gate releases as it
+    does for a silent link. ``answers-one-read``: one other read answers, so
+    the radio is answering and refuses the critical read — the MOR-4972
+    abort at once. The gate does not wait for the latch there: a radio that
+    answered is not one that refuses every request.
+    """
+
+    FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, _gated_config())
+    scheduler = AcquisitionScheduler(profile=_refusing_radio_profile())
+    radio._acquisition_scheduler = scheduler
+    radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
+    assert set(scheduler.unobserved_startup_paths(())) == {FREQ, STARTUP_OPTIONAL}
+    answer_window = radio._civ_get_timeout
+    link = radio._civ_runtime.reply_health
+
+    def _refuse_frequency(now: float) -> None:
+        # What ``_civ_rx.py`` does on an ``FA``: the scheduler gets the
+        # refusal, the link health the refusal the latch counts.
+        scheduler.record_read_refusal((FREQ,), now=now)
+        link.record_refusal(now, answer_window)
+
+    def _refuses_everything(now: float) -> None:
+        scheduler.record_read_refusal((STARTUP_OPTIONAL,), now=now)
+        _refuse_frequency(now)
+
+    def _answers_one_read(now: float) -> None:
+        server.command_state_store.apply(_observation(STARTUP_OPTIONAL, 1, at=now))
+        link.record_response()
+        _refuse_frequency(now)
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = _refuses_everything if serves else _answers_one_read
+    with _fake_gate_clock(clock):
+        if serves:
+            await _await_initial_state_acquisition(server, sweep=True)
+        else:
+            with pytest.raises(RuntimeError) as caught:
+                await _await_initial_state_acquisition(server, sweep=True)
+
+    assert radio.radio_refusing is serves
+    if serves:
+        assert server._served_with_silent_link is True
+        assert scheduler.startup_defect is None
+        # Released when the latch decided — one silence limit after the
+        # first refusal — not when the wait ran out.
+        assert 2 * answer_window <= clock.now < STARTUP_CRITICAL_READ_EXTRA_SECONDS
+        return
+    assert not server._served_with_silent_link
+    assert "[reason=declared_read_refused]" in str(caught.value)
+    assert caught.value.critical_read.outcome == "refused"
+    assert caught.value.critical_read.elapsed_seconds < 2 * answer_window
 
 
 @pytest.mark.asyncio

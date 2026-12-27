@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Icom LAN: a radio that refuses every request at start-up (it answers each read with a refusal and nothing else, as a switched-off radio does over USB) no longer stops the start with "The radio refused a required safety read." The station comes up not ready, the page says the radio looks switched off, and it is ready again by itself when the radio answers. A radio that answers other reads but refuses the frequency or mode read still stops the start as before. (MOR-6810)
+
 ## [3.6.11rc1] - 2026-12-26
 
 ### Added

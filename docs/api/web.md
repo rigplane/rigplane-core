@@ -1348,7 +1348,13 @@ and `elapsed_seconds` (total web readiness gate time including retries,
 excluding connect/initial fetch and teardown). Unanswered critical reads
 receive at most two extra attempts at the existing acquisition cadence,
 with a ten-second cap on the extension; the first exhausted bound ends
-startup. Refused reads receive no extra budget. Supervisors should retain
+startup. Refused reads receive no extra budget. A radio that answered
+nothing but refusals is not aborted on that budget: the gate first gives
+the backend's own refusal verdict (`radio_refusing`, the latch behind
+`radio_powered_off_likely`) up to those ten seconds, and when it trips the
+server starts not ready instead of exiting; when the radio answered any
+other read, or a safety-critical read went unanswered, the abort is
+immediate. Supervisors should retain
 these fields independently
 of any shortened stderr detail and ignore unknown fields. The human stderr
 line and reason token remain available. The shared wire types and tolerant
@@ -1361,7 +1367,7 @@ test_main_frequency_startup_failure_and_second_start`.
 | Code | Producer |
 |------|----------|
 | `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`, `_record_critical_startup_defect` default) |
-| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`; also the start-up gate when a safety-critical path's refusals reach its attempt budget — refusal wins over unanswered) |
+| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`; also the start-up gate when a safety-critical path's refusals reach its attempt budget — refusal wins over unanswered — unless the radio answered nothing but refusals and its backend's refusal latch trips, in which case the gate serves not ready) |
 | `declared_read_malformed` | declared read answered in another shape (`reason="malformed"`) |
 | `declared_read_timeout` | declared read never answered (`reason="timeout"`, incl. the rigctld client's unanswered critical read) |
 | `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |
