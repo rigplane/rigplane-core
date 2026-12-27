@@ -16,6 +16,7 @@ import {
   guardFormulaCell,
   quoteField,
   stripControlChars,
+  unguardFormulaCell,
 } from './table';
 import {
   NEUTRAL_TONE_CELLS,
@@ -352,8 +353,14 @@ export function exportMemoryCsv(
     }
   });
   // The extra column goes last, and only when a written row needs it: a file
-  // that needs no extra mode stays byte-for-byte as before.
-  const columns = rigplaneModes.some((cell) => cell !== null)
+  // that needs no extra mode stays byte-for-byte as before. A name or comment
+  // the guard gave a second apostrophe needs it too: import undoes that guard
+  // only in a file with the column, so any other file reads as before.
+  const newerReading = (text: string | undefined): boolean =>
+    text !== undefined && unguardFormulaCell(text, true) !== unguardFormulaCell(text);
+  const marked = rigplaneModes.some((cell) => cell !== null)
+    || written.some((cells) => newerReading(cells.Name) || newerReading(cells.Comment));
+  const columns: (MemoryCsvCanonicalColumn | typeof RIGPLANE_MODE_COLUMN)[] = marked
     ? [...exportedColumns(written), RIGPLANE_MODE_COLUMN]
     : exportedColumns(written);
   const neutral: CsvCells = NEUTRAL_TONE_CELLS;

@@ -564,7 +564,7 @@
   "core.memory.csv.matchTwice": "Two columns have the same meaning.",
   "core.memory.csv.modeChoose": "Choose…",
   "core.memory.csv.modeMissing": "Mode for channels without one",
-  "core.memory.csv.modePair": "{written} instead of {real}",
+  "core.memory.csv.modePair": "{real} instead of {written}",
   "core.memory.csv.modeUnsupported": "This radio has no {mode}, channels: {count}. Use instead",
   "core.memory.csv.next": "Next",
   "core.memory.csv.numberInUse": "Number already in use: {count}. These channels are skipped. Tick one to add it under a free number.",

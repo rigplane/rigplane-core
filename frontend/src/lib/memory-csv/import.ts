@@ -89,7 +89,8 @@ const KNOWN_HEADER = new Map<string, MemoryCsvCanonicalColumn>(
 interface RowAccess {
   /**
    * Index of our extra `RigPlane mode` column, or -1 when the file has none.
-   * Its cells never fail a row and never surface as dropped values.
+   * Its cells never fail a row and never surface as dropped values. The
+   * column also marks a file of this export, whose name guard is undone.
    */
   rigplaneAt: number;
   importedAt: (at: number) => boolean;
@@ -450,8 +451,12 @@ function parseRow(
     dtcsPolarity,
   };
 
+  // A file with our extra column comes from this export and reads back with
+  // its name guard undone; any other file reads as before the column existed.
+  const unguard = (text: string): string => unguardFormulaCell(text, access.rigplaneAt === -1);
+
   // Preserve inner spacing; only the edges decide blankness.
-  const name = unguardFormulaCell(access.cell(cells, 'name'));
+  const name = unguard(access.cell(cells, 'name'));
   if (name.length > MAX_MEMORY_CSV_NAME_LENGTH) {
     return fail({ code: 'too-long', column: access.display('name'), value: name.slice(0, MAX_MEMORY_CSV_NAME_LENGTH) });
   }
@@ -459,7 +464,7 @@ function parseRow(
 
   // The documentation enumerates no accepted Mode list, so a mode without a
   // RigPlane spelling of its own passes through; the length is still bounded.
-  const rawMode = unguardFormulaCell(access.cell(cells, 'mode').trim());
+  const rawMode = unguard(access.cell(cells, 'mode').trim());
   if (rawMode.length > MAX_MEMORY_CSV_NAME_LENGTH) {
     return fail({ code: 'too-long', column: access.display('mode'), value: rawMode.slice(0, MAX_MEMORY_CSV_NAME_LENGTH) });
   }
@@ -472,13 +477,14 @@ function parseRow(
   // never read it. The planner picks it only for a radio that has it.
   let rigplaneMode: string | null = null;
   if (access.rigplaneAuto && access.rigplaneAt !== -1) {
-    const rigplaneRaw = (cells[access.rigplaneAt] ?? '').trim();
-    if (rigplaneRaw !== '') {
-      const candidate = unguardFormulaCell(rigplaneRaw);
+    const rigplaneCell = cells[access.rigplaneAt] ?? '';
+    const rigplaneRaw = rigplaneCell.trim();
+    // The whole cell must be clean: trimming would hide a tab or a line break at its edge.
+    if (rigplaneRaw !== '' && !hasControlChars(rigplaneCell)) {
+      const candidate = unguard(rigplaneRaw);
       if (
         isRigplaneModeCellValid(candidate)
-        && exportedCsvMode(candidate).text.toUpperCase()
-          === unguardFormulaCell(access.cell(cells, 'mode').trim()).toUpperCase()
+        && exportedCsvMode(candidate).text.toUpperCase() === rawMode.toUpperCase()
       ) {
         rigplaneMode = candidate;
       }

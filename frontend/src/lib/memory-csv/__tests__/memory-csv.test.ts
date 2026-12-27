@@ -240,22 +240,46 @@ describe('exportMemoryCsv', () => {
       { ...simplex(), channel: 2, name: "'Home" },
       { ...simplex(), channel: 3, name: "''Home" },
       { ...simplex(), channel: 4, name: '@home' },
+      { ...simplex(), channel: 5, name: "''@Home" },
     ]).csv;
-    const [, first, second, third, fourth] = csv.split('\n');
+    const [, first, second, third, fourth, fifth] = csv.split('\n');
     expect(first).toContain("''@Home");
     expect(second).toContain("'Home");
     expect(second).not.toContain("''Home");
     expect(third).toContain("''Home");
     expect(third).not.toContain("'''Home");
     expect(fourth).toContain("'@home");
+    expect(fifth).toContain("'''@Home");
     expect(importMemoryCsv(csv).channels.map((channel) => channel.name)).toEqual([
-      "'@Home", "'Home", "''Home", '@home',
+      "'@Home", "'Home", "''Home", '@home', "''@Home",
     ]);
+  });
+
+  it('adds the extra column, blank, when only a name needs the newer reading, and not otherwise', () => {
+    const marked = exportMemoryCsv([{ ...simplex(), name: "'@Home" }]);
+    expect(marked.csv.split('\n')[0]?.endsWith(',RigPlane mode')).toBe(true);
+    expect(written(marked.csv, 1)['RigPlane mode']).toBe('');
+    expect(importMemoryCsv(marked.csv).channels[0]?.name).toBe("'@Home");
+    // Two apostrophes before anything else, or the one of our own guard, read the same either way.
+    const plain = exportMemoryCsv([{ ...simplex(), name: "''Home" }, { ...simplex(), channel: 2, name: '@home' }]);
+    expect(plain.csv.split('\n')[0]).not.toContain('RigPlane mode');
+    expect(importMemoryCsv(plain.csv).channels.map((channel) => channel.name)).toEqual(["''Home", '@home']);
   });
 
   it("reads a third-party ''Home unchanged", () => {
     const result = importMemoryCsv('Location,Name,Frequency\n1,\'\'Home,145.5');
     expect(result.channels[0]?.name).toBe("''Home");
+  });
+
+  it("keeps ''@Home in a file without the RigPlane mode column: the export before it wrote such a name as it was", () => {
+    const legacy = importMemoryCsv('Location,Name,Frequency\n1,\'\'@Home,145.5');
+    expect(legacy.fileError).toBeNull();
+    expect(legacy.channels[0]?.name).toBe("''@Home");
+    expect(importMemoryCsv('Location,Name,Frequency\n2,\'\'\'@Home,145.5').channels[0]?.name).toBe("'''@Home");
+    const mapped = importMemoryCsv('Name;Frequency\n\'\'@Home;145.5', {
+      mapping: { 0: 'name', 1: 'frequencyHz' },
+    });
+    expect(mapped.channels[0]?.name).toBe("''@Home");
   });
 
   it('keeps a split channel that transmits on its receive frequency through export and back', () => {
@@ -718,12 +742,14 @@ describe('importMemoryCsv', () => {
       '2,145.6,FM,',
       `3,145.7,FM,${'x'.repeat(65)}`,
       '4,145.8,FM,bad\x01cell',
+      // A tab at the edge is a control character too; trimming must not hide it.
+      '5,145.9,FM,FM\t',
     ].join('\n');
     const result = importMemoryCsv(text);
     expect(result.fileError).toBeNull();
-    expect(result.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
-    expect(result.channels.map((channel) => channel.mode)).toEqual(['USB', 'FM', 'FM', 'FM']);
-    expect(result.rows.map((row) => row.rigplaneMode)).toEqual(['DATA-U', null, null, null]);
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true, true, true, true]);
+    expect(result.channels.map((channel) => channel.mode)).toEqual(['USB', 'FM', 'FM', 'FM', 'FM']);
+    expect(result.rows.map((row) => row.rigplaneMode)).toEqual(['DATA-U', null, null, null, null]);
     expect(result.rows.flatMap((row) => row.notes)).toEqual([]);
   });
 

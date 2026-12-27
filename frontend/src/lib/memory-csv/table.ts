@@ -165,9 +165,15 @@ export function guardFormulaCell(text: string): { text: string; changed: boolean
  * is: we never write that shape. A lone apostrophe before `=`, `+`, `-` or
  * `@` is ambiguous (our escaping or a third-party literal) and still reads as
  * our escaping.
+ *
+ * `legacy` reads a file without our `RigPlane mode` column: the export adds
+ * that column whenever the guard gives a text a second apostrophe, so every
+ * other file holds `''@Home` as the name itself. There one apostrophe is
+ * removed from a lone one before `=`, `+`, `-` or `@` only, as the export
+ * before the column existed wrote it.
  */
-export function unguardFormulaCell(text: string): string {
-  return /^'+[=+\-@]/.test(text) ? text.slice(1) : text;
+export function unguardFormulaCell(text: string, legacy = false): string {
+  return (legacy ? /^'[=+\-@]/ : /^'+[=+\-@]/).test(text) ? text.slice(1) : text;
 }
 
 export type DecimalParse =
