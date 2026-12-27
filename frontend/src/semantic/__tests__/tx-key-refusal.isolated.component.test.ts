@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { fromStore, readable } from 'svelte/store';
 
 const h = vi.hoisted(() => ({
   document: null as unknown,
@@ -40,16 +41,20 @@ import { topologyFixtures } from '../fixtures/topologies';
 import { createManagedBrowserDependencies } from '$lib/runtime/tx-controller/browser-dependencies';
 import { ManagedTxController } from '$lib/runtime/tx-controller/managed-controller';
 import { ManagedTransmitError } from '$lib/transport/managed-transmit-client';
-import { validateManagedTransmitDocument } from '$lib/types/managed-transmit';
+import { validateManagedTransmitDocument, type ManagedTransmitIntent } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { setRadioReady } from '$lib/stores/connection.svelte';
 
-const documentFor = (lastError: string | null, observedPtt: 'off' | 'unknown') =>
+const documentFor = (
+  lastError: string | null,
+  observedPtt: 'off' | 'unknown',
+  intent: ManagedTransmitIntent = { kind: 'rx' },
+) =>
   validateManagedTransmitDocument({
     schemaVersion: 1,
     sampledAt: '2026-12-22T00:00:00Z',
     managedTransmit: {
-      status: 'available', intent: { kind: 'rx' }, releaseRequired: false, lastError,
+      status: 'available', intent, releaseRequired: false, lastError,
       notice: null, txReadback: 'supported', lastActuation: null, abortErrors: [],
       tot: { configuredSeconds: null, active: false, remainingMs: null, expiresAt: null },
     },
@@ -71,11 +76,12 @@ beforeEach(() => {
 });
 afterEach(() => { target.remove(); });
 
-async function press(run: () => Promise<void>): Promise<void> {
+async function press(run: (key: HTMLButtonElement, controller: ManagedTxController) => Promise<void>): Promise<void> {
   const browser = createManagedBrowserDependencies();
   const controller = new ManagedTxController(browser.dependencies);
+  const tx = fromStore(readable(controller.snapshot(), (set) => controller.subscribe(set)));
   const component = mount(RxTxSurface, { target, props: {
-    view: topologyFixtures['1/single'], tx: controller.snapshot(), momentary: false,
+    view: topologyFixtures['1/single'], get tx() { return tx.current; }, momentary: false,
     onPttDown: vi.fn(), onPttUp: vi.fn(), onRequestUnkey: vi.fn(),
     onRequestKey: () => { controller.transmitOn(); },
   } });
@@ -84,7 +90,7 @@ async function press(run: () => Promise<void>): Promise<void> {
     const key = target.querySelector('[data-testid="rx-tx-key"]') as HTMLButtonElement;
     expect(key.disabled).toBe(false);
     key.click();
-    await run();
+    await run(key, controller);
   } finally {
     unmount(component);
     controller.dispose();
@@ -111,4 +117,30 @@ describe('MOR-6189 — the server decides about a press in these two states', ()
       expect(warn).toHaveBeenCalledWith('[tx] Latch start refused: radio_refused');
     } finally { warn.mockRestore(); }
   });
+});
+
+it('shows the generic error and clears the transmit control after a refused key', async () => {
+  h.document = documentFor(null, 'off');
+  let refuse!: (error: ManagedTransmitError) => void;
+  h.submit.mockReturnValueOnce(new Promise((_resolve, reject) => { refuse = reject; }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await press(async (key, controller) => {
+      await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
+      h.document = documentFor(null, 'off', { kind: 'transmit' });
+      await controller.refresh();
+      flushSync();
+      expect(key.getAttribute('aria-pressed')).toBe('true');
+
+      h.document = documentFor(null, 'off');
+      refuse(new ManagedTransmitError('other', 409));
+      await vi.waitFor(() => {
+        flushSync();
+        expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+          'error', 'The station could not start transmission.', 'txStartRefused',
+        );
+        expect(key.getAttribute('aria-pressed')).toBe('false');
+      });
+    });
+  } finally { warn.mockRestore(); }
 });

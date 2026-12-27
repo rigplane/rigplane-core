@@ -287,9 +287,8 @@ class AudioSubscription:
 
     async def get(self, timeout: float | None = None) -> AudioPacket | None:
         """Get the next packet (blocks until available or timeout)."""
-        if timeout is not None:
-            return await asyncio.wait_for(self._queue.get(), timeout=timeout)
-        return await self._queue.get()
+        async with asyncio.timeout(timeout):
+            return await self._queue.get()
 
     def get_nowait(self) -> AudioPacket | None:
         """Get a packet without blocking (raises QueueEmpty)."""
