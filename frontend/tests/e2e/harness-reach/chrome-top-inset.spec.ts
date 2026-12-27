@@ -377,16 +377,13 @@ for (const inset of [0, 48]) {
       const { default: Host } = await import(hostPath);
       mount(Host, { target: document.body });
     });
-    const stack = page.locator('.local-extension-stack--floating');
-    await expect(stack).toBeVisible();
-    await fits(stack, inset + 12, 500 - 12);
-    const panels = stack.locator('.local-extension-panel');
+    const panels = page.locator('.local-extension-panel');
     await expect(panels).toHaveCount(2);
-    const stackBox = await stack.boundingBox();
-    await fits(panels.nth(0), stackBox!.y, stackBox!.y + stackBox!.height);
-    await panels.nth(1).scrollIntoViewIfNeeded();
-    await panels.nth(1).getByRole('button', { name: 'Float Geometry B', exact: true }).focus();
-    await fits(panels.nth(1), stackBox!.y, stackBox!.y + stackBox!.height);
+    await fits(panels.nth(0), inset + 12, 500 - 12);
+    await fits(panels.nth(1), inset + 12, 500 - 12);
+    // 1280px has room for both, so neither covers the other.
+    const [first, second] = [await panels.nth(0).boundingBox(), await panels.nth(1).boundingBox()];
+    expect(first!.x + first!.width).toBeLessThanOrEqual(second!.x);
   });
 
   for (const withBar of [false, true]) {
@@ -480,11 +477,11 @@ for (const inset of [0, 48]) {
         const { default: Host } = await import(hostPath);
         mount(Host, { target: document.body });
       }, mode);
-      const stack = page.locator(`.local-extension-stack--${mode}`);
-      await expect(stack).toBeVisible();
+      // A collapsed panel is hidden; its pill is what stays on screen.
+      const surface = page.locator(mode === 'collapsed' ? '.local-extension-pills' : '.local-extension-panel');
+      await expect(surface).toBeVisible();
       const margin = width <= 760 ? 8 : 12;
-      await fits(stack, inset + margin, height - margin);
-      await fits(stack.locator('.local-extension-panel'), inset + margin, height - margin);
+      await fits(surface, inset + margin, height - margin);
     });
   }
 }
