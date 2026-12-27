@@ -861,6 +861,10 @@ class ControlHandler:
     """
 
     _closing: bool = False
+    # CW-send route ingress ("http" or "api"); None on every other seat. A
+    # class default like ``_closing``: a handler built without ``__init__``
+    # reads as no ingress, not as a programmer error.
+    _cw_send_ingress: Literal["http", "api"] | None = None
 
     # Each name's client metadata (params, state path, effect class) lives
     # in ``command_metadata.py``; an unclassified name is published as
@@ -2410,7 +2414,7 @@ class ControlHandler:
                 )
                 if holder is not None and holder != self._tx_owner:
                     raise _ManagedPttRefused(
-                        _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                        _TX_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     ) from exc
                 return {"superseded": True}
             if reason is ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE:
