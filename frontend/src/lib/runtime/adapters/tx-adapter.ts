@@ -33,7 +33,7 @@ let nextLocalAudioGeneration = 0;
 let activeLocalAudioAttempt: LocalAudioAttempt | null = null;
 
 async function startTx(autoSwitchModInput = true): Promise<string | null> {
-  if (activeLocalAudioAttempt?.lifecycle === 'starting') {
+  if (activeLocalAudioAttempt?.lifecycle === 'starting' && !activeLocalAudioAttempt.stopRequested) {
     return 'TX audio start already in progress';
   }
   if (activeLocalAudioAttempt?.lifecycle === 'running') return null;
@@ -54,7 +54,7 @@ async function startTx(autoSwitchModInput = true): Promise<string | null> {
   try {
     err = await runtime.startTx();
   } catch (error) {
-    if (attempt.stopRequested) runtime.stopTx(attempt.stopOptions);
+    if (attempt.stopRequested && attempt.generation === nextLocalAudioGeneration) runtime.stopTx(attempt.stopOptions);
     if (activeLocalAudioAttempt?.generation === attempt.generation) {
       activeLocalAudioAttempt = null;
     }
@@ -62,7 +62,8 @@ async function startTx(autoSwitchModInput = true): Promise<string | null> {
   }
 
   if (attempt.stopRequested) {
-    runtime.stopTx(attempt.stopOptions);
+    // The runtime fences stale captures; a second stop would cancel the newer start.
+    if (attempt.generation === nextLocalAudioGeneration) runtime.stopTx(attempt.stopOptions);
     if (activeLocalAudioAttempt?.generation === attempt.generation) {
       activeLocalAudioAttempt = null;
     }

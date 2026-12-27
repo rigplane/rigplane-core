@@ -816,7 +816,7 @@ def browser_tx_audio_facts(radio: "Radio | None") -> BrowserTxAudioFacts:
         }:
             return unavailable
         required = (
-            audio_route.mod_input_source_named(getattr(radio, "profile", None), "LAN")
+            audio_route.network_mod_input_source(getattr(radio, "profile", None))
             if source is audio_route.TxAudioSource.LAN and CAP_MOD_INPUT_ROUTING in caps
             else None
         )
@@ -4045,17 +4045,13 @@ class AudioHandler:
         try:
             while not self._done.is_set():
                 try:
-                    frame = await asyncio.wait_for(
-                        self._frame_queue.get(),
-                        timeout=0.5,
-                    )
+                    async with asyncio.timeout(0.5):
+                        frame = await self._frame_queue.get()
                     # Wrap send in timeout to detect dead WebSocket connections
                     # If send blocks >5s, connection is likely dead (half-open TCP)
                     try:
-                        await asyncio.wait_for(
-                            self._ws.send_binary(frame),
-                            timeout=5.0,
-                        )
+                        async with asyncio.timeout(5.0):
+                            await self._ws.send_binary(frame)
                     except TimeoutError:
                         logger.warning(
                             "audio: send timeout after %d frames (dead connection), exiting",

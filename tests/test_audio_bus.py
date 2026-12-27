@@ -326,6 +326,27 @@ async def test_next_cancel_while_pending_on_empty_queue_ends_cancelled(bus, mock
     await sub.aclose()
 
 
+@pytest.mark.parametrize("passes_after_delivery", [0, 1, 2])
+async def test_timed_get_keeps_a_cancel_that_meets_a_packet(
+    bus, mock_radio, passes_after_delivery
+):
+    """The timed ``get`` is cancel-safe like ``__anext__`` (MOR-6664)."""
+    sub = bus.subscribe(name="racing-timed-get")
+    await sub.start()
+
+    task = asyncio.create_task(sub.get(timeout=5.0))
+    await asyncio.sleep(0)
+    bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"x"))
+    for _ in range(passes_after_delivery):
+        await asyncio.sleep(0)
+
+    accepted = task.cancel()
+
+    await asyncio.wait({task})
+    assert task.cancelled() is accepted
+    await sub.aclose()
+
+
 async def test_next_cancel_racing_a_delivered_packet_ends_cancelled(bus, mock_radio):
     """A cancel arriving in the same loop pass as packet delivery must win
     (MOR-3575): the iteration ends cancelled and the packet stays queued
