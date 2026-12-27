@@ -6,13 +6,18 @@ serial watchdog and a command waiter's fast reconnect — each ran the serial
 
 The port reopen + identity gate is now the recovery mechanism
 ``CoreRadioSessionLifecycle`` runs under its one recovery slot: a caller that
-finds a recovery in flight joins it and gets its outcome, and a joiner's
-cancellation never reaches the run.  These tests drive the real serial radio
-and the real lifecycle on the existing fake link, on the virtual clock only.
+finds a recovery in flight joins it and gets its outcome; a joiner's
+cancellation never reaches the run, and ``disconnect()`` ends the run and
+waits for it before the port is torn down.  The policy ladder
+(``soft_reconnect``) keeps its behaviour: a cancelled coalesced caller still
+cancels the shared run.  These tests drive the real serial radio and the real
+lifecycle on the existing fake link, on the virtual clock only.
 
-Every behavioural test here fails on the old code: each caller reopened the
-port on its own (the open count), a joiner's cancel killed the shared run,
-and the identity-hold warning said nothing about why the link went silent.
+Most tests here fail on the old code: each caller reopened the port on its
+own (the open count), a disconnect left a shared run opening the port after
+it, a cancelled caller stopped the joined watchdog for good, and the
+identity-hold warning said nothing about why the link went silent.  The
+ladder test pins behaviour older than this change.
 """
 
 from __future__ import annotations
@@ -160,11 +165,12 @@ async def test_soft_reconnect_once_shares_one_attempt_and_its_outcome(
 async def test_cancelled_joiner_does_not_cancel_the_shared_recovery(
     virtual_clock: VirtualClock,
 ) -> None:
-    """A cancelled joiner leaves the run for the caller that still needs it.
+    """A cancelled joiner leaves the run to the caller that started it.
 
-    Before, the joiner's cancellation was forwarded through its await and
-    killed the shared run: the caller that started it saw a foreign
-    ``CancelledError``.
+    The serial watchdog must not lose an attempt in flight because another
+    caller gave up: the joiner's cancellation ends only the joiner.  Before,
+    it was forwarded through the joiner's await and killed the shared run,
+    and the caller that started it saw a foreign ``CancelledError``.
     """
     lc, mech, _events = make_lifecycle()
     mech.queue_ok()
@@ -178,8 +184,8 @@ async def test_cancelled_joiner_does_not_cancel_the_shared_recovery(
         await release.wait()
 
     mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
-    first = asyncio.ensure_future(lc.soft_reconnect())
-    second = asyncio.ensure_future(lc.soft_reconnect())
+    first = asyncio.ensure_future(lc.soft_reconnect_once())
+    second = asyncio.ensure_future(lc.soft_reconnect_once())
     try:
         await _until(
             virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
@@ -196,7 +202,7 @@ async def test_cancelled_joiner_does_not_cancel_the_shared_recovery(
         assert not recovery.done()
         assert recovery.cancelling() == 0
         assert not first.done()
-        assert lc.state is LifecycleState.RECOVERING
+        assert lc.state is LifecycleState.CONNECTED
         assert lc._recovery_waiters == {first: recovery}
 
         release.set()
@@ -212,10 +218,57 @@ async def test_cancelled_joiner_does_not_cancel_the_shared_recovery(
         await lc.disconnect()
 
 
-async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
+async def test_cancelled_driver_hands_its_joiner_an_error_not_a_cancel(
     virtual_clock: VirtualClock,
 ) -> None:
-    """An external stop still cancels the run; its callers keep the cancel."""
+    """A joiner outlives the cancellation of the caller that started the run.
+
+    Cancelling that caller ends the run (it awaits the run itself).  A joiner
+    that was not itself cancelled gets a recoverable error, as for a
+    superseded run: the run's ``CancelledError`` would read as the joiner's
+    own shutdown, and the serial watchdog would stop retrying for good.
+    """
+    lc, mech, _events = make_lifecycle()
+    mech.queue_ok()
+    await lc.connect()
+    release = asyncio.Event()
+
+    async def parked_once() -> None:
+        await release.wait()
+
+    mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
+    first = asyncio.ensure_future(lc.soft_reconnect_once())
+    second = asyncio.ensure_future(lc.soft_reconnect_once())
+    try:
+        await _until(
+            virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
+        )
+        recovery = lc._recover_task
+        assert recovery is not None
+
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert recovery.cancelled()
+        with pytest.raises(ConnectionError) as caught:
+            await second
+        assert str(caught.value) == "session recovery was cancelled"
+        assert lc._recover_task is None
+        assert lc._recovery_waiters == {}
+        # Nothing of the policy ladder ran: no release, no state event.
+        assert lc.state is LifecycleState.CONNECTED
+        assert mech.release_calls == 0
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await lc.disconnect()
+
+
+async def test_cancelled_ladder_caller_ends_the_shared_run_as_before(
+    virtual_clock: VirtualClock,
+) -> None:
+    """The policy ladder is unchanged: a cancelled coalesced caller cancels
+    the shared run, and the caller that started it sees the cancel too."""
     lc, mech, _events = make_lifecycle()
     mech.queue_ok()
     await lc.connect()
@@ -227,6 +280,43 @@ async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
     mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
     first = asyncio.ensure_future(lc.soft_reconnect())
     second = asyncio.ensure_future(lc.soft_reconnect())
+    try:
+        await _until(
+            virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
+        )
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert lc._recover_task is None
+        assert lc._recovery_waiters == {}
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await lc.disconnect()
+
+
+async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
+    virtual_clock: VirtualClock,
+) -> None:
+    """An external stop still cancels the run; its callers keep the cancel.
+
+    Nobody's cancellation reaches this run but its driver's, so the owner's
+    teardown ends it through ``stop_recovery()`` — and no caller was
+    cancelled, so none may get an error instead of the teardown cancel.
+    """
+    lc, mech, _events = make_lifecycle()
+    mech.queue_ok()
+    await lc.connect()
+    release = asyncio.Event()
+
+    async def parked_once() -> None:
+        await release.wait()
+
+    mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
+    first = asyncio.ensure_future(lc.soft_reconnect_once())
+    second = asyncio.ensure_future(lc.soft_reconnect_once())
     try:
         await _until(
             virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
@@ -285,12 +375,14 @@ async def test_two_soft_reconnects_open_the_port_once_and_gate_once(
     try:
         await _until(virtual_clock, link.open_entered.is_set, "the port open")
         epoch = radio._civ_epoch
+        recovery = radio._session_lifecycle._recover_task
         # The second caller found the recovery in flight and joined it: no
         # second open, no retired generation, and it waits for the outcome.
+        assert recovery is not None
         assert link.opens == 2  # the initial connect + this recovery's reopen
         assert not second.done()
-        assert radio._session_lifecycle.recovery_awaited_by(second)
-        assert radio._session_lifecycle.recovery_awaited_by(first)
+        assert radio._session_lifecycle._recovery_waiters.get(second) is recovery
+        assert radio._session_lifecycle._recovery_waiters.get(first) is recovery
         assert radio._civ_epoch == epoch
         assert radio.conn_state is RadioConnectionState.RECONNECTING
 
@@ -347,8 +439,10 @@ async def test_watchdog_tick_joins_a_command_waiters_recovery(
         # Past several watchdog ticks: the first one joins, the loop waits.
         await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
         assert link.opens == 2
-        assert radio._session_lifecycle.recovery_awaited_by(watchdog)
-        assert radio._session_lifecycle.recovery_awaited_by(kick)
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None
+        assert radio._session_lifecycle._recovery_waiters.get(watchdog) is recovery
+        assert radio._session_lifecycle._recovery_waiters.get(kick) is recovery
         assert not watchdog.done() and not kick.done()
 
         link.open_release.set()
@@ -428,9 +522,10 @@ async def test_disconnect_during_the_shared_recovery_is_not_undone(
 ) -> None:
     """The owner disconnects while two callers wait on one recovery.
 
-    The disconnect fences the run by its epochs, as it always did: the late
-    identity answer lands on nothing, both callers return, and nothing
-    latches CONNECTED again.
+    The disconnect ends the run on purpose and waits for it before the
+    teardown: both callers get the teardown ``CancelledError``, the port the
+    run had opened is closed, the late identity answer lands on nothing, and
+    nothing latches CONNECTED again.
     """
     _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _HoldingSerialLink()
@@ -449,15 +544,17 @@ async def test_disconnect_during_the_shared_recovery_is_not_undone(
         link.open_release.set()
         await _until(virtual_clock, gate.entered.is_set, "the identity gate")
         assert gate.reads == 1
+        assert link.connected
 
         await _disconnect_driven(radio, virtual_clock)
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        # The run ended inside disconnect(): neither caller is left waiting.
+        assert owner_call.done() and joiner.done()
+        assert owner_call.cancelled() and joiner.cancelled()
+        assert not link.connected
 
-        gate.release.set()
-        await _until(virtual_clock, owner_call.done, "the owner call to return")
-        await _until(virtual_clock, joiner.done, "the joiner to return")
-        await owner_call
-        await joiner
+        gate.release.set()  # nothing is left to answer
+        await _settled(virtual_clock)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert not radio.connected
@@ -474,6 +571,132 @@ async def test_disconnect_during_the_shared_recovery_is_not_undone(
         link.open_release.set()
         gate.release.set()
         await asyncio.gather(owner_call, joiner, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_disconnect_ends_a_recovery_waiting_for_the_port_open(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner disconnects while a shared recovery waits for the port.
+
+    The field shape of the leak: a command waiter's kick started the
+    recovery and the running watchdog joined it.  Stopping the watchdog used
+    to leave the run alive — it was only a joiner — and nothing else stopped
+    it: ``disconnect()`` tore the link down and returned, the late open then
+    installed a writer, and the retired attempt's epoch check threw that
+    writer away without closing it.  The port stayed open after
+    ``disconnect()``.  Now the disconnect ends the run and waits for it
+    before the teardown: the open is cancelled and no writer is installed.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)  # the watchdog stays running
+    watchdog = radio._civ_data_watchdog_task
+    assert watchdog is not None
+    _vanish(link)
+
+    kick = radio._civ_runtime._get_or_start_fast_reconnect_task()
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        # Past several watchdog ticks: the first one joins the kick's run.
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
+        assert link.opens == 2
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None
+        assert radio._session_lifecycle._recovery_waiters.get(watchdog) is recovery
+        assert radio._session_lifecycle._recovery_waiters.get(kick) is recovery
+
+        await _disconnect_driven(radio, virtual_clock)
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        # The watchdog's stop did not reach the run; the owner's did, and
+        # disconnect() waited for it before tearing the link down.
+        assert watchdog.done()
+        assert recovery.cancelled(), "the shared run outlived disconnect()"
+        assert kick.cancelled()
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+        assert not link.connected
+
+        # The port "comes back" after the disconnect: the cancelled open
+        # resumes nothing, so no writer is installed and no port stays open.
+        link.open_release.set()
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
+        assert link.opens == 2
+        assert not link.connected, "a port opened after disconnect() returned"
+        assert not link.ready
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not radio.connected
+    finally:
+        link.open_release.set()
+        await asyncio.gather(kick, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_watchdog_joined_to_a_cancelled_caller_keeps_retrying(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled caller is not the joined watchdog's own shutdown.
+
+    A direct ``soft_reconnect()`` call starts the recovery and the
+    watchdog's next tick joins it.  Cancelling that caller ends the run — it
+    awaited the run itself.  Before, the watchdog got the run's
+    ``CancelledError`` out of its join and left its loop for good.  It now
+    gets an error, as for a superseded run, backs off, and its next tick
+    recovers the link on its own.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)  # the watchdog stays running
+    watchdog = radio._civ_data_watchdog_task
+    assert watchdog is not None
+    gate = _IdentityGate(radio)
+    _vanish(link)
+
+    owner_call = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None
+        assert radio._session_lifecycle._recovery_waiters.get(watchdog) is recovery
+        assert radio._session_lifecycle._recovery_waiters.get(owner_call) is recovery
+
+        owner_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner_call
+        await _settled(virtual_clock)
+        assert recovery.cancelled()
+        assert not watchdog.done(), "the watchdog left its loop on a foreign cancel"
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+
+        # The port is back and opens at once: after its backoff the
+        # watchdog's own attempt — a second open, one identity gate — wins.
+        link.hold_opens = False
+        gate.release.set()
+
+        def retry_finished() -> bool:
+            lifecycle = radio._session_lifecycle
+            return radio.connected and lifecycle._recover_task is None
+
+        await virtual_clock.elapse_until(
+            retry_finished, limit=5.0, description="the watchdog's own retry"
+        )
+        assert link.opens == 3
+        assert gate.reads == 1
+        assert not watchdog.done()
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(owner_call, return_exceptions=True)
         await _disconnect_driven(radio, virtual_clock)
 
 

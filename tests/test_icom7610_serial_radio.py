@@ -4436,15 +4436,13 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
             description="the gate read to be entered",
         )
         await _disconnect_driven(radio, virtual_clock)
-        gate.set()
-        await _drive_task(
-            virtual_clock,
-            soft_reconnect_task,
-            total=5.0,
-            step=0.01,
-            description="the abandoned gate to return",
-        )
-        await soft_reconnect_task
+        # MOR-6836: the owner's stop ends the shared recovery inside
+        # ``disconnect()`` and waits for it — the abandoned gate is
+        # cancelled, never answered, so the late silence has nothing to
+        # land on at all.
+        assert soft_reconnect_task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4493,15 +4491,11 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
             description="the gate read to be entered",
         )
         await _disconnect_driven(radio, virtual_clock)
-        gate.set()
-        await _drive_task(
-            virtual_clock,
-            soft_reconnect_task,
-            total=5.0,
-            step=0.01,
-            description="the abandoned gate to return",
-        )
-        await soft_reconnect_task
+        # MOR-6836: as above — the run is cancelled inside ``disconnect()``,
+        # so the late valid payload is never read at all.
+        assert soft_reconnect_task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4550,17 +4544,12 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
             description="the gate read to be entered",
         )
         await _disconnect_driven(radio, virtual_clock)
-        gate.set()
-        await _drive_task(
-            virtual_clock,
-            soft_reconnect_task,
-            total=5.0,
-            step=0.01,
-            description="the failing gate to convert the error",
-        )
-        with pytest.raises(ConnectionError) as exc_info:
+        # MOR-6836: as above — the run is cancelled inside ``disconnect()``,
+        # so the late read error is never raised at all; what matters is
+        # the same end state: nothing of the failed gate survives the stop.
+        assert soft_reconnect_task.done()
+        with pytest.raises(asyncio.CancelledError):
             await soft_reconnect_task
-        assert isinstance(exc_info.value.__cause__, OSError)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None

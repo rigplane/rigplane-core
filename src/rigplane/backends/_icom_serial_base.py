@@ -829,6 +829,14 @@ class _IcomSerialRadioBase(CoreRadio):
             self._serial_deferred_audio = None
             self._civ_runtime._notify_change("connection_facts_changed", {})
             await self._stop_civ_data_watchdog()
+            # MOR-6836: a recovery is shared, and stopping the watchdog does
+            # not stop it — the watchdog only joined it, and a command
+            # waiter's kick is not stopped here at all. End the run and wait
+            # until it has unwound, before the port is torn down: a run still
+            # waiting for the port to open would install its writer after
+            # this teardown, and its retired-attempt epoch check throws that
+            # writer away without closing it.
+            await self._session_lifecycle.stop_recovery()
             await self._stop_serial_audio_driver()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 await self._stop_civ_worker()
