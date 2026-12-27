@@ -1438,12 +1438,11 @@ class ManagedTxAuthority:
             action == "ptt_up"
             and owner is not None
             and self._state.intent.kind is ManagedTxIntentKind.RX
+            and not self._abort_fence.unrecorded_tx
         ):
-            # MOR-6828: an unkey with nothing keyed is an accepted no-op,
-            # with or without a provider. That includes MOR-5777: this
-            # owner's transmission was already ended here (its link was
-            # lost, the radio refused the key) and its release is owed.
-            # An owed release stays on the books for its own retries.
+            # MOR-6828: accept an idle unkey or leave an owed release to
+            # its existing retries. Unrecorded TX can remain on the air
+            # after those retries give up, even with RX intent.
             return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED), False
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":

@@ -34,6 +34,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxOutcome,
     ReleasePlan,
 )
+from rigplane.testing.timing import VirtualClock
 
 
 @dataclass
@@ -217,7 +218,7 @@ class _Answering:
     """
 
     answers: bool
-    clock: FakeClock | None = None
+    clock: FakeClock | VirtualClock | None = None
     period: float = 0.0
     last: float = float("-inf")
 
@@ -623,6 +624,40 @@ async def test_tot_expiry_uses_the_single_scheduler_and_force_off() -> None:
     assert fence.calls == 1
     assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
     await managed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_ptt_up_after_unconfirmed_tot_release_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    lane, fence = FakeLane(), FakeFence()
+    probe = _Answering(False, clock=virtual_clock)
+    managed = ManagedTxAuthority(
+        lane,
+        FakeConfigStore(10),
+        fence,
+        provider_generation=7,
+        clock=virtual_clock,
+        radio_tx=probe,
+    )
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.answers = True
+        lane.results.extend([ActuationResult.UNCERTAIN] * 20)
+        await virtual_clock.elapse_until(
+            lambda: fence.unrecorded_tx, limit=20, description="unconfirmed TOT release"
+        )
+        state = (await managed.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX
+        assert not state.release_required
+        written = list(lane.effects)
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.REJECTED
+        assert lane.effects == written
+    finally:
+        lane.results.clear()
+        await managed.force_off()
+        await managed.close()
 
 
 @pytest.mark.asyncio
