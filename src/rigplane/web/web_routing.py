@@ -273,7 +273,7 @@ def _transmission_end_classifier(path: str) -> Callable[[object], bool] | None:
     handler's own parsing, and raw transactions with the exact frame
     the handler would send. Remote mode never peeks the
     managed-transmit command (it passes that path through untouched).
-    Any other path has no exemption and keeps today's refusal.
+    The CW stop route needs no body and is exempted directly in both branches.
     """
     if path == "/api/v1/managed-transmit/command":
         return _managed_force_off_body
@@ -387,22 +387,18 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
 
     The ``api`` data channel carries no controller fence of its own —
     every request runs through the shared HTTP gate with whatever key it
-    carries — so transmit-capable bodies are refused here, before
+    carries — so the TX-capable bodies listed below are refused here, before
     dispatch, with the same ``controller_tx_unsupported`` code the control
     seat raises (answered as HTTP 403 ``{"error": code}``, the existing
     controller error style). Transmission ends pass (None), like the
-    control and remote HTTP route gates; anything unclassifiable (a wrong
-    method, a neutral route, a malformed body) passes through to the
-    shared dispatch, which answers with its own error. Covers single
-    commands, every batch step (typed and raw), CW send, raw CI-V
-    transactions, and managed ``transmit_on``; ``force_off`` and the exact
-    transmission-end frames pass.
+    control and remote HTTP route gates. Unclassifiable bodies pass
+    through to the shared dispatch for its own checks. Covers single
+    commands, every batch step (typed and raw), raw CI-V transactions, and
+    managed ``transmit_on``. Dedicated CW send passes here, and the shared
+    gate then requires a live controller key for it on this channel.
+    ``force_off`` and the exact transmission-end frames pass.
     """
     if method != "POST":
-        return None
-    if path == "/api/v1/radio/cw/send":
-        if isinstance(payload, dict) and isinstance(payload.get("text"), str):
-            return "controller_tx_unsupported"
         return None
     if path == "/api/v1/managed-transmit/command":
         if isinstance(payload, dict) and payload.get("operation") == "transmit_on":
@@ -447,14 +443,13 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
 # The ``api`` data channel (rigplane.web.api_channel) serves from this same
 # table: every ``/api/v1/*`` entry is reachable, with the entry's method
 # set enforced. The router has no notion of "routes the UI needs", so
-# there is no per-route api flag — reachability follows routing. TX safety
-# is per-body, not per-route: before dispatch the channel refuses
-# transmit-capable bodies (single commands, every batch step, CW send, raw
+# there is no per-route api flag — reachability follows routing. Before
+# dispatch the channel refuses transmit-capable bodies (single commands, every batch step, raw
 # transactions, managed transmit_on) with 403 ``controller_tx_unsupported``
-# via :func:`api_channel_tx_refusal`, while transmission ends pass through
-# to the shared dispatch. A routed path under the wrong method answers 404
-# on that transport (it never reaches dispatch); over HTTP the same request
-# answers 405.
+# via :func:`api_channel_tx_refusal`. Dedicated CW send and transmission ends
+# pass through to the shared dispatch. A routed path under the wrong method
+# answers 404 on that transport (it never reaches dispatch); over HTTP the
+# same request answers 405.
 # ---------------------------------------------------------------------------
 
 #: One table route's handler: the branch body the old if-chain ran.
@@ -816,8 +811,8 @@ async def _handle_route_tail_get(
 
 #: Every ``/api/v1/*`` path the HTTP router serves. ``_dispatch_http_routes``
 #: matches path here and enforces the entry's method set; the ``api`` data
-#: channel serves every entry too, refusing transmit-capable bodies before
-#: dispatch via :func:`api_channel_tx_refusal`.
+#: channel serves every entry too, subject to :func:`api_channel_tx_refusal`
+#: and the shared controller gate.
 API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(None, "/api/v1/controller", _handle_route_controller),
     ApiRoute(None, "/api/v1/controller/mode", _handle_route_controller),
@@ -1032,8 +1027,19 @@ async def dispatch_http_with_controller_gate(
     if route is not None and route.handler is _handle_route_controller:
         await route.handler(server, writer, method, path, headers, reader, query)
         return
+    cw_stop = method == "POST" and path == "/api/v1/radio/cw/stop"
+    api_cw_send = (
+        method == "POST"
+        and path == "/api/v1/radio/cw/send"
+        and writer.get_extra_info("rigplane_api_channel") is True
+    )
     controller = getattr(server, "_controller", None)
     if not isinstance(controller, ControllerAuthority):
+        if api_cw_send:
+            await server._send_json(
+                writer, 503, "Service Unavailable", {"error": "controller_not_ready"}
+            )
+            return
         await _dispatch_http_routes(
             server, writer, method, path, headers, reader, query
         )
@@ -1044,7 +1050,8 @@ async def dispatch_http_with_controller_gate(
         # control, so remote mode admits it like the managed-TX command.
         # The api data channel never reaches it: its signalling-prefix
         # refusal runs before this gate.
-        if path in (
+        # CW stop only ends keyer playback and needs no body to classify.
+        if cw_stop or path in (
             "/api/v1/managed-transmit/command",
             "/api/v1/transport/webrtc/close",
         ):
@@ -1085,8 +1092,8 @@ async def dispatch_http_with_controller_gate(
                     raise ControllerError("controller_local_required")
                 if buffered is not None:
                     reader = buffered
-            elif classifier is None and (
-                path != "/api/v1/eibi/fetch" or method != "POST"
+            elif classifier is None and not (
+                api_cw_send or (path == "/api/v1/eibi/fetch" and method == "POST")
             ):
                 raise ControllerError("controller_local_required")
             ticket = controller.credential((headers or {}).get("x-rigplane-controller"))
@@ -1111,8 +1118,17 @@ async def dispatch_http_with_controller_gate(
     # like a keyless request does, instead of answering 403.
     key = (headers or {}).get("x-rigplane-controller")
     try:
-        ticket = controller.capture() if key is None else controller.credential(key)
+        ticket = (
+            controller.capture()
+            if key is None and not api_cw_send
+            else controller.credential(key)
+        )
     except ControllerError as exc:
+        if cw_stop:
+            await _dispatch_http_routes(
+                server, writer, method, path, headers, reader, query
+            )
+            return
         if key is not None and method == "POST":
             classifier = _transmission_end_classifier(path)
             if classifier is not None:

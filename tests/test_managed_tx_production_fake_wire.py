@@ -41,14 +41,14 @@ class _DelayedWire:
         self.wire_changed = asyncio.Event()
         self.raw_ptt: list[bool] = []
 
-    async def finish(self, on: bool, is_current: Callable[[], bool]) -> None:
+    async def finish(self, on: bool, is_current: Callable[[], bool] | None) -> None:
         if on:
             self.on_started.set()
             try:
                 await self.release_on.wait()
             except asyncio.CancelledError:
                 await self.release_on.wait()
-        if is_current():
+        if is_current is None or is_current():
             self.wire.append(on)
             self.wire_changed.set()
 
@@ -165,10 +165,8 @@ class _RigctldActuator(_DelayedWire):
         self,
         on: bool,
         *,
-        is_current: Callable[[], bool],
-        urgent: bool,
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
-        del urgent
         await self.finish(on, is_current)
 
     async def _read_ptt(
