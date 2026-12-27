@@ -8,14 +8,16 @@ The port reopen + identity gate is now the recovery mechanism
 ``CoreRadioSessionLifecycle`` runs under its one recovery slot: a caller that
 finds a recovery in flight joins it and gets its outcome — while it opens the
 port and while its identity gate checks alike; a joiner's cancellation never
-reaches the run.  The owner's stop is one invariant in the serial base: from
-the first line of ``disconnect()`` until the port is closed no recovery is
-admitted (a plain connection error), the in-flight run is ended and drained
-before the port is torn down, its live callers get that error rather than a
-``CancelledError`` they would read as their own shutdown, and a cancellation
-of ``disconnect()`` never skips the physical close: it is held back
-everywhere in the teardown but its two steps built to take it (the managed
-TX release, the pump join), where it is handed over as before.  The policy
+reaches the run.  The owner's stop is one shared teardown in the serial base:
+overlapping ``disconnect()`` calls await the one teardown task, a recovery
+is admitted while it runs (a managed TX shutdown that still owes its
+release gets the restored port for the TX OFF), the in-flight run is ended
+and drained before the port is torn down, its live callers get that error
+rather than a ``CancelledError`` they would read as their own shutdown, and
+a cancellation of ``disconnect()`` — a second one too — never skips the
+physical close: it is held back everywhere in the teardown but its two
+steps built to take it (the managed TX release, the pump join), where it
+is handed over as before.  The policy
 ladder (``soft_reconnect``) keeps its behaviour: a cancelled coalesced
 caller still cancels the shared run.  These tests drive the real serial
 radio and the real lifecycle on the existing fake link, on the virtual
@@ -747,26 +749,28 @@ async def test_disconnect_ends_a_recovery_waiting_for_the_port_open(
 
 
 @pytest.mark.timeout(30)
-async def test_no_recovery_is_admitted_until_the_port_is_closed(
+async def test_recovery_is_admitted_during_the_teardown(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A recovery asked for during the owner's teardown is refused.
+    """A recovery asked for during the owner's teardown is admitted.
 
-    The teardown spends time in its audio cleanup with the old control
-    shim still live, so a CI-V command's kick can arrive there.  That
-    recovery captured the already-advanced owner-stop epoch, reopened the
-    port after ``disconnect()`` returned and latched CONNECTED on it.  From
-    the first line of ``disconnect()`` to the closed port it now gets a
-    plain connection error and starts nothing; ``connect()`` afterwards
+    A managed TX shutdown may already be running when this disconnect
+    arrives (the first SIGTERM started it, the web server still serves),
+    with USB briefly gone and the radio still keyed: that shutdown can
+    only send its TX OFF once the watchdog gets the port back.  The
+    teardown therefore does not refuse the recovery — it starts, under
+    the one recovery slot — where the old ban made every watchdog attempt
+    fail until the release window had closed.  Here the run is stopped
+    again before the teardown finishes, and ``connect()`` afterwards
     works normally.
     """
     _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _HoldingSerialLink()
     radio = _gate_radio(link)
     await _connect_driven(radio, virtual_clock)
-    await radio._stop_civ_data_watchdog()  # only the late kick acts
-    _vanish(link)  # a reopen here would park with its open pending
+    await radio._stop_civ_data_watchdog()  # only the late caller acts
+    _vanish(link)  # a reopen here parks with its open pending
     in_cleanup = asyncio.Event()
     cleanup_release = asyncio.Event()
     real_cleanup = radio._stop_serial_audio_driver
@@ -779,20 +783,22 @@ async def test_no_recovery_is_admitted_until_the_port_is_closed(
     radio._stop_serial_audio_driver = _held_audio_cleanup  # type: ignore[method-assign]
 
     disconnect_task = asyncio.create_task(radio.disconnect())
+    recovery: asyncio.Task[None] | None = None
     try:
         await _until(virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup")
         assert radio._civ_transport is not None  # the old shim is still live
 
-        late = radio._civ_runtime._get_or_start_fast_reconnect_task()
-        await _settled(virtual_clock)
-        assert late.done(), "a recovery started during the teardown"
-        with pytest.raises(ConnectionError) as caught:
-            late.result()
-        assert "being disconnected" in str(caught.value)
-        assert not radio._session_lifecycle.recovery_in_flight()
+        recovery = asyncio.create_task(radio.soft_reconnect())
+        await _until(virtual_clock, link.open_entered.is_set, "the recovery's open")
+        assert not recovery.done(), "the teardown refused the recovery"
+        assert radio._session_lifecycle.recovery_in_flight()
+        assert link.opens == 2  # the initial connect + this recovery's reopen
+
+        # End the run again; the teardown then finishes on its own.
+        await radio._session_lifecycle.stop_recovery()
+        with pytest.raises(ConnectionError):
+            await recovery
         assert radio._session_lifecycle._recover_task is None
-        assert radio._session_lifecycle._recovery_waiters == {}
-        assert link.opens == 1  # the initial connect only
 
         cleanup_release.set()
         await virtual_clock.elapse_until(
@@ -801,22 +807,84 @@ async def test_no_recovery_is_admitted_until_the_port_is_closed(
         await disconnect_task
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert not link.connected
-        # The held open never happened, and "the port coming back" opens nothing.
-        link.open_release.set()
-        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
-        assert link.opens == 1
-        assert not link.connected
+        assert radio._serial_teardown_task is None
 
         # The stop is over: connect() works normally.
         link.hold_opens = False
         await _connect_driven(radio, virtual_clock)
         assert radio.connected
-        assert link.opens == 2
+        assert link.opens == 3
     finally:
         cleanup_release.set()
         link.open_release.set()
         link.hold_opens = False
         await asyncio.gather(disconnect_task, return_exceptions=True)
+        if recovery is not None:
+            await asyncio.gather(recovery, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_overlapping_disconnects_await_one_teardown(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two ``disconnect()`` calls at once run one teardown, not two.
+
+    Both callers await the same teardown task: the second call creates
+    nothing of its own, so its completion cannot lift anything while the
+    first teardown still runs, and the audio cleanup — the teardown body
+    — runs once.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    in_cleanup = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    cleanups = 0
+    real_cleanup = radio._stop_serial_audio_driver
+
+    async def _held_audio_cleanup() -> None:
+        nonlocal cleanups
+        cleanups += 1
+        in_cleanup.set()
+        await cleanup_release.wait()
+        await real_cleanup()
+
+    radio._stop_serial_audio_driver = _held_audio_cleanup  # type: ignore[method-assign]
+
+    first = asyncio.create_task(radio.disconnect())
+    second: asyncio.Task[None] | None = None
+    try:
+        await _until(virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup")
+        teardown = radio._serial_teardown_task
+        assert teardown is not None
+
+        second = asyncio.create_task(radio.disconnect())
+        await _settled(virtual_clock)
+        assert radio._serial_teardown_task is teardown
+        assert cleanups == 1
+        assert not first.done() and not second.done()
+
+        cleanup_release.set()
+        await virtual_clock.elapse_until(
+            lambda: first.done() and second.done(),
+            limit=5.0,
+            description="both disconnects to finish",
+        )
+        await first
+        await second
+        assert cleanups == 1
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not link.connected
+        assert radio._serial_teardown_task is None
+    finally:
+        cleanup_release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        if second is not None:
+            await asyncio.gather(second, return_exceptions=True)
         await _disconnect_driven(radio, virtual_clock)
 
 
@@ -953,7 +1021,78 @@ async def test_cancelled_disconnect_abandons_the_pump_join_it_reaches_later(
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert not link.connected
         assert radio._civ_rx_task is None
-        assert not radio._serial_owner_stopping
+        assert radio._serial_teardown_task is None
+    finally:
+        blocked.set()
+        cleanup_release.set()
+        await asyncio.gather(disconnect_task, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_second_cancel_does_not_abandon_the_teardown(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second cancellation of ``disconnect()`` still waits for the close.
+
+    The first cancel is held back until the teardown's pump join, as in
+    ``test_cancelled_disconnect_abandons_the_pump_join_it_reaches_later``.
+    A second cancel arriving in that wait used to abort it at once — the
+    caller left before ``SerialSessionDriver.disconnect()`` had run.  It
+    is now absorbed the same way: the caller only leaves, cancelled, once
+    the port is closed.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _GateSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    await radio._civ_runtime.stop_pump()
+    radio._conn_state = RadioConnectionState.RECONNECTING
+    joining = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def _pump_that_swallows_its_cancel() -> None:
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            joining.set()
+            await blocked.wait()
+
+    radio._civ_rx_task = asyncio.create_task(_pump_that_swallows_its_cancel())
+    in_cleanup = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    real_cleanup = radio._stop_serial_audio_driver
+
+    async def _held_audio_cleanup() -> None:
+        in_cleanup.set()
+        await cleanup_release.wait()
+        await real_cleanup()
+
+    radio._stop_serial_audio_driver = _held_audio_cleanup  # type: ignore[method-assign]
+
+    disconnect_task = asyncio.create_task(radio.disconnect())
+    try:
+        await _until(virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup")
+        disconnect_task.cancel()
+        await _settled(virtual_clock)
+        assert not disconnect_task.done(), "the teardown was abandoned"
+
+        disconnect_task.cancel()
+        await _settled(virtual_clock)
+        assert not disconnect_task.done(), "the second cancel abandoned the teardown"
+        assert link.connected, "the port was closed before its teardown ran"
+
+        cleanup_release.set()
+        await _until(virtual_clock, joining.is_set, "the pump join")
+        await _until(virtual_clock, disconnect_task.done, "the cancelled disconnect")
+        with pytest.raises(asyncio.CancelledError):
+            await disconnect_task
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not link.connected
+        assert radio._civ_rx_task is None
+        assert radio._serial_teardown_task is None
     finally:
         blocked.set()
         cleanup_release.set()
