@@ -313,8 +313,10 @@ def test_failed_pid_write_does_not_leave_a_clean_exit_hint(tmp_path: Path) -> No
         assert _exchange_hint(handle, record, "123") is None
         assert handle.getvalue() == b""
     # The record itself was landed first: the failed hint write cannot
-    # leave the earlier clean verdict behind.
-    assert record.read_bytes() == b"\0123"
+    # leave the earlier clean verdict behind. It holds the new pid hint:
+    # the offset byte, then the pid. (Written as two literals: b"\0123"
+    # would parse the octal escape \012 and compare against b"\n3".)
+    assert record.read_bytes() == b"\0" + b"123"
 
 
 def _killed_before_landing(_source: object, _destination: object) -> None:
