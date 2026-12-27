@@ -2052,6 +2052,16 @@ async def test_holders_unkey_is_admitted_after_ingress_closes_for_shutdown() -> 
     try:
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         managed.close_ingress_for_shutdown()
+        before = await managed.snapshot()
+        written = list(lane.effects)
+        stale = await managed.start_ptt_submission(
+            False, "owner", _if_held=lambda: False
+        )
+        assert stale.outcome is ManagedTxOutcome.ACCEPTED
+        assert await stale.wait_settlement() is None
+        assert await managed.snapshot() == before
+        assert lane.effects == written
+
         release = await managed.submit_ptt(False, "owner")
         assert release.outcome is ManagedTxOutcome.ACCEPTED
         await release.wait_settlement()

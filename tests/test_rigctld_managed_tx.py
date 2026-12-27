@@ -34,6 +34,7 @@ import socket
 import struct
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 
@@ -50,6 +51,10 @@ from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
+from rigplane.runtime.managed_tx_state import ActuationOperation
+from rigplane.testing.timing import await_until
+from test_rigctl_ws_channel import _FakeWs, _channel, _send
+from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
 from test_web_recovery_durable_off import _Provider
 
 _SESSION = "rigctld-client-1"
@@ -698,46 +703,66 @@ async def test_teardown_shuts_the_door_before_it_starts_retiring_sessions(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("same_session", [False, True], ids=["tcp", "session-channels"])
 async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
-    managed: _MakeManaged,
+    managed_ingress: Any,  # noqa: F811
+    same_session: bool,
 ) -> None:
-    """An OFF carrying a spent lease is not a licence over the current one.
+    rig = managed_ingress
+    owner = "controller-session" if same_session else "rigctld-client-2"
+    if same_session:
+        sockets = [_FakeWs(), _FakeWs()]
+        runs = [_channel(rig.server, ws, owner) for ws in sockets]
 
-    The dangerous shape is same-source, not foreign-source: two rigctld
-    sessions on one server look alike everywhere except the connection id, so
-    anything that qualifies an unkey by *source* rather than by the whole
-    identity would let a departing WSJT-X take the live one's transmission
-    down. Both of the spent session's routes are tried — a late ``T 0`` on the
-    wire and the teardown release its socket drives — and the same session
-    unkeying its own lease still works, so this is qualification and not a
-    blanket refusal.
-    """
-    older, newer = "rigctld-client-1", "rigctld-client-2"
-    rig = await managed()
-    await rig.handler.execute(_ptt("1"), session_id=older)
-    await rig.handler.execute(_ptt("0"), session_id=older)  # lease spent
-    assert (await rig.handler.execute(_ptt("1"), session_id=newer)).error is (
-        HamlibError.OK
-    )
-    assert rig.owner == TxOwner(TxSource.RIGCTLD, newer)
-    rig.wire.clear()
+        async def exchange(index: int, line: str) -> str:
+            ws = sockets[index]
+            _send(ws, line)
+            await await_until(lambda: bool(ws.sent), timeout=2.0, description=line)
+            return ws.sent.pop(0)
 
-    late = await rig.handler.execute(_ptt("0"), session_id=older)
-    await rig.handler.release_session_tx(older)
+        async def close(index: int) -> None:
+            sockets[index].inbox.put_nowait(None)
+            await runs[index]
+    else:
+        port = rig.server._server.sockets[0].getsockname()[1]  # noqa: SLF001
+        other_reader, other_writer = await asyncio.open_connection("127.0.0.1", port)
+        readers = [rig.reader, other_reader]
+        writers = [rig.writer, other_writer]
 
-    # ``RPRT 0`` because WSJT-X reads a nonzero RPRT mid-sequence as a hard
-    # rig-control failure; nothing written because the lease is not this one's.
-    assert late.error is HamlibError.OK
-    assert rig.owner == TxOwner(TxSource.RIGCTLD, newer)
-    assert rig.runtime.tx_snapshot.phase is TxPhase.KEYED
-    assert rig.wire == []
-    assert rig.radio.legacy_writes == []
+        async def exchange(index: int, line: str) -> str:
+            writers[index].write((line + "\n").encode())
+            await writers[index].drain()
+            return (await readers[index].readline()).decode()
 
-    assert (await rig.handler.execute(_ptt("0"), session_id=newer)).error is (
-        HamlibError.OK
-    )
-    assert rig.owner is None
-    assert rig.wire == _UNKEY_WIRE
+        async def close(index: int) -> None:
+            writers[index].close()
+            await writers[index].wait_closed()
+
+    try:
+        assert await exchange(0, "T 1") == "RPRT 0\n"
+        assert await exchange(0, "T 0") == "RPRT 0\n"
+        assert await exchange(1, "T 1") == "RPRT 0\n"
+        assert rig.authority.tx_holder_nowait() == owner
+        before = list(rig.lane.effects)
+        clients = rig.server._client_count  # noqa: SLF001
+
+        assert await exchange(0, "T 0") == "RPRT 0\n"
+        await close(0)
+        await await_until(
+            lambda: rig.server._client_count == clients - 1,  # noqa: SLF001
+            timeout=2.0,
+            description="the spent rigctld connection retired",
+        )
+        assert rig.authority.tx_holder_nowait() == owner
+        assert rig.lane.effects == before
+
+        assert await exchange(1, "T 0") == "RPRT 0\n"
+        assert rig.authority.tx_holder_nowait() is None
+        assert rig.lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
+    finally:
+        await close(0)
+        await close(1)
 
 
 async def test_a_wsjtx_session_contends_for_the_same_target_as_the_web(

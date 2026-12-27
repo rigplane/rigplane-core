@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -2673,13 +2673,12 @@ async def test_rigctl_whole_peer_loss_uses_controller_owner_disconnect(
 ) -> None:
     stack = await _stand_up_stack(tmp_path)
     peer = _DcControlClient()
-    retired: list[str] = []
 
-    async def record_cat_retirement(owner: str) -> None:
+    async def skip_cat_handback(*_args: Any, **_kwargs: Any) -> None:
         # Isolate controller-session release from the CAT-only handback.
-        retired.append(owner)
+        pass
 
-    monkeypatch.setattr(stack.rigctld, "_release_session_tx", record_cat_retirement)
+    monkeypatch.setattr(stack.rigctld, "_release_session_tx", skip_cat_handback)
     try:
         await peer.connect_via_http(stack.web.port, host_only=True)
         key = await _acquire_session(stack.web.port)
@@ -2697,7 +2696,9 @@ async def test_rigctl_whole_peer_loss_uses_controller_owner_disconnect(
         )
         assert not stack.web._controller.is_session_owner(owner)  # noqa: SLF001
         await await_until(
-            lambda: retired == [owner], timeout=3, description="CAT retired"
+            lambda: owner not in stack.rigctld._channel_owners,  # noqa: SLF001
+            timeout=3,
+            description="CAT retired",
         )
     finally:
         await peer.close()
@@ -2866,27 +2867,46 @@ async def cat_limit_path(
     monkeypatch.setattr(web, "_radio", radio)
     tx = Mock(spec=ManagedTxAuthority)
     tx.tx_holder_nowait.return_value = None
+    active_key: object | None = None
     monkeypatch.setattr(web, "_managed_tx_authority", lambda: tx)
     monkeypatch.setattr(
         web, "current_managed_tx_document", AsyncMock(return_value=None)
     )
 
     async def disconnect(owner: str) -> ManagedTxOutcome:
+        nonlocal active_key
         if tx.tx_holder_nowait() == owner:
             tx.tx_holder_nowait.return_value = None
+            active_key = None
         return ManagedTxOutcome.ACCEPTED
 
     tx.owner_disconnect.side_effect = disconnect
 
+    async def disconnect_channel(
+        owner: str, *, if_held: Callable[[], bool]
+    ) -> ManagedTxOutcome:
+        if if_held():
+            return await tx.owner_disconnect(owner)
+        return ManagedTxOutcome.REJECTED
+
+    tx._disconnect_owner.side_effect = disconnect_channel  # noqa: SLF001
+
     admit_unkey = asyncio.Event()
     admit_unkey.set()
 
-    async def submit(on: bool, owner: str) -> ManagedTxSubmission:
+    async def submit(
+        on: bool, owner: str, key: object, if_held: Callable[[], bool] | None
+    ) -> ManagedTxSubmission:
+        nonlocal active_key
         if not on:
             await admit_unkey.wait()
-        if not on and tx.tx_holder_nowait() != owner:
+        if not on and (
+            tx.tx_holder_nowait() != owner or (if_held is not None and not if_held())
+        ):
             outcome = ManagedTxOutcome.REJECTED
         else:
+            if not on or tx.tx_holder_nowait() != owner:
+                active_key = key if on else None
             tx.tx_holder_nowait.return_value = owner if on else None
             outcome = ManagedTxOutcome.ACCEPTED
         transition = ManagedTxTransition(ManagedTxState(), outcome)
@@ -2897,9 +2917,13 @@ async def cat_limit_path(
         return ManagedTxSubmission(transition, asyncio.create_task(settle()))
 
     def start_submission(
-        on: bool, owner: str, **_kwargs: Any
+        on: bool, owner: str, **kwargs: Any
     ) -> asyncio.Task[ManagedTxSubmission]:
-        return asyncio.create_task(submit(on, owner))
+        key = object()
+        task = asyncio.create_task(submit(on, owner, key, kwargs.get("_if_held")))
+        if track := kwargs.get("_track_hold"):
+            track(lambda pending: active_key is key or (pending and not task.done()))
+        return task
 
     async def enqueue_control_key(
         *, submission: asyncio.Task[ManagedTxSubmission], **_kwargs: Any
@@ -3189,6 +3213,10 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
         ) == RigctlAttachErrorV1("unsupported_version")
         cat = _DcRigctlClient(peer)
         assert await cat.attach(key) == ChannelAttachedAck("rigctl")
+        for _ in range(3):
+            assert await _DcRigctlClient(peer).attach(key) == ChannelAttachedAck(
+                "rigctl"
+            )
         assert await _DcRigctlClient(peer).attach(key) == RigctlAttachErrorV1(
             "rigctl_busy"
         )
