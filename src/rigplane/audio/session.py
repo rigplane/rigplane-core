@@ -1136,7 +1136,9 @@ class AudioSession:
 
     # ── Reconnect re-establishment (MOR-586, ADR §3.4 rule 4) ────────────
 
-    async def reestablish(self) -> None:
+    async def reestablish(
+        self, *, is_current: Callable[[], bool] | None = None
+    ) -> None:
         """Re-arm the radio RX/TX legs from LIVE demand after a reconnect.
 
         The radio-side reconnect (``runtime/_audio_recovery.py``) rebuilds
@@ -1146,7 +1148,8 @@ class AudioSession:
         CURRENT demand counters — never from a pre-disconnect snapshot —
         so demand dropped during the outage stays dropped, and the re-arm
         runs in the transport-declared order under the session lock.
-        Idempotent: already-live legs are benign typed no-ops.
+        Idempotent: already-live legs are benign typed no-ops. A reconnect
+        can supply an ownership check to skip work queued on a retired link.
 
         Raises:
             RuntimeError: when demanded RX fails to come back live, so the
@@ -1154,7 +1157,8 @@ class AudioSession:
                 the next reconnect or demand edge retries.
         """
         async with self._exclusive():
-            await self._reestablish_locked()
+            if is_current is None or is_current():
+                await self._reestablish_locked()
 
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None

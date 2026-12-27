@@ -16,14 +16,17 @@ from rigplane.core.state_store import StateStore
 from rigplane.exceptions import ConnectionError
 from rigplane.runtime import _civ_rx, managed_tx_authority, managed_tx_effect_lane
 from rigplane.runtime import radio as radio_runtime
+from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
+from rigplane.types import AudioCodec
 from test_icom7610_serial_radio import (
     _FakeSerialCivLink,
+    _FakeUsbAudioDriver,
     _GateSerialLink,
     _connect_driven,
     _disconnect_driven,
@@ -214,6 +217,75 @@ async def test_watchdog_tick_during_a_command_waiters_recovery_opens_once(
                 kick.cancel()
             await asyncio.gather(kick, return_exceptions=True)
             await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_watchdog_reopens_while_previous_reconnect_audio_is_stalled(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _GateSerialLink()
+    radio = _gate_radio(link)
+    driver = _FakeUsbAudioDriver()
+    monkeypatch.setattr(radio, "_serial_audio_driver", driver)
+    monkeypatch.setattr(radio, "_audio_codec", AudioCodec.PCM_1CH_16BIT)
+    events: list[AudioRecoveryState] = []
+    radio._on_audio_recovery = events.append
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    sub = await radio.audio_session.subscribe_rx("held-rx")
+    await radio._declare_serial_link_down()
+
+    audio_entered = asyncio.Event()
+    audio_release = asyncio.Event()
+    start_rx = driver.start_rx
+
+    async def hold_first_start(
+        callback: Callable[[bytes], None], **kwargs: int
+    ) -> None:
+        if not audio_entered.is_set():
+            audio_entered.set()
+            await audio_release.wait()
+            raise RuntimeError("the previous link's USB audio open failed")
+        await start_rx(callback, **kwargs)
+
+    monkeypatch.setattr(driver, "start_rx", hold_first_start)
+    first = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, audio_entered.is_set, "the stalled USB audio open")
+        first_epoch = radio._civ_epoch
+        link.ready = link.healthy = False
+        radio._start_civ_data_watchdog()
+
+        await _until(
+            virtual_clock,
+            lambda: link.connect_calls == 3 and radio.connected,
+            "the watchdog to restore CI-V with USB audio still stalled",
+        )
+        assert radio._civ_epoch != first_epoch
+        assert not first.done()
+
+        audio_release.set()
+        await _until(
+            virtual_clock,
+            lambda: AudioRecoveryState.RECOVERED in events,
+            "audio recovery for the replacement link",
+        )
+        await first
+        assert events == [
+            AudioRecoveryState.RECOVERING,
+            AudioRecoveryState.RECOVERING,
+            AudioRecoveryState.RECOVERED,
+        ]
+        assert driver.rx_running
+        assert radio.connected
+    finally:
+        audio_release.set()
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await sub.release()
+        await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio

@@ -640,12 +640,13 @@ class _IcomSerialRadioBase(CoreRadio):
         if attempt.cancelled() or attempt.cancelling():
             raise ConnectionError("Serial operation stopped by disconnect")
 
-    async def _serial_scope_ready(self) -> None:
+    async def _serial_scope_ready(self, generation: tuple[int, int]) -> None:
         # The provider is bound. A second USB loss must be recoverable
         # even if scope setup or audio startup on this link stalls.
         if self._serial_attempt is asyncio.current_task():
             self._serial_attempt = None
-            await self._scope_session_ready()
+            if self.rx_repair_connection_generation() == generation:
+                await self._scope_session_ready()
 
     async def connect(self) -> None:
         if self._serial_close is not None:
@@ -785,7 +786,7 @@ class _IcomSerialRadioBase(CoreRadio):
                 and self._civ_transport is not None
             ):
                 await self._arm_managed_tx()
-            await self._serial_scope_ready()
+            await self._serial_scope_ready((attempt_epoch, owner_stop_epoch))
         await self._recover_serial_audio_after_connect(
             audio_snapshot, owner_stop_epoch, attempt_epoch
         )
@@ -1065,8 +1066,9 @@ class _IcomSerialRadioBase(CoreRadio):
             and self._civ_transport is not None
         ):
             await self.rearm_managed_tx()
-        await self._serial_scope_ready()
-        if self.rx_repair_connection_generation() != (attempt_epoch, owner_stop_epoch):
+        generation = (attempt_epoch, owner_stop_epoch)
+        await self._serial_scope_ready(generation)
+        if self.rx_repair_connection_generation() != generation:
             return
         self._run_reconnect_callback()
         # MOR-3436: the backend's own reconnect path re-establishes the
@@ -1767,12 +1769,8 @@ class _IcomSerialRadioBase(CoreRadio):
         (a new CI-V generation owns the link) or the owner stopped the
         radio mid-attempt (the owner-stop counter moved).
         """
-        if snapshot is None:
-            return
-        if (
-            self._civ_epoch != attempt_epoch
-            or self._owner_stop_epoch != owner_stop_epoch
-        ):
+        generation = (attempt_epoch, owner_stop_epoch)
+        if snapshot is None or self.rx_repair_connection_generation() != generation:
             return
         if self._identity_phase_owns_open_link():
             self._serial_deferred_audio = (
@@ -1781,7 +1779,10 @@ class _IcomSerialRadioBase(CoreRadio):
                 owner_stop_epoch,
             )
             return
-        await self._audio_runtime.recover(snapshot)
+        await self._audio_runtime.recover(
+            snapshot,
+            is_current=lambda: self.rx_repair_connection_generation() == generation,
+        )
 
     async def _run_serial_deferred_audio(self) -> None:
         """Recover audio a connect/soft_reconnect deferred, exactly once.
@@ -1799,10 +1800,10 @@ class _IcomSerialRadioBase(CoreRadio):
             return
         self._serial_deferred_audio = None
         snapshot, tail_epoch, owner_stop_epoch = tail
-        if tail_epoch != self._civ_epoch or self._owner_stop_epoch != owner_stop_epoch:
-            return
         try:
-            await self._audio_runtime.recover(snapshot)
+            await self._recover_serial_audio_after_connect(
+                snapshot, owner_stop_epoch, tail_epoch
+            )
         except Exception:
             logger.warning("serial deferred audio recovery failed", exc_info=True)
 
