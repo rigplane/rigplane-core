@@ -8,6 +8,7 @@ import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/m
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
 import { setLocale } from '$lib/i18n';
 import { isCommandFailureClaimed } from '$lib/stores/command-failure-claim';
+import type { RadioMemoryResult, RadioStoreRequest } from '$lib/runtime/commands/panel-commands';
 import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
 
 const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
@@ -1744,6 +1745,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
     expect(onStore).toHaveBeenCalledExactlyOnceWith({
       group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: { group: 0, channel: 2, empty: true, status: 'empty' },
     });
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Sent to 02.');
   });
@@ -1868,6 +1870,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(onStore).toHaveBeenCalledExactlyOnceWith({
       group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -1994,6 +1997,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 1, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -2168,6 +2172,29 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     );
   });
 
+  it('reports the slot read-back without claiming a timed-out Store succeeded', async () => {
+    const onStore = async ({ group, channel, frequencyHz, mode }: RadioStoreRequest): Promise<RadioMemoryResult> => {
+      const facts = { group, channel, frequencyHz, mode, message: null, outcome: 'timed-out' as const };
+      return {
+        ...facts, entry: null, confirmation: Promise.resolve({
+          ...facts, entry: { group: group ?? 0, channel, frequencyHz, mode, empty: false },
+        }),
+      };
+    };
+    const radio = writeRadio({ onStore });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent)
+      .toContain('The Store could not be confirmed.');
+    expect(root.querySelector('[data-testid="mw-row-radio/0/1"]')).not.toBeNull();
+  });
+
   it.each([
     ['memory_store_refused_restored', ''],
     ['memory_store_refused', ''],
@@ -2214,6 +2241,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 0, channel: 1, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -2235,6 +2263,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 0, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: { group: 0, channel: 0, empty: true, status: 'empty' },
     });
   });
 

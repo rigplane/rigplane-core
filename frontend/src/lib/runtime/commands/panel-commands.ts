@@ -378,14 +378,6 @@ export function makeMemoryHandlers() {
       }
       return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
-    onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
-      const { reading: snapshot } = getMemoryActionState();
-      if (!validMemoryChannel(channel) || !snapshot || frequencyHz !== snapshot.frequencyHz
-        || mode !== snapshot.mode) return false;
-      dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
-      dispatchRadioIntent({ name: 'memory_write', params: {} });
-      return true;
-    },
     onClear: (channel: number): boolean => {
       if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       dispatchRadioIntent({ name: 'memory_clear', params: { channel } });
@@ -423,6 +415,8 @@ export interface RadioStoreRequest extends RadioMemorySlot {
   /** The VFO reading the Store dialog showed; re-checked at send time. */
   frequencyHz: number;
   mode: string;
+  /** The slot read by the Store dialog's probe. */
+  previousEntry?: MemoryEntryDto;
 }
 
 export type RadioClearRequest = RadioMemorySlot;
@@ -455,7 +449,7 @@ export interface RadioMemoryResult {
   /** Refusal text for `refused`: the server's message, or the stale reading. */
   message: string | null;
   errorCode?: string;
-  /** A timeout can be confirmed by one delayed read of the slot. */
+  /** A delayed read of the slot after a timeout. */
   confirmation?: Promise<RadioMemoryResult | null>;
 }
 
@@ -534,11 +528,33 @@ async function verifyMemoryMutation(
   return { ...base, outcome: 'unread', entry };
 }
 
+const MEMORY_OPERATING_FIELDS = [
+  'frequencyHz', 'mode', 'filter', 'dataMode', 'duplex', 'offsetHz',
+  'toneMode', 'toneCentiHz', 'tsqlCentiHz', 'dtcsCode', 'dtcsPolarity',
+] as const;
+
+function storeChangedSlot(before: MemoryEntryDto | undefined, after: MemoryEntryDto): boolean {
+  if (!before || before.group !== after.group || before.channel !== after.channel) return false;
+  const status = before.status ?? (before.empty ? 'empty' : 'stored');
+  if (status === 'empty') return true;
+  if (status !== 'stored') return false;
+  if (MEMORY_OPERATING_FIELDS.some((field) =>
+    before[field] !== undefined && after[field] !== undefined && before[field] !== after[field]
+  )) return true;
+  if (before.split !== undefined && after.split !== undefined && before.split !== after.split) return true;
+  const { txBlock: beforeTx } = before;
+  const { txBlock: afterTx } = after;
+  if (beforeTx === undefined || afterTx === undefined) return false;
+  if (beforeTx === null || afterTx === null) return beforeTx !== afterTx;
+  return MEMORY_OPERATING_FIELDS.some((field) => beforeTx[field] !== afterTx[field]);
+}
+
 function settleMemoryMutation(
   base: MemoryResultFacts,
   ack: MemoryCommandAck,
   readSlot: ReadMemorySlot,
   action: 'store' | 'clear',
+  previousEntry?: MemoryEntryDto,
 ): RadioMemoryResult | Promise<RadioMemoryResult> {
   if (ack.outcome === 'refused') return { ...base, ...ack, outcome: 'refused' };
   if (ack.outcome === 'acknowledged') return verifyMemoryMutation(base, readSlot, action);
@@ -546,7 +562,11 @@ function settleMemoryMutation(
   // The 5 s client deadline can precede the server's 10 s wait for the queue.
   const confirmation = new Promise<void>((resolve) => setTimeout(resolve, 6_000))
     .then(() => verifyMemoryMutation(base, readSlot, action))
-    .then((result) => result.outcome === 'stored' || result.outcome === 'cleared' ? result : null);
+    .then((result): RadioMemoryResult | null => {
+      if (result.outcome === 'cleared') return result;
+      if (result.outcome !== 'stored' || result.entry === null) return null;
+      return storeChangedSlot(previousEntry, result.entry) ? result : { ...result, outcome: 'timed-out' };
+    });
   return { ...base, outcome: 'timed-out', confirmation };
 }
 
@@ -591,7 +611,7 @@ export async function requestRadioStore(
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
   const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
-  return settleMemoryMutation(base, written, readSlot, 'store');
+  return settleMemoryMutation(base, written, readSlot, 'store', request.previousEntry);
 }
 
 /**
