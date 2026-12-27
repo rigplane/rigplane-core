@@ -2418,9 +2418,12 @@ async def _cmd_list_audio_devices(args: argparse.Namespace) -> int:
 # first SIGTERM/SIGINT is _first_signal_shutdown_bound_s(): the timed waits of
 # the shutdown's steps plus a margin.
 _MANAGED_TX_SHUTDOWN_DRAIN_S: float = ATTEMPT_TIMEOUT_S
+_MANAGED_TX_SHUTDOWN_LINK_TRY_S: float = 1.0
 _MANAGED_TX_SHUTDOWN_SETTLE_S: float = ATTEMPT_TIMEOUT_S + RETRY_DELAY_S
 _MANAGED_TX_SHUTDOWN_S: float = (
-    _MANAGED_TX_SHUTDOWN_DRAIN_S + _MANAGED_TX_SHUTDOWN_SETTLE_S
+    _MANAGED_TX_SHUTDOWN_DRAIN_S
+    + _MANAGED_TX_SHUTDOWN_LINK_TRY_S
+    + _MANAGED_TX_SHUTDOWN_SETTLE_S
 )
 _SHUTDOWN_MARGIN_S: float = 2.0
 _SHUTDOWN_FORCED_EXIT_GRACE_S: float = 3.0
@@ -2570,15 +2573,47 @@ def _unconfirmed_unkey(
 async def _shutdown_managed_tx_composition(
     composition: ManagedTxCompositionPort,
 ) -> bool:
-    """Shut managed TX down; whether it ended with no release of ours owed."""
+    """Shut managed TX down; whether it ended with no release of ours owed.
+
+    A link that is back before the drain deadline is released, unless the
+    backend's own open try is still stuck at that moment (a serial port open
+    has its own 5 s limit and is not interrupted): when the drain expires
+    with our release still owed, the composition tries the link now and the
+    shutdown gets one more bounded link-try window before it is terminated
+    as before. A link that returns inside that window is best effort. Worst
+    case the drain runs 4.0 s before termination; the settle window after it
+    is unchanged.
+    """
     session = composition.authority.snapshot_nowait().state.intent.owner_token
     termination = asyncio.Event()
     shutdown = asyncio.create_task(composition.shutdown(termination))
+    waited_s = _MANAGED_TX_SHUTDOWN_DRAIN_S
     try:
         result = await asyncio.wait_for(
             asyncio.shield(shutdown), timeout=_MANAGED_TX_SHUTDOWN_DRAIN_S
         )
     except TimeoutError:
+        # The drain expired with the shutdown still running. When our release
+        # is still owed, the link may have returned after the last restore
+        # try, so try the link now and wait out one bounded link-try window
+        # before terminating as before. Nothing owed: terminate at once, no
+        # extra wait. The retry runs as its own task and is awaited shielded,
+        # so the window bounds the wait, not the retry: on expiry the wait
+        # ends at once and a still-running retry is cancelled after the block.
+        if composition.release_required:
+            waited_s += _MANAGED_TX_SHUTDOWN_LINK_TRY_S
+            retry = asyncio.create_task(composition.retry_release_link_now())
+            try:
+                async with asyncio.timeout(_MANAGED_TX_SHUTDOWN_LINK_TRY_S):
+                    await asyncio.shield(retry)
+                    result = await asyncio.shield(shutdown)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                logger.debug("managed TX shutdown: link retry failed: %r", exc)
+            finally:
+                if not retry.done():
+                    retry.cancel()
         termination.set()
         try:
             result = await asyncio.wait_for(
@@ -2597,7 +2632,7 @@ async def _shutdown_managed_tx_composition(
         logger.error(
             "managed TX shutdown: unkey not confirmed within %.1fs, the rig may"
             " still be keyed: %s",
-            _MANAGED_TX_SHUTDOWN_DRAIN_S,
+            waited_s,
             _unconfirmed_unkey(composition, session),
         )
         # For the open pages and the support report; the server still runs.

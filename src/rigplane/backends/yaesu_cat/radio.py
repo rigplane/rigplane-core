@@ -12,7 +12,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Mapping
-from dataclasses import astuple, dataclass, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
@@ -1894,6 +1894,21 @@ class YaesuCatRadio:
                 raise CatReadParseError(
                     read_cmd, CatParseError(parser.template, raw + ";", str(exc))
                 ) from exc
+        elif cmd_name == "get_key_pitch":
+            # MOR-6471: an index outside the profile's cw_pitch domain is
+            # a bad frame, the SD rule from MOR-6306: not credited as a
+            # valid reply, and the error names the command and the frame.
+            # With no published domain there is nothing to check
+            # against — the decode in read_cw_pitch still raises as
+            # before.
+            if self._published_control_domain("cw_pitch") is not None:
+                try:
+                    self._cw_pitch_hz_from_index(int(result["idx"]))
+                except ValueError as exc:
+                    raise CatReadParseError(
+                        read_cmd,
+                        CatParseError(parser.template, raw + ";", str(exc)),
+                    ) from exc
         elif cmd_name == "get_id":
             value = result.get("model")
             if isinstance(value, str):
@@ -5552,16 +5567,16 @@ class YaesuCatRadio:
             return _VfoBeforeMemory()
 
     async def _report_a_kept_channel(self, channel: _VfoBeforeMemory) -> None:
-        """Say so when the VFO still carries the settings of the memory it left."""
+        """Warn when the VFO could still be on the channel's frequency and mode."""
         try:
             vfo = await self._read_tuning_settings()
         except (CommandError, CatTransportError, CatParseError):
             vfo = _VfoBeforeMemory()
-        pairs = zip(astuple(channel), astuple(vfo), strict=True)
+        pairs = ((channel.freq, vfo.freq), (channel.mode, vfo.mode))
         if all(old is None or new is None or old == new for old, new in pairs):
             raise VfoNotRestoredError(
-                "The radio is back on the VFO with the memory channel's "
-                "settings: its earlier settings are not known"
+                "The radio is back on the VFO. Its frequency and mode may still "
+                "match the memory channel because the earlier settings are unknown."
             )
 
     async def _select_tuning_source(

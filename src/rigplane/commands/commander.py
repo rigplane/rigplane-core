@@ -226,9 +226,13 @@ class IcomCommander:
         if dedupe and key is not None:
             existing = self._pending_by_key.get(key)
             if existing is not None and not existing.done():
-                if timeout is not None:
-                    return await asyncio.wait_for(existing, timeout=timeout)
-                return await existing
+                async with asyncio.timeout(timeout):
+                    return await existing
+
+        if wait_dispatch and timeout is not None and timeout <= 0:
+            # ``asyncio.timeout`` lets the woken worker write an expired frame
+            # before the deadline fires; it must not reach the radio.
+            raise TimeoutError
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[CivFrame | None] = loop.create_future()
@@ -271,9 +275,8 @@ class IcomCommander:
             return None
 
         try:
-            if timeout is not None:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            return await fut
+            async with asyncio.timeout(timeout):
+                return await fut
         except asyncio.CancelledError:
             # Caller went away (e.g. rigctld command timeout/client disconnect).
             # Cancel queued/inflight future so worker can skip abandoned work.

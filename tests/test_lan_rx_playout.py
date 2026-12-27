@@ -719,6 +719,36 @@ async def test_parked_playout_reanchors_after_loss_beyond_receive_window(
         await fake.stream.stop_rx()
 
 
+@virtual_clock
+async def test_playout_restart_ignores_retransmits_from_before_the_gap(
+    clock: VirtualClock,
+) -> None:
+    fake = LanAudioFake(clock)
+    await fake.stream.start_rx(fake.record)
+    try:
+        payload_bytes = 960  # 5 ms of stereo PCM16 at 48 kHz.
+        fake.send(0, payload_bytes)
+        await clock.elapse(0.920)
+        assert fake.stream._playout_timer is None
+
+        resumed_at = clock.now
+        fake.send(140, payload_bytes)
+        fake.send(141, payload_bytes)
+        await clock.elapse(0.050)
+        fake.send(80, payload_bytes)
+        await clock.elapse(_RX_MIN_DELAY - 0.050 + 0.001)
+
+        delivered = [
+            (when, media_index(packet))
+            for when, packet in fake.output
+            if not packet.concealed
+        ]
+        assert [index for _, index in delivered] == [0, 141]
+        assert delivered[-1][0] == pytest.approx(resumed_at + _RX_MIN_DELAY)
+    finally:
+        await fake.stream.stop_rx()
+
+
 @pytest.mark.parametrize("held_pairs", [0, 52])
 @virtual_clock(start=_CAP_PREROLL_START)
 @_slow_source_unrecognised
