@@ -298,15 +298,23 @@ async def test_sdk_frames_stay_visible_when_web_pauses(sdk):
             await grant(ws, fps=0)
             arrivals = asyncio.Queue()
             radio._scope_stream_callbacks.append(arrivals.put_nowait)
+
+            def health():
+                # A short silence window would measure the runner's scheduling,
+                # not the scope (MOR-6789).
+                return radio.scope_session().health(
+                    civ_flowing=True, silence_seconds=_STUCK_S
+                )
+
+            before = health().last_frame_at
             try:
                 for _ in range(3):
                     await asyncio.wait_for(arrivals.get(), _STUCK_S)
-                assert (
-                    radio.scope_session()
-                    .health(civ_flowing=True, silence_seconds=0.05)
-                    .hidden
-                    is False
-                )
+                after = health()
+                assert after.hidden is False
+                # The session itself still sees frames after the web pause.
+                assert after.last_frame_at is not None
+                assert before is None or after.last_frame_at > before
             finally:
                 radio._scope_stream_callbacks.remove(arrivals.put_nowait)
 
@@ -429,8 +437,11 @@ async def test_sub_fixed_slot_capture_preserves_main_selected_edge(sdk):
             message = await ws.receive(timeout=_STUCK_S)
             assert message.type is aiohttp.WSMsgType.TEXT
             assert '"error"' not in message.data
-            assert sim.views[1][2] == 2
-            assert radio._scope_controls().receiver == 0
+            # A grant can precede the radio write: a session that is not ready yet
+            # defers it (MOR-6789). Wait for the write and the MAIN reselect.
+            assert await await_until(
+                lambda: sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
+            )
             assert radio._scope_controls().edge == sim.views[0][2] == 1
 
 
@@ -2553,3 +2564,54 @@ async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monke
             description="the fixture's controller heartbeats reached the server",
         )
         assert len(beats) >= 20
+
+
+async def test_journey_seam_rereads_an_empty_drop_file(tmp_path, monkeypatch):
+    """MOR-6639: Playwright's writeFile creates the seam file empty before the
+    word lands, so the seam must leave the link alone on that tick and read
+    the file again; a 'refuse' arriving a moment later still lands on a
+    connected radio instead of a cable-pulled one."""
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "e2e"))
+    import journey_web_server
+
+    drop_file = tmp_path / "drop"
+    radio = journey_web_server.JourneyRadio(model="IC-7610")
+    await radio.connect()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    await server.start()
+    polls = 0
+    real_exists = Path.exists
+
+    def counting_exists(self):
+        nonlocal polls
+        if self == drop_file:
+            polls += 1
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", counting_exists)
+    seam = asyncio.create_task(
+        journey_web_server._rig_link_seam(radio, server, drop_file)
+    )
+    try:
+        drop_file.write_text("")
+        # No fixed sleep: the generous bound only ends a stuck run, while the
+        # wait itself ends once the seam has polled the empty file three
+        # times without touching the link.
+        await await_until(
+            lambda: polls >= 3,
+            description="the seam polled the empty drop file three times",
+        )
+        assert radio.connected
+        assert not radio.radio_refusing
+        drop_file.write_text("refuse")
+        await await_until(
+            lambda: radio.radio_refusing,
+            description="the seam read 'refuse' from the drop file",
+        )
+        assert radio.connected
+    finally:
+        seam.cancel()
+        await asyncio.gather(seam, return_exceptions=True)
+        await server.stop()

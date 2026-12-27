@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 from rigplane.core.command_service import _is_yaesu_cat_readback, _yaesu_receiver_alias
 from rigplane.core.command_dispatch import ManagedWriteAdmission, execute_command_intent
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import CommandIntent, FieldPath
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
@@ -724,6 +725,13 @@ class YaesuCatPoller:
                 and self._provider_generation_is_current(reconnect_generation)
             ):
                 self._reopened_provider = (transport, writer, reconnect_generation)
+                if not waiting_for_port:
+                    # Let an owed release use this link before the next poll pass.
+                    try:
+                        with serial_poll_timeout_evidence(counts_for_link=False):
+                            await self._radio.read_ptt()
+                    except Exception:
+                        return  # Leave publication to the poll loops.
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
