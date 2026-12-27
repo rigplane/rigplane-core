@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- New optional extra, `rigplane[mcp]`: `rigplane-mcp --url http://127.0.0.1:8080` bridges a running instance to MCP-capable agents (Claude Desktop, IDE assistants). Every tool call rides the same queued web command path as the UI, and the tool table is derived per radio from `GET /api/v1/capabilities` intersected with the published command vocabulary, now also served at runtime as `GET /api/v1/commands/vocabulary`. (#4340)
+
 ## [3.6.11rc1] - 2026-12-26
 
 ### Added

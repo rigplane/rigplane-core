@@ -119,6 +119,27 @@ Four user-facing skins resolve from `frontend/src/skins/registry.ts`:
 
 <!-- SCREENSHOT: Mobile skin — ESSENTIALS panel + PTT FAB (TBD, pending device) -->
 
+## MCP server (optional extra)
+
+Expose the running instance to MCP-capable agents (Claude Desktop, IDE
+assistants, ...). The MCP bridge is a client of the web API -- every tool
+call rides the same queued command path as the web UI, and the tool table
+is derived from the radio's published capabilities, so a radio never
+offers a control it does not support.
+
+```bash
+pip install "rigplane[mcp]"
+rigplane web ...                      # the instance to bridge
+rigplane-mcp --url http://127.0.0.1:8080   # stdio MCP server
+```
+
+Client config (e.g. Claude Desktop):
+
+```json
+{"mcpServers": {"rigplane": {"command": "rigplane-mcp",
+ "args": ["--url", "http://127.0.0.1:8080"]}}}
+```
+
 ## Architecture
 
 `src/rigplane/` is organised into 11 layered Python packages

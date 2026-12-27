@@ -42,70 +42,20 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 # Repo layout: .github/scripts/ -> repo root; the package lives under src/.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from rigplane.core.command_dispatch import command_descriptor  # noqa: E402
-from rigplane.web.handlers.command_metadata import (  # noqa: E402, TID251
-    CommandParam,
-    command_metadata,
+from rigplane.web.command_vocabulary import (  # noqa: E402, TID251
+    build_command_vocabulary,
 )
-from rigplane.web.handlers.control import ControlHandler  # noqa: E402, TID251
 
 FIXTURE_PATH = _REPO_ROOT / "contracts" / "command-vocabulary.json"
 
 
-def _entry(name: str) -> dict[str, Any] | None:
-    descriptor = command_descriptor(name)
-    if descriptor is None:
-        return None
-    keys = (
-        descriptor.argument_names
-        if descriptor.result_names is None
-        else descriptor.result_names
-    )
-    return {"descriptor": descriptor.name, "result_keys": list(keys)}
-
-
-def _param(param: CommandParam) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "name": param.name,
-        "kind": param.kind,
-        "required": param.required,
-    }
-    if param.forbidden_values:
-        entry["forbidden_values"] = list(param.forbidden_values)
-    if param.safe_values:
-        entry["safe_values"] = list(param.safe_values)
-    return entry
-
-
-def _metadata(name: str) -> dict[str, Any]:
-    metadata = command_metadata(name)
-    return {
-        "effect_class": metadata.effect_class.value,
-        "params": None
-        if metadata.params is None
-        else [_param(param) for param in metadata.params],
-        "state_field": metadata.state_field,
-    }
-
-
-def build_document() -> dict[str, Any]:
-    names = ControlHandler._COMMANDS  # noqa: SLF001
-    return {
-        "generator": ".github/scripts/gen-command-vocabulary.py",
-        "source": "rigplane.web.handlers.control.ControlHandler._COMMANDS",
-        "commands": {name: _entry(name) for name in names},
-        "metadata": {name: _metadata(name) for name in names},
-    }
-
-
 def fixture_document() -> str:
-    return json.dumps(build_document(), indent=2, sort_keys=True) + "\n"
+    return json.dumps(build_command_vocabulary(), indent=2, sort_keys=True) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:

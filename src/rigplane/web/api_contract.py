@@ -530,6 +530,12 @@ STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
     },
     {
         "method": "GET",
+        "path": "/api/v1/commands/vocabulary",
+        "purpose": "machine-readable command vocabulary (MOR-5020)",
+        "auth": "none",
+    },
+    {
+        "method": "GET",
         "path": SCOPE_SUMMARY_PATH,
         "purpose": "compact numeric summary of fresh native scope frames",
         "auth": "none",
@@ -701,6 +707,12 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "preBandGroups",
             "memory",
         ),
+    },
+    # MOR-5020 vocabulary, runtime-served (see web.command_vocabulary).
+    # Byte-identical to contracts/command-vocabulary.json on the same
+    # commit; tests/test_command_vocabulary_contract.py asserts it.
+    "/api/v1/commands/vocabulary": {
+        "required": ("generator", "source", "commands", "metadata"),
     },
     "/api/v1/managed-transmit": {
         "required": (
