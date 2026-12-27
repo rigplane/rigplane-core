@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.6.12rc1] - 2026-12-27
+## [3.6.12rc2] - 2026-12-27
 
 ### Changed
 
@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client keeps control of the radio while the radio is slow to answer; before, control could be dropped after six seconds on a healthy connection. (MOR-6850)
 - A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
 - Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
 - Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
