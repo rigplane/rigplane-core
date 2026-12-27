@@ -340,9 +340,6 @@ class ManagedTxAuthority:
         # Owner of a latched TRANSMIT intent (MOR-3534): the controller session
         # that sent transmit_on, or None for a sessionless one.
         self._transmit_owner: str | None = None
-        # Owner of the PTT whose release is on the books (MOR-5777); a newer
-        # key takes the books over, a confirmed release closes them.
-        self._release_owner: str | None = None
         # MOR-3537: the radio's PTT readback, and the clock reading at which
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
@@ -824,10 +821,14 @@ class ManagedTxAuthority:
                 if on and ready is not None:
                     await asyncio.wait((ready,))
                 async with self._lock:
-                    self._require_ingress_open_locked()
+                    # MOR-6828: an unkey is a release; closed ingress stops
+                    # new keying only.
+                    self._require_ingress_open_locked(release=not on)
                     if if_held is not None and not if_held():
+                        # Acknowledge the unkey while preserving any newer
+                        # hold in the same session.
                         return ManagedTxTransition(
-                            self._state, ManagedTxOutcome.REJECTED
+                            self._state, ManagedTxOutcome.ACCEPTED
                         ), None
                     if token is not None and not (
                         self._provider_generation == generation
@@ -1486,12 +1487,12 @@ class ManagedTxAuthority:
         if (
             action == "ptt_up"
             and owner is not None
-            and owner == self._release_owner
-            and self._release_is_owed_locked()
+            and self._state.intent.kind is ManagedTxIntentKind.RX
+            and not self._abort_fence.unrecorded_tx
         ):
-            # MOR-5777: this owner's transmission was already ended here (its
-            # link was lost, the radio refused the key) and its release is
-            # owed: taken, with nothing more to write.
+            # MOR-6828: accept an idle unkey or leave an owed release to
+            # its existing retries. Unrecorded TX can remain on the air
+            # after those retries give up, even with RX intent.
             return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED), False
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
@@ -1722,10 +1723,6 @@ class ManagedTxAuthority:
             self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
-        if self._state.intent.kind is not ManagedTxIntentKind.RX:
-            self._release_owner = self._state.intent.owner_token
-        elif not self._state.release_required:
-            self._release_owner = None
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
             self._release_answering_since = None
@@ -2004,7 +2001,8 @@ class ManagedTxAuthority:
         """Refuse ingress once shutdown has begun.
 
         ``close_ingress_for_shutdown`` stops new keying only: a release
-        (``force_off``) is still admitted until the shutdown itself starts,
+        (``force_off`` or a ``ptt_up``) is still admitted until the
+        shutdown itself starts,
         as :meth:`is_effect_current` still admits FORCE_RECEIVE. A release
         only adds an obligation the shutdown drain then owes (MOR-4186: the
         release of an aborted startup publication must survive the closed

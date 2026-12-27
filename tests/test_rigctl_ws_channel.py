@@ -487,6 +487,7 @@ async def test_unkey_at_close_preserves_the_siblings_key(
         _send(sibling, "T 1")
         await virtual_clock.elapse(0)
         assert sibling.sent == ["RPRT 0\n"]
+        rig.authority.close_ingress_for_shutdown()
         retire = AsyncMock(wraps=rig.server._execute_and_retire_client_command)  # noqa: SLF001
         monkeypatch.setattr(rig.server, "_execute_and_retire_client_command", retire)
         _send(closing, "T 0\nT 1\nU TUNER 1")
@@ -502,6 +503,15 @@ async def test_unkey_at_close_preserves_the_siblings_key(
             ActuationOperation.PTT_ON,
         ]
         assert not rig.radio.calls
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() is None
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
     finally:
         for ws in (closing, sibling):
             ws.inbox.put_nowait(None)
