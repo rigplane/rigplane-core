@@ -410,10 +410,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # connect or soft_reconnect that returned into the hold); the
         # hold's completion (``_serial_identity_reread_loop``) consumes it.
         self._serial_deferred_audio: tuple[_AudioSnapshot, int, int] | None = None
-        # MOR-6836: True while one ``soft_reconnect`` is between its start
-        # and its end — tearing the link down, opening the port, gating
-        # the identity. A second caller in that span gets the connection
-        # error a failed attempt gives (see ``soft_reconnect``).
+        # MOR-6836: guard the port reopen through identity and TX re-arm.
         self._serial_soft_reconnect_running = False
 
     # ------------------------------------------------------------------
@@ -829,16 +826,8 @@ class _IcomSerialRadioBase(CoreRadio):
             # before.
             return
 
-        # MOR-6836: one attempt at a time. Between the start and the end of
-        # a soft_reconnect — tearing the link down, opening the port,
-        # gating the identity — a second caller used to run its own
-        # teardown and open the port again under the first (six opens in
-        # 0.48 s after a USB port came back: the serial watchdog against a
-        # command waiter's fast reconnect). It now gets the connection
-        # error a failed attempt gives: the watchdog backs off, a command
-        # waiter waits as it does for a failed attempt, and nobody gets a
-        # CancelledError. A plain bool, cleared in ``finally`` — no task is
-        # shared, and ``disconnect`` does not wait on it.
+        # MOR-6836: refuse overlapping port reopens. Scope and USB audio
+        # can wait while another link recovery brings back a path for TX OFF.
         if self._serial_soft_reconnect_running:
             message = (
                 f"Failed to reconnect serial session on {self._serial_device}: "
@@ -849,12 +838,29 @@ class _IcomSerialRadioBase(CoreRadio):
             raise failure
         self._serial_soft_reconnect_running = True
         try:
-            await self._soft_reconnect_attempt()
+            tail = await self._soft_reconnect_attempt()
         finally:
             self._serial_soft_reconnect_running = False
+        if tail is None:
+            return
+        audio_snapshot, owner_stop_epoch, attempt_epoch, identity_answered = tail
+        generation = (attempt_epoch, owner_stop_epoch)
+        if self.rx_repair_connection_generation() != generation:
+            return
+        if identity_answered:
+            await self._scope_session_ready()
+            if self.rx_repair_connection_generation() != generation:
+                return
+            self._run_reconnect_callback()
+        # Re-establish audio demand that survived the link-down teardown.
+        await self._recover_serial_audio_after_connect(
+            audio_snapshot, owner_stop_epoch, attempt_epoch
+        )
 
-    async def _soft_reconnect_attempt(self) -> None:
-        """One port reopen and identity gate: the body of ``soft_reconnect``."""
+    async def _soft_reconnect_attempt(
+        self,
+    ) -> tuple[_AudioSnapshot | None, int, int, bool] | None:
+        """Reopen and identify the port, then re-arm managed TX."""
 
         # MOR-3436: per-attempt owner-stop epoch, captured before the
         # first await, for the audio tail at this reconnect's completion.
@@ -907,7 +913,7 @@ class _IcomSerialRadioBase(CoreRadio):
             failure.serial_open_os_error = os_error
             raise failure from exc
         if self._civ_epoch != attempt_epoch:
-            return
+            return None
         self.last_error = None
         self.serial_open_error = None
         self.serial_open_os_error = None
@@ -957,16 +963,13 @@ class _IcomSerialRadioBase(CoreRadio):
             self._civ_epoch != attempt_epoch
             or self._owner_stop_epoch != owner_stop_epoch
         ):
-            return
+            return None
         audio_snapshot = (
             self._audio_runtime.capture_snapshot() if self._auto_recover_audio else None
         )
         if not identity_answered:
             self._conn_state = RadioConnectionState.CONNECTING
-            await self._recover_serial_audio_after_connect(
-                audio_snapshot, owner_stop_epoch, attempt_epoch
-            )
-            return
+            return audio_snapshot, owner_stop_epoch, attempt_epoch, identity_answered
         self._latch_serial_connected()
         # MOR-1440 review round 2 (B1 item 2): this is the RECONNECTING ->
         # CONNECTED transition. Re-baseline the link-death detector here,
@@ -982,21 +985,7 @@ class _IcomSerialRadioBase(CoreRadio):
             and self._civ_transport is not None
         ):
             await self.rearm_managed_tx()
-        await self._scope_session_ready()
-        if self._on_reconnect is not None:
-            try:
-                self._on_reconnect()
-            except Exception:
-                logger.debug(
-                    "serial soft_reconnect: _on_reconnect callback failed",
-                    exc_info=True,
-                )
-        # MOR-3436: the backend's own reconnect path re-establishes the
-        # session audio demand that survived the link-down teardown (the
-        # watchdog's ``_declare_serial_link_down`` stopped the driver).
-        await self._recover_serial_audio_after_connect(
-            audio_snapshot, owner_stop_epoch, attempt_epoch
-        )
+        return audio_snapshot, owner_stop_epoch, attempt_epoch, identity_answered
 
     def start_reconnect_recovery(self) -> None:
         """Keep retrying the port after :meth:`connect` failed to open it.
@@ -1682,12 +1671,8 @@ class _IcomSerialRadioBase(CoreRadio):
         (a new CI-V generation owns the link) or the owner stopped the
         radio mid-attempt (the owner-stop counter moved).
         """
-        if snapshot is None:
-            return
-        if (
-            self._civ_epoch != attempt_epoch
-            or self._owner_stop_epoch != owner_stop_epoch
-        ):
+        generation = (attempt_epoch, owner_stop_epoch)
+        if snapshot is None or self.rx_repair_connection_generation() != generation:
             return
         if self._identity_phase_owns_open_link():
             self._serial_deferred_audio = (
@@ -1696,7 +1681,10 @@ class _IcomSerialRadioBase(CoreRadio):
                 owner_stop_epoch,
             )
             return
-        await self._audio_runtime.recover(snapshot)
+        await self._audio_runtime.recover(
+            snapshot,
+            is_current=lambda: self.rx_repair_connection_generation() == generation,
+        )
 
     async def _run_serial_deferred_audio(self) -> None:
         """Recover audio a connect/soft_reconnect deferred, exactly once.
@@ -1714,10 +1702,10 @@ class _IcomSerialRadioBase(CoreRadio):
             return
         self._serial_deferred_audio = None
         snapshot, tail_epoch, owner_stop_epoch = tail
-        if tail_epoch != self._civ_epoch or self._owner_stop_epoch != owner_stop_epoch:
-            return
         try:
-            await self._audio_runtime.recover(snapshot)
+            await self._recover_serial_audio_after_connect(
+                snapshot, owner_stop_epoch, tail_epoch
+            )
         except Exception:
             logger.warning("serial deferred audio recovery failed", exc_info=True)
 
