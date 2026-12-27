@@ -455,6 +455,28 @@ async def test_send_wait_dispatch_false_returns_before_dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0.0, -1.0])
+async def test_an_expired_send_never_reaches_the_radio(timeout: float) -> None:
+    sent: list[bytes] = []
+
+    async def execute(payload: bytes, wait_response: bool) -> None:
+        sent.append(payload)
+
+    c = IcomCommander(execute)
+    c.start()
+    try:
+        for _ in range(3):
+            await asyncio.sleep(0)  # the worker parks on its queue
+        with pytest.raises(TimeoutError):
+            await c.send(b"\x1c\x00\x01", timeout=timeout)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert sent == []
+    finally:
+        await c.stop()
+
+
+@pytest.mark.asyncio
 async def test_wait_dispatch_true_still_awaits_result() -> None:
     """Default path (wait_dispatch=True) still awaits and returns the execute
     result — regression guard that the additive param does not change the

@@ -398,7 +398,9 @@ def build_lan_personality(profile: RadioProfile, **kwargs: Any) -> MockIcomRadio
     """The one place an Icom LAN personality is built from its capability profile.
 
     The profile drives the CI-V address (``radio_addr``), the receiver layout
-    (``dual_receiver``) and the ``19 00`` identity answer. A profile with a
+    (``dual_receiver``), the antenna-selection modelling (``antenna_select``,
+    on when the profile declares the 0x12 command) and the ``19 00``
+    identity answer. A profile with a
     recorded or documented token (``expected_identity_ids``) answers exactly
     that and Core verifies it (``identity_source == "recorded"``). A profile
     with none cannot be given a verified identity: Core refuses commands
@@ -412,6 +414,8 @@ def build_lan_personality(profile: RadioProfile, **kwargs: Any) -> MockIcomRadio
     radio = MockIcomRadio(
         radio_addr=profile.civ_addr,
         dual_receiver=profile.receiver_count > 1,
+        antenna_select=profile.command_map is not None
+        and profile.command_map.has("get_antenna"),
         **kwargs,
     )
     ids = profile.expected_identity_ids

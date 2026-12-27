@@ -4378,9 +4378,8 @@ class WebServer:
                     # back to a hard abort() (never blocks) so one stuck
                     # peer can never wedge the reaper.
                     try:
-                        await asyncio.wait_for(
-                            ws.close(1001, "reaped: stale connection"), timeout=1.0
-                        )
+                        async with asyncio.timeout(1.0):
+                            await ws.close(1001, "reaped: stale connection")
                     except Exception:
                         ws.abort()
                         logger.warning("zombie-reaper: forced abort on stale ws")

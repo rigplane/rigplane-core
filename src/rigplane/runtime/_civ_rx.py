@@ -1777,14 +1777,33 @@ class CivRuntime:
                         evidence = (
                             "port silent" if port_silent else "queries unanswered"
                         )
+                        ages = []
+                        for attr in (
+                            "_ctrl_transport",
+                            "_civ_transport",
+                            "_audio_transport",
+                        ):
+                            heard = getattr(
+                                getattr(self._host, attr, None),
+                                "last_rx_monotonic",
+                                None,
+                            )
+                            ages.append(
+                                f"{now - heard:.1f}s"
+                                if isinstance(heard, float)
+                                else "none"
+                            )
                         logger.warning(
                             "civ-data-watchdog: no CI-V data for %.1fs, "
                             "requesting data start "
-                            "(transport rx_count=%d, queue=%d) %s",
+                            "(transport rx_count=%d, queue=%d) %s; "
+                            "last packet from the radio: control %s, "
+                            "CI-V %s, audio %s ago",
                             now - last,
                             logged_rx,
                             q_size,
                             evidence,
+                            *ages,
                         )
                         # The stall may be the radio refusing OUR session, not
                         # the stream: ask before the patient OpenClose window

@@ -1,5 +1,5 @@
 export interface ManagedTxGestureCommands {
-  pttOn(): boolean | void;
+  pttOn(registerUnsentCancel?: (cancel: () => void) => void): boolean | void;
   /** User release by default; { automatic: true } for teardown-owned cleanup. */
   pttOff(options?: { automatic?: boolean }): void;
   transmitOn(): void;
@@ -39,6 +39,7 @@ export function createManagedTxGesture(
 ): ManagedTxGesture {
   let pending: unknown | null = null;
   let pressed = false;
+  let cancelUnsentPtt: (() => void) | undefined;
   let destroyed = false;
   let token = 0;
   // `timeStamp` of the release that opened the pending window; `undefined`
@@ -58,7 +59,7 @@ export function createManagedTxGesture(
       commands.forceOff();
       return;
     }
-    const started = commands.pttOn();
+    const started = commands.pttOn((cancel) => { cancelUnsentPtt = cancel; });
     pressed = started !== false;
   };
 
@@ -93,11 +94,14 @@ export function createManagedTxGesture(
   const up = (releaseTime?: number) => {
     if (destroyed || !pressed) return;
     pressed = false;
+    const cancelUnsent = cancelUnsentPtt;
+    cancelUnsentPtt = undefined;
     if (view.latchAllowed?.() === false) {
       clearPending();
       commands.pttOff();
       return;
     }
+    cancelUnsent?.();
     releaseAt = releaseTime;
     const myToken = token;
     pending = deps.schedule(() => {
@@ -113,6 +117,7 @@ export function createManagedTxGesture(
     const releasePtt = pressed || pending !== null;
     clearPending();
     pressed = false;
+    cancelUnsentPtt = undefined;
     // Teardown and page loss are not a user release: they must preserve a
     // latched failure instead of acknowledging it (MOR-3753).
     if (releasePtt) commands.pttOff({ automatic: true });
