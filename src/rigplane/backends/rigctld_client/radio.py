@@ -414,6 +414,7 @@ class RigctldClientObservationPoller:
             self._radio,
             clock=self._clock,
             frequency_reader=read_frequency,
+            on_link_evidence_change=lambda: self._callback(()),
         )
         observations: list["Observation"] = list(
             await adapter.read_freq_mode_controls()
