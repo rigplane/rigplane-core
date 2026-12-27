@@ -1117,3 +1117,141 @@ class TestListeningOverRealAudioWebSocket:
                 await _close_ws(writer)
             await server._audio_broadcaster._stop_relay()
             await server.stop()
+
+
+class TestRxOpusProfiles:
+    async def test_cable_and_live_use_independent_rates_without_a_restart(self) -> None:
+        radio, _ = _make_radio()
+        store = _voice_store()
+        source = AudioBroadcaster(radio, state_store=store, adaptive_egress=True)
+        live = AudioHandler(_make_ws(), radio, source)
+        cable = AudioHandler(_make_ws(), radio, source)
+        args = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+        await live._handle_control({**args, "rx_opus_profile": "auto"})
+        await cable._handle_control({**args, "rx_opus_profile": "digital"})
+        first, second = id(live._frame_queue), id(cable._frame_queue)
+        enc = MagicMock()
+        enc.pcm_to_opus.return_value = b"live"
+        other = MagicMock()
+        other.pcm_to_opus.return_value = b"data"
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                side_effect=[enc, other],
+            ):
+                assert (
+                    source._encode_client_rx_frame(first, PCM_PAYLOAD[:960], 10) == []
+                )
+                enc.set_opus_bitrate.assert_called_with(64000)
+                assert source._encode_client_rx_frame(second, PCM_PAYLOAD, 20) == [
+                    (AUDIO_CODEC_OPUS, 20, b"data")
+                ]
+                other.set_opus_bitrate.assert_called_with(128000)
+                data = FieldPath.active("0", "freq_mode", "data_mode")
+                _observe(store, data, 1)
+                assert source._encode_client_rx_frame(first, PCM_PAYLOAD[960:], 10) == [
+                    (AUDIO_CODEC_OPUS, 20, b"live")
+                ]
+                enc.set_opus_bitrate.assert_called_with(128000)
+                enc.pcm_to_opus.assert_called_once_with(PCM_PAYLOAD)
+                _observe(store, data, 0)
+                source._encode_client_rx_frame(first, PCM_PAYLOAD, 20)
+                enc.set_opus_bitrate.assert_called_with(64000)
+                _observe(store, FieldPath.active("0", "freq_mode", "mode"), "DATA-U")
+                source._encode_client_rx_frame(first, PCM_PAYLOAD, 20)
+                enc.set_opus_bitrate.assert_called_with(128000)
+        finally:
+            await live._stop_rx()
+            await cable._stop_rx()
+        assert not source._rx_profiles
+        assert not source._client_opus_transcoders
+
+    @pytest.mark.parametrize("profile", ["digital", "auto", "other", {}, 1, False])
+    async def test_unavailable_or_invalid_profile_retains_pcm(
+        self, profile: object
+    ) -> None:
+        radio, bus = _make_radio()
+        source = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, source)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "pcm16",
+                "rx_opus_profile": profile,
+            }
+        )
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                side_effect=RuntimeError,
+            ) as factory:
+                for _ in range(2):
+                    await _inject(bus, handler._frame_queue)
+                    frame = handler._frame_queue.get_nowait()
+                    assert frame[1] == AUDIO_CODEC_PCM16
+                    assert frame[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+                assert factory.call_count == int(profile in ("digital", "auto"))
+                assert (
+                    source.negotiated_rx_format(handler._frame_queue)["codec"]
+                    == "pcm16"
+                )
+        finally:
+            await handler._stop_rx()
+
+    def test_native_bitrate_round_trip(self) -> None:
+        try:
+            codec = create_pcm_opus_transcoder()
+        except AudioCodecBackendError:
+            pytest.skip("native libopus unavailable")
+        for bps in (64000, 128000, 64000):
+            codec.set_opus_bitrate(bps)
+            assert len(codec.opus_to_pcm(codec.pcm_to_opus(PCM_PAYLOAD))) == len(
+                PCM_PAYLOAD
+            )
+
+    async def test_sequence_counts_sent_frames_and_wraps(self) -> None:
+        radio, bus = _make_radio()
+        source = AudioBroadcaster(radio)
+        source._seq = 65535
+        handler = AudioHandler(_make_ws(), radio, source)
+        encoder = MagicMock()
+        encoder.pcm_to_opus.return_value = b"packet"
+        with patch(
+            "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+            return_value=encoder,
+        ):
+            await handler._start_rx(
+                preferred_rx_codec=AUDIO_CODEC_PCM16, rx_opus_profile="digital"
+            )
+            try:
+                q = handler._frame_queue
+                await _inject(bus, q, payload=PCM_PAYLOAD * 2)
+                assert [
+                    struct.unpack_from("<H", q.get_nowait(), 2)[0] for _ in range(2)
+                ] == [65535, 0]
+            finally:
+                await handler._stop_rx()
+        assert not source._rx_wire_seq
+
+    async def test_partial_frame_is_retained_on_fallback(self) -> None:
+        radio, _ = _make_radio()
+        source = AudioBroadcaster(radio)
+        q = await source.subscribe(
+            preferred_rx_codec=AUDIO_CODEC_PCM16, rx_opus_profile="auto"
+        )
+        encoder = MagicMock()
+        encoder.pcm_to_opus.side_effect = RuntimeError
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=encoder,
+            ):
+                assert (
+                    source._encode_client_rx_frame(id(q), PCM_PAYLOAD[:960], 10) == []
+                )
+                frames = source._encode_client_rx_frame(id(q), PCM_PAYLOAD[960:], 10)
+                assert b"".join(frame[2] for frame in frames) == PCM_PAYLOAD
+                assert all(frame[:2] == (AUDIO_CODEC_PCM16, 10) for frame in frames)
+        finally:
+            await source.unsubscribe(q)
