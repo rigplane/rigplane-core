@@ -1697,8 +1697,10 @@ class RigctldServer:
                             await asyncio.shield(predecessor_execution)
 
                         async def dispatch(inner: Any) -> Any:
-                            if peer_closed is not None and peer_closed() and (
-                                not websocket or not is_ptt_off(inner)
+                            if (
+                                peer_closed is not None
+                                and peer_closed()
+                                and (not websocket or not is_ptt_off(inner))
                             ):
                                 raise asyncio.CancelledError
                             return await self._handler_execute_call(

@@ -479,7 +479,10 @@ async def test_unkey_at_close_preserves_the_siblings_key(
 ) -> None:
     rig = managed_ingress
     closing, sibling = _FakeWs(), _FakeWs()
-    closing_run, sibling_run = _channel(rig.server, closing), _channel(rig.server, sibling)
+    closing_run, sibling_run = (
+        _channel(rig.server, closing),
+        _channel(rig.server, sibling),
+    )
     try:
         _send(sibling, "T 1")
         await virtual_clock.elapse(0)
