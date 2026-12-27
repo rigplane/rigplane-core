@@ -1111,10 +1111,6 @@ class MockIcomRadio(AudioPortMixin):
         self.busy_rejects: int = 0  # number of 0xFFFFFFFF rejects sent
         self.released_count: int = 0  # number of sessions freed (any path)
         self.last_release_reason: str | None = None
-        # (addr, sender_id) of the last control-port DISCONNECT handled,
-        # whoever sent it (MOR-6784): a test waits on it to know a client's
-        # or a probe's goodbye was processed before reading the session state.
-        self.last_control_disconnect: tuple[tuple[str, int], int] | None = None
         # Fresh sessions claimed (unheld -> held). Unlike the owner
         # identity — which a reconnecting client may legitimately reuse
         # (same UDP source port and my_id) — this distinguishes a new
@@ -2199,7 +2195,6 @@ class MockIcomRadio(AudioPortMixin):
         # Disconnect → free a held session for this owner and end its token
         # epoch, so later renewals with it are rejected.
         if n == _HEADER_SIZE and ptype == _PT_DISCONNECT:
-            self.last_control_disconnect = (addr, sender_id)
             self._discovered_control_ids.discard(sender_id)
             self._logged_in.discard((addr, sender_id))
             self._declared_civ_addrs.pop((addr, sender_id), None)

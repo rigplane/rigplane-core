@@ -1035,12 +1035,14 @@ def _are_you_there_packet(sender_id: int) -> bytes:
 def _disconnect_packet(sender_id: int, remote_id: int) -> bytes:
     """Build the 16-byte Icom LAN DISCONNECT (ptype 0x05) packet of a probe.
 
-    The packet :meth:`rigplane.core.transport.IcomTransport.disconnect`
-    sends for a session, through the same builder: our *sender_id* — the one
-    the radio saw in the "Are You There" it answered — and the radio's
-    *remote_id* from its "I Am Here". A radio that binds itself to the last
-    host whose "Are You There" it answered released on exactly this pair
-    (measured on the radio, 2026-12-27, MOR-6784).
+    Built the way :meth:`rigplane.core.transport.IcomTransport.disconnect`
+    builds a session's own goodbye, with the ids of the exchange it ends:
+    our *sender_id* — the one the radio saw in the "Are You There" it
+    answered — and the radio's *remote_id* from its "I Am Here". The ids
+    are what a session's goodbye carries, not what releases: the radio
+    takes a DISCONNECT from a host as the end of that host's session,
+    whatever sender id the packet carries (measured on the radio,
+    2026-12-27, MOR-6784). See :func:`_say_goodbye`.
     """
     return build_control_packet(
         ptype=PacketType.DISCONNECT, seq=0, sender_id=sender_id, remote_id=remote_id
@@ -1057,12 +1059,25 @@ def _say_goodbye(
 ) -> None:
     """Send DISCONNECT to a radio that answered our "Are You There" (MOR-6784).
 
-    Some Icom-protocol LAN radios keep serving only the host whose "Are You
-    There" they answered last, until that host sends a DISCONNECT. Ping and
-    USB keep working there, so the radio only looks deaf to every other
-    computer: a probe that never says goodbye leaves it bound to us. The
-    goodbye leaves from *sock*, the socket whose probe *addr* answered, so
-    it has the same source address as that probe.
+    Measured on the radio (2026-12-27):
+
+    - Some Icom-protocol LAN radios keep serving only the host whose "Are
+      You There" they answered last, until a DISCONNECT from that host
+      arrives. Ping and USB keep working there, so the radio only looks
+      deaf to every other computer: a probe that never says goodbye leaves
+      it bound to this one.
+    - The radio takes a DISCONNECT from a host as the end of that host's
+      session with it, whatever sender id the packet carries. A probe's
+      goodbye sent from this computer would therefore end a session this
+      computer holds with the radio in another process.
+
+    So only a caller that holds no session with the radio asks for the
+    goodbye (``holds_no_session=True``); by default the probes send none
+    and leave a radio they answered bound, because ending a live session
+    costs more.
+
+    The goodbye leaves from *sock*, the socket whose probe *addr* answered,
+    so it has the same source address as that probe.
 
     Best effort: a failed send is logged and changes nothing else — not the
     probe's result, not the goodbyes still due to other radios, not the
@@ -1096,7 +1111,9 @@ def _is_unreachable_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and exc.errno in _PROBE_UNREACHABLE_ERRNOS
 
 
-async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
+async def discover_lan_radios(
+    timeout: float = 3.0, *, holds_no_session: bool = False
+) -> list[dict[str, object]]:
     """Discover Icom radios on LAN via UDP broadcast ("Are You There").
 
     The probe is sent from one unbound socket and from one socket bound to
@@ -1108,13 +1125,26 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
     WSAECONNRESET Windows raises after an ICMP port-unreachable) are
     tolerated.
 
-    Every radio that answered gets a DISCONNECT from the socket it answered,
-    after the last probe of the window: some radios serve only the host
-    whose "Are You There" they answered last until it says goodbye
-    (:func:`_say_goodbye`, MOR-6784).
-
     Args:
         timeout: How long to listen for responses, in seconds.
+        holds_no_session: The caller states that it holds no session with
+            any radio on the network. ``True`` says goodbye to every radio
+            that answered, with a DISCONNECT sent from the socket that
+            heard it after the last probe of the window: some radios serve
+            only the host whose "Are You There" they answered last until it
+            says goodbye (:func:`_say_goodbye`, MOR-6784).
+
+            ``False`` (the default) sends no DISCONNECT at all. The radio
+            takes a goodbye as the end of this computer's whole session
+            with it, whatever sender id the packet carries, and a scan
+            cannot know whether a RigPlane server or another program on
+            this computer is connected: a radio left answering only this
+            computer costs less than a live session ended.
+
+            Residual with ``True``: the radio cannot tell programs apart,
+            so a session another program on this computer holds is ended
+            just the same. Pass ``True`` only when nothing else on this
+            computer is connected to any of these radios.
 
     Returns:
         List of dicts with keys ``host`` and ``remote_id``.
@@ -1154,6 +1184,8 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
         # on, holding its id: the goodbye is sent from the socket whose probe
         # the radio answered, so it has that probe's source address too
         # (MOR-6784). Insertion order keeps the goodbyes in answer order.
+        # Read only under ``holds_no_session``; recorded always, so the two
+        # paths differ in nothing but the goodbye.
         answered: dict[tuple[socket.socket, tuple[str, int]], int] = {}
         sockets: list[socket.socket] = []
         # Bound address per socket ("unbound" for the unbound socket), for
@@ -1258,15 +1290,18 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
                 # re-sends its probe across the window, and no "Are You
                 # There" may follow a DISCONNECT — it would bind the radio
                 # to this host again. Runs on every exit, a failed scan
-                # included, for every radio that answered at any time.
-                for (sock, addr), remote_id in answered.items():
-                    _say_goodbye(
-                        sock,
-                        addr,
-                        sender_id=my_id,
-                        remote_id=remote_id,
-                        caller="discover_lan_radios",
-                    )
+                # included, for every radio that answered at any time —
+                # and only when the caller holds no session: the goodbye
+                # ends this computer's session with the radio.
+                if holds_no_session:
+                    for (sock, addr), remote_id in answered.items():
+                        _say_goodbye(
+                            sock,
+                            addr,
+                            sender_id=my_id,
+                            remote_id=remote_id,
+                            caller="discover_lan_radios",
+                        )
             finally:
                 for sock in sockets:
                     sock.close()
@@ -1281,6 +1316,7 @@ async def probe_lan_radio(
     port: int = LAN_DISCOVERY_PORT,
     *,
     timeout: float = 3.0,
+    holds_no_session: bool = False,
 ) -> bool:
     """Unicast "Are You There" liveness probe for one Icom LAN radio.
 
@@ -1291,18 +1327,30 @@ async def probe_lan_radio(
     port with TCP: the port is UDP, and a real radio may silently drop a
     TCP SYN, making a reachable radio look unreachable.
 
-    A radio that answers is told goodbye at once with a DISCONNECT from
-    the same socket, carrying this probe's sender id and the radio's own
-    id from its reply: some radios serve only the host whose "Are You
-    There" they answered last until it says goodbye, and this probe never
-    logs in (:func:`_say_goodbye`, MOR-6784). No further "Are You There"
-    follows it: the probe returns on the target's answer, and its
-    retransmits go to the target only.
-
     Args:
         host: Hostname or IPv4 address of the radio.
         port: UDP control port of the radio.
         timeout: How long to keep probing, in seconds.
+        holds_no_session: The caller states that it holds no session with
+            the radio. ``True`` says goodbye to the radio at once when it
+            answers, with a DISCONNECT from the same socket: some radios
+            serve only the host whose "Are You There" they answered last
+            until it says goodbye, and this probe never logs in
+            (:func:`_say_goodbye`, MOR-6784). No further "Are You There"
+            follows it: the probe returns on the target's answer, and its
+            retransmits go to the target only.
+
+            ``False`` (the default) sends no DISCONNECT at all. The radio
+            takes a goodbye as the end of this computer's whole session
+            with it, whatever sender id the packet carries, and a probe
+            cannot know whether a RigPlane server or another program on
+            this computer is connected: a radio left answering only this
+            computer costs less than a live session ended.
+
+            Residual with ``True``: the radio cannot tell programs apart,
+            so a session another program on this computer holds is ended
+            just the same. Pass ``True`` only when nothing else on this
+            computer is connected to the radio.
 
     Returns:
         ``True`` on the first "I Am Here" from *host*; ``False`` when the
@@ -1386,19 +1434,21 @@ async def probe_lan_radio(
                     time.sleep(0.01)
                     continue
                 if len(data) >= 0x10 and struct.unpack_from("<H", data, 4)[0] == 0x04:
-                    # I_AM_HERE. Goodbye first, whatever happens next: the
-                    # radio bound itself to this host when it answered
-                    # (MOR-6784), and the retransmits below all go to the
-                    # target, so an answer from any other address gets its
-                    # goodbye here or never.
+                    # I_AM_HERE. Under ``holds_no_session`` the goodbye
+                    # comes first, whatever happens next: the radio bound
+                    # itself to this host when it answered (MOR-6784), and
+                    # the retransmits below all go to the target, so an
+                    # answer from any other address gets its goodbye here
+                    # or never. Without the flag nothing is ever sent back.
                     remote_id = struct.unpack_from("<I", data, 8)[0]
-                    _say_goodbye(
-                        sock,
-                        addr,
-                        sender_id=my_id,
-                        remote_id=remote_id,
-                        caller="probe_lan_radio",
-                    )
+                    if holds_no_session:
+                        _say_goodbye(
+                            sock,
+                            addr,
+                            sender_id=my_id,
+                            remote_id=remote_id,
+                            caller="probe_lan_radio",
+                        )
                     if addr[0] == target[0]:
                         logger.info(
                             "probe_lan_radio: %s answered (remote_id=0x%08X)",
