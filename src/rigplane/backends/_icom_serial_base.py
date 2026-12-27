@@ -44,6 +44,11 @@ if TYPE_CHECKING:
     from ..audio.backend import CaptureMode, TxOutputHealth
     from ..audio.usb_driver import AudioCandidateList
     from ..runtime._audio_recovery import _AudioSnapshot
+    from ..runtime.session_lifecycle import (
+        AttemptResult,
+        RadioPresence,
+        SessionMechanism,
+    )
     from .discovery import SerialPortCandidate
     from .icom7610.drivers.serial_civ_link import SerialCivLink
     from .icom7610.drivers.serial_session import SerialSessionDriver
@@ -168,6 +173,47 @@ class _SerialAudioDriver(Protocol):
     def tx_running(self) -> bool: ...
 
     def set_serial_port(self, serial_port: str | None) -> None: ...
+
+
+class _SerialSessionMechanism:
+    """The serial link as the lifecycle's :class:`SessionMechanism` (MOR-6836).
+
+    :meth:`soft_reconnect_once` — the port reopen followed by the identity
+    gate — is the recovery attempt, and ``CoreRadioSessionLifecycle`` runs
+    it under the one recovery slot every caller shares: the serial watchdog,
+    a command waiter's fast reconnect, a direct caller.  A serial link has
+    no login to attempt and no LAN presence to probe: ``connect()`` opens
+    the port itself and the lifecycle's state stays DISCONNECTED, so the
+    session half of the protocol is never driven.
+    """
+
+    def __init__(self, radio: "_IcomSerialRadioBase") -> None:
+        self._radio = radio
+
+    async def connect_attempt(self) -> AttemptResult:
+        raise NotImplementedError(
+            "a serial link has no login: connect() opens the port itself"
+        )
+
+    async def release(self) -> None:
+        """Nothing is claimed through the lifecycle.
+
+        ``disconnect()`` closes the port itself.
+        """
+
+    def last_control_packet_at(self) -> float | None:
+        return None
+
+    async def soft_reconnect_once(self) -> None:
+        await self._radio._serial_reopen_once()
+
+    async def scan(
+        self, targets: list[str] | None, *, timeout: float
+    ) -> list[RadioPresence]:
+        raise NotImplementedError(
+            "a serial link has no LAN presence probe: "
+            "backends.discovery enumerates serial ports"
+        )
 
 
 class _IcomSerialRadioBase(CoreRadio):
@@ -600,6 +646,16 @@ class _IcomSerialRadioBase(CoreRadio):
     # Connect / disconnect / reconnect
     # ------------------------------------------------------------------
 
+    def _make_session_mechanism(self) -> SessionMechanism:
+        """Hand the lifecycle this link's recovery: the port reopen + identity
+        gate (MOR-6836), so recovery is single-flight for every serial radio
+        on this base.
+
+        Built in ``CoreRadio.__init__``, before ``_serial_session`` exists;
+        the mechanism reads the radio only when a recovery runs.
+        """
+        return _SerialSessionMechanism(self)
+
     async def connect(self) -> None:
         if self.connected or (
             self._conn_state == RadioConnectionState.CONNECTED
@@ -612,6 +668,13 @@ class _IcomSerialRadioBase(CoreRadio):
             # the open link — the web power-on path would reopen it (and
             # toggle DTR/RTS) for nothing. Round 5: ONE predicate, shared
             # with the watchdog's guard.
+            return
+        if self.wake_recovery():
+            # MOR-6836: a recovery owns the port under the lifecycle's one
+            # recovery slot. A connect beside it would open the port a
+            # second time and retire the recovery's link, so this only
+            # wakes the owner — it ends the watchdog's retry pause — and
+            # returns, as ``CoreRadio.connect`` does on LAN.
             return
 
         # MOR-3071 round 4: a committed attempt opens a NEW link. The
@@ -791,31 +854,59 @@ class _IcomSerialRadioBase(CoreRadio):
             if pump_cancelled:
                 raise asyncio.CancelledError
 
-    async def soft_reconnect(self) -> None:
-        if (
+    def _serial_link_needs_no_recovery(self) -> bool:
+        """Whether a recovery call has nothing to do on this link right now.
+
+        A ready link whose identity gate answered on this CI-V generation
+        is already recovered (MOR-3071 round 4: a ready session without an
+        answer — an abandoned hold, a crashed gate — must fall through and
+        re-gate).  A link the identity phase owns — its gate or re-read is
+        asking ``19 00`` on the open, ready stream — keeps it (MOR-3064
+        single-flight ownership): a duplicate recovery here (the CI-V
+        recovery kick in ``_civ_rx._wait_for_civ_transport_recovery``, the
+        web ``/api/v1/radio/connect`` route) would retire the in-flight
+        gate's CI-V generation and reopen the port: its pending read dies
+        as silence, the epoch fence discards the reply, and the retired
+        gate's tail leaves a hold nobody drives (the MOR-3078 Linux quick
+        failure).  A real replacement — a link that stopped being ready,
+        ``disconnect`` — does not own it and recovers as before.
+        """
+        return (
             self._serial_session.ready
             and self._civ_transport is not None
             and self._serial_identity_answered_for_current_link()
-        ):
-            # MOR-3071 round 4: a ready link counts as recovered only
-            # when the identity gate answered on THIS CI-V generation. A
-            # ready session without an answer (an abandoned hold, a
-            # crashed gate) must fall through and re-gate.
+        ) or self._identity_phase_owns_open_link()
+
+    async def soft_reconnect(self) -> None:
+        """Recover the link: one port reopen + identity gate, one at a time.
+
+        MOR-6836: the reopen + gate is the session lifecycle's recovery
+        mechanism and runs under the one recovery slot
+        ``CoreRadioSessionLifecycle`` owns.  Every caller — the serial
+        watchdog, a command waiter's fast reconnect
+        (``_civ_rx._wait_for_civ_transport_recovery``), a direct one —
+        that finds a recovery in flight joins it and gets its outcome; the
+        port is opened once per recovery.  Before, each caller reopened on
+        its own and retired the other's link: a vanished-and-returned USB
+        port was opened six times in half a second.  A link that needs no
+        recovery answers at once rather than wait for a run it has no
+        business with.  One call is still one attempt that raises the
+        attempt's own error: the watchdog owns the retry cadence and never
+        gives up.
+        """
+        if self._serial_link_needs_no_recovery():
             return
-        if self._identity_phase_owns_open_link():
-            # MOR-3064: single-flight ownership — the identity read (or
-            # its re-read) already owns this open, ready link; this is
-            # the same state ``connect()`` returns early from. A
-            # duplicate recovery here (the CI-V recovery kick in
-            # ``_civ_rx._wait_for_civ_transport_recovery``, the web
-            # ``/api/v1/radio/connect`` route) would retire the in-flight gate's
-            # CI-V generation and reopen the port: its pending read dies
-            # as silence, the epoch fence discards the reply, and the
-            # retired gate's tail leaves a hold nobody drives (the
-            # MOR-3078 Linux quick failure). The in-flight owner keeps
-            # the link; a real replacement — a link that stopped being
-            # ready, ``disconnect`` — does not own it and reopens as
-            # before.
+        await self._session_lifecycle.soft_reconnect_once()
+
+    async def _serial_reopen_once(self) -> None:
+        """One recovery attempt: reopen the port, then run the identity gate.
+
+        The lifecycle's mechanism (``_SerialSessionMechanism``): the only
+        place recovery reopens the port, and it runs only under the
+        lifecycle's recovery slot.  Raises the attempt's own error; whoever
+        called for the recovery owns the retries.
+        """
+        if self._serial_link_needs_no_recovery():
             return
 
         # MOR-3436: per-attempt owner-stop epoch, captured before the
@@ -1400,13 +1491,24 @@ class _IcomSerialRadioBase(CoreRadio):
             return False
         if self._record_serial_identity_payload(payload):
             return True
+        # MOR-6836: why the link went silent, as numbers and booleans only —
+        # the CI-V generation the gate read on, the one the RX pump was
+        # started on (a pump older than the link drops every answer, which
+        # is exactly a silent hold; -1: no pump was started), and whether
+        # the port's own I/O failed.
+        pump_generation = self._civ_runtime._pump_source_generation
+        if pump_generation is None:
+            pump_generation = -1
         logger.warning(
             "rigplane (%s): identity not accepted on %s "
             "(%d baud); holding the connect — the re-read task keeps "
-            "asking on the open link",
+            "asking on the open link (civ_gen=%d pump_gen=%d io_failed=%s)",
             self.model,
             self._serial_device,
             self._serial_baudrate,
+            self._civ_epoch,
+            pump_generation,
+            self._serial_link_health.io_failed,
         )
         self._start_serial_identity_reread()
         return False

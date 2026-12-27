@@ -50,11 +50,11 @@ import asyncio
 import logging
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from rigplane.core.exceptions import (
     AuthenticationError,
@@ -643,7 +643,9 @@ class SessionMechanism(Protocol):
 
     In production this is satisfied by an adapter over
     :class:`~rigplane.runtime._control_phase.ControlPhaseRuntime` (wired by task
-    A3).  In unit tests it is a fake with queued outcomes.
+    A3), or — for a serial link — by the backend whose port reopen + identity
+    gate is the recovery attempt (``_IcomSerialRadioBase``, MOR-6836).  In
+    unit tests it is a fake with queued outcomes.
 
     Implementations MUST:
 
@@ -675,7 +677,9 @@ class SessionMechanism(Protocol):
         """Re-open the data path reusing the existing control + token.
 
         Raises on failure; the policy layer counts attempts and decides when to
-        give up (→ CLOSING).
+        give up (→ CLOSING).  A mechanism whose own watchdog retries is run one
+        attempt per call instead, under the same single recovery slot
+        (:meth:`CoreRadioSessionLifecycle.soft_reconnect_once`).
         """
         ...
 
@@ -684,6 +688,18 @@ class SessionMechanism(Protocol):
     ) -> list[RadioPresence]:
         """Presence-probe only (AYT/IAH); never opens or holds a session."""
         ...
+
+
+def _retrieve_recovery_outcome(recovery: asyncio.Task[None]) -> None:
+    """Mark a finished recovery run's failure as read (MOR-6836).
+
+    The caller that started the run may be cancelled while the run goes on
+    for its joiners; should it then fail, nobody may be left to read the
+    exception, and asyncio would log it as never retrieved.  Joiners still
+    get it from ``result()``.
+    """
+    if not recovery.cancelled():
+        recovery.exception()
 
 
 class CoreRadioSessionLifecycle:
@@ -1360,10 +1376,23 @@ class CoreRadioSessionLifecycle:
     # ------------------------------------------------------------------
 
     def is_current_recovery_awaited_by(self, task: asyncio.Task[None]) -> bool:
+        """Whether the current task is the recovery run *task* waits on.
+
+        Read from inside the run (a cleanup it calls): ``True`` when the
+        current task is the recovery that *task* is waiting on, so a stop
+        meant for the recovery's caller does not cancel the run itself.
+        """
+        return (
+            asyncio.current_task() is self._recover_task
+            and self.recovery_awaited_by(task)
+        )
+
+    def recovery_awaited_by(self, task: asyncio.Task[None]) -> bool:
+        """Whether *task* is a caller waiting on the in-flight recovery run."""
         recovery = self._recover_task
         return (
             recovery is not None
-            and asyncio.current_task() is recovery
+            and not recovery.done()
             and self._recovery_waiters.get(task) is recovery
         )
 
@@ -1401,17 +1430,68 @@ class CoreRadioSessionLifecycle:
             self._superseded_recoveries.add(recovery)
             recovery.cancel()
 
-    async def soft_reconnect(self) -> None:
-        # Coalesce concurrent recovery onto the in-flight one.
+    async def stop_recovery(self) -> None:
+        """End the in-flight recovery run and wait until it has unwound.
+
+        An external stop for a run that only joiners wait on (MOR-6836): a
+        joiner's cancellation no longer reaches the run it joined, so the
+        watchdog's own stop ends the run here. A teardown cancel, not a
+        supersede — callers keep ``CancelledError``.  No-op from inside the
+        run itself and when none is in flight.
+        """
         recovery = self._recover_task
         if recovery is None or recovery.done():
-            recovery = asyncio.ensure_future(self._run_recover())
+            return
+        if asyncio.current_task() is recovery:
+            return
+        recovery.cancel()
+        await asyncio.wait({recovery})
+
+    async def soft_reconnect(self) -> None:
+        # Coalesce concurrent recovery onto the in-flight one.
+        await self._join_recovery(self._run_recover)
+
+    async def soft_reconnect_once(self) -> None:
+        """One mechanism attempt under the same single recovery slot.
+
+        For a link whose own watchdog retries (the serial port, MOR-6836):
+        exactly one attempt runs per call, every caller shares it, and each
+        gets that attempt's outcome — its error included.  Nothing is
+        counted, retried or released here, and no state is emitted; the
+        policy ladder stays with :meth:`soft_reconnect`.
+        """
+        await self._join_recovery(self._mech.soft_reconnect_once)
+
+    async def _join_recovery(
+        self, start: Callable[[], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Run one recovery under the single slot; every later caller joins.
+
+        The caller that finds no run and starts one drives it: its own
+        cancellation (the watchdog's stop) ends the run, as before.  Every
+        other caller joins through ``asyncio.wait``, which never forwards
+        its cancellation, so a cancelled joiner — a poller's wait that gave
+        up, a stopped watchdog — cannot abort the recovery the others still
+        need (MOR-6836).  An external stop reaches a joined run through
+        :meth:`stop_recovery`.
+        """
+        recovery = self._recover_task
+        started = recovery is None or recovery.done()
+        if started:
+            recovery = asyncio.ensure_future(start())
             self._recover_task = recovery
+            recovery.add_done_callback(_retrieve_recovery_outcome)
         caller = asyncio.current_task()
         if caller is not None:
             self._recovery_waiters[caller] = recovery
         try:
-            await recovery
+            if started or caller is recovery:
+                # The driver awaits the run directly (a run that re-entered
+                # its own slot gets asyncio's own refusal).
+                await recovery
+            else:
+                await asyncio.wait({recovery})
+                recovery.result()
         except asyncio.CancelledError:
             if (
                 recovery in self._superseded_recoveries

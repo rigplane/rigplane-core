@@ -102,6 +102,7 @@ from rigplane.runtime.session_lifecycle import (
     LifecycleErrorReason,
     LifecycleEvent,
     LifecycleState,
+    SessionMechanism,
 )
 from rigplane.audio import AudioPacket, AudioState, AudioStream
 from rigplane.core.civ import CivRequestTracker
@@ -797,9 +798,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # ConnectionError on a persistently-unready radio rather than spinning
         # forever; the longer-lived Pro service uses the lifecycle's resident
         # default directly.
-        self._session_mechanism: ControlPhaseSessionMechanism = (
-            ControlPhaseSessionMechanism(self._control_phase)
-        )
+        self._session_mechanism: SessionMechanism = self._make_session_mechanism()
         self._session_lifecycle: CoreRadioSessionLifecycle = CoreRadioSessionLifecycle(
             self._session_mechanism,
             max_connect_attempts=4,
@@ -870,6 +869,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._connect_tail_pending: bool = False
         self._connect_tail_task: asyncio.Task[None] | None = None
         self._connect_lock = asyncio.Lock()
+
+    def _make_session_mechanism(self) -> SessionMechanism:
+        """The packet I/O the session lifecycle drives.
+
+        The LAN control phase here.  A serial backend hands the lifecycle its
+        own instead (``_IcomSerialRadioBase``): the port reopen + identity
+        gate is the recovery attempt the lifecycle's one recovery slot runs
+        (MOR-6836).
+        """
+        return ControlPhaseSessionMechanism(self._control_phase)
 
     # Host shims for ControlPhaseRuntime and Icom7610SerialRadio (delegate to civ_runtime)
     def _advance_civ_generation(self, reason: str) -> None:

@@ -1,0 +1,543 @@
+"""MOR-6836: one serial recovery at a time, owned by the session lifecycle.
+
+Field event: after a USB serial port vanished and came back, two callers — the
+serial watchdog and a command waiter's fast reconnect — each ran the serial
+``soft_reconnect`` on their own and opened the port six times within 0.48 s.
+
+The port reopen + identity gate is now the recovery mechanism
+``CoreRadioSessionLifecycle`` runs under its one recovery slot: a caller that
+finds a recovery in flight joins it and gets its outcome, and a joiner's
+cancellation never reaches the run.  These tests drive the real serial radio
+and the real lifecycle on the existing fake link, on the virtual clock only.
+
+Every behavioural test here fails on the old code: each caller reopened the
+port on its own (the open count), a joiner's cancel killed the shared run,
+and the identity-hold warning said nothing about why the link went silent.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+
+import pytest
+
+from rigplane.backends._icom_serial_base import (
+    _IcomSerialRadioBase,
+    _SerialSessionMechanism,
+)
+from rigplane.backends.ic7300 import Ic7300SerialRadio
+from rigplane.core.exceptions import ConnectionError
+from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.runtime.session_lifecycle import LifecycleState
+from rigplane.testing.timing import VirtualClock
+from test_icom7610_serial_radio import (
+    _FakeSerialCivLink,
+    _GateSerialLink,
+    _connect_driven,
+    _disconnect_driven,
+    _gate_radio,
+    _pin_time_to_clock,
+)
+from test_session_lifecycle import make_lifecycle
+
+
+class _HoldingSerialLink(_GateSerialLink):
+    """A fake link whose next port open waits for the test.
+
+    ``hold_opens`` parks the port open of the next recovery(s) on
+    ``open_entered`` / ``open_release``, so a recovery stays in flight while
+    other callers arrive.  ``opens`` counts every open at entry, blocked or
+    not: the initial connect is the first.
+    """
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.hold_opens = False
+        self.opens = 0
+        self.open_entered = asyncio.Event()
+        self.open_release = asyncio.Event()
+
+    async def connect(self) -> None:
+        self.opens += 1
+        if self.hold_opens:
+            self.open_entered.set()
+            await self.open_release.wait()
+        await super().connect()
+
+
+class _IdentityGate:
+    """Parks the identity gate's read until the test releases it.
+
+    Installed after the initial connect, so ``reads`` counts the identity
+    gates of recoveries only — the one ``19 00`` read per port reopen.
+    """
+
+    def __init__(self, radio: _IcomSerialRadioBase) -> None:
+        self.reads = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        radio._read_serial_identity_payload = self._read  # type: ignore[method-assign]
+
+    async def _read(self) -> bytes | None:
+        self.reads += 1
+        self.entered.set()
+        await self.release.wait()
+        return b"\x94"
+
+
+def _vanish(link: _HoldingSerialLink) -> None:
+    """The port vanished, and its return is slow to open."""
+    link.ready = False
+    link.healthy = False
+    link.hold_opens = True
+
+
+async def _settled(clock: VirtualClock) -> None:
+    """Let every ready callback run; no virtual time passes."""
+    await clock.elapse(0.0)
+
+
+async def _until(
+    clock: VirtualClock,
+    condition: Callable[[], object],
+    description: str,
+) -> None:
+    await clock.elapse_until(condition, limit=2.0, description=description)
+
+
+# ---------------------------------------------------------------------------
+# The owner: the lifecycle's slot, driven on its own (real lifecycle, the
+# queued-outcome fake mechanism of tests/test_session_lifecycle.py)
+# ---------------------------------------------------------------------------
+
+
+async def test_soft_reconnect_once_shares_one_attempt_and_its_outcome(
+    virtual_clock: VirtualClock,
+) -> None:
+    """One attempt for every caller, and each gets that attempt's own error.
+
+    Nothing of the policy ladder runs: no attempt count, no release, no
+    state event — the link's own watchdog retries.
+    """
+    lc, mech, events = make_lifecycle()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    attempts = 0
+
+    async def attempt() -> None:
+        nonlocal attempts
+        attempts += 1
+        entered.set()
+        await release.wait()
+        raise ConnectionError("port still gone")
+
+    mech.soft_reconnect_once = attempt  # type: ignore[method-assign]
+    first = asyncio.ensure_future(lc.soft_reconnect_once())
+    second = asyncio.ensure_future(lc.soft_reconnect_once())
+    try:
+        await _until(virtual_clock, entered.is_set, "the one attempt to start")
+        await _settled(virtual_clock)
+        assert attempts == 1
+        assert len(lc._recovery_waiters) == 2
+        release.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        assert all(isinstance(outcome, ConnectionError) for outcome in outcomes)
+        assert str(outcomes[0]) == "port still gone"
+        assert outcomes[1] is outcomes[0]
+        assert attempts == 1
+        assert lc.state is LifecycleState.DISCONNECTED
+        assert mech.release_calls == 0
+        assert events == []
+        assert lc._recover_task is None
+        assert lc._recovery_waiters == {}
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+
+async def test_cancelled_joiner_does_not_cancel_the_shared_recovery(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A cancelled joiner leaves the run for the caller that still needs it.
+
+    Before, the joiner's cancellation was forwarded through its await and
+    killed the shared run: the caller that started it saw a foreign
+    ``CancelledError``.
+    """
+    lc, mech, _events = make_lifecycle()
+    mech.queue_ok()
+    await lc.connect()
+    release = asyncio.Event()
+    attempts = 0
+
+    async def parked_once() -> None:
+        nonlocal attempts
+        attempts += 1
+        await release.wait()
+
+    mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
+    first = asyncio.ensure_future(lc.soft_reconnect())
+    second = asyncio.ensure_future(lc.soft_reconnect())
+    try:
+        await _until(
+            virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
+        )
+        recovery = lc._recover_task
+        assert recovery is not None
+
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        await _settled(virtual_clock)
+
+        assert attempts == 1
+        assert not recovery.done()
+        assert recovery.cancelling() == 0
+        assert not first.done()
+        assert lc.state is LifecycleState.RECOVERING
+        assert lc._recovery_waiters == {first: recovery}
+
+        release.set()
+        await _until(virtual_clock, first.done, "the recovery to finish")
+        await first
+        assert lc.state is LifecycleState.CONNECTED
+        assert attempts == 1
+        assert lc._recover_task is None
+        assert lc._recovery_waiters == {}
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await lc.disconnect()
+
+
+async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
+    virtual_clock: VirtualClock,
+) -> None:
+    """An external stop still cancels the run; its callers keep the cancel."""
+    lc, mech, _events = make_lifecycle()
+    mech.queue_ok()
+    await lc.connect()
+    release = asyncio.Event()
+
+    async def parked_once() -> None:
+        await release.wait()
+
+    mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
+    first = asyncio.ensure_future(lc.soft_reconnect())
+    second = asyncio.ensure_future(lc.soft_reconnect())
+    try:
+        await _until(
+            virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
+        )
+        await lc.stop_recovery()
+        for caller in (first, second):
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        assert lc._recover_task is None
+        assert lc._recovery_waiters == {}
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await lc.disconnect()
+
+
+async def test_stop_recovery_is_a_no_op_without_a_run() -> None:
+    lc, mech, events = make_lifecycle()
+    await lc.stop_recovery()
+    assert lc.state is LifecycleState.DISCONNECTED
+    assert mech.soft_reconnect_calls == 0
+    assert events == []
+
+
+# ---------------------------------------------------------------------------
+# The serial base: the port reopen + identity gate under that slot
+# ---------------------------------------------------------------------------
+
+
+def test_serial_radio_hands_the_lifecycle_its_port_reopen() -> None:
+    radio = Ic7300SerialRadio(
+        device="/dev/ttyUSB0",
+        civ_link=_FakeSerialCivLink(),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    assert isinstance(radio._session_mechanism, _SerialSessionMechanism)
+    assert radio._session_lifecycle._mech is radio._session_mechanism
+
+
+@pytest.mark.timeout(30)
+async def test_two_soft_reconnects_open_the_port_once_and_gate_once(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two callers at once: one port open, one identity gate, one link."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()  # only the two callers act
+    gate = _IdentityGate(radio)
+    _vanish(link)
+
+    first = asyncio.create_task(radio.soft_reconnect())
+    second = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        epoch = radio._civ_epoch
+        # The second caller found the recovery in flight and joined it: no
+        # second open, no retired generation, and it waits for the outcome.
+        assert link.opens == 2  # the initial connect + this recovery's reopen
+        assert not second.done()
+        assert radio._session_lifecycle.recovery_awaited_by(second)
+        assert radio._session_lifecycle.recovery_awaited_by(first)
+        assert radio._civ_epoch == epoch
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        assert link.opens == 2
+        assert gate.reads == 1
+        assert not first.done() and not second.done()
+
+        gate.release.set()
+        await _until(virtual_clock, first.done, "the first caller to return")
+        await _until(virtual_clock, second.done, "the second caller to return")
+        await first
+        await second
+        assert radio.connected
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert link.opens == 2
+        assert gate.reads == 1
+        assert radio.serial_reconnects_total == 1
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_watchdog_tick_joins_a_command_waiters_recovery(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The field event: the watchdog ticks while a waiter's kick is opening.
+
+    A command waiter's fast reconnect (``_civ_rx``) starts the recovery; the
+    running serial watchdog finds it in flight and joins it instead of
+    opening the port a second time.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)  # the watchdog stays running
+    watchdog = radio._civ_data_watchdog_task
+    assert watchdog is not None
+    gate = _IdentityGate(radio)
+    _vanish(link)
+
+    kick = radio._civ_runtime._get_or_start_fast_reconnect_task()
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        assert link.opens == 2
+
+        # Past several watchdog ticks: the first one joins, the loop waits.
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
+        assert link.opens == 2
+        assert radio._session_lifecycle.recovery_awaited_by(watchdog)
+        assert radio._session_lifecycle.recovery_awaited_by(kick)
+        assert not watchdog.done() and not kick.done()
+
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        assert gate.reads == 1
+        gate.release.set()
+        await _until(virtual_clock, kick.done, "the kicked recovery to finish")
+        assert kick.result() is None
+        assert radio.connected
+        assert link.opens == 2
+        assert gate.reads == 1
+        assert not watchdog.done()
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(kick, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_cancelled_joiner_leaves_the_serial_recovery_running(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a joiner neither aborts the recovery nor retires its link."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    gate = _IdentityGate(radio)
+    _vanish(link)
+
+    first = asyncio.create_task(radio.soft_reconnect())
+    joiner = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        await _settled(virtual_clock)
+        assert link.opens == 2
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None
+
+        joiner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await joiner
+        await _settled(virtual_clock)
+
+        assert link.opens == 2
+        assert not recovery.done()
+        assert recovery.cancelling() == 0
+        assert not first.done()
+        assert radio._session_lifecycle.recovery_in_flight()
+        assert radio._session_lifecycle._recovery_waiters == {first: recovery}
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        gate.release.set()
+        await _until(virtual_clock, first.done, "the recovery to finish")
+        await first
+        assert radio.connected
+        assert link.opens == 2
+        assert gate.reads == 1
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(first, joiner, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_disconnect_during_the_shared_recovery_is_not_undone(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner disconnects while two callers wait on one recovery.
+
+    The disconnect fences the run by its epochs, as it always did: the late
+    identity answer lands on nothing, both callers return, and nothing
+    latches CONNECTED again.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    gate = _IdentityGate(radio)
+    _vanish(link)
+
+    owner_call = asyncio.create_task(radio.soft_reconnect())
+    joiner = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        await _settled(virtual_clock)
+        assert link.opens == 2
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        assert gate.reads == 1
+
+        await _disconnect_driven(radio, virtual_clock)
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+
+        gate.release.set()
+        await _until(virtual_clock, owner_call.done, "the owner call to return")
+        await _until(virtual_clock, joiner.done, "the joiner to return")
+        await owner_call
+        await joiner
+
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not radio.connected
+        assert radio._civ_transport is None
+        assert radio.connection_identity is None
+        assert radio._serial_identity_reread_task is None
+        assert not radio._serial_identity_gate_running
+        assert radio._serial_identity_answer_epoch is None
+        assert link.opens == 2
+        assert gate.reads == 1
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(owner_call, joiner, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_failed_shared_recovery_hands_its_own_error_to_every_caller(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One failed open, the attempt's own error to each caller, state kept.
+
+    The serial watchdog counts that error and backs off; the error is the
+    attempt's own, not a policy ladder's "exhausted".
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    _vanish(link)
+
+    first = asyncio.create_task(radio.soft_reconnect())
+    second = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        assert link.opens == 2
+        link._fail_connect = OSError("device busy")
+        link.open_release.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        assert all(isinstance(outcome, ConnectionError) for outcome in outcomes)
+        assert "Failed to reconnect serial session" in str(outcomes[0])
+        assert outcomes[1] is outcomes[0]
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+# ---------------------------------------------------------------------------
+# The identity-hold warning says why the link went silent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(30)
+async def test_identity_hold_warning_says_why_the_link_went_silent(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _GateSerialLink(answer_identity=False)
+    radio = _gate_radio(link)
+    with caplog.at_level(logging.WARNING, logger="rigplane.backends._icom_serial_base"):
+        await _connect_driven(radio, virtual_clock)
+    holds = [
+        record
+        for record in caplog.records
+        if "identity not accepted on" in record.getMessage()
+    ]
+    assert len(holds) == 1
+    message = holds[0].getMessage()
+    assert f"civ_gen={radio._civ_epoch} " in message
+    assert f"pump_gen={radio._civ_runtime._pump_source_generation} " in message
+    assert "io_failed=False" in message
+    await _disconnect_driven(radio, virtual_clock)
