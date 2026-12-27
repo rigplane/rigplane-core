@@ -111,6 +111,9 @@ _PLAYOUT_FRAMES = int(_RX_MAX_DELAY * 1000) // _FRAME_MS + 2
 # Different tones, so audio from one direction cannot pass for the other.
 _RX_MARKER = MarkerSpec(freq_hz=700.0, duration_s=0.6, gaps=((0.24, 0.32),))
 _TX_MARKER = MarkerSpec(freq_hz=1300.0, duration_s=0.6, gaps=((0.36, 0.42),))
+# ``tx_tail_lost``: the TX marker's last frames go on air as silence. 80 ms,
+# under the 100 ms ``check_marker`` allows a marker cut short at its end.
+_TX_TAIL_LOST_FRAMES = 4
 
 
 def _frames(pcm: bytes, rate: int) -> list[bytes]:
@@ -611,12 +614,40 @@ async def _rig(
 
 
 def _marker_problems(pcm: bytes, spec: MarkerSpec) -> list[str]:
-    """``pcm`` against ``spec``, the silence around the marker cut off."""
+    """``pcm`` against ``spec``: the whole marker, its end included. Only
+    the quiet run-up before it is left out, so an end of silence, or one
+    that never arrived, is not taken for a shorter marker."""
     sound = np.flatnonzero(np.frombuffer(pcm, dtype="<i2"))
     if not len(sound):
         return ["no sound at all"]
-    marker = pcm[int(sound[0]) * 2 : (int(sound[-1]) + 1) * 2]
-    return check_marker(analyze_marker_pcm16(marker, spec), spec)
+    rendered = render_marker_pcm16(spec)
+    # The tone starts at sin(0), so the render opens with silent samples:
+    # the capture's first sound is that far into the marker.
+    lead = int(np.flatnonzero(np.frombuffer(rendered, dtype="<i2"))[0])
+    start = max(0, int(sound[0]) - lead) * 2
+    marker = pcm[start : start + len(rendered)]
+    # A complete capture holds exactly the marker's length; one that stops
+    # before its end is short by whole frames, so half a frame tells them
+    # apart.
+    return check_marker(
+        analyze_marker_pcm16(marker, spec), spec, duration_tol_s=_FRAME_MS / 2000
+    )
+
+
+def test_marker_problems_see_a_lost_tail() -> None:
+    """The end of the marker is checked like the rest of it: its last 80 ms
+    as silence, or cut off altogether, is not a shorter marker."""
+    sr = _TX_MARKER.sample_rate
+    marker = render_marker_pcm16(_TX_MARKER)
+    quiet = bytes(sr * 2 // 4)  # a quarter second before and after
+    assert _marker_problems(quiet + marker + quiet, _TX_MARKER) == []
+    assert _marker_problems(quiet + marker, _TX_MARKER) == []
+    tail = 2 * (sr * 80 // 1000)  # the last 80 ms
+    muted = marker[:-tail] + bytes(tail)
+    problems = _marker_problems(quiet + muted + quiet, _TX_MARKER)
+    assert any("dropout" in problem for problem in problems), problems
+    problems = _marker_problems(quiet + marker[:-tail], _TX_MARKER)
+    assert any("duration" in problem for problem in problems), problems
 
 
 async def _run_scenario(
@@ -667,12 +698,19 @@ async def _run_scenario(
             problems["ptt"] = ["Core never saw the radio transmit"]
 
         # TX: each frame must be on air before the next is sent.
-        sent = 0
         frames = _frames(render_marker_pcm16(tx_spec), client.tx_rate)
+        if fault == "tx_tail_lost":
+            # The end of the TX sound is lost on its way: silence goes on air.
+            tail = frames[-_TX_TAIL_LOST_FRAMES:]
+            frames[-_TX_TAIL_LOST_FRAMES:] = [bytes(len(frame)) for frame in tail]
+        on_air_before = len(audio.on_air())
+        sent = 0
         for seq, frame in enumerate(frames):
             await client.send_tx(seq, frame)
             sent += len(frame)
-            if not await rig.reached(lambda: len(audio.on_air()) >= sent):
+            if not await rig.reached(
+                lambda: len(audio.on_air()) >= on_air_before + sent
+            ):
                 problems["tx"] = [f"TX frame {seq} did not arrive in full while keyed"]
                 break
         aired = audio.on_air()
@@ -728,6 +766,8 @@ async def test_ptt_with_marked_audio_both_ways(
     ("fault", "failed_legs"),
     [
         ("tx_lost", {"tx"}),
+        # The end of the TX sound on air as silence is not the marker either.
+        ("tx_tail_lost", {"tx"}),
         ("rx_lost", {"rx"}),
         # Audio sent to a radio that is not transmitting is not on air either.
         ("ptt_ignored", {"ptt", "tx"}),
