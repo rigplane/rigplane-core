@@ -9,7 +9,7 @@ import json
 import re
 import textwrap
 import tomllib
-from dataclasses import astuple
+from dataclasses import astuple, fields
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -976,6 +976,38 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
     @pytest.mark.parametrize(
         ("name", "expected"),
         [
+            # The network input keeps its own label per radio ("WLAN" on
+            # the IC-705); the typed role is what consumers read.
+            ("ic705.toml", 3),
+            ("ic7610.toml", 5),
+            ("g7250.toml", 3),
+            ("ic9700.toml", 5),
+            ("ic905.toml", 3),
+            ("ic7300mk2.toml", 5),
+            # No network input declared: no role, no source.
+            ("ic7300.toml", None),
+            ("x6200.toml", None),
+        ],
+    )
+    def test_network_mod_input_role_reaches_runtime_profile(self, name, expected):
+        rig = load_rig(RIGS_DIR / name)
+        assert rig.network_mod_input_source == expected
+        assert rig.to_profile().network_mod_input_source == expected
+
+    @pytest.mark.parametrize("cls", [RigConfig, RadioProfile])
+    def test_network_mod_input_source_does_not_shift_positional_arguments(self, cls):
+        """The field is keyword-only: a positional ``data_mode_modes`` (and
+        every argument after it) keeps its assignment."""
+        by_name = {f.name: f for f in fields(cls)}
+        assert by_name["network_mod_input_source"].kw_only is True
+        positional = [f.name for f in fields(cls) if f.init and not f.kw_only]
+        assert "network_mod_input_source" not in positional
+        # The slot the field is declared in still binds data_mode_modes.
+        assert positional[positional.index("data_mode_inputs") + 1] == "data_mode_modes"
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
             # MOR-4036: [data_mode].modes — the modes that can carry DATA.
             # IC-705: DATA exists in SSB, AM, FM (instruction manual /
             # Hamlib); bench-verified 2026-11-02 that CW+DATA is NAKed.
@@ -1026,6 +1058,18 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
                 "inputs values must be unique",
             ),
             ("[]", "inputs must be a non-empty array"),
+            (
+                '[{ value = 0, name = "MIC", role = "bogus" }]',
+                'role must be "network"',
+            ),
+            (
+                '[{ value = 0, name = "MIC", role = "network" }, { value = 3, name = "LAN", role = "network" }]',
+                'more than one input with role "network"',
+            ),
+            (
+                '[{ value = 0, name = "MIC", gain = 1 }]',
+                "must contain value and name",
+            ),
         ],
     )
     def test_data_mode_inputs_reject_invalid_metadata(self, tmp_path, inputs, message):

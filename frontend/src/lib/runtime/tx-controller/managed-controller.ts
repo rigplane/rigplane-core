@@ -164,7 +164,7 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  pttOn(): boolean {
+  pttOn(registerUnsentCancel?: (cancel: () => void) => void): boolean {
     if (this.#hasOwnLatch()) {
       this.#stopPress = true;
       void this.forceOff();
@@ -180,6 +180,10 @@ export class ManagedTxController {
     this.#pttAttempted = false;
     this.#onCycle = { pending: true };
     void this.#sendPttOn(generation);
+    registerUnsentCancel?.(() => {
+      // Use the normal release so cancelling a new start still sends an older stop owed.
+      if (generation === this.#generation && this.#flow === 'ptt' && !this.#pttAttempted) void this.pttOff();
+    });
     return true;
   }
 

@@ -76,6 +76,7 @@ from .contract import (  # noqa: TID251
     HamlibError,
     RigctldConfig,
     RigctldResponse,
+    can_hold_for_link,
     data_mode_withheld,
     is_ptt_off,
 )
@@ -1268,6 +1269,7 @@ class RigctldServer:
             else None
         )
         ptt_tracker = ManagedPttTracker()
+        abort_link_hold: asyncio.Future[None] = loop.create_future()
         authority = self._managed_tx_authority
         channel_keys: list[_PttHold] = []
         graceful_quit = False
@@ -1338,6 +1340,7 @@ class RigctldServer:
                     ptt_ready=ptt_ready,
                     wire_protocol=wire_protocol,
                     peer_closed=peer_closed if channel_closed is not None else None,
+                    abort_link_hold=abort_link_hold,
                 )
             )
             task.add_done_callback(settle_unstarted)
@@ -1448,9 +1451,7 @@ class RigctldServer:
                 # none, and there ``T 0`` used to be answered ``RPRT -6``
                 # under ``--rate-limit`` and to close the connection at
                 # response capacity. The unkey counts in the window like
-                # every command. Only the queue jump in
-                # ``_execute_and_retire_client_command`` (``_is_managed_off``)
-                # stays bound to managed TX.
+                # every command.
                 if at_capacity and not ptt_off:
                     logger.warning("client #%d response capacity reached", client_id)
                     break
@@ -1464,6 +1465,22 @@ class RigctldServer:
                     )
                     schedule_response(None, immediate_error=HamlibError.EIO)
                     continue
+
+                if wire_protocol is None and not can_hold_for_link(cmd):
+                    # Commands outside the allow list never queue behind a hold.
+                    abort_link_hold.set_result(None)
+                    abort_link_hold = loop.create_future()
+                    if cmd.is_set or cmd.long_cmd == "send_raw":
+                        link_refusal = getattr(
+                            type(self._rig_handler), "_link_loss_refusal", None
+                        )
+                        if link_refusal is not None and not ptt_off:
+                            refusal = link_refusal(self._rig_handler, cmd)
+                            if refusal is not None:
+                                schedule_response(
+                                    cmd, immediate_error=HamlibError(refusal.error)
+                                )
+                                continue
 
                 if (
                     owner is not None
@@ -1548,6 +1565,7 @@ class RigctldServer:
                 "client #%d unexpected error: %s", client_id, exc, exc_info=True
             )
         finally:
+            abort_link_hold.set_result(None)
             _rigctl_channel_closed.reset(queue_scope)
             closing = peer_closed()
             if channel_closed is not None:
@@ -1653,6 +1671,7 @@ class RigctldServer:
         immediate_response: RigctldResponse | None = None,
         wire_protocol: Any = None,
         peer_closed: Callable[[], bool] | None = None,
+        abort_link_hold: asyncio.Future[None] | None = None,
     ) -> None:
         """Execute one received line, then retire its reply in wire order."""
         proto = self._protocol if wire_protocol is None else wire_protocol
@@ -1665,7 +1684,10 @@ class RigctldServer:
         try:
             try:
                 if immediate_error is not None:
-                    out = proto.format_error(immediate_error)
+                    if cmd is None:
+                        out = proto.format_error(immediate_error)
+                    else:
+                        resp = RigctldResponse(error=immediate_error)
                 elif resp is None:
                     assert cmd is not None
                     managed_off = self._is_managed_off(cmd)
@@ -1687,15 +1709,33 @@ class RigctldServer:
                                 ptt_ready=ptt_ready,
                             )
 
-                        handler_task = asyncio.create_task(
-                            dispatch(cmd)
-                            if wire_protocol is None
-                            else proto.execute(cmd, dispatch)
+                        execute_with_gap = getattr(
+                            type(self._rig_handler), "execute_with_link_gap", None
                         )
-                        resp = await asyncio.wait_for(
-                            asyncio.shield(handler_task),
-                            timeout=self._config.command_timeout,
-                        )
+                        if (
+                            wire_protocol is None
+                            and execute_with_gap is not None
+                            and abort_link_hold is not None
+                        ):
+                            handler_task = asyncio.create_task(
+                                execute_with_gap(
+                                    self._rig_handler,
+                                    cmd,
+                                    lambda: dispatch(cmd),
+                                    abort_link_hold,
+                                )
+                            )
+                            resp = await asyncio.shield(handler_task)
+                        else:
+                            handler_task = asyncio.create_task(
+                                dispatch(cmd)
+                                if wire_protocol is None
+                                else proto.execute(cmd, dispatch)
+                            )
+                            resp = await asyncio.wait_for(
+                                asyncio.shield(handler_task),
+                                timeout=self._config.command_timeout,
+                            )
                     except asyncio.TimeoutError:
                         logger.warning(
                             "client #%d command %r timed out",

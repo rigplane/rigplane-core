@@ -456,6 +456,18 @@ function meterPresence(state: ServerState, path: MeterSourcePath): NonNullable<M
   return status.availability === 'unavailable' ? 'unavailable' : 'present';
 }
 
+/**
+ * MOR-6475: one retained-observation gate for both S-meter `stoppedBy`
+ * seats. The meters group and the receiver indicators ask the same
+ * question — does this S-meter reading still describe the radio — so
+ * they share this predicate instead of stating it twice.
+ */
+function sMeterObservationRetained(
+  observation: DisplayObservation<number>,
+): observation is Extract<DisplayObservation<number>, { state: 'current' | 'stale' }> {
+  return observation.state === 'current' || observation.state === 'stale';
+}
+
 function deriveMeters(
   state: ServerState | null, caps: Capabilities | null, tx: MetersTxAuthority | null | undefined,
   activeId: ReceiverId | null,
@@ -502,8 +514,23 @@ function deriveMeters(
       state, caps, receiver: activeId, path: `${RECEIVER_KEY[activeId]}.sMeter`,
       structural: signalStructural, value: numOrUndef(signalRaw),
     });
-  const signalStop = activeId === null
-    ? undefined : sMeterStop(caps, state[RECEIVER_KEY[activeId]]);
+  const signalBase = meterField(
+    signalPresence, signalObservation, !onTx, state,
+    activeId === null ? null : {
+      scope: 'receiver', receiver: activeId,
+      path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
+    },
+    activeId !== null && operationalReceivers.includes(activeId),
+  );
+  // MOR-6475: the "AGC off" note explains a live received-signal reading
+  // only — never a transmit meter, and never an unobserved one. The gate
+  // reads the built signal field's own admission (`availability` says the
+  // reading is retained and live, `relevant` says it is a receive reading)
+  // instead of recomputing it, so the two cannot diverge.
+  const signalStop = activeId !== null
+    && signalBase.availability.operational && signalBase.relevant
+    ? sMeterStop(caps, state[RECEIVER_KEY[activeId]])
+    : undefined;
   const compressionStructural = compressionPresence !== 'absent';
   const compressionObservation = qualifyRadioDisplayObservation({
     state, caps, path: 'compMeter', structural: compressionStructural,
@@ -522,14 +549,7 @@ function deriveMeters(
   return {
     rfState,
     signal: {
-      ...meterField(
-        signalPresence, signalObservation, !onTx, state,
-        activeId === null ? null : {
-          scope: 'receiver', receiver: activeId,
-          path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
-        },
-        activeId !== null && operationalReceivers.includes(activeId),
-      ),
+      ...signalBase,
       ...(signalStop !== undefined ? { stoppedBy: signalStop } : {}),
     },
     power: displayTxMeter(powerMeter, 'powerMeter'),
@@ -1216,7 +1236,7 @@ function deriveReceiverIndicators(
       state, caps, receiver, path: path('sMeter'), structural: true,
       value: numOrUndef(rx?.sMeter),
     });
-    const sMeterRetained = sMeterObservation.state === 'current' || sMeterObservation.state === 'stale';
+    const sMeterRetained = sMeterObservationRetained(sMeterObservation);
     const sMeterOperational = receiverOperational && sMeterRetained;
     const providerGeneration = state?.providerGeneration;
     const stoppedBy = sMeterOperational ? sMeterStop(caps, rx) : undefined;
