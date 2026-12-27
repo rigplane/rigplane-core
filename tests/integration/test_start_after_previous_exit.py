@@ -115,7 +115,16 @@ class _Station:
 
 @pytest.fixture
 async def station(tmp_path: Path) -> AsyncIterator[_Station]:
-    sim = MockIcomRadio(stateful_ptt=True, ptt_on_session_loss="hold")
+    # A real radio's LAN audio port answers, and it keeps sending CI-V while the
+    # server boots. Without the first, a host with a loopback audio device spends
+    # ten seconds on RX discovery; without the second, any boot longer than the
+    # CI-V idle window fails the readiness gate (MOR-6637).
+    sim = MockIcomRadio(
+        stateful_ptt=True,
+        ptt_on_session_loss="hold",
+        enable_audio=True,
+        unsolicited_civ=True,
+    )
     await sim.start()
     built = _Station(sim, tmp_path)
     try:

@@ -169,7 +169,8 @@ class TxMeterLog:
     def on_observation(self, observation: Observation) -> None:
         path, now = observation.path, observation.timestamp_monotonic
         if path == OBSERVED_PTT_PATH:
-            self._on_ptt(observation.value, now)
+            if observation.source.source != "write_echo":
+                self._on_ptt(observation.value, now)
         elif path in (SWR_METER_PATH, POWER_METER_PATH):
             sample = meter_sample_from(observation)
             if path == SWR_METER_PATH:

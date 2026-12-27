@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.core.serial_health import SerialLinkHealth
 from rigplane.core.state_store import StateStore
 from rigplane.core.types import CivFrame
@@ -458,7 +460,15 @@ class RigctldWire(Path):
             self._writer = object()
         self.connected = self.io_available = True
 
-    async def command(self, command, *, is_current=None, **kwargs):
+    async def command(
+        self,
+        command: str,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        urgent: bool = False,
+        tier: ExchangeTier | None = None,
+    ) -> None:
+        del urgent, tier
         assert self.connected
         assert is_current is None or is_current()
         if command in ("T 1", "T 0"):
