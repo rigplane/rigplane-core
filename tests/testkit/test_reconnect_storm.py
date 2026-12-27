@@ -518,6 +518,11 @@ async def test_long_civ_silence_with_live_control_never_reconnects(
         try:
             logins0 = sim.login_count
             first_record = len(caplog.records)
+            # A real connect reads which receiver is selected in its initial
+            # state sweep; ``fast_connect`` skips that sweep. Read once now, or
+            # the read after the silence has to ask for the selection behind
+            # whatever the silence left unanswered, and is refused (MOR-6638).
+            assert await _ask_freq(radio, 5.0) == _FREQ_HZ
             sim.civ_standby(True)
 
             states: list[RadioConnectionState] = []

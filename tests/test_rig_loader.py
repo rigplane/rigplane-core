@@ -938,6 +938,7 @@ labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
             FieldPath.parse(f"receiver.{receiver}.operator_controls.filter_shape")
             for receiver in ("main", "sub")
         }
+        expected.add(FieldPath.parse("global.operator_controls.tx_antenna"))
         actual = {
             capability.path
             for capability in acquisition.capabilities
