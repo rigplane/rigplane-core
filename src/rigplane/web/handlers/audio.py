@@ -816,7 +816,7 @@ def browser_tx_audio_facts(radio: "Radio | None") -> BrowserTxAudioFacts:
         }:
             return unavailable
         required = (
-            audio_route.mod_input_source_named(getattr(radio, "profile", None), "LAN")
+            audio_route.network_mod_input_source(getattr(radio, "profile", None))
             if source is audio_route.TxAudioSource.LAN and CAP_MOD_INPUT_ROUTING in caps
             else None
         )

@@ -245,6 +245,21 @@ describe('toggle (MOR-618)', () => {
     expect(deriveAutoLanModInputProps().available).toBe(false);
   });
 
+  it('is not available when no network source is published', () => {
+    setState({ main: receiver(1), data1ModInput: 0 });
+    expect(deriveAutoLanModInputProps().available).toBe(true);
+
+    setCapabilities({
+      capabilities: ['data_mode'],
+      audioTx: true,
+      audioTxRoute: 'lan',
+      audioTxRequiredModInputSource: null,
+      stateContractVersion: 1,
+      providerGeneration: 0,
+    } as never);
+    expect(deriveAutoLanModInputProps().available).toBe(false);
+  });
+
   // MOR-2425/T201: `unavailable` and `undeclared` are absences too. The
   // gate read `!== 'missing'` before this change, so both showed the
   // toggle for a group the backend had never read.
