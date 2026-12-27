@@ -102,6 +102,13 @@ vi.mock('$lib/runtime/adapters/panel-adapters', () => ({
   getIfShiftControlFeedback: () => idleFeedback('if-shift'),
 }));
 
+// AntennaPanel reads the App-owned TX authority.
+const txHost = vi.hoisted(() => ({ current: undefined as unknown }));
+vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
+  getManagedAppTxController: () => txHost.current,
+}));
+
+import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import ModePanel from '../ModePanel.svelte';
 import AgcPanel from '../AgcPanel.svelte';
 import AntennaPanel from '../AntennaPanel.svelte';
@@ -111,6 +118,7 @@ let components: ReturnType<typeof mount>[] = [];
 
 beforeEach(() => {
   components = [];
+  txHost.current = new ManagedAppTxHarness().controller;
   setLocale('en-US');
   Object.assign(mockModeProps, {
     currentMode: 'USB', modes: ['USB', 'LSB'], dataMode: 1, hasDataMode: true,

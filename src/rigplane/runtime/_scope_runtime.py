@@ -115,7 +115,8 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
         try:
             while self._connected:
                 try:
-                    frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    async with asyncio.timeout(1.0):
+                        frame = await queue.get()
                 except asyncio.TimeoutError:
                     continue
                 try:
