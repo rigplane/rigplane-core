@@ -3170,7 +3170,7 @@ class TestProbeGoodbyeUnicast:
             finally:
                 release.set()
             await await_until(
-                fake.closed,
+                lambda: fake.closed,
                 timeout=_FAKE_WAIT_S,
                 description="probe socket closed after its goodbye",
             )
@@ -3329,7 +3329,7 @@ class TestScanGoodbye:
             finally:
                 release.set()
             await await_until(
-                fake.closed,
+                lambda: fake.closed,
                 timeout=_FAKE_WAIT_S,
                 description="scan socket closed after its goodbye",
             )
