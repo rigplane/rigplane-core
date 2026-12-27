@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+- Icom LAN: searching for radios on the network, and checking whether a saved radio is answering, no longer leaves a radio answering only this computer. Some Icom radios keep serving only the computer whose search request they answered last, until that computer says goodbye; the search and the check now say goodbye (DISCONNECT) to every radio that answered them, so other computers can connect again. (MOR-6784)
 
 ## [3.6.12rc1] - 2026-12-27
 

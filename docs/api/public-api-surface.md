@@ -46,7 +46,7 @@ This page defines the **officially supported** public API of `rigplane`. Use the
 
 | Symbol | Description |
 |--------|-------------|
-| `probe_lan_radio` | Unicast "Are You There" liveness probe for one known Icom LAN radio: retransmits the discovery handshake to one host and UDP control port for up to `timeout` seconds and returns `True` on the first "I Am Here", `False` on timeout or when the OS reports the host unreachable (never raises for an unreachable host). Use it to fail fast on an unreachable saved radio instead of connecting with TCP — the control port is UDP-only and a reachable radio may drop a TCP SYN. Canonical import: `from rigplane.backends.discovery import probe_lan_radio` or `from rigplane import probe_lan_radio`. |
+| `probe_lan_radio` | Unicast "Are You There" liveness probe for one known Icom LAN radio: retransmits the discovery handshake to one host and UDP control port for up to `timeout` seconds and returns `True` on the first "I Am Here", `False` on timeout or when the OS reports the host unreachable (never raises for an unreachable host). Every radio that answers is then told goodbye with a DISCONNECT sent from the same socket, carrying the probe's sender id and the radio's own id: some radios serve only the host whose "Are You There" they answered last until it says goodbye (MOR-6784), and the same goodbye ends `discover_lan_radios` for every radio it found. Use it to fail fast on an unreachable saved radio instead of connecting with TCP — the control port is UDP-only and a reachable radio may drop a TCP SYN. Canonical import: `from rigplane.backends.discovery import probe_lan_radio` or `from rigplane import probe_lan_radio`. |
 
 ### Session lifecycle (v2.11+)
 

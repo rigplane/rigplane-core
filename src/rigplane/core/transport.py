@@ -35,6 +35,7 @@ __all__ = [
     "RENUMBER_JUMP",
     "REORDER_WINDOW",
     "RxOrderStats",
+    "build_control_packet",
 ]
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,26 @@ PACKET_QUEUE_MAXSIZE = 4096
 # Non-scope overflow must not log once per packet. The first eviction logs
 # immediately; while evictions continue, at most one summary per interval.
 _OVERFLOW_LOG_INTERVAL = 5.0
+
+
+def build_control_packet(
+    *, ptype: int, seq: int, sender_id: int, remote_id: int
+) -> bytes:
+    """Build a 0x10-byte control packet: the one layout of the Icom LAN header.
+
+    ``size | ptype | seq | sender_id | remote_id``, all little-endian
+    (:class:`rigplane.core.types.PacketType` names *ptype*).
+    :meth:`IcomTransport._build_control` fills the ids from a live session;
+    the discovery probes (:mod:`rigplane.backends.discovery`), which own no
+    transport, pass theirs. Both send the same DISCONNECT this way (MOR-6784).
+    """
+    pkt = bytearray(CONTROL_SIZE)
+    struct.pack_into("<I", pkt, 0, CONTROL_SIZE)
+    struct.pack_into("<H", pkt, 4, ptype)
+    struct.pack_into("<H", pkt, 6, seq)
+    struct.pack_into("<I", pkt, 8, sender_id)
+    struct.pack_into("<I", pkt, 0x0C, remote_id)
+    return bytes(pkt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -794,13 +815,9 @@ class IcomTransport:
 
     def _build_control(self, *, ptype: int, seq: int) -> bytes:
         """Build a 0x10-byte control packet."""
-        pkt = bytearray(CONTROL_SIZE)
-        struct.pack_into("<I", pkt, 0, CONTROL_SIZE)
-        struct.pack_into("<H", pkt, 4, ptype)
-        struct.pack_into("<H", pkt, 6, seq)
-        struct.pack_into("<I", pkt, 8, self.my_id)
-        struct.pack_into("<I", pkt, 0x0C, self.remote_id)
-        return bytes(pkt)
+        return build_control_packet(
+            ptype=ptype, seq=seq, sender_id=self.my_id, remote_id=self.remote_id
+        )
 
     def _build_ping(self) -> bytes:
         """Build a 0x15-byte ping request packet."""

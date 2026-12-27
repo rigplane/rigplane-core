@@ -9,6 +9,7 @@ import logging
 import socket
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from threading import Event, get_ident
@@ -19,11 +20,14 @@ import pytest
 
 from civ_fake import CivRadioFake, CivSerialPort
 from rigplane.backends.yaesu_cat.transport import CatTimeoutError, YaesuCatTransport
+from rigplane.core.transport import IcomTransport, build_control_packet
+from rigplane.core.types import PacketType
 from rigplane.discovery import (
     CivProbeResult,
     RadioDiscoveryResult,
     SerialPortCandidate,
     _are_you_there_packet,
+    _disconnect_packet,
     _is_candidate,
     _parse_xiegu_model_id_reply,
     _local_ipv4_addresses,
@@ -39,9 +43,12 @@ from rigplane.discovery import (
     probe_serial_yaesu_cat,
     probe_xiegu_model_id,
 )
+from rigplane.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.usb_audio_resolve import AudioDeviceMapping
 from rigplane_testkit.icom import MockIcomRadio
+
+from _perf_helpers import fast_connect
 
 
 @pytest.mark.parametrize("os_name,indices", [("macos", (3, 3)), ("windows", (1, 5))])
@@ -2439,6 +2446,29 @@ def _i_am_here(remote_id: int) -> bytes:
     return bytes(pkt)
 
 
+def _packet_type(data: bytes) -> int | None:
+    """The packet type of an Icom LAN datagram, ``None`` when it has no header."""
+    import struct
+
+    if len(data) < 0x10:
+        return None
+    return struct.unpack_from("<H", data, 4)[0]
+
+
+def _sender_id(data: bytes) -> int:
+    """The sender id an Icom LAN datagram carries at offset 8."""
+    import struct
+
+    return struct.unpack_from("<I", data, 8)[0]
+
+
+def _receiver_id(data: bytes) -> int:
+    """The receiver (remote) id an Icom LAN datagram carries at offset 0x0C."""
+    import struct
+
+    return struct.unpack_from("<I", data, 0x0C)[0]
+
+
 class _FakeClock:
     """Monotonic clock that advances a fixed step on every read.
 
@@ -2476,6 +2506,15 @@ class _FakeUdpSocket:
     ``send_error`` is raised from every sendto call (after the attempt is
     recorded), faking e.g. a pending ICMP error surfacing on Linux
     retransmits.
+
+    ``goodbye_error`` is raised from sendto for a DISCONNECT only (after it
+    is recorded): the probe's goodbye to a radio that answered fails.
+
+    ``before_send`` runs inside sendto before the datagram is recorded, so a
+    test can park the probing worker at an exact datagram (MOR-6784).
+
+    ``received`` lists what recvfrom handed out, ``probes`` / ``goodbyes``
+    the datagrams sent by packet type, each as ``(packet, destination)``.
     """
 
     def __init__(
@@ -2486,15 +2525,20 @@ class _FakeUdpSocket:
         recv_error_always: Exception | None = None,
         bind_error: Exception | None = None,
         send_error: Exception | None = None,
+        goodbye_error: Exception | None = None,
+        before_send: Callable[[bytes], None] | None = None,
     ) -> None:
         self._responses = {k: list(v) for k, v in responses.items()}
         self._recv_errors = list(recv_errors or [])
         self._recv_error_always = recv_error_always
         self._bind_error = bind_error
         self._send_error = send_error
+        self._goodbye_error = goodbye_error
+        self._before_send = before_send
         self.send_count = 0
         self.sent_to: list[tuple] = []
         self.sent: list[bytes] = []
+        self.received: list[tuple[bytes, tuple]] = []
         self.bound_to: tuple | None = None
         self.closed = False
         self._pending: list[tuple[bytes, tuple]] = []
@@ -2511,11 +2555,19 @@ class _FakeUdpSocket:
         self.bound_to = addr
 
     def sendto(self, _data: bytes, addr: tuple) -> int:
+        data = bytes(_data)
+        if self._before_send is not None:
+            self._before_send(data)
         self.send_count += 1
         self.sent_to.append(addr)
-        self.sent.append(bytes(_data))
+        self.sent.append(data)
         if self._send_error is not None:
             raise self._send_error
+        if (
+            self._goodbye_error is not None
+            and _packet_type(data) == PacketType.DISCONNECT
+        ):
+            raise self._goodbye_error
         # Queue any responses unlocked by reaching this probe count.
         self._pending.extend(self._responses.pop(self.send_count, []))
         return len(_data)
@@ -2528,11 +2580,30 @@ class _FakeUdpSocket:
         if self._recv_errors:
             raise self._recv_errors.pop(0)
         if self._pending:
-            return self._pending.pop(0)
+            datagram = self._pending.pop(0)
+            self.received.append(datagram)
+            return datagram
         raise _socket.timeout()
 
     def close(self) -> None:
         self.closed = True
+
+    def _sent_of_type(self, ptype: int) -> list[tuple[bytes, tuple]]:
+        return [
+            (data, addr)
+            for data, addr in zip(self.sent, self.sent_to, strict=True)
+            if _packet_type(data) == ptype
+        ]
+
+    @property
+    def probes(self) -> list[tuple[bytes, tuple]]:
+        """The "Are You There" datagrams sent, in order."""
+        return self._sent_of_type(PacketType.ARE_YOU_THERE)
+
+    @property
+    def goodbyes(self) -> list[tuple[bytes, tuple]]:
+        """The DISCONNECT datagrams sent, in order."""
+        return self._sent_of_type(PacketType.DISCONNECT)
 
 
 @contextmanager
@@ -2793,8 +2864,9 @@ class TestProbeLanRadioFakeSocket:
             result = await probe_lan_radio("192.168.1.50", timeout=3.0)
 
         assert result is True
-        assert fake.send_count == 1  # returned on the first answer
-        assert fake.sent_to == [addr]  # unicast to the host, not broadcast
+        # One probe, then nothing but the goodbye to the radio that answered.
+        assert len(fake.probes) == 1  # returned on the first answer
+        assert fake.sent_to == [addr, addr]  # unicast to the host, not broadcast
         assert fake.closed
 
     async def test_answer_from_a_different_host_does_not_count(self) -> None:
@@ -2959,6 +3031,487 @@ class TestProbeLanRadioRealSocket:
         )
 
         assert result is False
+
+
+# ---------------------------------------------------------------------------
+# The probes' goodbye (MOR-6784)
+#
+# Measured on a real radio on 2026-12-27: after a radio answers an "Are You
+# There" it serves only the peer it answered — ping and USB keep working,
+# every other computer gets no reply — until that peer sends a DISCONNECT
+# carrying the probe's sender id and the radio's own id from its reply. A
+# bare probe, with no login, is enough to bind it. Both probes therefore say
+# goodbye; these rows pin what they send and when.
+# ---------------------------------------------------------------------------
+
+#: How long a worker parked at its goodbye waits for the test's release: a
+#: bound for a stuck run, never the expected wait.
+_GATE_S = 30.0
+#: ``await_until`` bounds under ``_FakeClock``. That clock also feeds the
+#: polling loop's own reads (about four per poll, 0.05 s each), so the bound
+#: is spent in polls, not seconds: 600 s is some 3000 polls, a hundredfold
+#: over what a worker needs to reach its goodbye, and still a quick failure.
+_FAKE_WAIT_S = 600.0
+#: Raw sockets against the fake radio: how long an expected answer may
+#: take, and how long silence is confirmed before it counts as silence.
+_RAW_ANSWER_S = 5.0
+_RAW_SILENCE_S = 0.3
+
+
+class TestProbeGoodbyeUnicast:
+    """``probe_lan_radio`` says goodbye with the ids of its own exchange."""
+
+    async def test_says_goodbye_with_both_ids_right_after_the_reply(self) -> None:
+        addr = ("192.168.1.50", 50001)
+        fake = _FakeUdpSocket({1: [(_i_am_here(0xDEADBEEF), addr)]})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio("192.168.1.50", timeout=3.0)
+
+        assert result is True
+        # One probe, then the goodbye and nothing else: the last datagram.
+        [(probe, probe_to)] = fake.probes
+        [(goodbye, goodbye_to)] = fake.goodbyes
+        assert fake.sent == [probe, goodbye]
+        assert (probe_to, goodbye_to) == (addr, addr)
+        sender = _sender_id(probe)
+        assert sender != 0
+        # Our sender id from the probe, the radio's id from its reply...
+        assert goodbye == _disconnect_packet(sender, 0xDEADBEEF)
+        # ...which are the bytes a session transport sends on disconnect.
+        session = IcomTransport()
+        session.my_id, session.remote_id = sender, 0xDEADBEEF
+        assert goodbye == session._build_control(ptype=PacketType.DISCONNECT, seq=0)
+        assert fake.closed
+
+    async def test_no_goodbye_when_nothing_answered(self) -> None:
+        fake = _FakeUdpSocket({})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio("192.168.1.50", timeout=3.0)
+
+        assert result is False
+        assert fake.received == []
+        assert fake.goodbyes == []
+        assert len(fake.probes) >= 2  # kept asking through the window
+        assert fake.closed
+
+    async def test_no_goodbye_for_a_datagram_that_is_not_i_am_here(self) -> None:
+        addr = ("192.168.1.50", 50001)
+        noise = build_control_packet(
+            ptype=PacketType.DATA, seq=0, sender_id=0, remote_id=0
+        )
+        fake = _FakeUdpSocket({1: [(noise, addr)]})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio("192.168.1.50", timeout=3.0)
+
+        assert result is False
+        assert fake.received == [(noise, addr)]
+        assert fake.goodbyes == []
+
+    async def test_answer_from_another_address_gets_the_goodbye_too(self) -> None:
+        # Only the target's answer counts, but a radio answering from
+        # another address bound itself to this host just the same, and
+        # nothing else in this probe will ever say goodbye to it.
+        target = ("192.168.1.50", 50001)
+        other = ("192.168.1.99", 50001)
+        fake = _FakeUdpSocket({1: [(_i_am_here(0x1), other)]})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio("192.168.1.50", timeout=3.0)
+
+        assert result is False
+        [(goodbye, to)] = fake.goodbyes
+        assert (goodbye, to) == (
+            _disconnect_packet(_sender_id(fake.sent[0]), 0x1),
+            other,
+        )
+        # The retransmits still went to the target only.
+        assert {dest for _, dest in fake.probes} == {target}
+
+    async def test_failed_goodbye_keeps_the_result_and_closes_the_socket(self) -> None:
+        addr = ("192.168.1.50", 50001)
+        fake = _FakeUdpSocket(
+            {1: [(_i_am_here(0xDEADBEEF), addr)]},
+            goodbye_error=ConnectionResetError(errno.ECONNRESET, "port unreachable"),
+        )
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio("192.168.1.50", timeout=3.0)
+
+        assert result is True
+        assert len(fake.goodbyes) == 1  # attempted once, not retried
+        assert fake.closed
+
+    async def test_cancellation_racing_the_reply_still_says_goodbye(self) -> None:
+        # The worker parks inside its goodbye send, right after the reply,
+        # and the awaiting task is cancelled there. The goodbye must not
+        # depend on that task: it goes out as soon as the send can proceed.
+        addr = ("192.168.1.50", 50001)
+        reply = _i_am_here(0xDEADBEEF)
+        at_goodbye, release = Event(), Event()
+
+        def park(data: bytes) -> None:
+            if _packet_type(data) == PacketType.DISCONNECT:
+                at_goodbye.set()
+                release.wait(_GATE_S)
+
+        fake = _FakeUdpSocket({1: [(reply, addr)]}, before_send=park)
+        with _patched_lan_socket(fake):
+            probe = asyncio.ensure_future(probe_lan_radio("192.168.1.50"))
+            try:
+                await await_until(
+                    at_goodbye.is_set,
+                    timeout=_FAKE_WAIT_S,
+                    description="probe reached its goodbye",
+                )
+                assert fake.received == [(reply, addr)]
+                assert fake.goodbyes == []
+                probe.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await probe
+                assert fake.goodbyes == []  # parked still: the cancel sent nothing
+            finally:
+                release.set()
+            await await_until(
+                fake.closed,
+                timeout=_FAKE_WAIT_S,
+                description="probe socket closed after its goodbye",
+            )
+
+        [(goodbye, to)] = fake.goodbyes
+        assert (goodbye, to) == (
+            _disconnect_packet(_sender_id(fake.sent[0]), 0xDEADBEEF),
+            addr,
+        )
+        assert fake.sent[-1] == goodbye
+
+
+class TestScanGoodbye:
+    """``discover_lan_radios`` says goodbye to every radio that answered,
+    from the socket that heard it, after the last probe of the window."""
+
+    async def test_says_goodbye_to_both_radios_after_the_last_probe(self) -> None:
+        a = ("192.168.1.70", 50001)
+        b = ("192.168.1.71", 50001)
+        fake = _FakeUdpSocket({1: [(_i_am_here(0x1), a)], 2: [(_i_am_here(0x2), b)]})
+        with _patched_lan_socket(fake):
+            result = await discover_lan_radios(timeout=3.0)
+
+        assert {r["host"] for r in result} == {"192.168.1.70", "192.168.1.71"}
+        [(first, first_to), (second, second_to)] = fake.goodbyes
+        (sender,) = {_sender_id(probe) for probe, _ in fake.probes}
+        assert (first_to, second_to) == (a, b)  # in the order they answered
+        assert (first, second) == (
+            _disconnect_packet(sender, 0x1),
+            _disconnect_packet(sender, 0x2),
+        )
+        # Every probe went out before the first goodbye; the goodbyes are
+        # the last datagrams of the scan. (The probes are identical bytes,
+        # so they are located by position, not by value.)
+        types = [_packet_type(data) for data in fake.sent]
+        first_goodbye = types.index(PacketType.DISCONNECT)
+        last_probe = len(types) - 1 - types[::-1].index(PacketType.ARE_YOU_THERE)
+        assert first_goodbye > last_probe
+        assert types[first_goodbye:] == [PacketType.DISCONNECT] * 2
+        assert fake.closed
+
+    async def test_no_goodbye_when_nothing_answered(self) -> None:
+        fake = _FakeUdpSocket({})
+        with _patched_lan_socket(fake):
+            result = await discover_lan_radios(timeout=3.0)
+
+        assert result == []
+        assert fake.goodbyes == []
+        assert len(fake.probes) >= 2
+
+    async def test_goodbye_leaves_from_the_socket_that_heard_the_radio(self) -> None:
+        addr = ("192.168.1.82", 50001)
+        fakes = [
+            _FakeUdpSocket({}),
+            _FakeUdpSocket({1: [(_i_am_here(0x55667788), addr)]}),
+        ]
+        with _patched_lan_sockets(fakes, ["192.168.1.5"]):
+            result = await discover_lan_radios(timeout=3.0)
+
+        assert result == [{"host": "192.168.1.82", "remote_id": 0x55667788}]
+        [(goodbye, to)] = fakes[1].goodbyes
+        assert to == addr  # the address that answered, not the broadcast
+        assert goodbye == _disconnect_packet(
+            _sender_id(fakes[1].probes[0][0]), 0x55667788
+        )
+        assert fakes[0].goodbyes == []  # that socket never heard the radio
+
+    async def test_radio_heard_on_two_sockets_gets_a_goodbye_from_each(self) -> None:
+        addr = ("192.168.1.83", 50001)
+        responses = {1: [(_i_am_here(0x9ABCDEF0), addr)]}
+        fakes = [_FakeUdpSocket(responses) for _ in range(2)]
+        with _patched_lan_sockets(fakes, ["192.168.1.5"]):
+            result = await discover_lan_radios(timeout=3.0)
+
+        assert result == [{"host": "192.168.1.83", "remote_id": 0x9ABCDEF0}]
+        # One sender id per scan, so both goodbyes carry the same ids.
+        sender = _sender_id(fakes[0].probes[0][0])
+        expected = [(_disconnect_packet(sender, 0x9ABCDEF0), addr)]
+        assert [fake.goodbyes for fake in fakes] == [expected, expected]
+
+    async def test_failed_goodbye_changes_nothing_and_skips_no_other_radio(
+        self,
+    ) -> None:
+        a = ("192.168.1.70", 50001)
+        b = ("192.168.1.71", 50001)
+        fakes = [
+            _FakeUdpSocket(
+                {1: [(_i_am_here(0x1), a)]},
+                goodbye_error=ConnectionResetError(errno.ECONNRESET, "reset"),
+            ),
+            _FakeUdpSocket({1: [(_i_am_here(0x2), b)]}),
+        ]
+        with _patched_lan_sockets(fakes, ["192.168.1.5"]):
+            result = await discover_lan_radios(timeout=3.0)
+
+        assert {r["host"] for r in result} == {"192.168.1.70", "192.168.1.71"}
+        sender = _sender_id(fakes[0].probes[0][0])
+        assert fakes[0].goodbyes == [(_disconnect_packet(sender, 0x1), a)]
+        assert fakes[1].goodbyes == [(_disconnect_packet(sender, 0x2), b)]
+        assert all(fake.closed for fake in fakes)
+
+    async def test_scan_failing_after_a_reply_still_says_goodbye(self) -> None:
+        addr = ("192.168.1.90", 50001)
+        reply = _i_am_here(0x0D15EA5E)
+
+        class _ReplyThenCrash(_FakeUdpSocket):
+            """Hands out the reply, then breaks the scan with an unexpected error."""
+
+            def recvfrom(self, _bufsize: int) -> tuple[bytes, tuple]:
+                if self.received:
+                    raise RuntimeError("scan broke after the reply")
+                return super().recvfrom(_bufsize)
+
+        fake = _ReplyThenCrash({1: [(reply, addr)]})
+        with (
+            _patched_lan_socket(fake),
+            pytest.raises(RuntimeError, match="scan broke"),
+        ):
+            await discover_lan_radios(timeout=3.0)
+
+        assert fake.received == [(reply, addr)]
+        [(goodbye, to)] = fake.goodbyes
+        assert (goodbye, to) == (
+            _disconnect_packet(_sender_id(fake.sent[0]), 0x0D15EA5E),
+            addr,
+        )
+        assert fake.closed
+
+    async def test_cancelling_the_scan_task_still_says_goodbye(self) -> None:
+        # A cancel cannot reach the scan's worker thread; the goodbye must
+        # not wait on the cancelled task resuming after it. The worker
+        # parks inside the goodbye send while the task is cancelled.
+        addr = ("192.168.1.91", 50001)
+        reply = _i_am_here(0x600D5E1)
+        at_goodbye, release = Event(), Event()
+
+        def park(data: bytes) -> None:
+            if _packet_type(data) == PacketType.DISCONNECT:
+                at_goodbye.set()
+                release.wait(_GATE_S)
+
+        fake = _FakeUdpSocket({1: [(reply, addr)]}, before_send=park)
+        with _patched_lan_socket(fake):
+            scan = asyncio.ensure_future(discover_lan_radios(timeout=3.0))
+            try:
+                await await_until(
+                    at_goodbye.is_set,
+                    timeout=_FAKE_WAIT_S,
+                    description="scan reached its goodbye",
+                )
+                assert fake.received == [(reply, addr)]
+                scan.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await scan
+                assert fake.goodbyes == []  # parked still: the cancel sent nothing
+            finally:
+                release.set()
+            await await_until(
+                fake.closed,
+                timeout=_FAKE_WAIT_S,
+                description="scan socket closed after its goodbye",
+            )
+
+        [(goodbye, to)] = fake.goodbyes
+        assert (goodbye, to) == (
+            _disconnect_packet(_sender_id(fake.sent[0]), 0x600D5E1),
+            addr,
+        )
+        assert fake.sent[-1] == goodbye
+
+
+class _BindingRadio(asyncio.DatagramProtocol):
+    """A small LAN radio that serves only the peer it answered last.
+
+    The measured behaviour of MOR-6784 (2026-12-27), on a loopback socket: an
+    "Are You There" makes the radio answer that peer — and from then on only
+    that peer, known by its address and the sender id of the probe it
+    answered — until the same peer sends a DISCONNECT carrying that sender
+    id and the radio's own id. No login takes part.
+    """
+
+    radio_id = 0x00C0FFEE
+
+    def __init__(self) -> None:
+        self._transport: asyncio.DatagramTransport | None = None
+        self.port = 0
+        #: ``(address, sender id)`` of the peer the radio serves, if bound.
+        self.bound_to: tuple[tuple[str, int], int] | None = None
+        self.goodbyes = 0
+
+    async def start(self) -> None:
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: self, local_addr=("127.0.0.1", 0)
+        )
+        self._transport = transport
+        self.port = transport.get_extra_info("sockname")[1]
+
+    def stop(self) -> None:
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        ptype = _packet_type(data)
+        if ptype is None:
+            return
+        peer = (addr, _sender_id(data))
+        if ptype == PacketType.ARE_YOU_THERE:
+            if self.bound_to is not None and self.bound_to != peer:
+                return
+            self.bound_to = peer
+            self._send(
+                build_control_packet(
+                    ptype=PacketType.I_AM_HERE,
+                    seq=0,
+                    sender_id=self.radio_id,
+                    remote_id=peer[1],
+                ),
+                addr,
+            )
+        elif (
+            ptype == PacketType.DISCONNECT
+            and self.bound_to == peer
+            and _receiver_id(data) == self.radio_id
+        ):
+            self.goodbyes += 1
+            self.bound_to = None
+
+    def _send(self, packet: bytes, addr: tuple[str, int]) -> None:
+        assert self._transport is not None
+        self._transport.sendto(packet, addr)
+
+
+def _raw_probe_exchange(port: int, radio_id: int) -> list[str]:
+    """Two raw sockets against a :class:`_BindingRadio`; what each step saw.
+
+    Runs on a worker thread (the radio answers from the event loop): the
+    first socket binds the radio, the second is ignored, a stranger's
+    goodbye releases nothing, the bound socket's goodbye does, and the
+    second socket is answered.
+    """
+    seen: list[str] = []
+
+    def ask(sock: socket.socket, sender_id: int, *, expect_answer: bool) -> str:
+        sock.sendto(_are_you_there_packet(sender_id), ("127.0.0.1", port))
+        sock.settimeout(_RAW_ANSWER_S if expect_answer else _RAW_SILENCE_S)
+        try:
+            data, _ = sock.recvfrom(256)
+        except socket.timeout:
+            return "silent"
+        return "answered" if _packet_type(data) == PacketType.I_AM_HERE else "other"
+
+    first = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        seen.append(ask(first, 0xA1, expect_answer=True))
+        seen.append(ask(second, 0xB2, expect_answer=False))
+        second.sendto(_disconnect_packet(0xB2, radio_id), ("127.0.0.1", port))
+        seen.append(ask(second, 0xB2, expect_answer=False))
+        first.sendto(_disconnect_packet(0xA1, radio_id), ("127.0.0.1", port))
+        seen.append(ask(second, 0xB2, expect_answer=True))
+    finally:
+        first.close()
+        second.close()
+    return seen
+
+
+class TestProbeGoodbyeOnTheWire:
+    async def test_binding_radio_double_binds_until_the_matching_goodbye(self) -> None:
+        # The double itself, so the row below cannot pass vacuously: a bare
+        # probe binds it, it ignores another socket, and only the bound
+        # socket's DISCONNECT with both ids releases it.
+        radio = _BindingRadio()
+        await radio.start()
+        try:
+            seen = await asyncio.to_thread(
+                _raw_probe_exchange, radio.port, radio.radio_id
+            )
+        finally:
+            radio.stop()
+
+        assert seen == ["answered", "silent", "silent", "answered"]
+
+    async def test_second_probe_from_another_socket_is_answered(self) -> None:
+        # Without the goodbye the first probe leaves the radio bound to its
+        # socket, and the second probe, from another socket, hears nothing
+        # for its whole window.
+        radio = _BindingRadio()
+        await radio.start()
+        try:
+            for attempt in (1, 2):
+                answered = await probe_lan_radio("127.0.0.1", radio.port)
+                assert answered is True, f"probe {attempt} was not answered"
+            # Each goodbye is a datagram the radio handles on this loop.
+            await await_until(
+                lambda: radio.goodbyes == 2,
+                description="the radio handled both goodbyes",
+            )
+            assert radio.bound_to is None
+        finally:
+            radio.stop()
+
+    async def test_probe_leaves_an_established_session_alive(self) -> None:
+        # The simulator holds one session. A probe from another socket says
+        # goodbye with its OWN ids, so the radio must not take it for the
+        # owner's logout.
+        sim = MockIcomRadio(
+            single_owner=True, keepalive_hold_s=5.0, require_control_discovery=True
+        )
+        await sim.start()
+        radio = IcomRadio(
+            "127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            model="IC-7610",
+            timeout=0.5,
+        )
+        try:
+            with fast_connect():
+                await asyncio.wait_for(radio.connect(), 10.0)
+            owner = sim.owner
+            assert owner is not None and sim.session_held
+
+            assert await probe_lan_radio("127.0.0.1", sim.control_port) is True
+            # The goodbye is a datagram: wait until it was handled before
+            # reading what it did to the session.
+            goodbye = await await_until(
+                lambda: sim.last_control_disconnect,
+                description="the simulator handled the probe's goodbye",
+            )
+            assert goodbye != owner
+            assert sim.session_held
+            assert sim.owner == owner
+            assert sim.released_count == 0
+            assert sim.last_release_reason is None
+            assert sim.login_count == 1
+            assert await radio.get_freq() == 14_074_000
+        finally:
+            await radio.disconnect()
+            await sim.stop()
 
 
 class _FakeRouteSocket:
