@@ -27,6 +27,7 @@ import type { LocalExtensionHostApiV3, LocalExtensionHostWindow } from '../host-
 import { CANONICAL_LAYOUT_MODES } from '../../../presentation/layout-mode';
 import { DEFAULT_WORKSPACE } from '../../../presentation/workspace/contract';
 import { WORKSPACE_STORAGE_KEY } from '../../../presentation/workspace/repository';
+import { getWorkspace } from '../../../presentation/workspace/store.svelte';
 import '../../../skins/desktop-v2/DesktopSkin.svelte';
 import '../../../skins/mobile/MobileSkin.svelte';
 import '../../../skins/lcd-cockpit/LcdCockpitSkin.svelte';
@@ -515,4 +516,36 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(host().getLayouts().map(x => x.value)).toContain('lcd-cockpit');
     expect(host().setLayout('lcd-cockpit')).toBe(true);
   }, 30_000);
+
+  // MOR-6582: seed a saved hidden layout BEFORE mounting App, then verify the
+  // mounted skin, status bar layout picker, extension snapshot, and kept storage.
+  it.each([
+    { stored: 'peer-split', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
+    { stored: 'unified-instrument', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
+    { stored: 'panadapter-first', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
+    // No declared fallback, so the mode reads as AUTO — and since MOR-6667
+    // every selector and the extension snapshot show the AUTO screen as
+    // Standard, the one entry that opens it.
+    { stored: 'sdr-test', expectedMode: 'standard', expectedSelector: '.radio-layout:not(.sdr-test)' },
+    { stored: 'dual-sdr-face', expectedMode: 'standard', expectedSelector: '.radio-layout:not(.sdr-test)' },
+  ] as const)(
+    'mounts fallback for saved hidden layout $stored across App, StatusBar and extension snapshot',
+    async ({ stored, expectedMode, expectedSelector }) => {
+      vi.stubEnv('DEV', false);
+      localStorage.removeItem('rigplane:show-hidden-layouts');
+      localStorage.setItem('rigplane:workspace', JSON.stringify({ version: 2, layout: stored }));
+      localStorage.setItem('rigplane:workspace-migrated:v1', '1');
+
+      await start(2);
+
+      expect(document.querySelector(expectedSelector)).not.toBeNull();
+      const picker = document.querySelector<HTMLSelectElement>('select.skin-select');
+      expect(picker).not.toBeNull();
+      expect(picker!.value).toBe(expectedMode);
+      expect(host().getHostSnapshot().layout).toBe(expectedMode);
+      expect(getWorkspace().layout).toBe(stored);
+      expect(JSON.parse(localStorage.getItem('rigplane:workspace')!).layout).toBe(stored);
+    },
+    30_000,
+  );
 });

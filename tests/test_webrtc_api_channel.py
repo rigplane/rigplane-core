@@ -27,6 +27,7 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1907,7 +1908,7 @@ async def test_api_send_waits_while_buffer_full() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0: TX-capable REST over api is refused 403 before touching the radio.
+# TX admission over the api channel.
 # ---------------------------------------------------------------------------
 
 
@@ -2082,8 +2083,122 @@ async def test_api_no_registry_command_keys_the_transmitter(tmp_path: Path) -> N
 
 
 @_webrtc
-async def test_api_tx_start_cw_send_refused(tmp_path: Path) -> None:
-    """CW send over api: 403 controller_tx_unsupported, radio not keyed."""
+async def test_api_cw_send_uses_live_remote_grant_and_primary_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_webrtc_attach_path import (  # noqa: E402
+        _DcControlClient,
+        _stand_up_stack,
+        _tear_down_stack,
+    )
+
+    stack = await _stand_up_stack(tmp_path)
+    client = _ApiClient()
+    control = _DcControlClient()
+    controller = stack.web._controller  # noqa: SLF001
+    send = AsyncMock()
+    stop = AsyncMock()
+    monkeypatch.setattr(stack.radio, "send_cw_text", send)
+    monkeypatch.setattr(stack.radio, "stop_cw_text", stop)
+    path = "/api/v1/radio/cw/send"
+    payload = {"text": "TEST"}
+    try:
+        dead_key = str(controller.acquire("browser")["controller_key"])
+        await controller.release(dead_key)
+        # HTTP signalling carries no key, so it happens before remote mode.
+        await client.connect(stack.web.port)
+        await client.attach(None)
+        await controller.set_mode("remote")
+        await control.connect(stack.web)
+        grant = await client.request(
+            1,
+            "POST",
+            "/api/v1/controller",
+            headers={"content-type": "application/json"},
+            body=b'{"kind":"pro"}',
+        )
+        assert grant.status == 201, grant.body
+        key = json.loads(grant.body)["controller_key"]
+        headers = {"x-rigplane-controller": key}
+        body = json.dumps(payload).encode()
+
+        for req_id, request_headers, reason in (
+            (2, {}, "controller_invalid"),
+            (3, {"x-rigplane-controller": "0" * 64}, "controller_invalid"),
+            (4, headers, "controller_primary_required"),
+        ):
+            refusal = await client.request(
+                req_id, "POST", path, headers=request_headers, body=body
+            )
+            assert refusal.status == 403, refusal.body
+            assert json.loads(refusal.body)["error"] == reason
+        send.assert_not_awaited()
+
+        await control.attach(key)
+        keyed = await control.command("key-cw", "ptt_on")
+        assert keyed.get("ok") is True, keyed
+        await await_until(
+            lambda: stack.sim.ptt_on is True, timeout=10.0, description="sim keyed"
+        )
+        resp = await client.request(5, "POST", path, headers=headers, body=body)
+        assert resp.status == 200, resp.body
+        assert json.loads(resp.body) == payload
+        send.assert_awaited_once_with("TEST")
+
+        # The exception is limited to the dedicated route on the api channel.
+        typed = await client.request(
+            6,
+            "POST",
+            "/api/v1/commands",
+            headers=headers,
+            body=b'{"name":"send_cw_text","params":{"text":"TEST"}}',
+        )
+        _tx_refusal_body(typed)
+        status, direct = await _http_request(
+            stack.web.port,
+            "POST",
+            path,
+            body,
+            {**headers, "x-rigplane-api-channel": "true"},
+        )
+        assert (status, json.loads(direct)) == (
+            403,
+            {"error": "controller_local_required"},
+        )
+        stop_path = "/api/v1/radio/cw/stop"
+        for req_id, stop_headers in enumerate(
+            (
+                {},
+                {"x-rigplane-controller": dead_key},
+                {"x-rigplane-controller": "0" * 64},
+                headers,
+            ),
+            start=7,
+        ):
+            stop.reset_mock()
+            status, http_body = await _http_request(
+                stack.web.port, "POST", stop_path, headers=stop_headers
+            )
+            assert (status, json.loads(http_body)) == (200, {})
+            stop.assert_awaited_once_with()
+
+            stop.reset_mock()
+            response = await client.request(
+                req_id, "POST", stop_path, headers=stop_headers
+            )
+            assert (response.status, json.loads(response.body)) == (200, {})
+            stop.assert_awaited_once_with()
+        send.assert_awaited_once_with("TEST")
+    finally:
+        await client.close()
+        await control.close()
+        await _tear_down_stack(stack)
+
+
+@_webrtc
+async def test_http_cw_send_uses_the_page_owner_and_reports_a_busy_transmitter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from test_webrtc_attach_path import (  # noqa: E402
         _stand_up_stack,
         _tear_down_stack,
@@ -2091,18 +2206,69 @@ async def test_api_tx_start_cw_send_refused(tmp_path: Path) -> None:
 
     stack = await _stand_up_stack(tmp_path)
     client = _ApiClient()
+    controller = stack.web._controller  # noqa: SLF001
+    send = AsyncMock()
+    stop = AsyncMock()
+    monkeypatch.setattr(stack.radio, "send_cw_text", send)
+    monkeypatch.setattr(stack.radio, "stop_cw_text", stop)
+    path = "/api/v1/radio/cw/send"
+    payload = b'{"text":"TEST"}'
     try:
         await client.connect(stack.web.port)
         await client.attach(None)
-        resp = await client.request(
-            1,
-            "POST",
-            "/api/v1/radio/cw/send",
-            headers={"content-type": "application/json"},
-            body=json.dumps({"text": "TEST"}).encode(),
+        refusal = await client.request(1, "POST", path, body=payload)
+        assert (refusal.status, json.loads(refusal.body)) == (
+            403,
+            {"error": "controller_invalid"},
         )
-        _tx_refusal_body(resp)
-        assert stack.sim.ptt_on is False
+        owner_key = str(controller.acquire("browser")["controller_key"])
+        other_key = str(controller.acquire("browser")["controller_key"])
+        status, reply = await _http_post_keyed(
+            stack.web.port,
+            "/api/v1/managed-transmit/command",
+            {"operation": "transmit_on"},
+            owner_key,
+        )
+        assert status == 202, reply
+        status, reply_bytes = await _http_request(
+            stack.web.port, "POST", path, payload, {"x-rigplane-controller": owner_key}
+        )
+        assert (status, json.loads(reply_bytes)) == (200, {"text": "TEST"})
+        for headers in ({"x-rigplane-controller": other_key}, {}):
+            status, reply_bytes = await _http_request(
+                stack.web.port, "POST", path, payload, headers
+            )
+            assert status == 403, reply_bytes
+            assert json.loads(reply_bytes) == {
+                "error": "tx_held_by_other",
+                "message": "another client is transmitting",
+            }
+        send.assert_awaited_once_with("TEST")
+        stop_path = "/api/v1/radio/cw/stop"
+        response = await client.request(2, "POST", stop_path)
+        assert (response.status, json.loads(response.body)) == (200, {})
+        stop.assert_awaited_once_with()
+
+        other_headers = {"x-rigplane-controller": other_key}
+        stop.reset_mock()
+        status, reply_bytes = await _http_request(
+            stack.web.port, "POST", stop_path, headers=other_headers
+        )
+        assert (status, json.loads(reply_bytes)) == (200, {})
+        stop.assert_awaited_once_with()
+
+        await controller.release(other_key)
+        stop.reset_mock()
+        status, reply_bytes = await _http_request(
+            stack.web.port, "POST", stop_path, headers=other_headers
+        )
+        assert (status, json.loads(reply_bytes)) == (200, {})
+        stop.assert_awaited_once_with()
+
+        stop.reset_mock()
+        response = await client.request(3, "POST", stop_path, headers=other_headers)
+        assert (response.status, json.loads(response.body)) == (200, {})
+        stop.assert_awaited_once_with()
     finally:
         await client.close()
         await _tear_down_stack(stack)
@@ -2517,8 +2683,10 @@ def test_api_tx_classification_sweeps_route_table() -> None:
         is None
     )
     assert api_channel_tx_refusal("POST", "/api/v1/commands/batch", None) is None
-    # CW send keys; CW stop ends.
-    assert api_channel_tx_refusal("POST", "/api/v1/radio/cw/send", {"text": "hi"}) == tx
+    # Dedicated CW routes reach the shared controller gate.
+    assert (
+        api_channel_tx_refusal("POST", "/api/v1/radio/cw/send", {"text": "hi"}) is None
+    )
     assert api_channel_tx_refusal("POST", "/api/v1/radio/cw/stop", {}) is None
     assert api_channel_tx_refusal("POST", "/api/v1/radio/cw/send", None) is None
     # Raw transactions: only exact transmission-end frames pass.
