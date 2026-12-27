@@ -351,6 +351,10 @@ async def test_cancel_before_off_finishes_owner_close_then_propagates(
         assert not stopping.done()
         stopping.cancel()
         await clock.elapse(0)
+        if kind == "serial":
+            # A waiter cannot cancel the shared close or its owed OFF.
+            assert not stopping.done()
+            await clock.elapse(5.0)
         with pytest.raises(asyncio.CancelledError):
             await stopping
         assert "off" not in events

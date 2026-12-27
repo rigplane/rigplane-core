@@ -1,32 +1,26 @@
-"""MOR-6836: one serial ``soft_reconnect`` at a time (a plain flag).
-
-Field event: after a USB serial port vanished and came back, two callers —
-the serial watchdog and a command waiter's fast reconnect — each ran the
-serial ``soft_reconnect`` on their own and opened the port six times within
-0.48 s.  A second caller that arrives while one attempt is tearing the link
-down, opening the port or gating the identity now gets the connection error
-a failed attempt gives: the watchdog backs off, a command waiter waits as it
-does for a failed attempt.  The two no-op returns that existed before are
-unchanged — a link that already recovered, and a link the identity phase
-owns (MOR-3064).
-
-The tests drive the real IC-7300 serial radio on the fake link and the
-virtual clock only.  On the old code the open counts are higher (each caller
-opened the port on its own), the flag does not exist, and the identity-hold
-warning carries no generations.
-"""
+"""MOR-6836: serial port ownership, cancellation and managed TX retirement."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from rigplane import RadioConnectionState
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
+from rigplane.core.state_store import StateStore
 from rigplane.exceptions import ConnectionError
+from rigplane.runtime import _civ_rx, managed_tx_authority, managed_tx_effect_lane
+from rigplane.runtime import radio as radio_runtime
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
+from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
 from test_icom7610_serial_radio import (
     _FakeSerialCivLink,
@@ -132,7 +126,7 @@ async def test_two_soft_reconnects_open_the_port_once_and_gate_once(
         assert exc_info.value.serial_open_os_error is None
         assert link.opens == 2  # the initial connect + this one reopen
         assert not first.done()
-        assert radio._serial_soft_reconnect_running is True
+        assert radio._serial_attempt is not None
         assert radio.conn_state is RadioConnectionState.RECONNECTING
 
         link.open_release.set()
@@ -147,7 +141,7 @@ async def test_two_soft_reconnects_open_the_port_once_and_gate_once(
         assert link.opens == 2
         assert gate.reads == 1
         assert radio.serial_reconnects_total == 1
-        assert radio._serial_soft_reconnect_running is False
+        assert radio._serial_attempt is None
     finally:
         link.open_release.set()
         gate.release.set()
@@ -186,7 +180,7 @@ async def test_watchdog_tick_during_a_command_waiters_recovery_opens_once(
         try:
             await _until(virtual_clock, link.open_entered.is_set, "the port open")
             assert link.opens == 2
-            assert radio._serial_soft_reconnect_running is True
+            assert radio._serial_attempt is not None
 
             # Past many watchdog ticks: the first is refused, then the loop
             # backs off.
@@ -212,7 +206,7 @@ async def test_watchdog_tick_during_a_command_waiters_recovery_opens_once(
             assert link.opens == 2
             assert gate.reads == 1
             assert not watchdog.done()
-            assert radio._serial_soft_reconnect_running is False
+            assert radio._serial_attempt is None
         finally:
             link.open_release.set()
             gate.release.set()
@@ -250,7 +244,7 @@ async def test_the_gate_clears_after_a_failed_reopen(
             await failed
         assert isinstance(exc_info.value.__cause__, OSError)
         assert radio.conn_state is RadioConnectionState.RECONNECTING
-        assert radio._serial_soft_reconnect_running is False
+        assert radio._serial_attempt is None
     finally:
         if not failed.done():
             failed.cancel()
@@ -268,7 +262,7 @@ async def test_the_gate_clears_after_a_failed_reopen(
     await recovered
     assert link.connect_calls == 3
     assert radio.connected
-    assert radio._serial_soft_reconnect_running is False
+    assert radio._serial_attempt is None
     await _disconnect_driven(radio, virtual_clock)
 
 
@@ -289,11 +283,11 @@ async def test_the_gate_clears_after_a_cancelled_reconnect(
     cancelled = asyncio.create_task(radio.soft_reconnect())
     try:
         await _until(virtual_clock, link.open_entered.is_set, "the held port open")
-        assert radio._serial_soft_reconnect_running is True
+        assert radio._serial_attempt is not None
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
-        assert radio._serial_soft_reconnect_running is False
+        assert radio._serial_attempt is None
     finally:
         if not cancelled.done():
             cancelled.cancel()
@@ -313,7 +307,7 @@ async def test_the_gate_clears_after_a_cancelled_reconnect(
     await recovered
     assert link.opens == 3  # the initial connect, the cancelled open, this one
     assert radio.connected
-    assert radio._serial_soft_reconnect_running is False
+    assert radio._serial_attempt is None
     await _disconnect_driven(radio, virtual_clock)
 
 
@@ -340,3 +334,348 @@ async def test_identity_hold_warning_carries_the_generations(
     assert f"pump_gen={radio._civ_runtime._pump_source_generation} " in holds[0]
     assert "io_failed=False" in holds[0]
     await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_late_reconnect_cannot_report_success_during_checking(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    radio = _gate_radio(_GateSerialLink())
+    gate = _IdentityGate(radio)
+
+    async def fail_read() -> bytes:
+        await gate._read()
+        raise OSError("unplugged")
+
+    monkeypatch.setattr(radio, "_read_serial_identity_payload", fail_read)
+    first = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, gate.entered.is_set, "checking identity")
+        for open_port in (radio.connect, radio.soft_reconnect):
+            with pytest.raises(ConnectionError):
+                await open_port()
+        gate.release.set()
+        with pytest.raises(ConnectionError, match="unplugged"):
+            await first
+        assert gate.reads == 1
+    finally:
+        gate.release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("initial", [False, True])
+async def test_close_joins_late_writer_before_returning(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, initial: bool
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    if not initial:
+        await _connect_driven(radio, virtual_clock)
+    _vanish(link)
+    unwinding = asyncio.Event()
+    original_open = link.connect
+
+    async def late_open() -> None:
+        try:
+            await original_open()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await link.open_release.wait()
+            await _GateSerialLink.connect(link)
+
+    monkeypatch.setattr(link, "connect", late_open)
+    caller = (
+        asyncio.create_task(radio.connect())
+        if initial
+        else radio._civ_runtime._get_or_start_fast_reconnect_task()
+    )
+    await _until(virtual_clock, link.open_entered.is_set, "blocked open")
+    await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 2)
+    with pytest.raises(ConnectionError):
+        await radio.soft_reconnect()
+    close = asyncio.create_task(radio.disconnect())
+    try:
+        await _until(virtual_clock, unwinding.is_set, "opener cancellation")
+        close.cancel()
+        await virtual_clock.elapse(0)
+        assert not close.done()
+        link.open_release.set()
+        await _until(virtual_clock, close.done, "physical close")
+        with pytest.raises(asyncio.CancelledError):
+            await close
+        with pytest.raises(ConnectionError):
+            await caller
+        assert caller.cancelling() == 0
+        assert not link.connected and not radio.control_connected
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert radio._civ_transport is None and radio._civ_rx_task is None
+        assert link.opens == (1 if initial else 2)
+        link.hold_opens = False
+        await _connect_driven(radio, virtual_clock)
+        assert radio.connected
+    finally:
+        link.open_release.set()
+        await asyncio.gather(caller, close, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_cancelled_command_opener_leaves_watchdog_retrying(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    watchdog = radio._civ_data_watchdog_task
+    _vanish(link)
+    kick = radio._civ_runtime._get_or_start_fast_reconnect_task()
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "command opener")
+        await virtual_clock.elapse(2 * radio._SERIAL_WATCHDOG_INTERVAL_S)
+        assert link.opens == 2
+        kick.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await kick
+        link.open_release.set()
+        await _until(virtual_clock, lambda: radio.connected, "watchdog retry", limit=5)
+        assert link.opens == 3
+        assert watchdog is not None and not watchdog.done()
+    finally:
+        link.open_release.set()
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("connected", [False, True])
+@pytest.mark.parametrize("cancel_early", [False, True])
+async def test_overlapping_stops_fence_opens_and_interrupt_only_the_pump(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    connected: bool,
+    cancel_early: bool,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    await radio._civ_runtime.stop_pump()
+    if not connected:
+        radio._conn_state = RadioConnectionState.RECONNECTING
+    cleaning, resume = asyncio.Event(), asyncio.Event()
+    joining, blocked = asyncio.Event(), asyncio.Event()
+    cleanups = 0
+
+    async def cleanup() -> None:
+        nonlocal cleanups
+        cleanups += 1
+        cleaning.set()
+        await resume.wait()
+
+    async def pump() -> None:
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            joining.set()
+            await blocked.wait()
+
+    monkeypatch.setattr(radio, "_stop_serial_audio_driver", cleanup)
+    radio._civ_rx_task = asyncio.create_task(pump())
+    first = asyncio.create_task(radio.disconnect())
+    await _until(virtual_clock, cleaning.is_set, "audio cleanup")
+    second = asyncio.create_task(radio.disconnect())
+    try:
+        await virtual_clock.elapse(0)
+        _vanish(link)
+        late = radio._civ_runtime._get_or_start_fast_reconnect_task()
+        await virtual_clock.elapse(0)
+        assert late.done()
+        with pytest.raises(ConnectionError):
+            await late
+        with pytest.raises(ConnectionError):
+            await radio.connect()
+        if not cancel_early:
+            resume.set()
+            await _until(virtual_clock, joining.is_set, "pump join")
+        first.cancel()
+        await virtual_clock.elapse(0)
+        if cancel_early:
+            first.cancel()
+            await virtual_clock.elapse(0)
+            assert not first.done() and not second.done()
+            resume.set()
+        await _until(virtual_clock, second.done, "shared close")
+        await second
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        link.open_release.set()
+        await virtual_clock.elapse(0)
+        assert joining.is_set() and radio._civ_rx_task is None
+        assert cleanups == 1 and link.opens == 1
+        assert not link.connected
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+    finally:
+        blocked.set()
+        resume.set()
+        link.open_release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "scenario",
+    ["binding", "cancelled_kick", "shutdown", "lost_during_shutdown", "timeout"],
+)
+async def test_owed_off_reaches_replacement_before_close(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """Disconnect races either an unbound command recovery or server shutdown."""
+    from rigplane.cli import _ManagedTxRadioSession
+
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    for module in (
+        _civ_rx,
+        managed_tx_authority,
+        managed_tx_effect_lane,
+        radio_runtime,
+    ):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=virtual_clock))
+    link = _HoldingSerialLink()
+    events: list[tuple[str, object | None]] = []
+    link.lifecycle_events = events
+    radio = _gate_radio(link)
+    tx = ManagedTxComposition(
+        radio, config_path=tmp_path / "managed-tx.json", previous_exit_clean=True
+    )
+    install_managed_tx_composition(radio, tx)
+    store = StateStore()
+    store.begin_provider_generation()
+    await tx.bind_state_store(store)
+    await _connect_driven(radio, virtual_clock)
+    scope, resume = asyncio.Event(), asyncio.Event()
+    prior = None
+    if scenario == "shutdown":
+        # Another USB loss while the previous attempt is still starting scope.
+        async def stalled_scope() -> None:
+            if not scope.is_set():
+                scope.set()
+                await resume.wait()
+
+        monkeypatch.setattr(radio, "_scope_session_ready", stalled_scope)
+        _vanish(link)
+        link.open_release.set()
+        prior = asyncio.create_task(radio.soft_reconnect())
+        await _until(virtual_clock, scope.is_set, "scope after first rebind")
+        link.open_entered.clear()
+        link.open_release.clear()
+    key = asyncio.create_task(tx.authority.ptt_down("serial-owner"))
+    await _until(virtual_clock, key.done, "PTT ON")
+    assert await key is ManagedTxOutcome.ACCEPTED
+    assert tx.release_required
+    events.clear()
+    off = bytes(radio._commands.ptt_off(to_addr=radio._radio_addr))
+    if scenario == "lost_during_shutdown":
+        # The first OFF leaves over the old path but gets no acknowledgement.
+        link.ptt_off_answer = None
+    else:
+        _vanish(link)
+        store.begin_provider_generation()  # Lost the old provider with TX still owed.
+    binding, allow_bind = asyncio.Event(), asyncio.Event()
+    rearm = radio.rearm_managed_tx
+
+    async def delayed_rearm() -> None:
+        binding.set()
+        await allow_bind.wait()
+        await rearm()
+
+    monkeypatch.setattr(radio, "rearm_managed_tx", delayed_rearm)
+    terminate = asyncio.Event()
+    shutdown = None
+    kick = None
+    if scenario in ("shutdown", "lost_during_shutdown"):
+        # First signal starts shutdown while the web server still accepts Disconnect.
+        shutdown = _ManagedTxRadioSession(radio, tx).begin_shutdown()
+        if scenario == "lost_during_shutdown":
+            await _until(virtual_clock, lambda: ("send", off) in events, "old OFF")
+        await virtual_clock.elapse(0)
+        assert not shutdown.done()
+    else:
+        await radio._stop_civ_data_watchdog()
+        link.open_release.set()
+        kick = radio._civ_runtime._get_or_start_fast_reconnect_task()
+        await _until(virtual_clock, binding.is_set, "pending bind")
+        assert radio.connected and tx.command_path_identity is None
+        if scenario == "cancelled_kick":
+            kick.cancel()
+            await virtual_clock.elapse(0)
+            assert kick.cancelled()
+            assert radio._serial_attempt is not None
+
+    close = asyncio.create_task(radio.disconnect())
+    try:
+        await virtual_clock.elapse(0)
+        assert tx.release_required and not close.done()
+        if shutdown is not None:
+            if scenario == "lost_during_shutdown":
+                assert tx.command_path_identity is radio._civ_transport
+                _vanish(link)
+            await _until(virtual_clock, link.open_entered.is_set, "watchdog reopen")
+            link.ptt_off_answer = 0xFB
+            link.open_release.set()
+            await _until(virtual_clock, binding.is_set, "shutdown rebind")
+        elif scenario == "timeout":
+            await virtual_clock.elapse(4.9)
+            assert not close.done() and link.connected
+            await virtual_clock.elapse(0.2)
+            assert close.done()
+            await close
+            assert tx.release_required and not link.connected
+            assert ("send", off) not in events
+            return
+        else:
+            close.cancel()
+            await virtual_clock.elapse(0)
+            assert not close.done()
+        events.clear()
+        allow_bind.set()
+        await _until(virtual_clock, close.done, "close after OFF", limit=4)
+        if shutdown is not None:
+            await close
+            await _until(virtual_clock, shutdown.done, "drained server shutdown")
+            assert await shutdown is True
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await close
+        assert events.index(("send", off)) < events.index(("disconnect", None))
+        assert not tx.release_required and not link.connected
+        assert link.opens == (3 if prior is not None else 2)
+        if prior is not None:
+            assert not prior.done()
+    finally:
+        resume.set()
+        if prior is not None:
+            await asyncio.gather(prior, return_exceptions=True)
+        link.open_release.set()
+        allow_bind.set()
+        terminate.set()
+        await virtual_clock.elapse(6)
+        await asyncio.gather(close, return_exceptions=True)
+        if kick is not None:
+            await asyncio.gather(kick, return_exceptions=True)
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        await tx.shutdown(terminate)
