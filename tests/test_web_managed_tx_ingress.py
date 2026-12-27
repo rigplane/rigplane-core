@@ -782,9 +782,9 @@ async def test_stops_survive_slow_read_and_failed_reply(
     else:
         replies = {m["id"]: m for _, m in channel.sent if m["type"] == "response"}
         assert replies["stop"]["ok"] and replies["off"]["ok"]
-        assert replies["cw"]["result"] == replies["tune"]["result"] == {
-            "superseded": True
-        }
+        assert (
+            replies["cw"]["result"] == replies["tune"]["result"] == {"superseded": True}
+        )
 
 
 @pytest.mark.timeout(5)
