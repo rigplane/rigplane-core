@@ -27,6 +27,14 @@ as one whole file (a temp file, then ``os.replace``): a process killed while
 writing leaves the previous verdict, never a blank record that reads as
 "no verdict" and forgets the crash. The lock file is never replaced, so
 the OS lock stays where it is.
+
+Two rules go with the record. Versions before it kept the verdict in the
+lock file's own content, so a start that finds no record reads it there:
+an upgrade keeps the clean verdict of a clean shutdown. And a session
+start first empties the old verdict, in the record and in the lock file:
+a running session must never be left recorded as clean, so a write that
+fails after that, or a process killed after it, leaves "no verdict" — the
+recovery side — never the previous clean one.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ import hashlib
 import logging
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO
@@ -170,24 +179,29 @@ def _record_path(lock_path: Path) -> Path:
     return lock_path.with_suffix(".exit")
 
 
-def _read_record(record: Path) -> bytes:
-    """The record's first bytes; empty when none was ever written.
+def _read_record(record: Path, handle: BinaryIO) -> bytes:
+    """The record's first bytes; the lock file's when no record exists.
 
-    A PID is decimal and fits well within this bound; a longer record is
-    not one of ours and reads as invalid below.
+    Versions before the record kept the verdict in the lock file itself, so
+    the first start after an upgrade reads it there, through this process's
+    own handle — which holds the lock, as it did for every version before
+    the record. A PID is decimal and fits well within this bound; a longer
+    record is not one of ours and reads as invalid below.
     """
     try:
         with open(record, "rb") as stream:
             return stream.read(32)
     except FileNotFoundError:
-        return b""
+        handle.seek(0)
+        return handle.read(32)
 
 
 def _replace_record(record: Path, data: bytes) -> None:
     """Land *data* as the whole record: a temp file, then ``os.replace``.
 
     A process killed anywhere in here leaves either the previous record or
-    this one, never a blank one: nothing ever truncates the live record.
+    this one, never a blank one: only :func:`_empty_record` shortens the
+    live record, and only to nothing, before a session start.
     """
     temp = record.with_name(record.name + ".tmp")
     with open(temp, "wb") as stream:
@@ -195,6 +209,21 @@ def _replace_record(record: Path, data: bytes) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temp, record)
+
+
+def _empty_record(handle: BinaryIO, record: Path) -> None:
+    """Shorten the old verdict to nothing, in the record and in the lock file.
+
+    Each file is shortened in one step, record first, so a write that fails
+    after this, or a process killed after it, leaves "no verdict" — the
+    recovery side — never the previous clean one. Best effort: what cannot
+    be shortened here is still replaced or rewritten right after, and a
+    failure there is logged as before.
+    """
+    with suppress(OSError):
+        os.truncate(record, 0)
+    with suppress(OSError):
+        handle.truncate(0)
 
 
 class ResidentLock:
@@ -267,14 +296,19 @@ def _exchange_hint(handle: BinaryIO, record: Path, hint: str | None) -> bool | N
     Cleared is a record of exactly the offset byte; a new record is empty,
     and a process that did not end cleanly leaves its pid. The record lands
     as one whole file (:func:`_replace_record`), so a process killed while
-    writing it leaves the previous verdict, never a blank one. The lock file
-    is never replaced — the OS lock stays on it — so the pid rewritten in
-    place there is only the refusal message's hint, written after the record.
+    writing it leaves the previous verdict, never a blank one — except at
+    a session start, which first empties the old verdict
+    (:func:`_empty_record`): a running session is never left recorded as
+    clean. The lock file is never replaced — the OS lock stays on it — so
+    the pid rewritten in place there is only the refusal message's hint,
+    written after the record.
     """
     try:
-        previous = _read_record(record)
+        previous = _read_record(record, handle)
         if hint is not None:
             data = bytes(_PID_OFFSET) + hint.encode("ascii")
+            if hint:
+                _empty_record(handle, record)
             _replace_record(record, data)
             handle.seek(0)
             handle.truncate(0)

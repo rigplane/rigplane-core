@@ -31,6 +31,7 @@ from rigplane.cli._instance_guard import (
     _read_holder_pid,
     acquire_resident_lock,
     guards_backend,
+    lock_file_for_identity,
     open_rigctld_exit_record,
     radio_lock_identity,
 )
@@ -357,6 +358,73 @@ def test_a_verdict_that_did_not_land_keeps_the_previous_one(
     third = take()
     assert third.previous_exit_unclean and not third.previous_exit_clean
     third.close()
+
+
+def test_an_upgrade_reads_the_verdict_left_in_the_lock_file(tmp_path: Path) -> None:
+    """MOR-6495 review: the verdict moved to its own record; an installed
+    version wrote it into the lock file.
+
+    Before the record existed the verdict was the lock file's own content:
+    a cleared hint is exactly the offset byte, and a holder that did not
+    end cleanly leaves its pid after it. The first start after the upgrade
+    finds no record and must read that, as before the move — or a clean
+    shutdown turns into a recovery, a PTT-off under an operator's own
+    transmission.
+    """
+    identity = "lan:192.0.2.1:50001"
+    legacy = lock_file_for_identity(identity, cache_dir=tmp_path)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"\0")
+    upgraded = acquire_resident_lock(identity, cache_dir=tmp_path)
+    assert upgraded is not None
+    assert upgraded.previous_exit_clean and not upgraded.previous_exit_unclean
+    upgraded.close()
+
+    crashed_identity = "lan:192.0.2.2:50001"
+    lock_file_for_identity(crashed_identity, cache_dir=tmp_path).write_bytes(
+        b"\0" + b"765"
+    )
+    after_crash = acquire_resident_lock(crashed_identity, cache_dir=tmp_path)
+    assert after_crash is not None
+    assert after_crash.previous_exit_unclean and not after_crash.previous_exit_clean
+    after_crash.close()
+
+
+def test_a_session_that_cannot_record_its_start_is_not_a_clean_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-6495 review: the old clean verdict does not outlive a session start.
+
+    The previous holder ended cleanly. Recording the next session's start
+    fails (``os.replace``), the session runs anyway and is killed while
+    keyed. The clean verdict it could not replace must not survive it: the
+    next start finds no verdict and recovers, instead of trusting a clean
+    exit that never happened.
+    """
+    endpoint = RigctldBackendConfig(host="example.test")
+
+    def take() -> ResidentLock:
+        lock = open_rigctld_exit_record(endpoint, cache_dir=tmp_path)
+        assert lock is not None
+        return lock
+
+    clean = take()
+    clean.mark_clean_exit()
+    clean.close()
+
+    keyed = open_rigctld_exit_record(endpoint, cache_dir=tmp_path, defer_start=True)
+    assert keyed is not None
+    assert keyed.previous_exit_clean
+    with caplog.at_level(logging.WARNING, logger="rigplane.cli._instance_guard"):
+        with monkeypatch.context() as failing:
+            failing.setattr(os, "replace", _killed_before_landing)
+            keyed.mark_session_started()
+    assert "radio exit record unavailable" in caplog.text
+    keyed.close()  # killed while keyed: nothing marks its exit clean
+
+    after = take()
+    assert not after.previous_exit_clean and not after.previous_exit_unclean
+    after.close()
 
 
 def test_rigctld_exit_record_is_optional_and_endpoint_scoped(
