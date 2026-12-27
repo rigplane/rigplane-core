@@ -36,7 +36,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from rigplane.core.state_store import FreshnessState, StateStore
+from rigplane.core.state_store import FreshnessClock, FreshnessState, StateStore
 from rigplane.core.radio_protocol import RelativeVfoState
 from rigplane.exceptions import CommandError as IcomCommandError
 from rigplane.exceptions import CommandRejectedError
@@ -5556,6 +5556,50 @@ async def test_ftx1_af_level_write_reaches_the_selected_or_named_receiver(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("fm_vfo", "channel"), [("VFOA", "0"), ("VFOB", "1")])
+async def test_ftx1_rf_gain_is_unavailable_on_the_fm_receiver(
+    fm_vfo: str, channel: str, cached: bool
+) -> None:
+    other_vfo, other_channel = ("VFOB", "1") if fm_vfo == "VFOA" else ("VFOA", "0")
+    radio = _real_ftx1_preamp_radio({"RG0;": "RG0255", "RG1;": "RG1255"})
+    store = StateStore()
+    for vfo, rx in (("VFOA", "main"), ("VFOB", "sub")):
+        mode = "FM" if vfo == fm_vfo else "USB"
+        _seed_store_current(store, f"receiver.{rx}.active.freq_mode.mode", mode)
+        if cached:
+            _seed_store_current(store, f"receiver.{rx}.operator_controls.rf_gain", 255)
+    handler = RigctldHandler(radio, RigctldConfig(), state_store=store)
+
+    response = await handler.execute(_vfo_get_cmd("get_level", fm_vfo, "RF"))
+    assert response.error == HamlibError.ENAVAIL
+    radio._transport.query.assert_not_awaited()  # noqa: SLF001
+
+    response = await handler.execute(_vfo_get_cmd("get_level", other_vfo, "RF"))
+    assert response.ok
+    assert response.values == ["1.000000"]
+    queries = [call.args[0] for call in radio._transport.query.await_args_list]  # noqa: SLF001
+    assert queries == ([] if cached else [f"RG{other_channel};"])
+
+    response = await handler.execute(_vfo_set_cmd("set_level", fm_vfo, "RF", "0.5"))
+    assert response.ok
+    radio._transport.write.assert_awaited_once_with(f"RG{channel}128;")  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_ic7610_rf_gain_is_available_in_fm(mock_radio: AsyncMock) -> None:
+    mock_radio.profile = resolve_radio_profile(model="IC-7610")
+    store = StateStore()
+    _seed_store_current(store, "receiver.main.active.freq_mode.mode", "FM")
+    _seed_store_current(store, "receiver.main.operator_controls.rf_gain", 255)
+    handler = RigctldHandler(mock_radio, RigctldConfig(), state_store=store)
+
+    response = await handler.execute(_vfo_get_cmd("get_level", "VFOA", "RF"))
+    assert response.ok
+    assert response.values == ["1.000000"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("func", "path"),
     [
@@ -7706,9 +7750,8 @@ async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
     """Core's rigctld server serves an external daemon in Hamlib's units.
 
     ``meters.s_meter`` on this backend is dB relative to S9 (not a raw
-    0..241 value), ``operator_controls.power_level`` a 0..1 fraction and
-    SWR a true ratio: the server must not re-scale them through the
-    profile radios' raw-domain formulas. The legacy mirror is never
+    0..241 value) and SWR is a true ratio. Both bypass the profile
+    radios' raw-domain formulas. The legacy mirror is never
     consulted for this backend (its getters leave ``self._state``
     alone), so the answers come from the daemon's live reads.
     ``\\get_powerstat`` answers the server's reachable state, as for
@@ -7724,10 +7767,6 @@ async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
             assert resp.ok
             assert resp.values == ["-40"]
 
-            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
-            assert resp.ok
-            assert resp.values == [f"{128 / 255:.6f}"]
-
             resp = await handler.execute(get_cmd("get_level", "SWR"))
             assert resp.ok
             assert float(resp.values[0]) == pytest.approx(1.2)
@@ -7740,19 +7779,29 @@ async def test_get_level_external_rigctld_answers_hamlib_units() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_level_external_rigctld_rfpower_without_meters() -> None:
-    state = FakeRigctldState(
-        dump_state_get_level="0x1000",
-        dump_state_set_level="0x0",
-    )
-    async with FakeRigctldServer(state=state) as server:
+async def test_external_rigctld_refuses_and_omits_rfpower() -> None:
+    async with FakeRigctldServer() as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
-            handler = RigctldHandler(radio, RigctldConfig())
+            store = StateStore(freshness_clock=FreshnessClock(start=1.0))
+            handler = RigctldHandler(radio, RigctldConfig(), state_store=store)
+            _apply_store_value(store, "global.operator_controls.power_level", 0.5)
+            before = list(server.commands_seen)
+
             resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
+            assert resp.error == HamlibError.ENIMPL
+            resp = await handler.execute(set_cmd("set_level", "RFPOWER", "0.5"))
+            assert resp.error == HamlibError.ENIMPL
+
+            resp = await handler.execute(get_cmd("dump_state"))
             assert resp.ok
-            assert resp.values == [f"{128 / 255:.6f}"]
+            get_levels = int(resp.values[21], 16)
+            set_levels = int(resp.values[22], 16)
+            assert not (get_levels | set_levels) & (1 << 12)
+            assert get_levels & (1 << 28)  # SWR
+            assert get_levels & (1 << 30)  # STRENGTH
+            assert server.commands_seen == before
         finally:
             await radio.disconnect()
 
@@ -7879,20 +7928,19 @@ async def test_get_level_rfpower_meter_external_projection_answers_fraction(
 
 @pytest.mark.asyncio
 async def test_get_level_external_answers_live_value_never_default() -> None:
-    """STRENGTH and RFPOWER never answer the stale-default mirror.
+    """STRENGTH never answers from the stale-default mirror.
 
     The legacy mirror is eligible here (``freq > 0``) but its meter
     fields are the untouched defaults the backend's getters never
     write: the server answers the daemon's live values, not 0.
     """
-    state = FakeRigctldState(strength_db=-23, rfpower=0.25)
+    state = FakeRigctldState(strength_db=-23)
     async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
             radio.radio_state.main.freq = 14_074_000
             assert radio.radio_state.main.s_meter == 0
-            assert radio.radio_state.power_level == 0
             handler = RigctldHandler(radio, RigctldConfig())
             server.commands_seen.clear()
 
@@ -7900,12 +7948,7 @@ async def test_get_level_external_answers_live_value_never_default() -> None:
             assert resp.ok
             assert resp.values == ["-23"]
 
-            resp = await handler.execute(get_cmd("get_level", "RFPOWER"))
-            assert resp.ok
-            assert resp.values == [f"{64 / 255:.6f}"]
-
             assert "l STRENGTH" in server.commands_seen
-            assert "l RFPOWER" in server.commands_seen
         finally:
             await radio.disconnect()
 
@@ -7938,14 +7981,14 @@ def _bcd_level(value: int) -> bytes:
     )
 
 
-def _dual_rx_level_radio() -> tuple[IcomRadio, MockTransport]:
-    """A real IC-7610 radio on a silent mock transport (MOR-6498).
+def _dual_rx_level_radio(model: str = "IC-7610") -> tuple[IcomRadio, MockTransport]:
+    """A real dual-receiver radio on a silent mock transport.
 
     ``timeout=2.0`` is the production default cap: reads resolve as soon as
     the queued reply is processed, and no assertion depends on a delay.
     """
     transport = MockTransport()
-    radio = IcomRadio("192.168.1.100", timeout=2.0, model="IC-7610")
+    radio = IcomRadio("192.168.1.100", timeout=2.0, model=model)
     radio._civ_transport = transport  # type: ignore[attr-defined]
     radio._ctrl_transport = transport  # type: ignore[attr-defined]
     fake_connected(radio)
@@ -8048,3 +8091,89 @@ class TestSubReceiverAfRfSql:
             assert transport.sent_packets == []
         finally:
             radio._connected = False  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("vfo", "receiver"), [("VFOA", 0), ("VFOB", 1)])
+@pytest.mark.parametrize(
+    ("kind", "name", "command", "sub", "value", "payload"),
+    [
+        ("level", "ATT", 0x11, None, "12", b"\x12"),
+        ("func", "ANF", 0x16, 0x41, "1", b"\x01"),
+        ("func", "APF", 0x16, 0x32, "1", b"\x01"),
+    ],
+)
+async def test_ic7610_att_and_functions_use_the_named_receiver(
+    vfo: str,
+    receiver: int,
+    kind: str,
+    name: str,
+    command: int,
+    sub: int | None,
+    value: str,
+    payload: bytes,
+) -> None:
+    radio, transport = _dual_rx_level_radio()
+    transport.queue_response(
+        wrap_civ_in_udp(
+            build_cmd29_frame(CONTROLLER_ADDR, 0x98, command, sub, payload, receiver)
+        )
+    )
+    handler = RigctldHandler(radio, RigctldConfig())
+
+    response = await handler.execute(_vfo_get_cmd(f"get_{kind}", vfo, name))
+    assert response.ok
+    assert response.values == [value]
+    request = build_cmd29_frame(0x98, CONTROLLER_ADDR, command, sub, receiver=receiver)
+    assert bytes(transport.sent_packets[-1]).endswith(request)
+
+    response = await handler.execute(_vfo_set_cmd(f"set_{kind}", vfo, name, value))
+    assert response.ok
+    assert bytes(transport.sent_packets[-1]).endswith(request[:-1] + payload + b"\xfd")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "name"),
+    [
+        ("level", "ATT"),
+        ("func", "ANF"),
+        ("func", "APF"),
+        ("func", "TONE"),
+        ("func", "TSQL"),
+    ],
+)
+async def test_ic9700_refuses_unselected_sub_att_and_functions(
+    kind: str, name: str
+) -> None:
+    radio, transport = _dual_rx_level_radio("IC-9700")
+    radio._record_selection("MAIN")  # noqa: SLF001
+    handler = RigctldHandler(radio, RigctldConfig())
+
+    response = await handler.execute(_vfo_set_cmd(f"set_{kind}", "VFOB", name, "0"))
+    assert response.error == HamlibError.ERJCTED
+    response = await handler.execute(_vfo_get_cmd(f"get_{kind}", "VFOB", name))
+    assert response.error == HamlibError.ERJCTED
+    assert transport.sent_packets == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("func", "sub"), [("TONE", 0x42), ("TSQL", 0x43)])
+async def test_ic9700_repeater_functions_can_address_selected_sub(
+    func: str, sub: int
+) -> None:
+    radio, transport = _dual_rx_level_radio("IC-9700")
+    radio._record_selection("SUB")  # noqa: SLF001
+    reply = bytes([0xFE, 0xFE, CONTROLLER_ADDR, 0xA2, 0x16, sub, 0x01, 0xFD])
+    transport.queue_response(wrap_civ_in_udp(reply))
+    handler = RigctldHandler(radio, RigctldConfig())
+
+    response = await handler.execute(_vfo_get_cmd("get_func", "VFOB", func))
+    assert response.ok
+    assert response.values == ["1"]
+    request = bytes([0xFE, 0xFE, 0xA2, CONTROLLER_ADDR, 0x16, sub])
+    assert bytes(transport.sent_packets[-1]).endswith(request + b"\xfd")
+
+    response = await handler.execute(_vfo_set_cmd("set_func", "VFOB", func, "1"))
+    assert response.ok
+    assert bytes(transport.sent_packets[-1]).endswith(request + b"\x01\xfd")

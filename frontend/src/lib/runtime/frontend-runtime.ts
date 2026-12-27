@@ -12,7 +12,7 @@
  */
 
 import { radio, subscribeRadioState } from '$lib/stores/radio.svelte';
-import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 import {
   getConnectionStatus,
   isConnected,
@@ -97,6 +97,12 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
+  private _rxResourceStarted = false;
+  /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
+  private _rxRadioWasAway = false;
+  /** MOR-6695: a station that never published radio state cannot say when it is ready. */
+  private _rxRadioStateSeen = false;
+  private _rxStartDeferred = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -129,14 +135,17 @@ class FrontendRuntime {
   });
 
   constructor() {
-    // TX audio failures reach the operator through the existing notification
+    // Audio failures reach the operator through the existing notification
     // bus; lib/audio must not import transport directly
     // (radio-authority/structural-boundary), so the sink is injected here.
     audioManager.setOperatorNotifier((level, message, code, params) => (
       params
         ? transport.emitLocalNotification(level, message, code, params)
         : transport.emitLocalNotification(level, message, code)
-    ));
+    ), {
+      retryPending: () => this._rxRestartPending(),
+      clearFailures: (codes) => transport.clearLocalNotifications(codes),
+    });
 
     presentationResources.configure('hardware-scope', {
       available: false,
@@ -152,7 +161,11 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          audioManager.startRx();
+          // The lease's first start belongs to the LIVE press, even if the
+          // resource only became available after the press.
+          const automatic = this._rxResourceStarted;
+          this._rxResourceStarted = true;
+          this._startRxAudio(automatic);
           return audioManager;
         },
         stop: () => {
@@ -413,6 +426,7 @@ class FrontendRuntime {
     let stopController = () => {};
 
     let stopScopePower: (() => void) | undefined;
+    let stopRxResume: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
@@ -420,6 +434,7 @@ class FrontendRuntime {
       cleanupInFlight = (async () => {
         stopController();
         stopScopePower?.();
+        stopRxResume?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -482,7 +497,13 @@ class FrontendRuntime {
       });
       stopScopePower = subscribeRadioState(state => {
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
+        this._resumeRxAfterRadioReturn(state);
       });
+      // A refusal may arrive after the radio is already back; look again then.
+      // Deferred: the manager still latches the refusal after it notifies.
+      stopRxResume = audioManager.onChange(
+        () => queueMicrotask(() => this._resumeRxAfterRadioReturn(radio.current)),
+      );
       transport.connect('/api/v1/ws');
       systemController.connect();
       transport.sendRaw({ type: 'subscribe', streams: ['events'] });
@@ -546,10 +567,58 @@ class FrontendRuntime {
     };
   }
 
+  private _rxRadioReady(state: ServerState | null): boolean {
+    return state?.connection?.radioReady === true && capabilitiesMatchGeneration(state.providerGeneration);
+  }
+
+  private _startRxAudio(automatic = false): void {
+    this._rxRadioWasAway = !this._rxRadioReady(radio.current);
+    if (automatic) {
+      // Away: the resume path asks once, when the radio is ready (MOR-6695).
+      this._rxStartDeferred = this._rxRadioWasAway && this._rxRadioStateSeen;
+      if (!this._rxStartDeferred) audioManager.startRx({ automatic: true });
+    } else {
+      this._rxStartDeferred = false;
+      audioManager.startRx();
+    }
+  }
+
+  /** LIVE is wanted and the resource driver has started, but RX is stopped. */
+  private _rxStoppedUnderDemand(): boolean {
+    if (this._rxAudioLease === null || audioManager.rxEnabled) return false;
+    const resource = presentationResources.snapshot('rx-audio');
+    // The ready state may arrive before the host adopts the driver's handle.
+    return resource.activeHandle !== undefined || resource.pending?.kind === 'start';
+  }
+
+  private _rxRestartPending(): boolean {
+    // A disconnect in progress still delivers state.
+    return this._rxRadioWasAway && this._rxStoppedUnderDemand() && systemController.clientConnected;
+  }
+
+  /**
+   * Resume a deferred restart or a start refused during an outage, even
+   * when the control socket stayed open (MOR-6111).
+   */
+  private _resumeRxAfterRadioReturn(state: ServerState | null): void {
+    if (state) this._rxRadioStateSeen = true;
+    if (!this._rxRadioReady(state)) {
+      this._rxRadioWasAway = true;
+      return;
+    }
+    if (!this._rxRestartPending()) return;
+    this._startRxAudio(true);
+  }
+
   setRxLive(live: boolean): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
+        this._rxResourceStarted = false;
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
+      } else if (!this._ended && (getAudioState().rxError || this._rxStartDeferred)
+        && this._rxStoppedUnderDemand()) {
+        // A LIVE press asks again after either a deferral or a refusal.
+        this._startRxAudio();
       }
       return;
     }

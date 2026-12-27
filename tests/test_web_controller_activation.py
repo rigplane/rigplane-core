@@ -504,7 +504,8 @@ async def test_os_loopback_remote_controller_keys_fake_wire_and_releases_on_clos
         writer.close()
         await asyncio.wait_for(writer.wait_closed(), 3)
         writer = None
-        await radio.wait_for_wire([*before, True, False])
+        # Second OFF: the exclusive controller's cleanup, after the session release.
+        await radio.wait_for_wire([*before, True, False, False])
         await asyncio.wait_for(server._controller.settle(), 3)
         assert (
             await composition.authority.snapshot()
@@ -515,7 +516,7 @@ async def test_os_loopback_remote_controller_keys_fake_wire_and_releases_on_clos
         assert status == 201
         assert renewed["controller_key"] != grant["controller_key"]
         assert renewed["generation"] > grant["generation"]
-        assert radio.wire == [*before, True, False]
+        assert radio.wire == [*before, True, False, False]
         assert radio.raw_ptt == []
     finally:
         try:

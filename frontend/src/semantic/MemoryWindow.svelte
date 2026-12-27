@@ -287,13 +287,20 @@
   async function undoLocalEdit(): Promise<void> {
     const undo = localUndo;
     if (undo === null || undo.answer.revision === null || undo.answer.keptRevision === null) return;
-    localUndo = null;
     const answer = await sendLocal({
       group: 0, channel: undo.channel, expected: undo.answer.revision,
       action: 'restore', revision: undo.answer.keptRevision,
     });
-    writeNotice = changeMessage(answer)
-      ?? t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+    if (answer.outcome !== 'done') {
+      // The offer stays: the notice says why, and another try or a fresh
+      // edit can still take the channel back (like the delete undo below).
+      writeNotice = changeMessage(answer);
+      return;
+    }
+    localUndo = null;
+    writeNotice = t('core.memory.edit.undone', { slot: localSlot(undo.channel) });
+    // The Undo button unmounts with the offer — keep the keyboard with the window.
+    rootEl?.focus();
   }
 
   function localSlot(channel: number): string {
@@ -398,6 +405,8 @@
       return;
     }
     lastDeleted = null;
+    // The Undo button unmounts with the offer — keep the keyboard with the window.
+    rootEl?.focus();
   }
 
   /** Enter in the name field confirms; an invalid confirm is simply refused. */
@@ -655,6 +664,7 @@
     channel: number;
     snapshot: { frequencyHz: number; mode: string };
     confirm: StoreConfirm | null;
+    previousEntry?: MemoryEntryDto;
   };
   let storeDialog = $state<StoreDialogState | null>(null);
 
@@ -761,12 +771,15 @@
   function handleStoreGroup(value: string): void {
     if (storeDialog === null || storeSpan === null) return;
     const group = Number(value);
-    storeDialog = { ...storeDialog, group, channel: suggestedChannel(group, storeSpan), confirm: null };
+    storeDialog = {
+      ...storeDialog, group, channel: suggestedChannel(group, storeSpan),
+      confirm: null, previousEntry: undefined,
+    };
   }
 
   function handleStoreChannel(value: string): void {
     if (storeDialog === null) return;
-    storeDialog = { ...storeDialog, channel: Number(value) };
+    storeDialog = { ...storeDialog, channel: Number(value), previousEntry: undefined };
   }
 
   /** While the one-channel probe runs, the Store button must not send twice. */
@@ -851,11 +864,12 @@
     }
     if (!failed && probed !== null) {
       const status = slotStatus(probed);
+      const checked = { ...dialog, previousEntry: probed };
       if (status === 'empty') {
-        void sendStore(dialog);
+        void sendStore(checked);
         return;
       }
-      askOverwrite(dialog, probed, status === 'stored' ? 'stored' : 'unreadable');
+      askOverwrite(checked, probed, status === 'stored' ? 'stored' : 'unreadable');
       return;
     }
     const known = bookEntryFor(dialog.group, dialog.channel);
@@ -896,6 +910,7 @@
       channel: dialog.channel,
       frequencyHz: dialog.snapshot.frequencyHz,
       mode: dialog.snapshot.mode,
+      ...(dialog.previousEntry && { previousEntry: dialog.previousEntry }),
     }), slot, 'store', dialog);
   }
 
@@ -983,10 +998,10 @@
         retrySlot = result.outcome === 'stored' || result.outcome === 'sent' ? null : { group, channel };
       }
       if (result.confirmation) {
-        const confirmed = await result.confirmation;
-        if (confirmed && current()) {
-          applyWriteResult(confirmed, slot, action);
-          if (action === 'store') retrySlot = null;
+        const readback = await result.confirmation;
+        if (readback && current()) {
+          applyWriteResult(readback, slot, action);
+          if (action === 'store' && readback.outcome === 'stored') retrySlot = null;
         }
       }
     } finally {
@@ -1077,7 +1092,13 @@
         else showFailure(refusalText(result, slot, action));
         break;
       case 'timed-out':
-        showFailure(t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot }));
+        if (action === 'store' && entry?.frequencyHz != null && entry.mode) {
+          showFailure(t('core.memory.window.storeReadBackUnconfirmed', {
+            slot: landed, frequency: formatFrequencyText(entry.frequencyHz), mode: entry.mode,
+          }));
+        } else {
+          showFailure(t(action === 'store' ? 'core.memory.window.storeTimedOut' : 'core.memory.window.clearTimedOut', { slot }));
+        }
         break;
     }
   }
@@ -1492,7 +1513,7 @@
   {/if}
 
   <footer class="mw-footer">
-    {#if lastDeleted}
+    {#if place === 'local' && lastDeleted}
       <!-- MOR-6204: delete has no confirmation window — one click here takes
            it back. A newer delete replaces the offered undo. -->
       <span class="mw-undo" role="status" data-testid="mw-undo">
@@ -1502,7 +1523,7 @@
         </UiButton>
       </span>
     {/if}
-    {#if localUndo}
+    {#if place === 'local' && localUndo}
       <span class="mw-undo" role="status" data-testid="mw-edited">
         {t('core.memory.edit.done', { slot: localSlot(localUndo.channel) })}
         <UiButton testid="mw-undo-edit" onclick={() => void undoLocalEdit()}>

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from rigplane.core.radio_protocol import ManagedTxSupervisor, TransmitStateReadable
-from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_safety import (
     RadioTx,
@@ -39,8 +38,6 @@ from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
-
-_PTT_PATH = FieldPath.global_("tx_state", "ptt")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +85,8 @@ class ManagedTxCompositionPort(Protocol):
     async def release_command_path(
         self, identity: object, timeout: float, *, eligible: bool
     ) -> None: ...
+
+    async def retry_release_link_now(self) -> None: ...
 
     @property
     def command_path_identity(self) -> object | None: ...
@@ -173,7 +172,6 @@ class ManagedTxComposition:
         self._prepare_provider = prepare_provider
         self._retire_provider = retire_provider
         self._abort_fence = TxAbortFence()
-        self._local_tx_work_runner = LocalTxWorkRunner(self._abort_fence)
         self._tot_config_store = ManagedTxTotConfigStore(config_path)
         self._effect_lane = ManagedTxEffectLane(
             actuator, poison_generation=self._poison_tx_generation
@@ -184,6 +182,11 @@ class ManagedTxComposition:
             self._abort_fence,
             provider_generation=None,
             radio_tx=self,
+            release_readback_is_current=self._release_readback_is_current,
+            control_rf_state_since=self._control_rf_state_since,
+        )
+        self._local_tx_work_runner = LocalTxWorkRunner(
+            self._abort_fence, on_key_start=self._authority.note_local_tx_start
         )
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
@@ -206,6 +209,7 @@ class ManagedTxComposition:
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[ShutdownResult] | None = None
+        self._link_restore_task: asyncio.Task[None] | None = None
 
     @property
     def authority(self) -> ManagedTxAuthority:
@@ -270,24 +274,8 @@ class ManagedTxComposition:
             await self._ensure_current_locked()
 
     def radio_tx_since(self, since: float) -> bool:
-        """Whether the radio reported TX in an observation newer than ``since``.
-
-        MOR-3537: the observed-RF truth every TX seat already resolves; the
-        observation time is read from the same validated field, on the
-        ``time.monotonic`` clock the authority reads (see
-        ``RigctldHandler._ptt_observed_after`` for the clock-domain note).
-        Whoever keyed the radio, such a TX refuses every TX start; it never
-        gates force_off (MOR-3921: no origin classification).
-        """
-        store = self._state_store
-        if store is None:
-            return False
-        snapshot = store.snapshot()
-        if resolve_rf_state(snapshot) is not RfState.TX:
-            return False
-        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
-            return False
-        return True
+        """Whether the radio reported TX in an observation newer than ``since``."""
+        return self._rf_state_since(since, readback_only=True) is RfState.TX
 
     def tx_readback_supported(self) -> bool:
         """Whether the profile declares a TX-state readback (MOR-5433).
@@ -298,24 +286,23 @@ class ManagedTxComposition:
         return self._tx_readback_supported
 
     def radio_rx_since(self, since: float) -> bool:
-        """Whether the radio reported RX in an observation newer than ``since``.
+        """Whether the radio reported RX in an observation newer than ``since``."""
+        return self._rf_state_since(since, readback_only=True) is RfState.RX
 
-        MOR-5433: the accepted-but-silent verdict's readback leg — the
-        mirror of :meth:`radio_tx_since` over the same validated field and
-        the same clock domain, shared by every backend (Icom CI-V, Yaesu
-        CAT, rigctld all feed ``tx_state.ptt``). Strictly receive: an
-        unknown, stale or missing observation reads ``False``, so a radio
-        that reports no TX state never produces a verdict.
-        """
+    def _control_rf_state_since(self, since: float) -> RfState:
+        return self._rf_state_since(since, readback_only=False)
+
+    def _rf_state_since(self, since: float, *, readback_only: bool) -> RfState:
         store = self._state_store
         if store is None:
-            return False
-        snapshot = store.snapshot()
-        if resolve_rf_state(snapshot) is not RfState.RX:
-            return False
-        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
-            return False
-        return True
+            return RfState.UNKNOWN
+        return resolve_rf_state(
+            store.snapshot(), readback_only=readback_only, observed_after=since
+        )
+
+    def _release_readback_is_current(self, generation: int) -> bool:
+        event = self._events.get(generation)
+        return event is not None and self._candidate_is_current(event)
 
     def _provider_generation_changed(self, generation: int) -> None:
         self._observation_generation = int(generation)
@@ -353,6 +340,8 @@ class ManagedTxComposition:
         if self._live_transport_identity is not identity:
             return
         if self._active_provider is not None:
+            # A key still in flight is lost with the link, not superseded.
+            self._effect_lane.note_link_gone(self._active_provider.provider_generation)
             submission = await self._submit_automatic_release()
             await submission.wait_settlement()
         self._stale_transport_identities.append(identity)
@@ -756,6 +745,47 @@ class ManagedTxComposition:
                 self._shutdown_task = task
         return await asyncio.shield(task)
 
+    async def retry_release_link_now(self) -> None:
+        """Restart the shutdown link-restore loop so a fresh try starts at once.
+
+        Only while a shutdown is running, the actuator can reopen its release
+        link, our release is still owed and the link is down: the running
+        link-restore task is replaced with a new one. A try already in flight
+        is cancelled and joined before the new try opens the link. Otherwise
+        this does nothing. The normal path then writes and confirms PTT-off;
+        no write path, no second ownership judgement and no new retry live
+        here.
+
+        A link that is back before the drain deadline is released, unless the
+        backend's own open try is still stuck at that moment (a serial port
+        open has its own 5 s limit and is not interrupted); one that returns
+        later, inside the window, is best effort. The whole drain stays
+        within 4.0 s.
+        """
+        async with self._transition_lock:
+            if self._shutdown_task is None or self._shutdown_task.done():
+                return
+            actuator = self._actuator
+            if not isinstance(actuator, ReleaseLinkReopenable):
+                return
+            if not self.release_required or actuator.release_link_up:
+                return
+            old = self._link_restore_task
+            if old is None or old.done():
+                return
+            old.cancel()
+        await asyncio.gather(old, return_exceptions=True)
+        async with self._transition_lock:
+            if self._shutdown_task is None or self._shutdown_task.done():
+                return
+            if not self.release_required or actuator.release_link_up:
+                return
+            if self._link_restore_task is not old:
+                return
+            task = asyncio.create_task(self._restore_release_link())
+            task.add_done_callback(self._harvest)
+            self._link_restore_task = task
+
     async def _restore_release_link(self) -> None:
         """Bring a lost link back while the shutdown still owes a release.
 
@@ -808,12 +838,16 @@ class ManagedTxComposition:
                 self._abort_fence.unrecorded_tx = True
             link = asyncio.create_task(self._restore_release_link())
             link.add_done_callback(self._harvest)
+            self._link_restore_task = link
             try:
                 result = await self._authority.shutdown(
                     retire_provider=retire, termination=termination
                 )
             finally:
-                link.cancel()
+                current = self._link_restore_task
+                self._link_restore_task = None
+                if current is not None:
+                    current.cancel()
             terminal = self._active_provider
             self._active_provider = None
             self._live_transport_identity = None
