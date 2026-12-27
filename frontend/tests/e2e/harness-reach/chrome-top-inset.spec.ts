@@ -3,11 +3,11 @@ import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures
 
 test.use({ actionTimeout: 10_000 });
 
-// MOR-6616: one CI run lost an evaluate to a navigation nothing explained. On a
-// failure, print every navigation, console line and dev-server websocket frame.
+// MOR-6616: capture navigation intent and context loss even when Playwright
+// has no second committed navigation to report.
 const pageEvents: string[] = [];
 
-test.beforeEach(({ page }) => {
+test.beforeEach(async ({ page }) => {
   pageEvents.length = 0;
   const start = Date.now();
   const note = (line: string) => pageEvents.push(`+${Date.now() - start}ms ${line.slice(0, 300)}`);
@@ -15,10 +15,29 @@ test.beforeEach(({ page }) => {
     if (frame === page.mainFrame()) note(`navigated ${frame.url()}`);
   });
   page.on('console', (message) => note(`console ${message.type()}: ${message.text()}`));
-  page.on('websocket', (socket) => {
-    socket.on('framereceived', ({ payload }) => note(`ws ${String(payload)}`));
-    socket.on('close', () => note('ws closed'));
+  page.on('pageerror', (error) => note(`page error: ${error.stack ?? error.message}`));
+  page.on('crash', () => note('page crashed'));
+  page.on('requestfailed', (request) => note(`request failed ${request.url()}: ${request.failure()?.errorText}`));
+  page.on('response', (response) => {
+    if (response.status() >= 400 && response.request().resourceType() === 'script') {
+      note(`script response ${response.status()} ${response.url()}`);
+    }
   });
+  page.on('websocket', (socket) => {
+    socket.on('framereceived', ({ payload }) => note(`ws ${socket.url()} ${String(payload)}`));
+    socket.on('close', () => note(`ws closed ${socket.url()}`));
+  });
+  await page.addInitScript(() => {
+    window.addEventListener('vite:preloadError', (event) => {
+      console.debug('vite:preloadError', 'payload' in event ? String(event.payload) : '');
+    });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  cdp.on('Page.frameRequestedNavigation', ({ reason, url }) => note(`navigation requested (${reason}) ${url}`));
+  cdp.on('Page.frameStartedNavigating', ({ navigationType, url }) => note(`navigation started (${navigationType}) ${url}`));
+  cdp.on('Runtime.executionContextDestroyed', ({ executionContextId }) => note(`execution context ${executionContextId} destroyed`));
+  cdp.on('Runtime.executionContextsCleared', () => note('execution contexts cleared'));
+  await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable')]);
 });
 
 test.afterEach(({}, testInfo) => {
@@ -165,10 +184,13 @@ for (const inset of [0, 48]) {
       const { runtime } = await import(runtimePath);
       runtime.bootstrap = async () => { throw new Error('Geometry bootstrap failure'); };
       const { default: App } = await import(appPath);
-      mount(App, { target: document.body });
+      // The hosted lifecycle leaves the intentionally failed App mounted
+      // while Playwright measures the overlay.
+      mount(App, { target: document.body, props: { onRemoteTeardown: () => {} } });
     });
-    await expect(page.locator('.error-overlay')).toBeVisible();
-    await fits(page.locator('.error-overlay'), inset, 800);
+    const overlay = page.locator('.error-overlay').filter({ hasText: 'Geometry bootstrap failure' });
+    await expect(overlay).toBeVisible();
+    await fits(overlay, inset, 800);
   });
 
   test(`desktop settings and keyboard leader clear ${inset}px chrome`, async ({ page }) => {
