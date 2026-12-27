@@ -35,7 +35,7 @@ import { topologyFixtures, withRxAudio } from '../fixtures/topologies';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type {
-  AudioFocus, Availability, MonitorMode, RadioViewModel, RxAudioField, RxAudioViewModel,
+  AudioFocus, Availability, LiveAudioAvailability, MonitorMode, RadioViewModel, RxAudioField, RxAudioViewModel,
 } from '../radio-view-model';
 import type { RxAudioAuthorityPublication } from '../rx-audio-instruments';
 
@@ -319,6 +319,75 @@ describe('an ENGAGED live link that is down is stated in words', () => {
     expect(focusable()).toBe(before);
     expect(down.el('link')!.querySelectorAll('*').length).toBe(0);
     down.dispose();
+  });
+});
+
+/* ── (f′) the first press of LIVE is connecting, never lost (MOR-1822) ──── */
+
+describe('a LIVE request waiting for its first frame is connecting, never lost', () => {
+  const focusable = () =>
+    target.querySelectorAll('button, input, select, textarea, a[href], [tabindex]').length;
+  const connectingText = () => t('core.statusbar.audio.connecting');
+  /** The App states the request has delivered no frame: socket not open. */
+  const WAITING: LiveAudioAvailability = { structural: true, operational: false, connecting: true };
+  /** The same request once the socket opened — still no audio was live. */
+  const OPEN_NO_FRAME: LiveAudioAvailability = { structural: true, operational: true, connecting: true };
+
+  // THE MOR-1822 PIN. Kills: `linkLost` reading `operational === false`
+  // alone — the recorded symptom ("live audio link lost" on the very first
+  // press of LIVE, before anything was ever live).
+  it('renders the connecting text beside the monitor row while the socket is not even open', () => {
+    const r = render(withRx({ liveAudio: WAITING, monitorMode: 'live' }));
+    expect(r.text('link')).toBe(connectingText());
+    expect(r.root()!.textContent).not.toContain(LINK_LOST_TEXT);
+    r.dispose();
+  });
+
+  // Kills: treating an open socket as "live". The frame is what makes a
+  // stream live; the link alone is still a connection in progress.
+  it('keeps saying connecting while the link is up but no frame arrived yet', () => {
+    const r = render(withRx({ liveAudio: OPEN_NO_FRAME, monitorMode: 'live' }));
+    expect(r.el('monitor-live')!.dataset.liveLink).toBe('true');
+    expect(r.text('link')).toBe(connectingText());
+    expect(r.root()!.textContent).not.toContain(LINK_LOST_TEXT);
+    r.dispose();
+  });
+
+  // The other half of the rule: only a stream that WAS live reads as lost.
+  it('says lost, not connecting, once the stream was live and its link dropped', () => {
+    const r = render(withRx({ liveAudio: DEGRADED, monitorMode: 'live' }));
+    expect(r.text('link')).toBe(LINK_LOST_TEXT);
+    expect(r.root()!.textContent).not.toContain(connectingText());
+    r.dispose();
+  });
+
+  // The epistemic pin again: no LIVE request, nothing connecting — even when
+  // a stale `connecting` claim is carried along.
+  it.each(['local', 'mute'] as const)(
+    'makes no link claim while %s is selected, even with a connecting claim',
+    (mode) => {
+      const r = render(withRx({ liveAudio: WAITING, monitorMode: mode }));
+      expect(r.el('link')).toBeNull();
+      r.dispose();
+    },
+  );
+
+  it('adds no focusable element while connecting', () => {
+    const up = render(withRx({ liveAudio: ON, monitorMode: 'live' }));
+    const before = focusable();
+    up.dispose();
+    const waiting = render(withRx({ liveAudio: WAITING, monitorMode: 'live' }));
+    expect(focusable()).toBe(before);
+    expect(waiting.el('link')!.querySelectorAll('*').length).toBe(0);
+    waiting.dispose();
+  });
+
+  // The screen-reader status line is placed by RadioLayout, not by this
+  // surface, so the host's source is what pins that it reads the SAME link
+  // text (the way the MOD-row CSS rule is pinned above).
+  it('feeds the same link text to the screen-reader status line', () => {
+    const host = readFileSync('src/semantic/RxAudioInstrumentHost.svelte', 'utf8');
+    expect(host).toMatch(/\{linkText \|\| monitorStatusText\[rx\.monitorMode\]\}/);
   });
 });
 

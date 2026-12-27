@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { t } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+import { LINK_LOST_TEXT } from '../../../semantic/rx-audio-instruments';
 
 const h = vi.hoisted(() => ({ tx: null as ManagedAppTxController | null }));
 vi.mock('$lib/transport/http-client', async (importOriginal) => ({
@@ -28,7 +30,7 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   readyState = FakeWebSocket.CONNECTING;
   onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: (() => void) | null = null;
   send = vi.fn();
   constructor(readonly url: string) { FakeWebSocket.instances.push(this); }
@@ -284,5 +286,71 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     expect(rnn.title).toBe(
       `${about}\nThis radio sends compressed (Opus) audio. Noise reduction cannot be applied.`,
     );
+  });
+
+  /* MOR-1822 — the first press of LIVE, through the real stack: the manager's
+   * own fact (`rxAudioStreaming`) reaches the semantic link readout and the
+   * RNN key's hint through `runtime`. Until the first frame of THIS request
+   * arrives nothing was live, so both say the channel is connecting; after
+   * the frame a dropped link is a loss. On the old code the first "connecting"
+   * assertions fail: they read "live audio link lost" and "Turn on LIVE". */
+  it('says connecting, not lost and not "Turn on LIVE", until the first frame of a LIVE request (MOR-1822)', async () => {
+    const { setRadioState } = await import('$lib/stores/radio.svelte');
+    vi.stubGlobal('AudioContext', undefined);
+    cleanup = await runtime.bootstrap();
+    setCapabilities({
+      ...dualCaps, modes: ['USB', 'FM', 'CW'],
+      modeFamilies: { voice: ['USB', 'FM'], cw: ['CW'] },
+      capabilities: [...dualCaps.capabilities, 'rx_noise_suppression'],
+    });
+    const fixture = stateWireGoldens['IC-7610'].allObserved.data as unknown as ServerState;
+    const revision = fixture.revision + 1;
+    expect(setRadioState({
+      ...fixture, providerGeneration: 1, revision, stateRevision: revision,
+      observationSeq: revision, sub: { ...fixture.sub, mode: 'FM', dataMode: 0 },
+    })).toBe(true);
+    renderSemantic();
+
+    const about = t('listening.noise.hint');
+    const connecting = t('core.statusbar.audio.connecting');
+    const rnn = () => target.querySelector<HTMLButtonElement>(
+      '[data-testid="dsp-surface"] button[title^="Neural-network noise reduction"]',
+    )!;
+    const link = () => el('link');
+
+    // LIVE off: the RNN key asks for LIVE; no link is requested or claimed.
+    expect(rnn().title).toBe(`${about}\n${t('listening.noise.inactive')}`);
+    expect(link()).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    // First press: the request is new and its socket is not open yet.
+    audioManager.startRx();
+    svelte.flushSync();
+    const ws = FakeWebSocket.instances[0];
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+    expect(el('monitor-live').dataset.liveLink).toBe('false');
+    expect(link().textContent?.trim()).toBe(connecting);
+    expect(rnn().title).toBe(`${about}\n${connecting}`);
+
+    // The socket opens; no frame yet — still nothing that was live.
+    ws.open();
+    svelte.flushSync();
+    expect(el('monitor-live').dataset.liveLink).toBe('true');
+    expect(link().textContent?.trim()).toBe(connecting);
+    expect(rnn().title).toBe(`${about}\n${connecting}`);
+
+    // The first frame: the stream is live, the readout has nothing to say.
+    ws.onmessage?.({ data: new ArrayBuffer(8) });
+    svelte.flushSync();
+    expect(link()).toBeNull();
+    expect(rnn().title).not.toContain(connecting);
+    expect(rnn().title).not.toContain(t('listening.noise.inactive'));
+
+    // The link drops AFTER the stream was live: that is a loss, and no
+    // longer "connecting".
+    ws.onclose?.();
+    svelte.flushSync();
+    expect(link().textContent?.trim()).toBe(LINK_LOST_TEXT);
+    expect(rnn().title).not.toContain(connecting);
   });
 });

@@ -342,6 +342,45 @@ describe('rxAudio degrades honestly rather than to the shipped panel defaults', 
       .toEqual({ structural: true, operational: false });
   });
 
+  /* MOR-1822 — `streaming: false` is the App stating that the current LIVE
+   * request has delivered no frame yet. Then, and only then, the link is
+   * "connecting": nothing was live, so a down link is no loss. The key is
+   * absent in every other case, never `false`, so a caller that states
+   * nothing (and every pre-1822 snapshot) keeps its exact reading. */
+  describe('liveAudio.connecting (MOR-1822)', () => {
+    const waiting: RxAudioSnapshot = { ...SNAP, connected: false, streaming: false };
+    const liveAudioOf = (snapshot: RxAudioSnapshot) => model(audioState(), caps(), snapshot).rxAudio!.liveAudio;
+
+    it('is stated while LIVE waits for its first frame, link down or up alike', () => {
+      expect(liveAudioOf(waiting)).toEqual({ structural: true, operational: false, connecting: true });
+      expect(liveAudioOf({ ...SNAP, connected: true, streaming: false }))
+        .toEqual({ structural: true, operational: true, connecting: true });
+    });
+
+    it('is not stated once the stream was live: a dropped link is a loss, not a connection in progress', () => {
+      expect(liveAudioOf({ ...SNAP, connected: false, streaming: true }))
+        .toEqual({ structural: true, operational: false });
+    });
+
+    it('is not stated when the App says nothing about the first frame', () => {
+      expect(liveAudioOf({ ...SNAP, connected: false })).toEqual({ structural: true, operational: false });
+      expect(liveAudioOf(SNAP)).toEqual({ structural: true, operational: true });
+    });
+
+    it.each([
+      { name: 'local', snapshot: { ...SNAP, rxEnabled: false } },
+      { name: 'mute', snapshot: { ...SNAP, muted: true } },
+    ])('is never stated while $name is selected — no LIVE request, nothing connecting', ({ snapshot }) => {
+      expect(liveAudioOf({ ...snapshot, streaming: false })).toEqual({ structural: true, operational: true });
+    });
+
+    it('is never stated on a radio that streams no audio at all', () => {
+      const bare = caps({ audio: false, capabilities: ['tx', 'mod_input_routing'] });
+      expect(model(audioState(), bare, waiting).rxAudio!.liveAudio)
+        .toEqual({ structural: false, operational: false });
+    });
+  });
+
   it('follows the active receiver for the AF field status', () => {
     const local: RxAudioSnapshot = { ...SNAP, rxEnabled: false };
     const onSub = audioState({

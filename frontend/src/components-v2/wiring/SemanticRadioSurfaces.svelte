@@ -1026,6 +1026,7 @@
     rxEnabled: runtime.audio.rxEnabled,
     volume: runtime.audio.volume,
     connected: runtime.connectionAudio,
+    streaming: runtime.rxAudioStreaming,
     rxSilent: runtime.rxSilent,
     routing: runtime.audioRouting == null ? null : {
       focus: runtime.audioRouting.focus,

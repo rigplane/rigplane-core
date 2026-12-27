@@ -13,6 +13,7 @@ const txFailure = (code: TxCaptureFailureCode, category: string, reason: string)
 const rxStart = vi.fn();
 const rxStop = vi.fn();
 const rxFlush = vi.fn();
+const rxFed = vi.fn();
 const rxSetJitterBounds = vi.fn();
 const rxConstruct = vi.fn();
 const rxDiagnosticSnapshot = vi.fn((): ReturnType<RxPlayer['diagnosticSnapshot']> => ({
@@ -45,7 +46,7 @@ let txSend: ((data: ArrayBuffer) => void) | null = null;
 // The members AudioManager consumes, taken from the producer's own class so a
 // changed RxPlayer member fails type checking here (review round 1).
 type ConsumedRxPlayer = Pick<RxPlayer,
-  'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
+  'start' | 'stop' | 'flush' | 'feed' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
   | 'setFocus' | 'setSplitStereo' | 'setChannelGainDb'
   | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume'>;
 
@@ -55,6 +56,7 @@ vi.mock('../rx-player', () => ({
     start = rxStart;
     stop = rxStop;
     flush = rxFlush;
+    feed = rxFed;
     setJitterBounds = rxSetJitterBounds;
     stats = rxStats;
     diagnosticSnapshot = rxDiagnosticSnapshot;
@@ -904,6 +906,94 @@ describe('AudioManager websocket subscriptions', () => {
         preferred_rx_codec: 'pcm16',
       }),
     );
+  });
+});
+
+/* MOR-1822 — on the first press of LIVE nothing is live until the first RX
+ * frame of THAT request arrives: the socket may still be connecting, or open
+ * and waiting for audio. Until then the manager reports "not streaming" (the
+ * UI says the channel is connecting); the first frame turns the fact on, and
+ * only a new LIVE request turns it off again — never a socket drop, so a
+ * stream that was live reads as lost, not as still connecting. The fact is
+ * read from the real store: this file doubles the connection store, and the
+ * fact deliberately does not live there (see rx-silence.svelte.ts). */
+describe('AudioManager first RX frame of a LIVE request (MOR-1822)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173' });
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** The manager and the store it reports the first frame through — one
+   *  module instance each, imported after this test's module reset. */
+  async function rig() {
+    const store = await import('../../stores/rx-silence.svelte');
+    const { audioManager } = await import('../audio-manager');
+    return { audioManager, streaming: store.isRxAudioStreaming };
+  }
+  const frame = (): { data: ArrayBuffer } => ({ data: new ArrayBuffer(512) });
+
+  it('a new LIVE request is not streaming until its first frame — a delayed open is no frame', async () => {
+    const { audioManager, streaming } = await rig();
+
+    // First press: the request is new, nothing of it was live yet.
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+    expect(streaming()).toBe(false);
+
+    // The delayed open: the link is up and RX is subscribed, but no audio
+    // was live yet.
+    ws.open();
+    expect(rxStartMessages(ws)).toHaveLength(1);
+    expect(streaming()).toBe(false);
+    expect(rxFed).not.toHaveBeenCalled();
+
+    // The first frame of this request: the stream was live from here on.
+    ws.onmessage?.(frame());
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(true);
+  });
+
+  it('a stream that was live stays streaming through a drop and a reconnect; only a new request starts over', async () => {
+    const { audioManager, streaming } = await rig();
+
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.onmessage?.(frame());
+    expect(streaming()).toBe(true);
+
+    // The link drops under demand: a stream that WAS live is lost, not a
+    // request still connecting.
+    ws.serverClose();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = FakeWebSocket.instances[1];
+    expect(replacement).toBeDefined();
+    expect(streaming()).toBe(true);
+    // A frame of the superseded socket never reached the player and says nothing.
+    ws.onmessage?.(frame());
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(true);
+
+    replacement.open();
+    expect(streaming()).toBe(true);
+
+    // A new LIVE request (LIVE off, then LIVE again): nothing of it was live.
+    audioManager.stopRx();
+    audioManager.startRx();
+    expect(streaming()).toBe(false);
   });
 });
 

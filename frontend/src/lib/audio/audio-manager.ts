@@ -18,6 +18,7 @@ import {
   type RxNoiseSuppressionAck, type RxNoiseSuppressionSettings, type RxNoiseSuppressionState,
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
+import { setRxAudioStreaming } from '../stores/rx-silence.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
@@ -535,6 +536,8 @@ class AudioManager {
     this.nextRxStartAutomatic = options?.automatic === true;
     this.rxStartGeneration += 1;
     setRxEnabled(true);
+    // MOR-1822: a new LIVE request — nothing of it was live yet.
+    setRxAudioStreaming(false);
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
     setRxError(false);
@@ -956,6 +959,11 @@ class AudioManager {
       if (this.ws !== ws || (protocols.length > 0 && this.controller?.current(epoch) !== true)) return;
       if (this._rxEnabled && this.rxStartFailureCodes.size > 0) this._clearRxStartFailures(data);
       if (this.rxHeldForTx) return;
+      // MOR-1822: the first frame of this LIVE request — from here on the
+      // stream was live, so a later drop is a loss, not a connection still
+      // in progress. A held or superseded frame above never reached the
+      // player and does not count.
+      if (this._rxEnabled) setRxAudioStreaming(true);
       this.rxPlayer.feed(data);
     });
 

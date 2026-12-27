@@ -41,6 +41,11 @@
   let selected = $derived($rxNoiseSuppression.requested);
   let unavailable = $derived($rxNoiseSuppression.supported === false
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
+  // MOR-1822: LIVE is already on and its channel is still connecting (no frame
+  // of this request yet). The key's hint must not tell the operator to turn
+  // LIVE on then — it says the channel is connecting instead. Both reads are
+  // live store state, so the hint follows a LIVE press at once.
+  let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming);
   let problem = $derived.by(() => {
     const state = $rxNoiseSuppression;
     switch (state.error) {
@@ -63,6 +68,7 @@
     const about = t('listening.noise.hint');
     let state = '';
     if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
+    else if (connecting) state = t('core.statusbar.audio.connecting');
     else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
     else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
     // A key disabled by the stream itself cannot be pressed to show why.

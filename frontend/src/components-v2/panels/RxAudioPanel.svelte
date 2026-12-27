@@ -7,6 +7,7 @@
   import { finiteValue, valueText } from '../../primitives/reading-text';
   import { deriveRxAudioProps, getRxAudioHandlers } from '$lib/runtime/adapters/audio-adapter';
   import { getAfLevelControlFeedback } from '$lib/runtime/adapters/panel-adapters';
+  import { runtime } from '$lib/runtime/frontend-runtime';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
   import {
     createContinuousScalar,
@@ -24,8 +25,12 @@
   const monitorShortcut = getShortcutHint('toggle_monitor');
   const afShortcut = getShortcutHint('adjust_af_level');
   let isMuted = $derived(rxProps.monitorMode === 'mute');
+  // MOR-1822: LIVE is selected and the current request has delivered no frame
+  // yet — nothing was live, so the channel is connecting, never lost.
+  let connecting = $derived(rxProps.monitorMode === 'live' && !runtime.rxAudioStreaming);
   let showDisconnected = $derived(
-    rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected,
+    rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected
+    && !connecting,
   );
 
   // MOR-1409 A12 (coordinator adjudication, Core #2317, comment 5246487510):
@@ -110,7 +115,7 @@
         variant="hardware-illuminated"
       />
       <div class="output-indicator" class:audio-disconnected={showDisconnected}>
-        {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{statusText}{/if}
+        {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{connecting ? t('core.statusbar.audio.connecting') : statusText}{/if}
       </div>
       {#if rxProps.hasAudioRouting}
         <AudioRoutingControl />
