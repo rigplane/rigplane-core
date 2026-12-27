@@ -1193,26 +1193,37 @@ class ControlHandler:
                 return
         commands: asyncio.Queue[_PendingControlCommand | None] = asyncio.Queue()
         disconnect_task: asyncio.Task[ManagedTxOutcome] | None = None
+        worker_stopped = False
+
+        def end_lease() -> None:
+            # MOR-6850: the lease ends where the transport reports its
+            # close, before the worker drains what was already read and
+            # before the reader reaches its end. A primary's end releases
+            # the TX its session holds; it must not wait behind a queued
+            # read, a stalled reply or the frames still to be read.
+            nonlocal disconnect_task
+            if self._closing:
+                return
+            self._closing = True
+            try:
+                disconnect_task = self._start_managed_ptt_disconnect()
+            except Exception:
+                logger.warning(
+                    "control: managed PTT owner disconnect failed",
+                    exc_info=True,
+                )
+            controller = getattr(self._radio, "_controller_authority", None)
+            if isinstance(controller, ControllerAuthority):
+                controller.disconnect_control(self._session_id)
 
         def close_ingress() -> None:
-            nonlocal disconnect_task
-            if not self._closing:
-                self._closing = True
+            nonlocal worker_stopped
+            # Only the reader's end stops the worker: the PTT OFF and stop
+            # commands a transport buffered are read after its close.
+            if not worker_stopped:
+                worker_stopped = True
                 commands.put_nowait(None)
-                try:
-                    disconnect_task = self._start_managed_ptt_disconnect()
-                except Exception:
-                    logger.warning(
-                        "control: managed PTT owner disconnect failed",
-                        exc_info=True,
-                    )
-                # MOR-6850: the lease ends with the transport, before the
-                # worker drains what was already read. A primary's end
-                # releases the TX its session holds; it must not wait
-                # behind a queued read.
-                controller = getattr(self._radio, "_controller_authority", None)
-                if isinstance(controller, ControllerAuthority):
-                    controller.disconnect_control(self._session_id)
+            end_lease()
 
         def ingress_reply_failed() -> None:
             close_ingress()
@@ -1223,6 +1234,12 @@ class ControlHandler:
             if callable(abort):
                 abort()
 
+        # Both production transports report their close the moment it
+        # happens, ahead of the reader; a socket double may only
+        # implement recv and send_text.
+        on_close = getattr(self._ws, "on_close", None)
+        if callable(on_close):
+            on_close(end_lease)
         receive_task = asyncio.create_task(
             self._receive_commands(commands, close_ingress, ingress_reply_failed)
         )
@@ -1251,7 +1268,7 @@ class ControlHandler:
             raise
         finally:
             # Release before waiting for any in-flight command or reply;
-            # the lease itself ended in close_ingress().
+            # the lease itself ended with the transport, in end_lease().
             close_ingress()
             pending_flushes = self._cancel_pending_command_flushes()
             stopping = (receive_task, event_task, *self._recall_response_tasks)

@@ -285,7 +285,10 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
             assert writer.drain_parked.is_set()
 
             await clock.elapse(2.99)
-            assert radio._ptt is (not ack_stalled)
+            # MOR-6850: the CLOSE frame itself ended the lease and released
+            # the TX, ahead of its stalled reply. A stalled PONG reply still
+            # holds the reader, and with it the unkey queued behind it.
+            assert radio._ptt is (blocked_write == "pong")
             assert not writer.outbound.aborted
             assert not tasks[-1].done()
             await clock.elapse(0.12)

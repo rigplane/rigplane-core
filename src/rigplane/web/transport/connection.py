@@ -14,6 +14,7 @@ no behaviour here.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 
@@ -30,6 +31,16 @@ class Connection(Protocol):
         """Receive the next complete message as ``(opcode, payload)``.
 
         Raises ``EOFError`` on clean close.
+        """
+        ...
+
+    def on_close(self, notice: Callable[[], None]) -> None:
+        """Run ``notice`` once, synchronously, when the transport closes.
+
+        The notice runs where the transport marks itself closed, ahead of
+        the ``recv()`` that ends with ``EOFError``: before a WebSocket has
+        answered its CLOSE frame, and before a data channel's buffered
+        frames are read. What must end with the transport ends there.
         """
         ...
 

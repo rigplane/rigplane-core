@@ -14,6 +14,8 @@ Provides:
 - Frame parsing (masked or unmasked)
 - WebSocketConnection class for full-duplex messaging (server role by
   default, client role with ``mask_outgoing=True``)
+- CloseNotifier, the base that reports a transport's closure the moment
+  it happens, shared with the WebRTC data channel adapter
 - Optional per-message deflate compression
 """
 
@@ -42,6 +44,7 @@ __all__ = [
     "WS_OP_PONG",
     "WS_KEEPALIVE_INTERVAL",
     "AllowHeaders",
+    "CloseNotifier",
     "UpgradeAccept",
     "UpgradeDecline",
     "WebSocketError",
@@ -232,7 +235,43 @@ async def _read_one_frame(
     return opcode, payload, fin, rsv1
 
 
-class WebSocketConnection:
+class CloseNotifier:
+    """Synchronous notices for the moment a transport reports its closure.
+
+    ``recv()`` raises ``EOFError`` only once its reader reaches the end,
+    which is later than the close itself: a WebSocket answers the CLOSE
+    frame first, and a data channel's close sentinel waits behind the
+    frames it queued. A handler whose lease must end with the transport
+    subscribes with :meth:`on_close`; its notice runs in the step that
+    marks the transport closed, before anything else can run on it
+    (MOR-6850). Shared by :class:`WebSocketConnection` and the WebRTC
+    data channel adapter.
+    """
+
+    def __init__(self) -> None:
+        self._closed = False
+        self._close_notices: list[Callable[[], None]] = []
+
+    def on_close(self, notice: Callable[[], None]) -> None:
+        """Run ``notice`` once, synchronously, when the transport closes."""
+        self._close_notices.append(notice)
+
+    def _mark_closed(self) -> None:
+        """Close the transport: every notice runs now, and runs once."""
+        if self._closed:
+            return
+        self._closed = True
+        notices, self._close_notices = self._close_notices, []
+        for notice in notices:
+            try:
+                notice()
+            except Exception:
+                logger.error(
+                    "%s: close notice failed", type(self).__name__, exc_info=True
+                )
+
+
+class WebSocketConnection(CloseNotifier):
     """An established WebSocket connection (post-handshake).
 
     Supports optional permessage-deflate compression (RFC 7692).
@@ -257,9 +296,9 @@ class WebSocketConnection:
         clock: Callable[[], float] = time.monotonic,
         mask_outgoing: bool = False,
     ) -> None:
+        super().__init__()
         self._reader = reader
         self._writer = writer
-        self._closed = False
         self._deflate = deflate
         self._compressor = (
             zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
@@ -343,7 +382,9 @@ class WebSocketConnection:
                 continue
 
             if opcode == WS_OP_CLOSE:
-                self._closed = True
+                # Reported before the reply is awaited: a stalled writer
+                # holds that await for its whole write deadline.
+                self._mark_closed()
                 if not self._writer.is_closing():
                     try:
                         await self._send_raw(
@@ -444,6 +485,8 @@ class WebSocketConnection:
         correctly detected (e.g. by ``keepalive_loop``'s pong timeout).
         """
         if not self._closed:
+            # Closed from this decision on; the frame is a courtesy.
+            self._mark_closed()
             payload = struct.pack("!H", code) + reason.encode("utf-8")
             try:
                 await self._send_raw(
@@ -451,7 +494,6 @@ class WebSocketConnection:
                 )
             except OSError:
                 pass
-            self._closed = True
         try:
             self._writer.close()
         except Exception:
@@ -469,7 +511,7 @@ class WebSocketConnection:
         the watchdog teardown always reaches the real transport. Safe
         to call more than once.
         """
-        self._closed = True
+        self._mark_closed()
         try:
             self._writer.transport.abort()
         except Exception:

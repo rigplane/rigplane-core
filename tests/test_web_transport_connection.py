@@ -15,6 +15,7 @@ signatures match the protocol exactly.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
@@ -38,6 +39,7 @@ class FakeConnection:
         self.close_calls: list[tuple[int, str]] = []
         self.abort_calls = 0
         self._alive = True
+        self._close_notices: list[Callable[[], None]] = []
 
     async def recv(self) -> tuple[int, bytes]:
         if self._incoming:
@@ -50,12 +52,22 @@ class FakeConnection:
     async def send_binary(self, data: bytes) -> None:
         self.sent_binary.append(data)
 
+    def on_close(self, notice: Callable[[], None]) -> None:
+        self._close_notices.append(notice)
+
+    def _report_closed(self) -> None:
+        notices, self._close_notices = self._close_notices, []
+        for notice in notices:
+            notice()
+
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.close_calls.append((code, reason))
+        self._report_closed()
         self._alive = False
 
     def abort(self) -> None:
         self.abort_calls += 1
+        self._report_closed()
         self._alive = False
 
     def is_alive(self) -> bool:

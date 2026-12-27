@@ -262,7 +262,7 @@ async def heartbeat_channel(
             recv=conn.recv,
             send_text=send_text,
             is_alive=conn.is_alive,
-            on_close=getattr(conn, "on_close", None),
+            on_close=conn.on_close,
         )
 
     def close_transport() -> None:
