@@ -16,6 +16,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from .._connection_state import RadioConnectionState
@@ -443,6 +444,14 @@ class _IcomSerialRadioBase(CoreRadio):
         # in which a task actively owns the open link for the identity
         # phase (the other is a live re-read task).
         self._serial_identity_gate_running = False
+        # MOR-6836: True from the first line of ``disconnect()`` until the
+        # teardown has closed the port. No recovery is admitted while it
+        # holds: one started during the teardown's audio cleanup captured
+        # the already-advanced owner-stop epoch, reopened the port after
+        # the teardown returned and latched CONNECTED on it.  Cleared when
+        # the teardown task ends, whoever awaits it.
+        self._serial_owner_stopping = False
+        self._serial_teardown_task: asyncio.Task[None] | None = None
         # MOR-3078: True while the identity hold in progress was entered
         # by soft_reconnect (managed TX parked, reconnect tail owed). The
         # background re-read consumes it when a late answer completes the
@@ -806,6 +815,44 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
+        """Close the link; no recovery is admitted until the port is closed.
+
+        MOR-6836, one invariant for the owner's stop.  From this first line
+        until the teardown has closed the port :meth:`soft_reconnect`
+        refuses every caller with a plain connection error — a run that
+        slipped in during the teardown's audio cleanup captured the
+        already-advanced owner-stop epoch, reopened the port after the
+        teardown returned and latched CONNECTED on it — and a cancellation
+        of this call never skips the physical close: the teardown runs to
+        the closed port first, then the cancel goes on.  ``connect()``
+        works normally afterwards.
+        """
+        self._serial_owner_stopping = True
+        teardown = asyncio.ensure_future(self._teardown_serial_link())
+        self._serial_teardown_task = teardown
+        teardown.add_done_callback(self._serial_link_torn_down)
+        try:
+            await asyncio.shield(teardown)
+        except asyncio.CancelledError:
+            # Not a reason to leave the port open: the teardown ends first.
+            with suppress(asyncio.CancelledError, Exception):
+                await teardown
+            raise
+
+    def _serial_link_torn_down(self, teardown: asyncio.Task[None]) -> None:
+        """The teardown ended with the port closed: recovery and ``connect()``
+        are admitted again, whatever became of the caller of ``disconnect()``.
+        An overlapping teardown still running keeps the refusal.
+        """
+        if not teardown.cancelled():
+            # Read its outcome here too: a caller cancelled twice stops
+            # awaiting it, and a failure must not surface as an unread one.
+            teardown.exception()
+        if self._serial_teardown_task is teardown:
+            self._serial_teardown_task = None
+            self._serial_owner_stopping = False
+
+    async def _teardown_serial_link(self) -> None:
         async with release_managed_tx_before_retirement(
             self, self._civ_transport, eligible=self._serial_io_available()
         ):
@@ -835,7 +882,9 @@ class _IcomSerialRadioBase(CoreRadio):
             # until it has unwound, before the port is torn down: a run still
             # waiting for the port to open would install its writer after
             # this teardown, and its retired-attempt epoch check throws that
-            # writer away without closing it.
+            # writer away without closing it.  Nothing new can enter
+            # meanwhile: ``disconnect()`` refuses every recovery until the
+            # port is closed.
             await self._session_lifecycle.stop_recovery()
             await self._stop_serial_audio_driver()
             if self._conn_state != RadioConnectionState.CONNECTED:
@@ -896,13 +945,24 @@ class _IcomSerialRadioBase(CoreRadio):
         that finds a recovery in flight joins it and gets its outcome; the
         port is opened once per recovery.  Before, each caller reopened on
         its own and retired the other's link: a vanished-and-returned USB
-        port was opened six times in half a second.  A link that needs no
-        recovery answers at once rather than wait for a run it has no
-        business with.  One call is still one attempt that raises the
-        attempt's own error: the watchdog owns the retry cadence and never
-        gives up.
+        port was opened six times in half a second.  A caller that finds a
+        recovery in flight joins it and gets its outcome, that recovery's
+        identity gate included; a link that needs no recovery at all
+        answers at once rather than wait for a run it has no business with
+        (``connect()``'s own gate, a re-read task).  One call is still one
+        attempt that raises the attempt's own error: the watchdog owns the
+        retry cadence and never gives up.  While the owner stops the link
+        (``disconnect``) no recovery is admitted.
         """
-        if self._serial_link_needs_no_recovery():
+        if self._serial_owner_stopping:
+            raise ConnectionError(
+                f"No serial recovery on {self._serial_device}: "
+                "the link is being disconnected"
+            )
+        if (
+            not self._session_lifecycle.recovery_in_flight()
+            and self._serial_link_needs_no_recovery()
+        ):
             return
         await self._session_lifecycle.soft_reconnect_once()
 

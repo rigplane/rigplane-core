@@ -6,18 +6,24 @@ serial watchdog and a command waiter's fast reconnect — each ran the serial
 
 The port reopen + identity gate is now the recovery mechanism
 ``CoreRadioSessionLifecycle`` runs under its one recovery slot: a caller that
-finds a recovery in flight joins it and gets its outcome; a joiner's
-cancellation never reaches the run, and ``disconnect()`` ends the run and
-waits for it before the port is torn down.  The policy ladder
+finds a recovery in flight joins it and gets its outcome — while it opens the
+port and while its identity gate checks alike; a joiner's cancellation never
+reaches the run.  The owner's stop is one invariant in the serial base: from
+the first line of ``disconnect()`` until the port is closed no recovery is
+admitted (a plain connection error), the in-flight run is ended and drained
+before the port is torn down, its live callers get that error rather than a
+``CancelledError`` they would read as their own shutdown, and a cancellation
+of ``disconnect()`` never skips the physical close.  The policy ladder
 (``soft_reconnect``) keeps its behaviour: a cancelled coalesced caller still
 cancels the shared run.  These tests drive the real serial radio and the real
 lifecycle on the existing fake link, on the virtual clock only.
 
 Most tests here fail on the old code: each caller reopened the port on its
 own (the open count), a disconnect left a shared run opening the port after
-it, a cancelled caller stopped the joined watchdog for good, and the
-identity-hold warning said nothing about why the link went silent.  The
-ladder test pins behaviour older than this change.
+it or admitted a fresh one mid-teardown, a cancelled caller stopped the
+joined watchdog for good, a caller at a checking gate returned instead of
+joining, and the identity-hold warning said nothing about why the link went
+silent.  The ladder test pins behaviour older than this change.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ from rigplane.backends._icom_serial_base import (
 )
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.core.exceptions import ConnectionError
+from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.session_lifecycle import LifecycleState
 from rigplane.testing.timing import VirtualClock
@@ -77,18 +84,34 @@ class _IdentityGate:
 
     Installed after the initial connect, so ``reads`` counts the identity
     gates of recoveries only — the one ``19 00`` read per port reopen.
+    ``error`` makes the released read fail instead of answering.
+    ``slow_unwind`` makes a cancelled read take a while to unwind (it sets
+    ``unwinding`` and waits for ``unwind_release``) before the cancellation
+    goes on.
     """
 
     def __init__(self, radio: _IcomSerialRadioBase) -> None:
         self.reads = 0
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        self.error: Exception | None = None
+        self.slow_unwind = False
+        self.unwinding = asyncio.Event()
+        self.unwind_release = asyncio.Event()
         radio._read_serial_identity_payload = self._read  # type: ignore[method-assign]
 
     async def _read(self) -> bytes | None:
         self.reads += 1
         self.entered.set()
-        await self.release.wait()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            if self.slow_unwind:
+                self.unwinding.set()
+                await self.unwind_release.wait()
+            raise
+        if self.error is not None:
+            raise self.error
         return b"\x94"
 
 
@@ -297,14 +320,16 @@ async def test_cancelled_ladder_caller_ends_the_shared_run_as_before(
         await lc.disconnect()
 
 
-async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
+async def test_stop_recovery_hands_live_callers_an_error(
     virtual_clock: VirtualClock,
 ) -> None:
-    """An external stop still cancels the run; its callers keep the cancel.
+    """An external stop ends the run; a live caller gets an error, not a cancel.
 
     Nobody's cancellation reaches this run but its driver's, so the owner's
-    teardown ends it through ``stop_recovery()`` — and no caller was
-    cancelled, so none may get an error instead of the teardown cancel.
+    teardown ends it through ``stop_recovery()``.  The driver and a joiner
+    that were not cancelled get a recoverable ``ConnectionError`` — a
+    ``CancelledError`` would read as their own shutdown — and only a caller
+    that was itself cancelled keeps ``CancelledError``.
     """
     lc, mech, _events = make_lifecycle()
     mech.queue_ok()
@@ -317,19 +342,35 @@ async def test_stop_recovery_ends_a_run_only_joiners_wait_on(
     mech.soft_reconnect_once = parked_once  # type: ignore[method-assign]
     first = asyncio.ensure_future(lc.soft_reconnect_once())
     second = asyncio.ensure_future(lc.soft_reconnect_once())
+    third = asyncio.ensure_future(lc.soft_reconnect_once())
     try:
         await _until(
-            virtual_clock, lambda: len(lc._recovery_waiters) == 2, "both callers"
+            virtual_clock, lambda: len(lc._recovery_waiters) == 3, "all callers"
         )
+        recovery = lc._recover_task
+        assert recovery is not None
+
+        # A caller cancelled by its own side keeps its own cancel.
+        third.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await third
+        assert not recovery.done()
+
         await lc.stop_recovery()
+        assert recovery.cancelled()
         for caller in (first, second):
-            with pytest.raises(asyncio.CancelledError):
+            assert not caller.cancelled()
+            with pytest.raises(ConnectionError) as caught:
                 await caller
+            assert str(caught.value) == "session recovery was cancelled"
         assert lc._recover_task is None
         assert lc._recovery_waiters == {}
+        # Nothing of the policy ladder ran: no release, no state event.
+        assert lc.state is LifecycleState.CONNECTED
+        assert mech.release_calls == 0
     finally:
         release.set()
-        await asyncio.gather(first, second, return_exceptions=True)
+        await asyncio.gather(first, second, third, return_exceptions=True)
         await lc.disconnect()
 
 
@@ -402,6 +443,67 @@ async def test_two_soft_reconnects_open_the_port_once_and_gate_once(
         assert link.opens == 2
         assert gate.reads == 1
         assert radio.serial_reconnects_total == 1
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("gate_fails", [False, True])
+async def test_caller_at_the_identity_gate_joins_the_recovery(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    gate_fails: bool,
+) -> None:
+    """A caller that arrives while the recovery's gate is CHECKING joins it.
+
+    The gate's ``checking`` used to send the new caller through the no-op
+    branch (MOR-3064: the identity phase owns the open link), so it
+    returned as if the link were fine while the recovery was still asking
+    ``19 00``.  It now waits for that recovery and gets its result — the
+    recovered link, or the attempt's own error.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    gate = _IdentityGate(radio)
+    gate.error = OSError("write failed: device unplugged") if gate_fails else None
+    _vanish(link)
+
+    first = asyncio.create_task(radio.soft_reconnect())
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        identity = radio.connection_identity
+        assert identity is not None
+        assert identity.status is RadioIdentityStatus.CHECKING
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None
+
+        second = asyncio.create_task(radio.soft_reconnect())
+        await _settled(virtual_clock)
+        assert not second.done(), "the caller at the checking gate returned"
+        assert radio._session_lifecycle._recovery_waiters.get(second) is recovery
+
+        gate.release.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        assert link.opens == 2
+        assert gate.reads == 1
+        if gate_fails:
+            assert all(isinstance(outcome, ConnectionError) for outcome in outcomes)
+            assert outcomes[1] is outcomes[0]
+            assert isinstance(outcomes[0].__cause__, OSError)
+            assert radio.conn_state is RadioConnectionState.RECONNECTING
+        else:
+            assert outcomes == [None, None]
+            assert radio.connected
         assert radio._session_lifecycle._recover_task is None
         assert radio._session_lifecycle._recovery_waiters == {}
     finally:
@@ -523,9 +625,10 @@ async def test_disconnect_during_the_shared_recovery_is_not_undone(
     """The owner disconnects while two callers wait on one recovery.
 
     The disconnect ends the run on purpose and waits for it before the
-    teardown: both callers get the teardown ``CancelledError``, the port the
-    run had opened is closed, the late identity answer lands on nothing, and
-    nothing latches CONNECTED again.
+    teardown: both callers — cancelled by nobody — get a connection error
+    for it, never a ``CancelledError`` they would read as their own
+    shutdown; the port the run had opened is closed, the late identity
+    answer lands on nothing, and nothing latches CONNECTED again.
     """
     _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _HoldingSerialLink()
@@ -550,7 +653,10 @@ async def test_disconnect_during_the_shared_recovery_is_not_undone(
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         # The run ended inside disconnect(): neither caller is left waiting.
         assert owner_call.done() and joiner.done()
-        assert owner_call.cancelled() and joiner.cancelled()
+        for caller in (owner_call, joiner):
+            assert not caller.cancelled()
+            with pytest.raises(ConnectionError):
+                caller.result()
         assert not link.connected
 
         gate.release.set()  # nothing is left to answer
@@ -615,7 +721,9 @@ async def test_disconnect_ends_a_recovery_waiting_for_the_port_open(
         # disconnect() waited for it before tearing the link down.
         assert watchdog.done()
         assert recovery.cancelled(), "the shared run outlived disconnect()"
-        assert kick.cancelled()
+        assert not kick.cancelled()
+        with pytest.raises(ConnectionError):
+            kick.result()
         assert radio._session_lifecycle._recover_task is None
         assert radio._session_lifecycle._recovery_waiters == {}
         assert not link.connected
@@ -632,6 +740,155 @@ async def test_disconnect_ends_a_recovery_waiting_for_the_port_open(
     finally:
         link.open_release.set()
         await asyncio.gather(kick, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_no_recovery_is_admitted_until_the_port_is_closed(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recovery asked for during the owner's teardown is refused.
+
+    The teardown spends time in its audio cleanup with the old control
+    shim still live, so a CI-V command's kick can arrive there.  That
+    recovery captured the already-advanced owner-stop epoch, reopened the
+    port after ``disconnect()`` returned and latched CONNECTED on it.  From
+    the first line of ``disconnect()`` to the closed port it now gets a
+    plain connection error and starts nothing; ``connect()`` afterwards
+    works normally.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()  # only the late kick acts
+    _vanish(link)  # a reopen here would park with its open pending
+    in_cleanup = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    real_cleanup = radio._stop_serial_audio_driver
+
+    async def _held_audio_cleanup() -> None:
+        in_cleanup.set()
+        await cleanup_release.wait()
+        await real_cleanup()
+
+    radio._stop_serial_audio_driver = _held_audio_cleanup  # type: ignore[method-assign]
+
+    disconnect_task = asyncio.create_task(radio.disconnect())
+    try:
+        await _until(
+            virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup"
+        )
+        assert radio._civ_transport is not None  # the old shim is still live
+
+        late = radio._civ_runtime._get_or_start_fast_reconnect_task()
+        await _settled(virtual_clock)
+        assert late.done(), "a recovery started during the teardown"
+        with pytest.raises(ConnectionError) as caught:
+            late.result()
+        assert "being disconnected" in str(caught.value)
+        assert not radio._session_lifecycle.recovery_in_flight()
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+        assert link.opens == 1  # the initial connect only
+
+        cleanup_release.set()
+        await virtual_clock.elapse_until(
+            disconnect_task.done, limit=5.0, description="the disconnect to finish"
+        )
+        await disconnect_task
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not link.connected
+        # The held open never happened, and "the port coming back" opens nothing.
+        link.open_release.set()
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 5)
+        assert link.opens == 1
+        assert not link.connected
+
+        # The stop is over: connect() works normally.
+        link.hold_opens = False
+        await _connect_driven(radio, virtual_clock)
+        assert radio.connected
+        assert link.opens == 2
+    finally:
+        cleanup_release.set()
+        link.open_release.set()
+        link.hold_opens = False
+        await asyncio.gather(disconnect_task, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_cancelled_disconnect_still_closes_the_port(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling ``disconnect()`` while it drains a recovery skips no close.
+
+    The teardown waits for the shared run to unwind; a cancel arriving in
+    that wait used to propagate at once, and the port the run had opened
+    stayed open.  The teardown now runs to the closed port first and the
+    cancel goes on afterwards; the run's live caller gets a connection
+    error, and ``connect()`` works normally afterwards.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    gate = _IdentityGate(radio)
+    gate.slow_unwind = True
+    _vanish(link)
+
+    first = asyncio.create_task(radio.soft_reconnect())
+    disconnect_task: asyncio.Task[None] | None = None
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "the port open")
+        link.open_release.set()
+        await _until(virtual_clock, gate.entered.is_set, "the identity gate")
+        assert link.connected
+
+        disconnect_task = asyncio.create_task(radio.disconnect())
+        await _until(virtual_clock, gate.unwinding.is_set, "the stopped gate to unwind")
+        recovery = radio._session_lifecycle._recover_task
+        assert recovery is not None and recovery.cancelling()
+
+        disconnect_task.cancel()
+        await _settled(virtual_clock)
+        assert not disconnect_task.done(), "the teardown was abandoned"
+
+        gate.unwind_release.set()
+        await virtual_clock.elapse_until(
+            disconnect_task.done,
+            limit=5.0,
+            description="the cancelled disconnect to finish its teardown",
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await disconnect_task
+        assert not link.connected, "a cancelled disconnect() left the port open"
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert radio._civ_transport is None
+        assert not radio.connected
+        assert radio._session_lifecycle._recover_task is None
+        assert radio._session_lifecycle._recovery_waiters == {}
+        with pytest.raises(ConnectionError):
+            await first
+        assert not first.cancelled()
+
+        link.hold_opens = False
+        gate.release.set()
+        await _connect_driven(radio, virtual_clock)
+        assert radio.connected
+        assert link.opens == 3
+    finally:
+        link.open_release.set()
+        gate.release.set()
+        gate.unwind_release.set()
+        link.hold_opens = False
+        await asyncio.gather(first, return_exceptions=True)
+        if disconnect_task is not None:
+            await asyncio.gather(disconnect_task, return_exceptions=True)
         await _disconnect_driven(radio, virtual_clock)
 
 

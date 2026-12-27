@@ -266,6 +266,50 @@ async def _disconnect_driven(radio: _IcomSerialRadioBase, clock: VirtualClock) -
     await disconnect_task
 
 
+async def _disconnect_held_before_the_recovery_ends(
+    radio: _IcomSerialRadioBase, clock: VirtualClock
+) -> tuple[asyncio.Task[None], asyncio.Event]:
+    """``disconnect()`` started and held just before it ends a shared recovery.
+
+    MOR-6836: the teardown retires the link in its synchronous part (the
+    CI-V and owner-stop epochs move) and ends an in-flight recovery only
+    after its own watchdog stop.  Once it reaches that point the returned
+    task waits for the returned event; whatever the identity gate still
+    owed comes back in between and lands on the retired attempt — the
+    behaviour the owner-disconnect-during-gate cases pin.
+    """
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    real_stop = radio._stop_civ_data_watchdog
+
+    async def _held_watchdog_stop() -> None:
+        await real_stop()
+        reached.set()
+        await release.wait()
+
+    radio._stop_civ_data_watchdog = _held_watchdog_stop  # type: ignore[assignment]
+    task = asyncio.create_task(radio.disconnect())
+    await _elapse_until(
+        clock,
+        reached.is_set,
+        total=5.0,
+        step=0.01,
+        description="the teardown to reach its recovery stop",
+    )
+    return task, release
+
+
+async def _let_the_disconnect_finish(
+    clock: VirtualClock, task: asyncio.Task[None], release: asyncio.Event
+) -> None:
+    """Release a teardown held by the helper above and drive it to its end."""
+    release.set()
+    await _drive_task(
+        clock, task, total=5.0, step=0.01, description="the teardown to finish"
+    )
+    await task
+
+
 async def _silence_clock_reset_gap(
     radio: Icom7610SerialRadio, clock: VirtualClock
 ) -> None:
@@ -4427,6 +4471,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
     radio._read_serial_identity_payload = _gated_silence  # type: ignore[assignment]
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
+    release = asyncio.Event()
     try:
         await _elapse_until(
             virtual_clock,
@@ -4435,14 +4480,21 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
             step=0.01,
             description="the gate read to be entered",
         )
-        await _disconnect_driven(radio, virtual_clock)
-        # MOR-6836: the owner's stop ends the shared recovery inside
-        # ``disconnect()`` and waits for it — the abandoned gate is
-        # cancelled, never answered, so the late silence has nothing to
-        # land on at all.
-        assert soft_reconnect_task.done()
-        with pytest.raises(asyncio.CancelledError):
-            await soft_reconnect_task
+        # MOR-6836: the owner's stop retires the attempt first and ends the
+        # shared recovery a moment later; the late answer lands in between.
+        disconnect_task, release = await _disconnect_held_before_the_recovery_ends(
+            radio, virtual_clock
+        )
+        gate.set()
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await soft_reconnect_task
+        await _let_the_disconnect_finish(virtual_clock, disconnect_task, release)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4451,6 +4503,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
         assert radio._serial_identity_answer_epoch is None
     finally:
         gate.set()
+        release.set()
         if not soft_reconnect_task.done():
             soft_reconnect_task.cancel()
             try:
@@ -4482,6 +4535,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
     radio._read_serial_identity_payload = _gated_payload  # type: ignore[assignment]
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
+    release = asyncio.Event()
     try:
         await _elapse_until(
             virtual_clock,
@@ -4490,12 +4544,21 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
             step=0.01,
             description="the gate read to be entered",
         )
-        await _disconnect_driven(radio, virtual_clock)
-        # MOR-6836: as above — the run is cancelled inside ``disconnect()``,
-        # so the late valid payload is never read at all.
-        assert soft_reconnect_task.done()
-        with pytest.raises(asyncio.CancelledError):
-            await soft_reconnect_task
+        # MOR-6836: the owner's stop retires the attempt first and ends the
+        # shared recovery a moment later; the late answer lands in between.
+        disconnect_task, release = await _disconnect_held_before_the_recovery_ends(
+            radio, virtual_clock
+        )
+        gate.set()
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await soft_reconnect_task
+        await _let_the_disconnect_finish(virtual_clock, disconnect_task, release)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4504,6 +4567,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
         assert radio._serial_identity_answer_epoch is None
     finally:
         gate.set()
+        release.set()
         if not soft_reconnect_task.done():
             soft_reconnect_task.cancel()
             try:
@@ -4535,6 +4599,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
     radio._read_serial_identity_payload = _gated_error  # type: ignore[assignment]
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
+    release = asyncio.Event()
     try:
         await _elapse_until(
             virtual_clock,
@@ -4543,13 +4608,23 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
             step=0.01,
             description="the gate read to be entered",
         )
-        await _disconnect_driven(radio, virtual_clock)
-        # MOR-6836: as above — the run is cancelled inside ``disconnect()``,
-        # so the late read error is never raised at all; what matters is
-        # the same end state: nothing of the failed gate survives the stop.
-        assert soft_reconnect_task.done()
-        with pytest.raises(asyncio.CancelledError):
+        # MOR-6836: the owner's stop retires the attempt first and ends the
+        # shared recovery a moment later; the late error lands in between.
+        disconnect_task, release = await _disconnect_held_before_the_recovery_ends(
+            radio, virtual_clock
+        )
+        gate.set()
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the failing gate to convert the error",
+        )
+        with pytest.raises(ConnectionError) as exc_info:
             await soft_reconnect_task
+        assert isinstance(exc_info.value.__cause__, OSError)
+        await _let_the_disconnect_finish(virtual_clock, disconnect_task, release)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -4559,6 +4634,7 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
         assert radio._civ_recovering is False
     finally:
         gate.set()
+        release.set()
         if not soft_reconnect_task.done():
             soft_reconnect_task.cancel()
             try:

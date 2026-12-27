@@ -778,13 +778,6 @@ class CoreRadioSessionLifecycle:
         self._superseded_recoveries: weakref.WeakSet[asyncio.Task[None]] = (
             weakref.WeakSet()
         )
-        # A once-run (``soft_reconnect_once``) its own driver was cancelled
-        # out of (``_join_recovery``, MOR-6836): its joiners were not
-        # cancelled and get a recoverable error, never the driver's
-        # ``CancelledError``.  The same per-run mark as above.
-        self._driver_cancelled_recoveries: weakref.WeakSet[asyncio.Task[None]] = (
-            weakref.WeakSet()
-        )
         # True once a session has been claimed (auth succeeded) and not yet
         # released — drives idempotent disconnect.
         self._claimed = False
@@ -1416,11 +1409,12 @@ class CoreRadioSessionLifecycle:
         """End the in-flight recovery run and wait until it has unwound.
 
         An external stop for a run its joiners cannot end themselves (a
-        once-run, MOR-6836): the owner's teardown cancels the run here, and
-        every caller keeps ``CancelledError`` — a teardown cancel that is
-        neither a supersede nor a co-caller's cancellation as far as its
-        callers can tell (:meth:`_join_recovery`).  No-op from inside the
-        run itself and when none is in flight.
+        once-run, MOR-6836): the owner's teardown cancels the run here and
+        waits, so nothing of it outlives the teardown.  A caller that was
+        not itself cancelled gets ``RigplaneConnectionError`` for it
+        (:meth:`_join_recovery`), never a ``CancelledError`` it would read
+        as its own shutdown.  No-op from inside the run itself and when
+        none is in flight.
         """
         recovery = self._recover_task
         if recovery is None or recovery.done():
@@ -1468,13 +1462,14 @@ class CoreRadioSessionLifecycle:
         only the driver ends the run (MOR-6836).  An external stop reaches
         it through :meth:`stop_recovery`.
 
-        A joiner that was not itself cancelled never reads the run's
-        cancellation as its own.  A superseded run raises
-        ``RigplaneConnectionError`` (as before); so does a once-run its
-        driver was cancelled out of: the serial watchdog would otherwise
-        take that ``CancelledError`` as its shutdown and stop retrying for
-        good.  A stop from outside (:meth:`stop_recovery`, the teardown) is
-        the owner's, and callers keep ``CancelledError``.
+        A caller never reads the run's cancellation as its own unless it
+        was itself cancelled.  A superseded run raises
+        ``RigplaneConnectionError`` (as before), and so does any cancelled
+        once-run — ended by its driver or by the owner's stop
+        (:meth:`stop_recovery`): the serial watchdog would otherwise take
+        that ``CancelledError`` as its shutdown and stop retrying for good.
+        The ladder keeps its rule for a plain cancel (the teardown path):
+        its callers keep ``CancelledError``.
         """
         recovery = self._recover_task
         started = recovery is None or recovery.done()
@@ -1493,23 +1488,12 @@ class CoreRadioSessionLifecycle:
                 await asyncio.wait({recovery})
                 recovery.result()
         except asyncio.CancelledError:
-            if (
-                started
-                and not joiner_cancel_ends_run
-                and recovery.cancelled()
-                and caller is not None
-                and caller.cancelling()
-            ):
-                # This driver's own cancellation ended the run.  Said here,
-                # where its block always runs before a joiner resumes: the
-                # driver awaited the run first.
-                self._driver_cancelled_recoveries.add(recovery)
             if recovery.cancelled() and caller is not None and caller.cancelling() == 0:
                 if recovery in self._superseded_recoveries:
                     raise RigplaneConnectionError(
                         "session recovery was superseded"
                     ) from None
-                if recovery in self._driver_cancelled_recoveries:
+                if not joiner_cancel_ends_run:
                     raise RigplaneConnectionError(
                         "session recovery was cancelled"
                     ) from None
