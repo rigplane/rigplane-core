@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A radio on a USB (serial) cable that drops and returns is reopened by one owner, one attempt at a time; before, several parts of the program could open the port at once. Disconnecting waits for a running reconnect and still keeps time to release a transmission RigPlane started. (MOR-6836)
+- A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
 - Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
 - Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
 - The Undo offer after editing a memory channel in RigPlane stays until the undo succeeds, and is no longer shown on the radio tab. (MOR-6318)
@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Over LAN, the radio's CI-V echo of a value RigPlane has just written is no longer recorded as a reading from the radio. (MOR-6633)
 - Control programs using RigPlane's rigctld port: attenuator, ANF, APF, TONE and TSQL requests for VFOB act on the second receiver or are refused, and RF gain is reported as not available where the radio has none. With an external rigctld, small frequency steps are no longer reported as refused, and an SWR below 1.0 is rejected. (MOR-6503, MOR-6449, MOR-6471)
 - The "AGC off" note is shown only while the meter shows the received signal. (MOR-6449)
-- The More panel no longer closes by itself right after opening, and opening a QA layout address on a one-receiver radio no longer shows a hidden test screen. (#5596, #5560)
+- The More panel no longer closes by itself right after opening. (#5596)
 
 ## [3.6.11] - 2026-12-26
 
