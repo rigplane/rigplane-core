@@ -21,7 +21,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock
 from rigplane.web import handlers as web_handlers
 from rigplane.web.channel_attach import ClientChannelParams
 from rigplane.web.handlers.control import ControlHandler
@@ -321,9 +321,11 @@ async def test_disconnect_is_owner_scoped_and_preserves_transmit(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during_drain", [False, True], ids=["receiving", "draining"])
+@pytest.mark.timeout(5)
 async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release(
     monkeypatch: pytest.MonkeyPatch,
     during_drain: bool,
+    virtual_clock: VirtualClock,
 ) -> None:
     authority = _Authority()
     authority.intent = "ptt:websocket-test"
@@ -386,11 +388,11 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         assert queue.session_is_live("websocket-test")
         if during_drain:
             recv_gate.set()
-            await await_until(
-                sender_cancelled.is_set, timeout=1.0, description="FIFO drain started"
-            )
+            await virtual_clock.elapse(0)
+            assert sender_cancelled.is_set()
         task.cancel()
-        await await_until(task.done, timeout=1.0, description="handler cancelled once")
+        await virtual_clock.elapse(0)
+        assert task.done()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not queue.session_is_live("websocket-test")
@@ -422,8 +424,9 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(5)
 async def test_receive_reset_propagates_after_running_command_finishes(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
 ) -> None:
     authority = _Authority()
     reset = ConnectionResetError("connection reset")
@@ -459,15 +462,12 @@ async def test_receive_reset_propagates_after_running_command_finishes(
     monkeypatch.setattr(handler, "_event_sender_loop", event_sender)
     task = asyncio.create_task(handler.run())
     try:
-        await await_until(
-            lambda: sender_cancelled.is_set() and authority.disconnect_started.is_set(),
-            timeout=1.0,
-            description="receive reset closed ingress during the command",
-        )
+        # Every step is a loop callback, so settle the loop instead of a real-time bound.
+        await virtual_clock.elapse(0)
+        assert sender_cancelled.is_set() and authority.disconnect_started.is_set()
         finish_command.set()
-        await await_until(
-            task.done, timeout=1.0, description="receive reset propagated"
-        )
+        await virtual_clock.elapse(0)
+        assert task.done()
         with pytest.raises(ConnectionResetError) as raised:
             await task
         assert raised.value is reset
@@ -519,23 +519,19 @@ async def test_eof_disconnects_controller_while_coalesced_flush_is_running(
     monkeypatch.setattr(handler, "_enqueue_command", enqueue)
     task = asyncio.create_task(handler.run())
     try:
-        await await_until(
-            lambda: bool(handler._cmd_flush_tasks),  # noqa: SLF001
-            timeout=1.0,
-            description="second frame coalesced",
-        )
+        # Every step is a loop callback, so settle the loop instead of a real-time bound.
+        await virtual_clock.elapse(0)
+        assert handler._cmd_flush_tasks, "second frame not coalesced"  # noqa: SLF001
         await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)  # noqa: SLF001
-        await await_until(flush_started.is_set, timeout=1.0, description="flush")
+        assert flush_started.is_set()
         radio._controller_authority = controller  # noqa: SLF001
         close_socket.set()
-        await await_until(
-            lambda: controller.disconnect_control.called,
-            timeout=1.0,
-            description="controller disconnected during the flush",
-        )
+        await virtual_clock.elapse(0)
+        controller.disconnect_control.assert_called_once_with("websocket-test")
         assert not task.done()
         finish_flush.set()
-        await await_until(task.done, timeout=1.0, description="handler finished")
+        await virtual_clock.elapse(0)
+        assert task.done()
         await task
         controller.disconnect_control.assert_called_once_with("websocket-test")
     finally:
@@ -547,7 +543,7 @@ async def test_eof_disconnects_controller_while_coalesced_flush_is_running(
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
 async def test_eof_disconnects_controller_after_commands_already_read(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
 ) -> None:
     started, finish, sender_cancelled = (
         asyncio.Event(),
@@ -594,10 +590,12 @@ async def test_eof_disconnects_controller_after_commands_already_read(
     radio._controller_authority = controller  # noqa: SLF001
     task = asyncio.create_task(handler.run())
     try:
-        await await_until(sender_cancelled.is_set, timeout=1.0, description="EOF read")
+        await virtual_clock.elapse(0)
+        assert sender_cancelled.is_set()
         assert order == []
         finish.set()
-        await await_until(task.done, timeout=1.0, description="handler finished")
+        await virtual_clock.elapse(0)
+        assert task.done()
         await task
         assert order == ["set_split_freq", "set_split_mode", "lease-end"]
     finally:

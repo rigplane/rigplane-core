@@ -222,6 +222,7 @@ class ActuationSettled:
     result: ActuationResult
     error: str | None = None
     refusal_reason: ManagedTxRefusalReason | None = None
+    superseded: bool = False
 
     @property
     def rejection_reason(self) -> ManagedTxRefusalReason:

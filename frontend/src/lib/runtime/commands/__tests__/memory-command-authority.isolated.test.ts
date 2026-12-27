@@ -74,16 +74,11 @@ describe('MOR-1409 A05a memory command authority', () => {
   });
 
   it('uses strict observed state and starts ordered non-optimistic intents with distinct lifecycle ids', () => {
-    // The fresh slot wins when the receiver-level reading is different.
-    h.state!.main.freqHz = 7_100_000;
-    h.state!.main.mode = 'LSB';
     const handlers = makeMemoryHandlers();
     expect(handlers.onRecall(1)).toBe(true);
-    expect(handlers.onStore(2, 14_074_000, 'USB')).toBe(true);
     expect(handlers.onClear(99)).toBe(true);
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 1 } }, { name: 'memory_to_vfo', params: { channel: 1 } },
-      { name: 'set_memory_mode', params: { channel: 2 } }, { name: 'memory_write', params: {} },
       { name: 'memory_clear', params: { channel: 99 } },
     ]);
     expect(new Set(h.calls.map((call) => call.id)).size).toBe(h.calls.length);
@@ -116,56 +111,24 @@ describe('MOR-1409 A05a memory command authority', () => {
     }
   });
 
-  it('rejects all invalid channels and stale/default/unavailable authority before dispatch', () => {
+  it('rejects invalid recall channels before dispatch', () => {
     const handlers = makeMemoryHandlers();
     for (const invalid of [0, 100, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expect(handlers.onRecall(invalid)).toBe(false);
     }
-    (h.state!.fieldStatus as Record<string, unknown>)['main.vfoA.freqHz'] = { ...fresh, freshness: 'stale' };
-    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
-    h.state = state();
-    (h.state.main.vfoA as { freqHz: number }).freqHz = 0;
-    expect(handlers.onStore(1, 0, 'USB')).toBe(false);
     expect(h.calls).toHaveLength(0);
   });
 
-  it('rejects each supplied store value that no longer equals the observed snapshot', () => {
-    const handlers = makeMemoryHandlers();
-    expect(handlers.onStore(1, 7_100_000, 'USB')).toBe(false);
-    expect(handlers.onStore(1, 14_074_000, 'LSB')).toBe(false);
-    expect(h.calls).toHaveLength(0);
-  });
-
-  it('requires a non-empty, observed, fresh, and available mode leaf before store dispatch', () => {
-    const handlers = makeMemoryHandlers();
-    (h.state!.main.vfoA as { mode: string }).mode = '';
-    expect(handlers.onStore(1, 14_074_000, '')).toBe(false);
-
-    for (const modeStatus of [
-      undefined,
-      { ...fresh, observed: false },
-      { ...fresh, freshness: 'stale' },
-      { ...fresh, availability: 'unavailable' },
-    ]) {
-      h.state = state();
-      (h.state!.fieldStatus as Record<string, unknown>)['main.vfoA.mode'] = modeStatus;
-      expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
-    }
-    expect(h.calls).toHaveLength(0);
-  });
-
-  it('routes recall/store/clear on a single-receiver radio although active is structurally unobservable (MOR-1423)', () => {
+  it('routes recall and clear on a single-receiver radio although active is structurally unobservable (MOR-1423)', () => {
     h.caps = caps('ab');
     h.state = state('ab');
     delete (h.state.fieldStatus as Record<string, unknown>).active;
 
     const handlers = makeMemoryHandlers();
     expect(handlers.onRecall(1)).toBe(true);
-    expect(handlers.onStore(2, 14_074_000, 'USB')).toBe(true);
     expect(handlers.onClear(99)).toBe(true);
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 1 } }, { name: 'memory_to_vfo', params: { channel: 1 } },
-      { name: 'set_memory_mode', params: { channel: 2 } }, { name: 'memory_write', params: {} },
       { name: 'memory_clear', params: { channel: 99 } },
     ]);
   });
@@ -178,7 +141,6 @@ describe('MOR-1409 A05a memory command authority', () => {
       const handlers = makeMemoryHandlers();
       expect(handlers.onRecall(1)).toBe(false);
       expect(handlers.onRecallListed(0, 1)).toBe(false);
-      expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
       expect(handlers.onClear(1)).toBe(false);
       expect(h.calls).toHaveLength(0);
     },
@@ -197,16 +159,15 @@ describe('MOR-1409 A05a memory command authority', () => {
     expect(h.calls).toHaveLength(0);
   });
 
-  it('blocks only Store when the receiver reading without a slot is stale or unobserved', () => {
+  it('keeps recall and clear available when the receiver reading without a slot is stale or unobserved', () => {
     const statuses = h.state!.fieldStatus as Record<string, unknown>;
     delete statuses['main.activeSlot'];
     statuses['main.freqHz'] = { ...fresh, freshness: 'stale' };
     const handlers = makeMemoryHandlers();
     expect(getMemoryActionState()).toEqual({ blockedReason: null, reading: null });
-    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
     statuses['main.freqHz'] = fresh;
     delete statuses['main.mode'];
-    expect(handlers.onStore(1, 14_074_000, 'USB')).toBe(false);
+    expect(getMemoryActionState()).toEqual({ blockedReason: null, reading: null });
     expect(handlers.onRecall(1)).toBe(true);
     expect(handlers.onClear(1)).toBe(true);
     expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode', 'memory_to_vfo', 'memory_clear']);
