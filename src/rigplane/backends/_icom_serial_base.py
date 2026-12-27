@@ -606,6 +606,12 @@ class _IcomSerialRadioBase(CoreRadio):
     # Connect / disconnect / reconnect
     # ------------------------------------------------------------------
 
+    def wake_recovery(self) -> bool:
+        """Report a serial open to Connect even before its task runs."""
+        if self._serial_attempt is not None and self._serial_close is None:
+            return True
+        return super().wake_recovery()
+
     async def _run_serial_attempt(
         self, operation: Callable[[], Coroutine[object, object, None]]
     ) -> None:
@@ -615,6 +621,7 @@ class _IcomSerialRadioBase(CoreRadio):
                 f"Failed to reconnect serial session on {self._serial_device}: "
                 "another reconnect is already in progress"
             )
+        # Keep the factory lazy: a refused caller must not create a coroutine.
         attempt = asyncio.create_task(operation())
         self._serial_attempt = attempt
 

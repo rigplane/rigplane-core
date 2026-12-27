@@ -7,8 +7,10 @@ and can report success while the identity read can still fail.
 * `_icom_serial_base.py` keeps one port operation per radio. A connect,
   watchdog link-down or soft reconnect owns it through port teardown or
   identity and TX binding. Scope and audio do not block the next repair.
-  Overlapping opens get a retryable connection error. A completed silent
-  gate still hands the open link to the existing identity reader.
+  Operator Connect sees the reserved port via `wake_recovery()` and returns
+  `reconnecting` even before the task starts. Competing SDK opens get a
+  retryable connection error. A completed silent gate still hands the open
+  link to the existing identity reader.
 * Concurrent disconnects share one close. First, managed TX owns any owed
   OFF. During its existing retirement budget, a pending bind may finish
   and the watchdog or a command may restore USB for that release. No

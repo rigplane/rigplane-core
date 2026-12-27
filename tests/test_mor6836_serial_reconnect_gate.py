@@ -7,11 +7,13 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from rigplane import RadioConnectionState
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
+from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.core.state_store import StateStore
 from rigplane.exceptions import ConnectionError
 from rigplane.runtime import _civ_rx, managed_tx_authority, managed_tx_effect_lane
@@ -98,6 +100,62 @@ async def _until(
     limit: float = 2.0,
 ) -> None:
     await clock.elapse_until(condition, limit=limit, description=what)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_three_operator_connects_after_disconnect_share_the_open(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    automatic: bool,
+) -> None:
+    from rigplane.web.server import WebConfig, WebServer
+    from test_web_server_coverage import _FakeWriter, _response_json
+
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _HoldingSerialLink()
+    link.model_id = 0xA4
+    radio = Ic705SerialRadio(
+        device="/dev/null", civ_link=link, _enumerate_serial_ports_fn=lambda: []
+    )
+    await _connect_driven(radio, virtual_clock)
+    await _disconnect_driven(radio, virtual_clock)
+    server = WebServer(radio, WebConfig(port=0))
+    link.hold_opens = True
+    writers = [_FakeWriter() for _ in range(3)]
+    # Queue every request before the first port task can publish CONNECTING.
+    # Either automatic recovery or the first button press owns the open.
+    tasks = [asyncio.create_task(radio.soft_reconnect())] if automatic else []
+    tasks.extend(
+        asyncio.create_task(
+            server._handle_radio_control("/api/v1/radio/connect", writer)  # type: ignore[arg-type]
+        )
+        for writer in writers
+    )
+    try:
+        await _until(virtual_clock, link.open_entered.is_set, "one serial open")
+        assert link.opens == 2  # initial connect and exactly one reopen
+        assert not tasks[0].done()
+        followers = writers if automatic else writers[1:]
+        for writer in followers:
+            assert _response_json(writer) == (200, {"status": "reconnecting"})
+        link.open_release.set()
+        await _until(virtual_clock, tasks[0].done, "the port owner to finish")
+        await asyncio.gather(*tasks)
+        if not automatic:
+            assert _response_json(writers[0]) == (200, {"status": "connecting"})
+        assert radio.connected and link.opens == 2 and link.identity_queries == 2
+        assert not any(
+            record.levelno >= logging.ERROR
+            and "/api/v1/radio/connect" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        link.open_release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
@@ -425,9 +483,16 @@ async def test_late_reconnect_cannot_report_success_during_checking(
     first = asyncio.create_task(radio.soft_reconnect())
     try:
         await _until(virtual_clock, gate.entered.is_set, "checking identity")
+        connect = AsyncMock()
+        reconnect = AsyncMock()
+        monkeypatch.setattr(radio, "_serial_connect", connect)
+        monkeypatch.setattr(radio, "_soft_reconnect_attempt", reconnect)
         for open_port in (radio.connect, radio.soft_reconnect):
             with pytest.raises(ConnectionError):
                 await open_port()
+        # Refusal must not even construct a coroutine that nobody will await.
+        connect.assert_not_called()
+        reconnect.assert_not_called()
         gate.release.set()
         with pytest.raises(ConnectionError, match="unplugged"):
             await first
