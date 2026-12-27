@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.12rc1] - 2026-12-27
+
+### Changed
+
+- The layout list has one "Standard" entry instead of "Auto" and "Standard", offers two-receiver layouts only on radios with two receivers, and each entry has a tooltip. (#5602)
+
+### Fixed
+
+- A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
+- Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
+- Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
+- The Undo offer after editing a memory channel in RigPlane stays until the undo succeeds, and is no longer shown on the radio tab. (MOR-6318)
+- Exporting memory channels to CSV and importing them again keeps the real mode. (MOR-6530)
+- Library panels return to where they were and keep their content when collapsed or moved. (MOR-6341)
+- A remote client that may key the radio can also send and stop CW. (#5567)
+- After a gap in network (LAN) audio, a late packet from before the gap no longer adds delay. (#5561)
+- The network sound input is found on radios that call it something other than "LAN". (MOR-6545)
+- Over LAN, the radio's CI-V echo of a value RigPlane has just written is no longer recorded as a reading from the radio. (MOR-6633)
+- Control programs using RigPlane's rigctld port: attenuator, ANF, APF, TONE and TSQL requests for VFOB act on the second receiver or are refused, and RF gain is reported as not available where the radio has none. With an external rigctld, small frequency steps are no longer reported as refused, and an SWR below 1.0 is rejected. (MOR-6503, MOR-6449, MOR-6471)
+- The "AGC off" note is shown only while the meter shows the received signal. (MOR-6449)
+- The More panel no longer closes by itself right after opening. (#5596)
+
 ## [3.6.11] - 2026-12-26
 
 ### Added
@@ -5696,7 +5718,8 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
 - Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
-[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.3.0...HEAD
+[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12rc1...HEAD
+[3.6.12rc1]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12rc1
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0
 [3.3.0rc5]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc4...v3.3.0rc5
 [3.3.0rc4]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc3...v3.3.0rc4
