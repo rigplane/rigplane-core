@@ -541,7 +541,7 @@ def test_observed_ptt_mutation_cannot_hide_in_admission_or_retry() -> None:
 
 def test_one_managed_write_leaf_and_three_positive_ingress_memberships() -> None:
     calls: list[tuple[str, str]] = []
-    memberships: list[tuple[str, str]] = []
+    submissions: list[tuple[str, str, str]] = []
     for path in (_ROOT / "src/rigplane").rglob("*.py"):
         source = path.read_text()
         tree = ast.parse(source)
@@ -561,7 +561,12 @@ def test_one_managed_write_leaf_and_three_positive_ingress_memberships() -> None
                 }
                 and relative != "src/rigplane/runtime/managed_tx_authority.py"
             ):
-                memberships.append((relative, node.func.attr))
+                state = (
+                    ast.unparse(node.args[0])
+                    if node.func.attr == "start_ptt_submission"
+                    else ""
+                )
+                submissions.append((relative, node.func.attr, state))
 
     assert calls == [
         (
@@ -569,10 +574,11 @@ def test_one_managed_write_leaf_and_three_positive_ingress_memberships() -> None
             "managed_tx_authority.admit_managed_write(intent)",
         )
     ]
-    assert sorted(memberships) == [
-        ("src/rigplane/runtime/managed_tx_submission.py", "start_ptt_submission"),
-        ("src/rigplane/web/handlers/control.py", "start_ptt_submission"),
-        ("src/rigplane/web/server.py", "start_transmit_on_submission"),
+    assert sorted(submissions) == [
+        ("src/rigplane/runtime/managed_tx_submission.py", "start_ptt_submission", "on"),
+        ("src/rigplane/web/handlers/control.py", "start_ptt_submission", "False"),
+        ("src/rigplane/web/handlers/control.py", "start_ptt_submission", "True"),
+        ("src/rigplane/web/server.py", "start_transmit_on_submission", ""),
     ]
 
 

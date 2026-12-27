@@ -525,6 +525,25 @@ describe('WsChannel', () => {
     },
   );
 
+  it.each(['command_timeout', 'radio_nak'])('reports an explicit memory recall outcome (%s)', async (error) => {
+    const { WsChannel } = await import('../ws-client');
+    const { t } = await import('$lib/i18n');
+    const ch = new WsChannel();
+    const received: WsIncoming[] = [];
+    ch.onMessage((m) => received.push(m));
+
+    ch.connect('ws://test');
+    instances[0].simulateOpen();
+    ch.send({ type: 'cmd', name: 'set_memory_mode', id: 'recall-1', params: { channel: 4, recall: true } });
+    instances[0].simulateMessage(JSON.stringify({
+      type: 'response', id: 'recall-1', ok: false, error, message: 'Radio did not answer or refused',
+    }));
+
+    expect(received.at(-1)).toMatchObject(error === 'command_timeout'
+      ? { type: 'notification', level: 'warning', message: t('core.toast.memoryRecallUnconfirmed') }
+      : { type: 'notification', level: 'error', message: 'Radio did not answer or refused' });
+  });
+
   it('tells the operator in their language that the VFO was not put back (MOR-6430)', async () => {
     const { WsChannel } = await import('../ws-client');
     const { t } = await import('$lib/i18n');

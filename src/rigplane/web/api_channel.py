@@ -24,18 +24,16 @@ needs", so there is no per-route api flag; reachability follows routing.
 Anything else (an unknown path, a signalling route, or a routed path
 under the wrong method) answers 404 without touching controller state.
 
-TX-capable REST bodies are refused even where HTTP serves them: they key
-the transmitter, and over a data channel the UI keys PTT through the
-control channel command instead, which is fenced by the controller
-session. A data-channel REST request must not become a second, unfenced
-TX keying mechanism beside it, so before dispatch the channel refuses
-transmit-capable bodies — single commands, every batch step, CW send,
-raw CI-V transactions, managed transmit_on — with 403
+The UI keys PTT through the control channel command, fenced by the
+controller session. Before dispatch the api channel refuses TX-capable
+bodies on single and batch commands, raw CI-V transactions, and managed
+transmit_on with 403
 ``controller_tx_unsupported`` (see
 :func:`rigplane.web.web_routing.api_channel_tx_refusal` for the
 body-by-body rule, shared with the control seat's own classifier).
-Transmission ends pass through to the shared dispatch, like the control
-and remote HTTP route gates.
+Dedicated CW send passes through to the shared gate, which requires a
+live controller key for it on this channel. Transmission ends pass through
+to the shared dispatch, like the control and remote HTTP route gates.
 
 Wire format (typed, versioned): every message is a binary header
 ``[u8 version=1][u8 type][u32 request_id BE][u8 flags]`` plus payload.
@@ -1130,10 +1128,9 @@ class ApiChannelHandler:
     ) -> tuple[int, dict[str, str], bytes]:
         """Answer one assembled request: 404 off-list, else shared HTTP.
 
-        Transmit-capable bodies on reachable routes are refused here, before
-        the shared dispatch runs, with 403 ``controller_tx_unsupported``
-        (the same code and ``{"error": code}`` shape the control seat
-        raises); transmission ends pass through to the shared dispatch.
+        The TX classifier refuses bodies before shared dispatch with 403
+        ``controller_tx_unsupported``. Dedicated CW send and transmission
+        ends pass through to the shared dispatch.
         """
         if not api_path_allowed(head.method, head.path):
             return 404, {}, b"404 Not Found"
