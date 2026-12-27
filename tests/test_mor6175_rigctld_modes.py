@@ -629,11 +629,17 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
                     description="WebSocket mode command reaching rigctld",
                 )
                 mode_path = "receiver.main.active.freq_mode.mode"
+
+                def mode_observed() -> bool:
+                    # The field is absent until a poll has read it (MOR-6830).
+                    try:
+                        field = web.command_state_store.snapshot().field(mode_path)
+                    except KeyError:
+                        return False
+                    return field.value == offered
+
                 await await_until(
-                    lambda: (
-                        web.command_state_store.snapshot().field(mode_path).value
-                        == offered
-                    ),
+                    mode_observed,
                     timeout=10.0,
                     description="the selected mode observed back from rigctld",
                 )

@@ -90,6 +90,8 @@ class _Rig:
     radio: Any = None
     composition: Any = None
     server: Any = None
+    #: The currently live fake daemon (rigctld only), for connection counts.
+    live_daemon: Any = None
 
     def record(self, open_link: Callable[..., Awaitable[Any]]) -> Any:
         async def recorded(*args: Any, **kwargs: Any) -> Any:
@@ -133,6 +135,7 @@ async def _rigctld_rig() -> _Rig:
     async def restore() -> None:
         daemons.append(FakeRigctldServer(host=host, port=port, state=state))
         await daemons[-1].start()
+        rig.live_daemon = daemons[-1]
 
     async def close() -> None:
         await daemons[-1].stop()
@@ -153,6 +156,7 @@ async def _rigctld_rig() -> _Rig:
         widened_s=0.0,
         stop_after_try_s=0.5,
     )
+    rig.live_daemon = daemons[0]
     return rig
 
 
@@ -418,6 +422,70 @@ async def test_link_returning_inside_the_drain_carries_the_owed_release(
     assert rig.ons() == ons, "a key was sent on the returned link"
 
 
+# Past the 3 s deadline the drain waits one bounded window (1 s), only while a
+# release of ours is still owed: worst case 4 s.
+_LATE_DRAIN_BOUND_S = 4.0
+_DRAIN_SLACK_S = 0.5  # scheduling slack on top of the bound
+
+
+@pytest.mark.parametrize("link_back_s", [2.70, 2.90, 2.99])
+@pytest.mark.parametrize(
+    "rig", ["yaesu-cat", "ic7300-serial", "rigctld", "ic7610-lan"], indirect=True
+)
+async def test_link_back_before_the_deadline_is_always_released(
+    rig: _Rig, link_back_s: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A link that is back before the 3 s drain deadline is always released.
+    loop = asyncio.get_running_loop()
+    await _key(rig)
+    ons = rig.ons()
+    offs = rig.offs()
+    await rig.lose_link()
+    lost = loop.time()
+    while not rig.widened() and loop.time() - lost < _WIDEN_LIMIT_S:
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(rig.stop_after_try_s)
+
+    stopped = loop.time()
+    with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
+        async with (
+            VirtualClock.on_running_loop()
+            if rig.virtual_drain
+            else contextlib.nullcontext()
+        ) as clock:
+            draining = asyncio.create_task(_quit(rig))
+            if clock is not None:
+                await clock.elapse(link_back_s)
+            else:
+                await asyncio.sleep(link_back_s)
+            msg = "SETUP: the drain ended before the link was back"
+            assert not draining.done(), msg
+            assert rig.composition.release_required, "SETUP: no release is owed"
+            assert rig.keyed(), "SETUP: the radio is not keyed any more"
+            back = loop.time() - stopped
+            await rig.restore()
+            if clock is not None:
+                await clock.elapse_until(
+                    draining.done, limit=10.0, description="the drain to finish"
+                )
+            clean = await draining
+            drained_s = loop.time() - stopped
+
+    tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
+    assert clean, f"the late link did not carry the release; tries: {tries}"
+    assert not rig.keyed(), (
+        f"RADIO LEFT KEYED: link back {back:.2f} s into the drain, "
+        f"over at {drained_s:.2f} s; tries: {tries}"
+    )
+    assert not rig.composition.release_required, "a clean drain still owes a release"
+    assert rig.ons() == ons, "a key was sent on the returned link"
+    assert rig.offs() > offs, "no PTT-off reached the radio"
+    assert "unkey not confirmed" not in caplog.text
+    assert drained_s <= _LATE_DRAIN_BOUND_S + _DRAIN_SLACK_S, (
+        f"drain took {drained_s:.2f} s, past the 4 s worst case"
+    )
+
+
 class _SlowCatRadio(FakeCatRadio):
     async def _send(self, writer: asyncio.StreamWriter, data: bytes) -> None:
         await asyncio.sleep(0.02)
@@ -456,6 +524,45 @@ async def test_yaesu_drain_unkeys_a_slow_returned_radio_before_polling(
         assert clean
 
 
+async def test_yaesu_refused_first_release_write_is_retried(
+    tmp_path: Path,
+) -> None:
+    # The first PTT-off on the returned link is refused once: one repeat
+    # follows and the radio ends in receive. Yaesu-only: reject_set matches
+    # the write template, so reads never eat the refusal; the Icom fake keys
+    # refusals on the command byte PTT reads share, so no exact hook exists.
+    returned_radio = FakeCatRadio()
+    async with _running_rig(await _yaesu_rig(returned_radio), tmp_path) as rig:
+        await _key(rig)
+        ons = rig.ons()
+        await rig.lose_link()
+        returned_radio.reject_set("set_ptt")
+
+        loop = asyncio.get_running_loop()
+        stopped = loop.time()
+        draining = asyncio.create_task(_quit(rig))
+        await asyncio.sleep(0.5)
+        await rig.restore()
+        await await_until(
+            lambda: returned_radio.commands.count("TX0;") >= 1,
+            timeout=15,
+            description="the refused first PTT-off on the returned link",
+        )
+        returned_radio.accept_set("set_ptt")
+        clean = await draining
+        drained_s = loop.time() - stopped
+
+        assert clean, "the retried release did not drain clean"
+        assert not rig.keyed(), "RADIO LEFT KEYED after the refused write"
+        assert returned_radio.commands.count("TX0;") == 2, (
+            f"the refused write plus exactly one repeat, got: {returned_radio.commands}"
+        )
+        assert rig.ons() == ons, "a key was sent on the returned link"
+        assert drained_s <= _LATE_DRAIN_BOUND_S + _DRAIN_SLACK_S, (
+            f"drain took {drained_s:.2f} s, past the 4 s worst case"
+        )
+
+
 async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> None:
     rig.key_at_radio()
     offs = rig.offs()
@@ -466,6 +573,27 @@ async def test_quit_leaves_a_transmission_that_is_not_ours_alone(rig: _Rig) -> N
     assert len(rig.opens) == opens, "the quit reopened the link for a foreign TX"
     assert rig.offs() == offs, "PTT-off written under a foreign transmission"
     assert rig.keyed()
+
+
+@pytest.mark.parametrize("rig", ["yaesu-cat", "ic7300-serial"], indirect=True)
+async def test_quit_with_foreign_transmission_does_not_wait(rig: _Rig) -> None:
+    # Timing half of test_quit_leaves_a_transmission_that_is_not_ours_alone,
+    # which pins the no-write half: a transmission that is not ours owes
+    # nothing, so the quit must not wait out any window. Real clock both rigs.
+    rig.key_at_radio()
+    offs = rig.offs()
+    await rig.lose_link()
+    opens = len(rig.opens)
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await _quit(rig)
+    drained_s = loop.time() - started
+
+    assert len(rig.opens) == opens, "the quit reopened the link for a foreign TX"
+    assert rig.offs() == offs, "PTT-off written under a foreign transmission"
+    assert rig.keyed(), "a foreign transmission was unkeyed"
+    assert drained_s < 2.0, f"a nothing-owed quit took {drained_s:.2f} s"
 
 
 @pytest.mark.parametrize("link", ["up", "lost"])
@@ -515,7 +643,7 @@ async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     finally:
         told.cancel()
         await page.close()
-    assert "unkey not confirmed within 3.0s" in caplog.text
+    assert "unkey not confirmed within 4.0s" in caplog.text
     RadioContributor().contribute(SimpleNamespace(radio=rig.radio), tmp_path)
     report = json.loads((tmp_path / "radio.json").read_text(encoding="utf-8"))
     assert report["managed_transmit"]["last_error"] == _UNCONFIRMED
@@ -532,3 +660,209 @@ async def test_link_that_never_returns_is_told_and_released_at_the_next_start(
     await await_until(
         lambda: not rig.keyed(), timeout=15, description="the next start to release"
     )
+
+
+# Link back well past the drain stays keyed until the next start.
+@pytest.mark.parametrize("rig", ["yaesu-cat", "ic7300-serial"], indirect=True)
+async def test_link_back_after_the_drain_deadline_stays_keyed_until_next_start(
+    rig: _Rig,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The link returns about 5.5 s after the quit, past the CLI drain and its window.
+
+    Nothing was written on the returned link, the exit is not clean, and the
+    radio stays keyed while nothing starts again. The user got the "unkey not
+    confirmed" ERROR, and the next start releases it.
+
+    Known limit: the radio can keep transmitting until RigPlane starts again
+    or the radio's own time-out ends it.
+    """
+    loop = asyncio.get_running_loop()
+    await _key(rig)
+    offs = rig.offs()
+    await rig.lose_link()
+    lost = loop.time()
+    while not rig.widened() and loop.time() - lost < _WIDEN_LIMIT_S:
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(rig.stop_after_try_s)
+
+    stopped = loop.time()
+    with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
+        async with (
+            VirtualClock.on_running_loop()
+            if rig.virtual_drain
+            else contextlib.nullcontext()
+        ) as clock:
+            draining = asyncio.create_task(_quit(rig))
+            if clock is not None:
+                await clock.elapse(5.5)
+            else:
+                await asyncio.sleep(5.5)
+            assert draining.done(), "SETUP: the drain is still waiting past its window"
+            back = loop.time() - stopped
+            await rig.restore()
+            clean = await draining
+            assert not clean, (
+                f"an unconfirmed release {back:.2f} s into the drain was "
+                "recorded as a clean exit"
+            )
+            assert rig.offs() == offs, (
+                "a PTT-off reached the radio although the link was still "
+                f"down when the drain ended, back {back:.2f} s into the drain"
+            )
+            assert rig.keyed(), (
+                "the radio is not keyed any more although nothing released it"
+            )
+            assert "unkey not confirmed" in caplog.text, (
+                "the user was not told the unkey is unconfirmed"
+            )
+            # Nothing starts again: the radio stays keyed.
+            held_from = loop.time()
+            if clock is not None:
+                await clock.elapse(2.0)
+            else:
+                await asyncio.sleep(2.0)
+            assert rig.keyed(), (
+                "the radio released itself although nothing starts again"
+            )
+            held_s = loop.time() - held_from
+
+    print(
+        f"link back {back:.2f} s into the drain (past the drain), "
+        f"radio held keyed another {held_s:.2f} s, released at the next start"
+    )
+    await _end(rig)
+    await _start(rig, tmp_path / "tx.json", previous_exit_clean=clean)
+    await await_until(
+        lambda: not rig.keyed(), timeout=15, description="the next start to release"
+    )
+    assert rig.offs() > offs, "the next start sent no PTT-off"
+
+
+async def test_rigctld_hanging_open_is_ended_and_releases_on_the_fresh_try(
+    tmp_path: Path,
+) -> None:
+    """An open hanging at the drain deadline is ended by the retry at 3 s.
+
+    Every link try hangs on a gate from the start of the drain while the
+    daemon is already back, so nothing can succeed before the deadline. The
+    retry ends the hanging try and starts a fresh one; once the gate opens
+    the fresh try connects — exactly one connection to the daemon carries
+    the release — and none is left after the quit.
+    """
+    rig = await _rigctld_rig()
+    async with _running_rig(rig, tmp_path):
+        await _key(rig)
+        ons = rig.ons()
+        offs = rig.offs()
+        await rig.lose_link()
+        gate = asyncio.Event()
+        entered = 0
+        exited = 0
+        recorded = rig.radio._transport.connect
+
+        async def gated_connect() -> None:
+            nonlocal entered, exited
+            entered += 1
+            try:
+                await gate.wait()
+                await recorded()
+            finally:
+                exited += 1
+
+        rig.radio._transport.connect = gated_connect  # type: ignore[method-assign]
+        loop = asyncio.get_running_loop()
+        stopped = loop.time()
+        draining = asyncio.create_task(_quit(rig))
+        await asyncio.sleep(2.5)
+        assert not draining.done(), "SETUP: the drain ended before the deadline"
+        await rig.restore()
+        await asyncio.sleep(0.7)
+        gate.set()
+        clean = await draining
+        drained_s = loop.time() - stopped
+
+        assert entered == exited, "an open hung past the quit"
+        assert drained_s >= 3.0, (
+            "the release landed before the deadline, so the hang held nothing"
+        )
+        assert clean, "the fresh try after the retry did not carry the release"
+        assert not rig.keyed(), "RADIO LEFT KEYED after the hanging open"
+        assert not rig.composition.release_required, (
+            "a clean drain still owes a release"
+        )
+        assert rig.ons() == ons, "a key was sent on the returned link"
+        assert rig.offs() > offs, "no PTT-off reached the radio"
+        assert len(rig.live_daemon._writers) == 1, (
+            "the release was not carried by exactly one connection to the daemon"
+        )
+        assert drained_s <= _LATE_DRAIN_BOUND_S + _DRAIN_SLACK_S, (
+            f"drain took {drained_s:.2f} s, past the 4 s worst case"
+        )
+        await rig.radio.disconnect()
+        await await_until(
+            lambda: len(rig.live_daemon._writers) == 0,
+            timeout=10,
+            description="the quit to leave no connection to the daemon",
+        )
+
+
+async def test_serial_hanging_open_creates_no_handle_and_ends_at_disconnect(
+    tmp_path: Path,
+) -> None:
+    """An open hanging past the drain creates no handle; the quit ends it.
+
+    The gate hangs every serial open from the start of the drain and is
+    never released: the retry at 3 s only cuts the watchdog pause, which a
+    hanging open is not in, so the drain terminates as before with the radio
+    still keyed. The hanging open creates no handle, and the disconnect
+    after the quit ends it: no open outlives the quit.
+    """
+    fake = CivSerialFake(model="IC-7300")
+    rig = await _icom_serial_rig(Ic7300SerialRadio, fake)
+    async with _running_rig(rig, tmp_path):
+        await _key(rig)
+        await rig.lose_link()
+        loop = asyncio.get_running_loop()
+        lost = loop.time()
+        while not rig.widened() and loop.time() - lost < _WIDEN_LIMIT_S:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(rig.stop_after_try_s)
+        opens_before = fake.open_count
+        gate = asyncio.Event()
+        entered = 0
+        exited = 0
+        link = rig.radio._serial_civ_link
+        recorded = link._open_serial_connection
+
+        async def gated_open() -> Any:
+            nonlocal entered, exited
+            entered += 1
+            try:
+                await gate.wait()
+                return await recorded()
+            finally:
+                exited += 1
+
+        link._open_serial_connection = gated_open
+        stopped = loop.time()
+        async with VirtualClock.on_running_loop() as clock:
+            draining = asyncio.create_task(_quit(rig))
+            await clock.elapse_until(
+                draining.done, limit=10.0, description="the drain to finish"
+            )
+            clean = await draining
+            drained_s = loop.time() - stopped
+
+        assert not clean, "a drain with no link and hanging opens drained clean"
+        assert rig.keyed(), "SETUP: the radio is not keyed any more"
+        assert fake.open_count == opens_before, (
+            "the hanging open created a handle during the drain"
+        )
+        await rig.radio.disconnect()
+        assert entered == exited, "an open hung past the quit"
+        assert entered > 0, "SETUP: no open hung during the drain"
+        assert drained_s <= _LATE_DRAIN_BOUND_S + _DRAIN_SLACK_S, (
+            f"drain took {drained_s:.2f} s, past the 4 s worst case"
+        )
