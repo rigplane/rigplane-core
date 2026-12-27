@@ -413,7 +413,9 @@ class _IcomSerialRadioBase(CoreRadio):
         # MOR-6836: one port operation, including the final close. Disconnect
         # callers share the close even while it still lets TX recover the link.
         self._serial_attempt: asyncio.Task[None] | None = None
-        self._serial_close: tuple[asyncio.Task[None], asyncio.Future[None]] | None = None
+        self._serial_close: tuple[asyncio.Task[None], asyncio.Future[None]] | None = (
+            None
+        )
 
     # ------------------------------------------------------------------
     # Backend identity
