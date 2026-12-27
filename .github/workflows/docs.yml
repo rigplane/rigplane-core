@@ -10,11 +10,6 @@ on:
       - 'scripts/build_versioned_docs.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
-    inputs:
-      source_ref:
-        description: 'One-off (MOR-6155): commit to build instead of main'
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -33,8 +28,6 @@ jobs:
     runs-on: [self-hosted, Linux, light]
     steps:
       - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Fetch the released API and archive route sources
         run: git fetch --no-tags --no-prune-tags --depth=1 origin tag "$DOCS_API_REF" tag v2.11.1
