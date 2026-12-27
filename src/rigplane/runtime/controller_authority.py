@@ -632,7 +632,24 @@ class ControllerAuthority:
             self.revoke(reason="primary_detached")
 
     def disconnect_control(self, session_id: str) -> None:
+        """End the lease of the control channel labelled ``session_id``.
+
+        A remote primary registers under its label. A local session's
+        control channels carry theirs on the ticket alone, so those are
+        looked up on their session: the channel ends its lease when its
+        transport closes, before its handler exits (MOR-6850).
+        """
         ticket = self._controls.get(session_id)
+        if ticket is None:
+            ticket = next(
+                (
+                    channel
+                    for session in self._sessions.values()
+                    for channel in (session.primary, *session.channels)
+                    if channel is not None and channel.session_id == session_id
+                ),
+                None,
+            )
         if ticket is not None:
             self.detach(ticket)
 

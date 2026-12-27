@@ -1206,6 +1206,13 @@ class ControlHandler:
                         "control: managed PTT owner disconnect failed",
                         exc_info=True,
                     )
+                # MOR-6850: the lease ends with the transport, before the
+                # worker drains what was already read. A primary's end
+                # releases the TX its session holds; it must not wait
+                # behind a queued read.
+                controller = getattr(self._radio, "_controller_authority", None)
+                if isinstance(controller, ControllerAuthority):
+                    controller.disconnect_control(self._session_id)
 
         def ingress_reply_failed() -> None:
             close_ingress()
@@ -1243,12 +1250,9 @@ class ControlHandler:
             cancelled = True
             raise
         finally:
-            # Release before waiting for any in-flight command or reply.
+            # Release before waiting for any in-flight command or reply;
+            # the lease itself ended in close_ingress().
             close_ingress()
-            # Flushes still running hold back session liveness, not the controller lease.
-            controller = getattr(self._radio, "_controller_authority", None)
-            if isinstance(controller, ControllerAuthority):
-                controller.disconnect_control(self._session_id)
             pending_flushes = self._cancel_pending_command_flushes()
             stopping = (receive_task, event_task, *self._recall_response_tasks)
             in_flight = (command_task, *self._active_command_flushes)
@@ -1515,17 +1519,29 @@ class ControlHandler:
             await self._handle_command(msg, ptt_release=ptt_release)
         elif msg_type == "controller_heartbeat":
             controller = getattr(self._radio, "_controller_authority", None)
-            if isinstance(controller, ControllerAuthority):
-                reply = self._send_direct(
-                    encode_json(controller.heartbeat(controller.capture()))
-                )
-                if ingress_reply_failed is None:
-                    await reply
-                else:
-                    # Leave the reader free to accept PTT OFF during a stalled write.
-                    self._start_background_response(
-                        reply, on_failure=ingress_reply_failed
+            # MOR-6850: a frame queued before the transport closed is still
+            # read after it; a closed transport renews nothing.
+            if isinstance(controller, ControllerAuthority) and self._ws.is_alive():
+                # A refused heartbeat is handled like a refused command:
+                # logged, never fatal to the reader, which goes on accepting
+                # PTT OFF and stop commands sent after it.
+                try:
+                    ack = encode_json(controller.heartbeat(controller.capture()))
+                except ControllerError as exc:
+                    logger.warning("control: controller heartbeat refused: %s", exc)
+                except Exception:
+                    logger.warning(
+                        "control: controller heartbeat failed", exc_info=True
                     )
+                else:
+                    reply = self._send_direct(ack)
+                    if ingress_reply_failed is None:
+                        await reply
+                    else:
+                        # Keep the reader free for PTT OFF during a stalled write.
+                        self._start_background_response(
+                            reply, on_failure=ingress_reply_failed
+                        )
         elif msg_type == "ping":
             await self._send_direct(encode_json({"type": "pong"}))
         else:
