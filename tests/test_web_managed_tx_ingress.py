@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from rigplane.capabilities import CAP_SYSTEM_SETTINGS
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.state_pipeline_contracts import (
@@ -18,7 +20,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
-from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock
@@ -185,6 +187,228 @@ def _handler(
         managed_tx_authority=authority,
     )
     return handler, server, radio
+
+
+@pytest.fixture
+async def heartbeat_channel(virtual_clock: VirtualClock):
+    start = virtual_clock.now
+
+    def elapsed() -> float:
+        return round(virtual_clock.now - start, 6)
+
+    incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    sent: list[tuple[float, dict[str, Any]]] = []
+    ingress: list[float] = []
+    lease_ended: list[float] = []
+    ack_started, ack_ready, ack_cancelled = (asyncio.Event() for _ in range(3))
+    ack_ready.set()
+
+    async def recv() -> tuple[int, bytes]:
+        msg = await incoming.get()
+        if msg is None:
+            raise EOFError
+        if msg["type"] == "controller_heartbeat":
+            ingress.append(elapsed())
+        return WS_OP_TEXT, json.dumps(msg).encode()
+
+    async def send_text(text: str) -> None:
+        msg = decode_json(text)
+        if msg["type"] == "controller_heartbeat":
+            ack_started.set()
+            try:
+                await ack_ready.wait()
+            except asyncio.CancelledError:
+                ack_cancelled.set()
+                raise
+        sent.append((elapsed(), msg))
+
+    tx = _Authority()
+    handler, server, radio = _handler(
+        tx,
+        ws=SimpleNamespace(recv=recv, send_text=send_text),
+        queue=CommandQueue(),
+    )
+    server.enqueue_control_state_baseline = lambda queue: queue.put_nowait(
+        {"type": "state_update", "data": {"type": "full", "data": {}}}
+    )
+    radio.capabilities.add(CAP_SYSTEM_SETTINGS)
+    controller = ControllerAuthority(
+        ready=lambda: True, cleanup=AsyncMock(), clock=virtual_clock
+    )
+    radio._controller_authority = controller
+    key = controller.acquire("pro")["controller_key"]
+    ticket = controller.attach(key, "primary", "websocket-test")
+    controller.register_control(ticket)
+    # Keep a way to deliver buffered frames after the authority closes the lease.
+    controller.add_channel(ticket, lambda: lease_ended.append(elapsed()))
+    with controller.bind(ticket):
+        task = asyncio.create_task(handler.run())
+    try:
+        yield SimpleNamespace(
+            send=incoming.put_nowait,
+            sent=sent,
+            ingress=ingress,
+            lease_ended=lease_ended,
+            ack_started=ack_started,
+            ack_ready=ack_ready,
+            ack_cancelled=ack_cancelled,
+            task=task,
+            controller=controller,
+            ticket=ticket,
+            server=server,
+            radio=radio,
+            tx=tx,
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        controller.revoke()
+        await controller.settle()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "delays",
+    [(1,) * 6, (0.5,) * 12, (7,), (1,) * 5, (5.4,), ()],
+    ids=["six-1s", "twelve-0.5s", "one-7s", "five-1s", "one-5.4s", "idle"],
+)
+async def test_heartbeat_cadence_with_queued_reads(
+    heartbeat_channel, virtual_clock, delays
+) -> None:
+    channel = heartbeat_channel
+    reads = iter(enumerate(delays))
+
+    async def get_system_time() -> tuple[int, int]:
+        index, delay = next(reads)
+        await asyncio.sleep(delay)
+        return 12, index
+
+    channel.radio.get_system_time = AsyncMock(side_effect=get_system_time)
+    for tick in range(21):
+        if not channel.lease_ended:
+            if tick == 1:
+                for index in range(len(delays)):
+                    channel.send(
+                        {"type": "cmd", "name": "get_system_time", "id": index}
+                    )
+            if tick % 4 == 0:
+                channel.send({"type": "controller_heartbeat"})
+            channel.send({"type": "subscribe", "streams": ["state"]})
+        await virtual_clock.elapse(0 if tick == 20 else 0.5)
+
+    acks = [
+        (t, msg["generation"])
+        for t, msg in channel.sent
+        if msg["type"] == "controller_heartbeat"
+    ]
+    ack_times = [t for t, _ in acks]
+    lost_at = next(iter(channel.lease_ended), None)
+    trace = (
+        f"heartbeat ingress (s)={channel.ingress}, ACKs (s)={ack_times}, "
+        f"lease loss (s)={lost_at}"
+    )
+    print(trace)
+    expected = [0, 2, 4, 6, 8, 10]
+    assert channel.ingress == ack_times == expected, trace
+    assert not channel.lease_ended and not channel.task.done(), trace
+    assert all(generation == channel.ticket.generation for _, generation in acks), trace
+    with channel.controller.bind(channel.ticket):
+        assert channel.controller.capture() is channel.ticket
+    snapshots = [t for t, msg in channel.sent if msg["type"] == "state_update"]
+    assert snapshots == [0, *(tick / 2 for tick in range(21))], trace
+    responses = [msg for _, msg in channel.sent if msg["type"] == "response"]
+    assert [(msg["id"], msg["ok"], msg.get("result")) for msg in responses] == [
+        (index, True, {"hour": 12, "minute": index}) for index in range(len(delays))
+    ], trace
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("end", ["expired", "closed", "revoked", "superseded"])
+async def test_heartbeat_cannot_renew_ended_session(
+    heartbeat_channel, virtual_clock, end
+) -> None:
+    channel = heartbeat_channel
+    controller, ticket = channel.controller, channel.ticket
+    channel.send({"type": "controller_heartbeat"})
+    await virtual_clock.elapse(0)
+    assert channel.sent[-1][1]["type"] == "controller_heartbeat"
+    if end == "expired":
+        await virtual_clock.elapse(5.75)
+        assert controller.is_session_owner(ticket.tx_owner)
+        assert not channel.lease_ended
+        await virtual_clock.elapse(0.25)
+        assert channel.lease_ended == [6]
+    elif end == "closed":
+        controller.disconnect_control(ticket.session_id)
+    else:
+        controller.revoke()
+        if end == "superseded":
+            key = controller.acquire("pro")["controller_key"]
+            replacement = controller.attach(key, "primary", "replacement")
+            assert replacement.generation > ticket.generation
+
+    assert not controller.is_session_owner(ticket.tx_owner)
+    channel.send({"type": "controller_heartbeat"})
+    await virtual_clock.elapse(0)
+    assert channel.ingress == [0, 6 if end == "expired" else 0]
+    assert channel.task.done()
+    with pytest.raises(ControllerError, match="controller_invalid"):
+        await channel.task
+    acks = [t for t, msg in channel.sent if msg["type"] == "controller_heartbeat"]
+    assert acks == [0]
+    if end == "superseded":
+        active = controller.status(key=key)["heartbeat_trace"]["active"]
+        assert active is not None and active["last_heartbeat_age_ms"] is None
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("end", ["cancel", "eof"])
+@pytest.mark.parametrize("slow_ack", [False, True])
+async def test_ptt_off_and_cleanup_with_heartbeat_reply(
+    heartbeat_channel, virtual_clock, end, slow_ack
+) -> None:
+    channel = heartbeat_channel
+    channel.tx.intent = "ptt:websocket-test"
+    channel.tx.start_ptt_submission = MagicMock(
+        side_effect=lambda on, owner: asyncio.create_task(
+            channel.tx.submit_ptt(on, owner)
+        )
+    )
+    if slow_ack:
+        channel.ack_ready.clear()
+    channel.send({"type": "controller_heartbeat"})
+    await virtual_clock.elapse(0)
+    assert channel.ack_started.is_set()
+
+    channel.send({"type": "cmd", "name": "ptt_off", "id": "release"})
+    await virtual_clock.elapse(0)
+    channel.tx.start_ptt_submission.assert_called_once_with(False, "websocket-test")
+    assert channel.tx.intent == "rx"
+    assert channel.sent[-1][1] == {
+        "type": "response",
+        "id": "release",
+        "ok": True,
+        "result": {},
+    }
+    ack_sent = any(msg["type"] == "controller_heartbeat" for _, msg in channel.sent)
+    assert ack_sent == (not slow_ack)
+
+    if end == "cancel":
+        channel.task.cancel()
+    else:
+        channel.send(None)
+    await virtual_clock.elapse(0)
+    assert channel.task.done()
+    if end == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await channel.task
+    else:
+        await channel.task
+    assert channel.ack_cancelled.is_set() == slow_ack
+    assert not channel.controller.is_session_owner(channel.ticket.tx_owner)
+    assert not channel.server.command_queue.session_is_live("websocket-test")
+    channel.server.unregister_control_event_queue.assert_called_once()
 
 
 @pytest.mark.asyncio
