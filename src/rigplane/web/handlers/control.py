@@ -246,7 +246,7 @@ _TX_OWNER_PARAM = "_tx_owner"
 _TX_HOLDER_CONFLICT = "another client is transmitting"
 
 
-class _CwTxHeldByOther(ControllerError):
+class _CwTxHeldByOther(ControllerError):  # type: ignore[misc, unused-ignore]
     def __init__(self) -> None:
         super().__init__(ManagedTxRefusalReason.TX_HELD_BY_OTHER)
 
