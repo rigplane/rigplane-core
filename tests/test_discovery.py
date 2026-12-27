@@ -3189,9 +3189,10 @@ class TestProbeGoodbyeWhenHoldingNoSession:
         assert fake.closed
 
     async def test_cancellation_racing_the_reply_still_says_goodbye(self) -> None:
-        # The worker parks inside its goodbye send, right after the reply,
-        # and the awaiting task is cancelled there. The goodbye must not
-        # depend on that task: it goes out as soon as the send can proceed.
+        # A cancel cannot reach the probe's worker thread: the CancelledError
+        # comes out only after the worker is done, the goodbye already sent
+        # and nothing after it. A second cancel while waiting is held back
+        # the same way instead of cutting the wait short.
         addr = ("192.168.1.50", 50001)
         reply = _i_am_here(0xDEADBEEF)
         at_goodbye, release = Event(), Event()
@@ -3206,32 +3207,34 @@ class TestProbeGoodbyeWhenHoldingNoSession:
             probe = asyncio.ensure_future(
                 probe_lan_radio("192.168.1.50", holds_no_session=True)
             )
-            try:
-                await await_until(
-                    at_goodbye.is_set,
-                    timeout=_FAKE_WAIT_S,
-                    description="probe reached its goodbye",
-                )
-                assert fake.received == [(reply, addr)]
-                assert fake.goodbyes == []
-                probe.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await probe
-                assert fake.goodbyes == []  # parked still: the cancel sent nothing
-            finally:
-                release.set()
             await await_until(
-                lambda: fake.closed,
+                at_goodbye.is_set,
                 timeout=_FAKE_WAIT_S,
-                description="probe socket closed after its goodbye",
+                description="probe reached its goodbye",
             )
-
-        [(goodbye, to)] = fake.goodbyes
-        assert (goodbye, to) == (
-            _disconnect_packet(_sender_id(fake.sent[0]), 0xDEADBEEF),
-            addr,
-        )
-        assert fake.sent[-1] == goodbye
+            assert fake.received == [(reply, addr)]
+            assert fake.goodbyes == []  # parked still: nothing sent yet
+            probe.cancel()
+            await asyncio.sleep(0)  # let the first cancel land in the goodbye wait
+            probe.cancel()  # a second cancel must not cut that wait short
+            await asyncio.sleep(0)  # let the second cancel land there too
+            assert not probe.done()  # still waiting for the worker, not cancelled
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+            # The cancellation came out only after the worker: the goodbye
+            # is already there, last, and the socket is closed, so nothing
+            # more can be sent afterwards.
+            [(goodbye, to)] = fake.goodbyes
+            assert (goodbye, to) == (
+                _disconnect_packet(_sender_id(fake.sent[0]), 0xDEADBEEF),
+                addr,
+            )
+            assert fake.sent[-1] == goodbye
+            assert fake.closed
+            sent = len(fake.sent)
+            await asyncio.sleep(0)
+            assert len(fake.sent) == sent
 
 
 class TestScanDefaultSendsNoGoodbye:
@@ -3398,9 +3401,10 @@ class TestScanGoodbyeWhenHoldingNoSession:
         assert fake.closed
 
     async def test_cancelling_the_scan_task_still_says_goodbye(self) -> None:
-        # A cancel cannot reach the scan's worker thread; the goodbye must
-        # not wait on the cancelled task resuming after it. The worker
-        # parks inside the goodbye send while the task is cancelled.
+        # A cancel cannot reach the scan's worker thread: the CancelledError
+        # comes out only after the worker is done, the goodbye already sent
+        # and nothing after it. A second cancel while waiting is held back
+        # the same way instead of cutting the wait short.
         addr = ("192.168.1.91", 50001)
         reply = _i_am_here(0x600D5E1)
         at_goodbye, release = Event(), Event()
@@ -3415,31 +3419,34 @@ class TestScanGoodbyeWhenHoldingNoSession:
             scan = asyncio.ensure_future(
                 discover_lan_radios(timeout=3.0, holds_no_session=True)
             )
-            try:
-                await await_until(
-                    at_goodbye.is_set,
-                    timeout=_FAKE_WAIT_S,
-                    description="scan reached its goodbye",
-                )
-                assert fake.received == [(reply, addr)]
-                scan.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await scan
-                assert fake.goodbyes == []  # parked still: the cancel sent nothing
-            finally:
-                release.set()
             await await_until(
-                lambda: fake.closed,
+                at_goodbye.is_set,
                 timeout=_FAKE_WAIT_S,
-                description="scan socket closed after its goodbye",
+                description="scan reached its goodbye",
             )
-
-        [(goodbye, to)] = fake.goodbyes
-        assert (goodbye, to) == (
-            _disconnect_packet(_sender_id(fake.sent[0]), 0x600D5E1),
-            addr,
-        )
-        assert fake.sent[-1] == goodbye
+            assert fake.received == [(reply, addr)]
+            assert fake.goodbyes == []  # parked still: nothing sent yet
+            scan.cancel()
+            await asyncio.sleep(0)  # let the first cancel land in the goodbye wait
+            scan.cancel()  # a second cancel must not cut that wait short
+            await asyncio.sleep(0)  # let the second cancel land there too
+            assert not scan.done()  # still waiting for the worker, not cancelled
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await scan
+            # The cancellation came out only after the worker: the goodbye
+            # is already there, last, and the socket is closed, so nothing
+            # more can be sent afterwards.
+            [(goodbye, to)] = fake.goodbyes
+            assert (goodbye, to) == (
+                _disconnect_packet(_sender_id(fake.sent[0]), 0x600D5E1),
+                addr,
+            )
+            assert fake.sent[-1] == goodbye
+            assert fake.closed
+            sent = len(fake.sent)
+            await asyncio.sleep(0)
+            assert len(fake.sent) == sent
 
 
 class _BindingRadio(asyncio.DatagramProtocol):
