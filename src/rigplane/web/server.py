@@ -3,7 +3,8 @@
 Implements:
 - Minimal asyncio HTTP server (no external deps)
 - RFC 6455 WebSocket upgrade
-- HTTP endpoints: GET /, GET /api/v1/info, GET /api/v1/capabilities
+- HTTP endpoints: GET /, GET /api/v1/info, GET /api/v1/capabilities,
+  GET /api/v1/commands/vocabulary
 - WebSocket channels: /api/v1/ws, /api/v1/scope, /api/v1/audio
 
 Architecture
@@ -5886,6 +5887,31 @@ class WebServer:
         priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
         return next(
             (source_id for source_id in priority if source_id in available), None
+        )
+
+    async def _serve_command_vocabulary(self, writer: asyncio.StreamWriter) -> None:
+        """GET /api/v1/commands/vocabulary (MOR-5020 runtime contract).
+
+        Serves the published command vocabulary -- the same document
+        ``contracts/command-vocabulary.json`` carries, built from the same
+        source (``web.command_vocabulary``). Static per build: no radio state,
+        no provider generation churn, no snapshot guard. Clients pair it with
+        ``/api/v1/capabilities`` to derive command surfaces per radio.
+        """
+        # Function-level import: the builder pulls in the web handler tier
+        # (``handlers.control``), which imports this module -- the cycle is
+        # resolved at call time exactly like the sibling handler imports.
+        from .command_vocabulary import build_command_vocabulary
+
+        body = json.dumps(build_command_vocabulary(), sort_keys=True).encode(
+            "utf-8"
+        )
+        await _send_response(
+            writer,
+            200,
+            "OK",
+            body,
+            {"Content-Type": "application/json"},
         )
 
     async def _serve_capabilities(

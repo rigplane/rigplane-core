@@ -25,6 +25,7 @@ import pytest
 from pydantic import BaseModel
 
 from rigplane.core.command_service import _command_target
+from rigplane.web import command_vocabulary
 from rigplane.web.handlers.command_metadata import (
     COMMAND_METADATA,
     UNCLASSIFIED,
@@ -171,7 +172,7 @@ def test_unclassified_command_is_forbidden() -> None:
     assert UNCLASSIFIED.effect_class is EffectClass.FORBIDDEN
     assert UNCLASSIFIED.params is None
     generator = _load_generator()
-    assert generator._metadata("no_such_command") == {
+    assert command_vocabulary._metadata_entry("no_such_command") == {
         "effect_class": "forbidden",
         "params": None,
         "state_field": None,

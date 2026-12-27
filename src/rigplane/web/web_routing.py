@@ -796,6 +796,8 @@ async def _handle_route_tail_get(
         await server._serve_state(writer, headers)
     elif path == "/api/v1/capabilities":
         await server._serve_capabilities(writer, headers)
+    elif path == "/api/v1/commands/vocabulary":
+        await server._serve_command_vocabulary(writer)
     elif path == "/api/v1/dx/spots":
         await server._serve_dx_spots(writer)
     elif path == "/api/v1/band-plan/segments":
@@ -865,6 +867,9 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(("GET", "HEAD"), "/api/v1/runtime", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/state", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/capabilities", _handle_route_tail_get),
+    ApiRoute(
+        ("GET", "HEAD"), "/api/v1/commands/vocabulary", _handle_route_tail_get
+    ),
     ApiRoute(("GET", "HEAD"), "/api/v1/dx/spots", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/band-plan/segments", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/band-plan/layers", _handle_route_tail_get),
@@ -1209,6 +1214,8 @@ async def _dispatch_http_routes(
         await server._serve_state(writer, headers)
     elif path == "/api/v1/capabilities":
         await server._serve_capabilities(writer, headers)
+    elif path == "/api/v1/commands/vocabulary":
+        await server._serve_command_vocabulary(writer)
     elif path == "/api/v1/dx/spots":
         await server._serve_dx_spots(writer)
     elif path == "/api/v1/band-plan/segments":
