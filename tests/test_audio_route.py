@@ -131,13 +131,17 @@ def test_packet_mode_network_input_follows_the_typed_role_not_the_label(
     from rigplane.radio import IcomRadio
     from rigplane.rig_loader import load_rig
 
-    template = (
-        Path(__file__).resolve().parent.parent / "rigs" / "ic9700.toml"
-    ).read_text()
+    rigs_dir = Path(__file__).resolve().parent.parent / "rigs"
+    template = (rigs_dir / "ic9700.toml").read_text()
     declared = '{ value = 5, name = "LAN", role = "network" }'
     assert declared in template
     radio = IcomRadio("192.0.2.1", model="IC-9700")
     path = tmp_path / "ic9700-relabeled.toml"
+    # ic9700 references the shared CTCSS catalog, which the loader looks up
+    # next to the profile: copy it beside the relabelled copy before loading.
+    (tmp_path / "_ctcss_tables_v1.toml").write_text(
+        (rigs_dir / "_ctcss_tables_v1.toml").read_text()
+    )
 
     # Same value, same role, another label: still the network input.
     path.write_text(
