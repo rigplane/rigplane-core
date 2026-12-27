@@ -99,7 +99,9 @@ async def assemble(
         radio._serial_civ_link = path
         radio._conn_state = RadioConnectionState.CONNECTED
         radio._session_lifecycle = SimpleNamespace(
-            disconnect=AsyncMock(side_effect=path.close)
+            disconnect=AsyncMock(side_effect=path.close),
+            # MOR-6836: the owner's teardown drains an in-flight recovery.
+            stop_recovery=AsyncMock(),
         )
         radio._control_phase._stop_watchdog = lambda: None
         radio._control_phase._stop_reconnect = lambda: None

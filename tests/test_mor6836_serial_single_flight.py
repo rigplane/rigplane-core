@@ -13,10 +13,13 @@ the first line of ``disconnect()`` until the port is closed no recovery is
 admitted (a plain connection error), the in-flight run is ended and drained
 before the port is torn down, its live callers get that error rather than a
 ``CancelledError`` they would read as their own shutdown, and a cancellation
-of ``disconnect()`` never skips the physical close.  The policy ladder
-(``soft_reconnect``) keeps its behaviour: a cancelled coalesced caller still
-cancels the shared run.  These tests drive the real serial radio and the real
-lifecycle on the existing fake link, on the virtual clock only.
+of ``disconnect()`` never skips the physical close: it is held back
+everywhere in the teardown but its two steps built to take it (the managed
+TX release, the pump join), where it is handed over as before.  The policy
+ladder (``soft_reconnect``) keeps its behaviour: a cancelled coalesced
+caller still cancels the shared run.  These tests drive the real serial
+radio and the real lifecycle on the existing fake link, on the virtual
+clock only.
 
 Most tests here fail on the old code: each caller reopened the port on its
 own (the open count), a disconnect left a shared run opening the port after
@@ -889,6 +892,74 @@ async def test_cancelled_disconnect_still_closes_the_port(
         await asyncio.gather(first, return_exceptions=True)
         if disconnect_task is not None:
             await asyncio.gather(disconnect_task, return_exceptions=True)
+        await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.timeout(30)
+async def test_cancelled_disconnect_abandons_the_pump_join_it_reaches_later(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cancel lands before the teardown's pump join, and reaches it there.
+
+    ``test_serial_pump_join_cancellation`` pins the cancel landing in the
+    join itself.  The teardown is shielded everywhere else, so a cancel that
+    lands while it is still in its audio cleanup must wait for the join and
+    abandon it there, as ``stop_pump`` does for a cancelled stopper
+    (MOR-2081): held until the pump lets go, it would never come — this
+    pump swallowed its own cancellation — and the cancelled caller would
+    hang on a close only it was waiting for.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _GateSerialLink()
+    radio = _gate_radio(link)
+    await _connect_driven(radio, virtual_clock)
+    await radio._stop_civ_data_watchdog()
+    await radio._civ_runtime.stop_pump()
+    # The link's own teardown (the RECONNECTING branch) joins the pump.
+    radio._conn_state = RadioConnectionState.RECONNECTING
+    joining = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def _pump_that_swallows_its_cancel() -> None:
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            joining.set()
+            await blocked.wait()
+
+    radio._civ_rx_task = asyncio.create_task(_pump_that_swallows_its_cancel())
+    in_cleanup = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    real_cleanup = radio._stop_serial_audio_driver
+
+    async def _held_audio_cleanup() -> None:
+        in_cleanup.set()
+        await cleanup_release.wait()
+        await real_cleanup()
+
+    radio._stop_serial_audio_driver = _held_audio_cleanup  # type: ignore[method-assign]
+
+    disconnect_task = asyncio.create_task(radio.disconnect())
+    try:
+        await _until(virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup")
+        disconnect_task.cancel()
+        await _settled(virtual_clock)
+        assert not disconnect_task.done(), "the teardown was abandoned"
+
+        cleanup_release.set()
+        await _until(virtual_clock, joining.is_set, "the pump join")
+        await _until(virtual_clock, disconnect_task.done, "the cancelled disconnect")
+        with pytest.raises(asyncio.CancelledError):
+            await disconnect_task
+        assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert not link.connected
+        assert radio._civ_rx_task is None
+        assert not radio._serial_owner_stopping
+    finally:
+        blocked.set()
+        cleanup_release.set()
+        await asyncio.gather(disconnect_task, return_exceptions=True)
         await _disconnect_driven(radio, virtual_clock)
 
 

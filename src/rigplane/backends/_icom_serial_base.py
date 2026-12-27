@@ -217,6 +217,33 @@ class _SerialSessionMechanism:
         )
 
 
+class _SerialTeardownSteps:
+    """Where one ``disconnect()``'s teardown is, for its caller's cancellation.
+
+    MOR-6836: ``disconnect()`` runs the teardown as a task shielded from its
+    caller's cancellation, so the close completes whatever became of that
+    caller.  Two steps of the teardown are built to take a cancel and close
+    anyway — the managed TX release
+    (``release_managed_tx_before_retirement`` re-raises it once the body has
+    run) and the teardown's own pump join (``defer_pump_cancellation``,
+    MOR-2081) — and there, and only there, the cancel is handed to the
+    teardown task.  ``cancel_step`` is resolved while the teardown is
+    inside such a step and pending otherwise: a caller cancelled earlier
+    waits on it and cancels the task exactly there.
+    """
+
+    def __init__(self) -> None:
+        self.cancel_step: asyncio.Future[None] = (
+            asyncio.get_running_loop().create_future()
+        )
+
+    def enter(self) -> None:
+        self.cancel_step.set_result(None)
+
+    def leave(self) -> None:
+        self.cancel_step = asyncio.get_running_loop().create_future()
+
+
 class _IcomSerialRadioBase(CoreRadio):
     """Base for all Icom serial-backend radios.
 
@@ -824,11 +851,14 @@ class _IcomSerialRadioBase(CoreRadio):
         already-advanced owner-stop epoch, reopened the port after the
         teardown returned and latched CONNECTED on it — and a cancellation
         of this call never skips the physical close: the teardown runs to
-        the closed port first, then the cancel goes on.  ``connect()``
-        works normally afterwards.
+        the closed port first, then the cancel goes on.  It reaches the
+        teardown only where the teardown is built to take it and close
+        anyway (:class:`_SerialTeardownSteps`), as before the teardown ran
+        as a task of its own.  ``connect()`` works normally afterwards.
         """
         self._serial_owner_stopping = True
-        teardown = asyncio.ensure_future(self._teardown_serial_link())
+        steps = _SerialTeardownSteps()
+        teardown = asyncio.ensure_future(self._teardown_serial_link(steps))
         self._serial_teardown_task = teardown
         teardown.add_done_callback(self._serial_link_torn_down)
         try:
@@ -836,8 +866,32 @@ class _IcomSerialRadioBase(CoreRadio):
         except asyncio.CancelledError:
             # Not a reason to leave the port open: the teardown ends first.
             with suppress(asyncio.CancelledError, Exception):
-                await teardown
+                await self._await_teardown_of_cancelled_disconnect(teardown, steps)
             raise
+
+    @staticmethod
+    async def _await_teardown_of_cancelled_disconnect(
+        teardown: asyncio.Task[None], steps: _SerialTeardownSteps
+    ) -> None:
+        """Wait out the teardown of a cancelled ``disconnect()``.
+
+        The caller's cancel is held back everywhere except in the teardown's
+        steps that are built to take it and close anyway: once the teardown
+        is inside one, the task is cancelled there.  Without that, a pump
+        which swallowed its own cancellation held the join — and with it
+        the close — for good, and a managed TX release waited on another
+        retirement to the end of its budget first.  Everywhere else (the
+        watchdog stop, the recovery drain, the audio cleanup, the close
+        itself) the teardown runs on untouched, and the caller raises its
+        cancel once it has ended.
+        """
+        while not teardown.done():
+            step = steps.cancel_step
+            if step.done():
+                teardown.cancel()
+                break
+            await asyncio.wait({teardown, step}, return_when=asyncio.FIRST_COMPLETED)
+        await teardown
 
     def _serial_link_torn_down(self, teardown: asyncio.Task[None]) -> None:
         """The teardown ended with the port closed: recovery and ``connect()``
@@ -852,10 +906,14 @@ class _IcomSerialRadioBase(CoreRadio):
             self._serial_teardown_task = None
             self._serial_owner_stopping = False
 
-    async def _teardown_serial_link(self) -> None:
+    async def _teardown_serial_link(self, steps: _SerialTeardownSteps) -> None:
+        # The managed TX release takes the caller's cancel and closes anyway:
+        # it re-raises that cancel once the body below has run.
+        steps.enter()
         async with release_managed_tx_before_retirement(
             self, self._civ_transport, eligible=self._serial_io_available()
         ):
+            steps.leave()
             self._invalidate_serial_audio_tree()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 self._advance_civ_generation("serial-disconnect")
@@ -889,9 +947,16 @@ class _IcomSerialRadioBase(CoreRadio):
             await self._stop_serial_audio_driver()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 await self._stop_civ_worker()
-                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
-                    self._stop_civ_rx_pump()
-                )
+                # The pump join takes the caller's cancel and closes anyway
+                # (MOR-2081): cancelled here, ``stop_pump`` gives up waiting
+                # for a pump that swallowed its own cancellation.
+                steps.enter()
+                try:
+                    pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                        self._stop_civ_rx_pump()
+                    )
+                finally:
+                    steps.leave()
                 await self._serial_session.disconnect()
                 self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
                 self._civ_transport = None
@@ -902,6 +967,9 @@ class _IcomSerialRadioBase(CoreRadio):
                 if pump_cancelled:
                     raise asyncio.CancelledError
                 return
+            # The LAN-style close runs as one shielded step: a cancel landing
+            # in its audio or token awaits would cut it short and leave its
+            # state half-written; it ends, then the caller's cancel goes on.
             pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
                 super().disconnect()
             )
