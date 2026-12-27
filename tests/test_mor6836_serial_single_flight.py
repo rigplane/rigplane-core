@@ -780,9 +780,7 @@ async def test_no_recovery_is_admitted_until_the_port_is_closed(
 
     disconnect_task = asyncio.create_task(radio.disconnect())
     try:
-        await _until(
-            virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup"
-        )
+        await _until(virtual_clock, in_cleanup.is_set, "the teardown's audio cleanup")
         assert radio._civ_transport is not None  # the old shim is still live
 
         late = radio._civ_runtime._get_or_start_fast_reconnect_task()
