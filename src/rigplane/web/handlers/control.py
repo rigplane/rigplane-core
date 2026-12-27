@@ -837,10 +837,9 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
 @dataclass(frozen=True, slots=True)
 class _PttRelease:
     submission: asyncio.Task[ManagedTxSubmission]
-    press_pending: bool
 
 
-_PendingControlCommand = tuple[dict[str, Any], _PttRelease | None, bool]
+_PendingControlCommand = tuple[dict[str, Any], _PttRelease | None]
 
 
 class ControlHandler:
@@ -1106,7 +1105,6 @@ class ControlHandler:
         self._last_ptt_on = False
         # The FIFO stamps a press with the release most recently read.
         self._ptt_release: _PttRelease | None = None
-        self._pending_ptt_presses = 0
         self._managed_tx_authority = managed_tx_authority
         self._subscribed_streams: set[str] = set()
         self._event_queue: BoundedQueue[dict[str, Any]] = BoundedQueue(
@@ -1264,8 +1262,6 @@ class ControlHandler:
                     *stopping, *pending_flushes, *in_flight, return_exceptions=True
                 )
             finally:
-                # A stopped worker can leave unread entries in its FIFO.
-                self._pending_ptt_presses = 0
                 # Keep session liveness until the FIFO and active flushes settle.
                 self._publish_session_liveness(live=False)
                 try:
@@ -1329,12 +1325,8 @@ class ControlHandler:
                 if pending_flushes:
                     await asyncio.gather(*pending_flushes, return_exceptions=True)
                 return
-            msg, ptt_release, is_press = item
-            try:
-                await self._handle_message(msg, ptt_release=ptt_release)
-            finally:
-                if is_press:
-                    self._pending_ptt_presses -= 1
+            msg, ptt_release = item
+            await self._handle_message(msg, ptt_release=ptt_release)
 
     async def _event_sender_loop(self) -> None:
         """Drain event queue and forward events to WebSocket."""
@@ -1482,7 +1474,6 @@ class ControlHandler:
             await self._handle_message(msg)
             return
 
-        is_press = False
         if msg.get("type") == "cmd":
             name, params = msg.get("name"), msg.get("params")
             if params is None:
@@ -1502,14 +1493,7 @@ class ControlHandler:
                     release_reply_failed=release_reply_failed,
                 )
                 return
-            is_press = name == "ptt_on" or (
-                name == "ptt"
-                and isinstance(params, dict)
-                and params.get("state") is True
-            )
-        commands.put_nowait((msg, self._ptt_release, is_press))
-        if is_press:
-            self._pending_ptt_presses += 1
+        commands.put_nowait((msg, self._ptt_release))
 
     async def _handle_message(
         self,
@@ -1964,8 +1948,7 @@ class ControlHandler:
                 # Install the authority's same-owner cancellation before the
                 # reader yields, even if the poller can run on its next turn.
                 ptt_release = _PttRelease(
-                    authority.start_ptt_submission(False, self._tx_owner),
-                    press_pending=self._pending_ptt_presses > 0,
+                    authority.start_ptt_submission(False, self._tx_owner)
                 )
                 self._ptt_release = ptt_release
                 self._last_ptt_on = False
@@ -2436,15 +2419,7 @@ class ControlHandler:
                 and ptt_release is not self._ptt_release
             ):
                 return {"superseded": True}
-            if not (
-                not on
-                and ptt_release is not None
-                and ptt_release.press_pending
-                and submission.outcome is ManagedTxOutcome.REJECTED
-                and reason is ManagedTxRefusalReason.OTHER
-                and submission.transition.state.intent.kind is ManagedTxIntentKind.RX
-            ):
-                raise _ManagedPttRefused("managed PTT admission rejected", reason)
+            raise _ManagedPttRefused("managed PTT admission rejected", reason)
         server, radio = self._server, self._radio
         if (
             on

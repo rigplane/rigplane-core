@@ -34,6 +34,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxOutcome,
     ReleasePlan,
 )
+from rigplane.testing.timing import VirtualClock
 
 
 @dataclass
@@ -217,7 +218,7 @@ class _Answering:
     """
 
     answers: bool
-    clock: FakeClock | None = None
+    clock: FakeClock | VirtualClock | None = None
     period: float = 0.0
     last: float = float("-inf")
 
@@ -623,6 +624,40 @@ async def test_tot_expiry_uses_the_single_scheduler_and_force_off() -> None:
     assert fence.calls == 1
     assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
     await managed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_ptt_up_after_unconfirmed_tot_release_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    lane, fence = FakeLane(), FakeFence()
+    probe = _Answering(False, clock=virtual_clock)
+    managed = ManagedTxAuthority(
+        lane,
+        FakeConfigStore(10),
+        fence,
+        provider_generation=7,
+        clock=virtual_clock,
+        radio_tx=probe,
+    )
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.answers = True
+        lane.results.extend([ActuationResult.UNCERTAIN] * 20)
+        await virtual_clock.elapse_until(
+            lambda: fence.unrecorded_tx, limit=20, description="unconfirmed TOT release"
+        )
+        state = (await managed.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX
+        assert not state.release_required
+        written = list(lane.effects)
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.REJECTED
+        assert lane.effects == written
+    finally:
+        lane.results.clear()
+        await managed.force_off()
+        await managed.close()
 
 
 @pytest.mark.asyncio
@@ -1945,7 +1980,8 @@ async def test_provider_config_and_unreduced_mutations_signal_subscribers() -> N
         assert (await managed.set_tot_seconds(30)).timeout_seconds == 30
         assert len(changes) == 1, changes
         changes.clear()
-        assert await managed.ptt_up("nobody") is ManagedTxOutcome.REJECTED
+        # MOR-6828: an unkey with nothing keyed is an accepted no-op.
+        assert await managed.ptt_up("nobody") is ManagedTxOutcome.ACCEPTED
         assert changes == []
 
         # The no-generation ptt_up replacement mutates outside _reduce_locked.
@@ -1960,6 +1996,91 @@ async def test_provider_config_and_unreduced_mutations_signal_subscribers() -> N
         if managed._provider_generation is None:
             await managed.provider_available(9)
         await managed.force_off()
+        await managed.close()
+
+
+@pytest.mark.parametrize("generation", [7, None], ids=("provider", "no-provider"))
+async def test_ptt_up_with_nothing_keyed_is_an_accepted_no_op(
+    generation: int | None,
+) -> None:
+    """MOR-6828: an unkey with nothing keyed is taken, and writes nothing.
+
+    With or without a provider the state, the lane and the subscribers are
+    left as they were: there is no release to run and nothing to signal.
+    """
+    managed, _, _, _, fence, lane = authority(generation=generation)
+    changes: list[None] = []
+    unsubscribe = managed.subscribe_changes(lambda: changes.append(None))
+    try:
+        before = await managed.snapshot()
+        assert await managed.ptt_up("nobody") is ManagedTxOutcome.ACCEPTED
+        assert await managed.snapshot() == before
+        assert lane.effects == []
+        assert lane.guards == [] and fence.calls == 0
+        assert changes == [], "a no-op must not signal subscribers"
+    finally:
+        unsubscribe()
+        await managed.close()
+
+
+async def test_ptt_up_leaves_an_owed_release_on_the_books() -> None:
+    """MOR-6828: an unkey during an owed release is a no-op, never a takeover.
+
+    A keyed and lost its link; the station owes A's release. B's unkey,
+    with nothing of B's keyed, is taken and changes nothing: the debt and
+    its retries are neither B's to run nor B's to clear.
+    """
+    managed, _, _, _, _, lane = authority()
+    try:
+        assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+        await managed.provider_unavailable()
+        owed = await managed.snapshot()
+        assert owed.state.intent.kind is ManagedTxIntentKind.RX
+        assert owed.state.release_required
+        written = list(lane.effects)
+        assert await managed.ptt_up("b") is ManagedTxOutcome.ACCEPTED
+        assert await managed.snapshot() == owed
+        assert lane.effects == written
+    finally:
+        await managed.provider_available(8)
+        await managed.close()
+
+
+async def test_holders_unkey_is_admitted_after_ingress_closes_for_shutdown() -> None:
+    """MOR-6828: closing the ingress stops new keying, never a held release."""
+    managed, _, _, _, _, lane = authority()
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        managed.close_ingress_for_shutdown()
+        release = await managed.submit_ptt(False, "owner")
+        assert release.outcome is ManagedTxOutcome.ACCEPTED
+        await release.wait_settlement()
+        state = (await managed.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX
+        assert not state.release_required and state.pending_effect is None
+        assert [effect.operation for effect in lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+        # Keying stays closed, and the refusal writes nothing.
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await managed.ptt_down("owner")
+        assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
+    finally:
+        await managed.close()
+
+
+async def test_an_idle_unkey_after_ingress_closes_is_still_a_no_op() -> None:
+    """MOR-6828: closed ingress adds no release to an unkey of nothing."""
+    managed, _, _, _, _, lane = authority()
+    try:
+        managed.close_ingress_for_shutdown()
+        assert await managed.ptt_up("nobody") is ManagedTxOutcome.ACCEPTED
+        assert lane.effects == []
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await managed.ptt_down("nobody")
+        assert lane.effects == []
+    finally:
         await managed.close()
 
 
