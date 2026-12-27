@@ -410,6 +410,11 @@ class _IcomSerialRadioBase(CoreRadio):
         # connect or soft_reconnect that returned into the hold); the
         # hold's completion (``_serial_identity_reread_loop``) consumes it.
         self._serial_deferred_audio: tuple[_AudioSnapshot, int, int] | None = None
+        # MOR-6836: True while one ``soft_reconnect`` is between its start
+        # and its end — tearing the link down, opening the port, gating
+        # the identity. A second caller in that span gets the connection
+        # error a failed attempt gives (see ``soft_reconnect``).
+        self._serial_soft_reconnect_running = False
 
     # ------------------------------------------------------------------
     # Backend identity
@@ -792,6 +797,12 @@ class _IcomSerialRadioBase(CoreRadio):
                 raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
+        """Recover the link: reopen the port and gate the identity.
+
+        One attempt at a time. The two no-op returns are as before: a link
+        that already recovered, and a link the identity phase owns
+        (MOR-3064).
+        """
         if (
             self._serial_session.ready
             and self._civ_transport is not None
@@ -817,6 +828,33 @@ class _IcomSerialRadioBase(CoreRadio):
             # ready, ``disconnect`` — does not own it and reopens as
             # before.
             return
+
+        # MOR-6836: one attempt at a time. Between the start and the end of
+        # a soft_reconnect — tearing the link down, opening the port,
+        # gating the identity — a second caller used to run its own
+        # teardown and open the port again under the first (six opens in
+        # 0.48 s after a USB port came back: the serial watchdog against a
+        # command waiter's fast reconnect). It now gets the connection
+        # error a failed attempt gives: the watchdog backs off, a command
+        # waiter waits as it does for a failed attempt, and nobody gets a
+        # CancelledError. A plain bool, cleared in ``finally`` — no task is
+        # shared, and ``disconnect`` does not wait on it.
+        if self._serial_soft_reconnect_running:
+            message = (
+                f"Failed to reconnect serial session on {self._serial_device}: "
+                "another reconnect is already in progress"
+            )
+            failure = ConnectionError(message)
+            failure.serial_open_os_error = None
+            raise failure
+        self._serial_soft_reconnect_running = True
+        try:
+            await self._soft_reconnect_attempt()
+        finally:
+            self._serial_soft_reconnect_running = False
+
+    async def _soft_reconnect_attempt(self) -> None:
+        """One port reopen and identity gate: the body of ``soft_reconnect``."""
 
         # MOR-3436: per-attempt owner-stop epoch, captured before the
         # first await, for the audio tail at this reconnect's completion.
@@ -1400,13 +1438,23 @@ class _IcomSerialRadioBase(CoreRadio):
             return False
         if self._record_serial_identity_payload(payload):
             return True
+        # MOR-6836: three facts beside the warning, for reading a silent
+        # hold: the CI-V generation the gate read on, the one the RX pump
+        # was started on (-1: no pump was started), and whether the port's
+        # own I/O failed.
+        pump_generation = self._civ_runtime._pump_source_generation
+        if pump_generation is None:
+            pump_generation = -1
         logger.warning(
             "rigplane (%s): identity not accepted on %s "
             "(%d baud); holding the connect — the re-read task keeps "
-            "asking on the open link",
+            "asking on the open link (civ_gen=%d pump_gen=%d io_failed=%s)",
             self.model,
             self._serial_device,
             self._serial_baudrate,
+            self._civ_epoch,
+            pump_generation,
+            self._serial_link_health.io_failed,
         )
         self._start_serial_identity_reread()
         return False
