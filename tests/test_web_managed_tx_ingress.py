@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rigplane.capabilities import CAP_SYSTEM_SETTINGS
+from rigplane.capabilities import CAP_CW, CAP_SYSTEM_SETTINGS
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.state_pipeline_contracts import (
@@ -20,7 +20,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
-from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock
@@ -30,10 +30,11 @@ from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.transport.webrtc import WebRtcDataChannelConnection
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
 from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_http_route import _Writer, _reader
-from test_webrtc_split_channel import _FakeChannel
+from test_webrtc_split_channel import _FakeChannel, _FakePc
 
 
 @dataclass
@@ -142,6 +143,7 @@ def _handler(
     stale: bool = False,
     ws: Any | None = None,
     queue: Any | None = None,
+    tx_owner: str | None = None,
 ) -> tuple[ControlHandler, SimpleNamespace, MagicMock]:
     queue = MagicMock() if queue is None else queue
     retained: set[asyncio.Task[Any]] = set()
@@ -184,14 +186,27 @@ def _handler(
         server=server,
         read_only=read_only,
         session_id="websocket-test",
+        tx_owner=tx_owner,
         managed_tx_authority=authority,
     )
     return handler, server, radio
 
 
 @pytest.fixture
-async def heartbeat_channel(virtual_clock: VirtualClock):
+async def heartbeat_channel(
+    virtual_clock: VirtualClock, request: pytest.FixtureRequest
+):
+    """One control channel of a live session, run by ``ControlHandler.run()``.
+
+    The indirect ``request.param`` picks the channel: the default is the
+    session's primary over a queue double, whose close is the EOF queued
+    behind the frames already sent; ``"webrtc"`` reads through the real
+    adapter's ``recv()``, so a frame queued before the channel closed is
+    still read after it; ``"auxiliary"`` attaches as the session's
+    auxiliary beside a primary that holds the lease.
+    """
     start = virtual_clock.now
+    kind = getattr(request, "param", None)
 
     def elapsed() -> float:
         return round(virtual_clock.now - start, 6)
@@ -222,33 +237,74 @@ async def heartbeat_channel(virtual_clock: VirtualClock):
                 raise
         sent.append((elapsed(), msg))
 
+    # "webrtc" reads through the adapter's real receive side; sends still
+    # go to the recorder either way.
+    data_channel = _FakeChannel("control") if kind == "webrtc" else None
+    ws: Any = SimpleNamespace(recv=recv, send_text=send_text, is_alive=lambda: True)
+    if data_channel is not None:
+        conn = WebRtcDataChannelConnection(
+            data_channel,  # type: ignore[arg-type]
+            _FakePc(),  # type: ignore[arg-type]
+        )
+        ws = SimpleNamespace(
+            recv=conn.recv, send_text=send_text, is_alive=conn.is_alive
+        )
+
+    def close_transport() -> None:
+        if data_channel is None:
+            incoming.put_nowait(None)
+        else:
+            data_channel.close()
+
+    def send(msg: dict[str, Any] | None) -> None:
+        if msg is None:
+            close_transport()
+        elif data_channel is None:
+            incoming.put_nowait(msg)
+        else:
+            data_channel.deliver(json.dumps(msg))
+
     tx = _Authority()
+    released: list[float] = []
+
+    async def release_session(owner: str) -> ManagedTxOutcome:
+        # A session's end releases the TX it holds, as the server wires it.
+        released.append(elapsed())
+        return await tx.owner_disconnect(owner)
+
+    controller = ControllerAuthority(
+        ready=lambda: True,
+        cleanup=AsyncMock(),
+        clock=virtual_clock,
+        release_session=release_session,
+    )
+    key = controller.acquire("pro")["controller_key"]
+    role = "auxiliary" if kind == "auxiliary" else "primary"
+    if role == "auxiliary":
+        controller.attach(key, "primary", "websocket-primary")
+    ticket = controller.attach(key, role, "websocket-test")
+    controller.register_control(ticket)
+    # Keep a way to deliver buffered frames after the authority closes the lease.
+    controller.add_channel(ticket, lambda: lease_ended.append(elapsed()))
     handler, server, radio = _handler(
-        tx,
-        ws=SimpleNamespace(recv=recv, send_text=send_text),
-        queue=CommandQueue(),
+        tx, ws=ws, queue=CommandQueue(), tx_owner=ticket.tx_owner
     )
     server.enqueue_control_state_baseline = lambda queue: queue.put_nowait(
         {"type": "state_update", "data": {"type": "full", "data": {}}}
     )
     radio.capabilities.add(CAP_SYSTEM_SETTINGS)
-    controller = ControllerAuthority(
-        ready=lambda: True, cleanup=AsyncMock(), clock=virtual_clock
-    )
     radio._controller_authority = controller
-    key = controller.acquire("pro")["controller_key"]
-    ticket = controller.attach(key, "primary", "websocket-test")
-    controller.register_control(ticket)
-    # Keep a way to deliver buffered frames after the authority closes the lease.
-    controller.add_channel(ticket, lambda: lease_ended.append(elapsed()))
     with controller.bind(ticket):
         task = asyncio.create_task(handler.run())
     try:
         yield SimpleNamespace(
-            send=incoming.put_nowait,
+            kind=kind,
+            send=send,
+            close_transport=close_transport,
             sent=sent,
             ingress=ingress,
             lease_ended=lease_ended,
+            released=released,
             ack_started=ack_started,
             ack_ready=ack_ready,
             ack_cancelled=ack_cancelled,
@@ -352,14 +408,150 @@ async def test_heartbeat_cannot_renew_ended_session(
     channel.send({"type": "controller_heartbeat"})
     await virtual_clock.elapse(0)
     assert channel.ingress == [0, 6 if end == "expired" else 0]
-    assert channel.task.done()
-    with pytest.raises(ControllerError, match="controller_invalid"):
-        await channel.task
     acks = [t for t, msg in channel.sent if msg["type"] == "controller_heartbeat"]
     assert acks == [0]
+    # MOR-6850: the refusal is logged, never fatal. The reader lives on
+    # until the transport closes.
+    assert not channel.task.done()
+    channel.send({"type": "ping"})
+    await virtual_clock.elapse(0)
+    assert channel.sent[-1][1] == {"type": "pong"}
+    channel.send(None)
+    await virtual_clock.elapse(0)
+    assert channel.task.done()
+    await channel.task
     if end == "superseded":
         active = controller.status(key=key)["heartbeat_trace"]["active"]
         assert active is not None and active["last_heartbeat_age_ms"] is None
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "heartbeat_channel",
+    [None, "webrtc"],
+    indirect=True,
+    ids=["frames-then-eof", "webrtc-close"],
+)
+async def test_primary_channel_close_ends_the_lease_before_the_queued_reads(
+    heartbeat_channel, virtual_clock
+) -> None:
+    """MOR-6850: a heartbeat queued before the primary's transport closed
+    must not keep its session transmitting until the worker drains."""
+    channel = heartbeat_channel
+    owner = channel.ticket.tx_owner
+    # PTT was keyed from an auxiliary channel of this session: this
+    # channel's own disconnect releases nothing, only its session's end.
+    channel.tx.intent = f"ptt:{owner}"
+    channel.send({"type": "controller_heartbeat"})
+    await virtual_clock.elapse(0)
+
+    def acks() -> list[float]:
+        return [t for t, msg in channel.sent if msg["type"] == "controller_heartbeat"]
+
+    assert acks() == [0]
+
+    # The worker holds a slow read when the transport closes behind a heartbeat.
+    read_started, finish_read = asyncio.Event(), asyncio.Event()
+
+    async def slow_read() -> tuple[int, int]:
+        read_started.set()
+        await finish_read.wait()
+        return 12, 0
+
+    channel.radio.get_system_time = AsyncMock(side_effect=slow_read)
+    channel.send({"type": "cmd", "name": "get_system_time", "id": "slow"})
+    await virtual_clock.elapse(3)
+    assert read_started.is_set()
+    channel.send({"type": "controller_heartbeat"})
+    channel.close_transport()
+    await virtual_clock.elapse(0)
+    await channel.controller.settle()
+
+    # The lease ended with the transport and released the session's TX,
+    # while the read it would have waited behind still runs.
+    assert channel.released == [3], "the session's TX release waited for the read"
+    assert channel.tx.disconnect_calls == [owner]
+    assert channel.tx.intent == "rx"
+    assert not channel.controller.is_session_owner(owner)
+    assert not channel.task.done()
+    assert acks() == [0]
+    # The WebRTC adapter reports its own close, so the frame read after it
+    # renewed nothing. A transport that reports its close only as the EOF
+    # behind that frame renews in the step that ends the lease.
+    lapse = channel.controller.status()["heartbeat_trace"]["recent_lapses"][-1]
+    assert lapse["reason"] == "primary_detached"
+    assert lapse["last_heartbeat_age_ms"] == (3000 if channel.kind == "webrtc" else 0)
+    finish_read.set()
+    await virtual_clock.elapse(0)
+    assert channel.task.done()
+    await channel.task
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("heartbeat_channel", ["auxiliary"], indirect=True)
+async def test_refused_heartbeat_keeps_the_release_and_the_stop_command(
+    heartbeat_channel, virtual_clock
+) -> None:
+    """MOR-6850: an auxiliary's refused heartbeat must not cost the PTT OFF
+    sent right after it, nor the reader that accepts stops."""
+    channel = heartbeat_channel
+    owner = channel.ticket.tx_owner
+    # The session's primary holds PTT; this auxiliary never keyed.
+    channel.tx.intent = f"ptt:{owner}"
+    channel.tx.start_ptt_submission = MagicMock(
+        side_effect=lambda on, owner: asyncio.create_task(
+            channel.tx.submit_ptt(on, owner)
+        )
+    )
+    channel.radio.capabilities.add(CAP_CW)
+    channel.radio.stop_cw_text = AsyncMock()
+    read_started, finish_read = asyncio.Event(), asyncio.Event()
+
+    async def slow_read() -> tuple[int, int]:
+        read_started.set()
+        await finish_read.wait()
+        return 12, 0
+
+    channel.radio.get_system_time = AsyncMock(side_effect=slow_read)
+    channel.send({"type": "cmd", "name": "get_system_time", "id": "slow"})
+    await virtual_clock.elapse(0)
+    assert read_started.is_set()
+
+    # A client that believes itself the primary: a heartbeat, then the
+    # release and a stop.
+    channel.send({"type": "controller_heartbeat"})
+    channel.send({"type": "cmd", "name": "ptt_off", "id": "release"})
+    channel.send({"type": "cmd", "name": "stop_cw_text", "id": "stop"})
+    await virtual_clock.elapse(0)
+    # The PTT OFF behind the refused heartbeat was read at once.
+    channel.tx.start_ptt_submission.assert_called_once_with(False, owner)
+    assert channel.tx.intent == "rx"
+    assert channel.sent[-1][1] == {
+        "type": "response",
+        "id": "release",
+        "ok": True,
+        "result": {},
+    }
+    assert not [t for t, msg in channel.sent if msg["type"] == "controller_heartbeat"]
+    assert channel.controller.is_session_owner(owner)
+    assert not channel.task.done()
+
+    # The stop was accepted behind the read and runs once the read is over.
+    finish_read.set()
+    await virtual_clock.elapse(0)
+    channel.radio.stop_cw_text.assert_awaited_once()
+    assert [msg for _, msg in channel.sent if msg.get("id") == "stop"] == [
+        {"type": "response", "id": "stop", "ok": True, "result": {}}
+    ]
+    assert not channel.task.done()
+
+    # An auxiliary's close ends nothing: the primary keeps its session.
+    channel.send(None)
+    await virtual_clock.elapse(0)
+    assert channel.task.done()
+    await channel.task
+    assert channel.controller.is_session_owner(owner)
+    assert channel.lease_ended == []
 
 
 @pytest.mark.timeout(5)
@@ -369,7 +561,8 @@ async def test_ptt_off_and_cleanup_with_heartbeat_reply(
     heartbeat_channel, virtual_clock, end, slow_ack
 ) -> None:
     channel = heartbeat_channel
-    channel.tx.intent = "ptt:websocket-test"
+    owner = channel.ticket.tx_owner
+    channel.tx.intent = f"ptt:{owner}"
     channel.tx.start_ptt_submission = MagicMock(
         side_effect=lambda on, owner: asyncio.create_task(
             channel.tx.submit_ptt(on, owner)
@@ -383,7 +576,7 @@ async def test_ptt_off_and_cleanup_with_heartbeat_reply(
 
     channel.send({"type": "cmd", "name": "ptt_off", "id": "release"})
     await virtual_clock.elapse(0)
-    channel.tx.start_ptt_submission.assert_called_once_with(False, "websocket-test")
+    channel.tx.start_ptt_submission.assert_called_once_with(False, owner)
     assert channel.tx.intent == "rx"
     assert channel.sent[-1][1] == {
         "type": "response",
@@ -766,9 +959,12 @@ async def test_eof_disconnects_controller_while_coalesced_flush_is_running(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
-async def test_eof_disconnects_controller_after_commands_already_read(
+async def test_eof_ends_the_lease_before_the_commands_already_read_run(
     monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
 ) -> None:
+    """MOR-6850: the lease ends when the transport closes, not once the
+    worker has run every command read before the close; the commands
+    themselves still settle in order."""
     started, finish, sender_cancelled = (
         asyncio.Event(),
         asyncio.Event(),
@@ -816,12 +1012,13 @@ async def test_eof_disconnects_controller_after_commands_already_read(
     try:
         await virtual_clock.elapse(0)
         assert sender_cancelled.is_set()
-        assert order == []
+        # The first command is still running: the lease has ended already.
+        assert order == ["lease-end"]
         finish.set()
         await virtual_clock.elapse(0)
         assert task.done()
         await task
-        assert order == ["set_split_freq", "set_split_mode", "lease-end"]
+        assert order == ["lease-end", "set_split_freq", "set_split_mode"]
     finally:
         finish.set()
         await asyncio.gather(task, return_exceptions=True)
