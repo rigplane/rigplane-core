@@ -1504,11 +1504,7 @@ class CoreRadioSessionLifecycle:
                 # where its block always runs before a joiner resumes: the
                 # driver awaited the run first.
                 self._driver_cancelled_recoveries.add(recovery)
-            if (
-                recovery.cancelled()
-                and caller is not None
-                and caller.cancelling() == 0
-            ):
+            if recovery.cancelled() and caller is not None and caller.cancelling() == 0:
                 if recovery in self._superseded_recoveries:
                     raise RigplaneConnectionError(
                         "session recovery was superseded"
