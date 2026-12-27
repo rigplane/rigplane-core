@@ -32,9 +32,10 @@ from rigplane.web.radio_poller import CommandQueue, RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import WebRtcDataChannelConnection
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
-from rigplane.ws import WS_OP_TEXT
+from rigplane.ws import WS_OP_CLOSE, WS_OP_TEXT, WebSocketConnection, make_frame
 from test_managed_tx_http_route import _Writer, _reader
 from test_webrtc_split_channel import _FakeChannel, _FakePc
+from tests.web.test_control_write_deadline import _StalledWriter
 
 
 @dataclass
@@ -202,8 +203,10 @@ async def heartbeat_channel(
     session's primary over a queue double, whose close is the EOF queued
     behind the frames already sent; ``"webrtc"`` reads through the real
     adapter's ``recv()``, so a frame queued before the channel closed is
-    still read after it; ``"auxiliary"`` attaches as the session's
-    auxiliary beside a primary that holds the lease.
+    still read after it; ``"websocket"`` reads through the real
+    ``WebSocketConnection`` over a writer the test can stall, so the reply
+    to a CLOSE frame holds the reader; ``"auxiliary"`` attaches as the
+    session's auxiliary beside a primary that holds the lease.
     """
     start = virtual_clock.now
     kind = getattr(request, "param", None)
@@ -237,32 +240,50 @@ async def heartbeat_channel(
                 raise
         sent.append((elapsed(), msg))
 
-    # "webrtc" reads through the adapter's real receive side; sends still
-    # go to the recorder either way.
+    # "webrtc" and "websocket" read through the real receive side; sends
+    # still go to the recorder either way.
     data_channel = _FakeChannel("control") if kind == "webrtc" else None
-    ws: Any = SimpleNamespace(recv=recv, send_text=send_text, is_alive=lambda: True)
+    stream: SimpleNamespace | None = None
+    if kind == "websocket":
+        reader = asyncio.StreamReader()
+        stream = SimpleNamespace(reader=reader, writer=_StalledWriter(reader))
+    conn: Any = None
     if data_channel is not None:
         conn = WebRtcDataChannelConnection(
             data_channel,  # type: ignore[arg-type]
             _FakePc(),  # type: ignore[arg-type]
         )
+    elif stream is not None:
+        conn = WebSocketConnection(stream.reader, stream.writer, clock=virtual_clock)
+    ws: Any = SimpleNamespace(recv=recv, send_text=send_text, is_alive=lambda: True)
+    if conn is not None:
+        # The transport as serve_client_channel hands it to the handler.
         ws = SimpleNamespace(
-            recv=conn.recv, send_text=send_text, is_alive=conn.is_alive
+            recv=conn.recv,
+            send_text=send_text,
+            is_alive=conn.is_alive,
+            on_close=getattr(conn, "on_close", None),
         )
 
     def close_transport() -> None:
-        if data_channel is None:
-            incoming.put_nowait(None)
-        else:
+        if data_channel is not None:
             data_channel.close()
+        elif stream is not None:
+            stream.reader.feed_data(make_frame(WS_OP_CLOSE, b"\x03\xe8", mask=True))
+        else:
+            incoming.put_nowait(None)
 
     def send(msg: dict[str, Any] | None) -> None:
         if msg is None:
             close_transport()
-        elif data_channel is None:
-            incoming.put_nowait(msg)
-        else:
+        elif data_channel is not None:
             data_channel.deliver(json.dumps(msg))
+        elif stream is not None:
+            stream.reader.feed_data(
+                make_frame(WS_OP_TEXT, json.dumps(msg).encode(), mask=True)
+            )
+        else:
+            incoming.put_nowait(msg)
 
     tx = _Authority()
     released: list[float] = []
@@ -301,6 +322,7 @@ async def heartbeat_channel(
             kind=kind,
             send=send,
             close_transport=close_transport,
+            writer=None if stream is None else stream.writer,
             sent=sent,
             ingress=ingress,
             lease_ended=lease_ended,
@@ -316,11 +338,16 @@ async def heartbeat_channel(
             tx=tx,
         )
     finally:
+        if stream is not None:
+            stream.writer.resume.set()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         controller.revoke()
         await controller.settle()
+        if stream is not None:
+            conn.abort()
+            await stream.writer.wait_closed()
 
 
 @pytest.mark.timeout(5)
@@ -485,6 +512,98 @@ async def test_primary_channel_close_ends_the_lease_before_the_queued_reads(
     await virtual_clock.elapse(0)
     assert channel.task.done()
     await channel.task
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("heartbeat_channel", ["websocket"], indirect=True)
+async def test_close_frame_ends_the_lease_before_its_reply_drains(
+    heartbeat_channel, virtual_clock
+) -> None:
+    """MOR-6850: a WebSocket answers a CLOSE frame before its reader is told.
+
+    A stalled writer holds that reply for its whole write deadline; the
+    lease and the TX it holds must not wait for it.
+    """
+    channel = heartbeat_channel
+    owner = channel.ticket.tx_owner
+    # PTT was keyed from an auxiliary channel of this session: this
+    # channel's own disconnect releases nothing, only its session's end.
+    channel.tx.intent = f"ptt:{owner}"
+
+    # A heartbeat renews the lease while the transport is open; then the
+    # outbound link stalls and the peer closes.
+    channel.send({"type": "controller_heartbeat"})
+    await virtual_clock.elapse(0)
+    acks = [t for t, msg in channel.sent if msg["type"] == "controller_heartbeat"]
+    assert acks == [0]
+    channel.writer.stall = True
+    channel.close_transport()
+    await virtual_clock.elapse(0)
+    assert channel.writer.drain_parked.is_set()
+    assert channel.writer.outbound.buffer.endswith(make_frame(WS_OP_CLOSE, b"\x03\xe8"))
+
+    # The lease ended with the CLOSE frame itself, not with its reply.
+    assert channel.released == [0], "the session's TX waited for the CLOSE reply"
+    assert channel.lease_ended == [0]
+    assert channel.tx.disconnect_calls == [owner]
+    assert channel.tx.intent == "rx"
+    assert not channel.controller.is_session_owner(owner)
+    assert not channel.task.done()
+
+    # The reader is still parked on the reply. The 6 s the heartbeat bought
+    # would have kept the TX keyed up to this deadline; it is released.
+    await virtual_clock.elapse(2.99)
+    assert not channel.writer.outbound.aborted
+    assert not channel.task.done()
+    assert channel.tx.intent == "rx"
+    await virtual_clock.elapse(0.12)
+    assert channel.writer.outbound.aborted
+    assert channel.task.done()
+    await channel.task
+    assert channel.released == [0]
+    assert channel.tx.disconnect_calls == [owner]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("heartbeat_channel", ["webrtc"], indirect=True)
+async def test_closed_channel_admits_no_command_from_its_buffered_frames(
+    heartbeat_channel, virtual_clock
+) -> None:
+    """MOR-6850: a data channel's close sentinel waits behind the frames it
+    buffered; the lease must be fenced before the worker reaches them."""
+    channel = heartbeat_channel
+    owner = channel.ticket.tx_owner
+    channel.tx.start_ptt_submission = MagicMock(
+        side_effect=lambda on, owner, **_: asyncio.create_task(
+            channel.tx.submit_ptt(on, owner)
+        )
+    )
+    channel.radio.capabilities.add(CAP_CW)
+    channel.radio.stop_cw_text = AsyncMock()
+
+    # A press, then a burst the reader yields between; the peer has closed
+    # the channel, and queued a release and a stop behind the burst.
+    channel.send({"type": "cmd", "id": "key", "name": "ptt_on"})
+    for _ in range(8):
+        channel.send({"type": "subscribe", "streams": ["state"]})
+    channel.send({"type": "cmd", "id": "release", "name": "ptt_off"})
+    channel.send({"type": "cmd", "id": "stop", "name": "stop_cw_text"})
+    channel.close_transport()
+    await virtual_clock.elapse(0)
+
+    # The worker reached the press while the reader yielded between the
+    # subscribes: it was refused against the lease the close had ended.
+    channel.tx.start_ptt_submission.assert_called_once_with(False, owner)
+    assert channel.tx.intent == "rx"
+    assert channel.released == [0]
+    assert channel.lease_ended == [0]
+    assert not channel.controller.is_session_owner(owner)
+    # The release and the stop queued behind the press were read and run.
+    channel.radio.stop_cw_text.assert_awaited_once()
+    assert channel.task.done()
+    await channel.task
+    await virtual_clock.elapse(0)
+    assert channel.tx.calls == [(False, owner)]
 
 
 @pytest.mark.timeout(5)
