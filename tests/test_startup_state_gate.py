@@ -5916,8 +5916,10 @@ async def test_duplicate_soft_reconnect_cannot_retire_the_inflight_identity_read
         connects_before = link.connect_calls
         disconnects_before = link.disconnect_calls
 
-        duplicate = asyncio.create_task(radio.soft_reconnect())
-        await asyncio.wait_for(duplicate, timeout=5.0)
+        from rigplane.exceptions import ConnectionError as RigplaneConnectionError
+
+        with pytest.raises(RigplaneConnectionError, match="already in progress"):
+            await radio.soft_reconnect()
 
         # The duplicate retired nobody's generation and reopened no port:
         # the identity phase that owns the open link keeps it.
@@ -5970,7 +5972,10 @@ async def test_retired_identity_exception_preserves_replacement_hold(
         reads += 1
         if reads == 1:
             entered.set()
-            await release.wait()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass  # The read reports a device fault as it unwinds.
             raise RuntimeError("retired read fault")
         return b"\x98"
 
@@ -5984,7 +5989,7 @@ async def test_retired_identity_exception_preserves_replacement_hold(
         assert replacement.status is RadioIdentityStatus.IDENTITY_MISMATCH
         replacement_epoch = radio._civ_epoch
         release.set()
-        with pytest.raises(RigplaneConnectionError):
+        with pytest.raises(RigplaneConnectionError, match="retired read fault"):
             await retired
         assert radio.connection_identity is replacement
         assert radio._civ_epoch == replacement_epoch
