@@ -115,6 +115,7 @@ from rigplane_testkit.icom import (
 )
 from rigplane_testkit.icom.replay import RecordedAnswerTable
 from rigplane_testkit.sim.profiles import SimProfile, load_sim_profile
+from rigplane_testkit.usb_audio import UsbPresenceListeners
 
 _BROADCAST_ADDR = 0x00  # CI-V broadcast: every radio hears it, none NAKs it
 
@@ -234,7 +235,7 @@ def _reply_command(reply: bytes) -> int | None:
         return None  # a recorded reply that is not a parseable CI-V frame
 
 
-class CivSerialFake:
+class CivSerialFake(UsbPresenceListeners):
     """A stateful Icom radio on the far end of an in-memory serial duplex.
 
     State (frequency, mode, filter, PTT, S-meter) changes only through the
@@ -681,9 +682,11 @@ class CivSerialFake:
         error = OSError(_VANISH_ERRNO, "CI-V fake: USB device disappeared")
         for connection in self._connections:
             connection.fail(error)
+        self._notify_usb_presence(False)
 
     def _reappear_now(self) -> None:
         self._vanished = False
+        self._notify_usb_presence(True)
 
     # ------------------------------------------------------------------
     # Mounting seams

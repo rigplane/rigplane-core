@@ -138,6 +138,9 @@ class FieldSnapshot:
     provider_generation: int = 0
     clock_domain: str | None = None
     last_changed_monotonic: float | None = None
+    before_write_echo: FieldSnapshot | None = dataclass_field(
+        default=None, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -249,6 +252,7 @@ class _FieldEntry:
     provider_generation: int
     clock_domain: str | None
     last_changed_monotonic: float
+    before_write_echo: FieldSnapshot | None = None
     # This entry as snapshot() projects it, shared by every snapshot until the
     # entry changes (MOR-4212). Never set for a mutable value: that one is
     # still copied per snapshot.
@@ -535,6 +539,13 @@ class StateStore:
             self._paths_changed()
         else:
             self._entry_changed(previous_entry)
+        before_write_echo = None
+        if observation.source.source == "write_echo" and previous_entry is not None:
+            # Keep the original timestamp and TTL across successive echoes.
+            if previous_entry.source.source == "write_echo":
+                before_write_echo = previous_entry.before_write_echo
+            elif is_immutable_value(previous_entry.value):
+                before_write_echo = _projected_field(observation.path, previous_entry)
         self._entries[observation.path] = _FieldEntry(
             value=_copy_value(observation.value),
             freshness=FreshnessState.FRESH,
@@ -545,6 +556,7 @@ class StateStore:
             provider_generation=self._provider_generation,
             clock_domain=observation.clock_domain,
             last_changed_monotonic=last_changed_monotonic,
+            before_write_echo=before_write_echo,
         )
         changeset = ChangeSet(
             revision=self._state_revision,
@@ -1253,6 +1265,7 @@ def _field_snapshot(path: FieldPath, entry: _FieldEntry) -> FieldSnapshot:
         provider_generation=entry.provider_generation,
         clock_domain=entry.clock_domain,
         last_changed_monotonic=entry.last_changed_monotonic,
+        before_write_echo=entry.before_write_echo,
     )
 
 

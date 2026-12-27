@@ -1005,14 +1005,14 @@ async def _start_web_server(
                 for observation in observations:
                     changeset = server.command_service.apply_observation(observation)
                     accepted = accepted or bool(changeset.observed_paths)
-                if not accepted:
-                    return
-                server.state_diagnostics.record(
-                    "backend_read",
-                    "web.observation_poller",
-                    backend=getattr(server._radio, "backend_id", None),
-                )
-                server._broadcast_state_update()
+                if accepted:
+                    server.state_diagnostics.record(
+                        "backend_read",
+                        "web.observation_poller",
+                        backend=getattr(server._radio, "backend_id", None),
+                    )
+                if accepted or not observations:
+                    server._broadcast_state_update()
 
             server._state_poller = server._radio.create_observation_poller(
                 callback=_observation_cb,
