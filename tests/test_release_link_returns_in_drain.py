@@ -41,7 +41,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until, await_until_released
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -602,7 +602,21 @@ async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) 
     await _key(rig)
     if link == "lost":
         await rig.lose_link()
-    await rig.radio.disconnect()
+        await rig.radio.disconnect()
+    else:
+        # The release is confirmed by a reply over a real socket inside the radio's
+        # short read deadline. Loop time moves only in released steps here, so a
+        # stalled host cannot expire that deadline before the reply is read.
+        async with VirtualClock.on_running_loop() as clock:
+            disconnect = asyncio.create_task(rig.radio.disconnect())
+            await await_until_released(
+                disconnect.done,
+                clock,
+                step=0.01,
+                timeout=30.0,
+                description="the disconnect",
+            )
+            await disconnect
     if link == "lost":
         # The radio answers again: a try to open the link would now succeed.
         await rig.restore()
