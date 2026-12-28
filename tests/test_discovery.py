@@ -3082,14 +3082,12 @@ class TestProbeLanRadioRealSocket:
 # to the radio.
 # ---------------------------------------------------------------------------
 
-#: How long a worker parked at its goodbye waits for the test's release: a
-#: bound for a stuck run, never the expected wait.
+#: How long a test and its scan worker wait for each other: a bound for a
+#: stuck run, never the expected wait. Both sides wait on a threading.Event, so
+#: it is real seconds even while ``_patched_lan_socket`` fakes ``time.monotonic``
+#: (``await_until`` would count the fake clock and give up after a fixed number
+#: of polls, however slow the worker thread is to start).
 _GATE_S = 30.0
-#: ``await_until`` bounds under ``_FakeClock``. That clock also feeds the
-#: polling loop's own reads (about four per poll, 0.05 s each), so the bound
-#: is spent in polls, not seconds: 600 s is some 3000 polls, a hundredfold
-#: over what a worker needs to reach its goodbye, and still a quick failure.
-_FAKE_WAIT_S = 600.0
 
 
 class TestProbeDefaultSendsNoGoodbye:
@@ -3143,10 +3141,8 @@ class TestProbeDefaultSendsNoGoodbye:
         fake = _FakeUdpSocket({1: [(reply, addr)]}, before_send=park)
         with _patched_lan_socket(fake):
             probe = asyncio.ensure_future(probe_lan_radio("192.168.1.50", timeout=0.0))
-            await await_until(
-                at_probe.is_set,
-                timeout=_FAKE_WAIT_S,
-                description="probe reached its first send",
+            assert await asyncio.to_thread(at_probe.wait, _GATE_S), (
+                "probe never reached its first send"
             )
             release.set()
             assert await probe is False
@@ -3266,10 +3262,8 @@ class TestProbeGoodbyeWhenHoldingNoSession:
             probe = asyncio.ensure_future(
                 probe_lan_radio("192.168.1.50", holds_no_session=True)
             )
-            await await_until(
-                at_goodbye.is_set,
-                timeout=_FAKE_WAIT_S,
-                description="probe reached its goodbye",
+            assert await asyncio.to_thread(at_goodbye.wait, _GATE_S), (
+                "probe never reached its goodbye"
             )
             assert fake.received == [(reply, addr)]
             assert fake.goodbyes == []  # parked still: nothing sent yet
@@ -3319,10 +3313,8 @@ class TestProbeGoodbyeWhenHoldingNoSession:
                     holds_no_session=True,
                 )
             )
-            await await_until(
-                at_probe.is_set,
-                timeout=_FAKE_WAIT_S,
-                description="probe reached its first send",
+            assert await asyncio.to_thread(at_probe.wait, _GATE_S), (
+                "probe never reached its first send"
             )
             if cancel:
                 probe.cancel()
@@ -3626,10 +3618,8 @@ class TestScanGoodbyeWhenHoldingNoSession:
             scan = asyncio.ensure_future(
                 discover_lan_radios(timeout=3.0, holds_no_session=True)
             )
-            await await_until(
-                at_goodbye.is_set,
-                timeout=_FAKE_WAIT_S,
-                description="scan reached its goodbye",
+            assert await asyncio.to_thread(at_goodbye.wait, _GATE_S), (
+                "scan never reached its goodbye"
             )
             assert fake.received == [(reply, addr)]
             assert fake.goodbyes == []  # parked still: nothing sent yet
