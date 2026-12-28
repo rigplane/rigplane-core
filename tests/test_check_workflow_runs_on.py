@@ -374,7 +374,9 @@ def test_only_explicit_main_refresh_uses_published_docs(tmp_path: Path) -> None:
     assert trigger["type"] == "boolean" and trigger["default"] is False
     eligible = "github.ref == 'refs/heads/main' && inputs.refresh_35"
     assert docs["concurrency"]["group"] == (
-        "${{ " + eligible + " && 'pages' || format('docs-preview-{0}', github.ref) }}"
+        "${{ "
+        + eligible
+        + " && 'pages-mor-6903' || format('docs-preview-{0}-{1}', github.event_name, github.ref) }}"
     )
     build = docs["jobs"]["build"]
     assert build["if"] == "github.event_name == 'workflow_dispatch'"

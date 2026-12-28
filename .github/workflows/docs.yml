@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: >-
-    ${{ github.ref == 'refs/heads/main' && inputs.refresh_35 && 'pages' || format('docs-preview-{0}', github.ref) }}
+    ${{ github.ref == 'refs/heads/main' && inputs.refresh_35 && 'pages-mor-6903' || format('docs-preview-{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: false
 
 env:
