@@ -482,3 +482,81 @@ def test_default_version_keeps_the_warning_hidden(tmp_path: Path) -> None:
         in banner
     )
     assert _version_default(page) == "3.0"
+
+
+def test_public_30_guides_redirect_without_republishing_the_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guides = {
+        "guide/audio-recipes",
+        "guide/cli",
+        "guide/commands",
+        "guide/configuration",
+        "guide/diagnostic-reports",
+        "guide/ftx1-usb-setup",
+        "guide/g7250-setup",
+        "guide/hamlib-rigctld-provider",
+        "guide/ic705-usb-setup",
+        "guide/ic7300-usb-setup",
+        "guide/ic7610-usb-setup",
+        "guide/ic9700-usb-setup",
+        "guide/quickstart",
+        "guide/radio-probe",
+        "guide/remote-operation",
+        "guide/rig-profiles",
+        "guide/sdr-panadapter",
+        "guide/tci-setup",
+        "guide/troubleshooting",
+        "guide/web-ui",
+        "guide/wsjtx-setup",
+    }
+    out = tmp_path / "built"
+    args = [
+        "--out",
+        str(out),
+        "--default",
+        "3.5",
+        "--version",
+        "3.5",
+        "3.5",
+        ".",
+        "--retired",
+        "2.11",
+        "--retired",
+        "3.0",
+    ]
+
+    def build(
+        repo: Path,
+        version: DocsVersion,
+        default: str,
+        url: str,
+        staging: Path,
+        work: Path,
+        api: Path | None,
+    ) -> None:
+        _fake_build(staging / version.id, ["", "guide/new", *guides])
+
+    def archive(repo: Path, ref: str, dest: Path, *paths: str) -> None:
+        assert ref == "v2.11.1"
+        (dest / "docs").mkdir(parents=True)
+        (dest / "mkdocs.yml").write_text("site_name: Test\n")
+        (dest / "docs/index.md").write_text("# Legacy")
+
+    monkeypatch.setattr(build_versioned_docs, "_build_version", build)
+    monkeypatch.setattr(build_versioned_docs, "_export", archive)
+    assert build_versioned_docs.main(args) == 0
+    assert page_dirs(out / "3.0") == guides
+    for guide in guides:
+        page = out / "3.0" / guide / "index.html"
+        assert _redirect_target(page) == f"/3.5/{guide}/"
+        assert f'rel="canonical" href="{SITE_URL}3.5/{guide}/"' in page.read_text()
+    assert _redirect_target(out / "2.11/index.html") == "/3.5/"
+    for name in ("versions.json", "sitemap.xml"):
+        assert "3.0" not in (out / name).read_text()
+
+    # A missing guide should fail the build before replacing the last good output.
+    guides.remove("guide/g7250-setup")
+    with pytest.raises(ValueError, match="guide/g7250-setup"):
+        build_versioned_docs.main(args)
+    assert (out / "3.5/guide/g7250-setup/index.html").is_file()

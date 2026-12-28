@@ -17,7 +17,8 @@ The site root then gets ``versions.json`` (read by the version selector), a
 redirect page for every page path of every version (the unversioned URL goes
 to the default version, or to the first listed version that has the page),
 a redirect tree for each retired archive's published page paths (removed
-pages go to the default version's home),
+pages go to the default version's home for 2.11, while the curated 3.0
+paths require matching public guides),
 the default version's ``404.html``, a ``sitemap.xml`` index of the version
 sitemaps, and the top-level non-Markdown files of this checkout's ``docs/``
 (dotfiles excepted).
@@ -27,7 +28,7 @@ the selector's order):
 
     uv run python scripts/build_versioned_docs.py --out site --default 3.5 \\
         --version 3.5 3.5 . --api-ref v3.5.1 \\
-        --retired 2.11
+        --retired 2.11 --retired 3.0
 
 An exported version installs only its ``dev`` dependency group: mkdocstrings
 reads the package source through ``PYTHONPATH``, so the project itself (and
@@ -60,6 +61,33 @@ OVERLAY_NAME = ".mkdocs-versioned.yml"
 WORKING_TREE = "."
 VERSION_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 RETIRED_REFS = {"2.11": "v2.11.1"}
+# 3.0 also contained working documents. Restore only public guide links,
+# without exporting that archive or silently redirecting to the home page.
+RETIRED_GUIDES = {
+    "3.0": {
+        "guide/audio-recipes",
+        "guide/cli",
+        "guide/commands",
+        "guide/configuration",
+        "guide/diagnostic-reports",
+        "guide/ftx1-usb-setup",
+        "guide/g7250-setup",
+        "guide/hamlib-rigctld-provider",
+        "guide/ic705-usb-setup",
+        "guide/ic7300-usb-setup",
+        "guide/ic7610-usb-setup",
+        "guide/ic9700-usb-setup",
+        "guide/quickstart",
+        "guide/radio-probe",
+        "guide/remote-operation",
+        "guide/rig-profiles",
+        "guide/sdr-panadapter",
+        "guide/tci-setup",
+        "guide/troubleshooting",
+        "guide/web-ui",
+        "guide/wsjtx-setup",
+    }
+}
 OVERRIDES = Path("docs/overrides")
 # Files of the theme custom_dir that the overlay's settings rely on, installed
 # into every exported version. Material includes
@@ -186,6 +214,13 @@ def assemble_root(
         raise ValueError(f"default version {default_id!r} is not one of {ids}")
 
     pages = {version_id: page_dirs(out / version_id) for version_id in ids}
+    for retired_id, paths in retired.items():
+        if retired_id in RETIRED_GUIDES:
+            missing = paths - pages[default_id]
+            if missing:
+                raise ValueError(
+                    f"missing {default_id} targets for {retired_id}: {sorted(missing)}"
+                )
     static_files = [
         path
         for path in sorted(static_dir.iterdir())
@@ -277,6 +312,8 @@ def _export(repo: Path, ref: str, dest: Path, *paths: str) -> None:
 
 def _retired_pages(repo: Path, version_id: str, source: Path) -> set[str]:
     """Read the archive's MkDocs file inventory, including noindex pages."""
+    if version_id in RETIRED_GUIDES:
+        return RETIRED_GUIDES[version_id].copy()
     _export(repo, RETIRED_REFS[version_id], source)
     config = load_config(config_file=str(source / "mkdocs.yml"))
     return {
@@ -371,7 +408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     versions = [DocsVersion(*fields) for fields in args.version]
     try:
         _validate_version_ids([version.id for version in versions], args.retired)
-        if unknown := set(args.retired) - RETIRED_REFS.keys():
+        if unknown := set(args.retired) - RETIRED_REFS.keys() - RETIRED_GUIDES.keys():
             raise ValueError(
                 f"unknown retired version(s): {', '.join(sorted(unknown))}"
             )
