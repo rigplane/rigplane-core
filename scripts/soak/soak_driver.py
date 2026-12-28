@@ -2639,10 +2639,10 @@ class SoakDriver:
         own pooled connection appears in both readings and cancels out of
         their diff.
         """
-        adapter = self._runtime_task_adapter
-        if adapter is None:
+        ports = getattr(self._runtime_task_adapter, "_ports", None)
+        if ports is None:
             return None
-        pairs = _owned_socket_endpoint_pairs(adapter._ports)
+        pairs = _owned_socket_endpoint_pairs(ports)
         if pairs is None:
             return None
         return sorted(
