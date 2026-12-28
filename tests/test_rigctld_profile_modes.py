@@ -337,12 +337,15 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
             sequence = ("PKTLSB", "PKTUSB", "USB", "PKTUSB", "CW", "USB", "LSB")
             for mode in sequence:
                 reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
-                assert reply == b"RPRT 0\n"
-                assert [await read_mode() for _ in range(3)] == [mode.encode()] * 3
+                assert reply == b"RPRT 0\n", (mode, reply)
+                answers = [await read_mode() for _ in range(3)]
+                assert answers == [mode.encode()] * 3, (mode, answers)
             codes = {"LSB": 0, "USB": 1, "CW": 3}
+            # A duplicated or re-ordered SET (a loopback drop answered by the
+            # simulator's gap retransmit request) shows as a different list.
             assert mode_writes() == [
                 (codes[m.removeprefix("PKT")], 0) for m in sequence
-            ]
+            ], mode_writes()
 
             # A radio left with DATA on comes out of it with the next mode.
             radio.radio_state.main.data_mode = 1
@@ -358,11 +361,24 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
 
 
 async def _await_mode(
-    read_mode: Callable[[], Awaitable[bytes]], expected: bytes
+    read_mode: Callable[[], Awaitable[bytes]],
+    expected: bytes,
 ) -> None:
-    async with asyncio.timeout(5):
-        while await read_mode() != expected:
-            await asyncio.sleep(0.05)
+    """Poll ``read_mode`` until it answers ``expected``; name the answers if not."""
+    answered: list[bytes] = []
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                answer = await read_mode()
+                if answer == expected:
+                    return
+                answered.append(answer)
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        raise AssertionError(
+            f"m never answered {expected!r} in 5 s: {len(answered)} polls, "
+            f"last answers {answered[-3:]}"
+        ) from None
 
 
 @pytest.mark.asyncio
