@@ -237,6 +237,21 @@ describe('panel structure', () => {
     const t = mountPanel({ hasLiveAudio: true, monitorMode: 'live' });
     expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Browser audio stream');
   });
+
+  // MOR-6872: RADIO at AF 0 is silence with no visible way back.
+  it('output indicator says how to listen again when RADIO is selected at AF 0 and LIVE is offered', () => {
+    const t = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0 });
+    expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Turn on LIVE to hear it.');
+  });
+
+  it('output indicator keeps the RADIO status at a heard level, an unread level, or without LIVE', () => {
+    const heard = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0.2 });
+    const unread = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: Number.NaN });
+    const noLive = mountPanel({ hasLiveAudio: false, monitorMode: 'local', afLevel: 0 });
+    for (const t of [heard, unread, noLive]) {
+      expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Radio speaker output');
+    }
+  });
 });
 
 describe('monitor mode options', () => {

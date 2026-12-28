@@ -114,6 +114,13 @@
   let linkLost = $derived(
     liveOffered && rx?.monitorMode === 'live' && rx.liveAudio.operational === false,
   );
+  /** MOR-6872: RADIO is selected while the radio's own AF reads zero. Nothing
+   *  can be heard until LIVE is chosen, and the lit RADIO key does not say so
+   *  — the row does. An unread level says nothing: 0 must be observed. */
+  let radioSilent = $derived(
+    rx?.monitorMode === 'local' && liveOffered
+      && rx.afLevel.reading.status === 'known' && rx.afLevel.reading.value === 0,
+  );
   const monitorLabel: Record<MonitorMode, string> = {
     local: 'RADIO', live: 'LIVE', mute: 'MUTE',
   };
@@ -558,6 +565,10 @@
          zone's tab order is unchanged (MOR-1069/MOR-1304 mounting canon). -->
     {#if linkLost}
       <p class="rx-audio-row" data-testid="rx-audio-link">{LINK_LOST_TEXT}</p>
+    {/if}
+    <!-- MOR-6872: the same seat, for the silence RADIO at AF 0 leaves. -->
+    {#if radioSilent}
+      <p class="rx-audio-row" data-testid="rx-audio-listen">{t('listening.noise.inactive')}</p>
     {/if}
   {/if}
 {/snippet}

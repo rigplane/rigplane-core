@@ -489,6 +489,17 @@ export class RxPlayer {
     this._resume();
   };
 
+  /** MOR-6872: LIVE can be demanded with no press in this document — the
+   *  remembered listening choice, restored by the runtime once the session is
+   *  ready — and WKWebView / Safari keep a context suspended until
+   *  ``resume()`` runs inside a user gesture. Neither ``focus`` nor
+   *  ``visibilitychange`` comes when the window already has focus and the
+   *  operator simply starts using the page, so a pointer or key gesture nudges
+   *  a suspended context the same way. ``_resume()`` is a no-op while the
+   *  context runs and never starts one. Bound as an arrow property so
+   *  add/removeEventListener see a stable reference. */
+  private _onGesture = (): void => { this._resume(); };
+
   private _attachResumeListeners(): void {
     if (this._resumeListenersAttached) return;
     if (typeof document !== 'undefined') {
@@ -496,6 +507,8 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', this._onResumeEvent);
+      window.addEventListener('pointerdown', this._onGesture, { passive: true });
+      window.addEventListener('keydown', this._onGesture, { passive: true });
     }
     this._resumeListenersAttached = true;
   }
@@ -507,6 +520,8 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', this._onResumeEvent);
+      window.removeEventListener('pointerdown', this._onGesture);
+      window.removeEventListener('keydown', this._onGesture);
     }
     this._resumeListenersAttached = false;
   }

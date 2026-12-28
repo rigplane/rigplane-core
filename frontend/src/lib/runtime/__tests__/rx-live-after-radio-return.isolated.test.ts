@@ -178,6 +178,9 @@ describe('LIVE receive audio across a radio power cycle', () => {
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error install the fake socket as the global WebSocket
     globalThis.WebSocket = MockWebSocket;
+    // MOR-6872: a LIVE choice through the handlers is remembered per radio;
+    // each case starts without one.
+    localStorage.clear();
     vi.useFakeTimers();
     vi.resetModules();
   });

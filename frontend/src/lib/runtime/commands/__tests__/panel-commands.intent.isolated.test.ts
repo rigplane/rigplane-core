@@ -140,6 +140,8 @@ import {
   dispatchKeyboardRadioAction,
   holdTuningGesture,
   isTuningBurstObservation,
+  readRememberedMonitorChoice,
+  selectLiveMonitor,
 } from '../panel-commands';
 import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 import {
@@ -507,6 +509,65 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       rxAudio.onMonitorModeChange(mode);
       expect(exactCalls()).toEqual([['set_monitor_mute', { on: false }]]);
     }
+    expectIntentTransport();
+  });
+
+  // ── MOR-6872: the listening choice is remembered per radio ──
+
+  it('remembers LIVE and RADIO per radio and forgets the choice on MUTE (MOR-6872)', () => {
+    const rxAudio = makeRxAudioHandlers();
+
+    h.caps = { ...h.caps, model: 'IC-705' };
+    rxAudio.onMonitorModeChange('live');
+    expect(localStorage.getItem('icom.audio.monitor:IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+
+    // Another radio keeps its own choice; RADIO is remembered as itself, and
+    // the earlier 'local' spelling of the same choice is no third value.
+    h.caps = { ...h.caps, model: 'FTX-1' };
+    rxAudio.onMonitorModeChange('local');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    rxAudio.onMonitorModeChange('radio');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
+    // A radio never listened to on this computer has no choice.
+    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
+
+    // MUTE is no listening choice: it is forgotten, never restored.
+    rxAudio.onMonitorModeChange('mute');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBeNull();
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+
+    // Without a radio identity nothing is remembered: no key is written or
+    // changed. An unknown value under the key reads as no choice.
+    h.caps = null;
+    rxAudio.onMonitorModeChange('live');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('FTX-1')).toBeNull();
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'mute');
+    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
+    expect(readRememberedMonitorChoice(null)).toBeNull();
+
+    // Remembering is storage only: it sends nothing and moves no level.
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
+  });
+
+  it("restores LIVE as the runtime's own demand: the LIVE steps, with an automatic RX start (MOR-6872)", () => {
+    h.state = { ...state(), monitorMute: { on: true, savedAf: { main: 50 / 255 } } };
+
+    selectLiveMonitor(true);
+
+    // Exactly what choosing LIVE does: the page unmuted, the server's MUTE off
+    // because the server says it is on, the RX resource held — and no level.
+    expect(h.setMuted).toHaveBeenCalledExactlyOnceWith(false);
+    expect(exactCalls()).toEqual([['set_monitor_mute', { on: false }]]);
+    expect(h.setRxLive).toHaveBeenCalledExactlyOnceWith(true, { automatic: true });
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
     expectIntentTransport();
   });
 
