@@ -41,7 +41,7 @@ vi.mock('$lib/stores/audio.svelte', () => ({
   getAudioState: vi.fn(() => ({
     volume: 50, muted: false, rxEnabled: false, txEnabled: false,
     micEnabled: false, bridgeRunning: false,
-    rxError: false, txError: false, txCodecFallback: false,
+    rxError: false, txError: false, txCodecFallback: false, rxAttemptFailed: false,
   })),
   getRxAudioTargetSnapshot: vi.fn(() => Object.freeze({ muted: false, rxEnabled: false })),
   subscribeRxAudioTarget: vi.fn((handler: (target: { muted: boolean; rxEnabled: boolean }) => void) => {

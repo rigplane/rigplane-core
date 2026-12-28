@@ -18,6 +18,6 @@
 
 <RxAudioInstrumentHost {presentation} {subscribeControlAuthority}>
   {#snippet children(handles)}
-    {@render handles.monitorStatus()}
+    {#if handles.monitorStatus}{@render handles.monitorStatus()}{/if}
   {/snippet}
 </RxAudioInstrumentHost>

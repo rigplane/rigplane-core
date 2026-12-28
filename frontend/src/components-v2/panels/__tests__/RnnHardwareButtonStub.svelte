@@ -5,7 +5,7 @@
   import type { Snippet } from 'svelte';
   let { title, pressed, disabled, children }: {
     title?: string | null;
-    pressed?: boolean | string;
+    pressed?: boolean;
     disabled?: boolean;
     active?: boolean;
     compact?: boolean;
@@ -19,4 +19,4 @@
   } = $props();
 </script>
 
-<button type="button" {title} aria-pressed={String(pressed)} {disabled}>{@render children?.()}</button>
+<button type="button" {title} aria-pressed={pressed} {disabled}>{@render children?.()}</button>
