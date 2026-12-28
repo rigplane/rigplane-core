@@ -508,6 +508,8 @@ export class RxPlayer {
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', this._onResumeEvent);
       window.addEventListener('pointerdown', this._onGesture, { passive: true });
+      window.addEventListener('pointerup', this._onGesture, { passive: true });
+      window.addEventListener('touchend', this._onGesture, { passive: true });
       window.addEventListener('keydown', this._onGesture, { passive: true });
     }
     this._resumeListenersAttached = true;
@@ -521,6 +523,8 @@ export class RxPlayer {
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', this._onResumeEvent);
       window.removeEventListener('pointerdown', this._onGesture);
+      window.removeEventListener('pointerup', this._onGesture);
+      window.removeEventListener('touchend', this._onGesture);
       window.removeEventListener('keydown', this._onGesture);
     }
     this._resumeListenersAttached = false;
