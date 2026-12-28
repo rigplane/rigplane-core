@@ -59,6 +59,30 @@ def _sim(factory, **kw) -> MockIcomRadio:
     )
 
 
+def _handshake_facts(sim: MockIcomRadio, radio: IcomRadio) -> str:
+    """Why a connect stalled: the simulator's control-port trail, the client's token.
+
+    The trail says which side went quiet: a conninfo the simulator never
+    shows never reached it, one it shows as ignored for a retired token
+    followed a logout it processed late, and one it answered says the reply
+    was lost or the wait itself was stalled (MOR-6908).
+    """
+    trail = sim.control_events
+    t0 = trail[0][0] if trail else 0.0
+    ctrl = radio._ctrl_transport  # noqa: SLF001
+    token = radio._token  # noqa: SLF001
+    retired = token in sim._retired_tokens  # noqa: SLF001
+    queued = ctrl._packet_queue.qsize()  # noqa: SLF001
+    lines = [f"  t={at - t0:8.3f}s  {text}" for at, text in trail]
+    lines.append(
+        f"client token=0x{token:08X} retired={retired} "
+        f"sim token=0x{sim.token:08X} logins={sim.login_count} "
+        f"busy_rejects={sim.busy_rejects} ctrl_rx={ctrl.rx_packet_count} "
+        f"ctrl_queued={queued}"
+    )
+    return "\n".join(["simulator control-port trail (t=0 at its first event):", *lines])
+
+
 async def _wait_connected(radio: IcomRadio, *, reanchored: bool = False) -> None:
     """Wait for CONNECTED and radio readiness, and optionally ingress re-anchor.
 
@@ -172,10 +196,13 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
             await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
-
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
-            await asyncio.wait_for(second.connect(), 10.0)
+            try:
+                await asyncio.wait_for(second.connect(), 10.0)
+            except TimeoutError:
+                # Keep the timeout's own traceback: it names where connect() waited.
+                raise AssertionError(_handshake_facts(sim, second))
             await _wait_connected(second, reanchored=True)
             freq = await asyncio.wait_for(second.get_freq(), 5.0)
         assert freq > 0
