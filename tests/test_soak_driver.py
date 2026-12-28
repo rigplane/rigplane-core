@@ -307,29 +307,17 @@ def test_exit_status_is_zero_only_for_a_pass_verdict(
 def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """The real stack for 3 s: no reconnect, no RSS fit, no TX scenario.
+    """The real stack for 3 s at the default cadences: no reconnect, no RSS fit.
 
-    The multi-session TX cycle is disabled here on purpose: the shutdown
-    drain always runs it to a full round past the deadline, and each cycle
-    waits up to 50 x 0.2 s for release debt that normally runs to about
-    10 s already (MOR-6908) — under host load that wait tips over and the
-    TX criterion fails a test that is about the CLI exit contract, not
-    about TX. The dedicated TX tests cover that timing instead.
+    The multi-session TX cycle that starts at once is allowed to finish, so
+    its criterion may be evaluated; every other criterion is not.
     """
     report_path = tmp_path / "r.json"
-    status = soak_driver.main(
-        [
-            "--duration",
-            "3",
-            "--report",
-            str(report_path),
-            "--tx-sessions-interval",
-            "0",
-        ]
-    )
+    status = soak_driver.main(["--duration", "3", "--report", str(report_path)])
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert "txSessions" not in report["criteria"]
     statuses = {key: c["status"] for key, c in report["criteria"].items()}
+    tx_sessions = statuses.pop("txSessions")
+    assert tx_sessions in ("PASS", "NOT_EVALUATED"), report["criteria"]["txSessions"]
     assert set(statuses.values()) == {"NOT_EVALUATED"}, report["criteria"]
     assert report["error"] is None
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
