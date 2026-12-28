@@ -2436,12 +2436,14 @@ class SoakDriver:
         if diagnostics is not None:
             diagnostics.medians[phase] = _diagnostic_sample_values(result)
         logger.info("%s fds by kind: %s", phase, _fd_kinds(os.getpid()))
-        ports = getattr(self._runtime_task_adapter, "_ports", None)
-        if ports:
+        if sockets := self._owned_socket_list():
             # The criterion counts these; a surplus is named by its port pair.
-            sockets = sorted(_owned_sockets(ports) or [], key=repr)
             logger.info("%s owned sockets (local, peer): %s", phase, sockets)
         return result
+
+    def _owned_socket_list(self) -> list[tuple[int | None, int | None]]:
+        ports = getattr(self._runtime_task_adapter, "_ports", None)
+        return sorted(_owned_sockets(ports) or [], key=repr) if ports else []
 
     async def _settle_sample(self, deadline: float) -> ProcessSample | None:
         """One settle sample, bounded by the remaining window (None past it).
@@ -2622,6 +2624,7 @@ class SoakDriver:
     async def _reconnect_cycle_inner(self) -> None:
         window_start_s = self._elapsed()
         pre = await self._stability_probe(settle_baseline=True)
+        pre_sockets = self._owned_socket_list()
         started_s = self._elapsed()
         diagnostics = self._probe_diagnostics if self._capture_cycle else None
         logger.info("soak: forced reconnect starting at +%.1fs", started_s)
@@ -2695,6 +2698,16 @@ class SoakDriver:
                 or _stability_surplus(pre, post, self._runtime_task_adapter is not None)
             ):
                 post = await self._stability_probe("post", pre=pre)
+                if pre.fds is not None and post.fds is not None and post.fds > pre.fds:
+                    # INFO does not reach the captured log of a failed run.
+                    logger.warning(
+                        "soak: descriptor surplus outlasted the settle (%s -> %s); "
+                        "owned sockets (local, peer) before=%s after=%s",
+                        pre.fds,
+                        post.fds,
+                        pre_sockets,
+                        self._owned_socket_list(),
+                    )
             entry["fdsPost"] = post.fds
             entry["tasksPost"] = post.asyncio_tasks
         entry["windowEndS"] = round(self._elapsed(), 3)
