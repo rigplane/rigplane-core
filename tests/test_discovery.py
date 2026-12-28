@@ -2884,6 +2884,27 @@ class TestProbeLanRadioFakeSocket:
         assert result is False
         assert fake.closed
 
+    @pytest.mark.parametrize(
+        "holds_no_session", [False, True], ids=["default", "holding-no-session"]
+    )
+    async def test_answer_from_target_ip_on_another_port_counts_but_gets_no_goodbye(
+        self, holds_no_session: bool
+    ) -> None:
+        # The radio answered from its own address but not the probed port:
+        # alive either way, and never a goodbye there.
+        addr = ("192.168.1.50", 50002)
+        reply = _i_am_here(0xDEADBEEF)
+        fake = _FakeUdpSocket({1: [(reply, addr)]})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio(
+                "192.168.1.50", timeout=3.0, holds_no_session=holds_no_session
+            )
+
+        assert result is True
+        assert fake.received == [(reply, addr)]
+        assert fake.goodbyes == []
+        assert fake.closed
+
     async def test_datagram_that_is_not_i_am_here_does_not_count(self) -> None:
         addr = ("192.168.1.50", 50001)
         noise = bytearray(0x10)
@@ -3104,6 +3125,35 @@ class TestProbeDefaultSendsNoGoodbye:
         assert {dest for _, dest in fake.probes} == {target}
         assert fake.closed
 
+    async def test_reply_still_queued_when_the_probe_stops_gets_no_goodbye(
+        self,
+    ) -> None:
+        # The worker is parked in its first send, so the reply is queued but
+        # unread when the zero window ends: the drain sends nothing by default.
+        addr = ("192.168.1.50", 50001)
+        reply = _i_am_here(0xDEADBEEF)
+        at_probe, release = Event(), Event()
+
+        def park(data: bytes) -> None:
+            if _packet_type(data) == PacketType.ARE_YOU_THERE:
+                at_probe.set()
+                release.wait(_GATE_S)
+
+        fake = _FakeUdpSocket({1: [(reply, addr)]}, before_send=park)
+        with _patched_lan_socket(fake):
+            probe = asyncio.ensure_future(probe_lan_radio("192.168.1.50", timeout=0.0))
+            await await_until(
+                at_probe.is_set,
+                timeout=_FAKE_WAIT_S,
+                description="probe reached its first send",
+            )
+            release.set()
+            assert await probe is False
+
+        assert fake.received == []  # never read: no goodbye was due
+        assert fake.goodbyes == []
+        assert fake.closed
+
 
 class TestProbeGoodbyeWhenHoldingNoSession:
     """``probe_lan_radio(holds_no_session=True)`` says goodbye with the ids
@@ -3289,14 +3339,37 @@ class TestProbeGoodbyeWhenHoldingNoSession:
         ]
         assert fake.closed
 
+    async def test_duplicate_reply_still_queued_after_the_goodbye_gets_no_second_one(
+        self,
+    ) -> None:
+        # Two copies of the target's reply are queued: the main loop answers
+        # the first with the one goodbye, and the drain leaves the second one.
+        addr = ("192.168.1.50", 50001)
+        reply = _i_am_here(0xDEADBEEF)
+        fake = _FakeUdpSocket({1: [(reply, addr), (reply, addr)]})
+        with _patched_lan_socket(fake):
+            result = await probe_lan_radio(
+                "192.168.1.50", timeout=3.0, holds_no_session=True
+            )
+
+        assert result is True
+        assert fake.received == [(reply, addr)]  # the drain never read the copy
+        assert fake.goodbyes == [
+            (_disconnect_packet(_sender_id(fake.sent[0]), 0xDEADBEEF), addr)
+        ]
+        assert fake.closed
+
     async def test_cancel_during_a_stalled_lookup_does_not_wait_for_it(self) -> None:
-        looking_up, release = Event(), Event()
+        looking_up, release, lookup_returned = Event(), Event(), Event()
 
         def stalled(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
             looking_up.set()
             release.wait(_GATE_S)
-            address = ("192.168.1.50", 50001)
-            return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", address)]
+            try:
+                address = ("192.168.1.50", 50001)
+                return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", address)]
+            finally:
+                lookup_returned.set()
 
         fake = _FakeUdpSocket({})
         with (
@@ -3311,6 +3384,15 @@ class TestProbeGoodbyeWhenHoldingNoSession:
                 probe.cancel()
                 await await_until(probe.done, description="cancelled probe ended")
                 assert probe.cancelled()
+                release.set()
+                await await_until(
+                    lookup_returned.is_set, description="stalled lookup returned"
+                )
+                # One loop turn after the lookup finished: a probe the cancel
+                # missed would have sent by now, while the socket is still faked.
+                loop_turn = Event()
+                asyncio.get_running_loop().call_soon(loop_turn.set)
+                await await_until(loop_turn.is_set, description="loop turned over")
                 assert fake.sent == []
             finally:
                 release.set()

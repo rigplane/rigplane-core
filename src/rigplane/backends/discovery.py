@@ -1404,9 +1404,10 @@ async def probe_lan_radio(
             until it says goodbye, and this probe never logs in
             (:func:`_say_goodbye`, MOR-6784). A probe that stops without
             having read an answer says goodbye to one already queued on the
-            socket; that does not change its result. Only an answer from
-            *host* gets it: a reply from any other address is left alone, as it
-            may belong to a radio this computer is connected to. No
+            socket; that does not change its result. Only an answer from the
+            probed (host, port) gets it: a reply from anywhere else — another
+            address, or the target address on another port — is left alone, as
+            it may belong to a radio this computer is connected to. No
             further "Are You There" follows the goodbye: the probe returns
             on the target's answer, and its retransmits go to the target
             only.
@@ -1465,13 +1466,17 @@ async def probe_lan_radio(
             """The radio's id when this is the target's "I Am Here"."""
             if len(data) < 0x10 or struct.unpack_from("<H", data, 4)[0] != 0x04:
                 return None
-            # Only the target's answer counts, and only it gets the goodbye
-            # (``holds_no_session``, MOR-6784): a reply from any other address
-            # may belong to a radio this computer is connected to, and ending
-            # that session costs more than leaving that radio bound.
+            # Only the target address counts (MOR-6784): a reply from any
+            # other address may belong to a radio this computer is connected
+            # to, and ending that session costs more than leaving it bound.
+            # The goodbye needs the port too (see ``_is_probe_target``).
             if addr[0] != target[0]:
                 return None
             return int(struct.unpack_from("<I", data, 8)[0])
+
+        def _is_probe_target(addr: tuple[str, int]) -> bool:
+            """True when *addr* is the probed target: same address and port."""
+            return addr[0] == target[0] and addr[1] == target[1]
 
         def _goodbye(addr: tuple[str, int], remote_id: int) -> None:
             nonlocal said_goodbye
@@ -1544,7 +1549,9 @@ async def probe_lan_radio(
                 remote_id = _answer_id(data, addr)
                 if remote_id is None:
                     continue
-                if holds_no_session:
+                # The same address on another port still counts as alive,
+                # but only the probed (address, port) gets the goodbye.
+                if holds_no_session and _is_probe_target(addr):
                     _goodbye(addr, remote_id)
                 logger.info(
                     "probe_lan_radio: %s answered (remote_id=0x%08X)",
@@ -1570,7 +1577,9 @@ async def probe_lan_radio(
                             logger.debug("probe_lan_radio: recvfrom failed: %s", exc)
                             continue
                         remote_id = _answer_id(data, addr)
-                        if remote_id is not None:
+                        if remote_id is None:
+                            continue
+                        if _is_probe_target(addr):
                             _goodbye(addr, remote_id)
                             break
             finally:
