@@ -25,9 +25,19 @@ env:
 
 jobs:
   build:
+    # MOR-6903: one manual refresh of the published 3.5 site, never on push.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, Linux, light]
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: c087724d290c2084d59bab32b783f3638485ed4c
+
+      - name: Use only the reviewed redirect builder from PR 5649
+        run: |
+          builder=c42b9aff5428376b8bcd6bbf4bcad87754c1ac24
+          git fetch --no-tags --depth=1 origin "$builder"
+          git restore --source="$builder" --worktree -- scripts/build_versioned_docs.py
 
       - name: Fetch the released API and archive route sources
         run: git fetch --no-tags --no-prune-tags --depth=1 origin tag "$DOCS_API_REF" tag v2.11.1
