@@ -24,7 +24,7 @@ import {
   getRadioPowerOn,
   getRadioHealth,
 } from '$lib/stores/connection.svelte';
-import { isRxSilent } from '$lib/stores/rx-silence.svelte';
+import { isRxSilent, isRxAudioStreaming } from '$lib/stores/rx-silence.svelte';
 import {
   getAudioState,
   getRxAudioTargetSnapshot,
@@ -246,6 +246,8 @@ class FrontendRuntime {
     return controllerClient.pttStyle;
   }
   get connectionAudio(): boolean { return isAudioConnected(); }
+  /** MOR-1822: the first RX frame of the current LIVE request has arrived. */
+  get rxAudioStreaming(): boolean { return isRxAudioStreaming(); }
   /** MOR-2792: server RX capture is digital silence. */
   get rxSilent(): boolean { return isRxSilent(); }
   get connectionStale(): boolean { return isStale(); }

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import { readFileSync } from 'node:fs';
+import { t as translate } from '$lib/i18n';
 import { buildMonitorOptions, formatMonitorStatus } from '../audio-utils';
 import RxAudioPanel from '../RxAudioPanel.svelte';
 
@@ -49,10 +50,18 @@ const afFeedbackOf = (over: Record<string, unknown> = {}) => ({
   scope: { control: 'af-level', receiver: 0 as const },
   repeatPolicy: 'latest-target-wins' as const, ...over,
 });
+// MOR-1822: the panel asks the runtime whether the current LIVE request has
+// delivered its first frame. The default says it has, so every other case
+// here keeps reading the way it did.
+const mockRuntime = vi.hoisted(() => ({
+  rxAudioStreaming: true, rxAttemptFailed: false, serverState: null as unknown,
+}));
 vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {
-  get state() { return null; },
+  get state() { return mockRuntime.serverState; },
   get caps() { return null; },
   get controlSession() { return { state: 'disconnected' as const, epoch: -1 }; },
+  get rxAudioStreaming() { return mockRuntime.rxAudioStreaming; },
+  get audio() { return { rxAttemptFailed: mockRuntime.rxAttemptFailed }; },
 } }));
 vi.mock('$lib/runtime/adapters/panel-adapters', () => ({
   getAfLevelControlFeedback: () => afFeedback.value,
@@ -445,5 +454,67 @@ describe('RxAudioPanel LIVE browser volume above 100% (MOR-4210)', () => {
   it('keeps the radio 0..1 range outside LIVE', () => {
     const t = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0.5 });
     expect(afSlider(t).getAttribute('aria-valuemax')).toBe('1');
+  });
+});
+
+// MOR-1822 — the first press of LIVE: the socket is not open yet and no frame
+// of the request has arrived. Nothing was live, so the indicator says the
+// channel is connecting (the status bar's own words) and never "Audio link
+// lost". Once the stream was live, a dropped link is lost again.
+describe('RxAudioPanel — a LIVE request waiting for its first frame is connecting, not lost (MOR-1822)', () => {
+  const indicator = (root: HTMLElement) => root.querySelector<HTMLElement>('.output-indicator')!;
+  const text = (root: HTMLElement) => indicator(root).textContent?.trim();
+
+  beforeEach(() => {
+    mockRuntime.rxAudioStreaming = false;
+    mockRuntime.rxAttemptFailed = false;
+    mockRuntime.serverState = null;
+  });
+  afterEach(() => {
+    mockRuntime.rxAudioStreaming = true;
+    mockRuntime.rxAttemptFailed = false;
+    mockRuntime.serverState = null;
+  });
+
+  it('says connecting while LIVE waits for its first frame on a link that is not up', () => {
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'live', isAudioConnected: false });
+    expect(text(root)).toBe(translate('core.statusbar.audio.connecting'));
+    expect(indicator(root).classList.contains('audio-disconnected')).toBe(false);
+  });
+
+  it('keeps saying connecting while the link is up but no frame arrived yet', () => {
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'live', isAudioConnected: true });
+    expect(text(root)).toBe(translate('core.statusbar.audio.connecting'));
+  });
+
+  it('says lost once the stream was live and the link dropped', () => {
+    mockRuntime.rxAudioStreaming = true;
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'live', isAudioConnected: false });
+    expect(text(root)).toBe(translate('core.overlay.audioLinkLost'));
+    expect(indicator(root).classList.contains('audio-disconnected')).toBe(true);
+  });
+
+  it('yields to an ended attempt: recovery gave up before the first frame, so the panel says lost', () => {
+    mockRuntime.rxAttemptFailed = true;
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'live', isAudioConnected: false });
+    expect(text(root)).toBe(translate('core.overlay.audioLinkLost'));
+    expect(indicator(root).classList.contains('audio-disconnected')).toBe(true);
+  });
+
+  // MOR-1822: the station gave up rebuilding receive audio while the browser
+  // socket stayed open. The request will never get its first frame — the
+  // panel stops saying connecting.
+  it('stops saying connecting once the station reports the restore failure on an open socket', () => {
+    mockRuntime.serverState = { audioReceive: { schemaVersion: 1, failure: {
+      stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
+    } } };
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'live', isAudioConnected: true });
+    expect(text(root)).not.toBe(translate('core.statusbar.audio.connecting'));
+    expect(indicator(root).classList.contains('audio-disconnected')).toBe(false);
+  });
+
+  it('says nothing about a link outside LIVE', () => {
+    const root = mountPanel({ hasLiveAudio: true, monitorMode: 'local', isAudioConnected: false });
+    expect(text(root)).toBe('Radio speaker output');
   });
 });

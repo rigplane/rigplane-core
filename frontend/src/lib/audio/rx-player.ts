@@ -542,16 +542,22 @@ export class RxPlayer {
     return false;
   }
 
-  /** Feed a raw binary frame from WS */
-  feed(buffer: ArrayBuffer): void {
+  /** Feed a raw binary frame from WS. Returns true when the player accepts it
+   *  as a playable RX audio frame (a parseable RX header with a supported
+   *  format) — otherwise the packet is not a stream and must not end a LIVE
+   *  request's first-frame wait. */
+  feed(buffer: ArrayBuffer): boolean {
     this._playback.receivedFrames = Math.min(MAX_COUNTER, this._playback.receivedFrames + 1);
     const hdr = parseRxHeader(buffer);
-    if (!hdr) return;
-    if ((hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
+    if (!hdr) return false;
+    // MOR-1822: a valid header with an unsupported codec reaches no playback
+    // branch below, so it must not read as the first frame either — the
+    // request is still waiting for audio.
+    const supported = (hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
       && (hdr.channels === 1 || hdr.channels === 2) && hdr.sampleRate > 0 && hdr.payload.byteLength > 0
-      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0)) {
-      this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
-    }
+      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0);
+    if (!supported) return false;
+    this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
 
     if (this.lastCodec !== null && hdr.codec !== this.lastCodec) {
       // Mid-stream adaptive egress switch (MOR-588, ADR §3.6): the
@@ -570,6 +576,7 @@ export class RxPlayer {
     } else if (hdr.codec === CODEC_OPUS) {
       this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels);
     }
+    return true;
   }
 
   /** Close the Opus decoder (if any) and restart its timestamp clock —
