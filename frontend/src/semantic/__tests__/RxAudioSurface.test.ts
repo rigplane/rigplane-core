@@ -31,6 +31,7 @@ import {
   FOCUS_CHOICES, LINK_LOST_TEXT, MONITOR_MODES, READINESS_LABEL, SPLIT_CHOICES,
 } from '../RxAudioSurface.svelte';
 import Fixture from './fixtures/RxAudioInstrumentHostFixture.svelte';
+import StatusSeat from './fixtures/RxAudioStatusSeatFixture.svelte';
 import { topologyFixtures, withRxAudio } from '../fixtures/topologies';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
@@ -382,12 +383,35 @@ describe('a LIVE request waiting for its first frame is connecting, never lost',
     waiting.dispose();
   });
 
-  // The screen-reader status line is placed by RadioLayout, not by this
-  // surface, so the host's source is what pins that it reads the SAME link
-  // text (the way the MOD-row CSS rule is pinned above).
+  // The screen-reader status line is placed by RadioLayout, but the host
+  // feeds it the SAME link text the surface shows — so a host that dropped
+  // the link leg would read the bare mode line here while the surface still
+  // says connecting (or lost). Pinned through the status seat, the way the
+  // layout mounts it, never through the host's source.
   it('feeds the same link text to the screen-reader status line', () => {
-    const host = readFileSync('src/semantic/RxAudioInstrumentHost.svelte', 'utf8');
-    expect(host).toMatch(/\{linkText \|\| monitorStatusText\[rx\.monitorMode\]\}/);
+    const renderStatus = (over: Partial<RxAudioViewModel>) => {
+      const view = withRx(over);
+      const publication: RxAudioAuthorityPublication = {
+        state: AUTHORITY_STATE, caps: AUTHORITY_CAPS,
+        session: { state: 'connected', epoch: 1 },
+        rxAudioTarget: { muted: view.rxAudio?.monitorMode === 'mute', rxEnabled: view.rxAudio?.monitorMode === 'live' },
+      };
+      const component = mount(StatusSeat, { target, props: {
+        view, publication,
+        subscribeControlAuthority: (handler) => { handler(publication); return () => undefined; },
+      } });
+      flushSync();
+      return {
+        dispose: () => unmount(component),
+        status: () => target.querySelector('[data-testid="rx-audio-monitor-status"]')?.textContent?.trim(),
+      };
+    };
+    const waiting = renderStatus({ liveAudio: WAITING, monitorMode: 'live' });
+    expect(waiting.status()).toBe(connectingText());
+    waiting.dispose();
+    const lost = renderStatus({ liveAudio: DEGRADED, monitorMode: 'live' });
+    expect(lost.status()).toBe(LINK_LOST_TEXT);
+    lost.dispose();
   });
 });
 

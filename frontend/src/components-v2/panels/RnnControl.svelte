@@ -46,7 +46,9 @@
   // LIVE on then — it says the channel is connecting instead. Both reads are
   // live store state, so the hint follows a LIVE press at once. A recorded
   // failure (recovery gave up before the first frame) is over: never
-  // connecting.
+  // connecting. A recorded Core refusal (`supported === false`) likewise wins
+  // in the hint chain below (MOR-5917): it is terminal knowledge about this
+  // build, not a connection in progress.
   let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming
     && !runtime.audio.rxError);
   let problem = $derived.by(() => {
@@ -71,9 +73,9 @@
     const about = t('listening.noise.hint');
     let state = '';
     if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
+    else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
     else if (connecting) state = t('core.statusbar.audio.connecting');
     else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
-    else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
     // A key disabled by the stream itself cannot be pressed to show why.
     else if (!$rxNoiseSuppression.requested) state = problem ?? '';
     return state ? `${about}\n${state}` : about;
