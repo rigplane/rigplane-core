@@ -285,61 +285,14 @@ async def test_ping_mode_civ_ayt_answers_ping_request(
         assert struct.unpack_from("<H", ayr, 4)[0] == _PT_ARE_YOU_READY
 
 
-async def _drain_audio(
-    client: _UdpClient, at_least: int = 1, *, sim: MockIcomRadio | None = None
-) -> list[bytes]:
-    """Wait for loopback delivery of at least ``at_least`` sent datagrams, then take every queued one.
-
-    Every send happened before a virtual-clock ``elapse`` that already ran,
-    so nothing new can be sent while waiting — only real loopback delivery
-    is outstanding, and :func:`await_until` parks on real time for exactly
-    that (MOR-4214: a fixed ``sleep(0)`` count starves under xdist load).
-    ``at_least`` is a lower bound on the datagrams already sent and not yet
-    collected: the exact count where the caller needs every packet of a
-    phase (then a lost one times out and :func:`_loss_note` names it), two
-    where the caller asserts the numbering of whatever arrived.
-    """
-    try:
-        assert await await_until(
-            lambda: client.queue.qsize() >= at_least,
-            timeout=5.0,
-            description=f"{at_least} loopback datagrams",
-        )
-    except AssertionError as exc:
-        if sim is None:
-            raise
-        # Read the counters after the wait, not before it.
-        raise AssertionError(f"{exc}; {_loss_note(sim, client)}") from None
-    out = []
-    while not client.queue.empty():
-        try:
-            out.append(client.queue.get_nowait())
-        except asyncio.QueueEmpty:
-            break
-    return out
-
-
 def _rx_inner_seq(pkt: bytes) -> int:
     return struct.unpack_from(">H", pkt, 0x12)[0]
 
 
-def _loss_note(sim: MockIcomRadio, client: _UdpClient) -> str:
-    """Where RX packets stopped (MOR-5539 diagnostic).
-
-    ``built`` counts the packets the streamer numbered, ``sent`` those it
-    handed to the kernel, ``received`` every datagram this client accepted
-    (the one ping included). Built above sent means the simulator had not
-    sent or had suppressed an emission; sent above received means a
-    datagram left the radio and did not reach this client.
-    """
-    return (
-        f"built={sim._audio_rx_inner_seq} sent={sim.audio_rx_frames_sent} "  # noqa: SLF001
-        f"received={client.received} queued={client.queue.qsize()}"
-    )
-
-
 async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
-    virtual_clock: VirtualClock, client: _UdpClient
+    virtual_clock: VirtualClock,
+    client: _UdpClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Audio AYT starts RX first; the ping follows the first burst."""
     async with _radio(
@@ -347,6 +300,22 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         substream_discovery="ping",
         enable_audio=True,
     ) as sim:
+        # Every claim below is about what the radio puts on the wire, so it is
+        # read at the simulator's single audio send funnel. The Linux test host
+        # drops loopback datagrams under load (UDP RcvbufErrors), and one lost
+        # burst failed a claim the simulator had honoured
+        # (``[52, 53, 57] == [52, 53, 54]``, MOR-6908). The socket itself is
+        # still shown to deliver, by one received datagram.
+        wire: list[bytes] = []
+        send = sim._audio_send  # noqa: SLF001
+
+        def record_send(pkt: bytes, addr: tuple[str, int]) -> bool:
+            sent = send(pkt, addr)
+            if sent:
+                wire.append(pkt)
+            return sent
+
+        monkeypatch.setattr(sim, "_audio_send", record_send)
         client.send(_ayt(), sim.audio_port)
 
         # The loopback AYT lands on real time: elapse() settles an
@@ -363,11 +332,8 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         # one ping REQUEST follows the first burst (recorded G7250
         # run3: RX data from t=1.055, the first ping at t=1.532).
         await virtual_clock.elapse(0.06)
-        # Every burst the elapse fired is already sent (plus the one
-        # ping, which the RX counter does not count); only loopback
-        # delivery is outstanding, so the count is exact.
-        got = await _drain_audio(client, at_least=sim.audio_rx_frames_sent + 1, sim=sim)
-        assert len(got) >= 4, "a first burst plus the ping arrive"
+        got = list(wire)
+        assert len(got) >= 4, "a first burst plus the ping go out"
         pings = [
             pkt
             for pkt in got
@@ -383,57 +349,27 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
             _CLIENT_ID,
         )
         assert ping[0x10] == 0x00, "request, not reply"
-        assert got.index(ping) > 0, "data arrives before the ping"
+        assert got.index(ping) > 0, "data goes out before the ping"
         assert all(len(pkt) > 0x18 for pkt in got[: got.index(ping)])
-        assert sim.audio_rx_frames_sent >= 3
         assert [_rx_inner_seq(pkt) for pkt in got[:3]] == [0, 1, 2]
-        # RX-only baseline: audio_rx_frames_sent counts sent RX frames but
-        # not the ping, while len(got) includes that one ping, so the
-        # baseline — not len(got) — is what the second wait subtracts.
-        rx_baseline = sim.audio_rx_frames_sent
+        assert await client.recv(), "the stream reaches the client's socket"
 
         # AYR draws no handshake of any kind; the RX stream keeps flowing.
         client.send(_ayr(), sim.audio_port)
         await virtual_clock.elapse(0.3)
-        # Only the frames sent since the first drain are outstanding.
-        rested = await _drain_audio(
-            client, at_least=sim.audio_rx_frames_sent - rx_baseline, sim=sim
-        )
+        rested = wire[len(got) :]
         assert rested, "the stream outlives the AYR"
         assert all(len(pkt) > 0x18 for pkt in rested)
         last_inner = _rx_inner_seq(rested[-1])
 
         # A later OpenClose(open) from the same client keeps working:
-        # the numbering continues (retarget, no second stream). The build
-        # counter may run ahead of what phase 2 emitted by the un-emitted
-        # tail of its last burst (0..2 packets, emitted first in phase 3),
-        # so the wire claim starts one past the last number this client
-        # saw and ends at this phase's build frontier.
-        assert last_inner < sim._audio_rx_inner_seq <= last_inner + 3  # noqa: SLF001
+        # the numbering continues (retarget, no second stream).
+        resumed = len(wire)
         client.send(_audio_openclose(seq=0), sim.audio_port)
         await virtual_clock.elapse(0.06)
-        built_to = sim._audio_rx_inner_seq  # noqa: SLF001
-        # Unlike the two drains above, this one asks for two datagrams, not
-        # for the exact count sent: the Linux host drops loopback datagrams
-        # under load (UDP RcvbufErrors), and one lost burst used to fail the
-        # exact "next three" assertion (``[52, 53, 57] == [52, 53, 54]``)
-        # although the numbering was intact (MOR-6908). What the test
-        # claims is the numbering: every packet that does arrive after the
-        # re-open continues the numbers the client already saw, in order,
-        # within what the simulator built since. A lost packet narrows the
-        # evidence, it does not change it; nothing arriving still fails.
-        later = await _drain_audio(client, at_least=2, sim=sim)
-        numbers = [_rx_inner_seq(pkt) for pkt in later]
-        assert numbers == sorted(set(numbers)), (
-            f"RX numbers out of order after the re-open: {numbers}; "
-            f"{_loss_note(sim, client)}"
-        )
-        assert all(
-            last_inner + 1 <= n < built_to for n in numbers
-        ), (
-            f"RX numbers {numbers} outside the continued range "
-            f"({last_inner}, {built_to}); {_loss_note(sim, client)}"
-        )
+        assert [_rx_inner_seq(pkt) for pkt in wire[resumed : resumed + 3]] == [
+            (last_inner + 1 + i) & 0xFFFF for i in range(3)
+        ], f"after {last_inner}"
 
 
 # ---------------------------------------------------------------------------
