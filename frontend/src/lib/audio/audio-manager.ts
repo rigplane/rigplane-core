@@ -832,6 +832,9 @@ class AudioManager {
   // ── WS lifecycle ──
 
   private async _reauthAndRetry(epoch: number): Promise<void> {
+    // MOR-1822: the probe settles after LIVE was turned off and on again —
+    // its verdict belongs to the superseded attempt, never the new one.
+    const attempt = this.rxStartGeneration;
     const outcome = await this.controller?.recover?.(this, epoch, (error) => {
       this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
     });
@@ -839,7 +842,7 @@ class AudioManager {
     // unsent: another probe is scheduled first, and only its verdict re-opens
     // the audio upgrade. A stop is terminal — the operator is told once.
     if (outcome === 'inconclusive') { this._scheduleRecoveryProbe(epoch); return; }
-    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped); return; }
+    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped, attempt === this.rxStartGeneration); return; }
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -861,10 +864,10 @@ class AudioManager {
   }
 
   /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
-  private _recoveryStopped(stop: RecoveryStop): void {
+  private _recoveryStopped(stop: RecoveryStop, currentAttempt: boolean): void {
     // MOR-1822: nothing will retry this attempt by itself — a LIVE request
     // still waiting for its first frame reads lost from here on.
-    setRxAttemptFailed(true);
+    if (currentAttempt) setRxAttemptFailed(true);
     if (stop === 'unauthorized') this._notifyKeyedRefusal(RECOVERY_STOP_REASON.unauthorized);
     else this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
   }

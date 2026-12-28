@@ -1354,6 +1354,42 @@ describe('AudioManager RX attempt end is separate from a socket death (MOR-1822)
     expect(audio.getAudioState().rxAttemptFailed).toBe(true);
   });
 
+  it('a late 401 from a superseded probe does not fail the new attempt (MOR-1822)', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+
+    let resolveProbe!: (outcome: { stopped: 'unauthorized' }) => void;
+    const binding: AudioControllerBinding = {
+      remote: () => false,
+      ready: () => true,
+      epoch: () => 7,
+      current: () => true,
+      protocols: () => ['key'],
+      role: () => 'primary',
+      recover: () => new Promise<{ stopped: 'unauthorized' }>((resolve) => { resolveProbe = resolve; }),
+    };
+    audioManager.setControllerBinding(binding);
+
+    audioManager.startRx();
+    const first = FakeWebSocket.instances[0];
+    // Never opened: the close carries the keyed refusal into the re-auth
+    // probe, which stays in flight.
+    first.onclose?.({ code: 1006, reason: '' });
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+
+    // LIVE off and on again while the old probe is still in flight: the new
+    // attempt has its own socket, still opening.
+    audioManager.stopRx();
+    audioManager.startRx();
+    expect(FakeWebSocket.instances[1]).toBeDefined();
+
+    // The old probe answers 401 late: the new attempt must stay connecting.
+    resolveProbe({ stopped: 'unauthorized' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(audioManager.rxEnabled).toBe(true);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+  });
+
   it('a close that schedules no retry ends the attempt', async () => {
     const { installBundle } = await import('../../transport/transport-bundle');
     const { audioManager } = await import('../audio-manager');
