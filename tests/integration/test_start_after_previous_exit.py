@@ -24,6 +24,7 @@ import pytest
 # Make tests/integration/ importable.
 sys.path.insert(0, str(Path(__file__).parent))
 
+from rigplane.cli._instance_guard import _PID_OFFSET  # noqa: E402
 from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
 from test_tx_under_fault_matrix import _http_json  # noqa: E402
@@ -119,8 +120,22 @@ class _Station:
     def offs(self) -> int:
         return sum(1 for _, on in self.sim.ptt_set_writes if not on)
 
+    def assert_recorded_a_clean_exit(self) -> None:
+        """The precondition of leaving a key alone: the run that quit recorded it.
+
+        A run that never got a PTT readback, or that did not finish its shutdown,
+        records nothing, and the next start then releases a keyed radio by design.
+        """
+        records = list(self.home.rglob("locks/*.lock"))
+        assert len(records) == 1, f"lock records: {records}\n{self.log()}"
+        assert records[0].stat().st_size == _PID_OFFSET, (
+            "the run that just quit did not record a clean exit (no PTT readback, "
+            f"or an unfinished shutdown)\n{self.log()}"
+        )
+
     def log(self) -> str:
-        return (self.home / "child.log").read_text(errors="replace")[-4000:]
+        """The whole log: the line that explains a failure can be far from the end."""
+        return (self.home / "child.log").read_text(errors="replace")
 
 
 @pytest.fixture
@@ -152,6 +167,7 @@ async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
 ) -> None:
     await station.start()
     await station.quit()
+    station.assert_recorded_a_clean_exit()
     station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
     before = station.offs()
     await station.start()
@@ -159,6 +175,7 @@ async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
     assert station.sim.ptt_on
     # Nor does the quit cut it, and that quit is clean again.
     await station.quit()
+    station.assert_recorded_a_clean_exit()
     await station.start()
     assert station.offs() == before, station.log()
     assert station.sim.ptt_on
