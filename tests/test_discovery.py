@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import errno
 import json
 import logging
@@ -3360,42 +3361,49 @@ class TestProbeGoodbyeWhenHoldingNoSession:
         assert fake.closed
 
     async def test_cancel_during_a_stalled_lookup_does_not_wait_for_it(self) -> None:
-        looking_up, release, lookup_returned = Event(), Event(), Event()
+        looking_up, release = Event(), Event()
 
         def stalled(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
             looking_up.set()
             release.wait(_GATE_S)
-            try:
-                address = ("192.168.1.50", 50001)
-                return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", address)]
-            finally:
-                lookup_returned.set()
+            address = ("192.168.1.50", 50001)
+            return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", address)]
 
         fake = _FakeUdpSocket({})
-        with (
-            _patched_lan_socket(fake, step=None),
-            patch.object(socket, "getaddrinfo", stalled),
-        ):
-            probe = asyncio.ensure_future(
-                probe_lan_radio("radio.example", holds_no_session=True)
-            )
-            try:
-                await await_until(looking_up.is_set, description="lookup started")
-                probe.cancel()
-                await await_until(probe.done, description="cancelled probe ended")
-                assert probe.cancelled()
-                release.set()
-                await await_until(
-                    lookup_returned.is_set, description="stalled lookup returned"
+        # The lookup runs on an executor this test owns, so the test can wait
+        # for the resolver thread to completely finish — including the loop
+        # taking delivery of its result — while the socket is still faked.
+        owned = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loop = asyncio.get_running_loop()
+        try:
+            with (
+                _patched_lan_socket(fake, step=None),
+                patch.object(socket, "getaddrinfo", stalled),
+                patch.object(loop, "_default_executor", owned),
+            ):
+                probe = asyncio.ensure_future(
+                    probe_lan_radio("radio.example", holds_no_session=True)
                 )
-                # One loop turn after the lookup finished: a probe the cancel
-                # missed would have sent by now, while the socket is still faked.
-                loop_turn = Event()
-                asyncio.get_running_loop().call_soon(loop_turn.set)
-                await await_until(loop_turn.is_set, description="loop turned over")
-                assert fake.sent == []
-            finally:
-                release.set()
+                try:
+                    await await_until(looking_up.is_set, description="lookup started")
+                    probe.cancel()
+                    await await_until(probe.done, description="cancelled probe ended")
+                    assert probe.cancelled()
+                finally:
+                    release.set()
+                    # The single worker runs the lookup first: a no-op queued
+                    # behind it returns only after the lookup has completely
+                    # finished. One loop turn more lets the loop take delivery
+                    # of its result; only then is `fake.sent` meaningful, and
+                    # the socket is still faked, so a probe the cancel missed
+                    # would still show up here.
+                    await loop.run_in_executor(owned, lambda: None)
+                    loop_turn = Event()
+                    loop.call_soon(loop_turn.set)
+                    await await_until(loop_turn.is_set, description="loop turned over")
+                    assert fake.sent == []
+        finally:
+            owned.shutdown(wait=True)
 
 
 class TestScanDefaultSendsNoGoodbye:
