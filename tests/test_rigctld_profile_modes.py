@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
@@ -337,12 +338,20 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
             sequence = ("PKTLSB", "PKTUSB", "USB", "PKTUSB", "CW", "USB", "LSB")
             for mode in sequence:
                 reply = await _exchange(writer, reader, f"M {mode} 0\n".encode())
-                assert reply == b"RPRT 0\n"
-                assert [await read_mode() for _ in range(3)] == [mode.encode()] * 3
+                assert reply == b"RPRT 0\n", (mode, reply)
+                # The answer comes from this session's pending read-back
+                # overlay (2 s TTL) over the store; a stale answer here is
+                # the overlay gone or the store ahead of it — name both.
+                assert [await read_mode() for _ in range(3)] == [mode.encode()] * 3, (
+                    mode,
+                    _mode_state_note(server, radio),
+                )
             codes = {"LSB": 0, "USB": 1, "CW": 3}
+            # A duplicated or re-ordered SET (a loopback drop answered by the
+            # simulator's gap retransmit request) shows as a different list.
             assert mode_writes() == [
                 (codes[m.removeprefix("PKT")], 0) for m in sequence
-            ]
+            ], mode_writes()
 
             # A radio left with DATA on comes out of it with the next mode.
             radio.radio_state.main.data_mode = 1
@@ -352,17 +361,74 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
             # A mode changed at the radio is answered as it is.
             assert await _exchange(writer, reader, b"M PKTUSB 0\n") == b"RPRT 0\n"
             await radio.set_mode("LSB")
-            await _await_mode(read_mode, b"LSB")
+            await _await_mode(
+                read_mode, b"LSB", diagnose=lambda: _mode_state_note(server, radio)
+            )
             await _exchange(writer, reader, b"X PKTUSB 2400\n")
             assert {data for _, data in mode_writes()} == {0}
 
 
+def _mode_state_note(server: RigctldServer, radio: IcomRadio) -> str:
+    """What ``m`` reads, when a poll for a radio-side mode change runs out.
+
+    ``m`` after ``M`` answers from this CAT session's pending read-back
+    overlay (``CommandService``, a 2 s default TTL) over the canonical
+    StateStore; a mode written on the radio object behind the session's
+    back shows only once that overlay has expired AND the server's state
+    acquisition has re-read the radio (the write itself is dispatched, not
+    awaited, and its bare ACK carries no state). This names all three: the
+    radio's own mirror, the store, and the live overlays with the seconds
+    each has left (MOR-6908).
+    """
+    handler = server._rig_handler  # noqa: SLF001
+    paths = (
+        handler._mode_path(0),  # noqa: SLF001
+        handler._filter_num_path(0),  # noqa: SLF001
+        handler._data_mode_path(0),  # noqa: SLF001
+    )
+    projection = handler._project_fields(paths)  # noqa: SLF001
+    projected = {}
+    for path in paths:
+        field = projection.value(path)
+        projected[str(path)] = None if field is None else field.value
+    now = time.monotonic()
+    overlays = [
+        f"{str(o.path)}={o.value!r} (expires in {o.expires_at_monotonic - now:.1f}s)"
+        for o in handler._command_service.pending_overlays(  # noqa: SLF001
+            source="rigctld", session_id=handler._session_id()  # noqa: SLF001
+        )
+    ]
+    mirror = radio.radio_state.main
+    return (
+        f"radio mirror: mode={mirror.mode} data_mode={mirror.data_mode}; "
+        f"projected: {projected}; "
+        f"pending overlays: {overlays or 'none'}; "
+        f"packet-as-plain memory: {handler._packet_set_as_plain}"  # noqa: SLF001
+    )
+
+
 async def _await_mode(
-    read_mode: Callable[[], Awaitable[bytes]], expected: bytes
+    read_mode: Callable[[], Awaitable[bytes]],
+    expected: bytes,
+    *,
+    diagnose: Callable[[], str] | None = None,
 ) -> None:
-    async with asyncio.timeout(5):
-        while await read_mode() != expected:
-            await asyncio.sleep(0.05)
+    """Poll ``read_mode`` until it answers ``expected``; name the state if not."""
+    answered: list[bytes] = []
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                answer = await read_mode()
+                if answer == expected:
+                    return
+                answered.append(answer)
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        raise AssertionError(
+            f"m never answered {expected!r} in 5 s: {len(answered)} polls, "
+            f"last answers {answered[-3:]}"
+            + (f"; {diagnose()}" if diagnose is not None else "")
+        ) from None
 
 
 @pytest.mark.asyncio

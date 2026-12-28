@@ -288,14 +288,16 @@ async def test_ping_mode_civ_ayt_answers_ping_request(
 async def _drain_audio(
     client: _UdpClient, at_least: int = 1, *, sim: MockIcomRadio | None = None
 ) -> list[bytes]:
-    """Wait for loopback delivery of sent datagrams, then take every queued one.
+    """Wait for loopback delivery of at least ``at_least`` sent datagrams, then take every queued one.
 
     Every send happened before a virtual-clock ``elapse`` that already ran,
     so nothing new can be sent while waiting — only real loopback delivery
     is outstanding, and :func:`await_until` parks on real time for exactly
     that (MOR-4214: a fixed ``sleep(0)`` count starves under xdist load).
-    ``at_least`` is the number of datagrams already sent but not yet
-    collected; it is exact, never a guess.
+    ``at_least`` is a lower bound on the datagrams already sent and not yet
+    collected: the exact count where the caller needs every packet of a
+    phase (then a lost one times out and :func:`_loss_note` names it), two
+    where the caller asserts the numbering of whatever arrived.
     """
     try:
         assert await await_until(
@@ -402,13 +404,36 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         last_inner = _rx_inner_seq(rested[-1])
 
         # A later OpenClose(open) from the same client keeps working:
-        # the numbering continues (retarget, no second stream).
+        # the numbering continues (retarget, no second stream). The build
+        # counter may run ahead of what phase 2 emitted by the un-emitted
+        # tail of its last burst (0..2 packets, emitted first in phase 3),
+        # so the wire claim starts one past the last number this client
+        # saw and ends at this phase's build frontier.
+        assert last_inner < sim._audio_rx_inner_seq <= last_inner + 3  # noqa: SLF001
         client.send(_audio_openclose(seq=0), sim.audio_port)
         await virtual_clock.elapse(0.06)
-        later = [await client.recv() for _ in range(3)]
-        assert [_rx_inner_seq(pkt) for pkt in later] == [
-            (last_inner + 1 + i) & 0xFFFF for i in range(3)
-        ], f"after {_rx_inner_seq(rested[-1])}: {_loss_note(sim, client)}"
+        built_to = sim._audio_rx_inner_seq  # noqa: SLF001
+        # Unlike the two drains above, this one asks for two datagrams, not
+        # for the exact count sent: the Linux host drops loopback datagrams
+        # under load (UDP RcvbufErrors), and one lost burst used to fail the
+        # exact "next three" assertion (``[52, 53, 57] == [52, 53, 54]``)
+        # although the numbering was intact (MOR-6908). What the test
+        # claims is the numbering: every packet that does arrive after the
+        # re-open continues the numbers the client already saw, in order,
+        # within what the simulator built since. A lost packet narrows the
+        # evidence, it does not change it; nothing arriving still fails.
+        later = await _drain_audio(client, at_least=2, sim=sim)
+        numbers = [_rx_inner_seq(pkt) for pkt in later]
+        assert numbers == sorted(set(numbers)), (
+            f"RX numbers out of order after the re-open: {numbers}; "
+            f"{_loss_note(sim, client)}"
+        )
+        assert all(
+            last_inner + 1 <= n < built_to for n in numbers
+        ), (
+            f"RX numbers {numbers} outside the continued range "
+            f"({last_inner}, {built_to}); {_loss_note(sim, client)}"
+        )
 
 
 # ---------------------------------------------------------------------------

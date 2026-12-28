@@ -185,7 +185,15 @@ class TestReplayFromRecordedSession:
         mock = MockIcomRadio(username="replayuser", password="replaypass1")
         await mock.start()
         out = tmp_path / "session.jsonl"
-        recorder = IcomSessionRecorder("127.0.0.1", mock.control_port, out)
+        # The upstream sockets bind the wildcard, and under xdist another
+        # worker's simulator can still be sending CI-V to a client port the
+        # OS handed this recorder again (the leak ``_UdpClient`` in
+        # test_simulator_faults.py filters on the client side). Unfiltered,
+        # such a frame lands in the recording as a radio frame no request of
+        # ours drew (MOR-6908); the strict source check drops it unrecorded.
+        recorder = IcomSessionRecorder(
+            "127.0.0.1", mock.control_port, out, strict_upstream_source=True
+        )
         await recorder.start()
         try:
             radio = IcomRadio(
@@ -197,24 +205,46 @@ class TestReplayFromRecordedSession:
             )
             with fast_connect():
                 await radio.connect()
-            assert await radio.get_freq() == 14_074_000
+
+            def _wire_note() -> str:
+                """The proxy's own counters: where a datagram stopped (MOR-6908)."""
+                channels = "; ".join(
+                    f"{name}: dropped={ch.dropped} foreign={ch.foreign_dropped} "
+                    f"send_errors={ch.send_errors}"
+                    for name, ch in recorder._channels.items()  # noqa: SLF001
+                )
+                return f"records={recorder.records_written}; {channels}"
+
+            assert await radio.get_freq() == 14_074_000, _wire_note()
             mock.set_frequency(7_074_000)
-            assert await radio.get_freq() == 7_074_000
+            assert await radio.get_freq() == 7_074_000, _wire_note()
             await radio.disconnect()
         finally:
             await recorder.stop()
             await mock.stop()
 
         recording = Recording.load(out)
+        trace = _civ_trace(recording)
         responder = ReplayResponder(recording)
         req = _civ(0x03, to=_RADIO_ADDR, frm=_CONTROLLER)
         # Latest wins: the second get_freq reply (7 074 000 Hz BCD).
         expected = _civ(0x03, _freq_bcd(7_074_000), to=_CONTROLLER, frm=_RADIO_ADDR)
-        assert responder.respond(req) == expected
-        assert responder.unanswered == []
+        assert responder.respond(req) == expected, trace
+        assert responder.unanswered == [], trace
         # No unsolicited traffic was enabled, so only the open marker (cmd 0x00)
         # may appear on the timeline.
-        assert all(f[4] == 0x00 for _, f in responder.unsolicited())
+        unsolicited = [(round(t, 3), f.hex()) for t, f in responder.unsolicited()]
+        assert all(f[4] == 0x00 for _, f in responder.unsolicited()), (
+            f"unsolicited {unsolicited}; recorded CI-V:\n{trace}"
+        )
+
+
+def _civ_trace(recording: Recording) -> str:
+    """The recorded CI-V exchange, one frame per line (a failure diagnostic)."""
+    return "\n".join(
+        f"{t:9.3f} {direction} {frame.hex()}"
+        for t, direction, frame in recording.civ_frames()
+    )
 
 
 # ---------------------------------------------------------------------------
