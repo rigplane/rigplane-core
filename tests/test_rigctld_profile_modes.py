@@ -28,6 +28,7 @@ from rigplane.rigctld.contract import (
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.types import Mode
 from rigplane_testkit.icom.simulator import MockIcomRadio
 from rigplane_testkit.serial import CivSerialFake
@@ -324,6 +325,20 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
             # The DATA byte of 26 xx is as good a DATA command as 1A 06.
             return [(b[2], b[3]) for b in bodies if b[0] == 0x26 and len(b) > 2]
 
+        async def written(count: int) -> list[tuple[int, int]]:
+            """The mode writes, once the radio has received at least ``count``.
+
+            ``RPRT 0`` follows the dispatch, not the radio's receipt (the write
+            is not acknowledged), so a read right after it can miss the write:
+            ``(0, 0) == (1, 0)`` on a loaded host (MOR-6908).
+            """
+            await await_until(
+                lambda: len(mode_writes()) >= count,
+                timeout=5.0,
+                description=f"{count} mode writes at the radio",
+            )
+            return mode_writes()
+
         async with _client(server) as (reader, writer):
 
             async def read_mode() -> bytes:
@@ -343,14 +358,14 @@ async def test_g7250_over_lan_sets_packet_modes_as_plain_sideband() -> None:
             codes = {"LSB": 0, "USB": 1, "CW": 3}
             # A duplicated or re-ordered SET (a loopback drop answered by the
             # simulator's gap retransmit request) shows as a different list.
-            assert mode_writes() == [
+            assert await written(len(sequence)) == [
                 (codes[m.removeprefix("PKT")], 0) for m in sequence
             ], mode_writes()
 
             # A radio left with DATA on comes out of it with the next mode.
             radio.radio_state.main.data_mode = 1
             assert await _exchange(writer, reader, b"M USB 0\n") == b"RPRT 0\n"
-            assert mode_writes()[-1] == (1, 0)
+            assert (await written(len(sequence) + 1))[-1] == (1, 0)
 
             # A mode changed at the radio is answered as it is.
             assert await _exchange(writer, reader, b"M PKTUSB 0\n") == b"RPRT 0\n"
