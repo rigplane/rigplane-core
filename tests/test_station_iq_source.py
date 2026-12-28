@@ -85,6 +85,12 @@ async def _receive_sdr_status(
                 return status
 
 
+async def _keep_pumping(provider: FakeIqSource) -> None:
+    while True:
+        provider.pump(1)
+        await asyncio.sleep(0.2)
+
+
 @pytest.fixture
 def selection() -> dict[str, Any]:
     params = {
@@ -205,6 +211,9 @@ async def test_cli_passes_typed_selection_without_legacy_environment(
     assert config.scope_source == "auto"
 
 
+@pytest.mark.realtime(
+    reason="CLI station over real sockets; frames arrive as from a device"
+)
 @pytest.mark.parametrize(
     "argv",
     [
@@ -233,9 +242,6 @@ async def test_cli_iq_selection_delivers_scope_and_status(
     args.web_bridge = None  # Keep web startup independent of host audio devices.
     spec = parse_iq_source_spec(selection["kind"], selection["params"])
     assert isinstance(spec, SoapySourceSpec)
-    # One pumped frame stays current for FRAME_STALE_S only, and the status is sampled
-    # once a second: a stalled host would skip "streaming" altogether.
-    monkeypatch.setattr("rigplane.web.server.FRAME_STALE_S", 60.0)
 
     class BusyIqSource(FakeIqSource):
         def open(self) -> None:
@@ -263,6 +269,7 @@ async def test_cli_iq_selection_delivers_scope_and_status(
         return None
 
     state = "error" if busy else "streaming"
+    feeder: asyncio.Task[None] | None = None
     try:
         url = await await_until(
             lambda: started_url() or task.done(),
@@ -294,6 +301,9 @@ async def test_cli_iq_selection_delivers_scope_and_status(
                 assert frame.coverage_start_hz < frequency < frame.coverage_end_hz
                 assert frame.pixels is not None and len(frame.pixels) == request.width
                 assert not frame.out_of_range
+                # Frames keep arriving, as from a device: one burst goes stale after
+                # FRAME_STALE_S, and a stalled host would then skip "streaming".
+                feeder = asyncio.create_task(_keep_pumping(provider))
 
             pushed = await _receive_sdr_status(control, state)
             async with client.get(f"{url}/api/v1/state") as response:
@@ -305,6 +315,10 @@ async def test_cli_iq_selection_delivers_scope_and_status(
             assert pushed.sampleRateHz == spec.config.sample_rate_hz
             assert pushed.reasonCode == ("device_busy" if busy else None)
     finally:
+        if feeder is not None:
+            feeder.cancel()
+            with suppress(asyncio.CancelledError):
+                await feeder
         task.cancel()
         with suppress(asyncio.CancelledError):
             assert await task == 0
