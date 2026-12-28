@@ -3244,6 +3244,77 @@ class TestProbeGoodbyeWhenHoldingNoSession:
             await asyncio.sleep(0)
             assert len(fake.sent) == sent
 
+    @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "window-over"])
+    async def test_reply_still_queued_when_the_probe_stops_gets_a_goodbye(
+        self, cancel: bool
+    ) -> None:
+        # The worker is parked in its first send, so the reply is queued but
+        # unread when it next looks: at the stop event, or at a zero window.
+        addr = ("192.168.1.50", 50001)
+        reply = _i_am_here(0xDEADBEEF)
+        at_probe, release = Event(), Event()
+
+        def park(data: bytes) -> None:
+            if _packet_type(data) == PacketType.ARE_YOU_THERE:
+                at_probe.set()
+                release.wait(_GATE_S)
+
+        fake = _FakeUdpSocket({1: [(reply, addr)]}, before_send=park)
+        with _patched_lan_socket(fake):
+            probe = asyncio.ensure_future(
+                probe_lan_radio(
+                    "192.168.1.50",
+                    timeout=3.0 if cancel else 0.0,
+                    holds_no_session=True,
+                )
+            )
+            await await_until(
+                at_probe.is_set,
+                timeout=_FAKE_WAIT_S,
+                description="probe reached its first send",
+            )
+            if cancel:
+                probe.cancel()
+                await asyncio.sleep(0)  # let the cancel set the stop event
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await probe
+            else:
+                assert await probe is False
+
+        assert fake.received == [(reply, addr)]
+        assert fake.goodbyes == [
+            (_disconnect_packet(_sender_id(fake.sent[0]), 0xDEADBEEF), addr)
+        ]
+        assert fake.closed
+
+    async def test_cancel_during_a_stalled_lookup_does_not_wait_for_it(self) -> None:
+        looking_up, release = Event(), Event()
+
+        def stalled(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+            looking_up.set()
+            release.wait(_GATE_S)
+            address = ("192.168.1.50", 50001)
+            return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", address)]
+
+        fake = _FakeUdpSocket({})
+        with (
+            _patched_lan_socket(fake, step=None),
+            patch.object(socket, "getaddrinfo", stalled),
+        ):
+            probe = asyncio.ensure_future(
+                probe_lan_radio("radio.example", holds_no_session=True)
+            )
+            try:
+                await await_until(looking_up.is_set, description="lookup started")
+                probe.cancel()
+                await await_until(probe.done, description="cancelled probe ended")
+                assert probe.cancelled()
+                assert fake.sent == []
+            finally:
+                release.set()
+
 
 class TestScanDefaultSendsNoGoodbye:
     """``discover_lan_radios`` by default: "Are You There" is all it sends."""
@@ -3370,6 +3441,20 @@ class TestScanGoodbyeWhenHoldingNoSession:
             (_disconnect_packet(sender, 0x2), b),
         ]
         assert fake.closed
+
+    async def test_a_failed_read_does_not_end_the_drain(self) -> None:
+        # A zero window leaves everything to the drain, whose first read fails
+        # as Windows does after an ICMP port-unreachable.
+        addr = ("192.168.1.70", 50001)
+        fake = _FakeUdpSocket(
+            {1: [(_i_am_here(0x1), addr)]}, recv_errors=[ConnectionResetError()]
+        )
+        with _patched_lan_socket(fake):
+            result = await discover_lan_radios(timeout=0.0, holds_no_session=True)
+
+        assert result == [{"host": "192.168.1.70", "remote_id": 0x1}]
+        sender = _sender_id(fake.probes[0][0])
+        assert fake.goodbyes == [(_disconnect_packet(sender, 0x1), addr)]
 
     async def test_radio_heard_on_two_sockets_gets_a_goodbye_from_each(self) -> None:
         addr = ("192.168.1.83", 50001)

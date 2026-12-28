@@ -88,10 +88,10 @@ _LAN_RESEND_INTERVAL = 0.6
 #: Per-socket receive poll. Polling N sockets costs up to N × 50 ms per
 #: loop iteration, so a scan may overshoot its deadline by that much.
 _LAN_RECV_POLL_INTERVAL = 0.05
-#: Datagrams read at most from each socket once a scan's window is over
-#: (:func:`discover_lan_radios` under ``holds_no_session``), so a reply
-#: that was already queued at the deadline still gets its goodbye. Small
-#: and fixed: the scan never lingers on a busy socket.
+#: Reads at most from each socket once a LAN probing call stops listening
+#: (under ``holds_no_session``), so a reply that was already queued then
+#: still gets its goodbye. Small and fixed: neither the scan nor the
+#: unicast probe lingers on a busy socket.
 _LAN_DRAIN_READS = 32
 
 #: OS errno values that mean "the probed host or network cannot be reached
@@ -1219,8 +1219,8 @@ async def discover_lan_radios(
         def _listen(sock: socket.socket) -> bool:
             """Read one datagram of *sock* and record the reply in it.
 
-            Returns whether a datagram was read: ``False`` when nothing is
-            queued, the poll timed out, or the read failed.
+            Returns ``False`` when nothing is queued or the poll timed out.
+            A failed read returns ``True``: more may be queued behind it.
             """
             try:
                 data, addr = sock.recvfrom(256)
@@ -1234,7 +1234,7 @@ async def discover_lan_radios(
                 # state returns immediately, so pace the loop.
                 logger.debug("discover: recvfrom failed: %s", exc)
                 time.sleep(0.01)
-                return False
+                return True
             if len(data) >= 0x10:
                 ptype = struct.unpack_from("<H", data, 4)[0]
                 if ptype == 0x04:  # I_AM_HERE
@@ -1402,8 +1402,10 @@ async def probe_lan_radio(
             answers, with a DISCONNECT from the same socket: some radios
             serve only the host whose "Are You There" they answered last
             until it says goodbye, and this probe never logs in
-            (:func:`_say_goodbye`, MOR-6784). Only an answer from *host*
-            gets it: a reply from any other address is left alone, as it
+            (:func:`_say_goodbye`, MOR-6784). A probe that stops without
+            having read an answer says goodbye to one already queued on the
+            socket; that does not change its result. Only an answer from
+            *host* gets it: a reply from any other address is left alone, as it
             may belong to a radio this computer is connected to. No
             further "Are You There" follows the goodbye: the probe returns
             on the target's answer, and its retransmits go to the target
@@ -1424,9 +1426,9 @@ async def probe_lan_radio(
             ``True`` has to hold for the whole call, not only when it
             starts: do not connect to the radio while the probe runs. The
             goodbye leaves during the call, and a cancelled probe still
-            sends it once the answer has arrived, waiting for that before
-            the cancellation is raised, so a session opened meanwhile is
-            ended by it.
+            sends it for an answer that has already arrived, waiting for
+            that before the cancellation is raised, so a session opened
+            meanwhile is ended by it.
 
     Returns:
         ``True`` on the first "I Am Here" from *host*; ``False`` when the
@@ -1443,18 +1445,45 @@ async def probe_lan_radio(
     # window ends.
     stop = threading.Event()
 
-    def _probe() -> bool:
-        # Resolve in the worker thread: a slow resolver must not block the
-        # event loop, and an unresolvable name is a plain False.
-        try:
-            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-        except OSError:  # includes socket.gaierror (unresolvable name)
-            return False
-        target = infos[0][4]
+    # Resolved before the worker starts, off the event loop: nothing is sent
+    # yet, so a cancel during a stalled lookup need not wait for it.
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+        )
+    except OSError:  # includes socket.gaierror (unresolvable name)
+        return False
+    target = infos[0][4]
 
+    def _probe() -> bool:
         my_id = random.randint(1, 0xFFFFFFFF)
         pkt = _are_you_there_packet(my_id)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        said_goodbye = False
+
+        def _answer_id(data: bytes, addr: tuple[str, int]) -> int | None:
+            """The radio's id when this is the target's "I Am Here"."""
+            if len(data) < 0x10 or struct.unpack_from("<H", data, 4)[0] != 0x04:
+                return None
+            # Only the target's answer counts, and only it gets the goodbye
+            # (``holds_no_session``, MOR-6784): a reply from any other address
+            # may belong to a radio this computer is connected to, and ending
+            # that session costs more than leaving that radio bound.
+            if addr[0] != target[0]:
+                return None
+            return int(struct.unpack_from("<I", data, 8)[0])
+
+        def _goodbye(addr: tuple[str, int], remote_id: int) -> None:
+            nonlocal said_goodbye
+            said_goodbye = True
+            _say_goodbye(
+                sock,
+                addr,
+                sender_id=my_id,
+                remote_id=remote_id,
+                caller="probe_lan_radio",
+            )
+
         try:
             sock.settimeout(_LAN_RECV_POLL_INTERVAL)
 
@@ -1512,24 +1541,11 @@ async def probe_lan_radio(
                     logger.debug("probe_lan_radio: recvfrom failed: %s", exc)
                     time.sleep(0.01)
                     continue
-                if len(data) < 0x10 or struct.unpack_from("<H", data, 4)[0] != 0x04:
+                remote_id = _answer_id(data, addr)
+                if remote_id is None:
                     continue
-                # I_AM_HERE. Only the target's answer counts, and only it
-                # gets the goodbye (``holds_no_session``, MOR-6784): a
-                # reply from any other address may belong to a radio this
-                # computer is connected to, and ending that session costs
-                # more than leaving that radio bound.
-                if addr[0] != target[0]:
-                    continue
-                remote_id = struct.unpack_from("<I", data, 8)[0]
                 if holds_no_session:
-                    _say_goodbye(
-                        sock,
-                        addr,
-                        sender_id=my_id,
-                        remote_id=remote_id,
-                        caller="probe_lan_radio",
-                    )
+                    _goodbye(addr, remote_id)
                 logger.info(
                     "probe_lan_radio: %s answered (remote_id=0x%08X)",
                     host,
@@ -1538,7 +1554,27 @@ async def probe_lan_radio(
                 return True
             return False
         finally:
-            sock.close()
+            try:
+                # Cancelled or out of time, an answer may still be queued,
+                # its radio bound to this host: read what is there, without
+                # waiting, and say goodbye to it.
+                if holds_no_session and not said_goodbye:
+                    sock.settimeout(0.0)
+                    for _ in range(_LAN_DRAIN_READS):
+                        try:
+                            data, addr = sock.recvfrom(256)
+                        except (socket.timeout, BlockingIOError):
+                            break
+                        except OSError as exc:
+                            # More may be queued behind a failed read.
+                            logger.debug("probe_lan_radio: recvfrom failed: %s", exc)
+                            continue
+                        remote_id = _answer_id(data, addr)
+                        if remote_id is not None:
+                            _goodbye(addr, remote_id)
+                            break
+            finally:
+                sock.close()
 
     # Same executor approach as discover_lan_radios: this module's LAN
     # probing already runs its blocking-socket loop in the default
