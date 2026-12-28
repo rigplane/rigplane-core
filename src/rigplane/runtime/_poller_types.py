@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
 from rigplane.core.exceptions import CommandError
@@ -26,6 +26,9 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
+
+if TYPE_CHECKING:
+    from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
 
 __all__ = [
     "Command",
@@ -1330,6 +1333,19 @@ class _CommandQueueSegment:
         return entries
 
 
+def is_tuner_stop(name: object, value: object) -> bool:
+    return name == "set_tuner_status" and type(value) is int and value == 0
+
+
+@dataclass(slots=True)
+class ControlReleases:
+    """Latest release of each kind, shared by one TX owner's live channels."""
+
+    owner: str
+    ptt: asyncio.Task[ManagedTxSubmission] | None = None
+    stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
+
+
 class CommandQueue:
     def __init__(self) -> None:
         self._segments: list[_CommandQueueSegment] = []
@@ -1342,7 +1358,7 @@ class CommandQueue:
         # registered on knows nothing and must not answer "gone" for ids it was
         # never told about. Once any session registers the set is authoritative
         # even when empty — that is the every-session-gone case, not ignorance.
-        self._live_sessions: set[str] | None = None
+        self._live_sessions: dict[str, ControlReleases | None] | None = None
         self._capture_connection_generation: Callable[[], object | None] | None = None
         self._controller: ControllerAuthority | None = None
 
@@ -1351,13 +1367,14 @@ class CommandQueue:
             raise RuntimeError("command queue controller is already bound")
         self._controller = controller
 
-    def _controller_ticket(self, cmd: Command | None) -> ControllerTicket | None:
+    def _controller_ticket(
+        self, cmd: Command | None, session_id: str | None = None
+    ) -> ControllerTicket | None:
         # Negative safety work never grants a controlling seat.  A raw
         # frame that ends a transmission over send_civ — PTT off
         # (``1C 00 00``) or the voice TX memory stop (``28 00 00``) —
         # is the same negative work as the typed PttOff (MOR-3384);
-        # the raw tuner off stays captured, like the typed
-        # set_tuner_status 0.  The import stays local: tx_interlock
+        # the raw tuner off stays captured. The import stays local: tx_interlock
         # imports this module's command dataclasses at load time.
         from rigplane.runtime.tx_interlock import (
             is_exact_raw_transmission_end_frame,
@@ -1366,6 +1383,20 @@ class CommandQueue:
 
         if self._controller is None or isinstance(cmd, PttOff):
             return None
+        # A control stream can finish an accepted typed stop after detach.
+        # Keep the session, provider, connection and deadline checks.
+        if (
+            session_id is not None
+            and self._live_sessions
+            and self._live_sessions.get(session_id) is not None
+        ):
+            if isinstance(cmd, CommandIntent) and cmd.source == "websocket":
+                if is_tuner_stop(cmd.name, cmd.params.get("value")):
+                    return None
+            if isinstance(cmd, SetTunerStatus) and is_tuner_stop(
+                "set_tuner_status", cmd.value
+            ):
+                return None
         if isinstance(cmd, SendCiv):
             frame = send_civ_frame(cmd.command, cmd.sub, cmd.data)
             if frame is not None and is_exact_raw_transmission_end_frame(frame):
@@ -1398,16 +1429,29 @@ class CommandQueue:
             raise RuntimeError("command queue connection generation is unavailable")
         return generation
 
-    def register_session(self, session_id: str) -> None:
+    def register_session(
+        self, session_id: str, *, tx_owner: str | None = None
+    ) -> ControlReleases | None:
         """Mark a control session live for as long as it stays connected."""
         if self._live_sessions is None:
-            self._live_sessions = set()
-        self._live_sessions.add(session_id)
+            self._live_sessions = {}
+        releases = None
+        if tx_owner is not None:
+            releases = next(
+                (
+                    live
+                    for live in self._live_sessions.values()
+                    if live is not None and live.owner == tx_owner
+                ),
+                ControlReleases(tx_owner),
+            )
+        self._live_sessions[session_id] = releases
+        return releases
 
     def unregister_session(self, session_id: str) -> None:
         """Mark a control session gone; must run on every teardown path."""
         if self._live_sessions is not None:
-            self._live_sessions.discard(session_id)
+            self._live_sessions.pop(session_id, None)
 
     def session_is_live(self, session_id: str) -> bool:
         """Whether ``session_id`` still has a connected control session."""
@@ -1501,7 +1545,7 @@ class CommandQueue:
         positive_tx_ready: asyncio.Future[None] | None = None,
         positive_tx_submission: asyncio.Task[Any] | None = None,
     ) -> CommandQueueEntry:
-        controller_ticket = self._controller_ticket(cmd)
+        controller_ticket = self._controller_ticket(cmd, session_id)
         entry = CommandQueueEntry(
             cmd,
             future=future,
