@@ -871,6 +871,17 @@ def _fd_count(pid: int) -> int | None:
         return None
 
 
+def _fd_kinds(pid: int) -> dict[str, int]:
+    """Open descriptors by kind, so a failed count says what appeared; Linux only."""
+    kinds: Counter[str] = Counter()
+    with contextlib.suppress(OSError):
+        for name in os.listdir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(OSError):
+                target = os.readlink(f"/proc/{pid}/fd/{name}")
+                kinds[target.split(":[")[0]] += 1
+    return dict(kinds)
+
+
 def _socket_port(name: Any) -> int | None:
     """The port of a socket address, or None for non-internet names."""
     if isinstance(name, tuple) and len(name) >= 2 and type(name[1]) is int:
@@ -2416,6 +2427,7 @@ class SoakDriver:
         )
         if diagnostics is not None:
             diagnostics.medians[phase] = _diagnostic_sample_values(result)
+        logger.info("%s fds by kind: %s", phase, _fd_kinds(os.getpid()))
         return result
 
     async def _settle_sample(self, deadline: float) -> ProcessSample | None:

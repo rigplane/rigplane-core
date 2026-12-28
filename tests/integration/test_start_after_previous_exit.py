@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import socket
+import re
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -50,32 +50,42 @@ class _Station:
         self.child: asyncio.subprocess.Process | None = None
 
     async def start(self) -> None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
         env = {
             **os.environ,
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_CACHE_HOME": str(self.home / "cache"),
         }
-        with open(self.home / "child.log", "ab") as log:
+        log_path = self.home / "child.log"
+        seen = log_path.stat().st_size if log_path.exists() else 0
+        with open(log_path, "ab") as log:
             self.child = await asyncio.create_subprocess_exec(
                 *(sys.executable, "-m", "rigplane", "--host", "127.0.0.1"),
                 *("--control-port", str(self.sim.control_port)),
                 *("--user", "testuser", "--pass", "testpass", "--model", "IC-7610"),
-                *("web", "--listen", "127.0.0.1", "--port", str(self.port)),
+                *("web", "--listen", "127.0.0.1", "--port", "0"),
                 *("--no-rigctld", "--no-discovery"),
                 stdout=log,
                 stderr=log,
                 env=env,
             )
         end = asyncio.get_running_loop().time() + _START_BUDGET_S
-        # The provider is published after the start decided about a keyed radio.
-        while not await self._managed_tx_available():
+        # The child binds port 0 and logs the port it got: a port probed here first
+        # could be taken by the time the child binds it.
+        self.port = 0
+        while True:
+            self.port = self.port or self._logged_port(seen)
+            # The provider is published after the start decided about a keyed radio.
+            if self.port and await self._managed_tx_available():
+                break
             assert self.child.returncode is None, self.log()
             assert asyncio.get_running_loop().time() < end, self.log()
             await asyncio.sleep(0.1)
+
+    def _logged_port(self, seen: int) -> int:
+        new = (self.home / "child.log").read_bytes()[seen:]
+        found = re.search(rb"web server listening on http://127\.0\.0\.1:(\d+)", new)
+        return int(found.group(1)) if found else 0
 
     async def _managed_tx_available(self) -> bool:
         try:

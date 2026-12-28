@@ -233,6 +233,9 @@ async def test_cli_iq_selection_delivers_scope_and_status(
     args.web_bridge = None  # Keep web startup independent of host audio devices.
     spec = parse_iq_source_spec(selection["kind"], selection["params"])
     assert isinstance(spec, SoapySourceSpec)
+    # One pumped frame stays current for FRAME_STALE_S only, and the status is sampled
+    # once a second: a stalled host would skip "streaming" altogether.
+    monkeypatch.setattr("rigplane.web.server.FRAME_STALE_S", 60.0)
 
     class BusyIqSource(FakeIqSource):
         def open(self) -> None:
