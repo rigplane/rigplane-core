@@ -362,9 +362,27 @@ describe('rxAudio degrades honestly rather than to the shipped panel defaults', 
         .toEqual({ structural: true, operational: false });
     });
 
-    it('yields to a recorded failure: recovery gave up before the first frame, so the link reads lost, never connecting', () => {
-      expect(liveAudioOf({ ...waiting, rxError: true }))
+    it('yields to an ended attempt: recovery gave up before the first frame, so the link reads lost, never connecting', () => {
+      expect(liveAudioOf({ ...waiting, rxAttemptFailed: true }))
         .toEqual({ structural: true, operational: false });
+    });
+
+    // MOR-1822: the station gave up rebuilding receive audio
+    // (`core_rx_restore_failed`). The browser socket may still be open, but
+    // this request will never get its first frame — no connecting.
+    it('yields to the station restore failure, with the socket open or down alike', () => {
+      const restoreFailed = audioState({
+        audioReceive: {
+          schemaVersion: 1,
+          failure: { stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted' },
+        },
+      });
+      const liveAudioOfState = (state: ServerState, snapshot: RxAudioSnapshot) =>
+        model(state, caps(), snapshot).rxAudio!.liveAudio;
+      expect(liveAudioOfState(restoreFailed, waiting))
+        .toEqual({ structural: true, operational: false });
+      expect(liveAudioOfState(restoreFailed, { ...waiting, connected: true }))
+        .toEqual({ structural: true, operational: true });
     });
 
     it('is not stated when the App says nothing about the first frame', () => {

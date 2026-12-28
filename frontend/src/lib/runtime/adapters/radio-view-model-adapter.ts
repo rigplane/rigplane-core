@@ -2019,10 +2019,11 @@ export interface RxAudioSnapshot {
    *  was live yet. Absent when the caller states nothing — then no request is
    *  called "connecting" and a down link reads as before. */
   streaming?: boolean;
-  /** MOR-1822: the App's recorded RX failure (`runtime.audio.rxError`):
-   *  recovery gave up before the first frame, so the request is over — the
-   *  link reads lost, never connecting. Absent/false keeps the old reading. */
-  rxError?: boolean;
+  /** MOR-1822: the App's recorded end of the RX attempt
+   *  (`runtime.audio.rxAttemptFailed`): refused, recovery gave up, or the
+   *  close scheduled no retry — so the request is over and the link reads
+   *  lost, never connecting. Absent/false keeps the old reading. */
+  rxAttemptFailed?: boolean;
   /** MOR-2792: server RX capture is bit-exact digital silence. */
   rxSilent?: boolean;
   routing?: { focus?: AudioFocus; splitStereo?: boolean } | null;
@@ -2094,10 +2095,15 @@ function deriveRxAudio(
   // MOR-1822: LIVE is selected and the App states that this request has
   // delivered no frame yet — nothing was live, so a down link is a
   // connection in progress. Stated only then: a stream that was live, a
-  // caller that says nothing, or a recorded failure (recovery already gave
-  // up before the first frame) keeps the plain availability — the failure
-  // reads lost, never connecting.
-  const connecting = live && audio.streaming === false && audio.rxError !== true;
+  // caller that says nothing, or an ended attempt (refused, recovery gave
+  // up, or the close scheduled no retry) keeps the plain availability —
+  // the failure reads lost, never connecting. The station's retained
+  // restore failure ends the wait the same way: the station gave up
+  // rebuilding receive audio (`core_rx_restore_failed`), so even an open
+  // socket will never deliver this request's first frame.
+  const restoreFailed = state?.audioReceive?.failure?.code === 'core_rx_restore_failed';
+  const connecting = live && audio.streaming === false && audio.rxAttemptFailed !== true
+    && !restoreFailed;
   // MOR-2579: outside `live` the AF control is the radio's own. The server
   // serves `af_level_sub` only when the radio admits `set_af_level` for
   // receiver 1 (`web/runtime_helpers.py: projected_af_level_sub_tag`), and only

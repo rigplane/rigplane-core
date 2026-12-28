@@ -19,7 +19,7 @@ import {
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxAudioStreaming } from '../stores/rx-silence.svelte';
-import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setRxAttemptFailed, setTxError } from '../stores/audio.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
@@ -541,6 +541,7 @@ class AudioManager {
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
     setRxError(false);
+    setRxAttemptFailed(false);
     const audioCfg = getCapabilities()?.audioConfig;
     if (audioCfg?.jitterFloorMs !== undefined && audioCfg?.jitterCeilingMs !== undefined) {
       this.rxPlayer.setJitterBounds(audioCfg.jitterFloorMs, audioCfg.jitterCeilingMs);
@@ -566,6 +567,7 @@ class AudioManager {
     if (!options?.automatic) {
       this.controller?.attached?.(this);
       setRxError(false);
+      setRxAttemptFailed(false);
       this.rxStartGeneration += 1;
     }
     if (!this._rxEnabled) return;
@@ -860,6 +862,9 @@ class AudioManager {
 
   /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
   private _recoveryStopped(stop: RecoveryStop): void {
+    // MOR-1822: nothing will retry this attempt by itself — a LIVE request
+    // still waiting for its first frame reads lost from here on.
+    setRxAttemptFailed(true);
     if (stop === 'unauthorized') this._notifyKeyedRefusal(RECOVERY_STOP_REASON.unauthorized);
     else this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
   }
@@ -931,6 +936,7 @@ class AudioManager {
       // The link is back under live demand: a fault latched while it was
       // down no longer holds. A fresh refusal re-latches per direction.
       if (this._rxEnabled) setRxError(false);
+      if (this._rxEnabled) setRxAttemptFailed(false);
       if (this._txEnabled) setTxError(false);
       console.log('[audio-ws] connected');
       if (this._rxEnabled) {
@@ -1026,7 +1032,13 @@ class AudioManager {
       this._setTxCodecFallback(false);
       this.notify();
       if (reauthOwnsReconnect) return;  // the re-auth retry owns the reconnect
-      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) return;
+      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) {
+        // MOR-1822: this close schedules no retry while RX is demanded — the
+        // attempt is over, so a request still waiting for its first frame
+        // reads lost from here on, never connecting.
+        if (this._rxEnabled) setRxAttemptFailed(true);
+        return;
+      }
       // Reconnect with backoff
       const delay = this.backoff;
       this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -1091,6 +1103,10 @@ class AudioManager {
         const automatic = this.rxStartAutomatic;
         this.stopRx();
         setRxError(true);
+        // MOR-1822: the refusal ended the attempt — demand is gone and no
+        // retry follows, so a request that never got its first frame reads
+        // lost, never connecting.
+        setRxAttemptFailed(true);
         if (automatic && this._rxStartNotifications?.retryPending()) return;
         // MOR-3823: the frame's `reason` is the publishable category. A USB
         // pairing refusal is actionable only on the station computer, but no

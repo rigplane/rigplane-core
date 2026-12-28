@@ -12,7 +12,7 @@ import RnnControl from '../RnnControl.svelte';
 // ---------------------------------------------------------------------------
 
 const mockRuntime = vi.hoisted(() => ({
-  rxAudioStreaming: false, rxEnabled: false, rxError: false,
+  rxAudioStreaming: false, rxEnabled: false, rxAttemptFailed: false,
   caps: null as unknown, state: null as unknown,
 }));
 vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {
@@ -20,7 +20,7 @@ vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {
   get state() { return mockRuntime.state; },
   get audioRouting() { return undefined; },
   get rxAudioStreaming() { return mockRuntime.rxAudioStreaming; },
-  get audio() { return { rxEnabled: mockRuntime.rxEnabled, rxError: mockRuntime.rxError }; },
+  get audio() { return { rxEnabled: mockRuntime.rxEnabled, rxAttemptFailed: mockRuntime.rxAttemptFailed }; },
 } }));
 vi.mock('$lib/Button', async () => ({
   HardwareButton: (await import('./RnnHardwareButtonStub.svelte')).default,
@@ -54,7 +54,7 @@ beforeEach(() => {
   mockRuntime.state = { active: 'MAIN', main: { mode: 'USB', dataMode: 0 } };
   mockRuntime.rxAudioStreaming = false;
   mockRuntime.rxEnabled = false;
-  mockRuntime.rxError = false;
+  mockRuntime.rxAttemptFailed = false;
   setListener(listenerState({}));
   flushSync();
 });
@@ -91,5 +91,22 @@ describe('RnnControl hint: a recorded Core refusal beats a connecting channel', 
   it('still says to turn LIVE on when LIVE is off and Core said nothing', () => {
     const t = mountKey();
     expect(keyTitle(t)).toContain(translate('listening.noise.inactive'));
+  });
+
+  // MOR-1822: the station gave up rebuilding receive audio while the browser
+  // socket stayed open. The request will never get its first frame — the
+  // hint stops saying the channel is connecting.
+  it('stops saying connecting once the station reports the restore failure', () => {
+    mockRuntime.rxEnabled = true;
+    mockRuntime.state = {
+      ...(mockRuntime.state as object),
+      audioReceive: { schemaVersion: 1, failure: {
+        stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
+      } },
+    };
+    setListener(listenerState({ requested: true, active: true }));
+    flushSync();
+    const t = mountKey();
+    expect(keyTitle(t)).not.toContain(translate('core.statusbar.audio.connecting'));
   });
 });

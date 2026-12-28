@@ -1027,7 +1027,7 @@
     volume: runtime.audio.volume,
     connected: runtime.connectionAudio,
     streaming: runtime.rxAudioStreaming,
-    rxError: runtime.audio.rxError,
+    rxAttemptFailed: runtime.audio.rxAttemptFailed,
     rxSilent: runtime.rxSilent,
     routing: runtime.audioRouting == null ? null : {
       focus: runtime.audioRouting.focus,

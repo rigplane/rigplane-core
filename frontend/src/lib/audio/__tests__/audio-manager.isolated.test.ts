@@ -102,6 +102,7 @@ vi.mock('../../stores/audio.svelte', () => ({
   setTxEnabled: vi.fn(),
   setTxCodecFallback: vi.fn(),
   setRxError: vi.fn(),
+  setRxAttemptFailed: vi.fn(),
   setTxError: vi.fn(),
 }));
 

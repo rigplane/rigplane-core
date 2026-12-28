@@ -261,6 +261,21 @@ describe('RxPlayer', () => {
     new RxPlayer().feed(pcm16(480));
     expect(ctx.createBuffer).not.toHaveBeenCalled();
   });
+  // MOR-1822: a packet with a valid RX header but an unsupported codec
+  // reaches no playback branch, so `feed` refuses it — the manager must not
+  // end the LIVE request's first-frame wait on it.
+  it('refuses a valid header with an unsupported codec, accepts a playable frame', () => {
+    const p = new RxPlayer(); p.start();
+    const unknown = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+    const v = new DataView(unknown);
+    v.setUint8(0, MSG_TYPE_RX); v.setUint8(1, 0x7f); // no codec by this id
+    v.setUint16(4, SAMPLE_RATE / 100, true); v.setUint8(6, 1); v.setUint8(7, FRAME_DURATION_MS);
+    expect(p.feed(unknown)).toBe(false);
+    expect(ctx.createBuffer).not.toHaveBeenCalled();
+    expect(p.feed(pcm16(480))).toBe(true);
+    expect(ctx.createBuffer).toHaveBeenCalled();
+    p.stop();
+  });
   it('cleans up on stop', () => {
     const p = new RxPlayer(); p.start(); p.stop();
     expect(ctx.close).toHaveBeenCalled();

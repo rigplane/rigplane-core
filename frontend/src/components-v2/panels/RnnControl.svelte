@@ -44,13 +44,17 @@
   // MOR-1822: LIVE is already on and its channel is still connecting (no frame
   // of this request yet). The key's hint must not tell the operator to turn
   // LIVE on then — it says the channel is connecting instead. Both reads are
-  // live store state, so the hint follows a LIVE press at once. A recorded
-  // failure (recovery gave up before the first frame) is over: never
-  // connecting. A recorded Core refusal (`supported === false`) likewise wins
-  // in the hint chain below (MOR-5917): it is terminal knowledge about this
-  // build, not a connection in progress.
+  // live store state, so the hint follows a LIVE press at once. An ended
+  // attempt (refused, recovery gave up, or the close scheduled no retry) or
+  // the station's retained restore failure is over: never connecting. A
+  // recorded Core refusal (`supported === false`) likewise wins in the hint
+  // chain below (MOR-5917): it is terminal knowledge about this build, not
+  // a connection in progress.
+  let restoreFailed = $derived(
+    runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
+  );
   let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming
-    && !runtime.audio.rxError);
+    && !runtime.audio.rxAttemptFailed && !restoreFailed);
   let problem = $derived.by(() => {
     const state = $rxNoiseSuppression;
     switch (state.error) {

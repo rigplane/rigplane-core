@@ -26,11 +26,15 @@
   const afShortcut = getShortcutHint('adjust_af_level');
   let isMuted = $derived(rxProps.monitorMode === 'mute');
   // MOR-1822: LIVE is selected and the current request has delivered no frame
-  // yet — nothing was live, so the channel is connecting, never lost. A
-  // recorded failure (recovery gave up before the first frame) is over: it
-  // reads lost, never connecting.
+  // yet — nothing was live, so the channel is connecting, never lost. An
+  // ended attempt (refused, recovery gave up, or the close scheduled no
+  // retry) or the station's retained restore failure is over: it reads
+  // lost, never connecting — even with the browser socket still open.
+  let restoreFailed = $derived(
+    runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
+  );
   let connecting = $derived(rxProps.monitorMode === 'live' && !runtime.rxAudioStreaming
-    && !runtime.audio.rxError);
+    && !runtime.audio.rxAttemptFailed && !restoreFailed);
   let showDisconnected = $derived(
     rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected
     && !connecting,
