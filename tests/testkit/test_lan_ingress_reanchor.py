@@ -43,6 +43,10 @@ _STREAM_INTERVAL_S = 0.002
 # Generous outer bound: re-anchor (~1 s of stream) plus the identity re-read
 # backoff must finish long before the 60 s CI-V data watchdog could fire.
 _READY_DEADLINE_S = 20.0
+# Bound of a stuck handshake, not a promptness claim. One lost conninfo costs a
+# connect about 12 s (2 s status wait, then the 10 s retry pause), so a 10 s
+# guard failed the reconnect row on one datagram (MOR-6908).
+_CONNECT_STUCK_S = 20.0
 # Marker frequency for the directed-reply proof: nothing on the wire has
 # carried it before the read, so only the requested reply can return it.
 _MARKER_HZ = 7_123_456
@@ -192,14 +196,14 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
     )
     try:
         with fast_connect():
-            await asyncio.wait_for(first.connect(), 10.0)
+            await asyncio.wait_for(first.connect(), _CONNECT_STUCK_S)
             await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
             try:
-                await asyncio.wait_for(second.connect(), 10.0)
+                await asyncio.wait_for(second.connect(), _CONNECT_STUCK_S)
             except TimeoutError:
                 # Keep the timeout's own traceback: it names where connect() waited.
                 raise AssertionError(_handshake_facts(sim, second))
