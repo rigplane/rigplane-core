@@ -2467,6 +2467,15 @@ def _receiver_id(data: bytes) -> int:
     return struct.unpack_from("<I", data, 0x0C)[0]
 
 
+def _control_header(data: bytes) -> tuple[int, ...]:
+    """``(size, type, seq, sender id, receiver id)`` of a control datagram,
+    unpacked here so that a row using it does not rest on the product's packet
+    builder."""
+    import struct
+
+    return struct.unpack("<IHHII", data)
+
+
 class _FakeClock:
     """Monotonic clock that advances a fixed step on every read.
 
@@ -3114,9 +3123,11 @@ class TestProbeGoodbyeWhenHoldingNoSession:
         [(goodbye, goodbye_to)] = fake.goodbyes
         assert fake.sent == [probe, goodbye]
         assert (probe_to, goodbye_to) == (addr, addr)
-        sender = _sender_id(probe)
+        sender = _control_header(probe)[3]
         assert sender != 0
-        # Our sender id from the probe, the radio's id from its reply...
+        # Size 0x10, DISCONNECT, seq 0, our sender id from the probe, the
+        # radio's id from its reply...
+        assert _control_header(goodbye) == (0x10, 0x05, 0, sender, 0xDEADBEEF)
         assert goodbye == _disconnect_packet(sender, 0xDEADBEEF)
         # ...which are the bytes a session transport sends on disconnect.
         session = IcomTransport()
@@ -3152,26 +3163,23 @@ class TestProbeGoodbyeWhenHoldingNoSession:
         assert fake.received == [(noise, addr)]
         assert fake.goodbyes == []
 
-    async def test_answer_from_another_address_gets_the_goodbye_too(self) -> None:
-        # Only the target's answer counts, but a radio answering from
-        # another address bound itself to this host just the same, and
-        # nothing else in this probe will ever say goodbye to it.
+    async def test_answer_from_another_address_gets_no_goodbye(self) -> None:
+        # A reply from another address may belong to a radio this computer
+        # holds a session with, which a goodbye would end.
         target = ("192.168.1.50", 50001)
         other = ("192.168.1.99", 50001)
-        fake = _FakeUdpSocket({1: [(_i_am_here(0x1), other)]})
+        reply = _i_am_here(0x1)
+        fake = _FakeUdpSocket({1: [(reply, other)]})
         with _patched_lan_socket(fake):
             result = await probe_lan_radio(
                 "192.168.1.50", timeout=3.0, holds_no_session=True
             )
 
         assert result is False
-        [(goodbye, to)] = fake.goodbyes
-        assert (goodbye, to) == (
-            _disconnect_packet(_sender_id(fake.sent[0]), 0x1),
-            other,
-        )
-        # The retransmits still went to the target only.
+        assert fake.received == [(reply, other)]
+        assert fake.goodbyes == []
         assert {dest for _, dest in fake.probes} == {target}
+        assert fake.closed
 
     async def test_failed_goodbye_keeps_the_result_and_closes_the_socket(self) -> None:
         addr = ("192.168.1.50", 50001)
@@ -3334,10 +3342,34 @@ class TestScanGoodbyeWhenHoldingNoSession:
         assert result == [{"host": "192.168.1.82", "remote_id": 0x55667788}]
         [(goodbye, to)] = fakes[1].goodbyes
         assert to == addr  # the address that answered, not the broadcast
-        assert goodbye == _disconnect_packet(
-            _sender_id(fakes[1].probes[0][0]), 0x55667788
-        )
+        # Size 0x10, DISCONNECT, seq 0, our sender id from the probe, the
+        # radio's id from its reply.
+        sender = _control_header(fakes[1].probes[0][0])[3]
+        assert sender != 0
+        assert _control_header(goodbye) == (0x10, 0x05, 0, sender, 0x55667788)
         assert fakes[0].goodbyes == []  # that socket never heard the radio
+
+    async def test_replies_still_queued_when_the_window_ends_get_goodbyes(self) -> None:
+        # A zero window is over before the first poll, so both replies are
+        # still queued on the one socket when it ends.
+        a = ("192.168.1.70", 50001)
+        b = ("192.168.1.71", 50001)
+        replies = [(_i_am_here(0x1), a), (_i_am_here(0x2), b)]
+        fake = _FakeUdpSocket({1: replies})
+        with _patched_lan_socket(fake):
+            result = await discover_lan_radios(timeout=0.0, holds_no_session=True)
+
+        assert fake.received == replies
+        assert result == [
+            {"host": "192.168.1.70", "remote_id": 0x1},
+            {"host": "192.168.1.71", "remote_id": 0x2},
+        ]
+        sender = _sender_id(fake.probes[0][0])
+        assert fake.goodbyes == [
+            (_disconnect_packet(sender, 0x1), a),
+            (_disconnect_packet(sender, 0x2), b),
+        ]
+        assert fake.closed
 
     async def test_radio_heard_on_two_sockets_gets_a_goodbye_from_each(self) -> None:
         addr = ("192.168.1.83", 50001)
