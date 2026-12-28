@@ -16,6 +16,7 @@ import contextlib
 import os
 import re
 import sys
+import unittest.mock
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -24,6 +25,11 @@ import pytest
 # Make tests/integration/ importable.
 sys.path.insert(0, str(Path(__file__).parent))
 
+from rigplane.backends.config import LanBackendConfig  # noqa: E402
+from rigplane.cli._instance_guard import (  # noqa: E402
+    lock_file_for_identity,
+    radio_lock_identity,
+)
 from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
 from test_tx_under_fault_matrix import _http_json  # noqa: E402
@@ -49,13 +55,54 @@ class _Station:
         self.port = 0
         self.child: asyncio.subprocess.Process | None = None
 
-    async def start(self) -> None:
-        env = {
+    def _env(self) -> dict[str, str]:
+        return {
             **os.environ,
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_CACHE_HOME": str(self.home / "cache"),
         }
+
+    def _lock_file(self) -> Path:
+        """The per-radio lock file the children find (cli/_instance_guard.py).
+
+        Resolved the way the child resolves it: the cache directory the
+        child's environment gives platformdirs, and the product's own
+        identity and path functions.
+        """
+        import platformdirs
+
+        with unittest.mock.patch.dict(os.environ, self._env(), clear=True):
+            cache_dir = Path(platformdirs.user_cache_path("rigplane"))
+        identity = radio_lock_identity(
+            LanBackendConfig(host="127.0.0.1", port=self.sim.control_port)
+        )
+        return lock_file_for_identity(identity, cache_dir=cache_dir)
+
+    def record_clean_exit(self) -> None:
+        """Leave what a clean exit leaves: the lock file of exactly the
+        locked byte (``_exchange_hint`` reads a cleared pid hint there).
+
+        MOR-5212: a child answers the "did the last run leave a key"
+        question itself only while its start is unsettled, and settles it
+        on one PTT read bounded by ``TX_READ_DEADLINE_SECONDS`` (0.3 s). On
+        a loaded host that read timed out, the run stayed unsettled, its
+        clean quit wrote no record (``mark_clean_exit`` requires a settled
+        start), and the next child released the keyed radio — by design
+        (MOR-6200: a run that never learned cannot vouch). This row is
+        about what follows a clean exit, so it starts from that record,
+        as every later child in the row does after a settled run.
+        """
+        path = self._lock_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00")
+
+    def clean_exit_recorded(self) -> bool:
+        """Whether the last holder left through ``mark_clean_exit``."""
+        return self._lock_file().stat().st_size == 1
+
+    async def start(self) -> None:
+        env = self._env()
         log_path = self.home / "child.log"
         seen = log_path.stat().st_size if log_path.exists() else 0
         with open(log_path, "ab") as log:
@@ -65,6 +112,9 @@ class _Station:
                 *("--user", "testuser", "--pass", "testpass", "--model", "IC-7610"),
                 *("web", "--listen", "127.0.0.1", "--port", "0"),
                 *("--no-rigctld", "--no-discovery"),
+                # INFO names a start that never settled in child.log
+                # ("managed_tx.startup_unkey: ... leaving the rig untouched").
+                *("--log-level", "INFO"),
                 stdout=log,
                 stderr=log,
                 env=env,
@@ -150,8 +200,12 @@ async def station(tmp_path: Path) -> AsyncIterator[_Station]:
 async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
     station: _Station,
 ) -> None:
+    # The row starts after a clean exit: the record one leaves is there
+    # before the first child (MOR-5212, see _Station.record_clean_exit).
+    station.record_clean_exit()
     await station.start()
     await station.quit()
+    assert station.clean_exit_recorded(), station.log()
     station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
     before = station.offs()
     await station.start()
@@ -159,6 +213,7 @@ async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
     assert station.sim.ptt_on
     # Nor does the quit cut it, and that quit is clean again.
     await station.quit()
+    assert station.clean_exit_recorded(), station.log()
     await station.start()
     assert station.offs() == before, station.log()
     assert station.sim.ptt_on
