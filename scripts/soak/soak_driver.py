@@ -923,26 +923,24 @@ def _probe_connection_ports(transport: Any) -> frozenset[int] | None:
     return frozenset((local, peer))
 
 
-def _owned_socket_fd_count(
+def _owned_socket_endpoint_pairs(
     ports: frozenset[int], skip_ports: frozenset[int] | None = None
-) -> int | None:
-    """Socket FDs whose local or peer port is one of ``ports``.
+) -> list[tuple[int | None, int | None]] | None:
+    """``(local, peer)`` ports of the owned sockets, or ``None``.
 
-    Sockets on the harness-created ports are the run's stability signal;
-    the count makes no claim about the rest of the process. ``None``
-    when no FD directory can be listed, so the caller keeps the
-    reported value. ``skip_ports`` names the endpoint ports of one
-    connection — the live probe's own request — and removes every
-    socket matched by those ports (a port-based best-effort match, not
-    a unique connection identity). Both the runtime overlay and the
-    fallback sampler pass the probe's endpoint ports (MOR-3575).
+    The same population :func:`_owned_socket_fd_count` counts, as
+    endpoint pairs instead of a count, so a failed stability check can
+    name the extra socket (which owned port it sits on) rather than
+    just its delta. ``None`` when no FD directory can be listed.
+    ``skip_ports`` excludes one connection the same port-based
+    best-effort way the count does.
     """
     for fd_dir in ("/proc/self/fd", "/dev/fd"):
         try:
             names = os.listdir(fd_dir)
         except OSError:
             continue
-        count = 0
+        pairs: list[tuple[int | None, int | None]] = []
         for name in names:
             try:
                 fd = int(name)
@@ -975,9 +973,27 @@ def _owned_socket_fd_count(
             if local in ports or peer in ports:
                 if skip_ports and {local, peer} == skip_ports:
                     continue
-                count += 1
-        return count
+                pairs.append((local, peer))
+        return pairs
     return None
+
+
+def _owned_socket_fd_count(
+    ports: frozenset[int], skip_ports: frozenset[int] | None = None
+) -> int | None:
+    """Socket FDs whose local or peer port is one of ``ports``.
+
+    Sockets on the harness-created ports are the run's stability signal;
+    the count makes no claim about the rest of the process. ``None``
+    when no FD directory can be listed, so the caller keeps the
+    reported value. ``skip_ports`` names the endpoint ports of one
+    connection — the live probe's own request — and removes every
+    socket matched by those ports (a port-based best-effort match, not
+    a unique connection identity). Both the runtime overlay and the
+    fallback sampler pass the probe's endpoint ports (MOR-3575).
+    """
+    pairs = _owned_socket_endpoint_pairs(ports, skip_ports=skip_ports)
+    return len(pairs) if pairs is not None else None
 
 
 async def _driver_side_process_metrics(pid: int) -> tuple[int | None, int | None]:
@@ -1397,15 +1413,21 @@ def _stability_checks(
         if pre is None or post is None:
             continue
         delta = post - pre
-        checks.append(
-            {
-                "reconnectStartedAtS": entry["startedAtS"],
-                "pre": pre,
-                "post": post,
-                "delta": delta,
-                "ok": abs(delta) <= _entry_tolerance(entry, field),
-            }
-        )
+        check: dict[str, Any] = {
+            "reconnectStartedAtS": entry["startedAtS"],
+            "pre": pre,
+            "post": post,
+            "delta": delta,
+            "ok": abs(delta) <= _entry_tolerance(entry, field),
+        }
+        if field == "fds":
+            # Name the extra socket in the failure message, not just its
+            # delta (MOR-6908): the endpoint pairs recorded beside the
+            # counts travel into the check the verdict read.
+            for endpoints_key in ("fdsPreEndpoints", "fdsPostEndpoints"):
+                if entry.get(endpoints_key) is not None:
+                    check[endpoints_key] = entry[endpoints_key]
+        checks.append(check)
     return checks
 
 
@@ -2606,9 +2628,32 @@ class SoakDriver:
             self._capture_cycle = False
             self._cycle_active = False
 
+    def _owned_endpoints(self) -> list[list[int | None]] | None:
+        """Endpoint pairs of the owned sockets, for a failing stability check.
+
+        The same population the ``fds`` counts compare, as ``[local, peer]``
+        port pairs, so the next ``pre``/``post`` delta of 1 names the extra
+        socket (which owned port it sits on) instead of just counting it.
+        Unlike the counts this does not exclude the probe's own connection
+        (its endpoint ports live only inside one sample), so the driver's
+        own pooled connection appears in both readings and cancels out of
+        their diff.
+        """
+        adapter = self._runtime_task_adapter
+        if adapter is None:
+            return None
+        pairs = _owned_socket_endpoint_pairs(adapter._ports)
+        if pairs is None:
+            return None
+        return sorted(
+            [[local, peer] for local, peer in pairs],
+            key=lambda pair: (pair[0] or 0, pair[1] or 0),
+        )
+
     async def _reconnect_cycle_inner(self) -> None:
         window_start_s = self._elapsed()
         pre = await self._stability_probe(settle_baseline=True)
+        pre_endpoints = self._owned_endpoints()
         started_s = self._elapsed()
         diagnostics = self._probe_diagnostics if self._capture_cycle else None
         logger.info("soak: forced reconnect starting at +%.1fs", started_s)
@@ -2661,8 +2706,10 @@ class SoakDriver:
             "ownedPopulation": self._runtime_task_adapter is not None,
             "fdsPre": pre.fds,
             "tasksPre": pre.asyncio_tasks,
+            "fdsPreEndpoints": pre_endpoints,
             "fdsPost": None,
             "tasksPost": None,
+            "fdsPostEndpoints": None,
         }
         if recovered:
             # The stack rebuilds its poller/keepalive tasks on connect;
@@ -2682,8 +2729,26 @@ class SoakDriver:
                 or _stability_surplus(pre, post, self._runtime_task_adapter is not None)
             ):
                 post = await self._stability_probe("post", pre=pre)
+                if _stability_surplus(
+                    pre, post, self._runtime_task_adapter is not None
+                ):
+                    # A surplus that outlasted the whole settle window is a
+                    # socket left open, not probe timing: WARNING, not INFO,
+                    # survives both the CLI's WARNING level and the test's
+                    # captured log, and the endpoint diff names it.
+                    logger.warning(
+                        "soak: fds surplus persisted through the settle: "
+                        "pre=%s post=%s pre_endpoints=%s post_endpoints=%s "
+                        "kinds=%s",
+                        pre.fds,
+                        post.fds,
+                        pre_endpoints,
+                        self._owned_endpoints(),
+                        _fd_kinds(os.getpid()),
+                    )
             entry["fdsPost"] = post.fds
             entry["tasksPost"] = post.asyncio_tasks
+            entry["fdsPostEndpoints"] = self._owned_endpoints()
         entry["windowEndS"] = round(self._elapsed(), 3)
         self._reconnects.append(entry)
         if diagnostics is not None:
@@ -3008,6 +3073,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=RECONNECT_INTERVAL_S,
         help="forced reconnect cadence in seconds",
     )
+    parser.add_argument(
+        "--tx-sessions-interval",
+        type=float,
+        default=TX_SESSIONS_INTERVAL_S,
+        help="multi-session TX cadence in seconds (0 disables the TX scenario)",
+    )
     return parser
 
 
@@ -3029,6 +3100,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_diagnostics=args.probe_diagnostics,
         task_provenance=args.task_provenance,
         reconnect_interval_s=args.reconnect_interval,
+        tx_sessions_interval_s=args.tx_sessions_interval,
     )
     report = asyncio.run(run_soak(config))
     print(summary_line(report))
