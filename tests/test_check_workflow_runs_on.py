@@ -365,3 +365,40 @@ def test_invalid_yaml_fails(tmp_path: Path) -> None:
     result = run_checker(tmp_path)
     assert result.returncode == 1
     assert "not valid YAML" in result.stdout
+
+
+def test_only_explicit_main_refresh_uses_published_docs(tmp_path: Path) -> None:
+    """MOR-6903: other dispatches preview their own revision, pushes never publish."""
+    docs = yaml.safe_load((REPO_ROOT / ".github/workflows/docs.yml").read_text())
+    trigger = docs[True]["workflow_dispatch"]["inputs"]["refresh_35"]
+    assert trigger["type"] == "boolean" and trigger["default"] is False
+    eligible = "github.ref == 'refs/heads/main' && inputs.refresh_35"
+    assert docs["concurrency"]["group"] == (
+        "${{ "
+        + eligible
+        + " && 'pages-mor-6903' || format('docs-preview-{0}-{1}', github.event_name, github.ref) }}"
+    )
+    build = docs["jobs"]["build"]
+    assert build["if"] == "github.event_name == 'workflow_dispatch'"
+    checkout, restore = build["steps"][:2]
+    assert checkout["with"]["ref"] == (
+        "${{ "
+        + eligible
+        + " && 'c087724d290c2084d59bab32b783f3638485ed4c' || github.sha }}"
+    )
+    assert restore["if"] == eligible
+    assert docs["jobs"]["deploy"]["needs"] == "build"
+    assert docs["jobs"]["deploy"]["if"] == eligible
+    # Record Git calls without a network, worktree modifications or a Pages upload.
+    run = subprocess.run(
+        ["bash", "-ec", 'git() { echo "$*"; }\n' + restore["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sha = "c42b9aff5428376b8bcd6bbf4bcad87754c1ac24"
+    assert run.stdout.splitlines() == [
+        f"fetch --no-tags --depth=1 origin {sha}",
+        f"restore --source={sha} --worktree -- scripts/build_versioned_docs.py",
+    ]
