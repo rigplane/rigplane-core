@@ -772,7 +772,12 @@ async def test_tx_under_fault_matrix(
 
         print(f"[{cell.id}] {'; '.join(cell.timeline)}")
     except BaseException:
-        print(f"[{cell.id}] TX release diagnostics: {diagnostics.dump()}")
+        # MOR-5212: the trace alone cannot say which stage the cell reached;
+        # the timeline names it (keyed, recovered, ptt=0) with the budget.
+        print(
+            f"[{cell.id}] timeline: {'; '.join(cell.timeline) or 'nothing noted'} "
+            f"(budget {budget:.1f}s); TX release diagnostics: {diagnostics.dump()}"
+        )
         raise
     finally:
         with contextlib.suppress(Exception):

@@ -169,6 +169,19 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
         await asyncio.wait_for(read_sent.wait(), 5)
         b = script["b"]
         assert b is not None and b.answered_by is None
+        assert b.dispatched_at is not None
+        # MOR-5212: the reply must land on B's own ledger entry, and an owed
+        # entry lives answer_window + quiescence (4.0 s: the ledger was built
+        # with the stack's 2.0 s GET window, core/civ.py PttReplyLedger) on
+        # the ledger's clock. How long the held key's admission takes on a
+        # loaded host is not bounded by anything the row proves, so the
+        # ledger's clock stands still from B's dispatch until the reply is
+        # routed — the frozen clock the earlier-silent-read case already
+        # uses. Restored right after: B is answered, the ledger keeps real
+        # time again.
+        ledger = runtime._ptt_reply_ledger
+        ledger_clock = ledger._clock  # noqa: SLF001
+        monkeypatch.setattr(ledger, "_clock", lambda: b.dispatched_at)
         # MOR-5576: an unconfirmed release does not refuse the next key. It is
         # admitted at once and takes its turn on the wire behind the readback.
         held = asyncio.create_task(client.command("held", "ptt_on"))
@@ -182,6 +195,7 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
         )
         await runtime._route_civ_frame(frame, generation=stack.radio._civ_epoch)
         assert b.answered_by is frame
+        monkeypatch.setattr(ledger, "_clock", ledger_clock)
         script["case"] = None
         for reply in script["held"]:
             await runtime._route_civ_frame(
