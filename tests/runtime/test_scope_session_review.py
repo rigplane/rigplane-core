@@ -119,6 +119,12 @@ async def web(radio):
                 heartbeat = asyncio.create_task(_heartbeat())
                 try:
                     yield server, client, base, protocols, control
+                except BaseException:
+                    # A refused key does not say why its session ended; the lapses do
+                    # (expired, or the control channel went).
+                    lapses = list(server._controller._recent_lapses)  # noqa: SLF001
+                    print("controller lapses:", lapses)
+                    raise
                 finally:
                     heartbeat.cancel()
                     await asyncio.gather(heartbeat, return_exceptions=True)
