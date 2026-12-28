@@ -1686,8 +1686,7 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
         # write is held from then on, so the external change lands BETWEEN
         # the two restore writes however long the host takes.
         assert await await_until(
-            lambda: mode_held.is_set()
-            and sim.views[0] == (0, presets.index(25_000), 1)
+            lambda: mode_held.is_set() and sim.views[0] == (0, presets.index(25_000), 1)
         )
         n15_before_push = len([w for w in _viewport_writes(sim) if w.sub == 0x15])
         sim.views[0] = (0, presets.index(100_000), 1)
@@ -1696,8 +1695,10 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
         # (ScopeSession._adopt_external pops the snapshot entry): wait for
         # that fact, then let the held write go.
         assert await await_until(
-            lambda: session._applied.get((0, "span")) == presets.index(100_000)
-            and (0, "span") not in session._previous
+            lambda: (
+                session._applied.get((0, "span")) == presets.index(100_000)
+                and (0, "span") not in session._previous
+            )
         )
         release_mode.set()
         assert await await_until(lambda: not session.active)
