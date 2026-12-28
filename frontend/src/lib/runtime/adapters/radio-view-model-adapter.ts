@@ -52,7 +52,7 @@ import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
-  resolveFilterModeConfig,
+  resolveFilterModeConfig, isActiveRadioAfObserved,
   modeHasTwinPbt, memoryChannelTag,
 } from '$lib/runtime/props/panel-props';
 import {
@@ -2086,7 +2086,9 @@ function deriveRxAudio(
     : audio.rxEnabled && hasLiveAudio ? 'live' : 'local';
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
-  const afObserved = state !== null && topFieldAvailable(state, onSub ? 'sub.afLevel' : 'main.afLevel');
+  // MOR-6872: the same `isActiveRadioAfObserved` freshness check the shipped
+  // panel props use — one shared function, not a second copy of the gate.
+  const afObserved = isActiveRadioAfObserved(state);
   // In `live` mode AF is the browser volume the App already owns, so it is
   // known by construction; otherwise it is the radio's own gated field — and
   // `unknown` when unobserved, where the shipped panel substitutes 0.5.

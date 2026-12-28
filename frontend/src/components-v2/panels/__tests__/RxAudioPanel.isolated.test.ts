@@ -12,6 +12,7 @@ import RxAudioPanel from '../RxAudioPanel.svelte';
 const mockProps = {
   monitorMode: 'local' as 'local' | 'live' | 'mute',
   afLevel: 0.5,
+  afLevelObserved: true,
   hasAfLevel: true,
   hasLiveAudio: false,
   isAudioConnected: true,
@@ -171,6 +172,7 @@ beforeEach(() => {
   components = [];
   mockProps.monitorMode = 'local';
   mockProps.afLevel = 128;
+  mockProps.afLevelObserved = true;
   mockProps.hasAfLevel = true;
   mockProps.hasLiveAudio = false;
   mockProps.isAudioConnected = true;
@@ -245,6 +247,22 @@ describe('panel structure', () => {
   it('output indicator shows correct status for live mode', () => {
     const t = mountPanel({ hasLiveAudio: true, monitorMode: 'live' });
     expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Browser audio stream');
+  });
+
+  // MOR-6872: RADIO at AF 0 is silence with no visible way back.
+  it('output indicator says how to listen again when RADIO is selected at an observed AF 0 and LIVE is offered', () => {
+    const t = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0, afLevelObserved: true });
+    expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Turn on LIVE to hear it.');
+  });
+
+  it('output indicator keeps the RADIO status at a heard level, an unobserved zero, an unread level, or without LIVE', () => {
+    const heard = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0.2, afLevelObserved: true });
+    const unobserved = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: 0, afLevelObserved: false });
+    const unread = mountPanel({ hasLiveAudio: true, monitorMode: 'local', afLevel: Number.NaN, afLevelObserved: false });
+    const noLive = mountPanel({ hasLiveAudio: false, monitorMode: 'local', afLevel: 0, afLevelObserved: true });
+    for (const t of [heard, unobserved, unread, noLive]) {
+      expect(t.querySelector('.output-indicator')?.textContent?.trim()).toBe('Radio speaker output');
+    }
   });
 });
 

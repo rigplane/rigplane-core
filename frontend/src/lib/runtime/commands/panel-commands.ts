@@ -859,6 +859,15 @@ const LS_FOCUS = 'icom.audio.focus';
 const LS_SPLIT = 'icom.audio.split_stereo';
 const LS_MAIN_DB = 'icom.audio.main_gain_db';
 const LS_SUB_DB = 'icom.audio.sub_gain_db';
+/** MOR-6872: the listening choice remembered for one radio on this computer,
+ *  one entry per radio beside the entries above. The radio is its model — the
+ *  identity every provider publishes in its capabilities — so two radios keep
+ *  their own choice, and a radio without an entry was never listened to here:
+ *  it keeps RADIO. The connect-time `connection.identity` is deliberately not
+ *  the key: its `answered_id` names the radio's native model id (the same for
+ *  every unit of that model) and is often absent, so it cannot tell two units
+ *  apart — model stays the key and no backend field is added for this. */
+const LS_MONITOR = 'icom.audio.monitor:';
 
 type AudioFocus = 'main' | 'sub' | 'both';
 
@@ -874,6 +883,10 @@ function _ls<T>(key: string, parse: (raw: string) => T | null): T | null {
 
 function _lsSet(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* quota / private mode — ignore */ }
+}
+
+function _lsRemove(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* quota / private mode — ignore, as _lsSet does */ }
 }
 
 export function makeAudioRoutingHandlers() {
@@ -1596,14 +1609,47 @@ function unmuteServerMonitor(): void {
   dispatchRadioIntent({ name: 'set_monitor_mute', params: { on: false } });
 }
 
+/** MOR-6872: the listening choice a radio was last left on here. LIVE and
+ *  RADIO are the two listening choices. MUTE is not one: it is the server's
+ *  state (MOR-2583) and restoring it would write the radio's AF, so choosing
+ *  MUTE forgets the remembered choice and the next session starts at RADIO,
+ *  as it does today. */
+export type RememberedMonitorChoice = 'live' | 'radio';
+
+/** The choice remembered for `model`, or null for a radio never listened to on
+ *  this computer (or one left on MUTE). */
+export function readRememberedMonitorChoice(model: string | null | undefined): RememberedMonitorChoice | null {
+  if (!model) return null;
+  return _ls<RememberedMonitorChoice>(LS_MONITOR + model, (raw) => (raw === 'live' || raw === 'radio' ? raw : null));
+}
+
+function rememberMonitorChoice(mode: string): void {
+  const model = getCapabilities()?.model;
+  if (!model) return;
+  if (mode === 'mute') _lsRemove(LS_MONITOR + model);
+  else _lsSet(LS_MONITOR + model, mode === 'live' ? 'live' : 'radio');
+}
+
+/** The LIVE listening choice: the page unmuted, the server's monitor mute off
+ *  when the server says it is on, and the RX resource held. `automatic` — the
+ *  start is the runtime's own demand (MOR-6872: the remembered choice, restored
+ *  by the runtime once the session is ready), not a press: a radio that is not
+ *  ready yet is then asked once when it is (MOR-6695) instead of being refused
+ *  for a press nobody made. */
+export function selectLiveMonitor(automatic = false): void {
+  runtime.setMuted(false);
+  unmuteServerMonitor();
+  if (automatic) runtime.setRxLive(true, { automatic: true });
+  else runtime.setRxLive(true);
+}
+
 export function makeRxAudioHandlers() {
   return {
     onMonitorModeChange: (mode: string) => {
       if (mode !== 'live' && mode !== 'mute' && mode !== 'local' && mode !== 'radio') return;
+      rememberMonitorChoice(mode);
       if (mode === 'live') {
-        runtime.setMuted(false);
-        unmuteServerMonitor();
-        runtime.setRxLive(true);
+        selectLiveMonitor();
         return;
       }
 

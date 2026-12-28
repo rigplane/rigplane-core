@@ -620,6 +620,24 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
     window.dispatchEvent(new Event('focus'));
     expect(ctx.resume).not.toHaveBeenCalled();
   });
+
+  it('re-attempts resume on pointerup and touchend gestures (MOR-6872)', () => {
+    ctx.state = 'suspended';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('pointerup'));
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('touchend'));
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    p.stop();
+    // After stop the gesture listeners must be gone — no further resume calls.
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('pointerup'));
+    window.dispatchEvent(new Event('touchend'));
+    expect(ctx.resume).not.toHaveBeenCalled();
+  });
 });
 
 describe('RxPlayer non-running context observability (MOR-4740)', () => {
