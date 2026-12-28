@@ -863,7 +863,10 @@ const LS_SUB_DB = 'icom.audio.sub_gain_db';
  *  one entry per radio beside the entries above. The radio is its model — the
  *  identity every provider publishes in its capabilities — so two radios keep
  *  their own choice, and a radio without an entry was never listened to here:
- *  it keeps RADIO. */
+ *  it keeps RADIO. The connect-time `connection.identity` is deliberately not
+ *  the key: its `answered_id` names the radio's native model id (the same for
+ *  every unit of that model) and is often absent, so it cannot tell two units
+ *  apart — model stays the key and no backend field is added for this. */
 const LS_MONITOR = 'icom.audio.monitor:';
 
 type AudioFocus = 'main' | 'sub' | 'both';

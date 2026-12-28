@@ -103,8 +103,11 @@ class FrontendRuntime {
   /** MOR-6695: a station that never published radio state cannot say when it is ready. */
   private _rxRadioStateSeen = false;
   private _rxStartDeferred = false;
-  /** MOR-6872: the remembered listening choice was applied in this session. */
-  private _monitorChoiceRestored = false;
+  /** MOR-6872: the remembered listening choices applied in this tab, one
+   *  entry per remembered radio key. A single per-tab flag would let the
+   *  first radio consume the restore for every radio the server switches to
+   *  afterwards in the same tab. */
+  private _monitorChoiceRestoredKeys = new Set<string>();
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -493,7 +496,7 @@ class FrontendRuntime {
 
       // Re-arm a remounted App only after controller admission succeeds.
       this._ended = false;
-      this._monitorChoiceRestored = false;
+      this._monitorChoiceRestoredKeys.clear();
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
@@ -620,21 +623,28 @@ class FrontendRuntime {
 
   /**
    * MOR-6872: the listening choice remembered for this radio on this computer
-   * (`rememberMonitorChoice`, panel-commands.ts) is applied once per session,
-   * when the session is ready: the radio answers, and its capabilities — which
-   * name the radio — belong to the same provider generation. Only LIVE needs
-   * restoring (RADIO is the default), and it is the LIVE choice itself
-   * (`selectLiveMonitor`): nothing reaches the radio beyond what choosing
-   * LIVE sends, and the microphone and PTT are never touched. A demand already
-   * held is the operator's own LIVE press and is left alone.
+   * (`rememberMonitorChoice`, panel-commands.ts) is applied once per
+   * remembered radio in this tab, when the session is ready: the radio
+   * answers, and its capabilities — which name the radio — belong to the same
+   * provider generation. Only LIVE needs restoring (RADIO is the default),
+   * and it is the LIVE choice itself (`selectLiveMonitor`): nothing reaches
+   * the radio beyond what choosing LIVE sends, and the microphone and PTT are
+   * never touched. A demand already held is the operator's own LIVE press and
+   * is left alone.
    */
   private _restoreRememberedMonitor(): void {
-    if (this._monitorChoiceRestored || this._bootstrapCleanup === null
+    if (this._bootstrapCleanup === null
       || !this._rxRadioReady(radio.current)) return;
     const model = getCapabilities()?.model;
     if (!model) return;
-    this._monitorChoiceRestored = true;
+    if (this._monitorChoiceRestoredKeys.has(model)) return;
+    this._monitorChoiceRestoredKeys.add(model);
     if (readRememberedMonitorChoice(model) !== 'live' || this._rxAudioLease !== null) return;
+    // Somebody muted the server monitor since — another browser, or a page
+    // that never wrote here: restoring LIVE would send the unmute over them
+    // (MOR-2583). Leave the monitor as it is; choosing LIVE by hand still
+    // unmutes exactly as before.
+    if (radio.current?.monitorMute?.on === true) return;
     // This restore runs inside the radio-state subscriber notification, before
     // setRadioState syncs the connection store: sendCommand's liveness gate
     // would still see the previous radioReady and refuse the LIVE unmute that

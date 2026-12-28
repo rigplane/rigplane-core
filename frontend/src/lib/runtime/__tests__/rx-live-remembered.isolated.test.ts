@@ -94,6 +94,11 @@ let revision = 0;
 /** The server's monitor MUTE (MOR-2583), when the station says it is on. */
 let serverMute: { on: boolean; savedAf: { main: number } } | null = null;
 
+/** The connect-time radio identity the server reports (MOR-3071). */
+let identity: {
+  status: string; expectedModel: string | null; answeredModel: string | null; answeredId: string | null;
+} | null = null;
+
 function sendState(
   socket: MockWebSocket, radioReady: boolean, rigConnected = radioReady, controlConnected = true,
 ): void {
@@ -111,7 +116,10 @@ function sendState(
         ...stamp, updatedAt: '2026-12-27T00:00:00Z', active: 'MAIN', ptt: false,
         split: false, dualWatch: false, tunerStatus: 0, main: receiver, sub: receiver,
         txTarget: { status: 'unknown', reason: 'not-observed' },
-        connection: { rigConnected, radioReady, controlConnected },
+        connection: {
+          rigConnected, radioReady, controlConnected,
+          ...(identity ? { identity } : {}),
+        },
         ...(serverMute ? { monitorMute: serverMute } : {}),
       },
     },
@@ -182,6 +190,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     instances.length = 0;
     revision = 0;
     serverMute = null;
+    identity = null;
     station.model = 'TEST';
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error install the fake socket as the global WebSocket
@@ -268,16 +277,72 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     expect(rxStarts()).toBe(1);
   });
 
-  it('unmutes the server monitor exactly as choosing LIVE does, and nothing more', async () => {
+  it('does not restore LIVE over a server-muted monitor, and sends nothing', async () => {
     localStorage.setItem('icom.audio.monitor:TEST', 'live');
     serverMute = { on: true, savedAf: { main: 50 / 255 } };
 
+    // A MUTE that arrived from another browser must survive the restore: no
+    // LIVE start and, above all, no unmute sent over another operator's choice.
     const page = await openPage();
 
-    expect(page.runtime.rxEnabled).toBe(true);
-    expect(commands('set_monitor_mute')).toEqual([expect.stringContaining('"on":false')]);
+    expect(page.runtime.rxEnabled).toBe(false);
+    expect(rxStarts()).toBe(0);
+    expect(audios()).toHaveLength(0);
+    expect(commands('set_monitor_mute')).toEqual([]);
     expect(radioWrites()).toEqual([]);
     expect(mic.started).toBe(0);
+    await quit(page);
+  });
+
+  it("restores the new radio's remembered LIVE after an in-tab switch to it", async () => {
+    localStorage.setItem('icom.audio.monitor:TEST', 'live');
+    localStorage.setItem('icom.audio.monitor:OTHER', 'live');
+    const page = await openPage();
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(rxStarts()).toBe(1);
+
+    // The operator leaves TEST at RADIO; the server side then switches to the
+    // other radio in the same tab. Its own remembered LIVE comes back on its
+    // own — the first radio must not consume the once-only restore for both.
+    page.choose('local');
+    await settle();
+    expect(choiceOf('TEST')).toBe('radio');
+    const { setCapabilities, getCapabilities } = await import('$lib/stores/capabilities.svelte');
+    setCapabilities({ ...getCapabilities()!, model: 'OTHER' });
+    sendState(control(), true);
+    await settle();
+    // Leaving TEST at RADIO closed its audio socket, so the restore's start
+    // connects a fresh one — let it open, as `stationUp` does on page load,
+    // before counting the second start.
+    await openPending();
+
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(rxStarts()).toBe(2);
+    expect(radioWrites()).toEqual([]);
+    await quit(page);
+  });
+
+  it('choosing LIVE by hand still unmutes a server-muted monitor', async () => {
+    serverMute = { on: true, savedAf: { main: 50 / 255 } };
+    const page = await openPage();
+    page.choose('live');
+    await settle();
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(commands('set_monitor_mute')).toEqual([expect.stringContaining('"on":false')]);
+    await quit(page);
+  });
+
+  it('keys the remembered choice by model, not by the connect-time identity', async () => {
+    localStorage.setItem('icom.audio.monitor:TEST', 'live');
+    // The link answers a native id for another model: the choice still
+    // follows the capabilities model, which is what the key is built from.
+    identity = {
+      status: 'identity_mismatch', expectedModel: 'TEST', answeredModel: 'FTX-1', answeredId: '99',
+    };
+    const page = await openPage();
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(rxStarts()).toBe(1);
+    await quit(page);
   });
 
   it('keeps RADIO when RADIO was the last choice, and for a radio never listened to here', async () => {

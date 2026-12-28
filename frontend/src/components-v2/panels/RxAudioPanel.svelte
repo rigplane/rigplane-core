@@ -23,7 +23,7 @@
   // MOR-6872: RADIO at AF 0 is silence with no visible way back. While LIVE
   // is offered, the status line says how to listen again.
   let statusText = $derived(
-    rxProps.monitorMode === 'local' && rxProps.hasLiveAudio && rxProps.afLevel === 0
+    rxProps.monitorMode === 'local' && rxProps.hasLiveAudio && rxProps.afLevelObserved && rxProps.afLevel === 0
       ? t('listening.noise.inactive')
       : formatMonitorStatus(rxProps.monitorMode),
   );
