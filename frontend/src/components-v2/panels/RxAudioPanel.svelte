@@ -26,8 +26,11 @@
   const afShortcut = getShortcutHint('adjust_af_level');
   let isMuted = $derived(rxProps.monitorMode === 'mute');
   // MOR-1822: LIVE is selected and the current request has delivered no frame
-  // yet — nothing was live, so the channel is connecting, never lost.
-  let connecting = $derived(rxProps.monitorMode === 'live' && !runtime.rxAudioStreaming);
+  // yet — nothing was live, so the channel is connecting, never lost. A
+  // recorded failure (recovery gave up before the first frame) is over: it
+  // reads lost, never connecting.
+  let connecting = $derived(rxProps.monitorMode === 'live' && !runtime.rxAudioStreaming
+    && !runtime.audio.rxError);
   let showDisconnected = $derived(
     rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected
     && !connecting,

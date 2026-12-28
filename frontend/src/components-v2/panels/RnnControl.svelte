@@ -44,8 +44,11 @@
   // MOR-1822: LIVE is already on and its channel is still connecting (no frame
   // of this request yet). The key's hint must not tell the operator to turn
   // LIVE on then — it says the channel is connecting instead. Both reads are
-  // live store state, so the hint follows a LIVE press at once.
-  let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming);
+  // live store state, so the hint follows a LIVE press at once. A recorded
+  // failure (recovery gave up before the first frame) is over: never
+  // connecting.
+  let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming
+    && !runtime.audio.rxError);
   let problem = $derived.by(() => {
     const state = $rxNoiseSuppression;
     switch (state.error) {

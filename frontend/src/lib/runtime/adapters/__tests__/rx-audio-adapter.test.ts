@@ -362,6 +362,11 @@ describe('rxAudio degrades honestly rather than to the shipped panel defaults', 
         .toEqual({ structural: true, operational: false });
     });
 
+    it('yields to a recorded failure: recovery gave up before the first frame, so the link reads lost, never connecting', () => {
+      expect(liveAudioOf({ ...waiting, rxError: true }))
+        .toEqual({ structural: true, operational: false });
+    });
+
     it('is not stated when the App says nothing about the first frame', () => {
       expect(liveAudioOf({ ...SNAP, connected: false })).toEqual({ structural: true, operational: false });
       expect(liveAudioOf(SNAP)).toEqual({ structural: true, operational: true });

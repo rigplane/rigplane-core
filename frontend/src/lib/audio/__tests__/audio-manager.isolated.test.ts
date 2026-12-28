@@ -5,6 +5,7 @@ import type { RxAudioFocus, RxPlaybackDiagnostics, RxPlayer } from '../rx-player
 import type { TxCaptureFailure, TxCaptureFailureCode, TxInputFacts } from '../tx-mic';
 import { validateCapabilities } from '$lib/types/capabilities';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
+import { AUDIO_HEADER_SIZE, CODEC_PCM16, FRAME_DURATION_MS, MSG_TYPE_RX, SAMPLE_RATE } from '../constants';
 
 const txFailure = (code: TxCaptureFailureCode, category: string, reason: string): TxCaptureFailure => ({
   code, category, reason, at: Date.now(),
@@ -912,7 +913,7 @@ describe('AudioManager websocket subscriptions', () => {
 /* MOR-1822 — on the first press of LIVE nothing is live until the first RX
  * frame of THAT request arrives: the socket may still be connecting, or open
  * and waiting for audio. Until then the manager reports "not streaming" (the
- * UI says the channel is connecting); the first frame turns the fact on, and
+ * UI says the channel is connecting); the first frame the player accepts turns the fact on, and
  * only a new LIVE request turns it off again — never a socket drop, so a
  * stream that was live reads as lost, not as still connecting. The fact is
  * read from the real store: this file doubles the connection store, and the
@@ -922,6 +923,8 @@ describe('AudioManager first RX frame of a LIVE request (MOR-1822)', () => {
     vi.resetModules();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+    // The doubled player accepts every frame unless a test stages a refusal.
+    rxFed.mockReturnValue(true);
     vi.useFakeTimers();
     FakeWebSocket.instances = [];
     vi.stubGlobal('WebSocket', FakeWebSocket);
@@ -942,7 +945,17 @@ describe('AudioManager first RX frame of a LIVE request (MOR-1822)', () => {
     const { audioManager } = await import('../audio-manager');
     return { audioManager, streaming: store.isRxAudioStreaming };
   }
-  const frame = (): { data: ArrayBuffer } => ({ data: new ArrayBuffer(512) });
+  /** One silent mono PCM16 RX frame: the smallest packet the RX parser accepts. */
+  const frame = (): { data: ArrayBuffer } => {
+    const buf = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+    const v = new DataView(buf);
+    v.setUint8(0, MSG_TYPE_RX);
+    v.setUint8(1, CODEC_PCM16);
+    v.setUint16(4, SAMPLE_RATE / 100, true);
+    v.setUint8(6, 1);
+    v.setUint8(7, FRAME_DURATION_MS);
+    return { data: buf };
+  };
 
   it('a new LIVE request is not streaming until its first frame — a delayed open is no frame', async () => {
     const { audioManager, streaming } = await rig();
@@ -964,6 +977,22 @@ describe('AudioManager first RX frame of a LIVE request (MOR-1822)', () => {
     ws.onmessage?.(frame());
     expect(rxFed).toHaveBeenCalledTimes(1);
     expect(streaming()).toBe(true);
+  });
+
+  it('a packet the player rejects is not a frame: the LIVE request keeps waiting', async () => {
+    const { audioManager, streaming } = await rig();
+
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    expect(streaming()).toBe(false);
+
+    // Zero bytes are not an RX frame: fed to the player, refused by it, and
+    // the first-frame wait stays.
+    rxFed.mockReturnValueOnce(false);
+    ws.onmessage?.({ data: new ArrayBuffer(8) });
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(false);
   });
 
   it('a stream that was live stays streaming through a drop and a reconnect; only a new request starts over', async () => {

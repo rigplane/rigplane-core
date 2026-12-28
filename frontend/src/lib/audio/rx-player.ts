@@ -542,11 +542,13 @@ export class RxPlayer {
     return false;
   }
 
-  /** Feed a raw binary frame from WS */
-  feed(buffer: ArrayBuffer): void {
+  /** Feed a raw binary frame from WS. Returns true when the player accepts it
+   *  as an RX audio frame (a parseable RX header) — otherwise the packet is
+   *  not a stream and must not end a LIVE request's first-frame wait. */
+  feed(buffer: ArrayBuffer): boolean {
     this._playback.receivedFrames = Math.min(MAX_COUNTER, this._playback.receivedFrames + 1);
     const hdr = parseRxHeader(buffer);
-    if (!hdr) return;
+    if (!hdr) return false;
     if ((hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
       && (hdr.channels === 1 || hdr.channels === 2) && hdr.sampleRate > 0 && hdr.payload.byteLength > 0
       && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0)) {
@@ -570,6 +572,7 @@ export class RxPlayer {
     } else if (hdr.codec === CODEC_OPUS) {
       this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels);
     }
+    return true;
   }
 
   /** Close the Opus decoder (if any) and restart its timestamp clock —

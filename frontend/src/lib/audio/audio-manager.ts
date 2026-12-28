@@ -961,10 +961,10 @@ class AudioManager {
       if (this.rxHeldForTx) return;
       // MOR-1822: the first frame of this LIVE request — from here on the
       // stream was live, so a later drop is a loss, not a connection still
-      // in progress. A held or superseded frame above never reached the
-      // player and does not count.
-      if (this._rxEnabled) setRxAudioStreaming(true);
-      this.rxPlayer.feed(data);
+      // in progress. Only a frame the player accepts as RX audio ends the
+      // wait: a binary packet the parser rejects is not a stream. A held or
+      // superseded frame above never reached the player and does not count.
+      if (this.rxPlayer.feed(data) && this._rxEnabled) setRxAudioStreaming(true);
     });
 
     ws.onText((text) => {
