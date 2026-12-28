@@ -355,7 +355,8 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         assert got.index(ping) > 0, "data goes out before the ping"
         assert all(len(pkt) > 0x18 for pkt in got[: got.index(ping)])
         assert [_rx_inner_seq(pkt) for pkt in got[:3]] == [0, 1, 2]
-        assert len(await client.recv()) > 0x18, "RX data reaches the client's socket"
+        first = await client.recv()
+        assert len(first) > 0x18 and first in got, "sent RX data reaches the client"
 
         # AYR draws no handshake of any kind; the RX stream keeps flowing.
         client.send(_ayr(), sim.audio_port)

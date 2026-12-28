@@ -42,40 +42,50 @@ async def _client() -> _UdpClient:
     return client
 
 
+async def _reply(client: _UdpClient) -> bytes:
+    """The next datagram that is not a wave: waves stream in on their own."""
+    while (packet := await client.recv())[0x15:].startswith(_WAVE_PREFIX):
+        pass
+    return packet
+
+
 async def _open(client: _UdpClient, sim: MockIcomRadio, seq: int = 1) -> None:
     client.send(_openclose(seq=seq), sim.civ_port)
-    marker = await client.recv()
+    marker = await _reply(client)
     assert marker[0x15:] == bytes.fromhex("fefe009800fd")
 
 
-_SENTINEL = b"scope delivery sentinel"
+# Waves the radio put on the wire since they were last taken, with their destinations.
+_SENT: list[tuple[tuple[str, int], bytes]] = []
 
 
-async def _waves(sim: MockIcomRadio, client: _UdpClient) -> list[bytes]:
-    """Radio-origin wave frames among everything the radio sent so far.
+@pytest.fixture(autouse=True)
+def _record_waves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record waves at the radio's single send funnel.
 
-    A sentinel goes out through the radio's own CI-V socket behind whatever
-    was sent before it. Loopback keeps the order of one socket pair, so once
-    it arrives, those datagrams have arrived too, and an empty result means
-    nothing was sent rather than nothing had arrived yet: a fixed settle
-    read ``0`` for a burst the kernel had not handed over on a busy host
-    (MOR-6908). A stopped radio has no socket and can send nothing more;
-    only what is already in flight is given a moment.
+    "Sent" and "not sent" are judged there and not on a loopback socket: UDP
+    may lose or delay a datagram, so a client that has seen none does not show
+    the radio sent none, and a fixed settle read ``0`` for a burst the kernel
+    had not handed over on a busy host (MOR-6908).
     """
-    packets = []
-    proto = sim._civ_proto  # noqa: SLF001
-    if proto is None:
-        await asyncio.sleep(0.01)
-        while not client.queue.empty():
-            packets.append(client.queue.get_nowait())
-    else:
-        assert client.transport is not None
-        client.expect_from(sim.civ_port)
-        proto.send(_SENTINEL, client.transport.get_extra_info("sockname"))
-        while (packet := await client.recv(timeout=5.0)) != _SENTINEL:
-            packets.append(packet)
-    # Handshake markers and control replies differ from wave frames.
-    return [p[0x15:] for p in packets if p[0x15:].startswith(_WAVE_PREFIX)]
+    _SENT.clear()
+    send = MockIcomRadio._send  # noqa: SLF001
+
+    def record(self, proto, pkt, addr, label) -> None:
+        if pkt[0x15:].startswith(_WAVE_PREFIX):
+            _SENT.append((addr, pkt[0x15:]))
+        send(self, proto, pkt, addr, label)
+
+    monkeypatch.setattr(MockIcomRadio, "_send", record)
+
+
+def _waves(client: _UdpClient) -> list[bytes]:
+    """Take the wave frames the radio has sent to ``client``."""
+    assert client.transport is not None
+    here = client.transport.get_extra_info("sockname")
+    frames = [frame for addr, frame in _SENT if addr == here]
+    _SENT[:] = [entry for entry in _SENT if entry[0] != here]
+    return frames
 
 
 def _recorded_waves() -> dict[int, list[bytes]]:
@@ -108,8 +118,9 @@ async def _wire_scope(
 ) -> bytes:
     request = _packet(payload, seq)
     client.send(request, sim.civ_port)
-    assert _is_echo_of(await client.recv(), request)  # recorded LAN echo precedes reply
-    reply = await client.recv()
+    echo = await _reply(client)
+    assert _is_echo_of(echo, request)  # recorded LAN echo precedes reply
+    reply = await _reply(client)
     return reply[0x15:]
 
 
@@ -128,7 +139,7 @@ async def test_default_with_table_preserves_recorded_fb_and_no_waves() -> None:
             "fefee098271a0001fd"
         )
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
     finally:
         client.close()
         await sim.stop()
@@ -149,11 +160,13 @@ async def test_panel_set_starts_with_output_off() -> None:
         _set(sim, b"\x10\x01")  # panel on cannot enable wave output
         clock.advance(1.0)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
         _set(sim, b"\x11\x01")
         clock.advance(0.13)
         assert sim.pump_scope_stream() == 2
-        assert len(await _waves(sim, client)) == 2
+        assert len(_waves(client)) == 2
+        # What is sent does reach the client's socket.
+        assert (await client.recv())[0x15:].startswith(_WAVE_PREFIX)
     finally:
         client.close()
         await sim.stop()
@@ -174,8 +187,8 @@ async def test_recorded_bytes_and_distinct_receiver_cadences() -> None:
             clock.advance(0.01)
             sim.pump_scope_stream()
             if step % 10 == 9:
-                observed.extend(await _waves(sim, client))
-        observed.extend(await _waves(sim, client))
+                observed.extend(_waves(client))
+        observed.extend(_waves(client))
         reference = _recorded_waves()
         main = [frame for frame in observed if frame[6] == 0]
         sub = [frame for frame in observed if frame[6] == 1]
@@ -201,12 +214,12 @@ async def test_delayed_consumer_gets_no_catchup_burst() -> None:
         _set(sim, b"\x11\x01")
         clock.advance(60.0)
         assert sim.pump_scope_stream() == 2
-        assert len(await _waves(sim, client)) == 2
+        assert len(_waves(client)) == 2
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
         clock.advance(0.035)
         assert sim.pump_scope_stream() == 1
-        assert len(await _waves(sim, client)) == 1
+        assert len(_waves(client)) == 1
     finally:
         client.close()
         await sim.stop()
@@ -229,16 +242,16 @@ async def test_fault_silence_resumes_at_cadence_without_backlog(fault: str) -> N
             sim.civ_standby(True)
         clock.advance(60.0)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
         if fault == "stall":
             sim.stall_for(0.0)
         else:
             sim.civ_standby(False)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
         clock.advance(0.035)
         assert sim.pump_scope_stream() == 1
-        waves = await _waves(sim, client)
+        waves = _waves(client)
         assert len(waves) == 1 and waves[0][6] == 1  # SUB fast; MAIN still due
     finally:
         client.close()
@@ -256,21 +269,21 @@ async def test_same_owner_reopen_continues_new_owner_starts_silent() -> None:
         _set(sim, b"\x11\x01")
         clock.advance(0.13)
         sim.pump_scope_stream()
-        assert await _waves(sim, first)
+        assert _waves(first)
         await _open(first, sim, seq=2)  # production watchdog resend
         clock.advance(0.13)
         sim.pump_scope_stream()
-        assert await _waves(sim, first)
+        assert _waves(first)
         await _open(second, sim)
         clock.advance(1.0)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, first) == []
-        assert await _waves(sim, second) == []
+        assert _waves(first) == []
+        assert _waves(second) == []
         _set(sim, b"\x11\x01")
         clock.advance(0.13)
         sim.pump_scope_stream()
-        assert await _waves(sim, second)
-        assert await _waves(sim, first) == []
+        assert _waves(second)
+        assert _waves(first) == []
     finally:
         first.close()
         second.close()
@@ -289,13 +302,13 @@ async def test_preopen_and_foreign_scope_writes_cannot_enable_owner_output() -> 
         assert await _wire_scope(foreign, sim, b"\x11\x01", 1) == _NAK
         clock.advance(1.0)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, owner) == []
-        assert await _waves(sim, foreign) == []
+        assert _waves(owner) == []
+        assert _waves(foreign) == []
         assert await _wire_scope(owner, sim, b"\x11\x01", 3) == _ACK
         clock.advance(0.13)
         sim.pump_scope_stream()
-        assert await _waves(sim, owner)
-        assert await _waves(sim, foreign) == []
+        assert _waves(owner)
+        assert _waves(foreign) == []
     finally:
         owner.close()
         foreign.close()
@@ -318,7 +331,7 @@ async def test_session_end_stops_wave_output(end: str) -> None:
         _set(sim, b"\x11\x01")
         clock.advance(0.13)
         sim.pump_scope_stream()
-        assert await _waves(sim, civ)
+        assert _waves(civ)
         if end == "close":
             packet = bytearray(_openclose(seq=2))
             packet[0x15] = 0x00
@@ -336,7 +349,7 @@ async def test_session_end_stops_wave_output(end: str) -> None:
         await asyncio.sleep(0.01)
         clock.advance(1.0)
         assert sim.pump_scope_stream() == 0
-        assert await _waves(sim, civ) == []
+        assert _waves(civ) == []
         if end != "stop":
             # The old UDP socket is still reachable, but its CI-V open
             # epoch has ended. A scope SET cannot silently revive playback.
@@ -344,7 +357,7 @@ async def test_session_end_stops_wave_output(end: str) -> None:
             assert await _wire_scope(civ, sim, b"\x11\x01", next_seq) == _NAK
             clock.advance(0.13)
             assert sim.pump_scope_stream() == 0
-            assert await _waves(sim, civ) == []
+            assert _waves(civ) == []
     finally:
         civ.close()
         control.close()
@@ -360,11 +373,11 @@ async def test_live_loop_stops_after_server_stop() -> None:
         await _open(client, sim)
         _set(sim, b"\x11\x01")
         await asyncio.sleep(0.3)
-        assert await _waves(sim, client)  # no manual pump; start() runs the loop
+        assert _waves(client)  # no manual pump; start() runs the loop
         await sim.stop()
-        await _waves(sim, client)  # drain any packets sent before stop
+        _waves(client)  # drain any packets sent before stop
         await asyncio.sleep(0.16)
-        assert await _waves(sim, client) == []
+        assert _waves(client) == []
     finally:
         client.close()
         await sim.stop()
