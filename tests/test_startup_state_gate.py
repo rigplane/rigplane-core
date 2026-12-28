@@ -1352,7 +1352,9 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
     The solicited probe demotes the poll-cycle ``t`` read; a transport drop
     healed by the poller's own ``_reconnect_transport`` (not ``connect()``)
     keeps the latch, so the next medium cycle serves receive state without
-    asking ``t`` again — one silent ``t`` in total, three connections.
+    asking ``t`` again — one silent ``t`` in total, over a new connection.
+    Connections are compared, not counted exactly: the transport's 0.5 s read
+    timeout also closes on any other late reply and opens one more.
     """
     from rigplane.backends.rigctld_client.observations import (
         _FREQ as _RIG_FREQ,
@@ -1366,6 +1368,7 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
     radio = _real_rigctld_radio(fake)
     await radio.connect()
     try:
+        before_probe = fake.connections
         reading = await radio.read_transmit_state()
         assert reading.value is None
         assert radio._ptt_read_demoted  # noqa: SLF001
@@ -1373,10 +1376,11 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
         # The probe-timeout reopen is an async server-side accept: wait for
         # it instead of asserting the count on the same tick.
         await await_until(
-            lambda: fake.connections == 2,
+            lambda: fake.connections > before_probe,
             timeout=30.0,
             description="the probe-timeout reopen reaching the fake",
         )
+        before_drop = fake.connections
         await radio._transport.close()  # noqa: SLF001
         observed: list = []
         poller = RigctldClientObservationPoller(
@@ -1389,7 +1393,8 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
         assert radio._ptt_read_demoted  # noqa: SLF001
         await poller._poll_medium()  # noqa: SLF001
         assert fake.t_requests == 1
-        assert fake.connections == 3
+        assert fake.t_commands == 1
+        assert fake.connections > before_drop
         assert any(
             str(item.path) == str(_RIG_FREQ) and item.value == 14074000
             for item in observed
