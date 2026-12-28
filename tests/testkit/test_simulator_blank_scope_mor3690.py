@@ -23,7 +23,13 @@ from rigplane.web.radio_poller import EnableScope
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
 from test_web_server_coverage import _scope_radio
-from testkit.test_simulator_scope_stream import _ACK, _client, _open, _waves
+from testkit.test_simulator_scope_stream import (
+    _ACK,
+    _client,
+    _open,
+    _record_waves,  # noqa: F401 - autouse fixture behind _waves
+    _waves,
+)
 
 
 def _set(sim: MockIcomRadio, payload: bytes) -> None:
@@ -53,7 +59,7 @@ async def _collect_blank_waves() -> list[ScopeFrame]:
         for _ in range(10):
             clock.advance(0.13)
             assert sim.pump_scope_stream() >= 0
-            for wave in await _waves(client):
+            for wave in _waves(client):
                 decoded.append(_decode(wave))
             if len(decoded) >= 2:
                 break
