@@ -339,9 +339,13 @@ async def test_reboot_notice_window_admits_discovery_only_until_dark(
     client.send(_ayt(), server.control_port)
     reply = await client.recv(timeout=2.0)
     assert struct.unpack_from("<H", reply, 4)[0] == _PT_I_AM_HERE
-    # ...a login is not: the radio is already going dark.
+    # ...a login is not: the radio is already going dark. The AYT sent after
+    # it on the same socket proves the simulator has read the login: an
+    # accepted one would have answered first.
     client.send(_login(), server.control_port)
-    await client.expect_silence(0.3)
+    client.send(_ayt(), server.control_port)
+    reply = await client.recv(timeout=2.0)
+    assert struct.unpack_from("<H", reply, 4)[0] == _PT_I_AM_HERE, len(reply)
     assert server.login_count == 1
     assert server.reboot_count == 1
 

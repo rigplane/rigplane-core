@@ -147,22 +147,24 @@ async def test_automatic_reconnect_refused_busy_logs_in_afresh_same_codec(
             # a login the dark phase swallowed, and a loaded runner can
             # stretch that wait past any window (MOR-6908).
             sim.reboot(at=0.0, down_for=0.5, busy_for=_BUSY_UNTIL_FREED_S, notice=True)
-            await await_until(
-                lambda: sim.busy_rejects >= 1,
-                timeout=20.0,
-                description="the automatic reconnect to be refused busy",
-            )
-            # The radio is free to hold a session now.
-            sim._busy_until = 0.0  # noqa: SLF001
-            await await_until(
-                lambda: (
-                    sim.token != token
-                    and radio._token == sim.token
-                    and radio.conn_state is RadioConnectionState.CONNECTED
-                ),
-                timeout=20.0,
-                description="the automatic reconnect to be granted",
-            )
+            # One 20 s budget for the whole recovery, refusal and grant together.
+            async with asyncio.timeout(20.0):
+                await await_until(
+                    lambda: sim.busy_rejects >= 1,
+                    timeout=20.0,
+                    description="the automatic reconnect to be refused busy",
+                )
+                # The radio is free to hold a session now.
+                sim._busy_until = 0.0  # noqa: SLF001
+                await await_until(
+                    lambda: (
+                        sim.token != token
+                        and radio._token == sim.token
+                        and radio.conn_state is RadioConnectionState.CONNECTED
+                    ),
+                    timeout=20.0,
+                    description="the automatic reconnect to be granted",
+                )
             # One conninfo per login: every refusal was followed by a fresh
             # login, never by a second request on the refused one.
             assert sim.busy_rejects >= 1

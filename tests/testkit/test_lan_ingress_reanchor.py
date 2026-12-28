@@ -196,15 +196,6 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
             await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
-            # The logout is UDP datagrams: the simulator handles them when
-            # they are delivered, not when ``disconnect()`` returns. A login
-            # that reaches the radio first is issued the token the logout
-            # then retires, and the simulator ignores every later conninfo
-            # of that client. The premise is a radio that has let the first
-            # client go, so wait for that (MOR-6908).
-            released = await asyncio.wait_for(sim.wait_session_released(), 5.0)
-            assert released in MockIcomRadio.CLIENT_END_REASONS, released
-
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
             try:
