@@ -926,7 +926,15 @@ def _probe_connection_ports(transport: Any) -> frozenset[int] | None:
 def _owned_socket_fd_count(
     ports: frozenset[int], skip_ports: frozenset[int] | None = None
 ) -> int | None:
-    """Socket FDs whose local or peer port is one of ``ports``.
+    """How many socket FDs :func:`_owned_sockets` finds; None when unmeasured."""
+    sockets = _owned_sockets(ports, skip_ports=skip_ports)
+    return None if sockets is None else len(sockets)
+
+
+def _owned_sockets(
+    ports: frozenset[int], skip_ports: frozenset[int] | None = None
+) -> list[tuple[int | None, int | None]] | None:
+    """(local, peer) of the socket FDs whose local or peer port is one of ``ports``.
 
     Sockets on the harness-created ports are the run's stability signal;
     the count makes no claim about the rest of the process. ``None``
@@ -942,7 +950,7 @@ def _owned_socket_fd_count(
             names = os.listdir(fd_dir)
         except OSError:
             continue
-        count = 0
+        found: list[tuple[int | None, int | None]] = []
         for name in names:
             try:
                 fd = int(name)
@@ -975,8 +983,8 @@ def _owned_socket_fd_count(
             if local in ports or peer in ports:
                 if skip_ports and {local, peer} == skip_ports:
                     continue
-                count += 1
-        return count
+                found.append((local, peer))
+        return found
     return None
 
 
@@ -2428,6 +2436,11 @@ class SoakDriver:
         if diagnostics is not None:
             diagnostics.medians[phase] = _diagnostic_sample_values(result)
         logger.info("%s fds by kind: %s", phase, _fd_kinds(os.getpid()))
+        ports = getattr(self._runtime_task_adapter, "_ports", None)
+        if ports:
+            # The criterion counts these; a surplus is named by its port pair.
+            sockets = sorted(_owned_sockets(ports) or [], key=repr)
+            logger.info("%s owned sockets (local, peer): %s", phase, sockets)
         return result
 
     async def _settle_sample(self, deadline: float) -> ProcessSample | None:
