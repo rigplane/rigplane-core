@@ -142,7 +142,18 @@ async def test_automatic_reconnect_refused_busy_logs_in_afresh_same_codec(
         logins, token = sim.login_count, sim.token
         poller = asyncio.create_task(_poll())
         try:
-            sim.reboot(at=0.0, down_for=0.5, busy_for=2.5, notice=True)
+            # The radio stays busy until the test has seen a refusal. A
+            # clock-sized window had to outlive the client's own 2 s wait for
+            # a login the dark phase swallowed, and a loaded runner can
+            # stretch that wait past any window (MOR-6908).
+            sim.reboot(at=0.0, down_for=0.5, busy_for=_BUSY_UNTIL_FREED_S, notice=True)
+            await await_until(
+                lambda: sim.busy_rejects >= 1,
+                timeout=20.0,
+                description="the automatic reconnect to be refused busy",
+            )
+            # The radio is free to hold a session now.
+            sim._busy_until = 0.0  # noqa: SLF001
             await await_until(
                 lambda: (
                     sim.token != token
