@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.icom.simulator import _MockProtocol
 from testkit.ic7610_fakes import _answer_table
 from testkit.test_simulator_faults import (
     _HOST,
@@ -61,7 +62,7 @@ _SENT: list[tuple[tuple[str, int], bytes]] = []
 
 @pytest.fixture(autouse=True)
 def _record_waves(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record waves at the radio's single send funnel.
+    """Record waves where the radio hands them to its socket.
 
     "Sent" and "not sent" are judged there and not on a loopback socket: UDP
     may lose or delay a datagram, so a client that has seen none does not show
@@ -69,14 +70,14 @@ def _record_waves(monkeypatch: pytest.MonkeyPatch) -> None:
     had not handed over on a busy host (MOR-6908).
     """
     _SENT.clear()
-    send = MockIcomRadio._send  # noqa: SLF001
+    send = _MockProtocol.send
 
-    def record(self, proto, pkt, addr, label) -> None:
-        if pkt[0x15:].startswith(_WAVE_PREFIX):
-            _SENT.append((addr, pkt[0x15:]))
-        send(self, proto, pkt, addr, label)
+    def record(self, data: bytes, addr: tuple[str, int]) -> None:
+        if data[0x15:].startswith(_WAVE_PREFIX):
+            _SENT.append((addr, data[0x15:]))
+        send(self, data, addr)
 
-    monkeypatch.setattr(MockIcomRadio, "_send", record)
+    monkeypatch.setattr(_MockProtocol, "send", record)
 
 
 def _waves(client: _UdpClient) -> list[bytes]:
