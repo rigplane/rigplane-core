@@ -305,13 +305,16 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         # drops loopback datagrams under load (UDP RcvbufErrors), and one lost
         # burst failed a claim the simulator had honoured
         # (``[52, 53, 57] == [52, 53, 54]``, MOR-6908). The socket itself is
-        # still shown to deliver, by one received datagram.
+        # still shown to deliver, by one received RX data datagram. Only
+        # packets addressed to this client are recorded.
+        assert client.transport is not None
+        here = client.transport.get_extra_info("sockname")
         wire: list[bytes] = []
         send = sim._audio_send  # noqa: SLF001
 
         def record_send(pkt: bytes, addr: tuple[str, int]) -> bool:
             sent = send(pkt, addr)
-            if sent:
+            if sent and addr == here:
                 wire.append(pkt)
             return sent
 
@@ -352,7 +355,7 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         assert got.index(ping) > 0, "data goes out before the ping"
         assert all(len(pkt) > 0x18 for pkt in got[: got.index(ping)])
         assert [_rx_inner_seq(pkt) for pkt in got[:3]] == [0, 1, 2]
-        assert await client.recv(), "the stream reaches the client's socket"
+        assert len(await client.recv()) > 0x18, "RX data reaches the client's socket"
 
         # AYR draws no handshake of any kind; the RX stream keeps flowing.
         client.send(_ayr(), sim.audio_port)
