@@ -157,6 +157,12 @@ async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -
     try:
         port = endpoint.port
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        # One exchange first: a connect returns before the server has accepted, and a
+        # listener closed during the accept leaves a socket that never gets its EOF.
+        ident = _ident(fake)
+        writer.write(ident)
+        await writer.drain()
+        assert (await _read_reply(reader, ident)).data == fake.model_id
         fake.usb_vanish()  # at=0: fires on the next loop tick
         # The live connection drops: EOF, never data, never a hang.
         assert await asyncio.wait_for(reader.read(), 5.0) == b""
