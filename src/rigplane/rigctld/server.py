@@ -153,6 +153,11 @@ def _holds_ptt(keys: Sequence[_PttHold]) -> bool:
     return any(holds(False) for holds in keys)
 
 
+def _never_held() -> bool:
+    """``if_held`` of a sibling's explicit release: it unkeys nothing."""
+    return False
+
+
 def _settle_retirement(
     predecessor: asyncio.Future[None], retirement: asyncio.Future[None]
 ) -> None:
@@ -1511,13 +1516,10 @@ class RigctldServer:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
                                 if keys is not channel_keys and (ptt_on or closing):
-                                    # A sibling press stays refused while
-                                    # this owner's key is pending or held.
-                                    # A sibling release instead reaches the
-                                    # shared admission below, except one
-                                    # that only surfaces as the channel
-                                    # closes: closing never ends a
-                                    # transmission this channel does not own.
+                                    # A sibling press stays refused while this
+                                    # owner's key is pending or held, and a
+                                    # release that only surfaces as the
+                                    # channel closes changes nothing.
                                     schedule_response(
                                         cmd,
                                         immediate_response=RigctldResponse(
@@ -1529,14 +1531,18 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                                if not ptt_on and closing and keys is channel_keys:
-                                    # Only a release that surfaces as this
-                                    # channel closes is narrowed to the
-                                    # channel's own key: closing never ends
-                                    # a transmission it does not own. An
-                                    # explicit T 0 ends whatever the owner
-                                    # holds, above its own pending key.
-                                    if_held = partial(_holds_ptt, tuple(keys))
+                                if not ptt_on:
+                                    # An explicit release from a sibling
+                                    # channel still goes through the shared
+                                    # admission (MOR-6862): that revokes the
+                                    # owner's pending keys. Nothing is unkeyed
+                                    # — only the holder channel releases a
+                                    # held key.
+                                    if_held = (
+                                        partial(_holds_ptt, tuple(keys))
+                                        if keys is channel_keys
+                                        else _never_held
+                                    )
                             if ptt_on:
                                 track_hold = channel_keys.append
                         # Only a key-down captures the connection generation:
@@ -1563,7 +1569,7 @@ class RigctldServer:
                         if not ptt_on:
                             # Move the one release marker every live web
                             # channel of this owner shares, so a press it
-                            # queued earlier is superseded, not keyed.
+                            # queued earlier is revoked, never keyed.
                             self._command_queue.record_ptt_release(
                                 session_id, ptt_submission
                             )

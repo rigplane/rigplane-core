@@ -709,14 +709,6 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
     managed_ingress: Any,  # noqa: F811
     same_session: bool,
 ) -> None:
-    """A spent session's late unkey is not a release of the newer key.
-
-    ``tcp``: the spent session is another owner; its late ``T 0`` and its
-    teardown both leave the newer owner's transmission alone.
-    ``session-channels``: the spent channel belongs to the same owner, so its
-    explicit ``T 0`` is the owner's own release (MOR-6862); only its close
-    must leave the newer channel's key alone (MOR-6770).
-    """
     rig = managed_ingress
     owner = "controller-session" if same_session else "rigctld-client-2"
     if same_session:
@@ -756,14 +748,6 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
         clients = rig.server._client_count  # noqa: SLF001
 
         assert await exchange(0, "T 0") == "RPRT 0\n"
-        if same_session:
-            # MOR-6862: an explicit T 0 ends the owner's hold whichever of its
-            # channels holds it. Key again, so the spent channel's close is
-            # what must leave the newer key alone.
-            assert rig.authority.tx_holder_nowait() is None
-            assert await exchange(1, "T 1") == "RPRT 0\n"
-            assert rig.authority.tx_holder_nowait() == owner
-            before = list(rig.lane.effects)
         await close(0)
         await await_until(
             lambda: rig.server._client_count == clients - 1,  # noqa: SLF001

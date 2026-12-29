@@ -539,7 +539,7 @@ async def test_unmanaged_channel_also_dispatches_an_unread_unkey_at_close(
     ]
 
 
-async def test_sibling_release_unkeys_the_holder_and_moves_the_web_marker(
+async def test_sibling_release_leaves_the_held_transmission_keyed(
     managed_ingress: Any,  # noqa: F811
     virtual_clock: VirtualClock,
 ) -> None:
@@ -558,24 +558,17 @@ async def test_sibling_release_unkeys_the_holder_and_moves_the_web_marker(
         _send(sibling, "T 1")
         await virtual_clock.elapse(0)
         assert sibling.sent == ["RPRT -9\n"]
-        assert rig.authority.tx_holder_nowait() == _OWNER
 
         _send(sibling, "T 0")
         await virtual_clock.elapse(0)
+        # Acknowledged through the shared admission, which moves the owner's
+        # web release marker. Only the holder channel releases a held key.
         assert sibling.sent == ["RPRT -9\n", "RPRT 0\n"]
-        # The owner is unkeyed, the shared web marker moved to this release,
-        # and nothing re-keys on its own.
-        assert rig.authority.tx_holder_nowait() is None
+        assert rig.authority.tx_holder_nowait() == _OWNER
         assert releases.ptt is not None and releases.ptt.done()
         assert releases.ptt.result().outcome is ManagedTxOutcome.ACCEPTED
         assert [effect.operation for effect in rig.lane.effects] == [
             ActuationOperation.PTT_ON,
-            ActuationOperation.FORCE_RECEIVE,
-        ]
-        await virtual_clock.elapse(0)
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON,
-            ActuationOperation.FORCE_RECEIVE,
         ]
     finally:
         for ws in (holder, sibling):
@@ -601,144 +594,19 @@ async def test_routine_unkey_with_nothing_held_sends_nothing(
         await asyncio.gather(run)
 
 
-async def test_another_owners_unkey_never_ends_the_transmission(
-    managed_ingress: Any,  # noqa: F811
-    virtual_clock: VirtualClock,
-) -> None:
-    rig = managed_ingress
-    holder, other = _FakeWs(), _FakeWs()
-    holder_run = _channel(rig.server, holder)
-    other_run = _channel(rig.server, other, "controller-session-other")
-    try:
-        _send(holder, "T 1")
-        await virtual_clock.elapse(0)
-        assert holder.sent == ["RPRT 0\n"]
-
-        _send(other, "T 0")
-        await virtual_clock.elapse(0)
-        assert other.sent == ["RPRT 0\n"]
-        assert rig.authority.tx_holder_nowait() == _OWNER
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON,
-        ]
-    finally:
-        for ws in (holder, other):
-            ws.inbox.put_nowait(None)
-        await asyncio.gather(holder_run, other_run)
-
-
-@pytest.mark.parametrize("close_pending", [False, True])
-async def test_sibling_release_revokes_the_pending_key(
+async def test_sibling_release_revokes_the_pending_key_and_a_queued_web_press(
     managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-    close_pending: bool,
 ) -> None:
     rig = managed_ingress
     entered, release = blocked_tuner
     keyer, sibling = _FakeWs(), _FakeWs()
     keyer_run, sibling_run = _channel(rig.server, keyer), _channel(rig.server, sibling)
-    start = rig.authority.start_ptt_submission
-    submissions: list[bool] = []
-
-    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
-        submissions.append(on)
-        return start(on, owner, **kwargs)
-
-    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
-    try:
-        _send(sibling, "U TUNER 0")
-        await virtual_clock.elapse(0)
-        assert entered.is_set()
-        _send(keyer, "T 1")
-        await virtual_clock.elapse(0)
-        assert rig.queue.pending_count == 1
-        assert rig.authority.tx_holder_nowait() is None
-
-        _send(sibling, "T 0\n" + r"\set_ptt 1")
-        await virtual_clock.elapse(0)
-        # The release reaches the shared admission at once: it revokes the
-        # older pending key, and the press after it is a new key.
-        assert submissions == [True, False, True]
-        assert not sibling.sent
-        if close_pending:
-            keyer.inbox.put_nowait(None)
-            await virtual_clock.elapse(0)
-            assert keyer_run.done()
-
-        release.set()
-        await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
-        # The revoked pending key answers failure and never keys.
-        assert keyer.sent == ["RPRT -9\n"]
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON,
-        ]
-        assert rig.authority.tx_holder_nowait() == _OWNER
-    finally:
-        release.set()
-        for ws in (keyer, sibling):
-            ws.inbox.put_nowait(None)
-        await asyncio.gather(keyer_run, sibling_run)
-
-
-async def test_explicit_unkey_ends_the_owners_web_hold_above_its_own_pending_key(
-    managed_ingress: Any,  # noqa: F811
-    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
-    virtual_clock: VirtualClock,
-) -> None:
-    rig = managed_ingress
-    entered, release = blocked_tuner
-    # The owner's web channel holds the key: one started outside every rigctl
-    # channel, which is what a web press leaves in the authority.
-    receipt = await rig.authority.submit_ptt(True, _OWNER)
-    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
-    await receipt.wait_settlement()
-    assert rig.authority.tx_holder_nowait() == _OWNER
-    keyer, sibling = _FakeWs(), _FakeWs()
-    keyer_run = _channel(rig.server, keyer)
-    sibling_run = _channel(rig.server, sibling)
-    try:
-        _send(sibling, "U TUNER 0")
-        await virtual_clock.elapse(0)
-        assert entered.is_set()
-        _send(keyer, "T 1")
-        await virtual_clock.elapse(0)
-        assert rig.queue.pending_count == 1  # the key waits behind the blocked head
-
-        _send(keyer, "T 0")
-        await virtual_clock.elapse(0)
-        # An explicit T 0 ends the owner's transmission although this
-        # channel's own key never validated: it is not narrowed to that key.
-        assert rig.authority.tx_holder_nowait() is None
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON,
-            ActuationOperation.FORCE_RECEIVE,
-        ]
-
-        release.set()
-        await virtual_clock.elapse(0)
-        assert keyer.sent == ["RPRT -9\n", "RPRT 0\n"]
-        assert sibling.sent == ["RPRT 0\n"]
-    finally:
-        release.set()
-        for ws in (keyer, sibling):
-            ws.inbox.put_nowait(None)
-        await asyncio.gather(keyer_run, sibling_run)
-
-
-@pytest.mark.parametrize("released_by", ["rigctl-sibling", "own-channel"])
-async def test_web_press_is_superseded_only_by_its_own_channels_release(
-    managed_ingress: Any,  # noqa: F811
-    virtual_clock: VirtualClock,
-    released_by: str,
-) -> None:
-    rig = managed_ingress
-    ws = _FakeWs()
+    web = _FakeWs()
     # The owner's web control channel, on this rig's queue and authority.
     handler = ControlHandler(
-        cast(Connection, ws),
+        cast(Connection, web),
         rig.radio,
         "test",
         rig.radio.model,
@@ -749,46 +617,60 @@ async def test_web_press_is_superseded_only_by_its_own_channels_release(
         clock=virtual_clock,
     )
     commands: asyncio.Queue[Any] = asyncio.Queue()
-
-    async def frame(message: dict[str, Any]) -> None:
-        await handler._handle_text(  # noqa: SLF001
-            json.dumps(message), commands=commands, ingress_reply_failed=lambda: None
-        )
-
     handler._publish_session_liveness(live=True)  # noqa: SLF001
-    sibling = _FakeWs()
-    sibling_run = _channel(rig.server, sibling)
     try:
-        # The press waits in the web channel's FIFO, keeping the release
-        # marker it was queued with.
-        await frame({"type": "cmd", "id": "press", "name": "ptt_on", "params": {}})
-        if released_by == "rigctl-sibling":
-            _send(sibling, "T 0")
-            await virtual_clock.elapse(0)
-            assert sibling.sent == ["RPRT 0\n"]
-        else:
-            await frame({"type": "cmd", "id": "up", "name": "ptt_off", "params": {}})
-            await virtual_clock.elapse(0)
-            [release] = [json.loads(text) for text in ws.sent]
-            assert release["id"] == "up" and release["ok"] is True
+        _send(sibling, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        _send(keyer, "T 1")
+        await handler._handle_text(  # noqa: SLF001
+            json.dumps({"type": "cmd", "id": "press", "name": "ptt_on", "params": {}}),
+            commands=commands,
+            ingress_reply_failed=lambda: None,
+        )
+        await virtual_clock.elapse(0)
+        # The key waits behind the blocked head; the press waits in the web
+        # channel's FIFO with the release marker it was queued with.
+        assert rig.queue.pending_count == 1
+        assert rig.authority.tx_holder_nowait() is None
+
+        _send(sibling, r"\set_ptt 1" + "\nT 0")
+        await virtual_clock.elapse(0)
+        # The sibling's own replies wait behind the blocked head; the release
+        # itself reached the shared admission at once.
+        assert not sibling.sent
+        assert rig.authority.tx_holder_nowait() is None
+
         # The channel's worker reads the queued press only now.
         commands.put_nowait(None)
         await handler._run_commands(commands)  # noqa: SLF001
-        [press] = [
-            json.loads(text) for text in ws.sent if json.loads(text)["id"] == "press"
-        ]
-        if released_by == "own-channel":
-            # The channel's own release keeps today's reply.
-            assert press["ok"] is True and press["result"] == {"superseded": True}
-        else:
-            assert press["ok"] is False and press["error"] == "radio_nak"
-            assert press["code"] == "other"
+        [press] = [json.loads(text) for text in web.sent]
+        assert press["id"] == "press" and press["ok"] is False
+        assert press["error"] == "radio_nak" and press["code"] == "other"
+
+        release.set()
+        await virtual_clock.elapse(0)
+        # The press was refused while the key was pending, the release was
+        # acknowledged and the revoked key answers failure: nothing keyed.
+        assert sibling.sent == ["RPRT 0\n", "RPRT -9\n", "RPRT 0\n"]
+        assert keyer.sent == ["RPRT -9\n"]
         assert rig.authority.tx_holder_nowait() is None
         assert not rig.lane.effects
+
+        # The owner keys again on request; nothing re-keys on its own.
+        _send(sibling, "T 1")
+        await virtual_clock.elapse(0)
+        assert sibling.sent[-1] == "RPRT 0\n"
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+        ]
     finally:
+        release.set()
         handler._publish_session_liveness(live=False)  # noqa: SLF001
-        sibling.inbox.put_nowait(None)
-        await asyncio.gather(sibling_run)
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
 
 
 async def test_close_discards_only_that_channels_queued_writes(

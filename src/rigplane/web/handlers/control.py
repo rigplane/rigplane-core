@@ -1108,15 +1108,12 @@ class ControlHandler:
         # when this channel's last PTT request was a key; the session's end
         # releases the rest. A sessionless socket is the owner and always does.
         self._session_attached = tx_owner is not None
-        # Per channel, never on the shared ``ControlReleases``: every live
-        # channel of one owner reads that object, so a key on the primary
-        # would make an auxiliary channel's close release it (MOR-3562).
         self._last_ptt_on = False
         self._releases = ControlReleases(self._tx_owner)
         # The PTT release this channel itself started. A press queued before
         # it is the user's own press-and-release and answers ``superseded``;
-        # one queued before a release from any other channel of the owner was
-        # revoked by that channel and answers failure.
+        # one queued before any other release of the owner was revoked and
+        # answers failure.
         self._own_ptt_release: _PttRelease | None = None
         self._stops: set[_Stop] = set()
         self._heartbeat_ack: asyncio.Task[None] | None = None
@@ -2490,7 +2487,6 @@ class ControlHandler:
                         _TX_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     ) from exc
                 if self._releases.ptt is self._own_ptt_release:
-                    # Superseded by this channel's own release.
                     return {"superseded": True}
                 # Another channel of the owner released: the press was
                 # revoked, not superseded, and never keyed.

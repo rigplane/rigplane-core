@@ -1464,8 +1464,8 @@ class CommandQueue:
 
         A release started on any channel of the owner replaces the marker
         every live channel of that owner reads, so a press queued on a
-        sibling channel before the release is seen as superseded instead
-        of keying. Channels of other owners are untouched.
+        sibling channel before the release never keys. Channels of other
+        owners are untouched.
         """
         if self._live_sessions is None:
             return
