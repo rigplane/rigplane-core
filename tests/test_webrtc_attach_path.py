@@ -479,7 +479,7 @@ class _DcControlClient:
         try:
             return await await_until(_next, timeout=timeout, description="frame")
         except AssertionError as exc:
-            if str(exc) != f"timed out after {timeout}s waiting for frame":
+            if not str(exc).startswith(f"timed out after {timeout}s waiting for frame"):
                 raise
             link = await _webrtc_link_report(self._pc, self._web)
             raise AssertionError(f"{exc}; {link}") from exc
@@ -523,7 +523,9 @@ class _DcControlClient:
         try:
             await await_until(_drain, timeout=timeout, description="state updates")
         except AssertionError as exc:
-            if str(exc) != f"timed out after {timeout}s waiting for state updates":
+            if not str(exc).startswith(
+                f"timed out after {timeout}s waiting for state updates"
+            ):
                 raise
             link = await _webrtc_link_report(self._pc, self._web)
             raise AssertionError(f"{exc}; {link}") from exc
@@ -729,7 +731,9 @@ class _DcAvPeer:
         try:
             return await await_until(_next, timeout=timeout, description=description)
         except AssertionError as exc:
-            if str(exc) != f"timed out after {timeout}s waiting for {description}":
+            if not str(exc).startswith(
+                f"timed out after {timeout}s waiting for {description}"
+            ):
                 raise
             link = await _webrtc_link_report(self._pc, self._web)
             raise AssertionError(
@@ -1917,7 +1921,7 @@ async def _frame(peer: _ChannelSetPeer, label: str, want: str) -> dict[str, Any]
     try:
         return await await_until(_next, timeout=10.0, description=f"{label} {want}")
     except AssertionError as exc:
-        if str(exc) != f"timed out after 10.0s waiting for {label} {want}":
+        if not str(exc).startswith(f"timed out after 10.0s waiting for {label} {want}"):
             raise
         link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
         raise AssertionError(f"{exc}; {link}") from exc
@@ -1936,7 +1940,7 @@ async def _attach_and_serve_label(peer: _ChannelSetPeer, label: str, key: str) -
             lambda: peer.take(label), timeout=10.0, description=f"{label} ack"
         )
     except AssertionError as exc:
-        if str(exc) != f"timed out after 10.0s waiting for {label} ack":
+        if not str(exc).startswith(f"timed out after 10.0s waiting for {label} ack"):
             raise
         link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
         raise AssertionError(f"{exc}; {link}") from exc
@@ -2237,14 +2241,22 @@ async def test_remote_webrtc_audio_keeps_distinct_rx_consumers(
     # Count only fresh arrivals after both consumers have started RX.
     browser_frames.clear()
     bridge_frames.clear()
-    await await_until(
-        lambda: all(
-            any(isinstance(frame, bytes) for frame in inbox)
-            for inbox in (browser_frames, bridge_frames)
-        ),
-        timeout=10.0,
-        description="fresh RX audio frames for both consumers",
-    )
+    try:
+        await await_until(
+            lambda: all(
+                any(isinstance(frame, bytes) for frame in inbox)
+                for inbox in (browser_frames, bridge_frames)
+            ),
+            timeout=10.0,
+            description="fresh RX audio frames for both consumers",
+        )
+    except AssertionError as exc:
+        if not str(exc).startswith(
+            "timed out after 10.0s waiting for fresh RX audio frames for both consumers"
+        ):
+            raise
+        link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+        raise AssertionError(f"{exc}; {link}") from exc
     assert len(broadcaster._clients) == 2  # noqa: SLF001
     assert len(_live_audio_senders()) == 2
 
@@ -2326,7 +2338,7 @@ class _AudioConsumer:
         try:
             return await await_until(_next, timeout=10.0, description="audio reply")
         except AssertionError as exc:
-            if str(exc) != "timed out after 10.0s waiting for audio reply":
+            if not str(exc).startswith("timed out after 10.0s waiting for audio reply"):
                 raise
             link = await _webrtc_link_report(
                 getattr(self.peer, "_pc", None), getattr(self.peer, "_web", None)
@@ -2342,7 +2354,9 @@ class _AudioConsumer:
                 description="fresh RX audio frame",
             )
         except AssertionError as exc:
-            if str(exc) != "timed out after 10.0s waiting for fresh RX audio frame":
+            if not str(exc).startswith(
+                "timed out after 10.0s waiting for fresh RX audio frame"
+            ):
                 raise
             link = await _webrtc_link_report(
                 getattr(self.peer, "_pc", None), getattr(self.peer, "_web", None)
@@ -2610,7 +2624,7 @@ async def _attach_audio_pair(peer: _ChannelSetPeer, key: str) -> None:
             lambda: peer.take("audio"), timeout=10.0, description="audio ack"
         )
     except AssertionError as exc:
-        if str(exc) != "timed out after 10.0s waiting for audio ack":
+        if not str(exc).startswith("timed out after 10.0s waiting for audio ack"):
             raise
         link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
         raise AssertionError(f"{exc}; {link}") from exc
@@ -2748,11 +2762,24 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         channel.on("open", send_attach)
 
         async def next_frame() -> str | bytes | None:
-            await await_until(
-                lambda: bool(frames) or channel.readyState == "closed",
-                timeout=5.0,
-                description="rigctl frame or channel close",
-            )
+            try:
+                await await_until(
+                    lambda: bool(frames) or channel.readyState == "closed",
+                    timeout=5.0,
+                    description="rigctl frame or channel close",
+                )
+            except AssertionError as exc:
+                # A channel close ends the wait lawfully (the condition accepts
+                # it, and None comes back). A wait that expired with neither a
+                # frame nor a close is a failure: it names the link and raises,
+                # and a frame that lands while the link report is gathered
+                # cannot turn it green.
+                if not str(exc).startswith(
+                    "timed out after 5.0s waiting for rigctl frame or channel close"
+                ):
+                    raise
+                link = await _webrtc_link_report(peer._pc, peer._web)
+                raise AssertionError(f"{exc}; {link}") from exc
             return frames.pop(0) if frames else None
 
         ack = await next_frame()
@@ -3613,9 +3640,18 @@ async def test_server_initiated_channel_close_reaches_client_as_that_channels_cl
             scope_channels.append(pair["scope"])
             text_channels.append(pair["scope-text"])
             pair["scope-text"].send(_attach_text("scope", key))
-            assert await await_until(
-                lambda: peer.take("scope"), timeout=10.0, description="scope ack"
-            ) == {"type": "attached", "v": 1, "channel": "scope"}
+            try:
+                ack = await await_until(
+                    lambda: peer.take("scope"), timeout=10.0, description="scope ack"
+                )
+            except AssertionError as exc:
+                if not str(exc).startswith(
+                    "timed out after 10.0s waiting for scope ack"
+                ):
+                    raise
+                link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+                raise AssertionError(f"{exc}; {link}") from exc
+            assert ack == {"type": "attached", "v": 1, "channel": "scope"}
         await _channel_closed(scope_channels[0])
         await _channel_closed(text_channels[0])
         for channel in scope_channels[1:] + text_channels[1:]:
