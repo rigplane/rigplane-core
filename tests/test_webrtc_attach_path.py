@@ -239,6 +239,122 @@ async def _acquire_session(port: int) -> str:
     return str(grant["controller_key"])
 
 
+async def _webrtc_link_report(client_pc: Any, web: Any) -> str:
+    """Snapshot of both ends of the WebRTC link for a timed-out frame wait.
+
+    When a data-channel frame/hello wait times out, the next question is
+    always whether the datagrams were lost on the path. This reports, for
+    the client's ``RTCPeerConnection`` and every server session pc behind
+    the stack's WebRTC session manager: connection and ICE state, the DTLS
+    packet and byte counters sent and received, the selected candidate
+    pair's addresses, and the SCTP send state (sent-queue depth, rto),
+    plus whatever ``pc.getStats()`` holds (empty on aiortc data-channel
+    links today). It never raises and never hangs — every await is bounded
+    and every lookup guarded — so callers append the string to the
+    original timeout message without masking it.
+    """
+    try:
+        peers: list[tuple[str, Any]] = [("client", client_pc)]
+        manager = getattr(web, "_webrtc_sessions", None)
+        sessions = getattr(manager, "_sessions", None) or {}
+        for session_id, session in list(sessions.items()):
+            peers.append(
+                (f"server[{str(session_id)[:8]}]", getattr(session, "pc", None))
+            )
+        rendered: list[str] = []
+        for name, pc in peers:
+            if pc is None:
+                rendered.append(f"{name}(gone)")
+                continue
+            conn_state = getattr(pc, "connectionState", "?")
+            ice_state = getattr(pc, "iceConnectionState", "?")
+            gather_state = getattr(pc, "iceGatheringState", "?")
+            sctp = getattr(pc, "sctp", None)
+            sctp_state = getattr(sctp, "state", "?")
+            assoc = getattr(sctp, "_association_state", "?")
+            assoc_name = getattr(assoc, "name", assoc)
+            sent_queue = getattr(sctp, "_sent_queue", None)
+            sent = len(sent_queue) if sent_queue is not None else "?"
+            rto = getattr(sctp, "_rto", "?")
+            try:
+                raw_stats = await asyncio.wait_for(pc.getStats(), timeout=2.0)
+                fields = (
+                    "packetsSent",
+                    "packetsReceived",
+                    "bytesSent",
+                    "bytesReceived",
+                    "nominated",
+                    "state",
+                    "address",
+                    "port",
+                    "protocol",
+                )
+                entries: list[str] = []
+                for entry in list(raw_stats.values()):
+                    shown = {
+                        key: getattr(entry, key, None)
+                        for key in fields
+                        if getattr(entry, key, None) is not None
+                    }
+                    entries.append(f"{getattr(entry, 'type', '?')}={shown}")
+                stats = ";".join(entries[:6]) or "none"
+                if len(entries) > 6:
+                    stats += f"(+{len(entries) - 6} more)"
+            except Exception as exc:
+                stats = f"unavailable({type(exc).__name__})"
+            dtls_tx = dtls_rx = "?"
+            pair_text = "none"
+            dtls = getattr(sctp, "transport", None)
+            if dtls is not None:
+                try:
+                    dtls_vars = vars(dtls)
+                except TypeError:
+                    dtls_vars = {}
+                counters: dict[str, Any] = {}
+                for key, value in dtls_vars.items():
+                    lowered = key.lower()
+                    if (
+                        isinstance(value, (int, float))
+                        and ("tx" in lowered or "rx" in lowered)
+                        and ("byte" in lowered or "packet" in lowered)
+                    ):
+                        counters[lowered.split("__")[-1]] = value
+                tx_bytes = counters.get("tx_bytes", "?")
+                tx_packets = counters.get("tx_packets", "?")
+                dtls_tx = f"{tx_bytes}B/{tx_packets}pkts"
+                rx_bytes = counters.get("rx_bytes", "?")
+                rx_packets = counters.get("rx_packets", "?")
+                dtls_rx = f"{rx_bytes}B/{rx_packets}pkts"
+                ice_transport = getattr(dtls, "transport", None)
+                ice_conn = getattr(ice_transport, "_connection", None)
+                nominated = getattr(ice_conn, "_nominated", None) or {}
+                pairs = list(nominated.values())
+                if not pairs:
+                    pairs = [
+                        pair
+                        for pair in list(getattr(ice_conn, "_check_list", None) or [])
+                        if getattr(pair, "nominated", False)
+                    ]
+                shown_pairs: list[str] = []
+                for pair in pairs[:2]:
+                    local = getattr(pair, "local_candidate", None)
+                    remote = getattr(pair, "remote_candidate", None)
+                    shown_pairs.append(
+                        f"{getattr(local, 'host', '?')}:{getattr(local, 'port', '?')}"
+                        f"<->{getattr(remote, 'host', '?')}:{getattr(remote, 'port', '?')}"
+                    )
+                pair_text = ",".join(shown_pairs) or "none"
+            rendered.append(
+                f"{name}(conn={conn_state} ice={ice_state} gather={gather_state} "
+                f"dtls_tx={dtls_tx} dtls_rx={dtls_rx} pair={pair_text} "
+                f"sctp={sctp_state}/{assoc_name} sent={sent} rto={rto} "
+                f"stats={stats})"
+            )
+        return "link " + " ".join(rendered)
+    except Exception as exc:  # never mask the original failure
+        return f"link unavailable ({type(exc).__name__})"
+
+
 # ---------------------------------------------------------------------------
 # Clients: a data-channel control peer and a raw WebSocket peer.
 # ---------------------------------------------------------------------------
@@ -253,6 +369,7 @@ class _DcControlClient:
 
     def __init__(self) -> None:
         self._pc: Any = None
+        self._web: Any = None
         self._channel: Any = None
         self._received: list[Any] = []
         self._closed = asyncio.Event()
@@ -277,6 +394,7 @@ class _DcControlClient:
     async def connect(self, web: WebServer) -> None:
         from aiortc import RTCSessionDescription
 
+        self._web = web
         await self._prepare_pc()
         assert self._pc is not None and self._channel is not None
         offer = await self._pc.createOffer()
@@ -294,7 +412,9 @@ class _DcControlClient:
             description="data channel open",
         )
 
-    async def connect_via_http(self, port: int, *, host_only: bool = False) -> None:
+    async def connect_via_http(
+        self, port: int, *, host_only: bool = False, web: Any = None
+    ) -> None:
         """Signal the offer through the public HTTP endpoint (browser path).
 
         POSTs the SDP offer to ``/api/v1/transport/webrtc/offer`` instead
@@ -302,6 +422,7 @@ class _DcControlClient:
         """
         from aiortc import RTCSessionDescription
 
+        self._web = web
         await self._prepare_pc(host_only=host_only)
         assert self._pc is not None and self._channel is not None
         offer = await self._pc.createOffer()
@@ -355,7 +476,13 @@ class _DcControlClient:
                         return parsed
             return None
 
-        return await await_until(_next, timeout=timeout, description="frame")
+        try:
+            return await await_until(_next, timeout=timeout, description="frame")
+        except AssertionError as exc:
+            if str(exc) != f"timed out after {timeout}s waiting for frame":
+                raise
+            link = await _webrtc_link_report(self._pc, self._web)
+            raise AssertionError(f"{exc}; {link}") from exc
 
     async def command(
         self, command_id: str, name: str, params: dict[str, Any] | None = None
@@ -393,7 +520,13 @@ class _DcControlClient:
                             return frames
             return None
 
-        await await_until(_drain, timeout=timeout, description="state updates")
+        try:
+            await await_until(_drain, timeout=timeout, description="state updates")
+        except AssertionError as exc:
+            if str(exc) != f"timed out after {timeout}s waiting for state updates":
+                raise
+            link = await _webrtc_link_report(self._pc, self._web)
+            raise AssertionError(f"{exc}; {link}") from exc
         return frames
 
     async def wait_closed(self, timeout: float = 10.0) -> None:
@@ -507,6 +640,7 @@ class _DcAvPeer:
 
     def __init__(self) -> None:
         self._pc: Any = None
+        self._web: Any = None
         self._control: Any = None
         self._audio: Any = None
         self._audio_text: Any = None
@@ -517,6 +651,7 @@ class _DcAvPeer:
     async def connect(self, web: WebServer, *, via_http: bool = False) -> None:
         from aiortc import RTCPeerConnection, RTCSessionDescription
 
+        self._web = web
         self._pc = RTCPeerConnection()
         self._control = self._pc.createDataChannel("control", ordered=True)
         # The production split pair: attach_audio sends the attach frame and
@@ -596,7 +731,10 @@ class _DcAvPeer:
         except AssertionError as exc:
             if str(exc) != f"timed out after {timeout}s waiting for {description}":
                 raise
-            raise AssertionError(f"{exc}; consumed text messages: {consumed}") from exc
+            link = await _webrtc_link_report(self._pc, self._web)
+            raise AssertionError(
+                f"{exc}; consumed text messages: {consumed}; {link}"
+            ) from exc
 
     async def attach_control(self, key: str) -> dict[str, Any]:
         """Attach the control channel as the session primary; return hello."""
@@ -1277,7 +1415,7 @@ async def test_remote_mode_admissible_after_webrtc_offer(tmp_path: Path) -> None
     stack = await _stand_up_stack(tmp_path)
     dc = _DcControlClient()
     try:
-        await dc.connect_via_http(stack.web.port)
+        await dc.connect_via_http(stack.web.port, web=stack.web)
         assert stack.web._webrtc_sessions is not None  # noqa: SLF001
         status, _ = await _http_post(
             stack.web.port, "/api/v1/controller/mode", {"mode": "remote"}
@@ -1326,9 +1464,9 @@ async def test_close_route_ends_one_peer_and_next_offer_is_answered(
     try:
         # Attach right after each negotiate: an unattached channel is
         # closed after 5 s, which would look like the close under test.
-        await first.connect_via_http(stack.web.port)
+        await first.connect_via_http(stack.web.port, web=stack.web)
         await first.attach(await _acquire_session(stack.web.port))
-        await second.connect_via_http(stack.web.port)
+        await second.connect_via_http(stack.web.port, web=stack.web)
         await second.attach(await _acquire_session(stack.web.port))
         assert first.session_id is not None and second.session_id is not None
         manager = stack.web._webrtc_sessions  # noqa: SLF001
@@ -1345,7 +1483,7 @@ async def test_close_route_ends_one_peer_and_next_offer_is_answered(
         assert status == 404, body
         assert WebRtcRequestError.from_json(body).code == "close_error"
 
-        await later.connect_via_http(stack.web.port)
+        await later.connect_via_http(stack.web.port, web=stack.web)
         assert later.session_id not in (first.session_id, second.session_id)
     finally:
         await first.close()
@@ -1361,7 +1499,7 @@ async def test_close_route_without_session_id_ends_every_peer(tmp_path: Path) ->
     peers = [_DcControlClient(), _DcControlClient()]
     try:
         for peer in peers:
-            await peer.connect_via_http(stack.web.port)
+            await peer.connect_via_http(stack.web.port, web=stack.web)
             await peer.attach(await _acquire_session(stack.web.port))
         manager = stack.web._webrtc_sessions  # noqa: SLF001
         assert manager is not None
@@ -1394,7 +1532,7 @@ async def test_close_route_under_remote_control_ends_peer_and_releases_ptt(
     stack = await _stand_up_stack(tmp_path)
     dc = _DcControlClient()
     try:
-        await dc.connect_via_http(stack.web.port)
+        await dc.connect_via_http(stack.web.port, web=stack.web)
         status, _ = await _http_post(
             stack.web.port, "/api/v1/controller/mode", {"mode": "remote"}
         )
@@ -1467,7 +1605,7 @@ async def test_close_dispatches_no_channel_arriving_during_teardown(
     monkeypatch.setattr(stack.web, "attach_client_channel", held_attach)
     close_task: asyncio.Task[tuple[int, dict[str, Any]]] | None = None
     try:
-        await dc.connect_via_http(stack.web.port)
+        await dc.connect_via_http(stack.web.port, web=stack.web)
         assert dc.session_id is not None
         key = await _acquire_session(stack.web.port)
         attach_frame = ClientChannelParams(controller_key=key).to_attach_frame()
@@ -1543,6 +1681,7 @@ class _ChannelSetPeer:
 
     def __init__(self) -> None:
         self._pc: Any = None
+        self._web: Any = None
         self._channels: dict[str, Any] = {}
         self.received: dict[str, list[Any]] = {}
         self.received_by_label: dict[str, list[Any]] = {}
@@ -1601,6 +1740,7 @@ class _ChannelSetPeer:
         A label in ``may_close`` may be closed again by the time all are up."""
         from aiortc import RTCPeerConnection, RTCSessionDescription
 
+        self._web = web
         self._pc = RTCPeerConnection()
         for kind in kinds:
             self.open_kind(kind)
@@ -1659,15 +1799,26 @@ async def test_attach_ack_on_split_channels_only(tmp_path: Path) -> None:
         await peer.connect(stack.web, ("control", "scope", "audio"))
         key = await _acquire_session(stack.web.port)
         peer.send_text("control", _attach_text("control", key))
-        first = await await_until(
-            lambda: peer.take("control"), timeout=10.0, description="control hello"
-        )
+        try:
+            first = await await_until(
+                lambda: peer.take("control"), timeout=10.0, description="control hello"
+            )
+        except AssertionError as exc:
+            link = await _webrtc_link_report(peer._pc, stack.web)  # noqa: SLF001
+            raise AssertionError(f"{exc}; {link}") from exc
         assert first is not None and first["type"] == "hello", first
         for label in ("scope", "audio"):  # the ack is the first frame
             peer.send_text(label, _attach_text(label, key))
-            assert await await_until(
-                lambda bound=label: peer.take(bound), timeout=10.0, description=label
-            ) == {"type": "attached", "v": 1, "channel": label}
+            try:
+                ack = await await_until(
+                    lambda bound=label: peer.take(bound),
+                    timeout=10.0,
+                    description=label,
+                )
+            except AssertionError as exc:
+                link = await _webrtc_link_report(peer._pc, stack.web)  # noqa: SLF001
+                raise AssertionError(f"{exc}; {link}") from exc
+            assert ack == {"type": "attached", "v": 1, "channel": label}
     finally:
         await peer.close()
         await _tear_down_stack(stack)
@@ -1763,7 +1914,13 @@ async def _frame(peer: _ChannelSetPeer, label: str, want: str) -> dict[str, Any]
                 return frame
         return None
 
-    return await await_until(_next, timeout=10.0, description=f"{label} {want}")
+    try:
+        return await await_until(_next, timeout=10.0, description=f"{label} {want}")
+    except AssertionError as exc:
+        if str(exc) != f"timed out after 10.0s waiting for {label} {want}":
+            raise
+        link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+        raise AssertionError(f"{exc}; {link}") from exc
 
 
 async def _control_alive(peer: _ChannelSetPeer) -> None:
@@ -1774,9 +1931,15 @@ async def _control_alive(peer: _ChannelSetPeer) -> None:
 async def _attach_and_serve_label(peer: _ChannelSetPeer, label: str, key: str) -> None:
     """Attach ``label`` with the golden frame; assert its ack and service."""
     peer.send_text(label, _attach_text(label, key))
-    ack = await await_until(
-        lambda: peer.take(label), timeout=10.0, description=f"{label} ack"
-    )
+    try:
+        ack = await await_until(
+            lambda: peer.take(label), timeout=10.0, description=f"{label} ack"
+        )
+    except AssertionError as exc:
+        if str(exc) != f"timed out after 10.0s waiting for {label} ack":
+            raise
+        link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+        raise AssertionError(f"{exc}; {link}") from exc
     assert ack == _golden_ack(label) == {"type": "attached", "v": 1, "channel": label}
     if label == "scope":
         peer.send_text("scope", json.dumps({"type": "ping"}))
@@ -2124,9 +2287,15 @@ async def test_remote_webrtc_audio_replaces_same_rx_consumer(
         peer.send_text("audio", tx_start)
     await _frame(peer, "audio", "audio_format")
     if arm_tx:
-        reply = await await_until(
-            lambda: peer.take("audio"), timeout=10.0, description="replacement TX reply"
-        )
+        try:
+            reply = await await_until(
+                lambda: peer.take("audio"),
+                timeout=10.0,
+                description="replacement TX reply",
+            )
+        except AssertionError as exc:
+            link = await _webrtc_link_report(peer._pc, stack.web)  # noqa: SLF001
+            raise AssertionError(f"{exc}; {link}") from exc
         assert reply["type"] == "audio_tx_format", reply
 
     assert _registered(stack, "audio") == 1
@@ -2144,6 +2313,7 @@ class _AudioConsumer:
     channels: tuple[Any, ...]
     messages: list[Any]
     frames: list[Any]
+    peer: Any = None
 
     async def reply(self) -> dict[str, Any]:
         def _next() -> dict[str, Any] | None:
@@ -2153,15 +2323,31 @@ class _AudioConsumer:
                     return dict(json.loads(message))
             return None
 
-        return await await_until(_next, timeout=10.0, description="audio reply")
+        try:
+            return await await_until(_next, timeout=10.0, description="audio reply")
+        except AssertionError as exc:
+            if str(exc) != "timed out after 10.0s waiting for audio reply":
+                raise
+            link = await _webrtc_link_report(
+                getattr(self.peer, "_pc", None), getattr(self.peer, "_web", None)
+            )
+            raise AssertionError(f"{exc}; {link}") from exc
 
     async def fresh_frame(self) -> None:
         self.frames.clear()
-        await await_until(
-            lambda: any(isinstance(frame, bytes) for frame in self.frames),
-            timeout=10.0,
-            description="fresh RX audio frame",
-        )
+        try:
+            await await_until(
+                lambda: any(isinstance(frame, bytes) for frame in self.frames),
+                timeout=10.0,
+                description="fresh RX audio frame",
+            )
+        except AssertionError as exc:
+            if str(exc) != "timed out after 10.0s waiting for fresh RX audio frame":
+                raise
+            link = await _webrtc_link_report(
+                getattr(self.peer, "_pc", None), getattr(self.peer, "_web", None)
+            )
+            raise AssertionError(f"{exc}; {link}") from exc
 
     def close(self) -> None:
         for channel in self.channels:
@@ -2175,6 +2361,7 @@ def _consumer(peer: _ChannelSetPeer) -> _AudioConsumer:
         channels=tuple(peer._channels[s.label] for s in data_channels_for("audio")),  # noqa: SLF001
         messages=peer.received["audio"],
         frames=peer.received_by_label["audio"],
+        peer=peer,
     )
 
 
@@ -2418,9 +2605,16 @@ async def test_webrtc_rx_rearm_with_tx_active_preserves_relay(
 
 async def _attach_audio_pair(peer: _ChannelSetPeer, key: str) -> None:
     peer.send_text("audio", _attach_text("audio", key))
-    assert await await_until(
-        lambda: peer.take("audio"), timeout=10.0, description="audio ack"
-    ) == {"type": "attached", "v": 1, "channel": "audio"}
+    try:
+        ack = await await_until(
+            lambda: peer.take("audio"), timeout=10.0, description="audio ack"
+        )
+    except AssertionError as exc:
+        if str(exc) != "timed out after 10.0s waiting for audio ack":
+            raise
+        link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+        raise AssertionError(f"{exc}; {link}") from exc
+    assert ack == {"type": "attached", "v": 1, "channel": "audio"}
 
 
 def _rx_start_text(client_id: str | None) -> str:
@@ -2529,7 +2723,7 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
     peer = _DcControlClient()
     caplog.set_level("INFO", logger="rigplane.web.transport.webrtc_session")
     try:
-        await peer.connect_via_http(stack.web.port, host_only=True)
+        await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
         await peer.attach(key)
 
@@ -2680,7 +2874,7 @@ async def test_rigctl_whole_peer_loss_uses_controller_owner_disconnect(
 
     monkeypatch.setattr(stack.rigctld, "_release_session_tx", skip_cat_handback)
     try:
-        await peer.connect_via_http(stack.web.port, host_only=True)
+        await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
         await peer.attach(key)
         cat = _DcRigctlClient(peer)
@@ -2713,7 +2907,7 @@ async def test_rigctl_only_close_releases_cat_hold_and_keeps_primary(
     stack = await _stand_up_stack(tmp_path)
     peer = _DcControlClient()
     try:
-        await peer.connect_via_http(stack.web.port, host_only=True)
+        await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
         await peer.attach(key)
         cat = _DcRigctlClient(peer)
@@ -2763,7 +2957,7 @@ async def test_rigctl_framing_closes_only_cat_and_releases_its_hold(
     stack = await _stand_up_stack(tmp_path)
     peer = _DcControlClient()
     try:
-        await peer.connect_via_http(stack.web.port, host_only=True)
+        await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
         await peer.attach(key)
         cat = _DcRigctlClient(peer)
@@ -3201,8 +3395,8 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
         )
         assert status == 200
         assert json.loads(body)["webrtc"]["rigctl_versions"] == [1]
-        await peer.connect_via_http(stack.web.port, host_only=True)
-        await other.connect_via_http(stack.web.port, host_only=True)
+        await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
+        await other.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
         await peer.attach(key)
         assert await _DcRigctlClient(other).attach(key) == RigctlAttachErrorV1(
@@ -3466,11 +3660,15 @@ async def test_split_attach_before_control_is_held_then_attaches(
         peer.send_text("control", _attach_text("control", key))
         assert (await _frame(peer, "control", "hello"))["type"] == "hello"
         for label in ("scope", "audio"):
-            ack = await await_until(
-                lambda bound=label: peer.take(bound),
-                timeout=10.0,
-                description=f"held {label} attach acked",
-            )
+            try:
+                ack = await await_until(
+                    lambda bound=label: peer.take(bound),
+                    timeout=10.0,
+                    description=f"held {label} attach acked",
+                )
+            except AssertionError as exc:
+                link = await _webrtc_link_report(peer._pc, stack.web)  # noqa: SLF001
+                raise AssertionError(f"{exc}; {link}") from exc
             assert ack == _golden_ack(label)
         peer.send_text("scope", json.dumps({"type": "ping"}))
         assert await _frame(peer, "scope", "pong") == {"type": "pong"}
@@ -3637,9 +3835,13 @@ async def test_split_attach_on_the_text_half_before_its_lossy_partner_opens(
             timeout=15.0,
             description="lossy half open",
         )
-        ack = await await_until(
-            lambda: peer.take("audio"), timeout=10.0, description="audio ack"
-        )
+        try:
+            ack = await await_until(
+                lambda: peer.take("audio"), timeout=10.0, description="audio ack"
+            )
+        except AssertionError as exc:
+            link = await _webrtc_link_report(peer._pc, stack.web)  # noqa: SLF001
+            raise AssertionError(f"{exc}; {link}") from exc
         assert ack == _golden_ack("audio")
         text.send(json.dumps({"type": "audio_start", "direction": "tx"}))
         await _frame(peer, "audio", "audio_tx_format")
