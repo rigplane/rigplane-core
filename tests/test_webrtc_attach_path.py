@@ -2237,14 +2237,23 @@ async def test_remote_webrtc_audio_keeps_distinct_rx_consumers(
     # Count only fresh arrivals after both consumers have started RX.
     browser_frames.clear()
     bridge_frames.clear()
-    await await_until(
-        lambda: all(
-            any(isinstance(frame, bytes) for frame in inbox)
-            for inbox in (browser_frames, bridge_frames)
-        ),
-        timeout=10.0,
-        description="fresh RX audio frames for both consumers",
-    )
+    try:
+        await await_until(
+            lambda: all(
+                any(isinstance(frame, bytes) for frame in inbox)
+                for inbox in (browser_frames, bridge_frames)
+            ),
+            timeout=10.0,
+            description="fresh RX audio frames for both consumers",
+        )
+    except AssertionError as exc:
+        if (
+            str(exc)
+            != "timed out after 10.0s waiting for fresh RX audio frames for both consumers"
+        ):
+            raise
+        link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+        raise AssertionError(f"{exc}; {link}") from exc
     assert len(broadcaster._clients) == 2  # noqa: SLF001
     assert len(_live_audio_senders()) == 2
 
@@ -2732,6 +2741,8 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         channel = peer._pc.createDataChannel("rigctl", ordered=True)  # noqa: SLF001
         frames: list[str | bytes] = []
         channel.on("message", frames.append)
+        # The link at every wait that expired without a frame or a close.
+        stalled: list[str] = []
 
         def send_attach() -> None:
             channel.send(
@@ -2748,11 +2759,21 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         channel.on("open", send_attach)
 
         async def next_frame() -> str | bytes | None:
-            await await_until(
-                lambda: bool(frames) or channel.readyState == "closed",
-                timeout=5.0,
-                description="rigctl frame or channel close",
-            )
+            try:
+                await await_until(
+                    lambda: bool(frames) or channel.readyState == "closed",
+                    timeout=5.0,
+                    description="rigctl frame or channel close",
+                )
+            except AssertionError as exc:
+                # A close is a lawful outcome of this wait; only a wait that
+                # expired with neither names the link, for the reply assertion.
+                if (
+                    str(exc)
+                    != "timed out after 5.0s waiting for rigctl frame or channel close"
+                ):
+                    raise
+                stalled.append(await _webrtc_link_report(peer._pc, peer._web))
             return frames.pop(0) if frames else None
 
         ack = await next_frame()
@@ -2776,6 +2797,7 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         # GREEN when the carrier attaches and returns the simulator's frequency.
         assert reply == "14074000\n", (
             f"rigctl attach={ack!r}, reply={reply!r}: {reason}"
+            + ("; " + " | ".join(stalled) if stalled else "")
         )
     finally:
         await peer.close()
@@ -3613,9 +3635,16 @@ async def test_server_initiated_channel_close_reaches_client_as_that_channels_cl
             scope_channels.append(pair["scope"])
             text_channels.append(pair["scope-text"])
             pair["scope-text"].send(_attach_text("scope", key))
-            assert await await_until(
-                lambda: peer.take("scope"), timeout=10.0, description="scope ack"
-            ) == {"type": "attached", "v": 1, "channel": "scope"}
+            try:
+                ack = await await_until(
+                    lambda: peer.take("scope"), timeout=10.0, description="scope ack"
+                )
+            except AssertionError as exc:
+                if str(exc) != "timed out after 10.0s waiting for scope ack":
+                    raise
+                link = await _webrtc_link_report(peer._pc, peer._web)  # noqa: SLF001
+                raise AssertionError(f"{exc}; {link}") from exc
+            assert ack == {"type": "attached", "v": 1, "channel": "scope"}
         await _channel_closed(scope_channels[0])
         await _channel_closed(text_channels[0])
         for channel in scope_channels[1:] + text_channels[1:]:
