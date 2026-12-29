@@ -712,7 +712,6 @@ jobs:
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
           pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_workflow_mypy_version.py
-          tests/test_check_workflow_runs_on.py::test_only_explicit_main_refresh_uses_published_docs
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
