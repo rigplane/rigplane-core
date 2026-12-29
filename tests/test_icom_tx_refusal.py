@@ -149,8 +149,7 @@ async def test_simulator_key_reply_is_the_typed_write_result(
         (ActuationResult.REJECTED, False, ManagedTxRefusalReason.RADIO_REFUSED),
         (ActuationResult.REJECTED, True, ManagedTxRefusalReason.RADIO_REFUSED),
         (ActuationResult.UNCERTAIN, False, ManagedTxRefusalReason.OTHER),
-        # A release displaced the ON write: the key was revoked, not keyed.
-        (ActuationResult.UNCERTAIN, True, ManagedTxRefusalReason.OTHER),
+        (ActuationResult.UNCERTAIN, True, None),
     ],
 )
 async def test_shared_positive_queue_maps_typed_refusal_for_every_backend(

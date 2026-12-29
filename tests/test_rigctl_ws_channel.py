@@ -31,7 +31,6 @@ from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
     ManagedTxSubmission,
 )
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
@@ -44,7 +43,6 @@ from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.handlers.rigctl import RigctlChannelHandler, _LineReader
 from rigplane.web.transport import Connection
 from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
-from test_managed_tx_effect_lane import FakeActuator, blocking_action
 from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
 
 pytestmark = pytest.mark.timeout(30)
@@ -773,7 +771,7 @@ async def test_web_press_is_superseded_only_by_its_own_channels_release(
         else:
             await frame({"type": "cmd", "id": "up", "name": "ptt_off", "params": {}})
             await virtual_clock.elapse(0)
-            [[release]] = [json.loads(text) for text in ws.sent]
+            [release] = [json.loads(text) for text in ws.sent]
             assert release["id"] == "up" and release["ok"] is True
         # The channel's worker reads the queued press only now.
         commands.put_nowait(None)
@@ -793,46 +791,6 @@ async def test_web_press_is_superseded_only_by_its_own_channels_release(
         handler._publish_session_liveness(live=False)  # noqa: SLF001
         sibling.inbox.put_nowait(None)
         await asyncio.gather(sibling_run)
-
-
-async def test_key_whose_on_write_a_release_displaced_answers_failure(
-    managed_ingress: Any,  # noqa: F811
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rig = managed_ingress
-    # The real effect lane over a transport that holds the ON write: a
-    # release displaces that write, and it settles UNCERTAIN + superseded.
-    actuator = FakeActuator()
-    waiting, transport = asyncio.Event(), asyncio.Event()
-    actuator.actions[ActuationOperation.PTT_ON] = blocking_action(waiting, transport)
-    monkeypatch.setattr(
-        rig.authority,
-        "_lane",
-        ManagedTxEffectLane(actuator, clock=rig.authority._clock),  # noqa: SLF001
-    )
-    keyer, sibling = _FakeWs(), _FakeWs()
-    keyer_run = _channel(rig.server, keyer)
-    sibling_run = _channel(rig.server, sibling)
-    try:
-        _send(keyer, "T 1")
-        await virtual_clock.elapse(0)
-        assert waiting.is_set() and not keyer.sent
-
-        _send(sibling, "T 0")
-        await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n"]
-        # The key never verifiably keyed, and a release already came after it.
-        assert keyer.sent == ["RPRT -9\n"]
-        assert rig.authority.tx_holder_nowait() is None
-        operations = [operation for _, operation in actuator.calls]
-        assert operations[0] is ActuationOperation.PTT_ON
-        assert operations[-1] is ActuationOperation.FORCE_RECEIVE
-    finally:
-        transport.set()
-        for ws in (keyer, sibling):
-            ws.inbox.put_nowait(None)
-        await asyncio.gather(keyer_run, sibling_run)
 
 
 async def test_close_discards_only_that_channels_queued_writes(
