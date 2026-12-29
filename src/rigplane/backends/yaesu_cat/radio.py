@@ -1830,6 +1830,7 @@ class YaesuCatRadio:
         expect_rejection: bool = False,
         is_current: Callable[[], bool] | None = None,
         tier: ExchangeTier = ExchangeTier.ORDINARY,
+        timeout: float | None = None,
         **params: Any,
     ) -> dict[str, Any]:
         """Send a read command and return the parsed response fields.
@@ -1845,6 +1846,8 @@ class YaesuCatRadio:
         *is_current* and *tier* (MOR-2862) reach the transport untouched so
         a managed confirming read can ride its own write's admission tier
         and currency; ordinary callers leave both at their defaults.
+        *timeout*, when given, is the read's own timeout in the transport
+        (MOR-5649: a readback that shares a deadline with an earlier read).
         """
         self._require_connected()
         spec = self._get_spec(cmd_name)
@@ -1857,6 +1860,8 @@ class YaesuCatRadio:
             query_kwargs.update(is_current=is_current, tier=tier)
         if expect_rejection:
             query_kwargs["expect_rejection"] = True
+        if timeout is not None:
+            query_kwargs["timeout"] = timeout
         return await self._query_decoded(cmd_name, read_cmd, **query_kwargs)
 
     async def _query_decoded(
@@ -2682,8 +2687,42 @@ class YaesuCatRadio:
         # says receive confirms the unkey. TX, silence, a malformed
         # answer, or a raised read is UNCERTAIN, which keeps the release
         # owed (``managed_tx_state.py: _settle``).
+        #
+        # MOR-5649: before that readback, one more read proves the line is
+        # quiet. A SET is silent when the radio accepts it and answered
+        # ``?;`` when refused, and that answer can outlive ``write()``'s
+        # drain: the ``?;`` to the CW stop ``KY00;`` written behind
+        # ``TX0;`` reached the ``TX;`` readback and was taken as its own.
+        # Radios answer in order, so a reply to the ``ID;`` read proves every
+        # answer to the writes before it has been read; that read drops the
+        # ``?;`` lines instead of refusing on them. Its value is not parsed:
+        # its arrival is the whole evidence. A refused ``TX0;`` is still
+        # caught — ``TX;`` then says transmitting — and a profile without
+        # ``get_id`` reads back as before.
+        #
+        # Both reads share the one read timeout the ``TX;`` readback alone
+        # had, so the port is held no longer than before: the readback gets
+        # only what ``ID;`` left of it, and nothing is read once that is
+        # gone. A sync read that raises ends the actuation as UNCERTAIN
+        # right there: a radio that answers nothing costs one timeout.
         try:
-            transmitting = await self.read_ptt(is_current=is_current, tier=tier)
+            read_timeout = self._transport.timeout
+            deadline = asyncio.get_running_loop().time() + read_timeout
+            id_spec = self._config.commands.get("get_id")
+            if isinstance(id_spec, CatCommandSpec) and id_spec.read:
+                await self._transport.query(
+                    id_spec.read,
+                    timeout=read_timeout,
+                    is_current=is_current,
+                    tier=tier,
+                    discard_refusals=True,
+                )
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return ActuationResult.UNCERTAIN
+            transmitting = await self.read_ptt(
+                is_current=is_current, tier=tier, timeout=remaining
+            )
         except Exception:
             return ActuationResult.UNCERTAIN
         return (
@@ -2713,6 +2752,7 @@ class YaesuCatRadio:
         *,
         is_current: Callable[[], bool] | None = None,
         tier: ExchangeTier = ExchangeTier.ORDINARY,
+        timeout: float | None = None,
     ) -> str:
         """Read the raw ``TX;`` token -- no RX/TX interpretation, no mutation.
 
@@ -2729,11 +2769,15 @@ class YaesuCatRadio:
 
         *is_current* and *tier* pass through to :meth:`_query` (MOR-2862)
         for the managed confirming read; ordinary callers use the defaults.
+        *timeout* (MOR-5649) bounds the read in the transport: the release's
+        readback gets only what the sync read before it left of one timeout.
         """
         if is_current is None and tier is ExchangeTier.ORDINARY:
-            result = await self._query("get_ptt")
+            result = await self._query("get_ptt", timeout=timeout)
         else:
-            result = await self._query("get_ptt", is_current=is_current, tier=tier)
+            result = await self._query(
+                "get_ptt", is_current=is_current, tier=tier, timeout=timeout
+            )
         return str(result["state"])
 
     async def read_ptt(
@@ -2741,6 +2785,7 @@ class YaesuCatRadio:
         *,
         is_current: Callable[[], bool] | None = None,
         tier: ExchangeTier = ExchangeTier.ORDINARY,
+        timeout: float | None = None,
     ) -> bool:
         """Read the current PTT state without mutating legacy state.
 
@@ -2765,13 +2810,18 @@ class YaesuCatRadio:
         must degrade to today's behaviour, not to a radio that can never
         be read as receiving.
 
+        *timeout* (MOR-5649) bounds the read in the transport; the release's
+        confirming readback passes what the sync read before it left.
+
         Returns:
             ``True`` if transmitting, ``False`` if receiving.
         """
         if is_current is None and tier is ExchangeTier.ORDINARY:
-            state = await self.read_ptt_token()
+            state = await self.read_ptt_token(timeout=timeout)
         else:
-            state = await self.read_ptt_token(is_current=is_current, tier=tier)
+            state = await self.read_ptt_token(
+                is_current=is_current, tier=tier, timeout=timeout
+            )
         return self._interpret_ptt_token(state)
 
     def _interpret_ptt_token(self, state: str, *, require_known: bool = False) -> bool:

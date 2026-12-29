@@ -149,6 +149,13 @@ async def test_yaesu_install_shares_runner_and_poison_suppresses_queued_cw_chunk
     ).to_profile()
     radio._cw_text_lock = asyncio.Lock()
     radio._cw_text_generation = 0
+    # MOR-5649: the release sends one sync read (the profile's ``get_id``)
+    # through the transport before its PTT readback, bounded by the
+    # transport's read timeout; this wire answers it at once.
+    radio._config = rig
+    radio._transport = SimpleNamespace(
+        timeout=1.0, query=AsyncMock(return_value="ID0840")
+    )
 
     async def raw_set_ptt(_on: bool) -> None:
         raise AssertionError("raw PTT must be replaced")
@@ -178,10 +185,11 @@ async def test_yaesu_install_shares_runner_and_poison_suppresses_queued_cw_chunk
         *,
         is_current: Callable[[], bool] | None = None,
         tier: object = None,
+        timeout: float | None = None,
     ) -> bool:
         # MOR-2862: the confirming read answers like a radio that
         # accepted the unkey — receiving.
-        del is_current, tier
+        del is_current, tier, timeout
         return False
 
     radio.read_ptt = read_ptt_after_unkey  # type: ignore[method-assign]

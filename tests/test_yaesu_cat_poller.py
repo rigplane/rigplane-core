@@ -162,8 +162,15 @@ async def test_yaesu_reconnect_during_shutdown_drains_release_on_new_wire(
             writes.append((transport._writer, params["state"]))
         await wire._write(command, is_current=is_current, **params)
 
+    async def query(command, **_kwargs):
+        # The release reads ID; before its TX; readback (MOR-5649); this wire
+        # has no reply stream, so it is answered here.
+        assert command == "ID;"
+        return "ID0840"
+
     radio._write = write
     radio.read_ptt = wire.read_ptt
+    transport.query = query
     composition = ManagedTxComposition(radio, config_path=tmp_path / "native.json")
     install_managed_tx_composition(radio, composition)
     store = StateStore()

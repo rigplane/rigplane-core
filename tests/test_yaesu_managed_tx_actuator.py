@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -38,6 +39,7 @@ from rigplane.runtime.managed_tx_state import (
     reduce_managed_tx,
 )
 from rigplane.rig_loader import load_rig
+from rigplane.testing.timing import VirtualClock
 
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -50,6 +52,95 @@ _PROFILE_TEMPLATES = {
 
 def _token() -> EffectToken:
     return EffectToken(7, 3, "yaesu-actuator")
+
+
+def _answered(replies: dict[str, str | Exception]) -> Callable[..., object]:
+    """A transport ``query`` answering each command per *replies*.
+
+    The entry for a command is its reply, or the exception the read raises.
+    """
+
+    async def query(command: str, **_: object) -> str:
+        reply = replies[command]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    return query
+
+
+class _AnsweringWriter:
+    """A serial writer whose every write is answered at once, as a radio's.
+
+    Each request gets the bytes scripted for it in *answers* (none = silence),
+    fed to *reader* — the transport's own — so the reply reaches the read
+    behind the transport's pre-write flush, as a radio's would.
+    """
+
+    def __init__(
+        self, reader: asyncio.StreamReader, answers: dict[bytes, bytes]
+    ) -> None:
+        self._reader = reader
+        self.answers = answers
+        self.written: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        self.written.append(data)
+        reply = self.answers.get(data, b"")
+        if reply:
+            self._reader.feed_data(reply)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def _scripted_radio(
+    answers: dict[bytes, bytes],
+) -> tuple[YaesuCatRadio, _AnsweringWriter]:
+    """The FTX-1 profile radio over its real transport, scripted per *answers*."""
+    radio = YaesuCatRadio("/dev/null", profile="ftx1")
+    reader = asyncio.StreamReader()
+    writer = _AnsweringWriter(reader, answers)
+    radio._transport._reader = reader  # type: ignore[assignment]
+    radio._transport._writer = writer  # type: ignore[assignment]
+    radio._transport._connected = True
+    return radio, writer
+
+
+def _stamp_sends(
+    radio: YaesuCatRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    on_send: Callable[[str], None] | None = None,
+) -> dict[str, float]:
+    """Loop time of every frame the transport sends, by command.
+
+    *on_send* runs as each frame goes out, before its bytes do.
+    """
+    sent_at: dict[str, float] = {}
+    raw_write = radio._transport._raw_write
+
+    async def stamped(command: str, **kwargs: object) -> None:
+        sent_at[command] = asyncio.get_running_loop().time()
+        if on_send is not None:
+            on_send(command)
+        await raw_write(command, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(radio._transport, "_raw_write", stamped)
+    return sent_at
+
+
+def _force_receive(radio: YaesuCatRadio) -> asyncio.Task[ActuationResult]:
+    return asyncio.create_task(
+        radio.actuate(
+            _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
+        )
+    )
 
 
 def _profile_radio(*, omit: str | None = None) -> YaesuCatRadio:
@@ -247,7 +338,9 @@ async def test_force_receive_uses_urgent_profile_ptt_without_claiming_observatio
 ):
     radio = _profile_radio()
     radio.radio_state.ptt = True
-    radio._transport.query = AsyncMock(return_value="TX0")
+    radio._transport.query = AsyncMock(
+        side_effect=_answered({"ID;": "ID0840", "TX;": "TX0"})
+    )
 
     def current() -> bool:
         return True
@@ -264,9 +357,22 @@ async def test_force_receive_uses_urgent_profile_ptt_without_claiming_observatio
     )
     # MOR-2862: the confirming read rides the unkey's own tier and
     # currency, so it is never queued behind ordinary polls.
-    radio._transport.query.assert_awaited_once_with(
-        "TX;", is_current=current, tier=ExchangeTier.FORCE_RELEASE
-    )
+    # MOR-5649: one sync read goes first — its reply proves every earlier
+    # write answered — on that same tier and currency, dropping any ``?;``
+    # ahead of its reply; the readback behind it gets what the sync read
+    # left of the one read timeout.
+    sync, readback = radio._transport.query.await_args_list
+    assert sync.args == ("ID;",)
+    assert sync.kwargs == {
+        "timeout": radio._transport.timeout,
+        "is_current": current,
+        "tier": ExchangeTier.FORCE_RELEASE,
+        "discard_refusals": True,
+    }
+    assert readback.args == ("TX;",)
+    assert readback.kwargs["is_current"] is current
+    assert readback.kwargs["tier"] is ExchangeTier.FORCE_RELEASE
+    assert 0 < readback.kwargs["timeout"] <= radio._transport.timeout
     assert radio.radio_state.ptt is True
 
 
@@ -287,12 +393,16 @@ async def test_force_receive_settles_on_the_confirmed_ptt_readback(
     """MOR-2862: a Yaesu set is answered with silence, so the unkey counts
     as done only when the actuation's own read-back says receive."""
     radio = _profile_radio()
-    if reply is None:
-        radio._transport.query = AsyncMock(
-            side_effect=CatTimeoutError("CAT read timed out", command="TX;")
+    radio._transport.query = AsyncMock(
+        side_effect=_answered(
+            {
+                "ID;": "ID0840",
+                "TX;": CatTimeoutError("CAT read timed out", command="TX;")
+                if reply is None
+                else reply,
+            }
         )
-    else:
-        radio._transport.query = AsyncMock(return_value=reply)
+    )
 
     def current() -> bool:
         return True
@@ -306,6 +416,192 @@ async def test_force_receive_settles_on_the_confirmed_ptt_readback(
         format_command(_PROFILE_TEMPLATES["set_ptt"].write, state="0"),
         is_current=current,
         tier=ExchangeTier.FORCE_RELEASE,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raised",
+    [
+        CatTimeoutError(
+            "Read timeout (1.0s) waiting for ';' terminator", command="ID;"
+        ),
+        CatTransportError("Read failed: port gone"),
+    ],
+    ids=["timeout", "transport-error"],
+)
+async def test_force_receive_whose_sync_read_raises_is_uncertain_without_reading_ptt(
+    raised: Exception,
+) -> None:
+    """MOR-5649: a sync read that raises ends the actuation as UNCERTAIN
+    right there — the ``TX;`` readback is never sent, so a radio that
+    answers nothing costs one read timeout, not two."""
+    radio = _profile_radio()
+    radio._transport.query = AsyncMock(side_effect=_answered({"ID;": raised}))
+
+    result = await radio.actuate(
+        _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
+    )
+
+    assert result is ActuationResult.UNCERTAIN
+    radio._transport.query.assert_awaited_once()
+    assert radio._transport.query.await_args.args == ("ID;",)
+
+
+@pytest.mark.asyncio
+async def test_force_receive_without_an_id_read_in_the_profile_reads_back_as_before() -> (
+    None
+):
+    radio = _profile_radio(omit="get_id")
+    radio._transport.query = AsyncMock(return_value="TX0")
+
+    result = await radio.actuate(
+        _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
+    )
+
+    assert result is ActuationResult.ACCEPTED
+    radio._transport.query.assert_awaited_once()
+    assert radio._transport.query.await_args.args == ("TX;",)
+
+
+@pytest.mark.asyncio
+async def test_force_receive_syncs_the_line_with_an_id_read_before_the_readback() -> (
+    None
+):
+    """MOR-5649: a ``?;`` an earlier SET left on the line is not the readback's.
+
+    The sync read (``ID;``) drops it; its reply proves every answer to the
+    writes before it has been read, and the ``TX;`` behind it reads the
+    radio's real state.
+    """
+    radio, writer = _scripted_radio({b"ID;": b"?;ID0840;", b"TX;": b"TX0;"})
+
+    async with VirtualClock.on_running_loop() as clock:
+        settled = _force_receive(radio)
+        await clock.elapse_until(
+            settled.done, limit=2.0, description="the release to settle"
+        )
+
+    assert await settled is ActuationResult.ACCEPTED
+    assert writer.written == [b"TX0;", b"ID;", b"TX;"]
+    assert radio._transport.stats.errors == 0, "the dropped '?' was counted"
+    assert radio._transport.stats.stale_lines_skipped == 1
+
+
+@pytest.mark.asyncio
+async def test_force_receive_does_not_parse_the_id_reply() -> None:
+    # The reply's arrival is the whole evidence; its value is not read.
+    radio, writer = _scripted_radio({b"ID;": b"IDzz;", b"TX;": b"TX0;"})
+
+    async with VirtualClock.on_running_loop() as clock:
+        settled = _force_receive(radio)
+        await clock.elapse_until(
+            settled.done, limit=2.0, description="the release to settle"
+        )
+
+    assert await settled is ActuationResult.ACCEPTED
+    assert writer.written == [b"TX0;", b"ID;", b"TX;"]
+
+
+@pytest.mark.asyncio
+async def test_a_release_the_radio_never_answers_ends_after_one_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, writer = _scripted_radio({b"TX;": b"TX0;"})  # ID; is never answered
+    timeout = radio._transport.timeout
+
+    async with VirtualClock.on_running_loop() as clock:
+        sent_at = _stamp_sends(radio, monkeypatch)
+        settled = _force_receive(radio)
+        await clock.elapse_until(
+            settled.done, limit=2 * timeout, description="the release to settle"
+        )
+        held_s = clock.now - sent_at["ID;"]
+
+    assert await settled is ActuationResult.UNCERTAIN
+    assert writer.written == [b"TX0;", b"ID;"], (
+        "the TX; readback was sent behind a sync read nothing answered"
+    )
+    assert held_s == pytest.approx(timeout, abs=1e-6), (
+        f"the port was held {held_s:.3f}s of virtual time, not one {timeout}s read timeout"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stop_queued_behind_a_silent_release_goes_out_within_one_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The port is held no longer than the one ``TX;`` readback held it.
+
+    A radio that answers nothing: the release's sync read ends at its one
+    read timeout, and a CW stop queued behind it — the full release's own
+    order — goes out on the wire right then.
+    """
+    radio, writer = _scripted_radio({b"TX;": b"TX0;"})
+    timeout = radio._transport.timeout
+
+    async with VirtualClock.on_running_loop() as clock:
+        sent_at = _stamp_sends(radio, monkeypatch)
+        release = _force_receive(radio)
+        await clock.elapse_until(
+            lambda: "ID;" in sent_at,
+            limit=timeout,
+            description="the sync read to go out",
+        )
+        stop = asyncio.create_task(
+            radio.actuate(_token(), AbortOperation.STOP_CW, is_current=lambda: True)
+        )
+        await clock.elapse_until(
+            lambda: release.done() and stop.done(),
+            limit=2 * timeout,
+            description="the release and the queued stop to settle",
+        )
+        held_s = sent_at["KY00;"] - sent_at["ID;"]
+
+    assert await release is ActuationResult.UNCERTAIN
+    assert await stop is ActuationResult.ACCEPTED
+    assert writer.written == [b"TX0;", b"ID;", b"KY00;"]
+    assert held_s == pytest.approx(timeout, abs=1e-6), (
+        f"the stop waited {held_s:.3f}s of virtual time behind the release, "
+        f"not one {timeout}s read timeout"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_slow_id_answer_then_a_silent_readback_ends_within_one_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ID;`` and ``TX;`` share the one read timeout the ``TX;`` readback
+    had: a slow ``ID;`` answer leaves the silent readback only the rest."""
+    radio, writer = _scripted_radio({})  # nothing answered at once; TX; never
+    transport = radio._transport
+    reader = transport._reader
+    assert reader is not None
+    timeout = transport.timeout
+    late = timeout * 0.6
+
+    async with VirtualClock.on_running_loop() as clock:
+        loop = asyncio.get_running_loop()
+
+        def answer_id_late(command: str) -> None:
+            if command == "ID;":
+                loop.call_later(late, reader.feed_data, b"ID0840;")
+
+        sent_at = _stamp_sends(radio, monkeypatch, on_send=answer_id_late)
+        settled = _force_receive(radio)
+        await clock.elapse_until(
+            settled.done, limit=2 * timeout, description="the release to settle"
+        )
+        readback_s = clock.now - sent_at["ID;"]
+
+    assert await settled is ActuationResult.UNCERTAIN
+    assert writer.written == [b"TX0;", b"ID;", b"TX;"]
+    assert sent_at["TX;"] - sent_at["ID;"] == pytest.approx(late, abs=1e-6), (
+        "the readback did not wait for the sync read's reply"
+    )
+    assert readback_s == pytest.approx(timeout, abs=1e-6), (
+        f"ID; and TX; together took {readback_s:.3f}s of virtual time, not one "
+        f"{timeout}s read timeout"
     )
 
 

@@ -884,18 +884,19 @@ class _ScriptedWriter(FakeStreamWriter):
             self._reader.feed_data(reply)
 
 
-class TestLateSetRefusal:
-    """MOR-5649: a SET's late ``?;`` is not taken as the next read's refusal.
+class TestDiscardRefusals:
+    """MOR-5649: ``query(..., discard_refusals=True)`` reads past a ``?;``.
 
-    A SET is silent when the radio accepts it; the drain after a write waits
-    ``_DRAIN_TIMEOUT`` for a ``?;`` and then takes the SET as accepted. A
-    radio answering later leaves that ``?;`` for the next read, which took it
-    as its own refusal: a release readback went UNCERTAIN although the radio
-    had released. Radios answer in order, so a read takes at most one ``?;``
-    per SET written before it and reads on inside its own timeout; it is
-    refused as before once a ``?;`` comes with no such SET left, or when
-    nothing follows the one it took. Only the release readback
-    (``FORCE_RELEASE``) does this.
+    A SET is silent when the radio accepts it and answered ``?;`` when
+    refused, and that answer can outlive ``write()``'s drain: the next read
+    then met a ``?;`` that was not its own. Radios answer in order, so the
+    read meant to prove the line is quiet (the release's ``ID;`` sync read,
+    ``radio.py: actuate``) drops every ``?;`` ahead of its reply like a
+    stale line — no refusal recorded, none raised — and runs on one
+    deadline: every line is read with what is left of the timeout, so the
+    port is held no longer than by any other read. Expiry is an ordinary
+    ``CatTimeoutError``. Every other read refuses on the first ``?;`` as it
+    always did.
     """
 
     _TIMEOUT = 0.2
@@ -914,7 +915,7 @@ class TestLateSetRefusal:
     async def _read(
         transport: YaesuCatTransport,
         command: str,
-        tier: ExchangeTier = ExchangeTier.FORCE_RELEASE,
+        **kwargs: Any,
     ) -> tuple[object, float]:
         """One read on a virtual clock only a waiting read moves.
 
@@ -925,7 +926,7 @@ class TestLateSetRefusal:
         """
         async with VirtualClock.on_running_loop() as clock:
             started = clock.now
-            task = asyncio.create_task(transport.query(command, tier=tier))
+            task = asyncio.create_task(transport.query(command, **kwargs))
             await clock.elapse_until(
                 task.done, limit=2.0, description=f"the read {command!r} to end"
             )
@@ -933,101 +934,124 @@ class TestLateSetRefusal:
         failure = task.exception()
         return (failure if failure is not None else task.result()), elapsed
 
-    async def test_an_ordinary_read_is_refused_at_once_even_after_a_set(self) -> None:
-        # Only the release readback reads on: an ordinary read that waited would
-        # hold the exchange gate, and a release behind it would go out later.
-        transport = self._transport({b"TX;": b"?;TX0;"})
-        await transport.write("KY00;")
+    async def test_a_refusal_before_the_reply_is_dropped(self) -> None:
+        transport = self._transport({b"ID;": b"?;?;?;ID0840;"})
 
-        failure, elapsed = await self._read(transport, "TX;", ExchangeTier.ORDINARY)
+        reply, elapsed = await self._read(transport, "ID;", discard_refusals=True)
 
-        assert isinstance(failure, CatCommandRejected)
-        assert elapsed == 0.0
-
-    async def test_a_set_refused_after_the_drain_is_not_the_next_reads_refusal(
-        self,
-    ) -> None:
-        transport = self._transport({b"TX;": b"?;TX0;"})
-        await transport.write("KY00;")  # silence inside the drain: accepted
-        drain_timeouts = transport.stats.timeouts
-
-        reply, elapsed = await self._read(transport, "TX;")
-
-        assert (reply, elapsed) == ("TX0", 0.0)
-        assert transport.stats.errors == 0, "the SET's refusal was counted"
-        assert transport.stats.timeouts == drain_timeouts
+        assert (reply, elapsed) == ("ID0840", 0.0)
+        # Dropped like stale lines: the radio stays in good standing.
+        assert transport.stats.stale_lines_skipped == 3
+        assert transport.stats.errors == 0
+        assert transport.stats.consecutive_errors == 0
+        assert transport.refusing is False
         assert transport.last_reply_monotonic is not None
 
-    async def test_a_read_really_refused_after_a_set_raises_at_once_as_before(
-        self,
+    @pytest.mark.parametrize("given", [None, 0.1], ids=["instance-timeout", "own"])
+    async def test_only_a_refusal_then_silence_times_out_at_the_deadline(
+        self, given: float | None
     ) -> None:
-        transport = self._transport({b"TX;": b"?;?;"})  # the SET's, then the read's
-        await transport.write("KY00;")
-        drain_timeouts = transport.stats.timeouts
+        transport = self._transport({b"ID;": b"?;"})
+        expected = self._TIMEOUT if given is None else given
 
-        failure, elapsed = await self._read(transport, "TX;")
+        failure, elapsed = await self._read(
+            transport, "ID;", timeout=given, discard_refusals=True
+        )
 
-        assert isinstance(failure, CatCommandRejected)
-        assert failure.command == "TX;"
-        assert elapsed == 0.0, "the read's own refusal was read past"
-        assert transport.stats.errors == 1
-        assert transport.stats.consecutive_errors == 1
-        assert transport.stats.consecutive_link_errors == 0
-        assert transport.stats.timeouts == drain_timeouts
-        assert transport.stats.last_error == "rejected: TX;"
+        assert isinstance(failure, CatTimeoutError)
+        assert failure.command == "ID;"
+        assert elapsed == pytest.approx(expected, abs=1e-6), (
+            f"the read took {elapsed:.3f}s of virtual time, not its {expected}s timeout"
+        )
+        assert transport.stats.stale_lines_skipped == 1
+        assert transport.stats.timeouts == 1
+        assert transport.stats.errors == 0, "the dropped '?' was counted as a refusal"
 
-    async def test_a_read_refused_with_no_set_before_it_raises_at_once(self) -> None:
-        transport = self._transport({b"TX;": b"?;"})
+    async def test_lines_inside_the_read_do_not_extend_the_deadline(self) -> None:
+        transport = self._transport({b"ID;": b"?;"})  # the refusal, at once
+        reader = transport._reader
+        assert reader is not None
 
-        failure, elapsed = await self._read(transport, "TX;")
+        async with VirtualClock.on_running_loop() as clock:
+            loop = asyncio.get_running_loop()
+            # Later answers to earlier writes, arriving inside this read: the
+            # echo of a ``TX0;`` at 40 % of the timeout, an auto-info line
+            # at 80 % — each followed by silence.
+            loop.call_later(self._TIMEOUT * 0.4, reader.feed_data, b"TX0;")
+            loop.call_later(self._TIMEOUT * 0.8, reader.feed_data, b"FA014074000;")
+            started = clock.now
+            task = asyncio.create_task(transport.query("ID;", discard_refusals=True))
+            await clock.elapse_until(
+                task.done, limit=2.0, description="the read 'ID;' to end"
+            )
+            elapsed = clock.now - started
+
+        assert isinstance(task.exception(), CatTimeoutError)
+        assert elapsed == pytest.approx(self._TIMEOUT, abs=1e-6), (
+            f"the read took {elapsed:.3f}s of virtual time: a line restarted "
+            "its timeout"
+        )
+        assert transport.stats.stale_lines_skipped == 3
+        assert transport.stats.timeouts == 1
+
+    async def test_an_echo_of_the_request_is_not_taken_as_the_reply(self) -> None:
+        transport = self._transport({b"ID;": b"?;ID;ID0840;"})  # refusal, echo, reply
+
+        reply, elapsed = await self._read(transport, "ID;", discard_refusals=True)
+
+        assert (reply, elapsed) == ("ID0840", 0.0)
+        assert transport.stats.errors == 0
+
+    async def test_an_echo_with_nothing_behind_it_is_silence(self) -> None:
+        transport = self._transport({b"ID;": b"ID;"})
+
+        failure, elapsed = await self._read(transport, "ID;", discard_refusals=True)
+
+        assert isinstance(failure, CatTimeoutError)
+        assert elapsed == pytest.approx(self._TIMEOUT, abs=1e-6)
+        assert transport.stats.errors == 0
+
+    @pytest.mark.parametrize(
+        "tier", [ExchangeTier.ORDINARY, ExchangeTier.FORCE_RELEASE]
+    )
+    async def test_a_default_read_still_refuses_at_once(
+        self, tier: ExchangeTier
+    ) -> None:
+        transport = self._transport({b"TX;": b"?;TX0;"})
+
+        failure, elapsed = await self._read(transport, "TX;", tier=tier)
 
         assert isinstance(failure, CatCommandRejected)
         assert failure.command == "TX;"
         assert elapsed == 0.0
         assert transport.stats.errors == 1
         assert transport.stats.consecutive_errors == 1
-        assert transport.stats.timeouts == 0
-
-    async def test_a_set_whose_refusal_never_comes_is_settled_by_the_next_answer(
-        self,
-    ) -> None:
-        transport = self._transport({b"TX;": b"TX0;"})
-        await transport.write("KY00;")  # accepted; its ``?;`` never comes
-
-        reply, elapsed = await self._read(transport, "TX;")
-
-        assert (reply, elapsed) == ("TX0", 0.0)
-        # The next ``?;`` is the read's own: no SET is left to take it for.
-        writer = transport._writer
-        assert isinstance(writer, _ScriptedWriter)
-        writer.answers[b"TX;"] = b"?;"
-        failure, elapsed = await self._read(transport, "TX;")
-        assert isinstance(failure, CatCommandRejected)
-        assert elapsed == 0.0, "a refusal was read past for a settled SET"
-        assert transport.stats.errors == 1
-
-    async def test_nothing_behind_a_late_set_refusal_refuses_within_the_reads_timeout(
-        self,
-    ) -> None:
-        transport = self._transport({b"TX;": b"?;"})
-        await transport.write("KY00;")
-        drain_timeouts = transport.stats.timeouts
-
-        failure, elapsed = await self._read(transport, "TX;")
-
-        # As before the fix, not a timeout: the read itself may have been
-        # the refused one.
-        assert isinstance(failure, CatCommandRejected)
-        assert failure.command == "TX;"
-        assert self._TIMEOUT / 2 <= elapsed <= self._TIMEOUT + 1e-6, (
-            f"the read took {elapsed:.3f}s of virtual time, not the rest of "
-            f"its {self._TIMEOUT}s timeout"
-        )
-        assert transport.stats.errors == 1
-        assert transport.stats.consecutive_errors == 1
         assert transport.stats.consecutive_link_errors == 0
         assert transport.stats.last_error == "rejected: TX;"
-        assert transport.stats.timeouts == drain_timeouts + 1
+        assert transport.stats.timeouts == 0
+
+    async def test_a_default_read_right_after_a_write_still_refuses_at_once(
+        self,
+    ) -> None:
+        transport = self._transport({b"TX;": b"?;TX0;"})
+
+        async with VirtualClock.on_running_loop() as clock:
+            written = asyncio.create_task(transport.write("KY00;"))
+            await clock.elapse_until(
+                written.done, limit=1.0, description="the write's drain to end"
+            )
+            await written  # silence inside the drain: the SET was taken as accepted
+            started = clock.now
+            task = asyncio.create_task(transport.query("TX;"))
+            await clock.elapse_until(
+                task.done, limit=2.0, description="the read 'TX;' to end"
+            )
+            elapsed = clock.now - started
+
+        assert isinstance(task.exception(), CatCommandRejected)
+        assert elapsed == 0.0, "the default read read past the '?' for the SET"
+        assert transport.stats.errors == 1
+        assert transport.stats.last_error == "rejected: TX;"
 
 
 class FakeSerialPort:

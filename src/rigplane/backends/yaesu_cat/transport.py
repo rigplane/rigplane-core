@@ -21,15 +21,10 @@ Design principles (learned from production):
    lines and within ``_DRAIN_TIMEOUT`` of the read that would see it — one
    that arrives after the drain has already gone quiet, or as the line
    behind ``_DRAIN_MAX_LINES`` or more auto-info lines, drains unread and
-   is not detected. Such a ``?;`` is read by the next ``query()``
-   (MOR-5649): radios answer in order, so while a SET written before the
-   read has no answer yet, a ``?;`` may be that SET's and not the read's.
-   The release readback (``ExchangeTier.FORCE_RELEASE``) takes at most one
-   ``?;`` per such SET and reads on within what is left of its own
-   timeout; it raises ``CatCommandRejected`` as before once a ``?;`` comes
-   with no such SET left, or when nothing follows the one it took. Every
-   other read is refused at once, as before: waiting there would hold the
-   exchange gate, and a release queued behind it would go out later.
+   is not detected. Such a ``?;`` is read by the next ``query()``, which
+   refuses on it as on its own. Only a read meant to prove the line is
+   quiet (``query(..., discard_refusals=True)``, MOR-5649) drops such a
+   ``?;`` and reads on within one deadline.
 
 4. **Health tracking.**  Consecutive errors trigger automatic reconnect.
    Stats (queries, writes, errors, reconnects) available for diagnostics.
@@ -264,10 +259,6 @@ class YaesuCatTransport:
         self._silent_reopen_generation: int | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self._last_valid_frame_monotonic: float | None = None
-        # MOR-5649: SETs ``write()`` accepted with silence since the last read
-        # went out. Each may still answer ``?;`` late, so a read takes at most
-        # one ``?;`` per unsettled SET for an earlier SET's refusal.
-        self._unsettled_sets = 0
 
     def bind_provider_generation(self, capture: Callable[[], int]) -> None:
         self._capture_provider_generation = capture
@@ -421,7 +412,6 @@ class YaesuCatTransport:
     async def close(self) -> None:
         """Close serial connection gracefully."""
         self.last_valid_frame_monotonic = None
-        self._unsettled_sets = 0  # closed: every SET settled, a reopen starts afresh
         if not self._connected:
             return
 
@@ -697,8 +687,6 @@ class YaesuCatTransport:
                     self._record_refusal(self._timeout)
                 raise
             self._stats.record_success()
-            # Accepted with silence: a ``?;`` may still follow it (MOR-5649).
-            self._unsettled_sets += 1
             if drained and self._debug_logging:
                 logger.debug("CAT: drained %d line(s) after write %r", drained, command)
 
@@ -710,6 +698,7 @@ class YaesuCatTransport:
         expect_rejection: bool = False,
         is_current: Callable[[], bool] | None = None,
         tier: ExchangeTier = ExchangeTier.ORDINARY,
+        discard_refusals: bool = False,
     ) -> str:
         """Send a GET command and return the matching response.
 
@@ -722,6 +711,8 @@ class YaesuCatTransport:
         Args:
             command: CAT command string (e.g. ``"FA;"``).
             timeout: Read timeout per attempt (default: instance timeout).
+                With *discard_refusals* it is one deadline for the whole
+                read: every line is read with what is left of it.
             expect_rejection: Still raise CatCommandRejected for ``?;``,
                 but leave error counters and the failure streak unchanged.
                 Other failures keep their normal accounting.
@@ -731,16 +722,24 @@ class YaesuCatTransport:
             tier: Admission tier for the exchange gate. A managed
                 confirming read rides its own write's tier so it is never
                 queued behind ordinary polls.
+            discard_refusals: A read meant to prove that everything written
+                before it has been answered (MOR-5649). A SET is silent
+                when the radio accepts it and answered ``?;`` when refused,
+                and that answer can outlive :meth:`write`'s drain. Radios
+                answer in order, so a ``?;`` ahead of this read's reply may
+                be an earlier SET's: such a line is dropped like a stale one
+                — no refusal is recorded and none is raised — and the read
+                goes on to the reply inside the one deadline described
+                under *timeout*. Expiry is an ordinary
+                :class:`CatTimeoutError`. The default refuses on the first
+                ``?;``, as it always did.
 
         Returns:
             Response line (without trailing ``;``).
 
         Raises:
-            CatCommandRejected: If radio returns ``?;`` for *command*. For a
-                ``FORCE_RELEASE`` read, a ``?;`` that may still belong to a
-                SET written before it is not taken for the read's: one per
-                unsettled SET is read past, within the read's own timeout
-                (MOR-5649).
+            CatCommandRejected: If radio returns ``?;`` (never with
+                *discard_refusals*).
             CatTimeoutError: If no matching response within timeout.
             CatTransportError: On serial I/O failure.
         """
@@ -758,10 +757,6 @@ class YaesuCatTransport:
 
             await self._raw_write(command, is_current=is_current)
             self._stats.queries += 1
-            # MOR-5649: the SETs written since the last read went out, each
-            # of which may still answer ``?;`` late. This read settles them:
-            # no later read takes a ``?;`` for one of them.
-            unsettled_sets, self._unsettled_sets = self._unsettled_sets, 0
 
             # Expected reply prefixes (MOR-3677): a data reply starts with
             # the whole request body — "NA1;" is answered "NA11;", so the
@@ -780,34 +775,24 @@ class YaesuCatTransport:
             if timeout is None:
                 timeout = self._timeout
 
-            def refused() -> CatCommandRejected:
-                """This read's own ``?;``: accounted and raised as it always is."""
-                if response_is_current():
-                    if expect_rejection:
-                        # ``?;`` is this read's normal answer (an empty
-                        # memory), no evidence that the radio is off.
-                        self._link_health.record_reply(time.monotonic())
-                    else:
-                        self._record_refusal(timeout)
-                if not expect_rejection:
-                    self._stats.record_rejection(f"rejected: {command}")
-                return CatCommandRejected(
-                    f"Radio rejected command {command!r} (returned '?;')",
-                    command=command,
-                )
-
+            # MOR-5649: a discarding read has one deadline for all of its
+            # lines — each readline gets only what is left of *timeout* —
+            # so it holds the gate no longer than any other read does.
             loop = asyncio.get_running_loop()
-            read_started = loop.time()
-            # MOR-5649: set once a ``?;`` was taken for an earlier SET. A read
-            # that then ends in silence is refused, as it always was.
-            taken_for_set = False
-            # What is left of the read's timeout after such a ``?;``; None
-            # while the next attempt gets the whole timeout.
-            leftover: float | None = None
+            deadline = loop.time() + timeout if discard_refusals else None
+
             for _attempt in range(_QUERY_MAX_ATTEMPTS):
-                attempt_timeout = timeout if leftover is None else leftover
-                leftover = None
+                attempt_timeout = timeout
                 try:
+                    if deadline is not None:
+                        attempt_timeout = deadline - loop.time()
+                        if attempt_timeout <= 0:
+                            # The deadline passed between two lines: nothing
+                            # is left to read the next one with.
+                            self._stats.timeouts += 1
+                            raise CatTimeoutError(
+                                f"Read timeout ({timeout}s) waiting for ';' terminator"
+                            )
                     response = await self.readline(timeout=attempt_timeout)
                 except CatTimeoutError as exc:
                     if serial_poll_timeouts_count.get() and response_is_current():
@@ -818,33 +803,39 @@ class YaesuCatTransport:
                             answer_window=timeout,
                             watchdog_interval=0.0,
                         )
-                    if taken_for_set:
-                        # Nothing followed the ``?;`` taken for a SET: this
-                        # read itself was refused.
-                        raise refused() from exc
                     # Silence after *command* — name it, so a caller counting
                     # unanswered reads (MOR-2757) can name it back.
                     raise CatTimeoutError(str(exc), command=command) from exc
 
                 # ── ?; = command rejected, or an earlier SET's late one ──
+                if response == "?" and discard_refusals:
+                    # MOR-5649: this read only has to prove that every
+                    # answer to the writes before it has been read, and a
+                    # ``?;`` ahead of its reply is one of theirs (a SET
+                    # refused after ``write()``'s drain). Dropped like a
+                    # stale line: the radio stays in good standing, and the
+                    # reply behind it is what is read for.
+                    self._stats.stale_lines_skipped += 1
+                    logger.info(
+                        "CAT: '?' before the reply to %r dropped (an earlier "
+                        "SET's late refusal)",
+                        command,
+                    )
+                    continue
                 if response == "?":
-                    if unsettled_sets > 0 and tier is ExchangeTier.FORCE_RELEASE:
-                        # A SET is silent when accepted, and its ``?;`` can
-                        # outlive write()'s drain. Radios answer in order, so
-                        # this may be that SET's refusal with this read's
-                        # answer still behind it. Take it for one SET — never
-                        # more than one per SET — and read on inside the
-                        # timeout this read already has (MOR-5649).
-                        unsettled_sets -= 1
-                        taken_for_set = True
-                        leftover = max(0.0, timeout - (loop.time() - read_started))
-                        logger.info(
-                            "CAT: '?' taken for a SET written before %r; "
-                            "reading on for its answer",
-                            command,
-                        )
-                        continue
-                    raise refused()
+                    if response_is_current():
+                        if expect_rejection:
+                            # ``?;`` is this read's normal answer (an empty
+                            # memory), no evidence that the radio is off.
+                            self._link_health.record_reply(time.monotonic())
+                        else:
+                            self._record_refusal(timeout)
+                    if not expect_rejection:
+                        self._stats.record_rejection(f"rejected: {command}")
+                    raise CatCommandRejected(
+                        f"Radio rejected command {command!r} (returned '?;')",
+                        command=command,
+                    )
 
                 # ── Echo suppression ──
                 if self._echo_suppression and response == cmd_body:

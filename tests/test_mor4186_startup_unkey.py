@@ -23,6 +23,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -122,6 +123,16 @@ class _YaesuStartupFake:
         self.ptt_token = ptt_token
         self.set_ptt_writes: list[str] = []
         self.stop_cw_writes = 0
+        # MOR-5649: before its PTT readback the release sends one sync read
+        # (the profile's ``get_id``, ``ID;``) through the transport, and
+        # both reads are bounded by the transport's read timeout. The FTX-1
+        # profile declares the read; this fake's wire answers it at once.
+        self._config = rig
+        self._transport = SimpleNamespace(timeout=1.0, query=self._sync_read)
+
+    async def _sync_read(self, command: str, **_: object) -> str:
+        assert command == "ID;"
+        return "ID0840"
 
     async def _write(
         self,
@@ -145,8 +156,9 @@ class _YaesuStartupFake:
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
+        timeout: float | None = None,
     ) -> str:
-        del is_current, tier
+        del is_current, tier, timeout
         return self.ptt_token
 
 
@@ -158,8 +170,9 @@ class _YaesuSilentFake(_YaesuStartupFake):
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
+        timeout: float | None = None,
     ) -> str:
-        del is_current, tier
+        del is_current, tier, timeout
         raise CatTimeoutError("Read timeout waiting for ';' terminator")
 
 
@@ -184,6 +197,7 @@ class _YaesuUnconfirmableReadbackFake(_YaesuStartupFake):
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
+        timeout: float | None = None,
     ) -> str:
         if is_current is not None:
             raise CatTimeoutError("Read timeout waiting for ';' terminator")
@@ -247,15 +261,23 @@ class _YaesuFlakyLinkFake(_YaesuStartupFake):
             **params,
         )
 
+    async def _sync_read(self, command: str, **kwargs: object) -> str:
+        if not self.link_up:
+            raise CatTimeoutError("Read timeout waiting for ';' terminator")
+        return await super()._sync_read(command, **kwargs)
+
     async def read_ptt_token(
         self,
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
+        timeout: float | None = None,
     ) -> str:
         if not self.link_up:
             raise CatTimeoutError("Read timeout waiting for ';' terminator")
-        return await super().read_ptt_token(is_current=is_current, tier=tier)
+        return await super().read_ptt_token(
+            is_current=is_current, tier=tier, timeout=timeout
+        )
 
     async def read_transmit_state(self) -> TxStateReading:
         assert self.composition is not None
