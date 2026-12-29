@@ -1352,7 +1352,6 @@ class ControlReleases:
 
     owner: str
     ptt: asyncio.Task[ManagedTxSubmission] | None = None
-    ptt_on: bool = False
     stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
 
 
@@ -1473,7 +1472,6 @@ class CommandQueue:
         for live in self._live_sessions.values():
             if live is not None and live.owner == owner:
                 live.ptt = release
-                live.ptt_on = False
 
     def unregister_session(self, session_id: str) -> None:
         """Mark a control session gone; must run on every teardown path."""

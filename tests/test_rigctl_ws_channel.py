@@ -549,7 +549,6 @@ async def test_sibling_release_unkeys_the_holder_and_moves_the_web_marker(
     sibling_run = _channel(rig.server, sibling)
     releases = rig.queue.register_session("web-session", tx_owner=_OWNER)
     assert releases is not None and releases.ptt is None
-    releases.ptt_on = True  # a live web channel of this owner holds the key
     try:
         _send(holder, "T 1")
         await virtual_clock.elapse(0)
@@ -564,10 +563,9 @@ async def test_sibling_release_unkeys_the_holder_and_moves_the_web_marker(
         _send(sibling, "T 0")
         await virtual_clock.elapse(0)
         assert sibling.sent == ["RPRT -9\n", "RPRT 0\n"]
-        # The holder's owner now reads as receive, the shared web marker
-        # moved to this release, and nothing re-keys on its own.
+        # The owner is unkeyed, the shared web marker moved to this release,
+        # and nothing re-keys on its own.
         assert rig.authority.tx_holder_nowait() is None
-        assert not releases.ptt_on
         assert releases.ptt is not None and releases.ptt.done()
         assert releases.ptt.result().outcome is ManagedTxOutcome.ACCEPTED
         assert [effect.operation for effect in rig.lane.effects] == [
