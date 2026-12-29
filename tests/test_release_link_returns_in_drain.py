@@ -37,7 +37,6 @@ from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.diagnostics.contributors.radio import RadioContributor
 from rigplane.radio import IcomRadio
-from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -513,14 +512,12 @@ _IDENTITY_READ = (0x19, b"\x00")  # CI-V 19 00: the read the radio did not answe
 _FIRST_FRAMES: dict[str, list[tuple[Any, ...]]] = {
     "yaesu-cat": [("TX0;",)],
     "ic7300-serial": [_PTT_OFF],
-    "ic7300-serial-connect": [_PTT_OFF],
     "ic7610-lan": [_PTT_OFF],
 }
 #: The read that stays unanswered, which now follows the release.
 _MUTED_READ_LATER: dict[str, tuple[Any, ...]] = {
     "yaesu-cat": ("TX;",),
     "ic7300-serial": _IDENTITY_READ,
-    "ic7300-serial-connect": _IDENTITY_READ,
     "ic7610-lan": _IDENTITY_READ,
 }
 #: Rigs where that read is the one confirming the release: the radio is
@@ -573,37 +570,9 @@ class _FirstIdentityUnansweredIcom(MockIcomRadio):
         return super()._dispatch_civ_native(cmd, payload, from_addr)
 
 
-async def _icom_serial_full_reconnect_rig() -> _Rig:
-    """The same IC-7300, reconnecting through ``connect()``, the path the
-    reconnect loop takes once soft reconnects are exhausted."""
-    rig = await _RIGS["ic7300-serial"]()
-    make = rig.new_radio
-
-    def new_radio() -> Any:
-        radio = make()
-
-        async def full_reconnect() -> None:
-            # A reconnect round: drop the session, then connect() anew.
-            await radio._serial_session.disconnect()
-            radio._conn_state = RadioConnectionState.DISCONNECTED
-            try:
-                await radio.connect()
-            except Exception:
-                # Keep the watchdog retrying, as the reconnect loop does.
-                radio._conn_state = RadioConnectionState.RECONNECTING
-                raise
-
-        radio.soft_reconnect = full_reconnect
-        return radio
-
-    rig.new_radio = new_radio
-    return rig
-
-
 _UNANSWERED_RIGS: dict[str, Callable[[], Awaitable[_Rig]]] = {
     "yaesu-cat": lambda: _yaesu_rig(_FirstReadUnansweredCatRadio()),
     "ic7300-serial": _RIGS["ic7300-serial"],
-    "ic7300-serial-connect": _icom_serial_full_reconnect_rig,
     "ic7610-lan": lambda: _lan_icom_rig(
         _FirstIdentityUnansweredIcom(
             single_owner=True,

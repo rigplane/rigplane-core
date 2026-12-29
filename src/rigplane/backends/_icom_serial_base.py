@@ -749,8 +749,6 @@ class _IcomSerialRadioBase(CoreRadio):
         self._start_civ_rx_pump()
         self._start_civ_data_watchdog()
         self._start_civ_worker()
-        # The reconnect loop rebuilds a serial link through here.
-        await self._offer_open_command_path()
 
         # MOR-3071: hold the connect until the radio answers the identity
         # read. The RX pump and CI-V worker above must already run for the
