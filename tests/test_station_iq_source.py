@@ -42,6 +42,11 @@ from tests.test_station_webrtc_flag import _STATION
 from tests.web.test_sdr_scope_source import _AudioRadio, _make_fake, _run_cmd_web
 
 
+# Bound of a stuck run for a reply, not a claim about the program: a loop-host
+# run can stall for more than 5 s (MOR-6908).
+_STUCK_S = 25.0
+
+
 class _StationRadio(_AudioRadio):
     connected = control_connected = radio_ready = True
 
@@ -69,7 +74,7 @@ class _StationRadio(_AudioRadio):
 async def _receive_sdr_status(
     ws: aiohttp.ClientWebSocketResponse, state: str
 ) -> SdrStatusPublic:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(_STUCK_S):
         while True:
             message = await ws.receive_json()
             if message["type"] != "state_update":
@@ -279,7 +284,9 @@ async def test_cli_iq_selection_delivers_scope_and_status(
         assert isinstance(url, str), f"_cmd_web exited before startup: {await task}"
         assert url.startswith("http://127.0.0.1:")
         async with (
-            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client,
+            aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=_STUCK_S)
+            ) as client,
             client.ws_connect(f"{url}/api/v1/scope") as scope,
             client.ws_connect(f"{url}/api/v1/ws") as control,
         ):
@@ -287,7 +294,7 @@ async def test_cli_iq_selection_delivers_scope_and_status(
             span = spec.config.sample_rate_hz // 4
             request = Subscription("iq_fft", None, FollowView("vfo", span), 128, 20)
             await scope.send_str(encode_scope_subscription(request))
-            reply = await scope.receive_str(timeout=5)
+            reply = await scope.receive_str(timeout=_STUCK_S)
             if busy:
                 assert "fake IQ device is busy" in reply
             else:
@@ -296,7 +303,9 @@ async def test_cli_iq_selection_delivers_scope_and_status(
                 assert grant.view == View(frequency - span // 2, frequency + span // 2)
                 await _receive_sdr_status(control, "starting")
                 provider.pump(4)
-                frame = decode_scope_frame_v2(await scope.receive_bytes(timeout=5))
+                frame = decode_scope_frame_v2(
+                    await scope.receive_bytes(timeout=_STUCK_S)
+                )
                 assert frame.source_id == request.source_id
                 assert frame.coverage_start_hz < frequency < frame.coverage_end_hz
                 assert frame.pixels is not None and len(frame.pixels) == request.width
