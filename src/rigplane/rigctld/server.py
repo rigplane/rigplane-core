@@ -158,6 +158,42 @@ def _never_held() -> bool:
     return False
 
 
+class _PttReservation:
+    """One key's entry in its owner's registered channel list (MOR-6862).
+
+    Called as the key's own ``holds`` is: ``False`` asks whether the key is
+    held, ``True`` whether it is pending or held. A key that was revoked
+    while its reply is not written yet still answers ``True`` to the second
+    question, so the entry stays in the list until the key is answered: a
+    sibling channel's release in between unkeys nothing. Once the reply is
+    written the list is what it is on main.
+    """
+
+    __slots__ = ("_channel_closed", "_holds", "_reply")
+
+    def __init__(
+        self,
+        holds: _PttHold,
+        reply: asyncio.Future[None],
+        channel_closed: asyncio.Event | None,
+    ) -> None:
+        self._holds = holds
+        self._reply = reply
+        self._channel_closed = channel_closed
+
+    def __call__(self, include_pending: bool) -> bool:
+        return self._holds(include_pending) or (
+            include_pending
+            and not self._reply.done()
+            and (self._channel_closed is None or not self._channel_closed.is_set())
+        )
+
+    @property
+    def pending_or_held(self) -> bool:
+        """What origin/main kept the entry for: the key is pending or held."""
+        return self._holds(True)
+
+
 def _settle_retirement(
     predecessor: asyncio.Future[None], retirement: asyncio.Future[None]
 ) -> None:
@@ -249,7 +285,7 @@ class RigctldServer:
         self._channel_owners: dict[str, int] = {}
         # Holds are live authority checks. The list may still contain keys
         # that lapsed since the last rigctl command.
-        self._channel_ptt: dict[str, list[_PttHold]] = {}
+        self._channel_ptt: dict[str, list[_PttReservation]] = {}
         # MOR-2890: peer host → monotonic time of its last logged HTTP
         # refusal; throttles the per-connection WARNING below.
         self._http_refusal_logged_at: dict[str, float] = {}
@@ -1276,7 +1312,7 @@ class RigctldServer:
         ptt_tracker = ManagedPttTracker()
         abort_link_hold: asyncio.Future[None] = loop.create_future()
         authority = self._managed_tx_authority
-        channel_keys: list[_PttHold] = []
+        channel_keys: list[_PttReservation] = []
         graceful_quit = False
         # A TCP client always hands back its own owner. Managed channels
         # qualify handback against the specific key below.
@@ -1312,7 +1348,7 @@ class RigctldServer:
             immediate_response: RigctldResponse | None = None,
             ptt_submission: asyncio.Task[Any] | None = None,
             ptt_ready: asyncio.Future[None] | None = None,
-        ) -> None:
+        ) -> asyncio.Task[None]:
             nonlocal previous_execution, previous_retirement
             execution = loop.create_future()
             retirement = loop.create_future()
@@ -1355,6 +1391,7 @@ class RigctldServer:
             task.add_done_callback(response_task_done)
             previous_execution = execution
             previous_retirement = retirement
+            return task
 
         queue_scope = _rigctl_channel_closed.set(channel_closed)
         try:
@@ -1500,6 +1537,7 @@ class RigctldServer:
 
                 ptt_submission = None
                 ptt_ready = None
+                reserved: list[_PttHold] = []
                 if self._is_managed_ptt(cmd) and cmd.args:
                     try:
                         ptt_on = bool(int(cmd.args[0]))
@@ -1513,6 +1551,9 @@ class RigctldServer:
                         if owner is not None:
                             keys = self._channel_ptt.get(owner)
                             if keys is not None:
+                                # An entry stays until its key is answered
+                                # (_PttReservation); once it is, the list is
+                                # what origin/main's was.
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
                                 if keys is not channel_keys and (ptt_on or closing):
@@ -1531,23 +1572,33 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                            if not ptt_on and keys is not None:
-                                # An explicit release from a sibling channel
-                                # still goes through the shared admission
-                                # (MOR-6862): that revokes the owner's
-                                # pending keys. Nothing is unkeyed — only the
-                                # holder channel releases a held key. Read off
-                                # the registered list, not off what the
-                                # pruning left of it: a T 0 repeated after it
-                                # revoked a pending key is still a sibling's
-                                # release, never the owner's.
-                                if_held = (
-                                    partial(_holds_ptt, tuple(keys))
-                                    if keys is channel_keys
-                                    else _never_held
-                                )
+                                if not ptt_on:
+                                    if keys is not channel_keys:
+                                        # An explicit release from a sibling
+                                        # channel still goes through the shared
+                                        # admission (MOR-6862): that revokes the
+                                        # owner's pending keys. Nothing is
+                                        # unkeyed — only the holder channel
+                                        # releases a held key.
+                                        if_held = _never_held
+                                    else:
+                                        # The holder channel, exactly as on
+                                        # origin/main and on what it kept: a
+                                        # key of its own pending or held
+                                        # narrows the release to a held key,
+                                        # none leaves it unconditional. A key
+                                        # revoked but not yet answered is
+                                        # kept only for its reply: it holds
+                                        # nothing, so it narrows nothing.
+                                        kept = [
+                                            holds
+                                            for holds in keys
+                                            if holds.pending_or_held
+                                        ]
+                                        if kept:
+                                            if_held = partial(_holds_ptt, tuple(kept))
                             if ptt_on:
-                                track_hold = channel_keys.append
+                                track_hold = reserved.append
                         # Only a key-down captures the connection generation:
                         # an unkey never touches the queue, so it must keep
                         # working after the consumer unbinds (MOR-3821).
@@ -1567,8 +1618,6 @@ class RigctldServer:
                             _channel_closed=channel_closed,
                             _if_held=if_held,
                         )
-                        if owner is not None and ptt_on:
-                            self._channel_ptt[owner] = channel_keys
                         if not ptt_on:
                             # Move the one release marker every live web
                             # channel of this owner shares, so a press it
@@ -1579,11 +1628,19 @@ class RigctldServer:
                         if if_held is not None:
                             channel_unkeys.add(ptt_submission)
 
-                schedule_response(
+                reply = schedule_response(
                     cmd,
                     ptt_submission=ptt_submission,
                     ptt_ready=ptt_ready,
                 )
+                if reserved:
+                    # Nothing yielded since begin_key registered the key, so
+                    # the reservation is in the owner's list before any other
+                    # channel reads it.
+                    self._channel_ptt[session_id] = channel_keys
+                    channel_keys.append(
+                        _PttReservation(reserved[0], reply, channel_closed)
+                    )
 
         except asyncio.CancelledError:
             logger.info("client #%d cancelled (server shutdown)", client_id)
