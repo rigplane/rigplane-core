@@ -10,18 +10,12 @@ on:
       - 'scripts/build_versioned_docs.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
-    inputs:
-      refresh_35:
-        description: 'MOR-6923 only. Publish the shipped 3.5 guides with restored links from main.'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: >-
-    ${{ github.ref == 'refs/heads/main' && inputs.refresh_35 && 'pages-mor-6923' || format('docs-preview-{0}-{1}', github.event_name, github.ref) }}
+  group: pages
   cancel-in-progress: false
 
 env:
@@ -31,22 +25,9 @@ env:
 
 jobs:
   build:
-    # MOR-6923: one manual refresh of the published 3.5 site, never on push.
-    if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, Linux, light]
     steps:
       - uses: actions/checkout@v6
-        with:
-          ref: >-
-            ${{ github.ref == 'refs/heads/main' && inputs.refresh_35 && 'c087724d290c2084d59bab32b783f3638485ed4c' || github.sha }}
-
-      - name: Use only the reviewed redirect builder for MOR-6923
-        if: github.ref == 'refs/heads/main' && inputs.refresh_35
-        run: |
-          builder="$GITHUB_SHA"
-          git fetch --no-tags --depth=1 origin "$builder"
-          git restore --source="$builder" --worktree -- scripts/build_versioned_docs.py
-          echo "a0af800739c94afb8a04136f5506e19209b5a5559379fe761685b6df0248ae02  scripts/build_versioned_docs.py" | sha256sum -c -
 
       - name: Fetch the released API and archive route sources
         run: git fetch --no-tags --no-prune-tags --depth=1 origin tag "$DOCS_API_REF" tag v2.11.1
@@ -81,8 +62,9 @@ jobs:
           path: site/
 
   deploy:
-    # All other manual runs only build a preview of the triggering revision.
-    if: github.ref == 'refs/heads/main' && inputs.refresh_35
+    # A manual run from any other branch builds and uploads the site for
+    # inspection, and publishes nothing.
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: [self-hosted, Linux, light, home]
     permissions:
