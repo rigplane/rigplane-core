@@ -1368,6 +1368,11 @@ class CommandQueue:
         # never told about. Once any session registers the set is authoritative
         # even when empty — that is the every-session-gone case, not ignorance.
         self._live_sessions: dict[str, ControlReleases | None] | None = None
+        # MOR-6862: the one owner-wide release marker. The queue is the
+        # shared place both keying ingresses (web control and rigctl)
+        # already hold, so a release stamped here is seen by a press
+        # queued on either one; there is no per-ingress copy.
+        self._control_releases: dict[str, ControlReleases] = {}
         self._capture_connection_generation: Callable[[], object | None] | None = None
         self._controller: ControllerAuthority | None = None
 
@@ -1438,6 +1443,28 @@ class CommandQueue:
             raise RuntimeError("command queue connection generation is unavailable")
         return generation
 
+    def control_releases(self, owner: str) -> ControlReleases:
+        """Return the one release marker shared by *owner*'s channels.
+
+        Web control and rigctl both stamp and read this object, so a
+        release on either ingress revokes a press still queued on the
+        other. The marker outlives any single channel; it is dropped
+        when the owner's last live session goes (see
+        :meth:`unregister_session`).
+        """
+        releases = self._control_releases.get(owner)
+        if releases is None:
+            releases = next(
+                (
+                    live
+                    for live in (self._live_sessions or {}).values()
+                    if live is not None and live.owner == owner
+                ),
+                ControlReleases(owner),
+            )
+            self._control_releases[owner] = releases
+        return releases
+
     def register_session(
         self, session_id: str, *, tx_owner: str | None = None
     ) -> ControlReleases | None:
@@ -1446,14 +1473,7 @@ class CommandQueue:
             self._live_sessions = {}
         releases = None
         if tx_owner is not None:
-            releases = next(
-                (
-                    live
-                    for live in self._live_sessions.values()
-                    if live is not None and live.owner == tx_owner
-                ),
-                ControlReleases(tx_owner),
-            )
+            releases = self.control_releases(tx_owner)
         self._live_sessions[session_id] = releases
         return releases
 
@@ -1461,6 +1481,15 @@ class CommandQueue:
         """Mark a control session gone; must run on every teardown path."""
         if self._live_sessions is not None:
             self._live_sessions.pop(session_id, None)
+            live_owners = {
+                live.owner for live in self._live_sessions.values() if live is not None
+            }
+            # A rigctl channel registers under the owner itself, so a
+            # live key there also keeps the owner's marker.
+            live_owners |= set(self._live_sessions)
+            for owner in list(self._control_releases):
+                if owner not in live_owners:
+                    del self._control_releases[owner]
 
     def session_is_live(self, session_id: str) -> bool:
         """Whether ``session_id`` still has a connected control session."""

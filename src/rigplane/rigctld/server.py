@@ -1510,7 +1510,10 @@ class RigctldServer:
                             if keys is not None:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
-                                if keys is not channel_keys and (ptt_on or closing):
+                                if keys is not channel_keys and (
+                                    ptt_on
+                                    or (closing and _holds_ptt(keys))
+                                ):
                                     # Another channel's key reserves the owner
                                     # against a new key, and an unread unkey at
                                     # close must not end its transmission. A
@@ -1532,6 +1535,13 @@ class RigctldServer:
                                     continue
                                 if keys is channel_keys and not ptt_on:
                                     if_held = partial(_holds_ptt, tuple(keys))
+                                elif closing and not ptt_on:
+                                    # MOR-6862: the sibling's key is only
+                                    # pending, so this unread unkey still
+                                    # reaches the authority below and revokes
+                                    # it, but it owns no transmission: the
+                                    # held check admits it without unkeying.
+                                    if_held = partial(_holds_ptt, ())
                             if ptt_on:
                                 track_hold = channel_keys.append
                         # Only a key-down captures the connection generation:
@@ -1555,6 +1565,16 @@ class RigctldServer:
                         )
                         if owner is not None and ptt_on:
                             self._channel_ptt[owner] = channel_keys
+                        if owner is not None and not ptt_on:
+                            # MOR-6862: stamp the one owner-wide release
+                            # marker the web FIFO also reads, before any
+                            # yield, even if this release is later refused:
+                            # a web press queued behind a slow read checks
+                            # it when its worker finally runs and must not
+                            # key. A release is never delayed by this.
+                            self._command_queue.control_releases(owner).ptt = (
+                                ptt_submission
+                            )
                         if if_held is not None:
                             channel_unkeys.add(ptt_submission)
 

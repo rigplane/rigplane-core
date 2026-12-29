@@ -9,7 +9,9 @@ way ``tests/test_rigctld_server.py`` does: only the radio side is faked.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,8 +38,11 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxState,
     ManagedTxTransition,
 )
+from rigplane.runtime.managed_tx_submission import execute_managed_ptt
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.handlers.rigctl import RigctlChannelHandler, _LineReader
+from rigplane.web.protocol import decode_json
 from rigplane.web.transport import Connection
 from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
 from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
@@ -645,6 +650,129 @@ async def test_sibling_unkey_cancels_a_key_queued_behind_a_slow_write(
         for ws in (keyer, sibling):
             ws.inbox.put_nowait(None)
         await asyncio.gather(keyer_run, sibling_run)
+
+
+async def test_rigctl_unkey_revokes_a_web_press_queued_in_the_control_fifo(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-6862: a web-control channel receives ``ptt_on`` while its
+    command worker is blocked (here: the FIFO item is simply not run
+    yet). A rigctl sibling of the same owner then processes ``T 0``
+    while the radio is in RX. The rigctl release stamps the one
+    owner-wide marker, so when the web worker finally runs the older
+    press it is superseded and never keys."""
+    rig = managed_ingress
+
+    async def enqueue_positive(*, ready: Any, submission: Any, **_kwargs: Any) -> Any:
+        return await execute_managed_ptt(
+            authority=rig.authority,
+            queue=rig.queue,
+            owner=_OWNER,
+            on=True,
+            submission=submission,
+            ready=ready,
+            source="websocket",
+            provider_generation=None,
+        )
+
+    ws = MagicMock(outbound_progress=0)
+    ws.send_text = AsyncMock()
+    handler = ControlHandler(
+        ws,
+        rig.radio,
+        "test",
+        "IC-7300",
+        server=SimpleNamespace(
+            command_queue=rig.queue,
+            enqueue_managed_positive_tx=enqueue_positive,
+        ),
+        session_id="web-control-1",
+        tx_owner=_OWNER,
+        managed_tx_authority=rig.authority,
+    )
+    handler._publish_session_liveness(live=True)  # noqa: SLF001
+
+    commands: asyncio.Queue[Any] = asyncio.Queue()
+    await handler._handle_text(  # noqa: SLF001
+        json.dumps({"type": "cmd", "id": "press-1", "name": "ptt_on", "params": {}}),
+        commands=commands,
+        ingress_reply_failed=lambda: None,
+    )
+    assert commands.qsize() == 1
+
+    sibling = _FakeWs()
+    sibling_run = _channel(rig.server, sibling)
+    try:
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n"]
+
+        msg, ptt_release, _stop = commands.get_nowait()
+        await handler._handle_message(msg, ptt_release=ptt_release)  # noqa: SLF001
+        response = decode_json(ws.send_text.await_args.args[0])
+        assert response["ok"] is True
+        assert response["result"] == {"superseded": True}
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+    finally:
+        handler._publish_session_liveness(live=False)  # noqa: SLF001
+        sibling.inbox.put_nowait(None)
+        await asyncio.gather(sibling_run)
+
+
+async def test_unread_unkey_at_close_revokes_a_sibling_key_queued_behind_a_slow_write(
+    managed_ingress: Any,  # noqa: F811
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6862: rigctl B's ``T 0`` is in its reader when B reaches EOF,
+    before B's server loop consumed the line, while rigctl A's older
+    ``T 1`` is still queued behind a slow write and the radio is in RX.
+    The unread release still revokes A's pending key; it ends no
+    transmission, because B owns none."""
+    rig = managed_ingress
+    entered, release = blocked_tuner
+    keyer, staying, closing = _FakeWs(), _FakeWs(), _FakeWs()
+    keyer_run = _channel(rig.server, keyer)
+    staying_run = _channel(rig.server, staying)
+    closing_run = _channel(rig.server, closing)
+    start = rig.authority.start_ptt_submission
+    submissions: list[bool] = []
+
+    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
+        submissions.append(on)
+        return start(on, owner, **kwargs)
+
+    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
+    try:
+        _send(staying, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert rig.queue.pending_count == 1
+        assert rig.authority.tx_holder_nowait() is None
+
+        _send(closing, "T 0")
+        closing.inbox.put_nowait(None)
+        await virtual_clock.elapse(0)
+        assert closing_run.done()
+        await closing_run
+        assert submissions == [True, False]
+
+        release.set()
+        await virtual_clock.elapse(0)
+        assert staying.sent == ["RPRT 0\n"]
+        assert keyer.sent == ["RPRT -9\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+    finally:
+        release.set()
+        for ws in (keyer, staying, closing):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, staying_run, closing_run)
 
 
 async def test_close_discards_only_that_channels_queued_writes(
