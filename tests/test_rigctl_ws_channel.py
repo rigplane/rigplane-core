@@ -652,6 +652,102 @@ async def test_sibling_unkey_cancels_a_key_queued_behind_a_slow_write(
         await asyncio.gather(keyer_run, sibling_run)
 
 
+@pytest.mark.parametrize("ending", ["unkey", "close"])
+async def test_sibling_keys_after_revoking_a_queued_key_and_the_keyer_closes(
+    managed_ingress: Any,  # noqa: F811
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """MOR-6862: channel A's ``T 1`` waits behind a slow write; sibling
+    B of the same owner sends ``T 0`` (revoking A's queued key) then
+    ``T 1``; A closes before the queue is released. The only key that
+    follows is B's: B's success reply arrives with the radio keyed for
+    B, A's refusal is never followed by a key, and the transmission is
+    B's to end — by its own ``T 0`` or by closing B's channel."""
+    rig = managed_ingress
+    entered, release = blocked_tuner
+    keyer, sibling, blocker = _FakeWs(), _FakeWs(), _FakeWs()
+    keyer_run = _channel(rig.server, keyer)
+    sibling_run = _channel(rig.server, sibling)
+    blocker_run = _channel(rig.server, blocker)
+    start = rig.authority.start_ptt_submission
+    submissions: list[bool] = []
+
+    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
+        submissions.append(on)
+        return start(on, owner, **kwargs)
+
+    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
+    try:
+        _send(blocker, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set() and not blocker.sent
+
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert rig.queue.pending_count == 1
+        assert not keyer.sent and not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert submissions == [True, False]
+        assert sibling.sent == ["RPRT 0\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+
+        _send(sibling, "T 1")
+        await virtual_clock.elapse(0)
+        assert submissions == [True, False, True]
+        # No success reply for B's key while the radio is not keyed.
+        assert sibling.sent == ["RPRT 0\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+
+        keyer.inbox.put_nowait(None)
+        await virtual_clock.elapse(0)
+        assert keyer_run.done()
+        await keyer_run
+        assert sibling.sent == ["RPRT 0\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+
+        release.set()
+        await virtual_clock.elapse(0)
+        assert blocker.sent == ["RPRT 0\n"]
+        # A's refused key never keyed; the single key is B's, and B's
+        # success reply coincides with it.
+        assert keyer.sent == ["RPRT -9\n"]
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n"]
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON
+        ]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        if ending == "unkey":
+            _send(sibling, "T 0")
+            await virtual_clock.elapse(0)
+            assert submissions == [True, False, True, False]
+            assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
+        else:
+            sibling.inbox.put_nowait(None)
+            await virtual_clock.elapse(0)
+            assert sibling_run.done()
+            await sibling_run
+        assert rig.authority.tx_holder_nowait() is None
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+    finally:
+        release.set()
+        for ws in (keyer, sibling, blocker):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run, blocker_run)
+
+
 async def test_sibling_live_unkey_does_not_end_another_channels_held_ptt(
     managed_ingress: Any,  # noqa: F811
     virtual_clock: VirtualClock,
