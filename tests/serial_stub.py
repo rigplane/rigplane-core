@@ -313,9 +313,10 @@ class DeterministicSerialCivLink:
                     )
                 return None
             try:
-                chunk = await asyncio.wait_for(
-                    self._incoming_chunks.get(), timeout=remaining
-                )
+                # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+                # cancellation, and the pump then never stops (MOR-3575).
+                async with asyncio.timeout(remaining):
+                    chunk = await self._incoming_chunks.get()
             except asyncio.TimeoutError:
                 if self._codec.expire_partial():
                     raise SerialFrameTimeoutError(
