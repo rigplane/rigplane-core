@@ -673,6 +673,84 @@ async def test_sibling_release_revokes_the_pending_key_and_a_queued_web_press(
         await asyncio.gather(keyer_run, sibling_run)
 
 
+async def test_repeated_sibling_release_after_a_revoked_key_keeps_the_web_hold(
+    managed_ingress: Any,  # noqa: F811
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
+    virtual_clock: VirtualClock,
+) -> None:
+    rig = managed_ingress
+    entered, release = blocked_tuner
+    keyer, sibling = _FakeWs(), _FakeWs()
+    keyer_run = _channel(rig.server, keyer)
+    sibling_run = _channel(rig.server, sibling)
+    try:
+        # The owner's web control channel holds the key: one started outside
+        # every rigctl channel, which is what a web press leaves in the
+        # authority.
+        receipt = await rig.authority.submit_ptt(True, _OWNER)
+        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+        await receipt.wait_settlement()
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        _send(sibling, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        # The key waits behind the blocked head, and its reservation is what
+        # the owner's rigctl list is registered as.
+        assert rig.queue.pending_count == 1
+        assert not keyer.sent
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        # The first release revoked the pending key and kept the web hold.
+        assert keyer.sent == ["RPRT -9\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        # The revoked key is gone from the registered list and the queue
+        # never drained: the repeated release is still a sibling's, not the
+        # owner's release of the web hold.
+        assert not sibling.sent
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+        ]
+
+        release.set()
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        # The web lets go. The reservation the revoked key left behind does
+        # not refuse the owner's later press, and that key still releases.
+        receipt = await rig.authority.submit_ptt(False, _OWNER)
+        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+        await receipt.wait_settlement()
+        assert rig.authority.tx_holder_nowait() is None
+        _send(sibling, "T 1")
+        await virtual_clock.elapse(0)
+        assert sibling.sent[-1] == "RPRT 0\n"
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+            ActuationOperation.PTT_ON,
+        ]
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent[-1] == "RPRT 0\n"
+        assert rig.authority.tx_holder_nowait() is None
+    finally:
+        release.set()
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
+
+
 async def test_close_discards_only_that_channels_queued_writes(
     managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],

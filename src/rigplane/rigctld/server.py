@@ -1531,18 +1531,21 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                                if not ptt_on:
-                                    # An explicit release from a sibling
-                                    # channel still goes through the shared
-                                    # admission (MOR-6862): that revokes the
-                                    # owner's pending keys. Nothing is unkeyed
-                                    # — only the holder channel releases a
-                                    # held key.
-                                    if_held = (
-                                        partial(_holds_ptt, tuple(keys))
-                                        if keys is channel_keys
-                                        else _never_held
-                                    )
+                            if not ptt_on and keys is not None:
+                                # An explicit release from a sibling channel
+                                # still goes through the shared admission
+                                # (MOR-6862): that revokes the owner's
+                                # pending keys. Nothing is unkeyed — only the
+                                # holder channel releases a held key. Read off
+                                # the registered list, not off what the
+                                # pruning left of it: a T 0 repeated after it
+                                # revoked a pending key is still a sibling's
+                                # release, never the owner's.
+                                if_held = (
+                                    partial(_holds_ptt, tuple(keys))
+                                    if keys is channel_keys
+                                    else _never_held
+                                )
                             if ptt_on:
                                 track_hold = channel_keys.append
                         # Only a key-down captures the connection generation:
