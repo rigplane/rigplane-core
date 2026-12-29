@@ -484,14 +484,16 @@ def test_default_version_keeps_the_warning_hidden(tmp_path: Path) -> None:
     assert _version_default(page) == "3.0"
 
 
-def test_public_30_guides_redirect_without_republishing_the_archive(
+def test_public_30_pages_redirect_without_republishing_the_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     guides = {
+        "",
         "guide/audio-recipes",
         "guide/cli",
         "guide/commands",
         "guide/configuration",
+        "guide/connection",
         "guide/diagnostic-reports",
         "guide/ftx1-usb-setup",
         "guide/g7250-setup",
@@ -500,6 +502,8 @@ def test_public_30_guides_redirect_without_republishing_the_archive(
         "guide/ic7300-usb-setup",
         "guide/ic7610-usb-setup",
         "guide/ic9700-usb-setup",
+        "guide/installation",
+        "guide/profiles",
         "guide/quickstart",
         "guide/radio-probe",
         "guide/remote-operation",
@@ -509,6 +513,9 @@ def test_public_30_guides_redirect_without_republishing_the_archive(
         "guide/troubleshooting",
         "guide/web-ui",
         "guide/wsjtx-setup",
+        "opuslib-macos-fix",
+        "release-notes/2026-beta-known-limitations",
+        "whats-new",
     }
     out = tmp_path / "built"
     args = [
@@ -535,7 +542,9 @@ def test_public_30_guides_redirect_without_republishing_the_archive(
         work: Path,
         api: Path | None,
     ) -> None:
-        _fake_build(staging / version.id, ["", "guide/new", *guides])
+        _fake_build(
+            staging / version.id, ["guide/new", "internals/ci-platform-subset", *guides]
+        )
 
     def archive(repo: Path, ref: str, dest: Path, *paths: str) -> None:
         assert ref == "v2.11.1"
@@ -549,14 +558,24 @@ def test_public_30_guides_redirect_without_republishing_the_archive(
     assert page_dirs(out / "3.0") == guides
     for guide in guides:
         page = out / "3.0" / guide / "index.html"
-        assert _redirect_target(page) == f"/3.5/{guide}/"
-        assert f'rel="canonical" href="{SITE_URL}3.5/{guide}/"' in page.read_text()
+        suffix = f"{guide}/" if guide else ""
+        target = f"/3.5/{suffix}"
+        assert _redirect_target(page) == target
+        assert f'rel="canonical" href="{SITE_URL}3.5/{suffix}"' in page.read_text()
+        assert f'<a href="{target}">' in page.read_text()
+        assert (
+            f'location.replace("{target}" + location.search + location.hash)'
+            in page.read_text()
+        )
+    assert not (out / "3.0/internals").exists()
     assert _redirect_target(out / "2.11/index.html") == "/3.5/"
     for name in ("versions.json", "sitemap.xml"):
         assert "3.0" not in (out / name).read_text()
 
     # A missing guide should fail the build before replacing the last good output.
-    guides.remove("guide/g7250-setup")
-    with pytest.raises(ValueError, match="guide/g7250-setup"):
-        build_versioned_docs.main(args)
-    assert (out / "3.5/guide/g7250-setup/index.html").is_file()
+    for missing in ("guide/installation", "guide/g7250-setup", ""):
+        guides.remove(missing)
+        with pytest.raises(ValueError, match="missing 3.5 targets for 3.0"):
+            build_versioned_docs.main(args)
+        assert (out / "3.5" / missing / "index.html").is_file()
+        guides.add(missing)

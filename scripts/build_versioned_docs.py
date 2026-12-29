@@ -61,14 +61,16 @@ OVERLAY_NAME = ".mkdocs-versioned.yml"
 WORKING_TREE = "."
 VERSION_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 RETIRED_REFS = {"2.11": "v2.11.1"}
-# 3.0 also contained working documents. Restore only public guide links,
+# 3.0 also contained working documents. Restore only selected public links,
 # without exporting that archive or silently redirecting to the home page.
 RETIRED_GUIDES = {
     "3.0": {
+        "",
         "guide/audio-recipes",
         "guide/cli",
         "guide/commands",
         "guide/configuration",
+        "guide/connection",
         "guide/diagnostic-reports",
         "guide/ftx1-usb-setup",
         "guide/g7250-setup",
@@ -77,6 +79,8 @@ RETIRED_GUIDES = {
         "guide/ic7300-usb-setup",
         "guide/ic7610-usb-setup",
         "guide/ic9700-usb-setup",
+        "guide/installation",
+        "guide/profiles",
         "guide/quickstart",
         "guide/radio-probe",
         "guide/remote-operation",
@@ -86,6 +90,9 @@ RETIRED_GUIDES = {
         "guide/troubleshooting",
         "guide/web-ui",
         "guide/wsjtx-setup",
+        "opuslib-macos-fix",
+        "release-notes/2026-beta-known-limitations",
+        "whats-new",
     }
 }
 OVERRIDES = Path("docs/overrides")
