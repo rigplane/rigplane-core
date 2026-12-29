@@ -26,6 +26,10 @@ from rigplane.web.server import WebConfig, WebServer
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Bound of a stuck run for a response, not a claim about the server: a loop-host
+# run can stall for more than 5 s (MOR-5212).
+_STUCK_S = 25.0
+
 
 def _make_radio() -> MagicMock:
     radio = MagicMock(name="radio")
@@ -132,10 +136,10 @@ async def _http_get(
         writer.write(request.encode())
         await writer.drain()
         try:
-            return await asyncio.wait_for(_read_http_response(reader), timeout=5.0)
+            return await asyncio.wait_for(_read_http_response(reader), timeout=_STUCK_S)
         except asyncio.TimeoutError as exc:
-            # Diagnostics only: the 5.0 s bound stays; the failure says what
-            # was pending when the read ran out of time.
+            # Diagnostics only: the failure says what was pending when the
+            # read ran out of time.
             raise asyncio.TimeoutError(
                 _timed_out_read_diagnostics(reader, path)
             ) from exc
