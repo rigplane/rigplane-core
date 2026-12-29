@@ -88,6 +88,7 @@ from .transport import (
     CatTimeoutError,
     CatTransportError,
     YaesuCatTransport,
+    _DRAIN_TIMEOUT,
 )
 
 if TYPE_CHECKING:
@@ -2688,41 +2689,31 @@ class YaesuCatRadio:
         # answer, or a raised read is UNCERTAIN, which keeps the release
         # owed (``managed_tx_state.py: _settle``).
         #
-        # MOR-5649: before that readback, one more read proves the line is
-        # quiet. A SET is silent when the radio accepts it and answered
+        # MOR-5649: a SET is silent when the radio accepts it and answered
         # ``?;`` when refused, and that answer can outlive ``write()``'s
         # drain: the ``?;`` to the CW stop ``KY00;`` written behind
         # ``TX0;`` reached the ``TX;`` readback and was taken as its own.
-        # Radios answer in order, so a reply to the ``ID;`` read proves every
-        # answer to the writes before it has been read; that read drops the
-        # ``?;`` lines instead of refusing on them. Its value is not parsed:
-        # its arrival is the whole evidence. A refused ``TX0;`` is still
-        # caught — ``TX;`` then says transmitting — and a profile without
-        # ``get_id`` reads back as before.
-        #
-        # Both reads share the one read timeout the ``TX;`` readback alone
-        # had, so the port is held no longer than before: the readback gets
-        # only what ``ID;`` left of it, and nothing is read once that is
-        # gone. A sync read that raises ends the actuation as UNCERTAIN
-        # right there: a radio that answers nothing costs one timeout.
+        # So a refused readback is read once more. Radios answer in order,
+        # so whatever the second read accepts came after that ``?;``: a
+        # radio still transmitting says so, and one that refuses ``TX;``
+        # again stays UNCERTAIN. Only a ``?;`` is read again, on what is
+        # left of the one read timeout the readback had; silence is not.
         try:
-            read_timeout = self._transport.timeout
-            deadline = asyncio.get_running_loop().time() + read_timeout
-            id_spec = self._config.commands.get("get_id")
-            if isinstance(id_spec, CatCommandSpec) and id_spec.read:
-                await self._transport.query(
-                    id_spec.read,
-                    timeout=read_timeout,
-                    is_current=is_current,
-                    tier=tier,
-                    discard_refusals=True,
+            started = asyncio.get_running_loop().time()
+            try:
+                transmitting = await self.read_ptt(is_current=is_current, tier=tier)
+            except CatCommandRejected:
+                # If the ``?;`` was an earlier SET's, the refused read's own
+                # reply is still on its way. Wait the quiet time a write
+                # waits, outside the port, so the next read's flush drops it.
+                await asyncio.sleep(_DRAIN_TIMEOUT)
+                spent = asyncio.get_running_loop().time() - started
+                remaining = self._transport.timeout - spent
+                if remaining <= 0:
+                    return ActuationResult.UNCERTAIN
+                transmitting = await self.read_ptt(
+                    is_current=is_current, tier=tier, timeout=remaining
                 )
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                return ActuationResult.UNCERTAIN
-            transmitting = await self.read_ptt(
-                is_current=is_current, tier=tier, timeout=remaining
-            )
         except Exception:
             return ActuationResult.UNCERTAIN
         return (
@@ -2770,13 +2761,14 @@ class YaesuCatRadio:
         *is_current* and *tier* pass through to :meth:`_query` (MOR-2862)
         for the managed confirming read; ordinary callers use the defaults.
         *timeout* (MOR-5649) bounds the read in the transport: the release's
-        readback gets only what the sync read before it left of one timeout.
+        second readback gets only what the refused one left of one timeout.
         """
+        budget = {} if timeout is None else {"timeout": timeout}
         if is_current is None and tier is ExchangeTier.ORDINARY:
-            result = await self._query("get_ptt", timeout=timeout)
+            result = await self._query("get_ptt", **budget)
         else:
             result = await self._query(
-                "get_ptt", is_current=is_current, tier=tier, timeout=timeout
+                "get_ptt", is_current=is_current, tier=tier, **budget
             )
         return str(result["state"])
 
@@ -2811,16 +2803,17 @@ class YaesuCatRadio:
         be read as receiving.
 
         *timeout* (MOR-5649) bounds the read in the transport; the release's
-        confirming readback passes what the sync read before it left.
+        second readback passes what the refused one left.
 
         Returns:
             ``True`` if transmitting, ``False`` if receiving.
         """
+        budget = {} if timeout is None else {"timeout": timeout}
         if is_current is None and tier is ExchangeTier.ORDINARY:
-            state = await self.read_ptt_token(timeout=timeout)
+            state = await self.read_ptt_token(**budget)
         else:
             state = await self.read_ptt_token(
-                is_current=is_current, tier=tier, timeout=timeout
+                is_current=is_current, tier=tier, **budget
             )
         return self._interpret_ptt_token(state)
 

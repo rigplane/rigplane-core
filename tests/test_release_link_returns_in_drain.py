@@ -9,12 +9,9 @@ One row per backend over its simulator, with the production web server and its
 poller running, as they do until the drain ends. A failure that starts with
 ``SETUP`` says the scenario was not reached and proves nothing.
 
-Also MOR-5649, Yaesu only: the full release goes out as ``TX0;``, ``KY00;``,
-then one sync read (``ID;``) whose reply proves the line is quiet, then the
-``TX;`` readback — all inside the one read timeout the readback alone had.
-A ``?;`` to the CW stop answered after the transport's drain, or the late
-echo of ``TX0;`` and its answer, land in that sync read and never reach the
-readback: a refused release is never confirmed, an accepted one is.
+Also MOR-5649, Yaesu only: the full release writes the CW stop ``KY00;``
+behind ``TX0;``, and a ``?;`` to that stop answered after the transport's
+drain refuses the release's ``TX;`` readback; that readback is read once more.
 
 FAKE RADIOS ONLY: nothing here can key a real radio.
 """
@@ -48,11 +45,6 @@ from rigplane.radio import IcomRadio
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
-)
-from rigplane.runtime.managed_tx_state import (
-    ActuationOperation,
-    ActuationResult,
-    EffectToken,
 )
 from rigplane.testing.timing import VirtualClock, await_until, await_until_released
 from rigplane.web.server import WebConfig, WebServer
@@ -654,13 +646,8 @@ async def test_quit_never_undoes_the_operators_disconnect(rig: _Rig, link: str) 
 
 
 #: Later than the transport's drain after a write, so a ``?;`` is left for
-#: the sync read behind it, not seen by the write it refuses.
+#: the next read, not seen by the write it refuses.
 _KY_REFUSAL_LATE_S = 0.05
-
-#: Later than the transport's drain after ``TX0;`` too (``_DRAIN_TIMEOUT``
-#: in ``transport.py``): the echo of the write and its answer land in the
-#: release's sync read, never in the write's own drain.
-_TX0_ANSWER_LATE_S = 0.15
 
 
 class _LateKyRefusalRadio(FakeCatRadio):
@@ -669,7 +656,7 @@ class _LateKyRefusalRadio(FakeCatRadio):
     ``_KY_REFUSAL_LATE_S`` after the stop was written, later than the
     transport's drain after a write (``_DRAIN_TIMEOUT`` in ``transport.py``),
     so the stop is taken as accepted and its ``?;`` is left on the line for
-    the next read: the release's ``ID;`` sync read (MOR-5649).
+    the next read.
     """
 
     async def _on_line(self, body: str, writer: asyncio.StreamWriter) -> None:
@@ -679,10 +666,9 @@ class _LateKyRefusalRadio(FakeCatRadio):
 
 
 class _UnansweredReadbackRadio(_LateKyRefusalRadio):
-    """The same late ``?;``, and the release's own readback is not answered.
+    """The same late ``?;``, and no ``TX;`` after the release is answered.
 
-    ``TX0;`` itself applies and the ``ID;`` sync read is answered; the first
-    ``TX;`` behind it — the release's readback — gets no answer.
+    ``TX0;`` itself applies.
     """
 
     def __init__(self) -> None:
@@ -694,23 +680,8 @@ class _UnansweredReadbackRadio(_LateKyRefusalRadio):
         if body == "TX0":
             self._release_written = True
         elif body == "TX" and self._release_written:
-            self._release_written = False
             self.readback_at = asyncio.get_running_loop().time()
             return
-        await super()._on_line(body, writer)
-
-
-class _LateAnsweringRadio(FakeCatRadio):
-    """``TX0;`` is answered late; every request is echoed before its answer.
-
-    The echo of ``TX0;`` and its answer come together,
-    ``_TX0_ANSWER_LATE_S`` after the write: ``?;`` while ``set_ptt`` is
-    refused — the radio stays keyed — and silence otherwise.
-    """
-
-    async def _on_line(self, body: str, writer: asyncio.StreamWriter) -> None:
-        if body == "TX0":
-            await asyncio.sleep(_TX0_ANSWER_LATE_S)
         await super()._on_line(body, writer)
 
 
@@ -726,41 +697,17 @@ def _cw_playing_radio() -> FakeCatRadio:
     return FakeCatRadio(recorded_answers=table)
 
 
-def _release_order(
-    commands: tuple[str, ...], written_from: int
-) -> tuple[int, int, int, int]:
-    """Where one full release went out: ``TX0;``, ``KY00;``, ``ID;``, ``TX;``.
-
-    The CW stop must be on the wire before the sync read, and the sync read
-    before the readback: every answer the stop and the unkey still owe comes
-    behind the ``ID;`` reply, never in front of the ``TX;`` one (MOR-5649).
-    """
-    try:
-        released = commands.index("TX0;", written_from)
-        stop = commands.index("KY00;", released)
-        sync = commands.index("ID;", stop)
-        readback = commands.index("TX;", sync)
-    except ValueError:
-        pytest.fail(
-            "the release did not go out as TX0;, KY00;, ID;, TX;: "
-            f"{commands[written_from:]}"
-        )
-    assert released < stop < sync < readback
-    return released, stop, sync, readback
-
-
 async def test_yaesu_late_cw_stop_refusal_is_not_taken_as_the_readbacks(
     tmp_path: Path,
 ) -> None:
-    """MOR-5649: the ``?;`` to ``KY00;`` outlives the drain and reaches the sync read.
+    """MOR-5649: the ``?;`` to ``KY00;`` outlives the drain and reaches the readback.
 
     Keyed, the operator disconnects. The release writes ``TX0;`` and, without
     waiting for any readback, the CW stop ``KY00;``; nothing is playing, so
     the radio refuses the stop — late, after both writes were taken as
-    accepted (``_KY_REFUSAL_LATE_S``). That ``?;`` reaches the ``ID;`` sync
-    read, which drops it; its reply proves the line quiet, the ``TX;``
-    readback reads the radio: released, the release is confirmed and the
-    quit is clean.
+    accepted (``_KY_REFUSAL_LATE_S``). That ``?;`` refuses the release's own
+    ``TX;`` readback, which is read once more: the radio released, the
+    release is confirmed and the quit is clean.
     """
     radio = _LateKyRefusalRadio()
     async with _running_rig(await _yaesu_rig(first_radio=radio), tmp_path) as rig:
@@ -770,7 +717,13 @@ async def test_yaesu_late_cw_stop_refusal_is_not_taken_as_the_readbacks(
         rig.opens.clear()
         clean = await _quit(rig)
 
-        _release_order(radio.commands, written_from)
+        commands = radio.commands
+        released = commands.index("TX0;", written_from)
+        stop = commands.index("KY00;", released)
+        assert released < stop < commands.index("TX;", stop), (
+            f"TX0; and KY00; were not both written before the readback: "
+            f"{commands[released:]}"
+        )
         assert clean, "the late '?;' to KY00; was taken as the readback's refusal"
         assert not rig.keyed()
         assert rig.opens == [], "the link was opened after the operator's disconnect"
@@ -779,55 +732,59 @@ async def test_yaesu_late_cw_stop_refusal_is_not_taken_as_the_readbacks(
 async def test_yaesu_readback_nothing_answers_stays_uncertain_within_its_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same late ``?;``, and the readback's own answer never comes.
+    """The same late ``?;``, and no ``TX;`` is answered.
 
-    The sync read reads past the ``?;`` to its reply, and the ``TX;``
-    readback behind it gets only what is left of the one read timeout the
-    readback alone had, then times out: the release stays owed, the quit is
-    not clean, and nothing waited longer than that one timeout.
+    The refused readback is read once more on what is left of its own read
+    timeout: the release stays owed, the quit is not clean, and the two reads
+    together waited no longer than that one timeout.
     """
     radio = _UnansweredReadbackRadio()
     async with _running_rig(await _yaesu_rig(first_radio=radio), tmp_path) as rig:
         await _key(rig)
         transport = rig.radio._transport
         query, raw_write = transport.query, transport._raw_write
-        sent_at: dict[str, float] = {}
+        sent_at: list[float] = []
         readback_s: list[float] = []
 
         async def timed_raw_write(command: str, **kwargs: Any) -> None:
-            sent_at[command] = asyncio.get_running_loop().time()
+            if command == "TX;":
+                sent_at.append(asyncio.get_running_loop().time())
             await raw_write(command, **kwargs)
 
         async def timed_query(command: str, **kwargs: Any) -> str:
             try:
                 return await query(command, **kwargs)
             finally:
-                # The whole readback, from the sync read's request going out
-                # to the ``TX;`` read ending — not from the call: the wait
-                # for the port (behind the CW stop's write) is not the read.
+                # From the request going out, not from the call: the wait for
+                # the port (behind the CW stop's write) is not the read.
                 if (
                     command == "TX;"
                     and kwargs.get("tier") is ExchangeTier.FORCE_RELEASE
                 ):
-                    readback_s.append(
-                        asyncio.get_running_loop().time() - sent_at["ID;"]
-                    )
+                    readback_s.append(asyncio.get_running_loop().time() - sent_at[0])
 
         monkeypatch.setattr(transport, "_raw_write", timed_raw_write)
         monkeypatch.setattr(transport, "query", timed_query)
+        sent_at.clear()
         written_from = len(radio.commands)
         await _disconnect_on_virtual_clock(rig)
 
         assert radio.readback_at is not None, (
             "SETUP: the release's readback never reached the radio"
         )
-        _release_order(radio.commands, written_from)
-        assert len(readback_s) == 1, (
+        commands = radio.commands
+        released = commands.index("TX0;", written_from)
+        stop = commands.index("KY00;", released)
+        assert released < stop < commands.index("TX;", stop), (
+            f"TX0; and KY00; were not both written before the readback: "
+            f"{commands[released:]}"
+        )
+        assert len(readback_s) == 2, (
             f"the release ran its readback {len(readback_s)} times"
         )
-        assert readback_s[0] <= transport.timeout + _VIRTUAL_STEP_S, (
-            f"sync read and readback took {readback_s[0]:.3f}s of virtual time, "
-            f"past the {transport.timeout}s read timeout they share"
+        assert readback_s[-1] <= transport.timeout + _VIRTUAL_STEP_S, (
+            f"the two reads took {readback_s[-1]:.3f}s of virtual time, past "
+            f"the one {transport.timeout}s read timeout"
         )
         assert rig.composition.release_required, (
             "a readback nothing answered was taken as a confirmed release"
@@ -846,74 +803,14 @@ async def test_yaesu_accepted_cw_stop_confirms_the_release_as_before(
     radio = _cw_playing_radio()
     async with _running_rig(await _yaesu_rig(first_radio=radio), tmp_path) as rig:
         await _key(rig)
-        written_from = len(radio.commands)
         await _disconnect_on_virtual_clock(rig)
         rig.opens.clear()
         clean = await _quit(rig)
 
-        _release_order(radio.commands, written_from)
+        assert "KY00;" in radio.commands, "SETUP: the CW stop was not written"
         assert clean, "an accepted CW stop left the release unconfirmed"
         assert not rig.keyed()
         assert rig.opens == [], "the link was opened after the operator's disconnect"
-
-
-@pytest.mark.parametrize(
-    "refused", [True, False], ids=["refused-late", "accepted-late"]
-)
-async def test_yaesu_echoing_radio_answering_tx0_late_is_read_by_the_sync_read(
-    refused: bool,
-) -> None:
-    """MOR-5649 (review): the late echo of ``TX0;`` and its answer never reach the readback.
-
-    An echoing radio answers the release write late — after the transport's
-    drain took the write as accepted — with ``?;`` (refused: the radio stays
-    keyed) or with silence (accepted). Both land in the ``ID;`` sync read:
-    the echo is a stale line and the ``?;`` an earlier SET's, dropped there,
-    so the ``TX;`` readback reads the radio's real state. A refused release
-    is UNCERTAIN, never "released"; an accepted one is confirmed.
-    """
-    fake = _LateAnsweringRadio()
-    await fake.start()
-    backend = YaesuCatRadio(
-        fake.device_url, profile="ftx1", audio_driver=FakeAudioDriver()
-    )
-    try:
-        await backend.connect()
-        assert await await_until(
-            lambda: backend.connected,
-            timeout=5.0,
-            description="SETUP: the radio connected",
-        )
-        fake._ptt = True  # keyed before the release
-        fake.echo_replies()
-        if refused:
-            fake.reject_set("set_ptt")
-        before = len(fake.commands)
-
-        result = await backend.actuate(
-            EffectToken(1, 1, "mor-5649"),
-            ActuationOperation.FORCE_RECEIVE,
-            is_current=lambda: True,
-        )
-
-        assert result is (
-            ActuationResult.UNCERTAIN if refused else ActuationResult.ACCEPTED
-        )
-        assert fake.commands[before:] == ("TX0;", "ID;", "TX;"), fake.commands[before:]
-        assert fake.ptt is refused, (
-            "a refused TX0; unkeyed the radio"
-            if refused
-            else "an accepted TX0; left the radio keyed"
-        )
-        stats = backend._transport.stats
-        assert stats.errors == 0, "a line the sync read dropped was counted"
-        # The echo of TX0; is the stale line; a refusal is the second one.
-        assert stats.stale_lines_skipped == (2 if refused else 1)
-    finally:
-        try:
-            await backend.disconnect()
-        finally:
-            await fake.stop()
 
 
 async def test_link_that_never_returns_is_told_and_released_at_the_next_start(

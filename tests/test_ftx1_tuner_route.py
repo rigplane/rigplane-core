@@ -228,9 +228,6 @@ async def test_force_receive_has_no_tuner_acquisition_dependency() -> None:
         del args, kwargs
         # MOR-2862: the confirming PTT read rides its own admission tier,
         # so it answers at once instead of waiting behind the tuner query.
-        # MOR-5649: the ID; sync read before that readback rides it too.
-        if command == "ID;":
-            return "ID0840"
         if command == "TX;":
             return "TX0"
         entered.set()

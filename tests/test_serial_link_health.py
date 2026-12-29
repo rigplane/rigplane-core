@@ -952,8 +952,7 @@ async def test_usable_serial_stream_admits_release_and_recovery_after_failure(
             if operation == "force-receive":
                 assert writer.writes[before] == release
                 if personality == "yaesu":
-                    # MOR-5649: the ID; sync read precedes the TX; readback.
-                    assert writer.writes[before:] == [b"TX0;", b"ID;", b"TX;"]
+                    assert writer.writes[before:] == [b"TX0;", b"TX;"]
                 else:
                     assert writer.writes[before:] == [
                         release,

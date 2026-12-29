@@ -1,14 +1,12 @@
 import asyncio
 import json
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.command_spec import CatCommandSpec
 from rigplane.profiles import resolve_radio_profile
 from rigplane.core.civ import CivRequestTracker
 from rigplane.core.state_store import StateStore
@@ -129,19 +127,6 @@ async def test_shared_icom_fake_keys_and_releases_with_production_actuator(
 class _YaesuActuator(_DelayedWire):
     actuate = YaesuCatRadio.actuate
 
-    def __init__(self) -> None:
-        super().__init__()
-        # MOR-5649: before its PTT readback the release sends one sync read
-        # (``ID;``, declared by the FTX-1 profile) through the transport and
-        # bounds both reads by the transport's read timeout; this fake's
-        # transport answers that read at once.
-        self._transport = SimpleNamespace(timeout=1.0, query=self._sync_read)
-        self._config = SimpleNamespace(commands={"get_id": CatCommandSpec(read="ID;")})
-
-    async def _sync_read(self, command: str, **_: object) -> str:
-        assert command == "ID;"
-        return "ID0840"
-
     async def _write(
         self,
         command: str,
@@ -157,11 +142,10 @@ class _YaesuActuator(_DelayedWire):
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
-        timeout: float | None = None,
     ) -> bool:
         # MOR-2862: answer the in-actuation confirming read the way a
         # radio would — the PTT state this fake last wrote.
-        del is_current, tier, timeout
+        del is_current, tier
         return self.wire[-1] if self.wire else False
 
 
