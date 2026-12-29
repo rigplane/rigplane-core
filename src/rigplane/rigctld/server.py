@@ -1510,7 +1510,15 @@ class RigctldServer:
                             if keys is not None:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
-                                if keys is not channel_keys:
+                                if keys is not channel_keys and (ptt_on or closing):
+                                    # Another channel's key reserves the owner
+                                    # against a new key, and an unread unkey at
+                                    # close must not end its transmission. A
+                                    # live unkey from any channel of the owner
+                                    # is honoured below instead (MOR-6862): it
+                                    # reaches the authority, whose admission
+                                    # revokes the older queued key before it
+                                    # can key and unkeys a held one.
                                     schedule_response(
                                         cmd,
                                         immediate_response=RigctldResponse(
@@ -1522,7 +1530,7 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                                if not ptt_on:
+                                if keys is channel_keys and not ptt_on:
                                     if_held = partial(_holds_ptt, tuple(keys))
                             if ptt_on:
                                 track_hold = channel_keys.append

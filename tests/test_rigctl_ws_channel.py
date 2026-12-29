@@ -567,7 +567,9 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
         _send(sibling, "T 0\n" + r"\set_ptt 1")
         await virtual_clock.elapse(0)
-        assert submissions == [True]
+        # MOR-6862: the sibling's live unkey reaches the authority and
+        # revokes the pending key, so its own later key is admitted anew.
+        assert submissions == [True, False, True]
         assert not sibling.sent
         if close_pending:
             keyer.inbox.put_nowait(None)
@@ -576,15 +578,65 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
         release.set()
         await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT -9\n"]
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
         if close_pending:
-            assert not rig.lane.effects and not keyer.sent
+            assert [
+                effect.operation for effect in rig.lane.effects
+            ] == [ActuationOperation.PTT_ON]
+            assert not keyer.sent
             _send(sibling, "T 1")
             await virtual_clock.elapse(0)
             assert sibling.sent[-1] == "RPRT 0\n"
         else:
-            assert keyer.sent == ["RPRT 0\n"]
+            assert keyer.sent == ["RPRT -9\n"]
         assert rig.authority.tx_holder_nowait() == _OWNER
+    finally:
+        release.set()
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
+
+
+async def test_sibling_unkey_cancels_a_key_queued_behind_a_slow_write(
+    managed_ingress: Any,  # noqa: F811
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6862: an OFF from another channel of the same session, sent
+    while the older ON is still queued behind a slow write and the radio
+    is in RX, is honoured: the queued ON never keys."""
+    rig = managed_ingress
+    entered, release = blocked_tuner
+    keyer, sibling = _FakeWs(), _FakeWs()
+    keyer_run, sibling_run = _channel(rig.server, keyer), _channel(rig.server, sibling)
+    start = rig.authority.start_ptt_submission
+    submissions: list[bool] = []
+
+    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
+        submissions.append(on)
+        return start(on, owner, **kwargs)
+
+    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
+    try:
+        _send(sibling, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert rig.queue.pending_count == 1
+        assert rig.authority.tx_holder_nowait() is None
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert submissions == [True, False]
+
+        release.set()
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n"]
+        assert keyer.sent == ["RPRT -9\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
     finally:
         release.set()
         for ws in (keyer, sibling):
