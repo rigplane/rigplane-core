@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -432,9 +433,7 @@ async def test_a_stop_queued_behind_a_refused_readback_goes_out_before_the_next(
     ``TX0;`` is written first, and a stop that queues behind the refused
     readback takes the port before the second one.
     """
-    radio, writer = _scripted_radio(
-        {b"TX;": [[(0.01, b"?;")], [(0.0, b"TX0;")]]}
-    )
+    radio, writer = _scripted_radio({b"TX;": [[(0.01, b"?;")], [(0.0, b"TX0;")]]})
     stops: list[asyncio.Task[None]] = []
 
     def queue_a_stop(frame: bytes) -> None:
