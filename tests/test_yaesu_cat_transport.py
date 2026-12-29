@@ -21,7 +21,7 @@ from rigplane.backends.yaesu_cat.transport import (
     CatGarbledFrameError,
 )
 from rigplane.core.priority_exchange import ExchangeTier
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 class FakeStreamReader:
@@ -860,6 +860,174 @@ class TestYaesuCatTransportEdgeCases:
         assert mode == "MD02"
         assert power == "PC2005"
         assert writer.written == [b"FA;", b"MD0;", b"PC;"]
+
+
+class _ScriptedWriter(FakeStreamWriter):
+    """A writer whose ``write()`` is answered at once, as a radio on the line.
+
+    Each request gets the bytes scripted for it in ``answers`` (none or empty
+    = silence), fed to *reader* — the transport's own — so the reply reaches
+    the read behind the transport's pre-write flush, as a radio's would.
+    """
+
+    def __init__(
+        self, reader: asyncio.StreamReader, answers: dict[bytes, bytes]
+    ) -> None:
+        super().__init__()
+        self._reader = reader
+        self.answers = answers
+
+    def write(self, data: bytes) -> None:
+        super().write(data)
+        reply = self.answers.get(data, b"")
+        if reply:
+            self._reader.feed_data(reply)
+
+
+class TestLateSetRefusal:
+    """MOR-5649: a SET's late ``?;`` is not taken as the next read's refusal.
+
+    A SET is silent when the radio accepts it; the drain after a write waits
+    ``_DRAIN_TIMEOUT`` for a ``?;`` and then takes the SET as accepted. A
+    radio answering later leaves that ``?;`` for the next read, which took it
+    as its own refusal: a release readback went UNCERTAIN although the radio
+    had released. Radios answer in order, so a read takes at most one ``?;``
+    per SET written before it and reads on inside its own timeout; it is
+    refused as before once a ``?;`` comes with no such SET left, or when
+    nothing follows the one it took. Only the release readback
+    (``FORCE_RELEASE``) does this.
+    """
+
+    _TIMEOUT = 0.2
+
+    @classmethod
+    def _transport(cls, answers: dict[bytes, bytes]) -> YaesuCatTransport:
+        """A connected transport whose every request is answered per *answers*."""
+        reader = asyncio.StreamReader()
+        transport = YaesuCatTransport(device="/dev/test", timeout=cls._TIMEOUT)
+        transport._reader = reader  # type: ignore[assignment]
+        transport._writer = _ScriptedWriter(reader, answers)  # type: ignore[assignment]
+        transport._connected = True
+        return transport
+
+    @staticmethod
+    async def _read(
+        transport: YaesuCatTransport,
+        command: str,
+        tier: ExchangeTier = ExchangeTier.FORCE_RELEASE,
+    ) -> tuple[object, float]:
+        """One read on a virtual clock only a waiting read moves.
+
+        Returns the reply, or the exception the read ended with, and the
+        virtual seconds the read took: a read that ends at once takes none,
+        one that waits ends when its timer fires, and one that waits with no
+        timer fails the test instead of hanging.
+        """
+        async with VirtualClock.on_running_loop() as clock:
+            started = clock.now
+            task = asyncio.create_task(transport.query(command, tier=tier))
+            await clock.elapse_until(
+                task.done, limit=2.0, description=f"the read {command!r} to end"
+            )
+            elapsed = clock.now - started
+        failure = task.exception()
+        return (failure if failure is not None else task.result()), elapsed
+
+    async def test_an_ordinary_read_is_refused_at_once_even_after_a_set(self) -> None:
+        # Only the release readback reads on: an ordinary read that waited would
+        # hold the exchange gate, and a release behind it would go out later.
+        transport = self._transport({b"TX;": b"?;TX0;"})
+        await transport.write("KY00;")
+
+        failure, elapsed = await self._read(transport, "TX;", ExchangeTier.ORDINARY)
+
+        assert isinstance(failure, CatCommandRejected)
+        assert elapsed == 0.0
+
+    async def test_a_set_refused_after_the_drain_is_not_the_next_reads_refusal(
+        self,
+    ) -> None:
+        transport = self._transport({b"TX;": b"?;TX0;"})
+        await transport.write("KY00;")  # silence inside the drain: accepted
+        drain_timeouts = transport.stats.timeouts
+
+        reply, elapsed = await self._read(transport, "TX;")
+
+        assert (reply, elapsed) == ("TX0", 0.0)
+        assert transport.stats.errors == 0, "the SET's refusal was counted"
+        assert transport.stats.timeouts == drain_timeouts
+        assert transport.last_reply_monotonic is not None
+
+    async def test_a_read_really_refused_after_a_set_raises_at_once_as_before(
+        self,
+    ) -> None:
+        transport = self._transport({b"TX;": b"?;?;"})  # the SET's, then the read's
+        await transport.write("KY00;")
+        drain_timeouts = transport.stats.timeouts
+
+        failure, elapsed = await self._read(transport, "TX;")
+
+        assert isinstance(failure, CatCommandRejected)
+        assert failure.command == "TX;"
+        assert elapsed == 0.0, "the read's own refusal was read past"
+        assert transport.stats.errors == 1
+        assert transport.stats.consecutive_errors == 1
+        assert transport.stats.consecutive_link_errors == 0
+        assert transport.stats.timeouts == drain_timeouts
+        assert transport.stats.last_error == "rejected: TX;"
+
+    async def test_a_read_refused_with_no_set_before_it_raises_at_once(self) -> None:
+        transport = self._transport({b"TX;": b"?;"})
+
+        failure, elapsed = await self._read(transport, "TX;")
+
+        assert isinstance(failure, CatCommandRejected)
+        assert failure.command == "TX;"
+        assert elapsed == 0.0
+        assert transport.stats.errors == 1
+        assert transport.stats.consecutive_errors == 1
+        assert transport.stats.timeouts == 0
+
+    async def test_a_set_whose_refusal_never_comes_is_settled_by_the_next_answer(
+        self,
+    ) -> None:
+        transport = self._transport({b"TX;": b"TX0;"})
+        await transport.write("KY00;")  # accepted; its ``?;`` never comes
+
+        reply, elapsed = await self._read(transport, "TX;")
+
+        assert (reply, elapsed) == ("TX0", 0.0)
+        # The next ``?;`` is the read's own: no SET is left to take it for.
+        writer = transport._writer
+        assert isinstance(writer, _ScriptedWriter)
+        writer.answers[b"TX;"] = b"?;"
+        failure, elapsed = await self._read(transport, "TX;")
+        assert isinstance(failure, CatCommandRejected)
+        assert elapsed == 0.0, "a refusal was read past for a settled SET"
+        assert transport.stats.errors == 1
+
+    async def test_nothing_behind_a_late_set_refusal_refuses_within_the_reads_timeout(
+        self,
+    ) -> None:
+        transport = self._transport({b"TX;": b"?;"})
+        await transport.write("KY00;")
+        drain_timeouts = transport.stats.timeouts
+
+        failure, elapsed = await self._read(transport, "TX;")
+
+        # As before the fix, not a timeout: the read itself may have been
+        # the refused one.
+        assert isinstance(failure, CatCommandRejected)
+        assert failure.command == "TX;"
+        assert self._TIMEOUT / 2 <= elapsed <= self._TIMEOUT + 1e-6, (
+            f"the read took {elapsed:.3f}s of virtual time, not the rest of "
+            f"its {self._TIMEOUT}s timeout"
+        )
+        assert transport.stats.errors == 1
+        assert transport.stats.consecutive_errors == 1
+        assert transport.stats.consecutive_link_errors == 0
+        assert transport.stats.last_error == "rejected: TX;"
+        assert transport.stats.timeouts == drain_timeouts + 1
 
 
 class FakeSerialPort:
