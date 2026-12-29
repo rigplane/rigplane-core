@@ -573,8 +573,10 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
         _send(sibling, "T 0\n" + r"\set_ptt 1")
         await virtual_clock.elapse(0)
         # MOR-6862: the sibling's live unkey reaches the authority and
-        # revokes the pending key, so its own later key is admitted anew.
-        assert submissions == [True, False, True]
+        # revokes the pending key, but it does not free the keying
+        # channel's reservation, so the sibling's later key is refused
+        # exactly as on main and never reaches the authority.
+        assert submissions == [True, False]
         assert not sibling.sent
         if close_pending:
             keyer.inbox.put_nowait(None)
@@ -583,21 +585,21 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
         release.set()
         await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
-        if close_pending:
-            assert [effect.operation for effect in rig.lane.effects] == [
-                ActuationOperation.PTT_ON
-            ]
-            # The sibling's later release already revoked and refused
-            # this older queued key before the keyer closed, so its
-            # refusal was delivered while it was still open.
-            assert keyer.sent == ["RPRT -9\n"]
-            _send(sibling, "T 1")
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT -9\n"]
+        # The revoked key was refused while the keyer was still open,
+        # and nothing ever keyed.
+        assert keyer.sent == ["RPRT -9\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
+        if not close_pending:
+            # The keying channel can always release, and its release is
+            # answered OK, never refused.
+            _send(keyer, "T 0")
             await virtual_clock.elapse(0)
-            assert sibling.sent[-1] == "RPRT 0\n"
-        else:
-            assert keyer.sent == ["RPRT -9\n"]
-        assert rig.authority.tx_holder_nowait() == _OWNER
+            assert submissions == [True, False, False]
+            assert keyer.sent == ["RPRT -9\n", "RPRT 0\n"]
+            assert not rig.lane.effects
+            assert rig.authority.tx_holder_nowait() is None
     finally:
         release.set()
         for ws in (keyer, sibling):
@@ -652,20 +654,18 @@ async def test_sibling_unkey_cancels_a_key_queued_behind_a_slow_write(
         await asyncio.gather(keyer_run, sibling_run)
 
 
-@pytest.mark.parametrize("ending", ["unkey", "close"])
-async def test_sibling_keys_after_revoking_a_queued_key_and_the_keyer_closes(
+async def test_sibling_key_is_refused_after_revoking_a_queued_key_and_the_keyer_closes(
     managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
-    ending: str,
 ) -> None:
     """MOR-6862: channel A's ``T 1`` waits behind a slow write; sibling
     B of the same owner sends ``T 0`` (revoking A's queued key) then
-    ``T 1``; A closes before the queue is released. The only key that
-    follows is B's: B's success reply arrives with the radio keyed for
-    B, A's refusal is never followed by a key, and the transmission is
-    B's to end — by its own ``T 0`` or by closing B's channel."""
+    ``T 1``; A closes before the queue is released. B's ``T 0`` still
+    revokes A's key, but B's ``T 1`` is refused while A's reservation
+    stands, exactly as on main: it never reaches the authority, and
+    nothing ever keys, even after A closes and the queue drains."""
     rig = managed_ingress
     entered, release = blocked_tuner
     keyer, sibling, blocker = _FakeWs(), _FakeWs(), _FakeWs()
@@ -700,9 +700,10 @@ async def test_sibling_keys_after_revoking_a_queued_key_and_the_keyer_closes(
 
         _send(sibling, "T 1")
         await virtual_clock.elapse(0)
-        assert submissions == [True, False, True]
-        # No success reply for B's key while the radio is not keyed.
-        assert sibling.sent == ["RPRT 0\n"]
+        # Refused at once, as on main: no authority submission, and no
+        # success reply that could carry no hold.
+        assert submissions == [True, False]
+        assert sibling.sent == ["RPRT 0\n", "RPRT -9\n"]
         assert not rig.lane.effects
         assert rig.authority.tx_holder_nowait() is None
 
@@ -710,37 +711,26 @@ async def test_sibling_keys_after_revoking_a_queued_key_and_the_keyer_closes(
         await virtual_clock.elapse(0)
         assert keyer_run.done()
         await keyer_run
-        assert sibling.sent == ["RPRT 0\n"]
+        assert keyer.sent == ["RPRT -9\n"]
+        assert sibling.sent == ["RPRT 0\n", "RPRT -9\n"]
         assert not rig.lane.effects
         assert rig.authority.tx_holder_nowait() is None
 
         release.set()
         await virtual_clock.elapse(0)
         assert blocker.sent == ["RPRT 0\n"]
-        # A's refused key never keyed; the single key is B's, and B's
-        # success reply coincides with it.
         assert keyer.sent == ["RPRT -9\n"]
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n"]
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON
-        ]
-        assert rig.authority.tx_holder_nowait() == _OWNER
-
-        if ending == "unkey":
-            _send(sibling, "T 0")
-            await virtual_clock.elapse(0)
-            assert submissions == [True, False, True, False]
-            assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
-        else:
-            sibling.inbox.put_nowait(None)
-            await virtual_clock.elapse(0)
-            assert sibling_run.done()
-            await sibling_run
+        assert sibling.sent == ["RPRT 0\n", "RPRT -9\n"]
+        assert not rig.lane.effects
         assert rig.authority.tx_holder_nowait() is None
-        assert [effect.operation for effect in rig.lane.effects] == [
-            ActuationOperation.PTT_ON,
-            ActuationOperation.FORCE_RECEIVE,
-        ]
+
+        # A release is never refused, even with no reservation left.
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert submissions == [True, False, False]
+        assert sibling.sent == ["RPRT 0\n", "RPRT -9\n", "RPRT 0\n"]
+        assert not rig.lane.effects
+        assert rig.authority.tx_holder_nowait() is None
     finally:
         release.set()
         for ws in (keyer, sibling, blocker):

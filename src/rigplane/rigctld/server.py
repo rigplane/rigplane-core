@@ -153,6 +153,23 @@ def _holds_ptt(keys: Sequence[_PttHold]) -> bool:
     return any(holds(False) for holds in keys)
 
 
+def _sibling_revoked_key(include_pending: bool) -> bool:
+    """Reservation left in a channel's key list by a sibling's unkey.
+
+    It counts as pending so the channel's reservation survives pruning,
+    and never as held, so it ends no transmission by itself. Only the
+    keying channel's own release or close removes it (MOR-6862).
+    """
+    return include_pending
+
+
+def _forget_sibling_revoked_key(
+    keys: list[_PttHold], _submission: asyncio.Future[Any]
+) -> None:
+    if _sibling_revoked_key in keys:
+        keys.remove(_sibling_revoked_key)
+
+
 def _settle_retirement(
     predecessor: asyncio.Future[None], retirement: asyncio.Future[None]
 ) -> None:
@@ -1505,6 +1522,7 @@ class RigctldServer:
                         assert authority is not None
                         track_hold = None
                         if_held = None
+                        own_unkey = False
                         if owner is not None:
                             keys = self._channel_ptt.get(owner)
                             if keys is not None:
@@ -1534,13 +1552,20 @@ class RigctldServer:
                                     continue
                                 if keys is channel_keys and not ptt_on:
                                     if_held = partial(_holds_ptt, tuple(keys))
-                                elif closing and not ptt_on:
+                                    own_unkey = True
+                                elif not ptt_on:
                                     # MOR-6862: the sibling's key is only
-                                    # pending, so this unread unkey still
-                                    # reaches the authority below and revokes
-                                    # it, but it owns no transmission: the
-                                    # held check admits it without unkeying.
-                                    if_held = partial(_holds_ptt, ())
+                                    # pending, so this unkey still reaches
+                                    # the authority below and revokes it,
+                                    # but it must not free the keying
+                                    # channel's reservation: leave a marker
+                                    # that only that channel's own release
+                                    # or close removes, so a sibling's later
+                                    # key is refused exactly as on main.
+                                    if closing:
+                                        if_held = partial(_holds_ptt, ())
+                                    if _sibling_revoked_key not in keys:
+                                        keys.append(_sibling_revoked_key)
                             if ptt_on:
                                 track_hold = channel_keys.append
                         # Only a key-down captures the connection generation:
@@ -1574,6 +1599,13 @@ class RigctldServer:
                             self._command_queue.control_releases(
                                 owner
                             ).ptt = ptt_submission
+                        if own_unkey:
+                            # The keying channel's own release, once it
+                            # settles, is what frees a reservation a
+                            # sibling's unkey left behind above.
+                            ptt_submission.add_done_callback(
+                                partial(_forget_sibling_revoked_key, channel_keys)
+                            )
                         if if_held is not None:
                             channel_unkeys.add(ptt_submission)
 
