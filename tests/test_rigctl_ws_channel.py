@@ -536,8 +536,98 @@ async def test_unmanaged_channel_also_dispatches_an_unread_unkey_at_close(
     ]
 
 
+async def test_sibling_release_unkeys_the_holder_and_moves_the_web_marker(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+) -> None:
+    rig = managed_ingress
+    holder, sibling = _FakeWs(), _FakeWs()
+    holder_run = _channel(rig.server, holder)
+    sibling_run = _channel(rig.server, sibling)
+    releases = rig.queue.register_session("web-session", tx_owner=_OWNER)
+    assert releases is not None and releases.ptt is None
+    releases.ptt_on = True  # a live web channel of this owner holds the key
+    try:
+        _send(holder, "T 1")
+        await virtual_clock.elapse(0)
+        assert holder.sent == ["RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        _send(sibling, "T 1")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT -9\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT -9\n", "RPRT 0\n"]
+        # The holder's owner now reads as receive, the shared web marker
+        # moved to this release, and nothing re-keys on its own.
+        assert rig.authority.tx_holder_nowait() is None
+        assert not releases.ptt_on
+        assert releases.ptt is not None and releases.ptt.done()
+        assert releases.ptt.result().outcome is ManagedTxOutcome.ACCEPTED
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+        await virtual_clock.elapse(0)
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+    finally:
+        for ws in (holder, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(holder_run, sibling_run)
+
+
+async def test_routine_unkey_with_nothing_held_sends_nothing(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+) -> None:
+    rig = managed_ingress
+    ws = _FakeWs()
+    run = _channel(rig.server, ws)
+    try:
+        _send(ws, "T 0")
+        await virtual_clock.elapse(0)
+        assert ws.sent == ["RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() is None
+        assert not rig.lane.effects and not rig.radio.calls
+    finally:
+        ws.inbox.put_nowait(None)
+        await asyncio.gather(run)
+
+
+async def test_another_owners_unkey_never_ends_the_transmission(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+) -> None:
+    rig = managed_ingress
+    holder, other = _FakeWs(), _FakeWs()
+    holder_run = _channel(rig.server, holder)
+    other_run = _channel(rig.server, other, "controller-session-other")
+    try:
+        _send(holder, "T 1")
+        await virtual_clock.elapse(0)
+        assert holder.sent == ["RPRT 0\n"]
+
+        _send(other, "T 0")
+        await virtual_clock.elapse(0)
+        assert other.sent == ["RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+        ]
+    finally:
+        for ws in (holder, other):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(holder_run, other_run)
+
+
 @pytest.mark.parametrize("close_pending", [False, True])
-async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
+async def test_sibling_release_revokes_the_pending_key(
     managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
@@ -567,7 +657,9 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
         _send(sibling, "T 0\n" + r"\set_ptt 1")
         await virtual_clock.elapse(0)
-        assert submissions == [True]
+        # The release reaches the shared admission at once: it revokes the
+        # older pending key, and the press after it is a new key.
+        assert submissions == [True, False, True]
         assert not sibling.sent
         if close_pending:
             keyer.inbox.put_nowait(None)
@@ -576,14 +668,15 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
 
         release.set()
         await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT -9\n"]
+        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
         if close_pending:
-            assert not rig.lane.effects and not keyer.sent
-            _send(sibling, "T 1")
-            await virtual_clock.elapse(0)
-            assert sibling.sent[-1] == "RPRT 0\n"
+            assert not keyer.sent
         else:
-            assert keyer.sent == ["RPRT 0\n"]
+            # The revoked pending key answers failure and never keys.
+            assert keyer.sent == ["RPRT -9\n"]
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+        ]
         assert rig.authority.tx_holder_nowait() == _OWNER
     finally:
         release.set()

@@ -1108,7 +1108,6 @@ class ControlHandler:
         # when this channel's last PTT request was a key; the session's end
         # releases the rest. A sessionless socket is the owner and always does.
         self._session_attached = tx_owner is not None
-        self._last_ptt_on = False
         self._releases = ControlReleases(self._tx_owner)
         self._stops: set[_Stop] = set()
         self._heartbeat_ack: asyncio.Task[None] | None = None
@@ -1977,7 +1976,7 @@ class ControlHandler:
                     # presses of this owner before yielding, even on refusal.
                     ptt_release = authority.start_ptt_submission(False, self._tx_owner)
                     self._releases.ptt = ptt_release
-                    self._last_ptt_on = False
+                    self._releases.ptt_on = False
             else:
                 # Keep the radio operation alive independently of its reply.
                 stop = asyncio.create_task(
@@ -2182,7 +2181,7 @@ class ControlHandler:
 
     def _start_managed_ptt_disconnect(self) -> asyncio.Task[ManagedTxOutcome] | None:
         authority = self._managed_tx_authority
-        if authority is None or (self._session_attached and not self._last_ptt_on):
+        if authority is None or (self._session_attached and not self._releases.ptt_on):
             return None
         # Revoke before the release task first runs.
         authority.cancel_pending_ptt(self._tx_owner)
@@ -2420,7 +2419,7 @@ class ControlHandler:
                 if self._closing or ptt_release is not self._releases.ptt:
                     raise CommandError("positive TX admission was revoked")
                 # Set before submission so EOF releases a key still in flight.
-                self._last_ptt_on = True
+                self._releases.ptt_on = True
                 pending = authority.start_ptt_submission(
                     True,
                     self._tx_owner,
@@ -2436,7 +2435,7 @@ class ControlHandler:
                     connection_generation=connection_generation,
                 )
             elif ptt_release is None:
-                self._last_ptt_on = False
+                self._releases.ptt_on = False
                 submission = await authority.submit_ptt(False, self._tx_owner)
             else:
                 # Cancelling the reply task must leave the release in flight.

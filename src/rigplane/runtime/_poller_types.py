@@ -1352,6 +1352,7 @@ class ControlReleases:
 
     owner: str
     ptt: asyncio.Task[ManagedTxSubmission] | None = None
+    ptt_on: bool = False
     stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
 
 
@@ -1456,6 +1457,23 @@ class CommandQueue:
             )
         self._live_sessions[session_id] = releases
         return releases
+
+    def record_ptt_release(
+        self, owner: str, release: asyncio.Task[ManagedTxSubmission]
+    ) -> None:
+        """Move the one release marker shared by ``owner``'s live channels.
+
+        A release started on any channel of the owner replaces the marker
+        every live channel of that owner reads, so a press queued on a
+        sibling channel before the release is seen as superseded instead
+        of keying. Channels of other owners are untouched.
+        """
+        if self._live_sessions is None:
+            return
+        for live in self._live_sessions.values():
+            if live is not None and live.owner == owner:
+                live.ptt = release
+                live.ptt_on = False
 
     def unregister_session(self, session_id: str) -> None:
         """Mark a control session gone; must run on every teardown path."""

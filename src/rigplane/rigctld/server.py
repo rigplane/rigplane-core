@@ -1510,7 +1510,14 @@ class RigctldServer:
                             if keys is not None:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
-                                if keys is not channel_keys:
+                                if keys is not channel_keys and (ptt_on or closing):
+                                    # A sibling press stays refused while
+                                    # this owner's key is pending or held.
+                                    # A sibling release instead reaches the
+                                    # shared admission below, except one
+                                    # that only surfaces as the channel
+                                    # closes: closing never ends a
+                                    # transmission this channel does not own.
                                     schedule_response(
                                         cmd,
                                         immediate_response=RigctldResponse(
@@ -1522,7 +1529,7 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                                if not ptt_on:
+                                if not ptt_on and keys is channel_keys:
                                     if_held = partial(_holds_ptt, tuple(keys))
                             if ptt_on:
                                 track_hold = channel_keys.append
@@ -1547,6 +1554,13 @@ class RigctldServer:
                         )
                         if owner is not None and ptt_on:
                             self._channel_ptt[owner] = channel_keys
+                        if not ptt_on:
+                            # Move the one release marker every live web
+                            # channel of this owner shares, so a press it
+                            # queued earlier is superseded, not keyed.
+                            self._command_queue.record_ptt_release(
+                                session_id, ptt_submission
+                            )
                         if if_held is not None:
                             channel_unkeys.add(ptt_submission)
 
