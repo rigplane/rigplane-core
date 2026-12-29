@@ -611,6 +611,135 @@ async def _wait_ptt_observed(web: WebServer, deadline_s: float) -> None:
     raise AssertionError(f"poller never observed {path} within {deadline_s:.1f}s")
 
 
+async def _key_and_see_ptt(
+    cell: _Cell, sim: MockIcomRadio, client: _WsKeyClient | _RigctldKeyClient
+) -> float:
+    """Key through the lane and wait until the simulated radio transmits.
+
+    A lost PTT-ON datagram is usually sent again: the radio asks for it while
+    the write is still current. A request that comes after the write settled is
+    answered with an idle packet instead, so that a key is never sent late, and
+    that press is lost. The cells test the release, so when the radio never got
+    the press the lane unkeys and keys once more. One retry only, and only
+    when no PTT-ON datagram arrived at the radio (accepted, refused or held)
+    and every sequence number up to the latest is accounted for: from then on
+    the lost press can no longer arrive.
+    """
+    seen = len(sim.ptt_set_writes)
+    arrived: list[int] = []  # sequence numbers of PTT-ON datagrams that arrived
+    handle_civ = sim._handle_civ  # noqa: SLF001
+
+    def watched(data: bytes, *args: Any) -> None:
+        if data.endswith(_PTT_ON_END):
+            arrived.append(args[3])
+        handle_civ(data, *args)
+
+    async def press(command_id: str) -> None:
+        keyed = await (
+            client.key(command_id) if isinstance(client, _WsKeyClient) else client.key()
+        )
+        assert keyed, f"{cell.id}: the lane refused the key"
+
+    def keyed_something() -> bool:
+        return bool(arrived) or any(on for _at, on in sim.ptt_set_writes[seen:])
+
+    sim._handle_civ = watched  # noqa: SLF001
+    try:
+        await press("cell-key")
+        try:
+            return await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        except AssertionError:
+            if keyed_something():
+                raise
+        if isinstance(client, _WsKeyClient):
+            await client.command("cell-unkey", "ptt_off")
+        else:
+            await client.unkey()
+        await await_until(
+            lambda: not sim.civ_gap_open,
+            timeout=_STUCK_S,
+            description="every CI-V sequence number accounted for",
+        )
+        assert not sim.ptt_on and not keyed_something(), (
+            f"{cell.id}: the lost press reached the radio late: "
+            f"{sim.ptt_set_writes[seen:]}"
+        )
+        cell.note("PTT-ON never reached the radio; keyed once more")
+        await press("cell-key-again")
+        return await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+    finally:
+        sim._handle_civ = handle_civ  # noqa: SLF001
+
+
+_PTT_ON_END = bytes.fromhex("1c0001fd")
+
+
+class _LoseFirstKeyDown(FaultPlan):
+    """Lose the first PTT-ON datagram the client sends, and every resend of it."""
+
+    lost_seq: bytes | None = None
+    answered_idle = False
+    sent_after_idle = 0
+
+    def is_noop(self, port: Any, direction: Any) -> bool:
+        return (port, direction) != ("civ", "from_client")
+
+    def decide(
+        self,
+        port: Any,
+        direction: Any,
+        packet: bytes,
+        *,
+        now: float | None = None,
+    ) -> list[tuple[float, bytes]] | None:
+        if self.lost_seq is None and packet.endswith(_PTT_ON_END):
+            self.lost_seq = packet[6:8]
+        if packet[6:8] == self.lost_seq:
+            if packet.endswith(_PTT_ON_END):
+                self.sent_after_idle += self.answered_idle
+                return []
+            if len(packet) == 16 and packet[4:6] == b"\x00\x00":
+                self.answered_idle = True
+        return [(0.0, packet)]
+
+
+@pytest.mark.realtime(reason="real UDP simulator and retransmit timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_a_ptt_on_lost_for_good_is_not_sent_late_and_the_next_press_keys(
+    lane: str, tmp_path: Path
+) -> None:
+    cell = _Cell(lane, "lost_key", "release")
+    stack = await _stand_up_stack(
+        tmp_path,
+        loss="release",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+    )
+    client: _WsKeyClient | _RigctldKeyClient
+    try:
+        if lane == "ws":
+            client = _WsKeyClient("127.0.0.1", stack.web.port)
+        else:
+            client = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+        await client.connect()
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        plan = _LoseFirstKeyDown()
+        stack.sim.fault_plan = plan
+        seen = len(stack.sim.ptt_set_writes)
+
+        await _key_and_see_ptt(cell, stack.sim, client)
+
+        assert plan.answered_idle, "the client never gave up resending the key"
+        assert plan.sent_after_idle == 0, "the key was sent again after that"
+        assert any("keyed once more" in line for line in cell.timeline)
+        assert [on for _at, on in stack.sim.ptt_set_writes[seen:] if on] == [True]
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
 # ---------------------------------------------------------------------------
 # The matrix
 # ---------------------------------------------------------------------------
@@ -667,9 +796,7 @@ async def test_tx_under_fault_matrix(
         await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
 
         # Key through the lane, then prove the lease is held by it.
-        keyed = await (client.key("cell-key") if lane == "ws" else client.key())
-        assert keyed, f"{cell.id}: the lane refused the key"
-        key_elapsed = await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        key_elapsed = await _key_and_see_ptt(cell, sim, client)
         cell.note(f"keyed in {key_elapsed:.2f}s")
         old_token = sim.token
         projection = await composition.authority.snapshot()
