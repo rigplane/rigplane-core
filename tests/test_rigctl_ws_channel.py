@@ -652,6 +652,59 @@ async def test_sibling_unkey_cancels_a_key_queued_behind_a_slow_write(
         await asyncio.gather(keyer_run, sibling_run)
 
 
+async def test_sibling_live_unkey_does_not_end_another_channels_held_ptt(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live ``T 0`` from a sibling channel while another channel of
+    the same owner already holds PTT behaves exactly as on main: it is
+    answered at once, never reaches the authority, and the held
+    transmission continues until its own channel releases it."""
+    rig = managed_ingress
+    keyer, sibling = _FakeWs(), _FakeWs()
+    keyer_run, sibling_run = _channel(rig.server, keyer), _channel(rig.server, sibling)
+    start = rig.authority.start_ptt_submission
+    submissions: list[bool] = []
+
+    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
+        submissions.append(on)
+        return start(on, owner, **kwargs)
+
+    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
+    try:
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert keyer.sent == ["RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON
+        ]
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n"]
+        assert submissions == [True]
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON
+        ]
+
+        _send(keyer, "T 0")
+        await virtual_clock.elapse(0)
+        assert submissions == [True, False]
+        assert keyer.sent == ["RPRT 0\n", "RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() is None
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+    finally:
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
+
+
 async def test_rigctl_unkey_revokes_a_web_press_queued_in_the_control_fifo(
     managed_ingress: Any,  # noqa: F811
     virtual_clock: VirtualClock,

@@ -1454,14 +1454,11 @@ class CommandQueue:
         """
         releases = self._control_releases.get(owner)
         if releases is None:
-            releases = next(
-                (
-                    live
-                    for live in (self._live_sessions or {}).values()
-                    if live is not None and live.owner == owner
-                ),
-                ControlReleases(owner),
-            )
+            # No _live_sessions lookup is needed here: register_session
+            # obtains the marker through this method, which stores it in
+            # _control_releases before the session entry is written, so
+            # any marker a live session holds is already cached here.
+            releases = ControlReleases(owner)
             self._control_releases[owner] = releases
         return releases
 

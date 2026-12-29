@@ -1511,16 +1511,16 @@ class RigctldServer:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
                                 if keys is not channel_keys and (
-                                    ptt_on or (closing and _holds_ptt(keys))
+                                    ptt_on or _holds_ptt(keys)
                                 ):
                                     # Another channel's key reserves the owner
-                                    # against a new key, and an unread unkey at
-                                    # close must not end its transmission. A
-                                    # live unkey from any channel of the owner
-                                    # is honoured below instead (MOR-6862): it
-                                    # reaches the authority, whose admission
-                                    # revokes the older queued key before it
-                                    # can key and unkeys a held one.
+                                    # against a new key, and a held transmission
+                                    # is ended only by its own channel, exactly
+                                    # as on main. The new admission below is
+                                    # only for an unkey that meets a sibling
+                                    # key still pending (MOR-6862): it reaches
+                                    # the authority, whose admission revokes
+                                    # that queued key before it can key.
                                     schedule_response(
                                         cmd,
                                         immediate_response=RigctldResponse(
