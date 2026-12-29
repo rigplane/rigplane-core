@@ -583,7 +583,10 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
             assert [effect.operation for effect in rig.lane.effects] == [
                 ActuationOperation.PTT_ON
             ]
-            assert not keyer.sent
+            # The sibling's later release already revoked and refused
+            # this older queued key before the keyer closed, so its
+            # refusal was delivered while it was still open.
+            assert keyer.sent == ["RPRT -9\n"]
             _send(sibling, "T 1")
             await virtual_clock.elapse(0)
             assert sibling.sent[-1] == "RPRT 0\n"
