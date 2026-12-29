@@ -851,7 +851,11 @@ async def test_release_on_another_channel_fences_only_its_owners_press(
             await virtual_clock.elapse(0)
         if same_owner:
             assert not stack.lane.effects
-            assert replies["old"]["result"] == {"superseded": True}
+            # The release came from another channel of the owner: the press it
+            # revoked answers failure, not the channel's own ``superseded``.
+            assert replies["old"]["ok"] is False, replies["old"]
+            assert replies["old"]["error"] == "radio_nak"
+            assert replies["old"]["code"] == "other"
             a.put_nowait((WS_OP_TEXT, b'{"type":"cmd","id":"new","name":"ptt_on"}'))
             await virtual_clock.elapse(0)
             await _drain_one(stack)

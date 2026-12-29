@@ -1109,6 +1109,11 @@ class ControlHandler:
         # releases the rest. A sessionless socket is the owner and always does.
         self._session_attached = tx_owner is not None
         self._releases = ControlReleases(self._tx_owner)
+        # The PTT release this channel itself started. A press queued before
+        # it is the user's own press-and-release and answers ``superseded``;
+        # one queued before a release from any other channel of the owner was
+        # revoked by that channel and answers failure.
+        self._own_ptt_release: _PttRelease | None = None
         self._stops: set[_Stop] = set()
         self._heartbeat_ack: asyncio.Task[None] | None = None
         self._ticket: ControllerTicket | None = None
@@ -1977,6 +1982,7 @@ class ControlHandler:
                     ptt_release = authority.start_ptt_submission(False, self._tx_owner)
                     self._releases.ptt = ptt_release
                     self._releases.ptt_on = False
+                    self._own_ptt_release = ptt_release
             else:
                 # Keep the radio operation alive independently of its reply.
                 stop = asyncio.create_task(
@@ -2479,7 +2485,14 @@ class ControlHandler:
                     raise _ManagedPttRefused(
                         _TX_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     ) from exc
-                return {"superseded": True}
+                if self._releases.ptt is self._own_ptt_release:
+                    # Superseded by this channel's own release.
+                    return {"superseded": True}
+                # Another channel of the owner released: the press was
+                # revoked, not superseded, and never keyed.
+                raise _ManagedPttRefused(
+                    "positive TX admission was revoked", reason
+                ) from exc
             if reason is ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE:
                 # MOR-6600: an expired wait in the command queue answers with
                 # the same code as a missing authority; the log says which.
@@ -2497,6 +2510,7 @@ class ControlHandler:
                 on
                 and reason is ManagedTxRefusalReason.OTHER
                 and ptt_release is not self._releases.ptt
+                and self._releases.ptt is self._own_ptt_release
             ):
                 return {"superseded": True}
             raise _ManagedPttRefused("managed PTT admission rejected", reason)

@@ -1220,11 +1220,9 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     settlement = await receipt.wait_settlement()
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
-    if (
-        settlement is not None
-        and settlement.result is ActuationResult.UNCERTAIN
-        and not settlement.superseded
-    ):
+    if settlement is not None and settlement.result is ActuationResult.UNCERTAIN:
+        # A release that displaced this key's ON write (``superseded``)
+        # revoked the key too: it never verifiably keyed, so it is a failure.
         raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
 
 

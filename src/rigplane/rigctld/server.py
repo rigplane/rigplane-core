@@ -1529,7 +1529,13 @@ class RigctldServer:
                                         ),
                                     )
                                     continue
-                                if not ptt_on and keys is channel_keys:
+                                if not ptt_on and closing and keys is channel_keys:
+                                    # Only a release that surfaces as this
+                                    # channel closes is narrowed to the
+                                    # channel's own key: closing never ends
+                                    # a transmission it does not own. An
+                                    # explicit T 0 ends whatever the owner
+                                    # holds, above its own pending key.
                                     if_held = partial(_holds_ptt, tuple(keys))
                             if ptt_on:
                                 track_hold = channel_keys.append

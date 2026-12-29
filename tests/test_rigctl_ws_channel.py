@@ -9,7 +9,9 @@ way ``tests/test_rigctld_server.py`` does: only the radio side is faked.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +31,7 @@ from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
     ManagedTxSubmission,
 )
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
@@ -37,9 +40,11 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxTransition,
 )
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.handlers.rigctl import RigctlChannelHandler, _LineReader
 from rigplane.web.transport import Connection
 from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
+from test_managed_tx_effect_lane import FakeActuator, blocking_action
 from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
 
 pytestmark = pytest.mark.timeout(30)
@@ -677,6 +682,154 @@ async def test_sibling_release_revokes_the_pending_key(
         assert rig.authority.tx_holder_nowait() == _OWNER
     finally:
         release.set()
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
+
+
+async def test_explicit_unkey_ends_the_owners_web_hold_above_its_own_pending_key(
+    managed_ingress: Any,  # noqa: F811
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],
+    virtual_clock: VirtualClock,
+) -> None:
+    rig = managed_ingress
+    entered, release = blocked_tuner
+    # The owner's web channel holds the key: one started outside every rigctl
+    # channel, which is what a web press leaves in the authority.
+    receipt = await rig.authority.submit_ptt(True, _OWNER)
+    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+    await receipt.wait_settlement()
+    assert rig.authority.tx_holder_nowait() == _OWNER
+    keyer, sibling = _FakeWs(), _FakeWs()
+    keyer_run = _channel(rig.server, keyer)
+    sibling_run = _channel(rig.server, sibling)
+    try:
+        _send(sibling, "U TUNER 0")
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert rig.queue.pending_count == 1  # the key waits behind the blocked head
+
+        _send(keyer, "T 0")
+        await virtual_clock.elapse(0)
+        # An explicit T 0 ends the owner's transmission although this
+        # channel's own key never validated: it is not narrowed to that key.
+        assert rig.authority.tx_holder_nowait() is None
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
+
+        release.set()
+        await virtual_clock.elapse(0)
+        assert keyer.sent == ["RPRT -9\n", "RPRT 0\n"]
+        assert sibling.sent == ["RPRT 0\n"]
+    finally:
+        release.set()
+        for ws in (keyer, sibling):
+            ws.inbox.put_nowait(None)
+        await asyncio.gather(keyer_run, sibling_run)
+
+
+@pytest.mark.parametrize("released_by", ["rigctl-sibling", "own-channel"])
+async def test_web_press_is_superseded_only_by_its_own_channels_release(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+    released_by: str,
+) -> None:
+    rig = managed_ingress
+    ws = _FakeWs()
+    # The owner's web control channel, on this rig's queue and authority.
+    handler = ControlHandler(
+        cast(Connection, ws),
+        rig.radio,
+        "test",
+        rig.radio.model,
+        server=SimpleNamespace(command_queue=rig.queue, command_state_store=rig.store),
+        session_id="web-session",
+        tx_owner=_OWNER,
+        managed_tx_authority=rig.authority,
+        clock=virtual_clock,
+    )
+    commands: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def frame(message: dict[str, Any]) -> None:
+        await handler._handle_text(  # noqa: SLF001
+            json.dumps(message), commands=commands, ingress_reply_failed=lambda: None
+        )
+
+    handler._publish_session_liveness(live=True)  # noqa: SLF001
+    sibling = _FakeWs()
+    sibling_run = _channel(rig.server, sibling)
+    try:
+        # The press waits in the web channel's FIFO, keeping the release
+        # marker it was queued with.
+        await frame({"type": "cmd", "id": "press", "name": "ptt_on", "params": {}})
+        if released_by == "rigctl-sibling":
+            _send(sibling, "T 0")
+            await virtual_clock.elapse(0)
+            assert sibling.sent == ["RPRT 0\n"]
+        else:
+            await frame({"type": "cmd", "id": "up", "name": "ptt_off", "params": {}})
+            await virtual_clock.elapse(0)
+            [[release]] = [json.loads(text) for text in ws.sent]
+            assert release["id"] == "up" and release["ok"] is True
+        # The channel's worker reads the queued press only now.
+        commands.put_nowait(None)
+        await handler._run_commands(commands)  # noqa: SLF001
+        [press] = [
+            json.loads(text) for text in ws.sent if json.loads(text)["id"] == "press"
+        ]
+        if released_by == "own-channel":
+            # The channel's own release keeps today's reply.
+            assert press["ok"] is True and press["result"] == {"superseded": True}
+        else:
+            assert press["ok"] is False and press["error"] == "radio_nak"
+            assert press["code"] == "other"
+        assert rig.authority.tx_holder_nowait() is None
+        assert not rig.lane.effects
+    finally:
+        handler._publish_session_liveness(live=False)  # noqa: SLF001
+        sibling.inbox.put_nowait(None)
+        await asyncio.gather(sibling_run)
+
+
+async def test_key_whose_on_write_a_release_displaced_answers_failure(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = managed_ingress
+    # The real effect lane over a transport that holds the ON write: a
+    # release displaces that write, and it settles UNCERTAIN + superseded.
+    actuator = FakeActuator()
+    waiting, transport = asyncio.Event(), asyncio.Event()
+    actuator.actions[ActuationOperation.PTT_ON] = blocking_action(waiting, transport)
+    monkeypatch.setattr(
+        rig.authority,
+        "_lane",
+        ManagedTxEffectLane(actuator, clock=rig.authority._clock),  # noqa: SLF001
+    )
+    keyer, sibling = _FakeWs(), _FakeWs()
+    keyer_run = _channel(rig.server, keyer)
+    sibling_run = _channel(rig.server, sibling)
+    try:
+        _send(keyer, "T 1")
+        await virtual_clock.elapse(0)
+        assert waiting.is_set() and not keyer.sent
+
+        _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert sibling.sent == ["RPRT 0\n"]
+        # The key never verifiably keyed, and a release already came after it.
+        assert keyer.sent == ["RPRT -9\n"]
+        assert rig.authority.tx_holder_nowait() is None
+        operations = [operation for _, operation in actuator.calls]
+        assert operations[0] is ActuationOperation.PTT_ON
+        assert operations[-1] is ActuationOperation.FORCE_RECEIVE
+    finally:
+        transport.set()
         for ws in (keyer, sibling):
             ws.inbox.put_nowait(None)
         await asyncio.gather(keyer_run, sibling_run)
