@@ -65,7 +65,10 @@ class SplitIcomTransport:
         self.rx_packet_count = 0
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        return await asyncio.wait_for(self._responses.get(), timeout)
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._responses.get()
 
     async def send_tracked(
         self, packet: bytes, *, is_current: Callable[[], bool] | None = None
