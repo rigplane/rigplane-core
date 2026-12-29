@@ -182,6 +182,11 @@ _GATE_TIMEOUT_S = 20.0  # tests/test_mor2557_web_rigctld_shared_seat.py
 # ---------------------------------------------------------------------------
 
 
+# Bound of a stuck run for the upgrade reply, not a claim about the program: a
+# loop-host run can stall for more than 5 s (MOR-5212).
+_STUCK_S = 25.0
+
+
 class _WsKeyClient:
     """A raw WebSocket control session that keys via ``ptt_on``.
 
@@ -221,7 +226,7 @@ class _WsKeyClient:
             self._writer.write((request + "\r\n").encode())
             await self._writer.drain()
             response = await asyncio.wait_for(
-                self._reader.readuntil(b"\r\n\r\n"), timeout=5.0
+                self._reader.readuntil(b"\r\n\r\n"), timeout=_STUCK_S
             )
             assert response.startswith(b"HTTP/1.1 101 "), response[:200]
             assert make_accept_key(key).encode() in response, (
