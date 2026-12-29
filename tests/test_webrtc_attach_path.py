@@ -2746,8 +2746,6 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         channel = peer._pc.createDataChannel("rigctl", ordered=True)  # noqa: SLF001
         frames: list[str | bytes] = []
         channel.on("message", frames.append)
-        # The link at every wait that expired without a frame or a close.
-        stalled: list[str] = []
 
         def send_attach() -> None:
             channel.send(
@@ -2771,13 +2769,17 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
                     description="rigctl frame or channel close",
                 )
             except AssertionError as exc:
-                # A close is a lawful outcome of this wait; only a wait that
-                # expired with neither names the link, for the reply assertion.
+                # A channel close ends the wait lawfully (the condition accepts
+                # it, and None comes back). A wait that expired with neither a
+                # frame nor a close is a failure: it names the link and raises,
+                # and a frame that lands while the link report is gathered
+                # cannot turn it green.
                 if not str(exc).startswith(
                     "timed out after 5.0s waiting for rigctl frame or channel close"
                 ):
                     raise
-                stalled.append(await _webrtc_link_report(peer._pc, peer._web))
+                link = await _webrtc_link_report(peer._pc, peer._web)
+                raise AssertionError(f"{exc}; {link}") from exc
             return frames.pop(0) if frames else None
 
         ack = await next_frame()
@@ -2801,7 +2803,6 @@ async def test_rigctl_data_channel_reads_simulator_frequency(
         # GREEN when the carrier attaches and returns the simulator's frequency.
         assert reply == "14074000\n", (
             f"rigctl attach={ack!r}, reply={reply!r}: {reason}"
-            + ("; " + " | ".join(stalled) if stalled else "")
         )
     finally:
         await peer.close()

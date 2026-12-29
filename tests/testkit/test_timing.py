@@ -713,17 +713,28 @@ async def test_await_until_real_loop_timeout_keeps_wall_semantics(
 
 @pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize(
-    ("check_seconds", "suffix"),
+    ("timeout", "interval", "check_seconds", "suffix"),
     [
-        pytest.param([0.5] * 5, "", id="no-stall"),
-        pytest.param([0.5, 0.5, 1.0], "", id="one-second-is-not-more"),
+        pytest.param(2.5, 0.01, [0.5] * 5, "", id="no-stall"),
+        pytest.param(2.5, 0.01, [3.0], "", id="no-second-check"),
         pytest.param(
-            [0.5, 0.5, 1.5],
+            2.5,
+            0.5,
+            [1.5, 0.5, 0.5],
+            "",
+            id="not-more-than-a-second-past-the-interval",
+        ),
+        pytest.param(
+            2.5,
+            0.01,
+            [0.5, 1.5, 0.5],
             "; longest pause between checks 1.5 s (the loop was stopped or blocked)",
             id="stalled",
         ),
         pytest.param(
-            [0.5, 0.5, 12.5],
+            15.0,
+            0.01,
+            [0.5, 12.5, 0.5, 2.0],
             "; longest pause between checks 12.5 s (the loop was stopped or blocked)",
             id="stopped-for-long",
         ),
@@ -732,11 +743,15 @@ async def test_await_until_real_loop_timeout_keeps_wall_semantics(
 async def test_a_real_timeout_names_a_stall_between_two_checks(
     monkeypatch: pytest.MonkeyPatch,
     synchronous: bool,
+    timeout: float,
+    interval: float,
     check_seconds: list[float],
     suffix: str,
 ) -> None:
-    """Each check costs the wall clock its ``check_seconds`` entry; the wait gives up
-    at 2.5 s. Only a gap of MORE than a second between two checks is named."""
+    """The fake clock moves only while a check runs, by that check's ``check_seconds``
+    entry, so an entry is the gap from that check's start to the next check's start.
+    The wait gives up at ``timeout``; the check that reaches it has no next check and
+    no gap. Only a gap of more than a second beyond ``interval`` is named."""
     wall = [0.0]
     monkeypatch.setattr(
         timing,
@@ -751,10 +766,16 @@ async def test_a_real_timeout_names_a_stall_between_two_checks(
 
     with pytest.raises(AssertionError) as raised:
         if synchronous:
-            wait_until(late, timeout=2.5, description="the frame")
+            wait_until(
+                late, timeout=timeout, interval=interval, description="the frame"
+            )
         else:
-            await await_until(late, timeout=2.5, description="the frame")
-    assert str(raised.value) == f"timed out after 2.5s waiting for the frame{suffix}"
+            await await_until(
+                late, timeout=timeout, interval=interval, description="the frame"
+            )
+    assert str(raised.value) == (
+        f"timed out after {timeout}s waiting for the frame{suffix}"
+    )
 
 
 @pytest.mark.realtime(
@@ -762,22 +783,28 @@ async def test_a_real_timeout_names_a_stall_between_two_checks(
 )
 @pytest.mark.timeout(30)
 async def test_await_until_names_a_loop_that_really_was_stopped() -> None:
+    """The loop is stopped after the first check and before the second, for longer
+    than the whole timeout: the second check starts 2.5 s after the first."""
     checks = 0
 
     def stalled() -> bool:
         nonlocal checks
         checks += 1
-        if checks == 2:  # between this check and the previous one the loop stops
-            time.sleep(1.2)
         return False
 
+    # The waiter first yields at the poll sleep after its first check: the loop
+    # runs this then, and nothing else runs until it returns.
+    asyncio.get_running_loop().call_soon(time.sleep, 2.5)
     with pytest.raises(AssertionError) as raised:
-        await await_until(stalled, timeout=0.05, description="the frame")
-    assert re.fullmatch(
-        r"timed out after 0\.05s waiting for the frame; longest pause between checks"
-        r" \d+\.\d s \(the loop was stopped or blocked\)",
+        await await_until(stalled, timeout=1.0, description="the frame")
+    assert checks == 2
+    named = re.fullmatch(
+        r"timed out after 1\.0s waiting for the frame; longest pause between checks"
+        r" (?P<seconds>\d+\.\d) s \(the loop was stopped or blocked\)",
         str(raised.value),
     )
+    assert named is not None, str(raised.value)
+    assert float(named.group("seconds")) >= 2.5
 
 
 @pytest.mark.parametrize("interval", [0.0, -0.01, math.nan, math.inf])
