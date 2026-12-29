@@ -1896,8 +1896,10 @@ async def test_managed_release_refused_t0_keeps_release_owed(
     refusing ``T 0`` with ``RPRT 1``. The key is admitted and reaches the
     wire; the unkey write is refused, so the release stays owed
     (``UNCERTAIN`` settlement, ``release_required`` still set) — the
-    failure path as today. The refusal is an answer, not silence: no
-    reconnect, still one silent ``t`` and two connections in total.
+    failure path as today. The refusal is an answer, not silence: it does
+    not retire the link, and there is still only the one silent ``t``.
+    Connections in total are not counted exactly: the transport's 0.5 s read
+    timeout also closes on any other late reply and opens one more.
     """
     from rigplane.runtime.managed_tx_state import (
         ActuationResult,
@@ -1916,6 +1918,8 @@ async def test_managed_release_refused_t0_keeps_release_owed(
             assert pressed.outcome is ManagedTxOutcome.ACCEPTED
             await pressed.wait_settlement()
             assert "T 1" in fake.tx_commands
+            transport = radio._transport
+            link = transport._writer
             released = await composition.authority.submit_force_off()
             settlement = await released.wait_settlement()
             assert settlement is not None
@@ -1923,7 +1927,8 @@ async def test_managed_release_refused_t0_keeps_release_owed(
             projection = await composition.authority.snapshot()
             assert projection.state.release_required
             assert fake.t_requests == 1
-            assert fake.connections == 2
+            assert transport._writer is link and transport.connected
+            assert fake.connections >= 2  # the silent `t` retired the first link
             await server.stop()
         finally:
             # The release is still owed: wake the shutdown drain with the
