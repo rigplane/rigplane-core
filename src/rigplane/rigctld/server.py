@@ -1511,8 +1511,7 @@ class RigctldServer:
                                 keys[:] = [holds for holds in keys if holds(True)]
                             if keys:
                                 if keys is not channel_keys and (
-                                    ptt_on
-                                    or (closing and _holds_ptt(keys))
+                                    ptt_on or (closing and _holds_ptt(keys))
                                 ):
                                     # Another channel's key reserves the owner
                                     # against a new key, and an unread unkey at
@@ -1572,9 +1571,9 @@ class RigctldServer:
                             # a web press queued behind a slow read checks
                             # it when its worker finally runs and must not
                             # key. A release is never delayed by this.
-                            self._command_queue.control_releases(owner).ptt = (
-                                ptt_submission
-                            )
+                            self._command_queue.control_releases(
+                                owner
+                            ).ptt = ptt_submission
                         if if_held is not None:
                             channel_unkeys.add(ptt_submission)
 
