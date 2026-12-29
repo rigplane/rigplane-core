@@ -621,10 +621,18 @@ async def _key_and_see_ptt(
     answered with an idle packet instead, so that a key is never sent late, and
     that press is lost. The cells test the release, so when the radio never got
     the press the lane unkeys and keys once more. One retry only, and only
-    after the unkey, which follows the lost press in sequence, has reached the
-    radio: from then on the lost press can no longer arrive.
+    when no PTT-ON datagram arrived at the radio (accepted, refused or held)
+    and every sequence number up to the latest is accounted for: from then on
+    the lost press can no longer arrive.
     """
     seen = len(sim.ptt_set_writes)
+    arrived: list[int] = []  # sequence numbers of PTT-ON datagrams that arrived
+    handle_civ = sim._handle_civ  # noqa: SLF001
+
+    def watched(data: bytes, *args: Any) -> None:
+        if data.endswith(_PTT_ON_END):
+            arrived.append(args[3])
+        handle_civ(data, *args)
 
     async def press(command_id: str) -> None:
         keyed = await (
@@ -632,30 +640,35 @@ async def _key_and_see_ptt(
         )
         assert keyed, f"{cell.id}: the lane refused the key"
 
-    def on_written() -> bool:
-        return any(on for _at, on in sim.ptt_set_writes[seen:])
+    def keyed_something() -> bool:
+        return bool(arrived) or any(on for _at, on in sim.ptt_set_writes[seen:])
 
-    await press("cell-key")
+    sim._handle_civ = watched  # noqa: SLF001
     try:
+        await press("cell-key")
+        try:
+            return await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        except AssertionError:
+            if keyed_something():
+                raise
+        if isinstance(client, _WsKeyClient):
+            await client.command("cell-unkey", "ptt_off")
+        else:
+            await client.unkey()
+        await await_until(
+            lambda: not sim.civ_gap_open,
+            timeout=_STUCK_S,
+            description="every CI-V sequence number accounted for",
+        )
+        assert not sim.ptt_on and not keyed_something(), (
+            f"{cell.id}: the lost press reached the radio late: "
+            f"{sim.ptt_set_writes[seen:]}"
+        )
+        cell.note("PTT-ON never reached the radio; keyed once more")
+        await press("cell-key-again")
         return await _wait_ptt(sim, True, _KEY_DEADLINE_S)
-    except AssertionError:
-        if on_written():
-            raise
-    if isinstance(client, _WsKeyClient):
-        await client.command("cell-unkey", "ptt_off")
-    else:
-        await client.unkey()
-    await await_until(
-        lambda: len(sim.ptt_set_writes) > seen,
-        timeout=_STUCK_S,
-        description="an unkey reaching the radio after the lost press",
-    )
-    assert not sim.ptt_on and not on_written(), (
-        f"{cell.id}: the lost press was transmitted late: {sim.ptt_set_writes[seen:]}"
-    )
-    cell.note("PTT-ON never reached the radio; keyed once more")
-    await press("cell-key-again")
-    return await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+    finally:
+        sim._handle_civ = handle_civ  # noqa: SLF001
 
 
 _PTT_ON_END = bytes.fromhex("1c0001fd")
@@ -666,6 +679,7 @@ class _LoseFirstKeyDown(FaultPlan):
 
     lost_seq: bytes | None = None
     answered_idle = False
+    sent_after_idle = 0
 
     def is_noop(self, port: Any, direction: Any) -> bool:
         return (port, direction) != ("civ", "from_client")
@@ -682,6 +696,7 @@ class _LoseFirstKeyDown(FaultPlan):
             self.lost_seq = packet[6:8]
         if packet[6:8] == self.lost_seq:
             if packet.endswith(_PTT_ON_END):
+                self.sent_after_idle += self.answered_idle
                 return []
             if len(packet) == 16 and packet[4:6] == b"\x00\x00":
                 self.answered_idle = True
@@ -716,6 +731,7 @@ async def test_a_ptt_on_lost_for_good_is_not_sent_late_and_the_next_press_keys(
         await _key_and_see_ptt(cell, stack.sim, client)
 
         assert plan.answered_idle, "the client never gave up resending the key"
+        assert plan.sent_after_idle == 0, "the key was sent again after that"
         assert any("keyed once more" in line for line in cell.timeline)
         assert [on for _at, on in stack.sim.ptt_set_writes[seen:] if on] == [True]
     finally:
