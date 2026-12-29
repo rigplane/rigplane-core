@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.serial import CivSerialFake
+from rigplane_testkit.serial.endpoints import hold_port
 from rigplane_testkit.yaesu import FakeCatRadio
 from test_yaesu_audio import FakeAudioDriver
 
@@ -126,23 +128,42 @@ class _Rig:
         )
 
 
+def _keep(held: list[socket.socket], host: str, port: int) -> None:
+    """Keep a lost link's port while the backend goes on dialling it."""
+    holder = hold_port(host, port)
+    if holder is not None:
+        held.append(holder)
+
+
+def _release(held: list[socket.socket]) -> None:
+    while held:
+        held.pop().close()
+
+
 async def _rigctld_rig() -> _Rig:
     daemons = [FakeRigctldServer()]
     await daemons[0].start()
     host, port, state = daemons[0].host, daemons[0].port, daemons[0].state
+    held: list[socket.socket] = []
 
     def new_radio() -> RigctldClientRadio:
         radio = RigctldClientRadio(host=host, port=port)
         radio._transport.connect = rig.record(radio._transport.connect)
         return radio
 
+    async def drop() -> None:
+        await daemons[0].stop()
+        _keep(held, host, port)
+
     async def restore() -> None:
+        _release(held)
         daemons.append(FakeRigctldServer(host=host, port=port, state=state))
         await daemons[-1].start()
         rig.live_daemon = daemons[-1]
 
     async def close() -> None:
         await daemons[-1].stop()
+        _release(held)
 
     def seen(command: str) -> int:
         return sum(daemon.commands_seen.count(command) for daemon in daemons)
@@ -153,7 +174,7 @@ async def _rigctld_rig() -> _Rig:
         lambda: setattr(state, "ptt", 1),
         lambda: seen("T 0"),
         lambda: seen("T 1"),
-        daemons[0].stop,
+        drop,
         restore,
         close,
         # Its own wait is a constant 2 s: tries 1.5 s and 3.5 s after the stop.
@@ -227,6 +248,13 @@ async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
         radio._transport.connect = rig.record(radio._transport.connect)
         return radio
 
+    held: list[socket.socket] = []
+
+    async def drop() -> None:
+        port = int(fakes[0].device_url.rsplit(":", 1)[1])
+        await fakes[0].stop()
+        _keep(held, "127.0.0.1", port)
+
     async def restore() -> None:
         spare._ptt = fakes[-1].ptt  # the same radio, as the loss left it
         fakes.append(spare)
@@ -236,6 +264,7 @@ async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
         for fake in fakes:
             await fake.stop()
         await spare.stop()
+        _release(held)
 
     def seen(command: str) -> int:
         return sum(fake.commands.count(command) for fake in fakes)
@@ -246,7 +275,7 @@ async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
         lambda: setattr(fakes[-1], "_ptt", True),
         lambda: seen("TX0;"),
         lambda: seen("TX1;"),
-        fakes[0].stop,
+        drop,
         restore,
         close,
         widened_s=3.5,
