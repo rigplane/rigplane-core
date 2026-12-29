@@ -64,7 +64,11 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxState,
     ManagedTxTransition,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import (
+    VirtualClock,
+    _DEFAULT_REAL_TIMEOUT_S,
+    await_until,
+)
 from rigplane.web import server as server_module
 from rigplane.web.api_channel import api_channel_golden_documents_from_json
 from rigplane.web.channel_attach import (
@@ -123,6 +127,38 @@ _GOLDEN_JSON = (
     Path(__file__).resolve().parents[1]
     / "frontend/src/lib/transport/api-channel-golden.json"
 )
+
+# The tests about the attach bound itself keep the server's own 5 s.
+_TESTS_THE_ATTACH_BOUND = frozenset(
+    {
+        "test_missing_attach_closes_channel_within_timeout",
+        "test_attach_timeout_closes_only_that_channel",
+        "test_split_attach_without_control_closes_at_the_attach_bound",
+        "test_split_half_without_its_pair_is_closed_at_the_attach_bound",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _attach_wait_bound_of_a_real_event(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every test here but the ones about the attach bound gives the server's
+    attach wait the bound of any other real event in a test.
+
+    The server starts a channel's attach bound (``_ATTACH_TIMEOUT_S``, 5 s)
+    when it sees the channel open, and closes the channel without a word
+    when no attach frame arrived by then. The peers here open every channel
+    in ``connect`` and send the attach frames afterwards: after the HTTP
+    acquire, and for ``api`` after control, scope and audio were attached
+    and served. A host slow or stopped for over 5 s in between sent the
+    attach into a closed channel (MOR-5212: the 10 s hello/ack waits timed
+    out on a healthy link, and the keyless ``api`` channel read ``closed``).
+    No other test here is about that wait, so it gets ``_DEFAULT_REAL_TIMEOUT_S``.
+    """
+    if request.function.__name__ in _TESTS_THE_ATTACH_BOUND:
+        return
+    monkeypatch.setattr(webrtc_session, "_ATTACH_TIMEOUT_S", _DEFAULT_REAL_TIMEOUT_S)
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +275,30 @@ async def _acquire_session(port: int) -> str:
     return str(grant["controller_key"])
 
 
+def _client_peer_connection(configuration: Any = None) -> Any:
+    """A client ``RTCPeerConnection`` that keeps every data channel it made.
+
+    aiortc drops a channel from the pc as soon as its peer closed it, so a
+    link report built from the pc alone cannot name that channel. The
+    channels stay listed in the pc's ``client_channels`` for
+    :func:`_webrtc_link_report`.
+    """
+    from aiortc import RTCPeerConnection
+
+    pc: Any = RTCPeerConnection(configuration)
+    created: list[Any] = []
+    create = pc.createDataChannel
+
+    def recording(label: str, *args: Any, **kwargs: Any) -> Any:
+        channel = create(label, *args, **kwargs)
+        created.append(channel)
+        return channel
+
+    pc.createDataChannel = recording
+    pc.client_channels = created
+    return pc
+
+
 async def _webrtc_link_report(client_pc: Any, web: Any) -> str:
     """Snapshot of both ends of the WebRTC link for a timed-out frame wait.
 
@@ -249,8 +309,11 @@ async def _webrtc_link_report(client_pc: Any, web: Any) -> str:
     packet and byte counters sent and received, the selected candidate
     pair's addresses, and the SCTP send state (sent-queue depth, rto),
     plus whatever ``pc.getStats()`` holds (empty on aiortc data-channel
-    links today). It never raises and never hangs — every await is bounded
-    and every lookup guarded — so callers append the string to the
+    links today). The client's entry also names every data channel it
+    made with its readyState: a frame that never comes may wait on a
+    channel the server already closed (MOR-5212), which a healthy link
+    alone does not show. It never raises and never hangs — every await is
+    bounded and every lookup guarded — so callers append the string to the
     original timeout message without masking it.
     """
     try:
@@ -344,11 +407,14 @@ async def _webrtc_link_report(client_pc: Any, web: Any) -> str:
                         f"<->{getattr(remote, 'host', '?')}:{getattr(remote, 'port', '?')}"
                     )
                 pair_text = ",".join(shown_pairs) or "none"
+            channel_text = ""
+            for channel in getattr(pc, "client_channels", None) or ():
+                channel_text += f" {channel.label}={channel.readyState}"
             rendered.append(
                 f"{name}(conn={conn_state} ice={ice_state} gather={gather_state} "
                 f"dtls_tx={dtls_tx} dtls_rx={dtls_rx} pair={pair_text} "
                 f"sctp={sctp_state}/{assoc_name} sent={sent} rto={rto} "
-                f"stats={stats})"
+                f"stats={stats}) channels[{channel_text.strip()}]"
             )
         return "link " + " ".join(rendered)
     except Exception as exc:  # never mask the original failure
@@ -377,10 +443,10 @@ class _DcControlClient:
         self.session_id: str | None = None
 
     async def _prepare_pc(self, *, host_only: bool = False) -> None:
-        from aiortc import RTCConfiguration, RTCPeerConnection
+        from aiortc import RTCConfiguration
 
         configuration = RTCConfiguration(iceServers=[]) if host_only else None
-        self._pc = RTCPeerConnection(configuration)
+        self._pc = _client_peer_connection(configuration)
         self._channel = self._pc.createDataChannel("control", ordered=True)
 
         @self._channel.on("message")  # type: ignore[misc, no-untyped-call]
@@ -651,10 +717,10 @@ class _DcAvPeer:
         self._beat: asyncio.Task[None] | None = None
 
     async def connect(self, web: WebServer, *, via_http: bool = False) -> None:
-        from aiortc import RTCPeerConnection, RTCSessionDescription
+        from aiortc import RTCSessionDescription
 
         self._web = web
-        self._pc = RTCPeerConnection()
+        self._pc = _client_peer_connection()
         self._control = self._pc.createDataChannel("control", ordered=True)
         # The production split pair: attach_audio sends the attach frame and
         # audio_start back to back on the ordered text half, so the server
@@ -1742,10 +1808,10 @@ class _ChannelSetPeer:
         """Open every production channel of each kind on one peer, plus
         ``lone_labels`` as single ordered channels (a half without its pair).
         A label in ``may_close`` may be closed again by the time all are up."""
-        from aiortc import RTCPeerConnection, RTCSessionDescription
+        from aiortc import RTCSessionDescription
 
         self._web = web
-        self._pc = RTCPeerConnection()
+        self._pc = _client_peer_connection()
         for kind in kinds:
             self.open_kind(kind)
         for label in lone_labels:
