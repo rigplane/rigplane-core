@@ -578,6 +578,20 @@ async def _real_poll_delay(delay: float) -> None:
         timer.join()
 
 
+#: A real wait whose checks are further apart than this was stopped or blocked (MOR-5212).
+_STALLED_PAUSE_S = 1.0
+
+
+def _stall_suffix(longest_pause: float) -> str:
+    """What a real timeout says about a stall between two of its checks (MOR-5212)."""
+    if longest_pause <= _STALLED_PAUSE_S:
+        return ""
+    return (
+        f"; longest pause between checks {longest_pause:.1f} s "
+        "(the loop was stopped or blocked)"
+    )
+
+
 def wait_until(
     condition: Callable[[], T],
     timeout: float = 5.0,
@@ -598,11 +612,20 @@ def wait_until(
     advance that clock. Polling never advances it. An opt-in wait requires a
     finite, positive ``interval``. This synchronous form sleeps in real time and
     cannot run loop callbacks; use :func:`await_until` for loop-delivered events.
+
+    A real timeout ends with ``; longest pause between checks N s (the loop was
+    stopped or blocked)`` when two consecutive checks were more than a second
+    apart: such a timeout does not say the event itself was late (MOR-5212).
     """
     now = _wait_clock(clock, interval)
     deadline = now() + timeout
+    checked = time.monotonic() if clock is None else 0.0
+    longest_pause = 0.0
     while True:
         value = condition()
+        if clock is None:  # only a real deadline reads the wall clock
+            checked, previous = time.monotonic(), checked
+            longest_pause = max(longest_pause, checked - previous)
         if value:
             return value
         if now() >= deadline:
@@ -613,6 +636,7 @@ def wait_until(
                 )
             raise AssertionError(
                 f"timed out after {timeout}s waiting for {description}"
+                + _stall_suffix(longest_pause)
             )
         time.sleep(interval)
 
@@ -632,12 +656,21 @@ async def await_until(
     With explicit ``clock=``, real poll timers let a concurrent ``clock.elapse()``
     settle the loop without the waiter spinning. Only that clock bounds the wait;
     pair opt-in tests with a real-time watchdog, as for :class:`VirtualClock`.
+
+    A real timeout names a stall of more than a second between two consecutive
+    checks, as :func:`wait_until` does (MOR-5212); an opt-in virtual one reads no
+    wall time and stays as it was.
     """
     virtual = isinstance(asyncio.get_running_loop().time, VirtualClock)
     now = _wait_clock(clock, interval)
     deadline = now() + timeout
+    checked = time.monotonic() if clock is None else 0.0
+    longest_pause = 0.0
     while True:
         value = condition()
+        if clock is None:  # only a real deadline reads the wall clock
+            checked, previous = time.monotonic(), checked
+            longest_pause = max(longest_pause, checked - previous)
         if value:
             return value
         if now() >= deadline:
@@ -648,6 +681,7 @@ async def await_until(
                 )
             raise AssertionError(
                 f"timed out after {timeout}s waiting for {description}"
+                + _stall_suffix(longest_pause)
             )
         if clock is not None:
             await _real_poll_delay(interval)

@@ -708,6 +708,78 @@ async def test_await_until_real_loop_timeout_keeps_wall_semantics(
     assert wall.call_count >= 2
 
 
+# -- MOR-5212: a timed-out real wait says how long it was stopped between two checks ----
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("check_seconds", "suffix"),
+    [
+        pytest.param([0.5] * 5, "", id="no-stall"),
+        pytest.param([0.5, 0.5, 1.0], "", id="one-second-is-not-more"),
+        pytest.param(
+            [0.5, 0.5, 1.5],
+            "; longest pause between checks 1.5 s (the loop was stopped or blocked)",
+            id="stalled",
+        ),
+        pytest.param(
+            [0.5, 0.5, 12.5],
+            "; longest pause between checks 12.5 s (the loop was stopped or blocked)",
+            id="stopped-for-long",
+        ),
+    ],
+)
+async def test_a_real_timeout_names_a_stall_between_two_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    synchronous: bool,
+    check_seconds: list[float],
+    suffix: str,
+) -> None:
+    """Each check costs the wall clock its ``check_seconds`` entry; the wait gives up
+    at 2.5 s. Only a gap of MORE than a second between two checks is named."""
+    wall = [0.0]
+    monkeypatch.setattr(
+        timing,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: wall[0], sleep=lambda _: None),
+    )
+    costs = iter(check_seconds)
+
+    def late() -> bool:
+        wall[0] += next(costs, 0.5)
+        return False
+
+    with pytest.raises(AssertionError) as raised:
+        if synchronous:
+            wait_until(late, timeout=2.5, description="the frame")
+        else:
+            await await_until(late, timeout=2.5, description="the frame")
+    assert str(raised.value) == f"timed out after 2.5s waiting for the frame{suffix}"
+
+
+@pytest.mark.realtime(
+    reason="stops the loop for real: a real stall must be seen as one"
+)
+@pytest.mark.timeout(30)
+async def test_await_until_names_a_loop_that_really_was_stopped() -> None:
+    checks = 0
+
+    def stalled() -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # between this check and the previous one the loop stops
+            time.sleep(1.2)
+        return False
+
+    with pytest.raises(AssertionError) as raised:
+        await await_until(stalled, timeout=0.05, description="the frame")
+    assert re.fullmatch(
+        r"timed out after 0\.05s waiting for the frame; longest pause between checks"
+        r" \d+\.\d s \(the loop was stopped or blocked\)",
+        str(raised.value),
+    )
+
+
 @pytest.mark.parametrize("interval", [0.0, -0.01, math.nan, math.inf])
 @pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
 async def test_virtual_wait_rejects_invalid_poll_intervals(
