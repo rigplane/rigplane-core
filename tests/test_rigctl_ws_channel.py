@@ -669,11 +669,8 @@ async def test_sibling_release_revokes_the_pending_key(
         release.set()
         await virtual_clock.elapse(0)
         assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
-        if close_pending:
-            assert not keyer.sent
-        else:
-            # The revoked pending key answers failure and never keys.
-            assert keyer.sent == ["RPRT -9\n"]
+        # The revoked pending key answers failure and never keys.
+        assert keyer.sent == ["RPRT -9\n"]
         assert [effect.operation for effect in rig.lane.effects] == [
             ActuationOperation.PTT_ON,
         ]
