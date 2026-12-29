@@ -580,9 +580,9 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
         await virtual_clock.elapse(0)
         assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]
         if close_pending:
-            assert [
-                effect.operation for effect in rig.lane.effects
-            ] == [ActuationOperation.PTT_ON]
+            assert [effect.operation for effect in rig.lane.effects] == [
+                ActuationOperation.PTT_ON
+            ]
             assert not keyer.sent
             _send(sibling, "T 1")
             await virtual_clock.elapse(0)
