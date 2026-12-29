@@ -930,6 +930,20 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_recovering = False
                 self._serial_link_health.end_session()
 
+    async def _offer_open_command_path(self) -> None:
+        """Hand the open port to managed TX before the identity gate.
+
+        A shutdown drain that owes a release writes it now; at any other time
+        this changes nothing. The port takes writes as soon as it is open; its
+        health turns "alive" only on a reply, which is exactly what is not
+        waited for.
+        """
+        composition = self._managed_tx_composition
+        transport = self._civ_transport
+        if composition is not None and transport is not None:
+            if self._serial_io_available():
+                await composition.command_path_open(transport)
+
     async def soft_reconnect(self) -> None:
         """Reject competing callers even while the identity gate is checking."""
         tx = self._managed_tx_composition
@@ -1012,6 +1026,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._last_civ_data_received = time.monotonic()
         self._start_civ_rx_pump()
         self._start_civ_worker()
+        await self._offer_open_command_path()
 
         # MOR-3071: same identity gate as connect() — a replugged radio must
         # answer before CONNECTED latches again. On silence the re-read task

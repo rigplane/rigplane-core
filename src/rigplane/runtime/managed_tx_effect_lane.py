@@ -78,6 +78,10 @@ class ReleaseLinkReopenable(Protocol):
     MOR-6465: only the managed-TX shutdown calls it, never the backend. A try
     joins the backend's own reconnect, leaves an operator's disconnect alone,
     may be cancelled, and hands a returned link to ``transport_ready``.
+
+    The backend itself hands an opened command path to the composition's
+    ``command_path_open`` before any read on it, so a release the drain owes
+    is written at once and no identity answer or poll pass stands first.
     """
 
     @property

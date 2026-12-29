@@ -773,7 +773,12 @@ async def test_owed_off_reaches_replacement_before_close(
             await _until(virtual_clock, link.open_entered.is_set, "watchdog reopen")
             link.ptt_off_answer = 0xFB
             link.open_release.set()
-            await _until(virtual_clock, binding.is_set, "shutdown rebind")
+            if scenario == "shutdown":
+                # The reopened port carries the owed OFF at once, before the
+                # rearm that follows the identity read (MOR-6465).
+                await _until(virtual_clock, lambda: ("send", off) in events, "owed OFF")
+            else:
+                await _until(virtual_clock, binding.is_set, "shutdown rebind")
         elif scenario == "timeout":
             await virtual_clock.elapse(4.9)
             assert not close.done() and link.connected
@@ -787,7 +792,10 @@ async def test_owed_off_reaches_replacement_before_close(
             close.cancel()
             await virtual_clock.elapse(0)
             assert not close.done()
-        events.clear()
+        if scenario == "shutdown":
+            del events[: events.index(("send", off))]
+        else:
+            events.clear()
         allow_bind.set()
         await _until(virtual_clock, close.done, "close after OFF", limit=4)
         if shutdown is not None:
