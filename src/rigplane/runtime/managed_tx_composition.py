@@ -82,6 +82,8 @@ class ManagedTxCompositionPort(Protocol):
 
     async def transport_unavailable(self, identity: object) -> None: ...
 
+    async def command_path_open(self, identity: object) -> None: ...
+
     async def release_command_path(
         self, identity: object, timeout: float, *, eligible: bool
     ) -> None: ...
@@ -93,6 +95,9 @@ class ManagedTxCompositionPort(Protocol):
 
     @property
     def retiring_command_path(self) -> object | None: ...
+
+    @property
+    def release_draining(self) -> bool: ...
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -229,9 +234,21 @@ class ManagedTxComposition:
 
     @property
     def retiring_command_path(self) -> object | None:
-        return (
-            self._live_transport_identity if self._authority.provider_retiring else None
-        )
+        identity = self._live_transport_identity
+        if identity is None:
+            return None
+        # A shutdown drain retires the provider too: the owed release goes
+        # out on the live path while a backend's identity gate still holds
+        # the link (Icom lets a de-key frame onto a retiring path only).
+        if self._authority.provider_retiring or self.release_draining:
+            return identity
+        return None
+
+    @property
+    def release_draining(self) -> bool:
+        """The shutdown drain runs and still owes a release of ours."""
+        task = self._shutdown_task
+        return task is not None and not task.done() and self.release_required
 
     @property
     def legacy_supervisor(self) -> ManagedTxSupervisor:
@@ -318,17 +335,43 @@ class ManagedTxComposition:
                 self._shutdown_task.done() or not self.release_required
             ):
                 return
-            if any(identity is stale for stale in self._stale_transport_identities):
+            await self._publish_transport_locked(identity)
+
+    async def command_path_open(self, identity: object) -> None:
+        """An opened command path, handed over before any read on it.
+
+        While the shutdown drain owes a release of ours, the path is
+        published at once and the authority writes the release on it: no
+        read, reply, identity answer or poll pass of the backend stands
+        before that write. At any other time the backend's own readiness
+        gates decide when the path is published, as before.
+        """
+        async with self._transition_lock:
+            if not self.release_draining:
                 return
-            if self._state_store is None and self._live_transport_identity is not None:
-                return
-            active = self._active_provider
-            if active is not None and active.transport_identity is not identity:
-                self._stale_transport_identities.append(active.transport_identity)
-                self._poison_active()
-            self._live_transport_identity = identity
-            await self._join_transition_locked()
-            await self._ensure_current_locked()
+            try:
+                await self._publish_transport_locked(identity)
+            except Exception:
+                # Fail-soft: the backend calls this inside its own reconnect,
+                # and the authority's shutdown still owes the release.
+                logger.warning(
+                    "managed TX: an opened command path could not carry the "
+                    "owed release",
+                    exc_info=True,
+                )
+
+    async def _publish_transport_locked(self, identity: object) -> None:
+        if any(identity is stale for stale in self._stale_transport_identities):
+            return
+        if self._state_store is None and self._live_transport_identity is not None:
+            return
+        active = self._active_provider
+        if active is not None and active.transport_identity is not identity:
+            self._stale_transport_identities.append(active.transport_identity)
+            self._poison_active()
+        self._live_transport_identity = identity
+        await self._join_transition_locked()
+        await self._ensure_current_locked()
 
     async def transport_unavailable(self, identity: object) -> None:
         async with self._transition_lock:

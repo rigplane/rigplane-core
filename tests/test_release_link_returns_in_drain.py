@@ -37,6 +37,7 @@ from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.diagnostics.contributors.radio import RadioContributor
 from rigplane.radio import IcomRadio
+from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -87,6 +88,10 @@ class _Rig:
     virtual_drain: bool = False
     #: Loop time and outcome of every try to open the link.
     opens: list[tuple[float, bool]] = field(default_factory=list)
+    #: Makes the returned link leave its first read unanswered; and the
+    #: frames the returned link's radio saw, to say which came first.
+    mute_first_read: Callable[[], None] | None = None
+    returned_wire: Callable[[], tuple[Any, ...]] | None = None
     radio: Any = None
     composition: Any = None
     server: Any = None
@@ -201,6 +206,9 @@ async def _icom_serial_rig(
         widened_s=3.5,
         stop_after_try_s=0.0,
         virtual_drain=True,
+        # The next ``19 00`` identity read is heard but its answer is lost.
+        mute_first_read=lambda: fake.lose_next_answer(0x19),
+        returned_wire=lambda: fake.commands,
     )
     return rig
 
@@ -244,18 +252,21 @@ async def _yaesu_rig(returned_radio: FakeCatRadio | None = None) -> _Rig:
         close,
         widened_s=3.5,
         stop_after_try_s=0.0,
+        mute_first_read=getattr(spare, "mute_first_tx", None),
+        returned_wire=lambda: spare.commands,
     )
     return rig
 
 
-async def _lan_icom_rig() -> _Rig:
-    sim = MockIcomRadio(
-        single_owner=True,
-        stateful_ptt=True,
-        ptt_on_session_loss="hold",
-        unsolicited_civ=False,
-        keepalive_hold_s=2.0,
-    )
+async def _lan_icom_rig(sim: MockIcomRadio | None = None) -> _Rig:
+    if sim is None:
+        sim = MockIcomRadio(
+            single_owner=True,
+            stateful_ptt=True,
+            ptt_on_session_loss="hold",
+            unsolicited_civ=False,
+            keepalive_hold_s=2.0,
+        )
     await sim.start()
 
     def new_radio() -> IcomRadio:
@@ -295,6 +306,8 @@ async def _lan_icom_rig() -> _Rig:
         stop_after_try_s=0.0,
         # A returned LAN radio needs a new login first.
         link_back_s=0.5,
+        mute_first_read=getattr(sim, "mute_next_identity", None),
+        returned_wire=getattr(sim, "wire", None),
     )
     return rig
 
@@ -486,6 +499,227 @@ async def test_link_back_before_the_deadline_is_always_released(
     )
 
 
+# The reproduction: a link back just before the 3 s deadline whose first read
+# after the reopen is never answered. Before the fix the backend published the
+# path only once that read answered, so the drain ended with "no release
+# attempt" and the radio stayed keyed.
+_UNANSWERED_LINK_BACK_S = 2.99
+
+_PTT_OFF = (0x1C, b"\x00\x00")  # CI-V 1C 00 00: the release
+_IDENTITY_READ = (0x19, b"\x00")  # CI-V 19 00: the read the radio did not answer
+
+#: The first frames of the returned link, per rig: the release before anything
+#: else.
+_FIRST_FRAMES: dict[str, list[tuple[Any, ...]]] = {
+    "yaesu-cat": [("TX0;",)],
+    "ic7300-serial": [_PTT_OFF],
+    "ic7300-serial-connect": [_PTT_OFF],
+    "ic7610-lan": [_PTT_OFF],
+}
+#: The read that stays unanswered, which now follows the release.
+_MUTED_READ_LATER: dict[str, tuple[Any, ...]] = {
+    "yaesu-cat": ("TX;",),
+    "ic7300-serial": _IDENTITY_READ,
+    "ic7300-serial-connect": _IDENTITY_READ,
+    "ic7610-lan": _IDENTITY_READ,
+}
+#: Rigs where that read is the one confirming the release: the radio is
+#: unkeyed, but the drain cannot know it and may have to say so.
+_CONFIRM_READ_MUTED = {"yaesu-cat"}
+
+
+class _FirstReadUnansweredCatRadio(FakeCatRadio):
+    """Leaves its first ``TX;`` after :meth:`mute_first_tx` unanswered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mute_first_tx = False
+
+    def mute_first_tx(self) -> None:
+        self._mute_first_tx = True
+
+    async def _on_line(self, body: str, writer: asyncio.StreamWriter) -> None:
+        if self._mute_first_tx and body == "TX":
+            self._mute_first_tx = False
+            return
+        await super()._on_line(body, writer)
+
+
+class _FirstIdentityUnansweredIcom(MockIcomRadio):
+    """Leaves its first ``19 00`` after :meth:`mute_next_identity` unanswered.
+
+    Also keeps every CI-V frame it handled, so a test can say which frame
+    came first on the returned link.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.native_frames: list[tuple[int, bytes]] = []
+        self._mute_identity = False
+        super().__init__(**kwargs)
+
+    def mute_next_identity(self) -> None:
+        self._mute_identity = True
+
+    def wire(self) -> tuple[tuple[int, bytes], ...]:
+        return tuple(self.native_frames)
+
+    def _dispatch_civ_native(
+        self, cmd: int, payload: bytes, from_addr: int
+    ) -> bytes | None:
+        self.native_frames.append((cmd, payload))
+        if self._mute_identity and cmd == 0x19 and payload == b"\x00":
+            self._mute_identity = False
+            return None  # silence: neither an answer nor a refusal
+        return super()._dispatch_civ_native(cmd, payload, from_addr)
+
+
+async def _icom_serial_full_reconnect_rig() -> _Rig:
+    """The same IC-7300, reconnecting through ``connect()``, the path the
+    reconnect loop takes once soft reconnects are exhausted."""
+    rig = await _RIGS["ic7300-serial"]()
+    make = rig.new_radio
+
+    def new_radio() -> Any:
+        radio = make()
+
+        async def full_reconnect() -> None:
+            # A reconnect round: drop the session, then connect() anew.
+            await radio._serial_session.disconnect()
+            radio._conn_state = RadioConnectionState.DISCONNECTED
+            try:
+                await radio.connect()
+            except Exception:
+                # Keep the watchdog retrying, as the reconnect loop does.
+                radio._conn_state = RadioConnectionState.RECONNECTING
+                raise
+
+        radio.soft_reconnect = full_reconnect
+        return radio
+
+    rig.new_radio = new_radio
+    return rig
+
+
+_UNANSWERED_RIGS: dict[str, Callable[[], Awaitable[_Rig]]] = {
+    "yaesu-cat": lambda: _yaesu_rig(_FirstReadUnansweredCatRadio()),
+    "ic7300-serial": _RIGS["ic7300-serial"],
+    "ic7300-serial-connect": _icom_serial_full_reconnect_rig,
+    "ic7610-lan": lambda: _lan_icom_rig(
+        _FirstIdentityUnansweredIcom(
+            single_owner=True,
+            stateful_ptt=True,
+            ptt_on_session_loss="hold",
+            unsolicited_civ=False,
+            keepalive_hold_s=2.0,
+        )
+    ),
+}
+
+
+def _wire_key(frame: Any) -> tuple[Any, ...]:
+    """One frame as :data:`_FIRST_FRAMES` names it: a CAT line, or a CI-V
+    command byte with everything after it."""
+    if isinstance(frame, str):
+        return (frame,)
+    if isinstance(frame, tuple):
+        return frame
+    after = (b"" if frame.sub is None else bytes([frame.sub])) + frame.data
+    return (frame.command, after)
+
+
+@pytest.fixture(params=list(_UNANSWERED_RIGS))
+async def unanswered_rig(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[_Rig]:
+    async with _running_rig(await _UNANSWERED_RIGS[request.param](), tmp_path) as built:
+        yield built
+
+
+async def test_link_back_whose_first_read_is_unanswered_still_carries_the_release(
+    unanswered_rig: _Rig,
+    request: pytest.FixtureRequest,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The returned link's first read gets no answer; the release goes out anyway.
+
+    One row per backend that published its reopened path only after a read
+    answered: Yaesu's proving ``TX;``, the IC-7300's identity read over
+    serial, the IC-7610's identity read over LAN. rigctld publishes right
+    after its connect and has no such read.
+    """
+    rig = unanswered_rig
+    assert rig.mute_first_read is not None and rig.returned_wire is not None
+    loop = asyncio.get_running_loop()
+    await _key(rig)
+    ons = rig.ons()
+    offs = rig.offs()
+    await rig.lose_link()
+    lost = loop.time()
+    while not rig.widened() and loop.time() - lost < _WIDEN_LIMIT_S:
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(rig.stop_after_try_s)
+
+    stopped = loop.time()
+    seen = len(rig.returned_wire())
+    rig.mute_first_read()
+    with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
+        async with (
+            VirtualClock.on_running_loop()
+            if rig.virtual_drain
+            else contextlib.nullcontext()
+        ) as clock:
+            draining = asyncio.create_task(_quit(rig))
+            if clock is not None:
+                await clock.elapse(_UNANSWERED_LINK_BACK_S)
+            else:
+                await asyncio.sleep(_UNANSWERED_LINK_BACK_S)
+            assert not draining.done(), (
+                "SETUP: the drain ended before the link was back"
+            )
+            assert rig.composition.release_required, "SETUP: no release is owed"
+            assert rig.keyed(), "SETUP: the radio is not keyed any more"
+            await rig.restore()
+            if clock is not None:
+                await clock.elapse_until(
+                    draining.done, limit=10.0, description="the drain to finish"
+                )
+            clean = await draining
+            drained_s = loop.time() - stopped
+
+    def returned_frames() -> list[tuple[Any, ...]]:
+        assert rig.returned_wire is not None
+        return [_wire_key(frame) for frame in rig.returned_wire()[seen:]]
+
+    tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
+    frames = returned_frames()
+    row = request.node.callspec.id
+    expected = _FIRST_FRAMES[row]
+    assert not rig.keyed(), (
+        f"RADIO LEFT KEYED: link back {_UNANSWERED_LINK_BACK_S:.2f} s into the "
+        f"drain, over at {drained_s:.2f} s; tries: {tries}"
+    )
+    assert frames[: len(expected)] == expected, (
+        f"the returned link's frames, from the reopen: {frames}"
+    )
+    assert rig.ons() == ons, "a key was sent on the returned link"
+    assert rig.offs() > offs, "no PTT-off reached the radio"
+    assert drained_s <= _LATE_DRAIN_BOUND_S + _DRAIN_SLACK_S, (
+        f"drain took {drained_s:.2f} s, past the 4 s worst case"
+    )
+    if row in _CONFIRM_READ_MUTED:
+        assert clean or "unkey not confirmed" in caplog.text, "a silent failure"
+    else:
+        assert clean, f"the release waited for the unanswered read; tries: {tries}"
+        assert not rig.composition.release_required, "a clean drain owes a release"
+        assert "unkey not confirmed" not in caplog.text
+    # The scenario really held: a read the radio did not answer came after.
+    await await_until(
+        lambda: _MUTED_READ_LATER[row] in returned_frames()[1:],
+        timeout=5,
+        description="the unanswered read, after the release",
+    )
+
+
 class _SlowCatRadio(FakeCatRadio):
     async def _send(self, writer: asyncio.StreamWriter, data: bytes) -> None:
         await asyncio.sleep(0.02)
@@ -516,9 +750,9 @@ async def test_yaesu_drain_unkeys_a_slow_returned_radio_before_polling(
         clean = await _quit(rig)
 
         assert restored, "SETUP: the drain did not request a reopen"
-        # The serial reopen sends no CAT commands. The first reply proves the
-        # link, then the release must get the wire before any poll reads.
-        assert returned_radio.commands[:2] == ("TX;", "TX0;")
+        # The serial reopen sends no CAT commands. The release is the first
+        # line on the reopened link, before the proving read and any poll.
+        assert returned_radio.commands[:2] == ("TX0;", "TX;")
         assert "TX1;" not in returned_radio.commands
         assert not rig.keyed()
         assert clean
