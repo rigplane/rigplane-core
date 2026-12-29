@@ -3451,10 +3451,14 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
 
 
 @_webrtc
-async def test_attach_timeout_closes_only_that_channel(tmp_path: Path) -> None:
+async def test_attach_timeout_closes_only_that_channel(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """A scope channel that never attaches is closed by the server's 5 s
     attach timeout — and ONLY that channel: control keeps answering on the
-    same peer, which stays ``connected``."""
+    same peer, which stays ``connected``. The expired bound leaves one log
+    line, so a support report shows why that channel closed."""
+    caplog.set_level(logging.INFO, logger="rigplane.web.transport.webrtc_session")
     stack = await _stand_up_stack(tmp_path)
     peer = _ChannelSetPeer()
     try:
@@ -3468,6 +3472,9 @@ async def test_attach_timeout_closes_only_that_channel(tmp_path: Path) -> None:
         assert asyncio.get_running_loop().time() - opened_at <= 5.0 + 2.0
         await _control_alive(peer)
         assert peer._pc.connectionState == "connected"  # noqa: SLF001
+        assert [m for m in caplog.messages if "no attach frame" in m] == [
+            "WebRTC: 'scope' channel sent no attach frame within 5 s; closing"
+        ]
     finally:
         await peer.close()
         await _tear_down_stack(stack)
