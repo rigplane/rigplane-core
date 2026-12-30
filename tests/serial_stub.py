@@ -65,7 +65,10 @@ class SplitIcomTransport:
         self.rx_packet_count = 0
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        return await asyncio.wait_for(self._responses.get(), timeout)
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._responses.get()
 
     async def send_tracked(
         self, packet: bytes, *, is_current: Callable[[], bool] | None = None
@@ -310,9 +313,10 @@ class DeterministicSerialCivLink:
                     )
                 return None
             try:
-                chunk = await asyncio.wait_for(
-                    self._incoming_chunks.get(), timeout=remaining
-                )
+                # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+                # cancellation, and the pump then never stops (MOR-3575).
+                async with asyncio.timeout(remaining):
+                    chunk = await self._incoming_chunks.get()
             except asyncio.TimeoutError:
                 if self._codec.expire_partial():
                     raise SerialFrameTimeoutError(

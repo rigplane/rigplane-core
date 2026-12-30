@@ -489,6 +489,17 @@ export class RxPlayer {
     this._resume();
   };
 
+  /** MOR-6872: LIVE can be demanded with no press in this document — the
+   *  remembered listening choice, restored by the runtime once the session is
+   *  ready — and WKWebView / Safari keep a context suspended until
+   *  ``resume()`` runs inside a user gesture. Neither ``focus`` nor
+   *  ``visibilitychange`` comes when the window already has focus and the
+   *  operator simply starts using the page, so a pointer or key gesture nudges
+   *  a suspended context the same way. ``_resume()`` is a no-op while the
+   *  context runs and never starts one. Bound as an arrow property so
+   *  add/removeEventListener see a stable reference. */
+  private _onGesture = (): void => { this._resume(); };
+
   private _attachResumeListeners(): void {
     if (this._resumeListenersAttached) return;
     if (typeof document !== 'undefined') {
@@ -496,6 +507,10 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', this._onResumeEvent);
+      window.addEventListener('pointerdown', this._onGesture, { passive: true });
+      window.addEventListener('pointerup', this._onGesture, { passive: true });
+      window.addEventListener('touchend', this._onGesture, { passive: true });
+      window.addEventListener('keydown', this._onGesture, { passive: true });
     }
     this._resumeListenersAttached = true;
   }
@@ -507,6 +522,10 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', this._onResumeEvent);
+      window.removeEventListener('pointerdown', this._onGesture);
+      window.removeEventListener('pointerup', this._onGesture);
+      window.removeEventListener('touchend', this._onGesture);
+      window.removeEventListener('keydown', this._onGesture);
     }
     this._resumeListenersAttached = false;
   }
@@ -542,16 +561,22 @@ export class RxPlayer {
     return false;
   }
 
-  /** Feed a raw binary frame from WS */
-  feed(buffer: ArrayBuffer): void {
+  /** Feed a raw binary frame from WS. Returns true when the player accepts it
+   *  as a playable RX audio frame (a parseable RX header with a supported
+   *  format) — otherwise the packet is not a stream and must not end a LIVE
+   *  request's first-frame wait. */
+  feed(buffer: ArrayBuffer): boolean {
     this._playback.receivedFrames = Math.min(MAX_COUNTER, this._playback.receivedFrames + 1);
     const hdr = parseRxHeader(buffer);
-    if (!hdr) return;
-    if ((hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
+    if (!hdr) return false;
+    // MOR-1822: a valid header with an unsupported codec reaches no playback
+    // branch below, so it must not read as the first frame either — the
+    // request is still waiting for audio.
+    const supported = (hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
       && (hdr.channels === 1 || hdr.channels === 2) && hdr.sampleRate > 0 && hdr.payload.byteLength > 0
-      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0)) {
-      this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
-    }
+      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0);
+    if (!supported) return false;
+    this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
 
     if (this.lastCodec !== null && hdr.codec !== this.lastCodec) {
       // Mid-stream adaptive egress switch (MOR-588, ADR §3.6): the
@@ -570,6 +595,7 @@ export class RxPlayer {
     } else if (hdr.codec === CODEC_OPUS) {
       this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels);
     }
+    return true;
   }
 
   /** Close the Opus decoder (if any) and restart its timestamp clock —

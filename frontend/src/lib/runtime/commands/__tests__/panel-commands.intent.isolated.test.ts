@@ -140,6 +140,8 @@ import {
   dispatchKeyboardRadioAction,
   holdTuningGesture,
   isTuningBurstObservation,
+  readRememberedMonitorChoice,
+  selectLiveMonitor,
 } from '../panel-commands';
 import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 import {
@@ -510,6 +512,65 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expectIntentTransport();
   });
 
+  // ── MOR-6872: the listening choice is remembered per radio ──
+
+  it('remembers LIVE and RADIO per radio and forgets the choice on MUTE (MOR-6872)', () => {
+    const rxAudio = makeRxAudioHandlers();
+
+    h.caps = { ...h.caps, model: 'IC-705' };
+    rxAudio.onMonitorModeChange('live');
+    expect(localStorage.getItem('icom.audio.monitor:IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+
+    // Another radio keeps its own choice; RADIO is remembered as itself, and
+    // the earlier 'local' spelling of the same choice is no third value.
+    h.caps = { ...h.caps, model: 'FTX-1' };
+    rxAudio.onMonitorModeChange('local');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    rxAudio.onMonitorModeChange('radio');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
+    // A radio never listened to on this computer has no choice.
+    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
+
+    // MUTE is no listening choice: it is forgotten, never restored.
+    rxAudio.onMonitorModeChange('mute');
+    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBeNull();
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+
+    // Without a radio identity nothing is remembered: no key is written or
+    // changed. An unknown value under the key reads as no choice.
+    h.caps = null;
+    rxAudio.onMonitorModeChange('live');
+    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice('FTX-1')).toBeNull();
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'mute');
+    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
+    expect(readRememberedMonitorChoice(null)).toBeNull();
+
+    // Remembering is storage only: it sends nothing and moves no level.
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
+  });
+
+  it("restores LIVE as the runtime's own demand: the LIVE steps, with an automatic RX start (MOR-6872)", () => {
+    h.state = { ...state(), monitorMute: { on: true, savedAf: { main: 50 / 255 } } };
+
+    selectLiveMonitor(true);
+
+    // Exactly what choosing LIVE does: the page unmuted, the server's MUTE off
+    // because the server says it is on, the RX resource held — and no level.
+    expect(h.setMuted).toHaveBeenCalledExactlyOnceWith(false);
+    expect(exactCalls()).toEqual([['set_monitor_mute', { on: false }]]);
+    expect(h.setRxLive).toHaveBeenCalledExactlyOnceWith(true, { automatic: true });
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
+    expectIntentTransport();
+  });
+
   it('rejects invalid normalized AF input before radio lifecycle or transport', () => {
     const rxAudio = makeRxAudioHandlers();
     for (const level of [-0.01, 1.01, 10, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -846,6 +907,47 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     ]);
     expectIntentTransport();
     expect(h.patchRadioState).not.toHaveBeenCalled();
+  });
+
+  it('sends on:false for an unknown RX-ANT bit and keeps a known true bit, on both ports', () => {
+    h.unavailable.add('rxAntenna1');
+    h.unavailable.add('rxAntenna2');
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: false }],
+      ['set_antenna_2', { on: false }],
+    ]);
+    expectIntentTransport();
+
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    h.unavailable.clear();
+    h.state = {
+      ...state(),
+      rxAntenna1: true,
+      rxAntenna2: true,
+    } as unknown as ServerState;
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(exactCalls()).toEqual([
+      ['set_antenna_1', { on: true }],
+      ['set_antenna_2', { on: true }],
+    ]);
+    expectIntentTransport();
+  });
+
+  it('sends no antenna select command with fewer than 2 antennas', () => {
+    h.caps = { ...(h.caps as Record<string, unknown>), antennas: 1 };
+    const antenna = makeAntennaHandlers();
+    antenna.onSelectAnt1();
+    antenna.onSelectAnt2();
+
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(getCommandLifecycles()).toHaveLength(0);
   });
 
   it('dispatches all explicit scan commands with scan capability and no observed scan state', () => {

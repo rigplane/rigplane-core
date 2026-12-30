@@ -123,6 +123,49 @@ describe('rxAudio (MOR-1262 slice 3A)', () => {
     expect(() => validateRadioViewModel(malformed)).toThrow(/\$\.rxAudio\.liveAudio\.structural/);
   });
 
+  // MOR-1822: `connecting` is the one extra key `liveAudio` admits — literally
+  // `true`, or absent. "Not connecting" (stream up, or live before the drop)
+  // is said by the key's absence; no other key sneaks in with it.
+  it('accepts a liveAudio that is still connecting and round-trips it', () => {
+    const withRx = withRxAudio(base);
+    const connecting = {
+      ...withRx,
+      rxAudio: {
+        ...withRx.rxAudio,
+        liveAudio: { structural: true, operational: false, connecting: true },
+      },
+    };
+    expect(validateRadioViewModel(connecting).rxAudio?.liveAudio)
+      .toEqual({ structural: true, operational: false, connecting: true });
+  });
+
+  it.each([false, 'yes', 1])(
+    'rejects liveAudio.connecting %s — it is literally true, or absent',
+    (connecting) => {
+      const withRx = withRxAudio(base);
+      const malformed = {
+        ...withRx,
+        rxAudio: {
+          ...withRx.rxAudio,
+          liveAudio: { structural: true, operational: true, connecting },
+        },
+      };
+      expect(() => validateRadioViewModel(malformed)).toThrow(/\$\.rxAudio\.liveAudio\.connecting/);
+    },
+  );
+
+  it('rejects an unknown extra key inside liveAudio', () => {
+    const withRx = withRxAudio(base);
+    const malformed = {
+      ...withRx,
+      rxAudio: {
+        ...withRx.rxAudio,
+        liveAudio: { structural: true, operational: true, retrying: true },
+      },
+    };
+    expect(() => validateRadioViewModel(malformed)).toThrow(TypeError);
+  });
+
   it('accepts an unknown reading independently per fact, without degrading the rest', () => {
     const withRx = withRxAudio(base);
     const partial = {

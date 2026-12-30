@@ -378,14 +378,6 @@ export function makeMemoryHandlers() {
       }
       return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
-    onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
-      const { reading: snapshot } = getMemoryActionState();
-      if (!validMemoryChannel(channel) || !snapshot || frequencyHz !== snapshot.frequencyHz
-        || mode !== snapshot.mode) return false;
-      dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
-      dispatchRadioIntent({ name: 'memory_write', params: {} });
-      return true;
-    },
     onClear: (channel: number): boolean => {
       if (!validMemoryChannel(channel) || getMemoryActionState().blockedReason !== null) return false;
       dispatchRadioIntent({ name: 'memory_clear', params: { channel } });
@@ -423,6 +415,8 @@ export interface RadioStoreRequest extends RadioMemorySlot {
   /** The VFO reading the Store dialog showed; re-checked at send time. */
   frequencyHz: number;
   mode: string;
+  /** The slot read by the Store dialog's probe. */
+  previousEntry?: MemoryEntryDto;
 }
 
 export type RadioClearRequest = RadioMemorySlot;
@@ -455,7 +449,7 @@ export interface RadioMemoryResult {
   /** Refusal text for `refused`: the server's message, or the stale reading. */
   message: string | null;
   errorCode?: string;
-  /** A timeout can be confirmed by one delayed read of the slot. */
+  /** A delayed read of the slot after a timeout. */
   confirmation?: Promise<RadioMemoryResult | null>;
 }
 
@@ -534,11 +528,33 @@ async function verifyMemoryMutation(
   return { ...base, outcome: 'unread', entry };
 }
 
+const MEMORY_OPERATING_FIELDS = [
+  'frequencyHz', 'mode', 'filter', 'dataMode', 'duplex', 'offsetHz',
+  'toneMode', 'toneCentiHz', 'tsqlCentiHz', 'dtcsCode', 'dtcsPolarity',
+] as const;
+
+function storeChangedSlot(before: MemoryEntryDto | undefined, after: MemoryEntryDto): boolean {
+  if (!before || before.group !== after.group || before.channel !== after.channel) return false;
+  const status = before.status ?? (before.empty ? 'empty' : 'stored');
+  if (status === 'empty') return true;
+  if (status !== 'stored') return false;
+  if (MEMORY_OPERATING_FIELDS.some((field) =>
+    before[field] !== undefined && after[field] !== undefined && before[field] !== after[field]
+  )) return true;
+  if (before.split !== undefined && after.split !== undefined && before.split !== after.split) return true;
+  const { txBlock: beforeTx } = before;
+  const { txBlock: afterTx } = after;
+  if (beforeTx === undefined || afterTx === undefined) return false;
+  if (beforeTx === null || afterTx === null) return beforeTx !== afterTx;
+  return MEMORY_OPERATING_FIELDS.some((field) => beforeTx[field] !== afterTx[field]);
+}
+
 function settleMemoryMutation(
   base: MemoryResultFacts,
   ack: MemoryCommandAck,
   readSlot: ReadMemorySlot,
   action: 'store' | 'clear',
+  previousEntry?: MemoryEntryDto,
 ): RadioMemoryResult | Promise<RadioMemoryResult> {
   if (ack.outcome === 'refused') return { ...base, ...ack, outcome: 'refused' };
   if (ack.outcome === 'acknowledged') return verifyMemoryMutation(base, readSlot, action);
@@ -546,7 +562,11 @@ function settleMemoryMutation(
   // The 5 s client deadline can precede the server's 10 s wait for the queue.
   const confirmation = new Promise<void>((resolve) => setTimeout(resolve, 6_000))
     .then(() => verifyMemoryMutation(base, readSlot, action))
-    .then((result) => result.outcome === 'stored' || result.outcome === 'cleared' ? result : null);
+    .then((result): RadioMemoryResult | null => {
+      if (result.outcome === 'cleared') return result;
+      if (result.outcome !== 'stored' || result.entry === null) return null;
+      return storeChangedSlot(previousEntry, result.entry) ? result : { ...result, outcome: 'timed-out' };
+    });
   return { ...base, outcome: 'timed-out', confirmation };
 }
 
@@ -591,7 +611,7 @@ export async function requestRadioStore(
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
   const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
-  return settleMemoryMutation(base, written, readSlot, 'store');
+  return settleMemoryMutation(base, written, readSlot, 'store', request.previousEntry);
 }
 
 /**
@@ -700,18 +720,21 @@ export function makeModeHandlers() {
 /* ── Antenna Handlers ────────────────────────────────────────────── */
 
 export function makeAntennaHandlers() {
+  // The `on` to send with a select, or null when there is nothing to select.
+  // MOR-4876: an unknown RX-ANT bit selects with on:false — the radio
+  // reports the bit only for the selected antenna.
+  const selectOn = (field: 'rxAntenna1' | 'rxAntenna2'): boolean | null => {
+    if ((getCapabilities()?.antennas ?? 0) < 2) return null;
+    return knownTopLevelField(field) && getRadioState()?.[field] === true;
+  };
   return {
     onSelectAnt1: () => {
-      const state = getRadioState();
-      if ((getCapabilities()?.antennas ?? 0) < 2 || !knownTopLevelField('rxAntenna1')
-        || typeof state?.rxAntenna1 !== 'boolean') return;
-      dispatchRadioIntent({ name: 'set_antenna_1', params: { on: state.rxAntenna1 } });
+      const on = selectOn('rxAntenna1');
+      if (on !== null) dispatchRadioIntent({ name: 'set_antenna_1', params: { on } });
     },
     onSelectAnt2: () => {
-      const state = getRadioState();
-      if ((getCapabilities()?.antennas ?? 0) < 2 || !knownTopLevelField('rxAntenna2')
-        || typeof state?.rxAntenna2 !== 'boolean') return;
-      dispatchRadioIntent({ name: 'set_antenna_2', params: { on: state.rxAntenna2 } });
+      const on = selectOn('rxAntenna2');
+      if (on !== null) dispatchRadioIntent({ name: 'set_antenna_2', params: { on } });
     },
     onToggleRxAnt: () => {
       const state = getRadioState();
@@ -836,6 +859,15 @@ const LS_FOCUS = 'icom.audio.focus';
 const LS_SPLIT = 'icom.audio.split_stereo';
 const LS_MAIN_DB = 'icom.audio.main_gain_db';
 const LS_SUB_DB = 'icom.audio.sub_gain_db';
+/** MOR-6872: the listening choice remembered for one radio on this computer,
+ *  one entry per radio beside the entries above. The radio is its model — the
+ *  identity every provider publishes in its capabilities — so two radios keep
+ *  their own choice, and a radio without an entry was never listened to here:
+ *  it keeps RADIO. The connect-time `connection.identity` is deliberately not
+ *  the key: its `answered_id` names the radio's native model id (the same for
+ *  every unit of that model) and is often absent, so it cannot tell two units
+ *  apart — model stays the key and no backend field is added for this. */
+const LS_MONITOR = 'icom.audio.monitor:';
 
 type AudioFocus = 'main' | 'sub' | 'both';
 
@@ -851,6 +883,10 @@ function _ls<T>(key: string, parse: (raw: string) => T | null): T | null {
 
 function _lsSet(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* quota / private mode — ignore */ }
+}
+
+function _lsRemove(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* quota / private mode — ignore, as _lsSet does */ }
 }
 
 export function makeAudioRoutingHandlers() {
@@ -1573,14 +1609,47 @@ function unmuteServerMonitor(): void {
   dispatchRadioIntent({ name: 'set_monitor_mute', params: { on: false } });
 }
 
+/** MOR-6872: the listening choice a radio was last left on here. LIVE and
+ *  RADIO are the two listening choices. MUTE is not one: it is the server's
+ *  state (MOR-2583) and restoring it would write the radio's AF, so choosing
+ *  MUTE forgets the remembered choice and the next session starts at RADIO,
+ *  as it does today. */
+export type RememberedMonitorChoice = 'live' | 'radio';
+
+/** The choice remembered for `model`, or null for a radio never listened to on
+ *  this computer (or one left on MUTE). */
+export function readRememberedMonitorChoice(model: string | null | undefined): RememberedMonitorChoice | null {
+  if (!model) return null;
+  return _ls<RememberedMonitorChoice>(LS_MONITOR + model, (raw) => (raw === 'live' || raw === 'radio' ? raw : null));
+}
+
+function rememberMonitorChoice(mode: string): void {
+  const model = getCapabilities()?.model;
+  if (!model) return;
+  if (mode === 'mute') _lsRemove(LS_MONITOR + model);
+  else _lsSet(LS_MONITOR + model, mode === 'live' ? 'live' : 'radio');
+}
+
+/** The LIVE listening choice: the page unmuted, the server's monitor mute off
+ *  when the server says it is on, and the RX resource held. `automatic` — the
+ *  start is the runtime's own demand (MOR-6872: the remembered choice, restored
+ *  by the runtime once the session is ready), not a press: a radio that is not
+ *  ready yet is then asked once when it is (MOR-6695) instead of being refused
+ *  for a press nobody made. */
+export function selectLiveMonitor(automatic = false): void {
+  runtime.setMuted(false);
+  unmuteServerMonitor();
+  if (automatic) runtime.setRxLive(true, { automatic: true });
+  else runtime.setRxLive(true);
+}
+
 export function makeRxAudioHandlers() {
   return {
     onMonitorModeChange: (mode: string) => {
       if (mode !== 'live' && mode !== 'mute' && mode !== 'local' && mode !== 'radio') return;
+      rememberMonitorChoice(mode);
       if (mode === 'live') {
-        runtime.setMuted(false);
-        unmuteServerMonitor();
-        runtime.setRxLive(true);
+        selectLiveMonitor();
         return;
       }
 

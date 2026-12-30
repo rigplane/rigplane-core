@@ -276,16 +276,18 @@ def test_stalled_ack_unkeys_through_real_websocket_accept(
                 )
                 await clock.elapse(0)
                 reply_opcode = WS_OP_PONG if blocked_write == "pong" else WS_OP_CLOSE
-                assert writer.outbound.buffer.endswith(
-                    make_frame(reply_opcode, payload)
-                )
-                assert readers[-1]._buffer == unkey
-                assert b'"id":"unkey"' not in writer.outbound.buffer
-                assert readers[-1]._buffer
+                assert make_frame(reply_opcode, payload) in writer.outbound.buffer
+                if blocked_write == "pong":
+                    assert not readers[-1]._buffer
+                    assert b'"id":"unkey","ok":true' in writer.outbound.buffer
+                else:
+                    assert readers[-1]._buffer == unkey
+                    assert b'"id":"unkey"' not in writer.outbound.buffer
+                assert radio._ptt is False
             assert writer.drain_parked.is_set()
 
             await clock.elapse(2.99)
-            assert radio._ptt is (not ack_stalled)
+            assert radio._ptt is False
             assert not writer.outbound.aborted
             assert not tasks[-1].done()
             await clock.elapse(0.12)

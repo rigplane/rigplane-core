@@ -357,15 +357,36 @@ export async function openRemoteUi(page: Page, microphone: MicrophoneMode = 'ton
  * Count the decoded receive buffers the page hands to its AudioContext for
  * playback (every `AudioBufferSourceNode.start` with a buffer of at least
  * 200 frames), observed unchanged, as the panorama journey witness does.
+ * The audible counter additionally requires a running context and at least
+ * one non-zero sample, so a suspended context or silent buffer is not
+ * counted as heard sound.
  */
 export async function installPlaybackWitness(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const win = window as Window & { __playbackBuffers?: number };
+    const win = window as Window & {
+      __playbackBuffers?: number;
+      __playbackAudibleBuffers?: number;
+    };
     win.__playbackBuffers = 0;
+    win.__playbackAudibleBuffers = 0;
+    const hasNonZeroSample = (buffer: AudioBuffer): boolean => {
+      for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+        const data = buffer.getChannelData(channel);
+        for (let index = 0; index < data.length; index += 1) {
+          if (data[index] !== 0) return true;
+        }
+      }
+      return false;
+    };
     const nativeStart = AudioBufferSourceNode.prototype.start;
     AudioBufferSourceNode.prototype.start = function (...args: Parameters<typeof nativeStart>) {
       nativeStart.apply(this, args);
-      if (this.buffer && this.buffer.length >= 200) win.__playbackBuffers! += 1;
+      if (this.buffer && this.buffer.length >= 200) {
+        win.__playbackBuffers! += 1;
+        if (this.context.state === 'running' && hasNonZeroSample(this.buffer)) {
+          win.__playbackAudibleBuffers! += 1;
+        }
+      }
     };
   });
 }
@@ -374,6 +395,13 @@ export async function installPlaybackWitness(page: Page): Promise<void> {
 export async function playbackBuffers(page: Page): Promise<number> {
   return page.evaluate(
     () => (window as Window & { __playbackBuffers?: number }).__playbackBuffers ?? 0,
+  );
+}
+
+/** Non-zero receive buffers scheduled on a running context so far. */
+export async function playbackAudibleBuffers(page: Page): Promise<number> {
+  return page.evaluate(
+    () => (window as Window & { __playbackAudibleBuffers?: number }).__playbackAudibleBuffers ?? 0,
   );
 }
 
