@@ -1202,12 +1202,24 @@ async def test_opening_gate_drops_frames_queued_while_closed(
         # frame captured 0.10 s later — still inside the echo tail.
         state["keyed"] = True
         bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty(),
+            timeout=2.0,
+            description="edge frame taken",
+        )
         await virtual_clock.elapse(0.10)
+        bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty(),
+            timeout=2.0,
+            description="tail frame taken",
+        )
+        await virtual_clock.elapse(0.01)
         assert sent == []
         assert bridge._tx_frames == 0
 
         # Past the 0.30 s tail the next captured frame goes to the radio.
-        await virtual_clock.elapse(0.25)
+        await virtual_clock.elapse(0.24)
         bridge._enqueue_tx(later)
         await await_until(
             lambda: bridge._tx_frames >= 1,
