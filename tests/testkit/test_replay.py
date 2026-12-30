@@ -8,10 +8,12 @@ proxy with the production client.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
 from pathlib import Path
 
+import pytest
 from rigplane.radio import IcomRadio
 
 from rigplane_testkit.icom import (
@@ -217,7 +219,15 @@ class TestReplayFromRecordedSession:
 
             assert await radio.get_freq() == 14_074_000, _wire_note()
             mock.set_frequency(7_074_000)
-            assert await radio.get_freq() == 7_074_000, _wire_note()
+            # A reply that is lost or later than the CAT wait is answered from
+            # the cache (documented ``get_freq`` behaviour), so ask until the
+            # radio's own answer arrives, up to the stuck-run bound (MOR-6908).
+            try:
+                async with asyncio.timeout(25.0):
+                    while await radio.get_freq() != 7_074_000:
+                        pass
+            except TimeoutError:
+                pytest.fail(f"no fresh frequency reply; {_wire_note()}")
             await radio.disconnect()
         finally:
             await recorder.stop()
