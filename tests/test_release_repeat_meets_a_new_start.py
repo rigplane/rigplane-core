@@ -331,11 +331,14 @@ async def test_release_repeats_while_our_own_key_stays_on_ftx1(
         started = virtual_clock()
         await virtual_clock.elapse(29.5)
         written = [round(at - started, 2) for at in air.offs]
-        assert written == _REPEATS_FOR_EVER
+        # The readback answers at once here, so the repeats come at the
+        # plain retry delay, for as long as measured.
+        assert written == [0.5 + n for n in range(30)]
         assert air.transmitting
         assert authority.snapshot_nowait().state.release_required
     finally:
         air.confirms = True
+        air.stuck_cat = False  # let the shutdown drain confirm the release
         shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
         await virtual_clock.elapse(10.0)
         await shutdown
