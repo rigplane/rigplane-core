@@ -1464,7 +1464,9 @@ async def test_rx_loop_writes_silence_while_keyed_and_audio_after_release():
         await bridge.stop()
 
 
-async def test_two_cable_ends_pair_mutes_while_keyed():
+async def test_two_cable_ends_pair_mutes_while_keyed(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+):
     """The documented two-ends pair is one loop and IS muted (MOR-4935).
 
     Configures the documented WSJT-X setup
@@ -1473,6 +1475,9 @@ async def test_two_cable_ends_pair_mutes_while_keyed():
     device-name matching the two cases cannot be told apart, so the keyed
     state mutes RX and drops the echo tail here too.
     """
+    from rigplane.audio import bridge as bridge_module
+
+    virtual_clock.scope_to(monkeypatch, bridge_module)
     state = {"keyed": False}
 
     async def gate() -> bool:
@@ -1554,12 +1559,12 @@ async def test_two_cable_ends_pair_mutes_while_keyed():
         assert backend.tx_streams[0].discard_events == 1
         assert backend.tx_streams[0].pending_frames == []
         backend.rx_streams[0].inject_frame(echo)
-        await asyncio.sleep(0.05)
+        await virtual_clock.elapse(0.05)
         assert sent == []
         assert bridge._tx_frames == 0
 
         # Past the 0.30 s tail the next captured frame goes to the radio.
-        await asyncio.sleep(0.35)
+        await virtual_clock.elapse(0.35)
         later = _loud_frame(2000)
         backend.rx_streams[0].inject_frame(later)
         await await_until(
