@@ -473,15 +473,6 @@ class AudioBridge:
         # Monotonic time of the last closed-to-open gate edge, while the
         # echo-tail window is still running; None otherwise (MOR-4935).
         self._tx_gate_opened_at: float | None = None
-        # Whether the TX capture reads the same loop as the RX playback
-        # writes (MOR-4935): False only when the user configured an
-        # explicit TX device that resolved to a different device id than
-        # the playback device — a separate cable with no loop, where
-        # received audio must keep flowing while keyed. Decided once in
-        # _resolve_cable_devices; defaults to shared (no explicit TX
-        # device means the capture reuses the playback device or its
-        # auto-detected other end).
-        self._tx_rx_shared = True
 
         # Silence frame (raw PCM bytes)
         frame_bytes = self._samples_per_frame * channels * BYTES_PER_SAMPLE
@@ -684,16 +675,12 @@ class AudioBridge:
             if auto_tx is not None:
                 tx_dev_id = auto_tx.id
 
-        # No device-name matching here: only the resolved ids decide
-        # (MOR-4935). An explicit TX name that resolved to a different
-        # device means a separate cable with no loop; every other case —
-        # default, the auto-detected other end of the same cable, an
-        # explicit name resolving to the same device, an explicit name
-        # not found (fallback to the playback device above) — is shared.
-        self._tx_rx_shared = not (
-            self._tx_device_name and int(tx_dev_id) != int(dev_id)
-        )
-
+        # No device-name matching here (MOR-4935): the two resolved ids
+        # are the two ends of one loop — e.g. the documented WSJT-X setup
+        # `--bridge "RigPlane Virtual Cable Output" --bridge-tx-device
+        # "RigPlane Virtual Cable Input"`. Without device-name matching
+        # the two cases cannot be told apart, so every keyed state mutes
+        # and drops the echo tail, whatever devices were configured.
         return dev, dev_id, tx_dev_id
 
     async def _setup_streams(self) -> None:
@@ -1235,16 +1222,25 @@ class AudioBridge:
         if closed:
             self._tx_gate_was_closed = True
             self._tx_gate_opened_at = None
-        elif (
-            self._tx_rx_shared
-            and self._tx_gate_was_closed
-            and self._tx_gate_opened_at is None
-        ):
+        elif self._tx_gate_was_closed and self._tx_gate_opened_at is None:
             # Closed-to-open edge (MOR-4935): stamp it so the TX loop can
-            # drop the echo tail still sitting in the cable's buffers.
-            # Only on the shared loop — a separate TX device has no loop
-            # and keeps the pre-MOR-4935 single queue drop.
+            # drop the echo tail still sitting in the cable's buffers,
+            # and drop audio already queued for playback — the adaptive
+            # playout buffer holds up to ~450 ms, which outlasts the 0.30 s
+            # drop window. Driven by captured frames, so this runs even
+            # when the radio sends no receive packets while transmitting.
             self._tx_gate_opened_at = time.monotonic()
+            playback = self._playback_stream
+            discard = getattr(playback, "discard_queued", None)
+            if discard is not None:
+                try:
+                    await discard()
+                except Exception:
+                    logger.debug(
+                        "%s: playback discard_queued failed at gate edge",
+                        self._label,
+                        exc_info=True,
+                    )
         return closed
 
     def _drop_queued_tx(self) -> None:
@@ -1367,17 +1363,12 @@ class AudioBridge:
                     self._last_rx_level_dbfs = _rms_dbfs(out_data)
                     if self._rx_frames % 50 == 0:
                         self._emit_metrics()
-                    if (
-                        self._tx_enabled
-                        and self._tx_rx_shared
-                        and await self._tx_gate_keyed()
-                    ):
-                        # Keyed while TX is armed on the shared loop
-                        # (MOR-4935): received audio written now would be
-                        # captured back and put on the air — write silence
-                        # of the same length instead. The level above still
-                        # describes what the radio sent. A separate TX
-                        # device has no loop, so RX keeps flowing.
+                    if self._tx_enabled and await self._tx_gate_keyed():
+                        # Keyed while TX is armed (MOR-4935): received audio
+                        # written now would be captured back and put on the
+                        # air — write silence of the same length instead.
+                        # The level above still describes what the radio
+                        # sent.
                         out_data = b"\x00" * len(out_data)
                     playback = self._playback_stream
                     if playback and playback.running:
@@ -1424,23 +1415,15 @@ class AudioBridge:
                     continue
                 if self._tx_gate_was_closed:
                     # Closed-to-open edge (MOR-4935): drop everything
-                    # captured while the gate was closed.
+                    # captured while the gate was closed, then keep
+                    # discarding until the cable's buffers have drained
+                    # past the echo tail.
                     self._drop_queued_tx()
-                    if self._tx_rx_shared:
-                        # Shared loop: keep discarding until the cable's
-                        # buffers have drained past the echo tail.
-                        opened_at = self._tx_gate_opened_at
-                        if (
-                            opened_at is not None
-                            and time.monotonic() - opened_at < _TX_ECHO_TAIL_DROP_S
-                        ):
-                            continue
-                    else:
-                        # Separate TX device: no loop, so no echo tail —
-                        # the queue drop above is the whole edge handling,
-                        # as before MOR-4935.
-                        self._tx_gate_was_closed = False
-                        self._tx_gate_opened_at = None
+                    opened_at = self._tx_gate_opened_at
+                    if (
+                        opened_at is not None
+                        and time.monotonic() - opened_at < _TX_ECHO_TAIL_DROP_S
+                    ):
                         continue
                     self._tx_gate_was_closed = False
                     self._tx_gate_opened_at = None
