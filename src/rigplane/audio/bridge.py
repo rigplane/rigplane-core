@@ -1371,11 +1371,7 @@ class AudioBridge:
                     playback = self._playback_stream
                     if playback and playback.running:
                         await playback.write(out_data)
-                        if (
-                            not keyed
-                            and self._tx_gate is not None
-                            and self._tx_enabled
-                        ):
+                        if not keyed and self._tx_gate is not None and self._tx_enabled:
                             # Real received audio entered the cable while a
                             # TX gate exists (MOR-4935 rework): arm the edge
                             # even when no captured frame was ever evaluated
@@ -1443,9 +1439,7 @@ class AudioBridge:
                                 exc_info=True,
                             )
                     self._tx_gate_was_closed = False
-                    self._tx_gate_echo_budget_bytes = (
-                        self._tx_echo_tail_budget_bytes()
-                    )
+                    self._tx_gate_echo_budget_bytes = self._tx_echo_tail_budget_bytes()
                 if self._tx_gate_echo_budget_bytes > 0:
                     self._tx_gate_echo_budget_bytes -= len(pcm_bytes)
                     continue

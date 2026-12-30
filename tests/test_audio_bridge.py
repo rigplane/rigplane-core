@@ -1214,8 +1214,7 @@ async def test_opening_gate_drops_frames_queued_while_closed():
         for _ in range(_echo_tail_frame_count() - 1):
             bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="tail frames taken",
         )
@@ -1286,8 +1285,7 @@ async def test_guard_drops_tail_audio_processed_long_after_key(
         for _ in range(_echo_tail_frame_count() - 1):
             bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="late tail frames taken",
         )
@@ -1350,8 +1348,9 @@ async def test_gate_edge_discards_playback_queued_before_key():
         state["keyed"] = True
         bridge._enqueue_tx(echo)
         await await_until(
-            lambda: playback.discard_events == 1
-            and bridge._tx_gate_echo_budget_bytes > 0,
+            lambda: (
+                playback.discard_events == 1 and bridge._tx_gate_echo_budget_bytes > 0
+            ),
             timeout=2.0,
             description="edge stamped",
         )
@@ -1360,8 +1359,7 @@ async def test_gate_edge_discards_playback_queued_before_key():
         for _ in range(_echo_tail_frame_count() - 1):
             bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="tail frames taken",
         )
@@ -1426,8 +1424,7 @@ async def test_gate_edge_survives_failing_discard_queued():
         for _ in range(_echo_tail_frame_count() - 1):
             bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="tail dropped despite failing discard",
         )
@@ -1487,8 +1484,10 @@ async def test_key_before_first_capture_discards_playback_and_tail():
         echo = _loud_frame(1000)
         backend.rx_streams[0].inject_frame(echo)
         await await_until(
-            lambda: backend.tx_streams[0].discard_events == 1
-            and bridge._tx_gate_echo_budget_bytes > 0,
+            lambda: (
+                backend.tx_streams[0].discard_events == 1
+                and bridge._tx_gate_echo_budget_bytes > 0
+            ),
             timeout=2.0,
             description="edge on first capture after key",
         )
@@ -1497,8 +1496,7 @@ async def test_key_before_first_capture_discards_playback_and_tail():
         for _ in range(_echo_tail_frame_count() - 1):
             backend.rx_streams[0].inject_frame(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="tail dropped",
         )
@@ -1697,8 +1695,10 @@ async def test_two_cable_ends_pair_mutes_while_keyed():
         # captured right after the key never reach the radio.
         backend.rx_streams[0].inject_frame(echo)
         await await_until(
-            lambda: backend.tx_streams[0].discard_events == 1
-            and bridge._tx_gate_echo_budget_bytes > 0,
+            lambda: (
+                backend.tx_streams[0].discard_events == 1
+                and bridge._tx_gate_echo_budget_bytes > 0
+            ),
             timeout=2.0,
             description="two-ends edge stamped",
         )
@@ -1707,8 +1707,7 @@ async def test_two_cable_ends_pair_mutes_while_keyed():
         for _ in range(_echo_tail_frame_count() - 1):
             backend.rx_streams[0].inject_frame(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty()
-            and bridge._tx_gate_echo_budget_bytes <= 0,
+            lambda: bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
             description="two-ends tail dropped",
         )
