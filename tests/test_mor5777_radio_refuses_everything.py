@@ -584,8 +584,9 @@ async def test_public_readiness_tracks_managed_tx_publication(
         ("refuses", "PTT", "radio_powered_off_likely", _REFUSED, 1, _TAKEN),
         ("refuses", "TX LOCK", "radio_powered_off_likely", _REFUSED, 1, _TAKEN),
         # The link is lost, there is nowhere to send a key (MOR-6111). PTT has
-        # nothing to release; force_off is taken without a condition.
-        ("silent", "PTT", "radio_not_responding", _NO_LINK, 0, (False, "other")),
+        # nothing to release, so its release is taken as a no-op (MOR-6828);
+        # force_off is taken without a condition.
+        ("silent", "PTT", "radio_not_responding", _NO_LINK, 0, _TAKEN),
         ("silent", "TX LOCK", "radio_not_responding", _NO_LINK, 0, _TAKEN),
     ],
 )

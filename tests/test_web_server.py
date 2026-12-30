@@ -856,6 +856,10 @@ class TestHttpEndpoints:
             resolve_radio_profile(model="IC-7610"),
             data_mode_count=count,
             data_mode_inputs=((5, "LAN"),) if lan_input else (),
+            # MOR-6545: the network input is the typed ``role = "network"``
+            # entry, so a radio without one drops the role together with the
+            # "LAN" label — the route reads the role first, label next.
+            network_mod_input_source=5 if lan_input else None,
         )
         radio.supports_command = lambda command, *, receiver=None: (
             supports and command == "set_data1_mod_input"

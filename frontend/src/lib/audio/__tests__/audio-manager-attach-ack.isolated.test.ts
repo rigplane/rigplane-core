@@ -115,9 +115,10 @@ const audioStoreDouble = {
   setTxEnabled: vi.fn((_v: boolean) => {}),
   setTxCodecFallback: vi.fn((_v: boolean) => {}),
   setRxError: vi.fn((_v: boolean) => {}),
+  setRxAttemptFailed: vi.fn((_v: boolean) => {}),
   setTxError: vi.fn((_v: boolean) => {}),
 } satisfies Pick<typeof audioStore,
-  'setRxEnabled' | 'setTxEnabled' | 'setTxCodecFallback' | 'setRxError' | 'setTxError'>;
+  'setRxEnabled' | 'setTxEnabled' | 'setTxCodecFallback' | 'setRxError' | 'setRxAttemptFailed' | 'setTxError'>;
 const connectionStoreDouble = {
   setAudioConnected: vi.fn((_v: boolean) => {}),
 } satisfies Pick<typeof connectionStore, 'setAudioConnected'>;

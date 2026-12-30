@@ -12,7 +12,7 @@
  */
 
 import { radio, subscribeRadioState } from '$lib/stores/radio.svelte';
-import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 import {
   getConnectionStatus,
   isConnected,
@@ -24,7 +24,7 @@ import {
   getRadioPowerOn,
   getRadioHealth,
 } from '$lib/stores/connection.svelte';
-import { isRxSilent } from '$lib/stores/rx-silence.svelte';
+import { isRxSilent, isRxAudioStreaming } from '$lib/stores/rx-silence.svelte';
 import {
   getAudioState,
   getRxAudioTargetSnapshot,
@@ -38,7 +38,7 @@ import * as transport from '$lib/transport/ws-client';
 import { fetchInfo, fetchMemoryPage } from '$lib/transport/http-client';
 import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/transport/controller-client';
 import { audioManager } from '$lib/audio/audio-manager';
-import { makeAudioRoutingHandlers } from './commands/panel-commands';
+import { makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor } from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
 import { systemController } from './system-controller';
@@ -97,6 +97,17 @@ class FrontendRuntime {
   private _bootstrapTeardown: Promise<void> | null = null;
   private _capabilitiesUnsubscribe: (() => void) | null = null;
   private _rxAudioLease: ResourceLease | null = null;
+  private _rxResourceStarted = false;
+  /** MOR-6056: the radio was away since LIVE audio was last (re)asked. */
+  private _rxRadioWasAway = false;
+  /** MOR-6695: a station that never published radio state cannot say when it is ready. */
+  private _rxRadioStateSeen = false;
+  private _rxStartDeferred = false;
+  /** MOR-6872: the remembered listening choices applied in this tab, one
+   *  entry per remembered radio key. A single per-tab flag would let the
+   *  first radio consume the restore for every radio the server switches to
+   *  afterwards in the same tab. */
+  private _monitorChoiceRestoredKeys = new Set<string>();
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -129,14 +140,17 @@ class FrontendRuntime {
   });
 
   constructor() {
-    // TX audio failures reach the operator through the existing notification
+    // Audio failures reach the operator through the existing notification
     // bus; lib/audio must not import transport directly
     // (radio-authority/structural-boundary), so the sink is injected here.
     audioManager.setOperatorNotifier((level, message, code, params) => (
       params
         ? transport.emitLocalNotification(level, message, code, params)
         : transport.emitLocalNotification(level, message, code)
-    ));
+    ), {
+      retryPending: () => this._rxRestartPending(),
+      clearFailures: (codes) => transport.clearLocalNotifications(codes),
+    });
 
     presentationResources.configure('hardware-scope', {
       available: false,
@@ -152,7 +166,11 @@ class FrontendRuntime {
       selected: true,
       driver: {
         start: () => {
-          audioManager.startRx();
+          // The lease's first start belongs to the LIVE press, even if the
+          // resource only became available after the press.
+          const automatic = this._rxResourceStarted;
+          this._rxResourceStarted = true;
+          this._startRxAudio(automatic);
           return audioManager;
         },
         stop: () => {
@@ -233,6 +251,8 @@ class FrontendRuntime {
     return controllerClient.pttStyle;
   }
   get connectionAudio(): boolean { return isAudioConnected(); }
+  /** MOR-1822: the first RX frame of the current LIVE request has arrived. */
+  get rxAudioStreaming(): boolean { return isRxAudioStreaming(); }
   /** MOR-2792: server RX capture is digital silence. */
   get rxSilent(): boolean { return isRxSilent(); }
   get connectionStale(): boolean { return isStale(); }
@@ -413,6 +433,7 @@ class FrontendRuntime {
     let stopController = () => {};
 
     let stopScopePower: (() => void) | undefined;
+    let stopRxResume: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
@@ -420,6 +441,7 @@ class FrontendRuntime {
       cleanupInFlight = (async () => {
         stopController();
         stopScopePower?.();
+        stopRxResume?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -476,13 +498,20 @@ class FrontendRuntime {
 
       // Re-arm a remounted App only after controller admission succeeds.
       this._ended = false;
+      this._monitorChoiceRestoredKeys.clear();
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
       });
       stopScopePower = subscribeRadioState(state => {
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
+        this._resumeRxAfterRadioReturn(state);
       });
+      // A refusal may arrive after the radio is already back; look again then.
+      // Deferred: the manager still latches the refusal after it notifies.
+      stopRxResume = audioManager.onChange(
+        () => queueMicrotask(() => this._resumeRxAfterRadioReturn(radio.current)),
+      );
       transport.connect('/api/v1/ws');
       systemController.connect();
       transport.sendRaw({ type: 'subscribe', streams: ['events'] });
@@ -491,6 +520,9 @@ class FrontendRuntime {
       makeAudioRoutingHandlers().restoreFromStorage();
 
       this._bootstrapCleanup = cleanup;
+      // MOR-6872: a remounted App finds the radio already present — the state
+      // subscription above ran before the session was admitted.
+      this._restoreRememberedMonitor();
       return cleanup;
     } catch (error) {
       stopController();
@@ -546,10 +578,98 @@ class FrontendRuntime {
     };
   }
 
-  setRxLive(live: boolean): void {
+  private _rxRadioReady(state: ServerState | null): boolean {
+    return state?.connection?.radioReady === true && capabilitiesMatchGeneration(state.providerGeneration);
+  }
+
+  private _startRxAudio(automatic = false): void {
+    this._rxRadioWasAway = !this._rxRadioReady(radio.current);
+    if (automatic) {
+      // Away: the resume path asks once, when the radio is ready (MOR-6695).
+      this._rxStartDeferred = this._rxRadioWasAway && this._rxRadioStateSeen;
+      if (!this._rxStartDeferred) audioManager.startRx({ automatic: true });
+    } else {
+      this._rxStartDeferred = false;
+      audioManager.startRx();
+    }
+  }
+
+  /** LIVE is wanted and the resource driver has started, but RX is stopped. */
+  private _rxStoppedUnderDemand(): boolean {
+    if (this._rxAudioLease === null || audioManager.rxEnabled) return false;
+    const resource = presentationResources.snapshot('rx-audio');
+    // The ready state may arrive before the host adopts the driver's handle.
+    return resource.activeHandle !== undefined || resource.pending?.kind === 'start';
+  }
+
+  private _rxRestartPending(): boolean {
+    // A disconnect in progress still delivers state.
+    return this._rxRadioWasAway && this._rxStoppedUnderDemand() && systemController.clientConnected;
+  }
+
+  /**
+   * Resume a deferred restart or a start refused during an outage, even
+   * when the control socket stayed open (MOR-6111). The session becoming
+   * ready also applies the remembered listening choice, once (MOR-6872).
+   */
+  private _resumeRxAfterRadioReturn(state: ServerState | null): void {
+    if (state) this._rxRadioStateSeen = true;
+    if (!this._rxRadioReady(state)) {
+      this._rxRadioWasAway = true;
+      return;
+    }
+    this._restoreRememberedMonitor();
+    if (!this._rxRestartPending()) return;
+    this._startRxAudio(true);
+  }
+
+  /**
+   * MOR-6872: the listening choice remembered for this radio on this computer
+   * (`rememberMonitorChoice`, panel-commands.ts) is applied once per
+   * remembered radio in this tab, when the session is ready: the radio
+   * answers, and its capabilities — which name the radio — belong to the same
+   * provider generation. Only LIVE needs restoring (RADIO is the default),
+   * and it is the LIVE choice itself (`selectLiveMonitor`): nothing reaches
+   * the radio beyond what choosing LIVE sends, and the microphone and PTT are
+   * never touched. A demand already held is the operator's own LIVE press and
+   * is left alone.
+   */
+  private _restoreRememberedMonitor(): void {
+    if (this._bootstrapCleanup === null
+      || !this._rxRadioReady(radio.current)) return;
+    const model = getCapabilities()?.model;
+    if (!model) return;
+    if (this._monitorChoiceRestoredKeys.has(model)) return;
+    this._monitorChoiceRestoredKeys.add(model);
+    if (readRememberedMonitorChoice(model) !== 'live' || this._rxAudioLease !== null) return;
+    // Somebody muted the server monitor since — another browser, or a page
+    // that never wrote here: restoring LIVE would send the unmute over them
+    // (MOR-2583). Leave the monitor as it is; choosing LIVE by hand still
+    // unmutes exactly as before.
+    if (radio.current?.monitorMute?.on === true) return;
+    // This restore runs inside the radio-state subscriber notification, before
+    // setRadioState syncs the connection store: sendCommand's liveness gate
+    // would still see the previous radioReady and refuse the LIVE unmute that
+    // choosing LIVE by hand sends. A microtask runs after the commit has fully
+    // landed, keeping the restore exactly that LIVE choice.
+    queueMicrotask(() => selectLiveMonitor(true));
+  }
+
+  /**
+   * `options.automatic`: LIVE is demanded by the runtime itself (the
+   * remembered choice, MOR-6872), so the lease's first start is automatic
+   * like every later one — a radio that is not ready yet is asked once when
+   * it is (MOR-6695), and no refusal is reported for a press nobody made.
+   */
+  setRxLive(live: boolean, options?: { automatic?: boolean }): void {
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
+        this._rxResourceStarted = options?.automatic === true;
         this._rxAudioLease = presentationResources.acquire('rx-audio', 'presentation');
+      } else if (!this._ended && (getAudioState().rxError || this._rxStartDeferred)
+        && this._rxStoppedUnderDemand()) {
+        // A LIVE press asks again after either a deferral or a refusal.
+        this._startRxAudio();
       }
       return;
     }

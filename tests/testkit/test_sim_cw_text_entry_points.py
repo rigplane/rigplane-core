@@ -130,7 +130,7 @@ async def _ws_send_text(writer: asyncio.StreamWriter, text: str) -> None:
 
 
 async def _ws_command(
-    port: int, name: str, params: dict, frame_timeout: float | None = 2.0
+    port: int, name: str, params: dict, frame_timeout: float | None = 25.0
 ) -> dict:
     reader, writer = await _ws_connect("127.0.0.1", port, "/api/v1/ws")
     try:

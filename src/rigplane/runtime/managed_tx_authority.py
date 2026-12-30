@@ -53,10 +53,12 @@ from rigplane.runtime.managed_tx_state import (
     TransmitOn,
     reduce_managed_tx,
 )
+from rigplane.runtime.tx_interlock import RfState
 
 logger = logging.getLogger(__name__)
 
 ManagedTxChangeListener = Callable[[], None]
+_PttHold = Callable[[bool], bool]
 
 
 class RadioTxProbe(Protocol):
@@ -138,7 +140,7 @@ class ReleaseVerdict(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ReleaseRecord:
-    """How the last release ended, about a second after it settled (MOR-6459).
+    """The outcome of the settled release's readback window (MOR-6459).
 
     ``reading`` is ``None`` when a new key came before the check, so that the
     radio's state no longer says anything about this release. A record only
@@ -277,6 +279,8 @@ class ManagedTxAuthority:
         attempt_timeout_seconds: float = ATTEMPT_TIMEOUT_S,
         retry_delay_seconds: float = RETRY_DELAY_S,
         radio_tx: RadioTxProbe | None = None,
+        release_readback_is_current: Callable[[int], bool] | None = None,
+        control_rf_state_since: Callable[[float], RfState] | None = None,
     ) -> None:
         if not 0 < attempt_timeout_seconds < float("inf") or not 0 < (
             retry_delay_seconds
@@ -317,10 +321,10 @@ class ManagedTxAuthority:
         # accepted settlement is processed; readback older than this is
         # stale for the verdict even when newer than the key request.
         self._not_transmitting_since: float | None = None
-        # MOR-6459: the settled release whose outcome is still to be read, the
-        # clock reading at which it settled, and the record of the last one.
-        self._release_check: tuple[ActuationDiagnostic, float] | None = None
+        # MOR-6459: pending release diagnostic, settlement time and provider.
+        self._release_check: tuple[ActuationDiagnostic, float, int | None] | None = None
         self._last_release: ReleaseRecord | None = None
+        self._release_readback_is_current = release_readback_is_current
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -336,13 +340,13 @@ class ManagedTxAuthority:
         # Owner of a latched TRANSMIT intent (MOR-3534): the controller session
         # that sent transmit_on, or None for a sessionless one.
         self._transmit_owner: str | None = None
-        # Owner of the PTT whose release is on the books (MOR-5777); a newer
-        # key takes the books over, a confirmed release closes them.
-        self._release_owner: str | None = None
         # MOR-3537: the radio's PTT readback, and the clock reading at which
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
+        # Keep admission and the release retry bound on the same RF projection
+        # as the other control paths. Verdicts use the stricter radio_tx probe.
+        self._control_rf_state_since = control_rf_state_since
         self._idle_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
@@ -407,6 +411,9 @@ class ManagedTxAuthority:
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        _track_hold: Callable[[_PttHold], None] | None = None,
+        _channel_closed: asyncio.Event | None = None,
+        _if_held: Callable[[], bool] | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
         """Start a managed-ingress submission with membership installed.
 
@@ -434,9 +441,13 @@ class ManagedTxAuthority:
                 started=started,
                 expires_at_monotonic=expires_at_monotonic,
                 before_on=before_on,
+                track_hold=_track_hold,
+                channel_closed=_channel_closed,
             )
             if on
-            else self._begin_ptt_operation(False, owner, ready=ready, _started=started)
+            else self._begin_ptt_operation(
+                False, owner, ready=ready, _started=started, if_held=_if_held
+            )
         )
         return self._publish_started_submission(worker, admitted, started)
 
@@ -479,6 +490,8 @@ class ManagedTxAuthority:
         started: asyncio.Future[None] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        track_hold: Callable[[_PttHold], None] | None = None,
+        channel_closed: asyncio.Event | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
         """Register one cancellable positive transition before it can admit."""
         if action not in ("ptt_down", "transmit_on"):
@@ -507,11 +520,31 @@ class ManagedTxAuthority:
             raise TypeError("positive TX readiness must be an existing Future or Task")
         generation = self._provider_generation
         token = self._abort_fence.issue()
+        key_epoch: int | None = None
+
+        def holds(include_pending: bool) -> bool:
+            # Fence membership ends synchronously, including on an external
+            # unkey while admission is still waiting for the command queue.
+            if (
+                include_pending
+                and self._abort_fence._is_pending(token)
+                and not worker.done()
+                and not worker.cancelling()
+                and (channel_closed is None or not channel_closed.is_set())
+            ):
+                return True
+            # An idempotent key has no effect of its own. The epoch also
+            # distinguishes a later key from the same controller session.
+            return key_epoch == self._state.effect_epoch and self._key_intact_locked(
+                owner
+            )
+
         admitted: asyncio.Future[ManagedTxTransition] = (
             asyncio.get_running_loop().create_future()
         )
 
         async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
+            nonlocal key_epoch
             execution: asyncio.Task[ActuationSettled | None] | None = None
             try:
                 if started is not None:
@@ -534,6 +567,7 @@ class ManagedTxAuthority:
                             self._provider_generation == generation
                             and self._abort_fence.is_current(token)
                             and self._abort_fence.remove(token)
+                            and (channel_closed is None or not channel_closed.is_set())
                         ):
                             return ManagedTxTransition(
                                 self._state, ManagedTxOutcome.REJECTED
@@ -555,6 +589,8 @@ class ManagedTxAuthority:
                                 ManagedTxOutcome.REJECTED,
                                 reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
                             )
+                        if track_hold is not None and transition.effects:
+                            key_epoch = transition.state.effect_epoch
                     hook_ran = False
                     if (
                         before_on is not None
@@ -631,6 +667,8 @@ class ManagedTxAuthority:
 
         try:
             self._abort_fence.register(token, cancel_pending, scope=owner)
+            if track_hold is not None:
+                track_hold(holds)
         except BaseException:
             worker.cancel()
             raise
@@ -754,6 +792,7 @@ class ManagedTxAuthority:
         *,
         ready: asyncio.Future[Any] | None = None,
         _started: asyncio.Future[None] | None = None,
+        if_held: Callable[[], bool] | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
         """Build the one cancellable operation and its admission signal."""
         if type(on) is not bool or type(owner) is not str:
@@ -772,7 +811,7 @@ class ManagedTxAuthority:
             asyncio.get_running_loop().create_future()
         )
         if not on:
-            self._cancel_pending_ptt(owner)
+            self.cancel_pending_ptt(owner)
 
         async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
             execution: asyncio.Task[ActuationSettled | None] | None = None
@@ -782,7 +821,15 @@ class ManagedTxAuthority:
                 if on and ready is not None:
                     await asyncio.wait((ready,))
                 async with self._lock:
-                    self._require_ingress_open_locked()
+                    # MOR-6828: an unkey is a release; closed ingress stops
+                    # new keying only.
+                    self._require_ingress_open_locked(release=not on)
+                    if if_held is not None and not if_held():
+                        # Acknowledge the unkey while preserving any newer
+                        # hold in the same session.
+                        return ManagedTxTransition(
+                            self._state, ManagedTxOutcome.ACCEPTED
+                        ), None
                     if token is not None and not (
                         self._provider_generation == generation
                         and self._abort_fence.is_current(token)
@@ -839,7 +886,8 @@ class ManagedTxAuthority:
                 raise
         return worker, admitted
 
-    def _cancel_pending_ptt(self, owner: str) -> None:
+    def cancel_pending_ptt(self, owner: str) -> None:
+        """Revoke this owner's not-yet-admitted keys without waiting."""
         self._pending_abort_cleanup.append(self._abort_fence.cancel_scope(owner))
         self._start_abort_cleanup()
 
@@ -980,7 +1028,13 @@ class ManagedTxAuthority:
         )
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
-        self._cancel_pending_ptt(owner)
+        return await self._disconnect_owner(owner)
+
+    async def _disconnect_owner(
+        self, owner: str, *, if_held: Callable[[], bool] | None = None
+    ) -> ManagedTxOutcome:
+        if if_held is None:
+            self.cancel_pending_ptt(owner)
         async with self._lock:
             if (
                 self._shutdown_requested
@@ -991,7 +1045,9 @@ class ManagedTxAuthority:
             ):
                 return ManagedTxOutcome.REJECTED
             self._require_ingress_open_locked()
-            if self.tx_holder_nowait() != owner:
+            if self.tx_holder_nowait() != owner or (
+                if_held is not None and not if_held()
+            ):
                 return ManagedTxOutcome.REJECTED
             transition = self._force_off_locked()
             self._wakeup.wake()
@@ -1258,6 +1314,7 @@ class ManagedTxAuthority:
                 await asyncio.gather(drain, release, return_exceptions=True)
             if not drained:
                 async with self._lock:
+                    self._note_release(RadioTxReading.UNAVAILABLE)
                     scheduler = self._scheduler_task
                 await self._stop_scheduler(scheduler)
                 await self._cancel_abort_cleanup()
@@ -1328,6 +1385,13 @@ class ManagedTxAuthority:
                     waiter.cancel()
             await asyncio.gather(drained, terminated, return_exceptions=True)
 
+    async def wait_for_pending_release(self) -> None:
+        """Observe an owed OFF without starting or cancelling shutdown."""
+        if self._shutdown_task is not None:
+            await asyncio.wait({self._shutdown_task})
+        else:
+            await self._wait_for_clean_release()
+
     async def _wait_for_clean_release(self) -> None:
         while True:
             await self._release_drained.wait()
@@ -1382,6 +1446,7 @@ class ManagedTxAuthority:
             if self._shutting_down and not from_shutdown:
                 raise RuntimeError("managed TX shutdown is in progress")
             self._closing = True
+            self._note_release(RadioTxReading.UNAVAILABLE)
             scheduler = self._scheduler_task
         await self._stop_scheduler(scheduler)
         await self._finish_abort_cleanup()
@@ -1429,12 +1494,12 @@ class ManagedTxAuthority:
         if (
             action == "ptt_up"
             and owner is not None
-            and owner == self._release_owner
-            and self._release_is_owed_locked()
+            and self._state.intent.kind is ManagedTxIntentKind.RX
+            and not self._abort_fence.unrecorded_tx
         ):
-            # MOR-5777: this owner's transmission was already ended here (its
-            # link was lost, the radio refused the key) and its release is
-            # owed: taken, with nothing more to write.
+            # MOR-6828: accept an idle unkey or leave an owed release to
+            # its existing retries. Unrecorded TX can remain on the air
+            # after those retries give up, even with RX intent.
             return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED), False
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
@@ -1570,22 +1635,26 @@ class ManagedTxAuthority:
             return RadioTxReading.UNAVAILABLE
         return RadioTxReading.NO_ANSWER
 
-    def _arm_release_check_locked(self) -> None:
+    def _arm_release_check_locked(self, generation: int | None) -> None:
         """Schedule the one reading that says how this release ended (MOR-6459)."""
+        self._note_release(RadioTxReading.UNAVAILABLE)
         settled = self._state.last_actuation
         self._last_release = None
-        self._release_check = None if settled is None else (settled, self._clock())
+        if settled is not None:
+            self._release_check = settled, self._clock(), generation
 
-    def _note_release_locked(self, *, superseded: bool = False) -> None:
+    def note_local_tx_start(self) -> None:
+        """Close the pending readback window synchronously as local keying starts."""
+        self._note_release(None)
+
+    def _note_release(self, reading: RadioTxReading | None) -> None:
         """Record how the pending release ended; report only, never act."""
         if self._release_check is None:
             return
-        settled, since = self._release_check
+        settled, _, _ = self._release_check
         self._release_check = None
         self._last_release = record = ReleaseRecord(
-            settled.attempt_id,
-            settled.result,
-            None if superseded else self._radio_tx_reading_since(since),
+            settled.attempt_id, settled.result, reading
         )
         logger.log(
             logging.WARNING
@@ -1661,10 +1730,6 @@ class ManagedTxAuthority:
             self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
-        if self._state.intent.kind is not ManagedTxIntentKind.RX:
-            self._release_owner = self._state.intent.owner_token
-        elif not self._state.release_required:
-            self._release_owner = None
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
             self._release_answering_since = None
@@ -1675,7 +1740,7 @@ class ManagedTxAuthority:
         ):
             self._retry_due = None
             self._not_transmitting_due = None
-            self._note_release_locked(superseded=True)
+            self._note_release(None)
         if transition.outcome is ManagedTxOutcome.APPLIED and (
             isinstance(event, ReleaseGivenUp)
             or (
@@ -1684,7 +1749,12 @@ class ManagedTxAuthority:
                 and event.result is ActuationResult.ACCEPTED
             )
         ):
-            self._arm_release_check_locked()
+            generation = (
+                event.token.provider_generation
+                if isinstance(event, ActuationSettled)
+                else self._provider_generation
+            )
+            self._arm_release_check_locked(generation)
         if self._state_is_clean_locked():
             # A release given up on did not end the transmission: a reading
             # that says transmit still refuses the next key (MOR-3537), and
@@ -1825,8 +1895,20 @@ class ManagedTxAuthority:
             ):
                 self._not_transmitting_due = None
                 self._note_not_transmitting_locked()
-            elif (due := self._release_check_due_locked()) is not None and due <= now:
-                self._note_release_locked()
+            elif self._release_check is not None:
+                _, since, generation = self._release_check
+                if since + RELEASE_CHECK_DELAY_S <= now:
+                    reading = RadioTxReading.UNAVAILABLE
+                    if (
+                        generation is not None
+                        and generation == self._provider_generation
+                        and (
+                            self._release_readback_is_current is None
+                            or self._release_readback_is_current(generation)
+                        )
+                    ):
+                        reading = self._radio_tx_reading_since(since)
+                    self._note_release(reading)
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
         if tot_cut:
@@ -1886,7 +1968,9 @@ class ManagedTxAuthority:
         )
 
     def _radio_answered_since(self, since: float) -> bool:
-        """Whether the radio reported its PTT, either way, after ``since``."""
+        """Whether the retry bound has fresh PTT traffic after ``since``."""
+        if self._control_rf_state_since is not None:
+            return self._control_rf_state_since(since) is not RfState.UNKNOWN
         return any(
             probe(since)
             for name in ("radio_tx_since", "radio_rx_since")
@@ -1924,7 +2008,8 @@ class ManagedTxAuthority:
         """Refuse ingress once shutdown has begun.
 
         ``close_ingress_for_shutdown`` stops new keying only: a release
-        (``force_off``) is still admitted until the shutdown itself starts,
+        (``force_off`` or a ``ptt_up``) is still admitted until the
+        shutdown itself starts,
         as :meth:`is_effect_current` still admits FORCE_RECEIVE. A release
         only adds an obligation the shutdown drain then owes (MOR-4186: the
         release of an aborted startup publication must survive the closed
@@ -1956,11 +2041,15 @@ class ManagedTxAuthority:
 
     def _radio_tx_refusal_locked(self) -> str | None:
         """Refusal code while the radio transmits and Core holds and owes no TX."""
-        if self._radio_tx is None or not self._state_is_clean_locked():
+        if not self._state_is_clean_locked():
             return None
-        if not self._radio_tx.radio_tx_since(self._idle_since):
-            return None
-        return RADIO_TX_REFUSAL
+        if self._control_rf_state_since is not None:
+            transmitting = self._control_rf_state_since(self._idle_since) is RfState.TX
+        else:
+            transmitting = self._radio_tx is not None and self._radio_tx.radio_tx_since(
+                self._idle_since
+            )
+        return RADIO_TX_REFUSAL if transmitting else None
 
     def _pending_settlements_locked(self) -> tuple[_SubmissionCompletion, ...]:
         return tuple(task for task in self._settlement_tasks if not task.done())

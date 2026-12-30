@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
-from rigplane.core.types import bcd_decode, bcd_encode
+from rigplane.core.types import Mode, bcd_decode, bcd_encode
 from rigplane.commands import parse_civ_frame
 from rigplane.scope import ScopeAssembler
 from rigplane_testkit.icom.faults import Direction, FaultPlan, Port
@@ -44,6 +44,7 @@ from rigplane_testkit.icom.simulator_audio import (
     RxAudioFormat,
     TxAudioFormat,
 )
+from rigplane_testkit.transmit_side import TransmitRule, TransmitSide, VfoRecord
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,7 @@ _SUB_PREAMP_STATUS = 0x02
 _SUB_DIGISEL_STATUS = 0x4E
 _SUB_PTT = 0x00
 _SUB_TUNER = 0x01
+_SUB_TX_FREQ = 0x03  # read transmit frequency
 
 # CI-V 0x1A 05 menu items modelled by the simulator, as
 # ``(item, (default, bcd_bytes))``. The four MOD-input sources (0x0091-
@@ -563,6 +565,18 @@ class MockIcomRadio(AudioPortMixin):
             selected VFO; requires ``vfo_ab``. LIVE G7250 over LAN
             (2026-12-07, MOR-5458/MOR-5463). Default False keeps the Icom
             selected/unselected meaning.
+        main_sub_selectors: give the ``25``/``26`` selector byte a fixed
+            meaning (``00`` = MAIN, ``01`` = SUB) whichever receiver is
+            selected; requires ``dual_receiver`` and excludes
+            ``absolute_vfo_selectors``. Documented in the IC-7610 CI-V
+            Reference Guide (2021), p.13; the answers with SUB selected are
+            not recorded. Default False keeps the selected/unselected meaning.
+        transmit_rule: which receiver a key-down uses with Split off and on
+            (:class:`~rigplane_testkit.transmit_side.TransmitRule`); requires
+            ``stateful_ptt``. Each off-to-on PTT change is then recorded in
+            :attr:`key_downs`, and ``1C 03`` answers that receiver's
+            frequency. Default None records nothing and leaves ``1C 03`` to
+            ``recorded_answers``.
         scope_stream: opt-in replay of recorded ``27 00`` scope waves at
             the measured MAIN/SUB cadence. Off by default. Only complete
             frames from the committed ``scope`` window are emitted.
@@ -699,11 +713,14 @@ class MockIcomRadio(AudioPortMixin):
         dual_receiver: bool = False,
         vfo_ab: bool = False,
         absolute_vfo_selectors: bool = False,
+        main_sub_selectors: bool = False,
+        transmit_rule: TransmitRule | None = None,
         scope_stream: bool = False,
         scope_blank_waves: bool = False,
         rx_source: RxSource | None = None,
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
+        antenna_select: bool = False,
         civ_tx_seq_jump: int = 0,
         open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
@@ -763,6 +780,11 @@ class MockIcomRadio(AudioPortMixin):
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
         self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
+        # Antenna selection (CI-V 0x12, opt-in via antenna_select): 0=ANT1,
+        # 1=ANT2, with that connector's RX-ANT byte alongside.
+        self._antenna_select = antenna_select
+        self._antenna_selected: int = 0
+        self._antenna_rx: list[int] = [0, 0]
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -795,6 +817,12 @@ class MockIcomRadio(AudioPortMixin):
         if absolute_vfo_selectors and not vfo_ab:
             raise ValueError("absolute_vfo_selectors requires vfo_ab")
         self._absolute_vfo_selectors = absolute_vfo_selectors
+        if main_sub_selectors and (not dual_receiver or absolute_vfo_selectors):
+            raise ValueError(
+                "main_sub_selectors requires dual_receiver and excludes "
+                "absolute_vfo_selectors"
+            )
+        self._main_sub_selectors = main_sub_selectors
         # MOR-4036: the set of CI-V mode bytes that can carry the DATA flag
         # (None = every mode, today's behaviour — unchanged for all existing
         # tests). When set, a 0x26 SET whose data byte is non-zero for a mode
@@ -908,6 +936,14 @@ class MockIcomRadio(AudioPortMixin):
         # (monotonic time, on).
         self.ptt_transitions: list[tuple[float, bool]] = []
         self.ptt_set_writes: list[tuple[float, bool]] = []
+        # The receiver each off-to-on change transmitted on (``transmit_rule``).
+        self.key_downs: list[VfoRecord] = []
+        self._transmit_rule = transmit_rule
+        if transmit_rule is not None:
+            if not stateful_ptt:
+                raise ValueError("transmit_rule requires stateful_ptt")
+            for split in (False, True):  # refuse a receiver this radio lacks
+                self.vfo(transmit_rule.side(split))
 
         # Fault injection
         self.drop_rate: float = drop_rate  # probability [0,1] of dropping a reply
@@ -972,8 +1008,13 @@ class MockIcomRadio(AudioPortMixin):
         self.civ_silent_after_open_s: float = max(0.0, civ_silent_after_open_s)
         self._civ_silent_armed_for: object = None
         self._civ_silence_token = 0
-        # Power-off notice window (recording w2): after the 0x90 notice the
-        # radio still answers discovery/pings until this deadline, then goes dark.
+        # Power-off notice window (recording w2): non-zero from the 0x90
+        # notice until ``_begin_dark`` runs — in that span the radio answers
+        # discovery and pings only, then goes dark (``_on_packet``). It is a
+        # state, not a wall-clock deadline: the dark phase starts with a loop
+        # timer, and a gate that expired on the clock let a login or token-ack
+        # sent between the recorded ~0.02 s and the timer's run be answered
+        # by a radio that is already dark (MOR-6908).
         self._poweroff_notice_until: float = 0.0
         # Held-open notice window: the (down_for, busy_for) of the dark phase
         # that ``end_notice_window`` starts.
@@ -1083,6 +1124,12 @@ class MockIcomRadio(AudioPortMixin):
         # Callers of ``wait_session_released``, woken by ``_release_session``.
         self._release_waiters: list[asyncio.Future[str]] = []
         self._login_count: int = 0  # accepted logins
+        # Control-plane trail (test diagnostics, MOR-6908): ``(clock, text)``
+        # of what the control port did about a session — logins it answered
+        # with the token each carried, releases and token epochs it ended,
+        # conninfo it accepted, refused or ignored — newest last. A handshake
+        # test that timed out prints it to say which side went quiet.
+        self.control_events: deque[tuple[float, str]] = deque(maxlen=128)
         self._openclose_open_count: int = 0  # CI-V OpenClose(open) received
         self._audio_init()  # audio-port state (RX streamer, TX sink)
 
@@ -1195,6 +1242,10 @@ class MockIcomRadio(AudioPortMixin):
         """True when a session is currently owned (single-owner mode)."""
         return self._owner is not None
 
+    def _note_control(self, text: str) -> None:
+        """Append one line to :attr:`control_events` (test diagnostics)."""
+        self.control_events.append((self.clock(), text))
+
     async def wait_session_released(self) -> str | None:
         """Wait for the held session to end; return why (``last_release_reason``).
 
@@ -1255,7 +1306,29 @@ class MockIcomRadio(AudioPortMixin):
             self.ptt_set_writes.append((time.monotonic(), on))
         if on != self._ptt_state:
             self.ptt_transitions.append((time.monotonic(), on))
+            if on and self._transmit_rule is not None:
+                self.key_downs.append(self.vfo(self._transmit_rule.side(self.split_on)))
         self._ptt_state = on
+
+    @property
+    def split_on(self) -> bool:
+        """The simulator's own Split state (``0F``)."""
+        return self._split_on
+
+    @property
+    def selected_receiver(self) -> TransmitSide:
+        """The receiver the simulator itself has selected (``07 D0``/``D1``)."""
+        return "SUB" if self._selected_receiver else "MAIN"
+
+    def vfo(self, receiver: TransmitSide) -> VfoRecord:
+        """The simulator's own values for *receiver*, whichever is selected."""
+        if receiver == "SUB" and not self._dual_receiver:
+            raise ValueError("this simulated radio has no SUB receiver")
+        if receiver == self.selected_receiver:
+            frequency, mode = self._frequency, self._mode
+        else:
+            frequency, mode = self._unselected_frequency, self._unselected_mode
+        return VfoRecord(receiver, frequency, Mode(mode).name)
 
     # ------------------------------------------------------------------
     # Session-lifecycle test knobs
@@ -1448,6 +1521,7 @@ class MockIcomRadio(AudioPortMixin):
     def _begin_dark(self, down_for: float, busy_for: float) -> None:
         """Start the powered-off window (and the busy window after it)."""
         now = time.monotonic()
+        self._poweroff_notice_until = 0.0  # the notice window is over: dark
         self._down_until = now + down_for
         self._busy_until = self._down_until + busy_for
 
@@ -1540,6 +1614,7 @@ class MockIcomRadio(AudioPortMixin):
         if self._owner is not None:
             logger.debug("Mock: session released (%s) owner=%s", reason, self._owner)
             self._owner = None
+            self._note_control(f"release ({reason})")
             self.released_count += 1
             self.last_release_reason = reason
             waiters, self._release_waiters = self._release_waiters, []
@@ -1567,8 +1642,10 @@ class MockIcomRadio(AudioPortMixin):
         the CI-V stream owner's OpenClose close, hold expiry,
         ``drop_session`` and reboot — while a bare login never does.
         """
-        self._retired_tokens.add(self.token)
-        self.token = (self.token + 0x9E3779B9) & 0xFFFFFFFF
+        old = self.token
+        self._retired_tokens.add(old)
+        self.token = (old + 0x9E3779B9) & 0xFFFFFFFF
+        self._note_control(f"retire 0x{old:08X} -> 0x{self.token:08X}")
 
     def _renewal_live(self, token: int) -> bool:
         """True when a renewal token names the current token epoch.
@@ -1883,12 +1960,13 @@ class MockIcomRadio(AudioPortMixin):
         _log_packet_diagnostic("in", label, data)
         if time.monotonic() < self._down_until:
             return  # reboot window: the radio is "powered off"
-        if (
-            time.monotonic() < self._poweroff_notice_until
-            and not self._poweroff_notice_packet(data)
-        ):
-            # Recorded power-off window (recording w2): right after the 0x90
-            # notice only discovery and pings are still answered.
+        if self._poweroff_notice_until and not self._poweroff_notice_packet(data):
+            # Recorded power-off window (recording w2): from the 0x90 notice
+            # until the dark phase actually begins (``_begin_dark``, a loop
+            # timer) only discovery and pings are answered. The gate ends
+            # with that timer, not with the recorded ~0.02 s on the clock:
+            # in the span between the two a login was accepted and the
+            # conninfo that followed it went dark unheard (MOR-6908).
             return
         if label == "audio":
             # The fault plan covers control/CI-V only (``faults.py``:
@@ -2005,10 +2083,14 @@ class MockIcomRadio(AudioPortMixin):
 
         # Token packets (other than renewals, answered above) and conninfo
         # carrying a retired token: ignored.
-        if n in (0x40, 0x90) and struct.unpack_from("<I", data, 0x1C)[0] in (
-            self._retired_tokens
-        ):
-            return
+        if n in (0x40, 0x90):
+            token = struct.unpack_from("<I", data, 0x1C)[0]
+            if token in self._retired_tokens:
+                self._note_control(
+                    f"ignore {'conninfo' if n == 0x90 else 'token packet'} "
+                    f"sender=0x{sender_id:08X}: token 0x{token:08X} is retired"
+                )
+                return
 
         # Are You There → I Am Here
         if n == _HEADER_SIZE and ptype == _PT_ARE_YOU_THERE:
@@ -2049,6 +2131,9 @@ class MockIcomRadio(AudioPortMixin):
                 self._login_count += 1
                 self._last_login = (addr, sender_id)
                 self._logged_in.add(self._last_login)
+                self._note_control(
+                    f"login sender=0x{sender_id:08X}: token 0x{self.token:08X}"
+                )
                 # An accepted login starts a new radio session: past
                 # CI-V numbering no longer applies (MOR-3361).
                 self._civ_gap.clear()
@@ -2077,6 +2162,11 @@ class MockIcomRadio(AudioPortMixin):
                 if self._owner == (addr, sender_id):
                     self._release_session("token_remove")
                     self._retire_token()
+                else:
+                    self._note_control(
+                        f"token remove sender=0x{sender_id:08X}: no-op, "
+                        f"owner={self._owner}"
+                    )
             else:
                 # No owned session here (default mode): the token is the
                 # credential, not the sender id — the production client
@@ -2131,6 +2221,19 @@ class MockIcomRadio(AudioPortMixin):
                     self._audio_tx_format = TxAudioFormat(
                         codec=data[0x73], sample_rate=tx_sample_rate
                     )
+            error = struct.unpack_from("<I", reply, 0x30)[0]
+            civ_port = struct.unpack_from(">H", reply, 0x42)[0]
+            verdict = (
+                f"busy reject (0x{error:08X})"
+                if error != _ERR_OK
+                else f"accepted civ={civ_port}"
+                if civ_port
+                else "not-ready (civ_port=0)"
+            )
+            self._note_control(
+                f"conninfo sender=0x{sender_id:08X} token="
+                f"0x{struct.unpack_from('<I', data, 0x1C)[0]:08X} -> {verdict}"
+            )
             self._send(proto, reply, addr, "ctrl")
             return
 
@@ -2140,6 +2243,7 @@ class MockIcomRadio(AudioPortMixin):
             self._discovered_control_ids.discard(sender_id)
             self._logged_in.discard((addr, sender_id))
             self._declared_civ_addrs.pop((addr, sender_id), None)
+            self._note_control(f"disconnect sender=0x{sender_id:08X}")
             if self.single_owner and self._owner == (addr, sender_id):
                 self._release_session("disconnect")
                 self._retire_token()
@@ -2875,6 +2979,8 @@ class MockIcomRadio(AudioPortMixin):
 
     def _selector_is_selected(self, selector: int) -> bool:
         """Whether a ``25``/``26`` selector byte addresses the selected VFO."""
+        if self._main_sub_selectors:
+            return selector == self._selected_receiver
         if self._absolute_vfo_selectors:
             return ("A" if selector == 0x00 else "B") == self._selected_vfo_letter
         return selector == 0x00
@@ -3201,6 +3307,28 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_ack(to, frm)
             return self._civ_nak(to, frm)
 
+        # --- Antenna selection (0x12), opt-in via antenna_select ---
+        # A bare read answers the selected antenna plus that connector's
+        # RX-ANT byte (``12 <00|01> <00|01>``, the hamlib icom_get_ant
+        # form); ``12 <ant> <rx>`` selects and answers FB. Anything else
+        # NAKs with no state change. Without the flag the command keeps
+        # the unknown-command NAK fallthrough below.
+        if cmd == 0x12 and self._antenna_select:
+            if not payload:
+                selected = self._antenna_selected
+                return self._civ_frame(
+                    to, frm, 0x12, data=bytes((selected, self._antenna_rx[selected]))
+                )
+            if (
+                len(payload) == 2
+                and payload[0] in (0x00, 0x01)
+                and payload[1] in (0x00, 0x01)
+            ):
+                self._antenna_selected = payload[0]
+                self._antenna_rx[payload[0]] = payload[1]
+                return self._civ_ack(to, frm)
+            return self._civ_nak(to, frm)
+
         # --- PTT / Transceiver status (0x1C) ---
         if cmd == _CMD_PTT:
             if not payload:
@@ -3219,6 +3347,15 @@ class MockIcomRadio(AudioPortMixin):
                 state = 0x01 if self._ptt_state else 0x00
                 return self._civ_frame(
                     to, frm, _CMD_PTT, sub=_SUB_PTT, data=bytes([state])
+                )
+            if sub == _SUB_TX_FREQ and not rest and self._transmit_rule is not None:
+                keyed = self.vfo(self._transmit_rule.side(self.split_on))
+                return self._civ_frame(
+                    to,
+                    frm,
+                    _CMD_PTT,
+                    sub=_SUB_TX_FREQ,
+                    data=bcd_encode(keyed.frequency_hz),
                 )
             if (
                 sub == _SUB_TUNER

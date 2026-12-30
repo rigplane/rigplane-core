@@ -104,7 +104,7 @@
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onMount } from 'svelte';
   import { Radio, Cable, Activity, Volume2, ArrowDownUp, Power, Unplug, Palette, Monitor, Tv, SlidersHorizontal, Bug } from 'lucide-svelte';
-  import { bindHostRadioControls, getHostUi, getLayoutOptions, readHostDeclaration } from '$lib/local-extensions/host-ui';
+  import { bindHostRadioControls, getHostUi, getLayoutOptions, readHostDeclaration, resolveLayoutDisplay } from '$lib/local-extensions/host-ui';
   import ThemePicker from '../controls/ThemePicker.svelte';
   import ManagedTotStatusControl from '../controls/ManagedTotStatusControl.svelte';
   import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
@@ -156,16 +156,17 @@
     declared = new Set<SemanticSurfaceName>(),
   }: Props = $props();
 
-  // Canonicalize legacy 'lcd' to 'lcd-cockpit' for UI binding — the persisted
-  // value may still be 'lcd' (from pre-#889 installs), but the dropdown only
-  // exposes 'lcd-cockpit' / 'lcd-scope'. Without normalization the <select>
-  // would show no highlighted option for legacy users (codex P2 on PR #913).
-  let layoutMode = $derived.by<LayoutMode>(() => {
-    const raw = getLayoutMode();
-    return raw === 'lcd' ? 'lcd-cockpit' : raw;
-  });
-  // Shared catalogue keeps release filtering identical to the extension API.
-  const skinOptions = getLayoutOptions();
+  // Canonicalize for UI binding: legacy 'lcd' shows as 'lcd-cockpit' (the
+  // persisted value may still be 'lcd' from pre-#889 installs), and a saved
+  // 'auto' shows as 'standard' (MOR-6667: the list has one Standard entry;
+  // codex P2 on PR #913 for the original lcd case), and a saved
+  // two-receiver layout on a one-receiver radio shows its manifest fallback
+  // instead of a blank select. `resolveLayoutDisplay` is the shared mapping
+  // the settings panel uses too.
+  const layoutMode = $derived(resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps));
+  // Shared catalogue keeps release filtering identical to the extension API;
+  // reactive so two-receiver entries leave once capabilities arrive.
+  const skinOptions = $derived(getLayoutOptions(undefined, runtime.caps));
   const hostDeclaration = readHostDeclaration();
 
   function handleSkinChange(ev: Event) {
@@ -616,7 +617,7 @@
         onchange={handleSkinChange}
       >
         {#each skinOptions as opt (opt.value)}
-          <option value={opt.value}>{opt.label}</option>
+          <option value={opt.value} title={opt.hint}>{opt.label}</option>
         {/each}
       </select>
     </label>
@@ -682,7 +683,9 @@
      than the red fault tone used for a real disconnect. */
   .bad-link-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     margin-left: 2px;
     text-transform: uppercase;
@@ -696,13 +699,18 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     white-space: nowrap;
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dark branch keeps today's inherited state colour exactly. */
+    color: light-dark(var(--v2-text-bright), var(--indicator-color));
   }
 
   /* MOR-1791: TX codec fallback — a working state, so it borrows the
      yellow "degraded" tone rather than the red fault tone. */
   .codec-fallback-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -988,7 +996,7 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
     padding: 0;
@@ -1006,7 +1014,9 @@
     border-bottom: 1px solid rgba(192, 132, 252, 0.2);
     font-size: 13px;
     font-weight: 600;
-    color: #C084FC;
+    /* MOR-6393: the station name takes a readable theme colour in light
+       themes (unchanged purple in dark themes). */
+    color: light-dark(var(--v2-text-bright), #C084FC);
   }
 
   .np-close {

@@ -12,8 +12,7 @@ import pytest
 
 from rigplane.rigctld import protocol
 from rigplane.rigctld.contract import RigctldConfig
-from rigplane.rigctld.dump_state import dump_state_with_radio_facts
-from rigplane.rigctld.handler import RigctldHandler, _CIV_DUMP_STATE
+from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer, _MAX_PENDING_CLIENT_RESPONSES
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.channel_attach import ChannelAttachedAck, RIGCTL_MAX_FRAME_BYTES
@@ -226,15 +225,50 @@ async def test_only_peer_close_cancels_session_retirement(
         finish_close.set()
 
 
+#: MOR-6449: the exact ``\dump_state`` reply the handler serves for this
+#: test's profile-less stub radio — protocol version 1, Hamlib's Dummy
+#: model 1 (no profile names a number), and empty preamp/attenuator
+#: lists, closed by ``targetable_vfo``/``done``. Stated literally so a
+#: fact-line regression fails HERE, not only in the per-radio snapshot
+#: tests: the previous version rebuilt the expectation with
+#: ``dump_state_with_radio_facts``, the same helper the handler uses, so
+#: both sides of the comparison moved together.
+_PROFILE_LESS_DUMP_STATE = (
+    "1\n"
+    "1\n"
+    "1\n"
+    "100000.000000 60000000.000000 0x1ff -1 -1 0x3 0xf\n"
+    "0 0 0 0 0 0 0\n"
+    "1800000.000000 60000000.000000 0x1ff 5000 100000 0x3 0xf\n"
+    "0 0 0 0 0 0 0\n"
+    "0x1ff 1\n"
+    "0 0\n"
+    "0x1ff 3000\n"
+    "0x1ff 2400\n"
+    "0x1ff 1800\n"
+    "0 0\n"
+    "9999\n"
+    "9999\n"
+    "0\n"
+    "0\n"
+    "0\n"
+    "0\n"
+    "0x00011B3E\n"
+    "0x00011B3E\n"
+    "0x5401791B\n"
+    "0x0001791B\n"
+    "0\n"
+    "0\n"
+    "targetable_vfo=0x3\n"
+    "done\n"
+)
+
+
 async def test_thousands_of_mixed_lines_use_real_parser_scheduler_and_carrier(
     carrier: _Carrier, virtual_clock: VirtualClock
 ) -> None:
     path = carrier
-    dump_lines = dump_state_with_radio_facts(
-        _CIV_DUMP_STATE, path.radio, None, hamlib_model_id=None
-    )
-    dump_lines[0] = "1"
-    dump = "\n".join([*dump_lines, "targetable_vfo=0x3", "done"]) + "\n"
+    dump = _PROFILE_LESS_DUMP_STATE
     group = "f\n\n \nunknown-command\nf m\n\\dump_state\nf\n\n"
     ordinary = "14074000\nRPRT -4\nRPRT -4\nRPRT -1\n" + dump + "14074000\n"
     expected = ""

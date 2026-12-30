@@ -11,6 +11,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Icom LAN: `probe_lan_radio` and `discover_lan_radios` accept `holds_no_session=True`, which says goodbye (DISCONNECT) to radios that answered, so that a radio serving only the computer it answered last is free for other computers again. The default is `False` and sends nothing, and the command-line discovery keeps it: the radio takes a goodbye as the end of the whole session its sender's computer holds with it, whatever program holds it, so a probe that always said goodbye ended a live connection from the same computer. Pass `True` only when nothing else on this computer is connected to the radio. That has to hold for the whole call, so do not connect while it runs. `probe_lan_radio` says goodbye only to a reply from the probed address. (MOR-6784)
+
+### Fixed
+
+- Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+- Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
+
+## [3.6.12] - 2026-12-27
+
+### Changed
+
+- The layout list has one "Standard" entry instead of "Auto" and "Standard", offers two-receiver layouts only on radios with two receivers, and each entry has a tooltip. (#5602)
+
+### Fixed
+
+- A client keeps control of the radio while the radio is slow to answer; before, control could be dropped after six seconds on a healthy connection. (MOR-6850)
+- A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
+- Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
+- Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
+- The Undo offer after editing a memory channel in RigPlane stays until the undo succeeds, and is no longer shown on the radio tab. (MOR-6318)
+- Exporting memory channels to CSV and importing them again keeps the real mode. (MOR-6530)
+- Library panels return to where they were and keep their content when collapsed or moved. (MOR-6341)
+- A remote client that may key the radio can also send and stop CW. (#5567)
+- After a gap in network (LAN) audio, a late packet from before the gap no longer adds delay. (#5561)
+- The network sound input is found on radios that call it something other than "LAN". (MOR-6545)
+- Over LAN, the radio's CI-V echo of a value RigPlane has just written is no longer recorded as a reading from the radio. (MOR-6633)
+- Control programs using RigPlane's rigctld port: attenuator, ANF, APF, TONE and TSQL requests for VFOB act on the second receiver or are refused, and RF gain is reported as not available where the radio has none. With an external rigctld, small frequency steps are no longer reported as refused, and an SWR below 1.0 is rejected. (MOR-6503, MOR-6449, MOR-6471)
+- The "AGC off" note is shown only while the meter shows the received signal. (MOR-6449)
+- The More panel no longer closes by itself right after opening. (#5596)
+
+## [3.6.11] - 2026-12-26
+
+### Added
+
+- Icom LAN: the log and the support report now record what the radio said around a lost session: whether it still accepted RigPlane's session keep-alive (token renewal), whether it ended the session itself, and how long ago each of its ports last heard from the radio. (MOR-6735)
+
+### Fixed
+
+- Audio sent to WSJT-X and other digital-mode programs through the virtual cable keeps a steady pitch when the network delivers it unevenly; before, the pitch wandered with the delivery delay and whole FT8 slots were lost. The sound reaches the program a little later than before (about 0.1-0.3 s). Radio sound played on the local speakers goes through the same buffer, which now holds 300 ms instead of 150 ms before playback starts or resumes, so it is also delayed a little. (MOR-6741)
+- After the radio link drops and returns with LIVE on, the page asks for the sound once, when the radio is ready again, instead of on every reconnect attempt, and the note "The radio is not answering, so its audio could not start…" no longer stays on screen while the sound plays. A LIVE press is still sent at once. (MOR-6717, MOR-6695)
+- CAT programs that use RigPlane's rigctld port (such as WSJT-X) now ride out many short radio reconnects: a CAT read, or a frequency, mode, VFO or split set, that has not yet been sent waits up to 10 s for the radio to answer again. It can still return an error: the TS-2000 CAT port does not wait, a command already on its way when the link dropped can fail, and a held set can be dropped: for example, a frequency or mode set is not sent if RigPlane read a value before the gap and the radio then reports a different one. Other held settings are not checked this way. Transmit requests and releases are never held. (MOR-6735)
+- With a radio connected through an external rigctld, a transmit request from a CAT program no longer waits for the next polling cycle and the reads queued ahead of it; with a slow rigctld it used to time out. (MOR-6719)
+- A transmit press whose result RigPlane could not confirm (the link was lost right after the press, or the radio's answer did not arrive in time) is now reported as refused: the page says "The station could not start transmission." and CAT programs get an error. Before, it answered success although RigPlane had attempted to release the transmitter for safety. A quick tap released while the key command was still on its way is not a refusal. (MOR-6617)
+- On the latch-style PTT button, a press released before the microphone was ready no longer keys the radio for a moment afterwards; the microphone is stopped on release. A press that was already sent keeps its 300 ms double-tap window. A cancelled press whose microphone start is still finishing no longer blocks the next one: a second press, or the second tap that latches transmission, starts the microphone without waiting for it and keeps it when that first start ends. (MOR-6270)
+- Quitting while the radio link is down during a transmission RigPlane started now tries once more to release the transmitter if the link comes back within the 3-second quit window. The release can still fail, leaving the radio transmitting: check the radio. Quitting can take up to a second longer. (MOR-6714)
+- On Python 3.11, the server could hang forever on stop when a radio or client reply arrived at the same moment; it no longer does. (MOR-6664)
+
+## [3.6.10] - 2026-12-25
+
+### Fixed
+
+- LIVE sound comes back by itself after a USB radio is switched off and on, and pressing LIVE after a failed start asks for the sound again. (MOR-6690)
+
+## [3.6.10rc1] - 2026-12-25
+
+### Added
+
+- New radio Memory window: the radio's channels with search and recall by click, Store and Clear for radio channels, a way back to the VFO, an "In RigPlane" list kept in the browser with save, edit, rename and undo, and CSV export and import of that list. (MOR-6204)
+- After a lost link, the automatic reconnect logs in afresh instead of repeating a refused connection request, and the window says when the radio reports it is in use. The banner now has "Stop trying" and, after a stop, "Try again". (MOR-6437, MOR-6378)
+- Xiegu G7250 and Icom IC-9700 over the network: RigPlane warns when the radio is not set to take sound from the network, and can set it. On the IC-9700, TCI DIGU/DIGL and rigctld with `--wsjtx-compat` now set the radio to take DATA sound from the network (from the Icom guide; not checked on a radio). (MOR-6459)
+- Xiegu G7250: the antenna tuner (ATU, TUNE) can be controlled, and DATA mode over USB. Over the network, digital programs work in plain USB/LSB. (MOR-6499)
+- Radios connected through external rigctld now have S, power and SWR meters where Hamlib offers them; RigPlane's own rigctld server reports the served radio's model number, preamp and attenuator steps. (MOR-3879, MOR-6177)
+- `rigplane discover --hamlib-validate` reports the model number the endpoint gave and whether it answered at all. (MOR-6228)
+- The support report now records how the last transmit release ended, as the radio reported it. (MOR-6459)
+
+### Changed
+
+- The display-only "Dual SDR Face" layout is no longer offered in the layout menu; a saved choice of it opens AUTO. (MOR-6565)
+- LCD Peer Split, LCD Unified Instrument and LCD Panadapter are no longer offered in the layout menu; on two-receiver radios they had no transmit button, frequency entry or VFO choice. A saved choice of one of them now opens LCD Cockpit.
+
+### Documentation
+
+- The `--read-only` help and docs of `validate` and `radio-validate` say that closing the connection may send one PTT-off. (MOR-5363)
+
+### Fixed
+
+- Antenna selection from the web window works again on Icom radios with two antenna connectors: the window reads and shows the selected antenna, and the first ANT 1 / ANT 2 press sends the command. Switching to a connector for the first time turns its RX-ANT off if it was on and not yet read. (MOR-4876)
+- External rigctld radios: the output-power setting is no longer read or offered, because Hamlib 4.7.x could leave Kenwood-protocol radios at minimum transmit power; meters are unchanged. `rigplane meter` no longer fails on these radios. (MOR-6660)
+- A frequency the radio refuses is reported as refused instead of silently jumping back; the read taken right after the change no longer counts as confirmation. (MOR-6250)
+- Radios whose S-meter stops while AGC is off (FTX-1, FT-991A) now say so in a tooltip on the meter. (MOR-6252)
+- The page says when the radio looks switched off, instead of showing its last values as live; TX and UNKEY stay reachable meanwhile. (MOR-5777)
+- With SUB selected, the FTX-1 preamp, RIT/XIT and rigctld levels now act on SUB; XIT is greyed out with an explanation in split when the other side transmits. On dual-receiver Icom radios, rigctld AF, RF gain and squelch commands for SUB no longer change MAIN. (MOR-6307, MOR-6284, MOR-6250, MOR-6498)
+- External rigctld: preamp steps and the RF gain, AF level, NB, NR and attenuator controls now follow what the radio's daemon offers; a radio that stops answering is reported as not responding. (MOR-6232, MOR-181, MOR-6327)
+- After a network cut of up to about 80 seconds, a LAN radio is usable again within about two seconds after the network returns: RigPlane resumes the session the radio still holds instead of logging in again. (MOR-6378)
+- Pressing Connect while RigPlane is reconnecting makes it try at once instead of answering with an error. (MOR-6378)
+- A restart no longer waits an extra 30 seconds when the radio ignores the first search for it, and such a radio is no longer reported as in use; a radio that is in use no longer turns a stereo setup into mono. (MOR-6378)
+- The window reconnects within a few seconds after a long network outage. (MOR-6378)
+- With the radio switched off, the radio view no longer flickers while RigPlane tries to reach it; a transmission asked for while the radio is away never starts later. (MOR-6111)
+- Quitting during a transmission the app started now restores a lost radio link and releases the transmitter before closing. (MOR-6465)
+- Yaesu: quitting while the link to the radio is coming back now releases the transmitter in time. (MOR-6619)
+- PTT release is acted on at once, even while another command of the session is still running; a tap released before the station could key no longer keys at all. (MOR-6604)
+- Stopping a transmission from the page now also works when the network loses or delays commands, and UNKEY reacts as soon as it is pressed. On a sideways-held phone, PTT stays in place and reads TX LOCK with UNKEY beside it. (MOR-5766, MOR-6429)
+- RigPlane no longer ends a transmission you started on the radio itself or from another program when the connection drops, when it quits or when it starts; a transmission RigPlane started is still ended. (MOR-6200)
+- The stop button now ends a transmission even in a window that lost control of the station, and the page says when the station has not confirmed the stop. On phones, messages no longer cover the frequency or the transmit buttons. (MOR-6352, MOR-6428)
+- A transmit command from a CAT program right after the radio reconnects is no longer refused. (MOR-6447)
+- A failed microphone on one page no longer ends a transmission that page did not start. (MOR-6458)
+- A page opened on the station whose control session request failed at load now keeps asking for one, so a locked transmission ends when that page loses its link. (MOR-4646)
+- On a phone, a lost radio link now dims everything that shows old values, and nothing covers the frequency or the keys when the phone is held sideways. (MOR-6322, MOR-6431)
+- On the phone, the notice about the MOD input is readable and no longer covers the keys. (MOR-6531)
+- Floating windows no longer open over the PTT and UNKEY buttons on a first start; where there is no room they open collapsed. (MOR-6412)
+- Frequency entry selects its text on open, clears after sending, and says which ranges are accepted instead of ignoring a value the radio cannot tune. (MOR-6382)
+- The broadcast station hint in the top bar now names only a station on the tuned channel (within 2 kHz), says "By schedule", and updates when the scheduled broadcast ends. (MOR-6492)
+- FT-991A: the CW break-in delay slider shows milliseconds (30-3000 ms) instead of 0-255 %. (MOR-6305)
+- Phone view: the waterfall keeps running when the spectrum above it is scrolled out of view. (MOR-5711)
+- With split Twin PBT, dragging the filter edge on the panorama now follows the pointer in AM, CW and RTTY. (MOR-6145)
+- A scope mode, span, edge or fixed-edge setting chosen with a scope command stays on the radio after the last page closes. (MOR-6156)
+- After a short interruption of LAN receive audio, the playback delay returns to normal within about a minute instead of staying at its maximum. (MOR-6520)
+- LAN receive audio no longer risks a click where the playback delay is shortened after an interruption. (MOR-6538)
+- A late wakeup of LAN receive audio plays the held packets instead of dropping them, so no sound is lost while catching up.
+- Xiegu G7250 over the network: computer sound is transmitted every time, not only in the first transmission after connecting. (MOR-6522)
+- Fixed: a serial radio's answer could be lost, so a command the radio had carried out was reported as timed out. (MOR-6489)
+- The hardware validation RX-audio check no longer counts the time to open the sound device against its capture window. (MOR-6423)
+
 ## [3.6.9] - 2026-12-23
 
 ### Fixed
@@ -5613,7 +5728,8 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
 - Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
-[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.3.0...HEAD
+[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12...HEAD
+[3.6.12]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0
 [3.3.0rc5]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc4...v3.3.0rc5
 [3.3.0rc4]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc3...v3.3.0rc4
