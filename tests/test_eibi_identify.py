@@ -153,3 +153,22 @@ async def test_stations_of_one_channel_rank_by_target_area(
     provider = await _provider(tmp_path, rows)
     entries = provider.identify(9_420_000, region=region)
     assert [entry["station"] for entry in entries] == [*order, "Next channel"]
+
+
+async def test_equal_distance_keeps_channel_order_before_regional_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tuned to 9,420 kHz, 9,419 and 9,421 kHz are equally far (MOR-6492).
+
+    The regional priority ranks entries of one channel only: the nearer
+    channel in catalogue order comes first even when the farther channel
+    aims at the region and the nearer one does not.
+    """
+    _set_utc(monkeypatch, _NOON)
+    rows = b"""\
+9419;0000-2400;;CHN;Far side;M;CHN;a;1;;
+9421;0000-2400;;CUB;Near side;E;ENA;a;1;;
+"""
+    provider = await _provider(tmp_path, rows)
+    entries = provider.identify(9_420_000, region="US")
+    assert [entry["station"] for entry in entries] == ["Far side", "Near side"]

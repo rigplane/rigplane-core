@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -184,6 +184,21 @@ _LANG_NAMES: dict[str, str] = {
     "-TS": "Time Signal",
     "-TY": "Digital/RTTY",
 }
+
+
+class EiBiIdentifyResponse(TypedDict):
+    """The `/api/v1/eibi/identify` reply (MOR-6492).
+
+    ``stations`` are the scheduled entries within tolerance of ``freq_hz``,
+    ``freq_hz`` echoes the asked frequency, and ``amateur`` says whether that
+    frequency is in an amateur segment of the server's band-plan region. All
+    three fields are always present; a client must reject a reply without
+    them instead of naming a station from the schedule alone.
+    """
+
+    stations: list[dict[str, Any]]
+    freq_hz: int
+    amateur: bool
 
 
 @dataclass
@@ -807,9 +822,10 @@ class EiBiProvider:
     ) -> list[dict[str, Any]]:
         """Name the stations scheduled now on the channel at a frequency.
 
-        Returns entries within tolerance, sorted by distance from freq, on one
-        channel those aimed at the band-plan *region* first; each
-        carries ``on_air_for_s``, the seconds until it leaves the schedule.
+        Returns entries within tolerance, sorted by distance from freq, then
+        by channel, and only within one channel those aimed at the band-plan
+        *region* first; each carries ``on_air_for_s``, the seconds until it
+        leaves the schedule.
         """
         if not self._loaded:
             return []
@@ -819,7 +835,7 @@ class EiBiProvider:
         tol_khz = tolerance_hz / 1000
 
         targets = _REGION_TARGETS.get(region or "", frozenset())
-        candidates: list[tuple[float, bool, EiBiStation]] = []
+        candidates: list[tuple[float, float, bool, EiBiStation]] = []
         lo = freq_khz - tol_khz
         hi = freq_khz + tol_khz
         start_idx = bisect.bisect_left(self._by_freq, lo, key=lambda s: s.freq_khz)
@@ -828,12 +844,15 @@ class EiBiProvider:
                 break
             if s.is_on_air(utc_now):
                 dist = abs(s.freq_khz - freq_khz)
-                candidates.append((dist, s.target not in targets, s))
+                # At an equal distance the channels keep their own order: the
+                # regional priority ranks entries of one channel only, never a
+                # farther channel above a nearer one (MOR-6492).
+                candidates.append((dist, s.freq_khz, s.target not in targets, s))
 
-        candidates.sort(key=lambda x: x[:2])
+        candidates.sort(key=lambda x: x[:3])
         return [
             {**s.to_dict(), "on_air_for_s": s.on_air_for_s(utc_now)}
-            for _, _, s in candidates[:5]
+            for _, _, _, s in candidates[:5]
         ]
 
     def get_bands(self) -> list[dict[str, Any]]:

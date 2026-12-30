@@ -75,9 +75,18 @@ def _eibi_station(khz: float, name: str) -> dict:
     from rigplane.web.eibi import EiBiStation
 
     return EiBiStation(
-        freq_khz=khz, time_start=0, time_end=2400, days="", country="USA",
-        station=name, language="E", target="NAm", remarks="", persistence=1,
-        start_date="", end_date="",
+        freq_khz=khz,
+        time_start=0,
+        time_end=2400,
+        days="",
+        country="USA",
+        station=name,
+        language="E",
+        target="NAm",
+        remarks="",
+        persistence=1,
+        start_date="",
+        end_date="",
     ).to_dict()
 
 
@@ -123,7 +132,14 @@ def _render_host_api_v3_documents() -> Any:
     _observe(server, FieldPath.receiver("0", "freq_mode", "freq_hz"), 14_205_000)
     fields = server.build_public_state()["fieldStatus"]
     return {
-        "station": {"stations": [_eibi_station(14_074, "Host Test Station")]},
+        # The station reply mirrors the `/api/v1/eibi/identify` contract
+        # (`EiBiIdentifyResponse`): the asked frequency echoed back and its
+        # amateur flag always ride along with the entries.
+        "station": {
+            "stations": [_eibi_station(14_074, "Host Test Station")],
+            "freq_hz": 14_074_000,
+            "amateur": True,
+        },
         "fields": {"main.freqHz": fields["main.freqHz"]},
     }
 

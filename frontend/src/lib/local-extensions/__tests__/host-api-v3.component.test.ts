@@ -94,8 +94,10 @@ async function start(receivers: 1 | 2, beforeCapabilities?: () => void) {
 }
 
 // The station reply and the observed ``main.freqHz`` field status are the
-// HTTP producer's own documents (the ``EiBiStation`` serializer and the web
-// server's ``build_public_state``), committed as a fixture — regenerate with
+// HTTP producer's own documents (the ``EiBiStation`` serializer inside the
+// ``/api/v1/eibi/identify`` reply envelope — ``stations`` plus the echoed
+// ``freq_hz`` and the ``amateur`` flag — and the web server's
+// ``build_public_state``), committed as a fixture — regenerate with
 // ``uv run python scripts/gen_frontend_producer_fixtures.py``; currency is
 // pinned by ``tests/web/test_frontend_producer_fixtures.py``. The suite must
 // not spawn ``uv run python`` at test time: on a saturated 4-CPU slot the

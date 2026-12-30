@@ -623,7 +623,7 @@ async def _handle_route_eibi_identify(
 ) -> None:
     """Answer the EiBi identify query, with the FCC fallback for US AM."""
     from . import server as _server_mod  # noqa: TID251
-    from .eibi import IDENTIFY_TOLERANCE_HZ  # noqa: TID251
+    from .eibi import IDENTIFY_TOLERANCE_HZ, EiBiIdentifyResponse  # noqa: TID251
 
     freq = int((query or {}).get("freq", ["0"])[0])
     tol = int((query or {}).get("tolerance", [IDENTIFY_TOLERANCE_HZ])[0])
@@ -638,12 +638,13 @@ async def _handle_route_eibi_identify(
         except Exception:
             logger.debug("fcc identify fallback failed")
 
+    body_obj: EiBiIdentifyResponse = {
+        "stations": matches,
+        "freq_hz": freq,
+        "amateur": server._band_plan.in_amateur_segment(freq),
+    }
     body = json.dumps(
-        {
-            "stations": matches,
-            "freq_hz": freq,
-            "amateur": server._band_plan.in_amateur_segment(freq),
-        },
+        body_obj,
         separators=(",", ":"),
     ).encode()
     await _server_mod._send_response(

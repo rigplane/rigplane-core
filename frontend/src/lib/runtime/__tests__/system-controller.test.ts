@@ -317,6 +317,54 @@ describe('SystemController HTTP-polling registration removal (A10)', () => {
   });
 });
 
+describe('SystemController identifyFrequency reply contract (MOR-6492)', () => {
+  const fetchMock = vi.fn();
+  const { controller } = fixture();
+
+  const station = {
+    station: 'Station A', freq_khz: 14074, language_name: 'English',
+    country: 'USA', target: 'NAm', remarks: '', band: 'Other',
+    days: '', time_str: '0000-2400', on_air: true,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  function reply(body: unknown): void {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => body } as Response);
+  }
+
+  it('passes a contracted reply through', async () => {
+    reply({ stations: [station], freq_hz: 14_074_000, amateur: true });
+    await expect(controller.identifyFrequency(14_074_000)).resolves.toEqual({
+      stations: [station], freq_hz: 14_074_000, amateur: true,
+    });
+  });
+
+  it.each([
+    ['no freq_hz', { stations: [station], amateur: true }],
+    ['no amateur', { stations: [station], freq_hz: 14_074_000 }],
+    ['amateur as string', { stations: [station], freq_hz: 14_074_000, amateur: 'yes' }],
+    ['stations as null', { stations: null, freq_hz: 14_074_000, amateur: true }],
+    ['stations as object', { stations: {}, freq_hz: 14_074_000, amateur: true }],
+    ['nameless entry', { stations: [{ freq_khz: 14074 }], freq_hz: 14_074_000, amateur: true }],
+    ['frequencyless entry', { stations: [{ station: 'Station A' }], freq_hz: 14_074_000, amateur: true }],
+    ['a bare array', [{ stations: [station], freq_hz: 14_074_000, amateur: true }]],
+    ['null', null],
+  ])('rejects %s: names no station', async (_name, body) => {
+    reply(body);
+    await expect(controller.identifyFrequency(14_074_000)).resolves.toBeNull();
+  });
+});
+
 describe('SystemController credential-free HTTP', () => {
   const fetchMock = vi.fn();
 

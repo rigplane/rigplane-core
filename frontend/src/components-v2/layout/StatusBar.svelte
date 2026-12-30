@@ -111,6 +111,7 @@
   import SendReportDialog from '../dialogs/SendReportDialog.svelte';
   import { runtime, type EibiStation } from '$lib/runtime';
   import { watchCarrier } from '$lib/runtime/carrier-watch';
+  import { rfState } from '$lib/semantic/rx-tx-surface';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { t } from '$lib/i18n';
   import {
@@ -350,14 +351,32 @@
     } catch {
       // Mounted without the provider: no transmission of ours to leave out.
     }
-    const stop = watchCarrier(runtime.scope.stream('hardware'), carrierChannelHz, {
-      transmitting: () => {
-        const tx = txController?.snapshot();
-        return tx?.radioTx === 'on' || tx?.txRisk === 'confirmed-on';
-      },
-      onChange: (present) => { carrierPresent = present; },
-    });
-    return () => { stop(); carrierPresent = false; };
+    const stream = runtime.scope.stream('hardware');
+    const channelHz = carrierChannelHz;
+    const isTransmitting = (): boolean => {
+      // The one shared TX rule (`rx-tx-surface.ts`), never a local copy:
+      // a positively observed ON or a confirmed-on risk.
+      const tx = txController?.snapshot();
+      return tx !== null && tx !== undefined && rfState(tx) === 'transmitting';
+    };
+    let stopWatch: (() => void) | null = null;
+    const startWatch = () => {
+      stopWatch?.();
+      carrierPresent = false;
+      stopWatch = watchCarrier(stream, channelHz, {
+        transmitting: isTransmitting,
+        onChange: (present) => { carrierPresent = present; },
+      });
+    };
+    startWatch();
+    // A confirmed transmission clears the hint and the accumulated window
+    // even when no panorama line arrives to poll it: short transmissions
+    // send no lines, and a TX-frozen panorama stops them for up to two
+    // seconds (MOR-6492).
+    const stopTxWatch = txController?.subscribe((tx) => {
+      if (rfState(tx) === 'transmitting') startWatch();
+    }) ?? null;
+    return () => { stopTxWatch?.(); stopWatch?.(); carrierPresent = false; };
   });
   // A popup that went away with its hint must not keep the lookups paused.
   $effect(() => {
@@ -370,12 +389,25 @@
   // timer never fired while the radio streamed state.
   let activeFrequencyHz = $derived(getActiveFrequencyHz());
 
+  // Every lookup owns a generation: a slow reply for a previous request —
+  // or a previous region at this same frequency — must not overwrite the
+  // newer hint when it arrives last (MOR-6492).
+  let identifyEpoch = 0;
+
   async function identifyStation(freq: number): Promise<void> {
+    const epoch = ++identifyEpoch;
+    const region = getBandPlanRegion();
     lastIdentifiedFreq = freq;
-    lastIdentifiedRegion = getBandPlanRegion();
+    lastIdentifiedRegion = region;
     const result = await runtime.system.identifyFrequency(freq);
-    if (freq !== lastIdentifiedFreq) return; // a later lookup owns the hint
-    identified = result?.stations?.[0] ?? null;
+    if (epoch !== identifyEpoch) return; // a later lookup owns the hint
+    // The reply echoes its asked frequency; a mismatch is not ours. And the
+    // `amateur` flag follows the region asked for: if the region moved on
+    // mid-flight (no newer lookup owns the hint yet, e.g. an open popup
+    // held it), the flag belongs to the old region — drop it and let the
+    // poll effect ask again for the current one.
+    if (result !== null && (result.freq_hz !== freq || getBandPlanRegion() !== region)) return;
+    identified = result?.stations[0] ?? null;
     identifiedAmateur = result?.amateur ?? false;
     identifiedEndsAt = identified?.on_air_for_s === undefined
       ? null : Date.now() + identified.on_air_for_s * 1000;

@@ -39,10 +39,35 @@ export interface EibiStation {
   source?: string;
 }
 
+/**
+ * One `/api/v1/eibi/identify` reply (`eibi.py: EiBiIdentifyResponse`): the
+ * scheduled entries near the asked frequency, the asked frequency echoed
+ * back, and whether it is in an amateur segment of the server's band-plan
+ * region. All three are always present — never optional — so a reply that
+ * lost one cannot name a station from the schedule alone.
+ */
 export interface EibiResult {
   stations: EibiStation[];
+  freq_hz: number;
   /** The frequency is in an amateur segment of the band-plan region. */
-  amateur?: boolean;
+  amateur: boolean;
+}
+
+function isEibiStation(value: unknown): value is EibiStation {
+  if (typeof value !== 'object' || value === null) return false;
+  const station = value as Record<string, unknown>;
+  return typeof station['station'] === 'string' && typeof station['freq_khz'] === 'number';
+}
+
+/** The producer's reply contract, checked on the way in (MOR-6492). */
+export function isEibiResult(value: unknown): value is EibiResult {
+  if (typeof value !== 'object' || value === null) return false;
+  const reply = value as Record<string, unknown>;
+  return Array.isArray(reply['stations'])
+    && reply['stations'].every(isEibiStation)
+    && typeof reply['freq_hz'] === 'number'
+    && Number.isFinite(reply['freq_hz'])
+    && typeof reply['amateur'] === 'boolean';
 }
 
 export class SystemController {
@@ -245,7 +270,11 @@ export class SystemController {
         headers: getAuthHeaders(),
       });
       if (!resp.ok) return null;
-      return await resp.json();
+      // A reply that lost the contract (an older server, a proxy that
+      // trimmed a field) names no station: the bar shows nothing rather
+      // than a schedule-only name in an amateur segment (MOR-6492).
+      const body: unknown = await resp.json();
+      return isEibiResult(body) ? body : null;
     } catch {
       return null;
     }

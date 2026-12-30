@@ -62,9 +62,14 @@ function carrierStrength(frame: ScopeFrame, channelHz: number): number | null {
  * Report when a steady carrier appears on `channelHz` and when it goes. Only
  * listens: it asks the server for no lines. Keyed or voiced signals fail the
  * share of lines. Returns the function that stops the watch.
+ *
+ * The shared stream delivers one sink the lines of every subscribed slot, so
+ * the watch follows the panorama's own selection (`selectedSlot`): lines of
+ * any other slot are ignored, and a slot or session change drops the
+ * accumulated window (MOR-6492).
  */
 export function watchCarrier(
-  stream: Pick<ScopeStream, 'subscribe'>,
+  stream: Pick<ScopeStream, 'subscribe' | 'selectedSlot' | 'sessionEpoch'>,
   channelHz: number,
   { transmitting, onChange }: { transmitting: () => boolean; onChange: (present: boolean) => void },
 ): () => void {
@@ -72,11 +77,21 @@ export function watchCarrier(
   let since = 0;
   let present = false;
   let silence: ReturnType<typeof setTimeout> | undefined;
+  let watchedSlot: string | null = stream.selectedSlot;
+  let watchedEpoch: number = stream.sessionEpoch;
 
   const report = (next: boolean) => { if (next !== present) { present = next; onChange(next); } };
   const forget = () => { lines = []; report(false); };
 
-  const unsubscribe = stream.subscribe((frame) => {
+  const unsubscribe = stream.subscribe((frame, slotKey) => {
+    // The panorama moved on (or the session restarted under it): the old
+    // lines belong to another picture — drop them, then follow the new one.
+    if (stream.selectedSlot !== watchedSlot || stream.sessionEpoch !== watchedEpoch) {
+      watchedSlot = stream.selectedSlot;
+      watchedEpoch = stream.sessionEpoch;
+      forget();
+    }
+    if (slotKey !== stream.selectedSlot) return;
     if (transmitting()) { forget(); return; }
     const strength = carrierStrength(frame, channelHz);
     if (strength === null) return;

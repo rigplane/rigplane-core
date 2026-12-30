@@ -76,7 +76,35 @@ vi.mock('$lib/runtime', async () => {
 
 import { resetBandPlanRegionForTests, selectBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
 import StatusBar from '../StatusBar.svelte';
-import { scopeLines } from './support/scope-lines';
+import { resetScopeLinesForTests, scopeLines } from './support/scope-lines';
+
+type TxSnapshot = { radioTx: 'off' | 'on' | 'unknown'; txRisk: 'none' | 'uncertain' | 'confirmed-on' };
+
+const txHarness = vi.hoisted(() => {
+  const listeners = new Set<(snap: TxSnapshot) => void>();
+  let current: TxSnapshot = { radioTx: 'off', txRisk: 'none' };
+  return {
+    controller: {
+      snapshot: () => current,
+      subscribe: (listener: (snap: TxSnapshot) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    },
+    publish(next: TxSnapshot) {
+      current = next;
+      for (const listener of [...listeners]) listener(current);
+    },
+    reset() {
+      current = { radioTx: 'off', txRisk: 'none' };
+      listeners.clear();
+    },
+  };
+});
+
+vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
+  getManagedAppTxController: () => txHarness.controller,
+}));
 import { activeFrequencyProbe } from './support/active-frequency-probe.svelte';
 
 const STATION_A_HZ = 14_074_000;
@@ -112,6 +140,8 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
     activeFrequencyProbe.frequencyHz = STATION_A_HZ;
     activeFrequencyProbe.mode = 'AM';
     resetBandPlanRegionForTests();
+    resetScopeLinesForTests();
+    txHarness.reset();
   });
 
   afterEach(() => {
@@ -217,7 +247,7 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       expect(target!.querySelector('.np-station')?.textContent).toBe('Station A');
       // The next answer: nothing is scheduled any more.
       fetchMock.mockImplementationOnce(async () => new Response(
-        JSON.stringify({ stations: [], freq_hz: STATION_A_HZ }), { status: 200 },
+        JSON.stringify({ stations: [], freq_hz: STATION_A_HZ, amateur: true }), { status: 200 },
       ));
     });
 
@@ -323,6 +353,63 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       flushSync();
       await vi.advanceTimersByTimeAsync(800);
       expect(identifyRequests()).toHaveLength(2);
+    });
+
+    it('a late reply for the previous region never overwrites the newer hint', async () => {
+      // The same frequency in two regions: the US request is held open and
+      // answers LAST, after the IARU-R1 one.
+      activeFrequencyProbe.frequencyHz = STATION_B_HZ;
+      activeFrequencyProbe.mode = 'AM';
+      mountBar();
+      let resolveFirst!: (response: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(identifyRequests()).toHaveLength(1);
+      fetchMock.mockImplementationOnce(async () => new Response('{}', { status: 200 }));
+      expect(await selectBandPlanRegion('IARU-R1')).toBe(true);
+      flushSync();
+      let resolveSecond!: (response: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveSecond = resolve; }));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(identifyRequests()).toHaveLength(2);
+      const replyFor = (station: string) => new Response(JSON.stringify({
+        stations: [{ ...identifyReplies[STATION_B_HZ].stations[0], station }],
+        freq_hz: STATION_B_HZ, amateur: true,
+      }), { status: 200 });
+      resolveSecond(replyFor('Station R1'));
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+      expect(shownStation()).toBe('Station R1');
+      resolveFirst(replyFor('Station US'));
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+      expect(shownStation()).toBe('Station R1');
+      expect(identifyRequests()).toHaveLength(2);
+    });
+
+    it('a confirmed transmission clears the hint with no new panorama lines', async () => {
+      await tuned(STATION_B_HZ, 'LSB');
+      const lines = async (carrierHz: number | null) => {
+        for (let i = 0; i < 25; i += 1) {
+          scopeLines.send(STATION_B_HZ, carrierHz);
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        flushSync();
+      };
+      await lines(null);
+      expect(shownStation()).toBeNull();
+      await lines(STATION_B_HZ);
+      expect(shownStation()).toBe('Probably: Station B');
+      // Our own transmission is confirmed: the hint goes at once, with no
+      // new panorama line to poll it — and the window is dropped, so the
+      // pre-TX lines cannot re-confirm it once the key is up.
+      txHarness.publish({ radioTx: 'on', txRisk: 'confirmed-on' });
+      flushSync();
+      expect(shownStation()).toBeNull();
+      txHarness.publish({ radioTx: 'off', txRisk: 'none' });
+      flushSync();
+      await lines(null);
+      expect(shownStation()).toBeNull();
     });
   });
 });

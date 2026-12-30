@@ -28,24 +28,32 @@ const [withSignal, withoutSignal] = loadRecordedScopeLines('src/lib/renderers/__
 const CHANNEL_HZ = 7_045_368;
 
 describe('watchCarrier (MOR-6492)', () => {
-  let sink: ((frame: ScopeFrame) => void) | null = null;
+  let sink: ((frame: ScopeFrame, slotKey: string) => void) | null = null;
   let transmitting = false;
   const changes: boolean[] = [];
   let stop = () => {};
+  const stream = {
+    subscribe: (next: (frame: ScopeFrame, slotKey: string) => void) => {
+      sink = next;
+      return () => { sink = null; };
+    },
+    selectedSlot: 'radio:0' as string | null,
+    sessionEpoch: 1,
+  };
 
   function watch(channelHz: number): void {
     stop();
     changes.length = 0;
-    stop = watchCarrier(
-      { subscribe: (next) => { sink = next as typeof sink; return () => { sink = null; }; } },
-      channelHz,
+    stream.selectedSlot = 'radio:0';
+    stream.sessionEpoch = 1;
+    stop = watchCarrier(stream, channelHz,
       { transmitting: () => transmitting, onChange: (present) => changes.push(present) },
     );
   }
 
-  function play(frames: readonly ScopeFrame[], lineMs = LINE_MS): void {
+  function play(frames: readonly ScopeFrame[], lineMs = LINE_MS, slot = 'radio:0'): void {
     for (const frame of frames) {
-      sink!(frame);
+      sink!(frame, slot);
       vi.advanceTimersByTime(lineMs);
     }
   }
@@ -167,5 +175,42 @@ describe('watchCarrier (MOR-6492)', () => {
       play(Array<ScopeFrame>(40).fill(frame));
       expect(changes).toEqual([]);
     }
+  });
+
+  it('ignores the lines of the other panorama slot', () => {
+    // Two panoramas with an overlapping span feed one sink. The other
+    // slot's carrier alone confirms nothing on the watched panorama …
+    watch(CHANNEL_HZ);
+    play(steady(6), LINE_MS, 'radio:1');
+    expect(changes).toEqual([]);
+    // … and its carrier-free lines never dilute the watched window.
+    watch(CHANNEL_HZ);
+    for (const frame of steady(6)) {
+      sink!(frame, 'radio:0');
+      vi.advanceTimersByTime(LINE_MS);
+      sink!(withoutSignal!, 'radio:1');
+      vi.advanceTimersByTime(LINE_MS);
+    }
+    expect(changes).toEqual([true]);
+  });
+
+  it('drops the window when the panorama changes slot or session', () => {
+    watch(CHANNEL_HZ);
+    play(steady(6));
+    expect(changes).toEqual([true]);
+    // The panorama follows the other receiver now: the old window is gone,
+    // and the first receiver's carrier no longer confirms anything.
+    stream.selectedSlot = 'radio:1';
+    sink!(withSignal!, 'radio:1');
+    vi.advanceTimersByTime(LINE_MS);
+    expect(changes).toEqual([true, false]);
+    play(steady(6), LINE_MS, 'radio:0');
+    expect(changes).toEqual([true, false]);
+    // Back on the first receiver after a session restart: the window
+    // restarts too — old lines never leak into the new session.
+    stream.selectedSlot = 'radio:0';
+    stream.sessionEpoch = 2;
+    play(steady(6));
+    expect(changes).toEqual([true, false, true]);
   });
 });
