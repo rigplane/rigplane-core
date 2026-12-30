@@ -114,8 +114,9 @@ _BRIDGE_PORTAUDIO_TIMEOUT_S = 8.0
 # one loop device: while the radio is keyed the bridge keeps writing
 # received audio into it and the capture leg replays it back, so audio
 # already sitting in the cable's buffers would go on the air. The measured
-# echo tail was 0.22 s; captured frames are discarded for 0.30 s after the
-# closed-to-open edge.
+# echo tail was 0.22 s; the first 0.30 s of captured AUDIO after the
+# closed-to-open edge is discarded, counted in bytes so an event-loop
+# stall cannot reopen the guard early.
 _TX_ECHO_TAIL_DROP_S = 0.30
 
 # Virtual loopback device name candidates for auto-detection.
@@ -470,9 +471,9 @@ class AudioBridge:
         self._on_metrics = on_metrics
         self._tx_gate = tx_gate
         self._tx_gate_was_closed = False
-        # Monotonic time of the last closed-to-open gate edge, while the
-        # echo-tail window is still running; None otherwise (MOR-4935).
-        self._tx_gate_opened_at: float | None = None
+        # Bytes of captured audio still to drop after the last
+        # closed-to-open gate edge; 0 when no edge is armed (MOR-4935).
+        self._tx_gate_echo_budget_bytes = 0
 
         # Silence frame (raw PCM bytes)
         frame_bytes = self._samples_per_frame * channels * BYTES_PER_SAMPLE
@@ -847,6 +848,11 @@ class AudioBridge:
             and not _is_virtual_loopback_device(dev)
         )
 
+        # Fresh echo-guard state per (re)connect (MOR-4935 rework):
+        # neither an armed edge nor a leftover byte budget carries over.
+        self._tx_gate_was_closed = False
+        self._tx_gate_echo_budget_bytes = 0
+
         # --- RX path: radio → device output (playback) ---
         if use_duplex:
             logger.info(
@@ -1220,28 +1226,19 @@ class AudioBridge:
             return False
         closed = not await self._tx_gate_keyed()
         if closed:
+            # A frame evaluated with the gate closed re-arms the edge and
+            # cancels any leftover echo budget (MOR-4935).
             self._tx_gate_was_closed = True
-            self._tx_gate_opened_at = None
-        elif self._tx_gate_was_closed and self._tx_gate_opened_at is None:
-            # Closed-to-open edge (MOR-4935): stamp it so the TX loop can
-            # drop the echo tail still sitting in the cable's buffers,
-            # and drop audio already queued for playback — the adaptive
-            # playout buffer holds up to ~450 ms, which outlasts the 0.30 s
-            # drop window. Driven by captured frames, so this runs even
-            # when the radio sends no receive packets while transmitting.
-            self._tx_gate_opened_at = time.monotonic()
-            playback = self._playback_stream
-            discard = getattr(playback, "discard_queued", None)
-            if discard is not None:
-                try:
-                    await discard()
-                except Exception:
-                    logger.debug(
-                        "%s: playback discard_queued failed at gate edge",
-                        self._label,
-                        exc_info=True,
-                    )
+            self._tx_gate_echo_budget_bytes = 0
         return closed
+
+    def _tx_echo_tail_budget_bytes(self) -> int:
+        """Bytes of captured audio the post-key guard drops (MOR-4935)."""
+        return (
+            int(self._sample_rate * _TX_ECHO_TAIL_DROP_S)
+            * self._channels
+            * BYTES_PER_SAMPLE
+        )
 
     def _drop_queued_tx(self) -> None:
         """Drop the echo tail captured while the gate was closed."""
@@ -1363,7 +1360,8 @@ class AudioBridge:
                     self._last_rx_level_dbfs = _rms_dbfs(out_data)
                     if self._rx_frames % 50 == 0:
                         self._emit_metrics()
-                    if self._tx_enabled and await self._tx_gate_keyed():
+                    keyed = self._tx_enabled and await self._tx_gate_keyed()
+                    if keyed:
                         # Keyed while TX is armed (MOR-4935): received audio
                         # written now would be captured back and put on the
                         # air — write silence of the same length instead.
@@ -1373,6 +1371,16 @@ class AudioBridge:
                     playback = self._playback_stream
                     if playback and playback.running:
                         await playback.write(out_data)
+                        if (
+                            not keyed
+                            and self._tx_gate is not None
+                            and self._tx_enabled
+                        ):
+                            # Real received audio entered the cable while a
+                            # TX gate exists (MOR-4935 rework): arm the edge
+                            # even when no captured frame was ever evaluated
+                            # while the gate was closed.
+                            self._tx_gate_was_closed = True
                 except OSError:
                     raise  # device-level error → outer handler → reconnect
                 except Exception as exc:
@@ -1414,19 +1422,33 @@ class AudioBridge:
                     self._tx_gate_suppressed += 1
                     continue
                 if self._tx_gate_was_closed:
-                    # Closed-to-open edge (MOR-4935): drop everything
-                    # captured while the gate was closed, then keep
-                    # discarding until the cable's buffers have drained
-                    # past the echo tail.
+                    # Closed-to-open edge (MOR-4935): the cable may hold
+                    # received audio written before the key — drop what is
+                    # queued for playback and what was captured while
+                    # closed, then drop the first 0.30 s of captured AUDIO
+                    # after the edge however late it is processed (a byte
+                    # budget, not wall clock, so an event-loop stall cannot
+                    # reopen the guard early). Runs even when the radio
+                    # sends no receive packets while transmitting.
                     self._drop_queued_tx()
-                    opened_at = self._tx_gate_opened_at
-                    if (
-                        opened_at is not None
-                        and time.monotonic() - opened_at < _TX_ECHO_TAIL_DROP_S
-                    ):
-                        continue
+                    playback = self._playback_stream
+                    discard = getattr(playback, "discard_queued", None)
+                    if discard is not None:
+                        try:
+                            await discard()
+                        except Exception:
+                            logger.debug(
+                                "%s: playback discard_queued failed at gate edge",
+                                self._label,
+                                exc_info=True,
+                            )
                     self._tx_gate_was_closed = False
-                    self._tx_gate_opened_at = None
+                    self._tx_gate_echo_budget_bytes = (
+                        self._tx_echo_tail_budget_bytes()
+                    )
+                if self._tx_gate_echo_budget_bytes > 0:
+                    self._tx_gate_echo_budget_bytes -= len(pcm_bytes)
+                    continue
 
                 pcm_bytes = _apply_pcm_gain_db(pcm_bytes, self._input_gain_db)
                 samples = _pcm16le_samples(pcm_bytes)

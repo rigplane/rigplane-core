@@ -1125,6 +1125,13 @@ def _loud_frame(sample: int) -> bytes:
     return sample.to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
 
 
+def _echo_tail_frame_count() -> int:
+    """Captured frames in the 0.30 s post-key echo-tail byte budget."""
+    from rigplane.audio.bridge import _TX_ECHO_TAIL_DROP_S
+
+    return int(SAMPLE_RATE * _TX_ECHO_TAIL_DROP_S) // SAMPLES_PER_FRAME
+
+
 async def _run_tx_until(
     bridge: AudioBridge, *, frames: int, timeout: float = 1.0
 ) -> None:
@@ -1164,12 +1171,78 @@ async def test_closed_gate_suppresses_nonsilent_frames_without_pushing():
 
 
 @pytest.mark.timeout(30)
-async def test_opening_gate_drops_frames_queued_while_closed(
+async def test_opening_gate_drops_frames_queued_while_closed():
+    """MOR-4935 rework: the closed→open edge drops the queued echo and the
+    first 0.30 s of captured AUDIO after the edge — counted in bytes, so no
+    clock is involved — and passes the first frame past the budget."""
+    sent: list[bytes] = []
+
+    async def push_audio_tx_pcm(frame: bytes) -> None:
+        sent.append(frame)
+
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
+    radio = _bare_radio(push_audio_tx_pcm=AsyncMock(side_effect=push_audio_tx_pcm))
+    bridge = AudioBridge(radio, tx_gate=gate)
+    bridge._running = True
+    bridge._tx_stream = types.SimpleNamespace(running=True)
+    echo = _loud_frame(1000)
+    later = _loud_frame(2000)
+    bridge._enqueue_tx(echo)
+    bridge._tx_task = asyncio.create_task(bridge._tx_loop())
+    try:
+        await await_until(
+            lambda: bridge._tx_gate_suppressed >= 1,
+            timeout=2.0,
+            description="closed gate suppression",
+        )
+        assert bridge._tx_gate_was_closed
+
+        # The key: the frame queued while closed is dropped, and so is
+        # every frame of the first 0.30 s of captured audio after it.
+        state["keyed"] = True
+        bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_gate_echo_budget_bytes > 0,
+            timeout=2.0,
+            description="edge armed the byte budget",
+        )
+        assert sent == []
+        for _ in range(_echo_tail_frame_count() - 1):
+            bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
+            timeout=2.0,
+            description="tail frames taken",
+        )
+        assert sent == []
+        assert bridge._tx_frames == 0
+
+        # The first frame past the budget goes to the radio.
+        bridge._enqueue_tx(later)
+        await await_until(
+            lambda: bridge._tx_frames >= 1,
+            timeout=2.0,
+            description="post-tail push",
+        )
+        assert sent == [later]
+    finally:
+        bridge._running = False
+        bridge._tx_task.cancel()
+        await bridge._tx_task
+
+
+@pytest.mark.timeout(30)
+async def test_guard_drops_tail_audio_processed_long_after_key(
     virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ):
-    """MOR-4935: the closed→open edge drops the queued echo, drops a frame
-    captured 0.25 s after the edge (still inside the 0.30 s tail), and
-    passes a frame captured 0.35 s after the edge."""
+    """MOR-4935 rework hole B: the guard is a byte budget, not wall clock —
+    captured audio from right after the key is dropped however late the loop
+    processes it; only audio past 0.30 s passes."""
     from rigplane.audio import bridge as bridge_module
 
     virtual_clock.scope_to(monkeypatch, bridge_module)
@@ -1198,29 +1271,29 @@ async def test_opening_gate_drops_frames_queued_while_closed(
             timeout=2.0,
             description="closed gate suppression",
         )
-        assert bridge._tx_gate_was_closed
 
-        # The key: the frame queued while closed is dropped, and so is a
-        # frame captured 0.25 s after the edge — still inside the echo tail.
         state["keyed"] = True
         bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty(),
+            lambda: bridge._tx_gate_echo_budget_bytes > 0,
             timeout=2.0,
-            description="edge frame taken",
+            description="edge armed the byte budget",
         )
-        await virtual_clock.elapse(0.25)
-        bridge._enqueue_tx(echo)
+
+        # Ten seconds of wall clock pass before the rest of the tail is
+        # even processed — a wall-clock guard would have reopened by now.
+        await virtual_clock.elapse(10.0)
+        for _ in range(_echo_tail_frame_count() - 1):
+            bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_queue.empty(),
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
             timeout=2.0,
-            description="tail frame taken",
+            description="late tail frames taken",
         )
         assert sent == []
         assert bridge._tx_frames == 0
 
-        # Past the 0.30 s tail the next captured frame goes to the radio.
-        await virtual_clock.elapse(0.10)
         bridge._enqueue_tx(later)
         await await_until(
             lambda: bridge._tx_frames >= 1,
@@ -1235,19 +1308,13 @@ async def test_opening_gate_drops_frames_queued_while_closed(
 
 
 @pytest.mark.timeout(30)
-async def test_gate_edge_discards_playback_queued_before_key(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-):
-    """MOR-4935: the closed→open edge discards playback queued before the key.
+async def test_gate_edge_discards_playback_queued_before_key():
+    """MOR-4935 rework: the closed→open edge discards playback queued before
+    the key, then drops the first 0.30 s of captured audio by byte count.
 
-    The adaptive playout buffer holds up to ~450 ms of received audio, which
-    would keep playing into the cable past the 0.30 s capture drop window.
-    The fake playback stream's pending ring stands in for that queued audio.
+    The fake playback stream's pending ring stands in for the received audio
+    queued in the cable's buffers.
     """
-    from rigplane.audio import bridge as bridge_module
-
-    virtual_clock.scope_to(monkeypatch, bridge_module)
-
     sent: list[bytes] = []
 
     async def push_audio_tx_pcm(frame: bytes) -> None:
@@ -1283,16 +1350,25 @@ async def test_gate_edge_discards_playback_queued_before_key(
         state["keyed"] = True
         bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_gate_opened_at is not None,
+            lambda: playback.discard_events == 1
+            and bridge._tx_gate_echo_budget_bytes > 0,
             timeout=2.0,
             description="edge stamped",
         )
         assert playback.pending_frames == []
-        assert playback.discard_events == 1
         assert sent == []
+        for _ in range(_echo_tail_frame_count() - 1):
+            bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
+            timeout=2.0,
+            description="tail frames taken",
+        )
+        assert sent == []
+        assert bridge._tx_frames == 0
 
-        # Past the 0.30 s tail the next captured frame goes to the radio.
-        await virtual_clock.elapse(0.35)
+        # The first frame past the budget goes to the radio.
         later = _loud_frame(2000)
         bridge._enqueue_tx(later)
         await await_until(
@@ -1308,14 +1384,9 @@ async def test_gate_edge_discards_playback_queued_before_key(
 
 
 @pytest.mark.timeout(30)
-async def test_gate_edge_survives_failing_discard_queued(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-):
-    """MOR-4935: a failing playback discard_queued must not break the TX loop."""
-    from rigplane.audio import bridge as bridge_module
-
-    virtual_clock.scope_to(monkeypatch, bridge_module)
-
+async def test_gate_edge_survives_failing_discard_queued():
+    """MOR-4935 rework: a failing playback discard_queued must not break the
+    TX loop — the byte budget still drops the echo tail."""
     sent: list[bytes] = []
 
     async def push_audio_tx_pcm(frame: bytes) -> None:
@@ -1347,12 +1418,22 @@ async def test_gate_edge_survives_failing_discard_queued(
         state["keyed"] = True
         bridge._enqueue_tx(echo)
         await await_until(
-            lambda: bridge._tx_gate_opened_at is not None,
+            lambda: bridge._tx_gate_echo_budget_bytes > 0,
             timeout=2.0,
-            description="edge stamped",
+            description="edge armed despite failing discard",
         )
+        assert sent == []
+        for _ in range(_echo_tail_frame_count() - 1):
+            bridge._enqueue_tx(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
+            timeout=2.0,
+            description="tail dropped despite failing discard",
+        )
+        assert sent == []
+        assert bridge._tx_frames == 0
 
-        await virtual_clock.elapse(0.35)
         later = _loud_frame(2000)
         bridge._enqueue_tx(later)
         await await_until(
@@ -1365,6 +1446,75 @@ async def test_gate_edge_survives_failing_discard_queued(
         bridge._running = False
         bridge._tx_task.cancel()
         await bridge._tx_task
+
+
+async def test_key_before_first_capture_discards_playback_and_tail():
+    """MOR-4935 rework hole A: received audio is written into the cable, then
+    the key arrives before any captured frame was ever evaluated — the first
+    captured frame still triggers the edge: playback queued before the key
+    is discarded and the first 0.30 s of captured audio is dropped."""
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
+    sent: list[bytes] = []
+
+    async def push_audio_tx_pcm(frame: bytes) -> None:
+        sent.append(frame)
+
+    radio = _make_radio()
+    radio.push_audio_tx_pcm = AsyncMock(side_effect=push_audio_tx_pcm)
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_enabled=True,
+        backend=backend,
+        tx_gate=gate,
+    )
+    await bridge.start()
+    try:
+        loud = _loud_frame(2000)
+        # Real received audio written into the cable while the gate is
+        # open: arms the edge with no captured frame involved.
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+        assert bridge._tx_gate_was_closed
+
+        # The key arrives before any captured frame was evaluated.
+        state["keyed"] = True
+        echo = _loud_frame(1000)
+        backend.rx_streams[0].inject_frame(echo)
+        await await_until(
+            lambda: backend.tx_streams[0].discard_events == 1
+            and bridge._tx_gate_echo_budget_bytes > 0,
+            timeout=2.0,
+            description="edge on first capture after key",
+        )
+        assert backend.tx_streams[0].pending_frames == []
+        assert sent == []
+        for _ in range(_echo_tail_frame_count() - 1):
+            backend.rx_streams[0].inject_frame(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
+            timeout=2.0,
+            description="tail dropped",
+        )
+        assert sent == []
+        assert bridge._tx_frames == 0
+
+        later = _loud_frame(2000)
+        backend.rx_streams[0].inject_frame(later)
+        await await_until(
+            lambda: bridge._tx_frames >= 1,
+            timeout=2.0,
+            description="post-tail push",
+        )
+        assert sent == [later]
+    finally:
+        await bridge.stop()
 
 
 async def test_failing_or_unknown_gate_drops_frames():
@@ -1464,9 +1614,7 @@ async def test_rx_loop_writes_silence_while_keyed_and_audio_after_release():
         await bridge.stop()
 
 
-async def test_two_cable_ends_pair_mutes_while_keyed(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-):
+async def test_two_cable_ends_pair_mutes_while_keyed():
     """The documented two-ends pair is one loop and IS muted (MOR-4935).
 
     Configures the documented WSJT-X setup
@@ -1475,9 +1623,6 @@ async def test_two_cable_ends_pair_mutes_while_keyed(
     device-name matching the two cases cannot be told apart, so the keyed
     state mutes RX and drops the echo tail here too.
     """
-    from rigplane.audio import bridge as bridge_module
-
-    virtual_clock.scope_to(monkeypatch, bridge_module)
     state = {"keyed": False}
 
     async def gate() -> bool:
@@ -1548,23 +1693,29 @@ async def test_two_cable_ends_pair_mutes_while_keyed(
         assert bridge.metrics.rx_level_dbfs == round(_rms_dbfs(loud), 1)
 
         # The opening stamps the edge and discards playback queued before
-        # the key, then drops the echo tail: a frame captured right after
-        # the key never reaches the radio.
+        # the key, then drops the first 0.30 s of captured audio: frames
+        # captured right after the key never reach the radio.
         backend.rx_streams[0].inject_frame(echo)
         await await_until(
-            lambda: bridge._tx_gate_opened_at is not None,
+            lambda: backend.tx_streams[0].discard_events == 1
+            and bridge._tx_gate_echo_budget_bytes > 0,
             timeout=2.0,
             description="two-ends edge stamped",
         )
-        assert backend.tx_streams[0].discard_events == 1
         assert backend.tx_streams[0].pending_frames == []
-        backend.rx_streams[0].inject_frame(echo)
-        await virtual_clock.elapse(0.05)
+        assert sent == []
+        for _ in range(_echo_tail_frame_count() - 1):
+            backend.rx_streams[0].inject_frame(echo)
+        await await_until(
+            lambda: bridge._tx_queue.empty()
+            and bridge._tx_gate_echo_budget_bytes <= 0,
+            timeout=2.0,
+            description="two-ends tail dropped",
+        )
         assert sent == []
         assert bridge._tx_frames == 0
 
-        # Past the 0.30 s tail the next captured frame goes to the radio.
-        await virtual_clock.elapse(0.35)
+        # The first frame past the budget goes to the radio.
         later = _loud_frame(2000)
         backend.rx_streams[0].inject_frame(later)
         await await_until(
