@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.profiles import resolve_radio_profile
+from rigplane.rig_loader import load_rig
 from rigplane.core.civ import CivRequestTracker
 from rigplane.core.state_store import StateStore
 from rigplane.core.types import CivFrame
@@ -126,6 +128,21 @@ async def test_shared_icom_fake_keys_and_releases_with_production_actuator(
 
 class _YaesuActuator(_DelayedWire):
     actuate = YaesuCatRadio.actuate
+    # The producer's own token interpretation (MOR-5400): the confirming
+    # readback maps the raw ``TX;`` token through the profile, exactly as
+    # the shipped backend does — the fake only answers the wire token.
+    _interpret_ptt_token = YaesuCatRadio._interpret_ptt_token
+    _warn_ptt_unrecognised = YaesuCatRadio._warn_ptt_unrecognised
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Profile data the interpretation reads (an FTX-1 profile, as in
+        # test_mor4186_startup_unkey._YaesuStartupFake); the joined web
+        # runtime below overrides it with its own profile per test.
+        rig = load_rig(Path(__file__).resolve().parents[1] / "rigs" / "ftx1.toml")
+        self.profile = rig.to_profile()
+        self.model = self.profile.model
+        self._poll_warned_fields: set[str] = set()
 
     async def _write(
         self,
@@ -137,16 +154,17 @@ class _YaesuActuator(_DelayedWire):
         if command == "set_ptt":
             await self.finish(params["state"] == "1", is_current)
 
-    async def read_ptt(
+    async def read_ptt_token(
         self,
         *,
         is_current: Callable[[], bool] | None = None,
         tier: Any = None,
-    ) -> bool:
+    ) -> str:
         # MOR-2862: answer the in-actuation confirming read the way a
-        # radio would — the PTT state this fake last wrote.
+        # radio would — the PTT state this fake last wrote, as the raw
+        # ``TX;`` token the producer interprets.
         del is_current, tier
-        return self.wire[-1] if self.wire else False
+        return "1" if self.wire and self.wire[-1] else "0"
 
 
 class _RigctldActuator(_DelayedWire):

@@ -260,6 +260,15 @@ NOT_TRANSMITTING_CHECK_DELAY_S: float = 1.0
 #: (MOR-6459); the same wait for the same observation.
 RELEASE_CHECK_DELAY_S: float = NOT_TRANSMITTING_CHECK_DELAY_S
 
+#: How often the scheduler re-checks an owed release against the solicited
+#: readback while a confirmation is still possible (MOR-5400). The owed
+#: release is confirmed when the solicited RECEIVE reading ARRIVES — while
+#: the release is owed and its write was dispatched — so that a later start
+#: finds no debt. Short enough to sit under the fastest ordinary state
+#: poll (Yaesu polls PTT at 5 Hz) and far under the retry delay; a silent
+#: radio only costs a lock and a snapshot read per wake, never a write.
+RELEASE_CONFIRM_POLL_S: float = 0.2
+
 
 def _log_release_attempt(settled: ActuationSettled) -> None:
     """Log one settled FORCE_RECEIVE; an UNCERTAIN one also warns (MOR-2860)."""
@@ -1924,6 +1933,18 @@ class ManagedTxAuthority:
                             RetryForceReceive(generation, self._attempt_id_locked())
                         )
             elif (
+                self._release_is_retryable_locked()
+                and self._release_confirmed_by_poll_locked()
+            ):
+                # MOR-5400: a solicited RECEIVE arrived since the dispatched
+                # write — settle the owed release now, without another
+                # PTT-off, so a later start finds no debt. The retry branch
+                # above already takes this path when both are due; this one
+                # fires on the short confirm wake. A transmitting radio, a
+                # silent one, or a held key changes nothing: repeats go on
+                # exactly as today.
+                transition = self._reduce_locked(ReleaseConfirmed())
+            elif (
                 self._not_transmitting_due is not None
                 and self._not_transmitting_due <= now
             ):
@@ -1966,10 +1987,29 @@ class ManagedTxAuthority:
                 self._retry_due,
                 self._not_transmitting_due,
                 self._release_check_due_locked(),
+                self._release_confirm_due_locked(),
             )
             if item is not None
         ]
         return min(due, default=None)
+
+    def _release_confirm_due_locked(self) -> float | None:
+        """A short wake while a solicited RECEIVE could still confirm the debt.
+
+        MOR-5400: derived only from the existing owed-release and
+        dispatched-write state — no second state. ``None`` unless the
+        release is still owed, its PTT-off write reached the radio, and the
+        probe carries the solicited leg (probes without it repeat as today).
+        """
+        if (
+            self._last_release_write_at_monotonic is None
+            or not self._release_is_retryable_locked()
+        ):
+            return None
+        probe = getattr(self._radio_tx, "radio_solicited_rx_since", None)
+        if not callable(probe):
+            return None
+        return self._clock() + RELEASE_CONFIRM_POLL_S
 
     def _release_check_due_locked(self) -> float | None:
         if self._release_check is None:

@@ -174,17 +174,18 @@ async def test_yaesu_install_shares_runner_and_poison_suppresses_queued_cw_chunk
 
     radio._write = delayed_write
 
-    async def read_ptt_after_unkey(
+    async def read_ptt_token_after_unkey(
         *,
         is_current: Callable[[], bool] | None = None,
         tier: object = None,
-    ) -> bool:
+    ) -> str:
         # MOR-2862: the confirming read answers like a radio that
-        # accepted the unkey — receiving.
+        # accepted the unkey — receiving ("0", the profile's RX token,
+        # which the producer's own interpretation maps back to receive).
         del is_current, tier
-        return False
+        return "0"
 
-    radio.read_ptt = read_ptt_after_unkey  # type: ignore[method-assign]
+    radio.read_ptt_token = read_ptt_token_after_unkey  # type: ignore[method-assign]
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
     install_managed_tx_composition(radio, composition)
 

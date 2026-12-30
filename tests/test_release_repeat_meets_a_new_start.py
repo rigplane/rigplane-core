@@ -177,7 +177,11 @@ async def test_ptt_off_writes_after_a_new_start(
         await authority.submit_ptt(False, "client")
         await virtual_clock.elapse(1.0)
         assert not air.transmitting
-        assert authority.snapshot_nowait().state.release_required
+        # MOR-5400: while the radio still answers the ordinary poll, the
+        # solicited RECEIVE confirms the owed release on arrival — before
+        # any retry is due — so a later start finds no debt. A silent
+        # radio still owes it.
+        assert authority.snapshot_nowait().state.release_required is not answers
         air.offs.clear()
         started = virtual_clock()
         await start(composition, air)  # type: ignore[misc]
@@ -201,7 +205,12 @@ async def _keyed_composition(
     tmp_path: Path,
     model: str,
 ) -> tuple[ManagedTxComposition, StateStore, _Air]:
-    """One composition keyed and held, on the shared virtual clock."""
+    """One composition keyed and held, on the shared virtual clock.
+
+    The ordinary state poll reports while the key is held (as the table
+    test does), so the accepted-key readback verdict sees the keyed
+    transmitter instead of firing "radio state unknown".
+    """
     for module in (managed_tx_authority, managed_tx_effect_lane, state_store):
         monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=virtual_clock))
     air = _Air(virtual_clock)
@@ -211,10 +220,21 @@ async def _keyed_composition(
     store.begin_provider_generation()
     await composition.transport_ready(radio)
     await composition.bind_state_store(store)
-    await virtual_clock.elapse(1.0)
-    assert await composition.authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
-    assert air.transmitting
-    await virtual_clock.elapse(10.0)
+
+    async def keyed_poll() -> None:
+        while True:
+            _radio_reports(store, air.transmitting, now=virtual_clock())
+            await asyncio.sleep(0.2)
+
+    polling = asyncio.create_task(keyed_poll())
+    try:
+        await virtual_clock.elapse(1.0)
+        assert await composition.authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+        assert air.transmitting
+        await virtual_clock.elapse(10.0)
+    finally:
+        polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
     return composition, store, air
 
 
@@ -225,10 +245,13 @@ async def test_release_confirmed_when_operator_keys_at_radio_ftx1(
 ) -> None:
     """MOR-5400 Part A: a ``TX;`` = "2" readback confirms our release.
 
-    The release confirmation is lost, then the operator keys at the radio.
-    The next PTT-off retry reads the radio-keyed token: our CAT key is off,
-    so the release is confirmed and nothing further is written, even though
-    the operator stays on the air with no notice recorded.
+    The release confirmation is lost, and the operator keys at the radio
+    while our key is still held. The ordinary poll therefore keeps
+    reporting transmit — no RECEIVE arrives to confirm the owed release
+    early — and the next PTT-off retry reads the radio-keyed token: our
+    CAT key is off, so the release is confirmed and nothing further is
+    written, even though the operator stays on the air with no notice
+    recorded.
     """
     composition, store, air = await _keyed_composition(
         virtual_clock, monkeypatch, tmp_path, "FTX-1"
@@ -243,15 +266,15 @@ async def test_release_confirmed_when_operator_keys_at_radio_ftx1(
     polling = asyncio.create_task(poll())
     try:
         air.confirms = False
+        # The operator keys at the radio before our unkey settles; a CAT
+        # PTT-off write reaches the radio but cannot end this transmission.
+        air.remote = True
         await authority.submit_ptt(False, "client")
         await virtual_clock.elapse(1.0)
-        assert not air.transmitting
+        assert air.transmitting  # the operator's key, not ours
         assert authority.snapshot_nowait().state.release_required
-        # The confirmation was lost; now the operator keys at the radio and
-        # the link answers again.
+        # The link answers again; the radio still reports its own key.
         air.confirms = True
-        air.remote = True
-        air.transmitting = True
         air.offs.clear()
         started = virtual_clock()
         await virtual_clock.elapse(29.5)
@@ -282,8 +305,9 @@ async def test_owed_release_confirmed_by_solicited_receive_poll(
     """MOR-5400 Part B: a verified RECEIVE poll ends the repeats.
 
     The release confirmation is lost but the radio obeyed, so the ordinary
-    state poll keeps reporting receive. The first retry due settles the owed
-    release instead of writing another PTT-off.
+    state poll keeps reporting receive. The owed release is confirmed when
+    that solicited RECEIVE arrives — before any retry is due — instead of
+    writing another PTT-off.
     """
     composition, store, air = await _keyed_composition(
         virtual_clock, monkeypatch, tmp_path, model
@@ -301,7 +325,7 @@ async def test_owed_release_confirmed_by_solicited_receive_poll(
         await authority.submit_ptt(False, "client")
         await virtual_clock.elapse(1.0)
         assert not air.transmitting
-        assert authority.snapshot_nowait().state.release_required
+        assert not authority.snapshot_nowait().state.release_required
         air.offs.clear()
         started = virtual_clock()
         await virtual_clock.elapse(29.5)
