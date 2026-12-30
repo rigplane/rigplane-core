@@ -1307,9 +1307,133 @@ async def test_rx_loop_writes_silence_while_keyed_and_audio_after_release():
         assert len(muted) == len(loud)
         assert muted == b"\x00" * len(loud)
 
+        from rigplane.audio.bridge import _rms_dbfs
+
+        assert bridge.metrics.rx_level_dbfs == round(_rms_dbfs(loud), 1)
+
         state["keyed"] = False
         await _feed_rx_packet(radio, 3, loud)
         assert backend.tx_streams[0].written_frames[-1] == loud
+    finally:
+        await bridge.stop()
+
+
+async def test_separate_tx_device_keeps_rx_flowing_while_keyed():
+    """An explicit TX device on another id is a separate cable (MOR-4935).
+
+    No loop exists, so received audio keeps flowing while keyed, and the TX
+    side keeps the pre-MOR-4935 behavior: one queue drop at the gate's
+    opening, no 0.30 s echo-tail window.
+    """
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
+    sent: list[bytes] = []
+
+    async def push_audio_tx_pcm(frame: bytes) -> None:
+        sent.append(frame)
+
+    radio = _make_radio()
+    radio.push_audio_tx_pcm = AsyncMock(side_effect=push_audio_tx_pcm)
+    backend = FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(0),
+                name="RigPlane Virtual Cable",
+                input_channels=2,
+                output_channels=2,
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(1),
+                name="USB Microphone",
+                input_channels=2,
+                output_channels=0,
+            ),
+        ]
+    )
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_device_name="USB Microphone",
+        tx_enabled=True,
+        backend=backend,
+        tx_gate=gate,
+    )
+    await bridge.start()
+    try:
+        assert bridge._tx_rx_shared is False
+
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+
+        # Gate closed: a captured echo is suppressed, as before.
+        echo = _loud_frame(1000)
+        backend.rx_streams[0].inject_frame(echo)
+        await await_until(
+            lambda: bridge.metrics.tx_gate_suppressed >= 1,
+            timeout=2.0,
+            description="closed-gate TX suppression",
+        )
+        assert bridge._tx_frames == 0
+
+        # Keyed: RX still flows — nothing is muted on a separate cable.
+        state["keyed"] = True
+        await _feed_rx_packet(radio, 2, loud)
+        assert backend.tx_streams[0].written_frames[-1] == loud
+
+        # The opening drops the queued echo, then the next frame goes to
+        # the radio at once — no 0.30 s echo-tail window.
+        backend.rx_streams[0].inject_frame(echo)
+        await await_until(
+            lambda: not bridge._tx_gate_was_closed,
+            timeout=2.0,
+            description="separate-TX edge drop",
+        )
+        later = _loud_frame(2000)
+        backend.rx_streams[0].inject_frame(later)
+        await await_until(
+            lambda: bridge._tx_frames >= 1,
+            timeout=2.0,
+            description="separate-TX post-edge push",
+        )
+        assert sent == [later]
+    finally:
+        await bridge.stop()
+
+
+async def test_explicit_tx_device_on_same_device_mutes_while_keyed():
+    """An explicit TX name resolving to the playback device still mutes (MOR-4935)."""
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
+    radio = _make_radio()
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_device_name="RigPlane Virtual Cable",
+        tx_enabled=True,
+        backend=backend,
+        tx_gate=gate,
+    )
+    await bridge.start()
+    try:
+        assert bridge._tx_rx_shared is True
+
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+
+        state["keyed"] = True
+        await _feed_rx_packet(radio, 2, loud)
+        muted = backend.tx_streams[0].written_frames[-1]
+        assert len(muted) == len(loud)
+        assert muted == b"\x00" * len(loud)
     finally:
         await bridge.stop()
 
