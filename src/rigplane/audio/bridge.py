@@ -1432,8 +1432,7 @@ class AudioBridge:
                         opened_at = self._tx_gate_opened_at
                         if (
                             opened_at is not None
-                            and time.monotonic() - opened_at
-                            < _TX_ECHO_TAIL_DROP_S
+                            and time.monotonic() - opened_at < _TX_ECHO_TAIL_DROP_S
                         ):
                             continue
                     else:
