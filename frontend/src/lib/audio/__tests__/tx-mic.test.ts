@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { TxMic } from '../tx-mic';
+import { TxMic, TxPcmResampler } from '../tx-mic';
 import type { TxCaptureFailureCode } from '../tx-mic';
 import { setTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY } from '../../stores/tx-mic-processing.svelte';
 import {
@@ -985,6 +985,96 @@ describe('TxMic', () => {
       await expect(new TxMic(vi.fn()).start()).resolves.toMatchObject({
         code: 'unsupported', category: 'capture-unsupported',
       });
+    });
+  });
+
+  describe('streaming PCM resampler (MOR-5849)', () => {
+    it('chunked 44.1 kHz input matches a whole-signal resample with no boundary steps', () => {
+      const inRate = 44100, outRate = 48000, freq = 1000, seconds = 1;
+      const input: number[] = [];
+      for (let n = 0; n < inRate * seconds; n += 1) {
+        input.push(0.5 * Math.sin((2 * Math.PI * freq * n) / inRate));
+      }
+      const step = inRate / outRate;
+      const frameSamples = 960;
+      const wholeLen = Math.floor((input.length - 2) / step) + 1;
+      const wholeOut = new TxPcmResampler().push(input, wholeLen, step);
+      expect(wholeOut).toHaveLength(1);
+      const whole = wholeOut[0] as Float32Array;
+
+      const chunked = new TxPcmResampler();
+      const frames: number[] = [];
+      for (let at = 0; at < input.length; at += 1024) {
+        for (const frame of chunked.push(input.slice(at, at + 1024), frameSamples, step)) {
+          frames.push(...frame);
+        }
+      }
+      const common = Math.min(whole.length, frames.length);
+      let diff = 0;
+      for (let i = 0; i < common; i += 1) {
+        diff = Math.max(diff, Math.abs((whole[i] ?? 0) - (frames[i] ?? 0)));
+      }
+      expect(diff).toBeLessThan(1e-6);
+      let stepMax = 0;
+      for (let i = 1; i < frames.length; i += 1) {
+        stepMax = Math.max(stepMax, Math.abs((frames[i] ?? 0) - (frames[i - 1] ?? 0)));
+      }
+      // A 0.5-amplitude 1 kHz tone at 48 kHz steps ~0.065 per sample.
+      expect(stepMax).toBeLessThan(0.1);
+    });
+
+    it('emits identical output for different chunkings of the same 44.1 kHz signal', () => {
+      const inRate = 44100, outRate = 48000, freq = 1000, seconds = 1;
+      const input: number[] = [];
+      for (let n = 0; n < inRate * seconds; n += 1) {
+        input.push(0.5 * Math.sin((2 * Math.PI * freq * n) / inRate));
+      }
+      const step = inRate / outRate;
+      const frameSamples = 960;
+      const resample = (chunkSize: number): number[] => {
+        const resampler = new TxPcmResampler();
+        const out: number[] = [];
+        for (let at = 0; at < input.length; at += chunkSize) {
+          for (const frame of resampler.push(input.slice(at, at + chunkSize), frameSamples, step)) {
+            out.push(...frame);
+          }
+        }
+        return out;
+      };
+      // 882 is the chunk end that clamped the last sample to its left
+      // neighbour before the right one had arrived.
+      const first = resample(882);
+      expect(first.length).toBeGreaterThan(0);
+      for (const chunkSize of [100, 1024, 4410, input.length]) {
+        expect(resample(chunkSize)).toEqual(first);
+      }
+    });
+
+    it('a 48 kHz tone in 20 ms chunks has no step at chunk boundaries', () => {
+      const inRate = 48000, outRate = 16000, freq = 440, seconds = 1;
+      const input: number[] = [];
+      for (let n = 0; n < inRate * seconds; n += 1) {
+        input.push(0.5 * Math.sin((2 * Math.PI * freq * n) / inRate));
+      }
+      const step = inRate / outRate;
+      const frameSamples = Math.floor(outRate * 0.02);
+      const chunkSamples = Math.floor(inRate * 0.02);
+      const resampler = new TxPcmResampler();
+      const out: number[] = [];
+      for (let at = 0; at < input.length; at += chunkSamples) {
+        for (const frame of resampler.push(input.slice(at, at + chunkSamples), frameSamples, step)) {
+          out.push(...frame);
+        }
+      }
+      expect(out.length).toBe((input.length * outRate) / inRate);
+      let boundaryMax = 0, interiorMax = 0;
+      for (let i = 1; i < out.length; i += 1) {
+        const diff = Math.abs((out[i] ?? 0) - (out[i - 1] ?? 0));
+        if (i % frameSamples === 0) boundaryMax = Math.max(boundaryMax, diff);
+        else interiorMax = Math.max(interiorMax, diff);
+      }
+      expect(boundaryMax).toBeGreaterThan(0);
+      expect(boundaryMax).toBeLessThanOrEqual(interiorMax);
     });
   });
 
