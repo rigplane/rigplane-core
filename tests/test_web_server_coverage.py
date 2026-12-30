@@ -2321,7 +2321,11 @@ async def test_bridge_patch_updates_running_gain_and_get_reports_values(
     from rigplane.audio.bridge import SAMPLES_PER_FRAME
     from rigplane.audio.lan_stream import AudioPacket
 
+    from test_audio_bridge import _echo_tail_frame_count
+
     srv, radio, backend = gain_bridge_server
+    managed = srv._managed_tx_authority()  # noqa: SLF001
+    assert managed is not None
     pcm = (2_000).to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
     gain = 6.020599913279624
     stages = [
@@ -2329,27 +2333,53 @@ async def test_bridge_patch_updates_running_gain_and_get_reports_values(
         ({"outputGainDb": -gain}, 2_000, 1_000),
         ({"inputGainDb": gain}, 4_000, 1_000),
     ]
+    # While the radio is keyed the bridge holds received audio off the
+    # cable and drops the first 0.30 s of captured audio after the key,
+    # so each direction is fed with the gate on its passing side: the
+    # received packet with the gate closed, the captured frame with the
+    # gate open after feeding the echo-tail drop ahead of it.
+    tail_frames = _echo_tail_frame_count()
     for sequence, (payload, tx_sample, rx_sample) in enumerate(stages, 1):
         if payload is not None:
             status, _ = await _bridge_http_request(srv, "PATCH", payload)
             assert status == 200
+        await managed.ptt_up("bridge-test")
         radio.audio_bus._on_opus_packet(  # noqa: SLF001
             AudioPacket(ident=0x80, send_seq=sequence, data=pcm)
         )
-        backend.rx_streams[0].inject_frame(pcm)
         await await_until(
-            lambda: (
-                len(radio.pushed) == sequence
-                and len(backend.tx_streams[0].written_frames) == sequence
-            ),
+            lambda: len(backend.tx_streams[0].written_frames) == sequence,
             timeout=5.0,
-            description="bridge gain stage frames through worker threads",
-        )
-        assert radio.pushed[-1] == (
-            tx_sample.to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
+            description="received frame reaches playback with gate closed",
         )
         assert backend.tx_streams[0].written_frames[-1] == (
             rx_sample.to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
+        )
+        await managed.ptt_down("bridge-test")
+        bridge = srv._audio_bridge  # noqa: SLF001
+        assert bridge is not None
+        backend.rx_streams[0].inject_frame(pcm)
+        await await_until(
+            lambda: bridge._tx_gate_echo_budget_bytes > 0,  # noqa: SLF001
+            timeout=5.0,
+            description="closed-to-open edge arms the echo-tail budget",
+        )
+        for _ in range(tail_frames - 1):
+            backend.rx_streams[0].inject_frame(pcm)
+        await await_until(
+            lambda: bridge._tx_queue.empty()  # noqa: SLF001
+            and bridge._tx_gate_echo_budget_bytes <= 0,  # noqa: SLF001
+            timeout=5.0,
+            description="echo-tail frames taken",
+        )
+        backend.rx_streams[0].inject_frame(pcm)
+        await await_until(
+            lambda: len(radio.pushed) == sequence,
+            timeout=5.0,
+            description="captured frame past the tail reaches the radio",
+        )
+        assert radio.pushed[-1] == (
+            tx_sample.to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
         )
 
     status, data = await _bridge_http_request(srv, "GET")
