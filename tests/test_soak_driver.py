@@ -307,6 +307,15 @@ def test_exit_status_is_zero_only_for_a_pass_verdict(
     assert capsys.readouterr().out.startswith(f"soak {verdict} ")
 
 
+def _major_faults() -> int:
+    """Page reads from disk this process has waited for; 0 where not counted."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return 0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+
+
 class _StallWatch:
     """What held the thread that runs the loop (MOR-6908).
 
@@ -314,6 +323,8 @@ class _StallWatch:
     longer than a controller lease, and nothing said what held the loop. A
     second thread samples this one. A late sample says the whole process was
     not scheduled; samples on time outside ``select`` name the code running.
+    The count of major page faults beside each says whether the process was
+    reading its own memory back from swap (zero points away from that).
     """
 
     _STEP_S = 0.5
@@ -337,19 +348,28 @@ class _StallWatch:
     def _run(self, ident: int) -> None:
         last = time.monotonic()
         busy_since: float | None = None
+        faults = busy_faults = _major_faults()
         while not self._stop.wait(self._STEP_S):
             now = time.monotonic()
+            seen = _major_faults()
             if now - last >= self._REPORT_AFTER_S:
-                self.findings.append(f"no thread ran for {now - last:.1f}s")
-            last = now
+                self.findings.append(
+                    f"no thread ran for {now - last:.1f}s"
+                    f" ({seen - faults} major faults)"
+                )
+            last, faults = now, seen
             frame = sys._current_frames().get(ident)
             if frame is None or frame.f_code.co_name == "select":
                 busy_since = None
                 continue
-            busy_since = busy_since or now
+            if busy_since is None:
+                busy_since, busy_faults = now, seen
             if now - busy_since >= self._REPORT_AFTER_S:
                 stack = "".join(traceback.format_stack(frame, limit=12))
-                self.findings.append(f"busy {now - busy_since:.1f}s in:\n{stack}")
+                self.findings.append(
+                    f"busy {now - busy_since:.1f}s"
+                    f" ({seen - busy_faults} major faults) in:\n{stack}"
+                )
                 busy_since = None
 
 
