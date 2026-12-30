@@ -781,9 +781,11 @@ export class TxPcmResampler {
     const frames: Float32Array[] = [];
     let t = this.tNext;
     for (;;) {
-      // The last output needs its left input sample; the right one
-      // clamps to it at the very end of available input, as before.
-      const lastNeed = Math.floor(t + (outLength - 1) * step);
+      // A fractional read position needs both neighbours: emitting before
+      // the right one arrives clamps it to the left one, and whether it has
+      // arrived depends on how the input was split. An integer position
+      // needs only its own sample.
+      const lastNeed = Math.ceil(t + (outLength - 1) * step);
       if (lastNeed >= this.base + this.carried.length) break;
       const frame = new Float32Array(outLength);
       for (let m = 0; m < outLength; m += 1) {
@@ -798,8 +800,12 @@ export class TxPcmResampler {
       t += outLength * step;
       const drop = Math.floor(t) - this.base;
       if (drop > 0) {
-        this.carried.splice(0, drop);
-        this.base += drop;
+        // splice removes at most what is buffered; advance only by that, so
+        // a frame reaching past buffered input never moves `base` beyond the
+        // samples actually removed.
+        const removed = Math.min(drop, this.carried.length);
+        this.carried.splice(0, removed);
+        this.base += removed;
       }
     }
     this.tNext = t;
