@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
 
-## [3.6.12rc1] - 2026-12-27
+## [3.6.12] - 2026-12-27
 
 ### Changed
 
@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client keeps control of the radio while the radio is slow to answer; before, control could be dropped after six seconds on a healthy connection. (MOR-6850)
 - A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
 - Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
 - Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
@@ -5727,8 +5728,8 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
 - Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
-[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12rc1...HEAD
-[3.6.12rc1]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12rc1
+[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12...HEAD
+[3.6.12]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0
 [3.3.0rc5]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc4...v3.3.0rc5
 [3.3.0rc4]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc3...v3.3.0rc4
