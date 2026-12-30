@@ -46,6 +46,9 @@ class _Air:
         self.transmitting = False
         self.confirms = True
         self.offs: list[float] = []
+        #: The operator keyed at the radio (MOR-5400): a CAT PTT-off write
+        #: reaches the radio but cannot end this transmission.
+        self.remote = False
 
     def ptt(self, on: bool) -> None:
         self.transmitting = on
@@ -60,13 +63,23 @@ class _Ftx1(_YaesuStartupFake):
 
     async def _write(self, command: str, **params: object) -> None:
         if command == "set_ptt":
-            self.air.ptt(params["state"] == "1")
+            if params["state"] == "1":
+                self.air.remote = False
+                self.air.ptt(True)
+            elif self.air.remote:
+                # A CAT PTT-off write reaches the radio (count it) but
+                # cannot end a transmission the radio itself keyed.
+                self.air.offs.append(self.air.clock())
+            else:
+                self.air.ptt(False)
 
     async def read_ptt_token(self, **_kwargs: object) -> str:
         if not self.air.confirms:
             await asyncio.sleep(_LOST_ANSWER_S)
             raise CatTimeoutError("Read timeout waiting for ';' terminator")
-        return "1" if self.air.transmitting else "0"
+        if not self.air.transmitting:
+            return "0"
+        return "2" if self.air.remote else "1"
 
 
 def _ic7610(air: _Air) -> CoreRadio:
@@ -177,6 +190,167 @@ async def test_ptt_off_writes_after_a_new_start(
         air.confirms = True
         polling.cancel()
         await asyncio.gather(polling, return_exceptions=True)
+        shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
+        await virtual_clock.elapse(10.0)
+        await shutdown
+
+
+async def _keyed_composition(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model: str,
+) -> tuple[ManagedTxComposition, StateStore, _Air]:
+    """One composition keyed and held, on the shared virtual clock."""
+    for module in (managed_tx_authority, managed_tx_effect_lane, state_store):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=virtual_clock))
+    air = _Air(virtual_clock)
+    radio = _Ftx1(air) if model == "FTX-1" else _ic7610(air)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    await composition.transport_ready(radio)
+    await composition.bind_state_store(store)
+    await virtual_clock.elapse(1.0)
+    assert await composition.authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+    assert air.transmitting
+    await virtual_clock.elapse(10.0)
+    return composition, store, air
+
+
+async def test_release_confirmed_when_operator_keys_at_radio_ftx1(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MOR-5400 Part A: a ``TX;`` = "2" readback confirms our release.
+
+    The release confirmation is lost, then the operator keys at the radio.
+    The next PTT-off retry reads the radio-keyed token: our CAT key is off,
+    so the release is confirmed and nothing further is written, even though
+    the operator stays on the air with no notice recorded.
+    """
+    composition, store, air = await _keyed_composition(
+        virtual_clock, monkeypatch, tmp_path, "FTX-1"
+    )
+    authority = composition.authority
+
+    async def poll() -> None:
+        while True:
+            _radio_reports(store, air.transmitting, now=virtual_clock())
+            await asyncio.sleep(0.2)
+
+    polling = asyncio.create_task(poll())
+    try:
+        air.confirms = False
+        await authority.submit_ptt(False, "client")
+        await virtual_clock.elapse(1.0)
+        assert not air.transmitting
+        assert authority.snapshot_nowait().state.release_required
+        # The confirmation was lost; now the operator keys at the radio and
+        # the link answers again.
+        air.confirms = True
+        air.remote = True
+        air.transmitting = True
+        air.offs.clear()
+        started = virtual_clock()
+        await virtual_clock.elapse(29.5)
+        written = [round(at - started, 2) for at in air.offs]
+        # One PTT-off: the retry whose confirming read sees the radio-keyed
+        # token. After it our release is confirmed; the operator's own
+        # transmission stays on the air.
+        assert written == [0.5]
+        assert air.transmitting
+        assert not authority.snapshot_nowait().state.release_required
+        assert authority.snapshot_nowait().state.notice is None
+    finally:
+        air.confirms = True
+        polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
+        shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
+        await virtual_clock.elapse(10.0)
+        await shutdown
+
+
+@pytest.mark.parametrize("model", ["FTX-1", "IC-7610"])
+async def test_owed_release_confirmed_by_solicited_receive_poll(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model: str,
+) -> None:
+    """MOR-5400 Part B: a verified RECEIVE poll ends the repeats.
+
+    The release confirmation is lost but the radio obeyed, so the ordinary
+    state poll keeps reporting receive. The first retry due settles the owed
+    release instead of writing another PTT-off.
+    """
+    composition, store, air = await _keyed_composition(
+        virtual_clock, monkeypatch, tmp_path, model
+    )
+    authority = composition.authority
+
+    async def poll() -> None:
+        while True:
+            _radio_reports(store, air.transmitting, now=virtual_clock())
+            await asyncio.sleep(0.2)
+
+    polling = asyncio.create_task(poll())
+    try:
+        air.confirms = False
+        await authority.submit_ptt(False, "client")
+        await virtual_clock.elapse(1.0)
+        assert not air.transmitting
+        assert authority.snapshot_nowait().state.release_required
+        air.offs.clear()
+        started = virtual_clock()
+        await virtual_clock.elapse(29.5)
+        written = [round(at - started, 2) for at in air.offs]
+        assert written == []
+        assert not air.transmitting
+        assert not authority.snapshot_nowait().state.release_required
+        assert authority.snapshot_nowait().state.notice is None
+    finally:
+        air.confirms = True
+        polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
+        shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
+        await virtual_clock.elapse(10.0)
+        await shutdown
+
+
+@pytest.mark.parametrize("model", ["FTX-1", "IC-7610"])
+async def test_stale_receive_poll_does_not_confirm_release(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model: str,
+) -> None:
+    """MOR-5400 Part B guard: a RECEIVE poll older than the PTT-off write
+    never confirms the owed release; repeats go on as today."""
+    composition, store, air = await _keyed_composition(
+        virtual_clock, monkeypatch, tmp_path, model
+    )
+    authority = composition.authority
+    # One RECEIVE reading from before the release, and no live poll after
+    # it: the reading stays fresh (the 60 s TTL outlives the run) but is
+    # older than every PTT-off write.
+    _radio_reports(store, False, now=virtual_clock())
+    try:
+        air.confirms = False
+        await authority.submit_ptt(False, "client")
+        await virtual_clock.elapse(1.0)
+        assert not air.transmitting
+        assert authority.snapshot_nowait().state.release_required
+        air.offs.clear()
+        started = virtual_clock()
+        await virtual_clock.elapse(29.5)
+        written = [round(at - started, 2) for at in air.offs]
+        assert written == _REPEATS_FOR_EVER
+        assert not air.transmitting
+        assert authority.snapshot_nowait().state.release_required
+    finally:
+        air.confirms = True
         shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
         await virtual_clock.elapse(10.0)
         await shutdown

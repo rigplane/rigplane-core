@@ -48,6 +48,7 @@ from rigplane.runtime.managed_tx_state import (
     PttUp,
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
     TX_STATE_UNKNOWN_LAST_ERROR,
+    ReleaseConfirmed,
     ReleaseGivenUp,
     RetryForceReceive,
     TransmitOn,
@@ -75,6 +76,16 @@ class RadioTxProbe(Protocol):
         receive, never unknown or stale. A probe without this leg (a radio
         that reports no TX state) yields no verdict; the authority calls
         it through ``getattr`` so such probes stay silent.
+        """
+        ...
+
+    def radio_solicited_rx_since(self, since: float) -> bool:
+        """Whether a solicited verified RX answer is newer than ``since``.
+
+        The MOR-5400 owed-release confirmation leg: only an answer to a
+        query the radio was asked counts, never a volunteered broadcast.
+        Optional on a probe; the authority calls it through ``getattr`` so
+        probes without this leg repeat as today.
         """
         ...
 
@@ -350,6 +361,11 @@ class ManagedTxAuthority:
         self._idle_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
+        # MOR-5400: when the last PTT-off write was dispatched (stamped when
+        # its settlement proves the write reached the radio). A solicited
+        # verified RECEIVE poll strictly newer than this confirms the owed
+        # release without another write.
+        self._last_release_write_at_monotonic: float | None = None
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
     def bind_controller(self, controller: ControllerAuthority) -> None:
@@ -1730,9 +1746,24 @@ class ManagedTxAuthority:
             self._abort_fence.unrecorded_tx = False
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
+        # MOR-5400: this settlement proves the PTT-off write reached the
+        # radio (the write went out; only its confirmation was lost), so a
+        # later verified RECEIVE poll is comparable against it. Attempts that
+        # never reached the wire stamp nothing, so a poll older than the real
+        # write can never pass for its confirmation.
+        if (
+            isinstance(event, ActuationSettled)
+            and event.operation is ActuationOperation.FORCE_RECEIVE
+            and event.result is not ActuationResult.ACCEPTED
+            and (event.error or "")
+            not in (ATTEMPT_EXPIRED_ERROR, STALE_BEFORE_DISPATCH_ERROR)
+            and not (event.error or "").endswith("before dispatch")
+        ):
+            self._last_release_write_at_monotonic = self._clock()
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
             self._release_answering_since = None
+            self._last_release_write_at_monotonic = None
         if (
             changed
             and isinstance(event, (PttDown, TransmitOn))
@@ -1743,6 +1774,7 @@ class ManagedTxAuthority:
             self._note_release(None)
         if transition.outcome is ManagedTxOutcome.APPLIED and (
             isinstance(event, ReleaseGivenUp)
+            or isinstance(event, ReleaseConfirmed)
             or (
                 isinstance(event, ActuationSettled)
                 and event.operation is ActuationOperation.FORCE_RECEIVE
@@ -1877,7 +1909,9 @@ class ManagedTxAuthority:
                 generation = self._provider_generation
                 self._retry_due = None
                 if generation is not None and self._release_is_retryable_locked():
-                    if self._release_bound_spent_locked(now):
+                    if self._release_confirmed_by_poll_locked():
+                        transition = self._reduce_locked(ReleaseConfirmed())
+                    elif self._release_bound_spent_locked(now):
                         logger.warning(
                             "managed TX release not confirmed in %.0f s of an "
                             "answering radio: PTT-off is no longer repeated (%s)",
@@ -1966,6 +2000,27 @@ class ManagedTxAuthority:
         return self._radio_answered_since(
             self._release_answering_since + RELEASE_CONFIRM_BOUND_S
         )
+
+    def _release_confirmed_by_poll_locked(self) -> bool:
+        """Whether a solicited verified RECEIVE answers the last PTT-off write.
+
+        MOR-5400: the owed release settles without another write when the
+        radio's ordinary state poll reports receive from an answer strictly
+        newer than the dispatched write. A transmitting radio, a silent one,
+        or a reading no newer than the write changes nothing: repeats go on
+        exactly as today.
+        """
+        since = self._last_release_write_at_monotonic
+        if since is None:
+            return False
+        probe = getattr(self._radio_tx, "radio_solicited_rx_since", None)
+        if not callable(probe):
+            return False
+        try:
+            return bool(probe(since))
+        except Exception:
+            logger.debug("managed TX solicited readback failed", exc_info=True)
+            return False
 
     def _radio_answered_since(self, since: float) -> bool:
         """Whether the retry bound has fresh PTT traffic after ``since``."""

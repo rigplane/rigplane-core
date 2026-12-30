@@ -76,6 +76,7 @@ __all__ = [
     "is_exact_raw_dekey_frame",
     "is_exact_raw_transmission_end_frame",
     "resolve_rf_state",
+    "resolve_solicited_rf_state",
     "send_civ_frame",
 ]
 
@@ -254,6 +255,15 @@ class DeferredTxCommandLane:
 
 _PTT_PATH = FieldPath.global_("tx_state", "ptt")
 
+#: Solicited radio answers only (MOR-5400). ``civ_unsolicited`` frames a radio
+#: volunteers carry no query provenance: the reply ledger never bound them to
+#: a dispatched read, so a broadcast queued before our key-on could be
+#: delivered (and timestamped) after our release. Only answers to a query the
+#: radio was asked count as release confirmation.
+SOLICITED_READBACK_SOURCES: frozenset[str] = frozenset(
+    {"poll_response", "hamlib_response", "yaesu_poll_response"}
+)
+
 
 def resolve_rf_state(
     snapshot: StateSnapshot,
@@ -313,6 +323,36 @@ def resolve_rf_state(
     ):
         return RfState.UNKNOWN
     return RfState.TX if field.value else RfState.RX
+
+
+def resolve_solicited_rf_state(
+    snapshot: StateSnapshot,
+    *,
+    observed_after: float | None = None,
+) -> RfState:
+    """Resolve RF state from a solicited radio answer newer than ``observed_after``.
+
+    MOR-5400: the confirmation leg of an owed release. Same freshness,
+    generation and age rules as :func:`resolve_rf_state` with
+    ``readback_only=True`` (never an optimistic write echo, never UNKNOWN or
+    stale), plus a provenance gate: the observation must answer a query the
+    radio was asked (a poll or readback response), never a volunteered
+    broadcast.
+    """
+
+    try:
+        field = snapshot.field(_PTT_PATH)
+    except KeyError:
+        return RfState.UNKNOWN
+    source = field.source.source
+    if source == "write_echo":
+        before = field.before_write_echo
+        source = before.source.source if before is not None else source
+    if source not in SOLICITED_READBACK_SOURCES:
+        return RfState.UNKNOWN
+    return resolve_rf_state(
+        snapshot, readback_only=True, observed_after=observed_after
+    )
 
 
 # These structural exemptions are intentionally checked before all disruptive

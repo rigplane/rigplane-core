@@ -2683,11 +2683,22 @@ class YaesuCatRadio:
         # answer, or a raised read is UNCERTAIN, which keeps the release
         # owed (``managed_tx_state.py: _settle``).
         try:
-            transmitting = await self.read_ptt(is_current=is_current, tier=tier)
+            token = await self.read_ptt_token(is_current=is_current, tier=tier)
         except Exception:
             return ActuationResult.UNCERTAIN
+        # MOR-5400: the three-valued ``TX;`` answer is self-attributing. The
+        # profile maps the radio-keyed value to ``tx_other`` (per the CAT
+        # manual CAT TX is off then), which confirms our release even though
+        # the radio is still transmitting. ``read_ptt`` keeps reporting that
+        # answer as transmitting everywhere else; only this confirming
+        # readback treats it as our release done. A profile with no map
+        # attributes nothing and falls through to the boolean rule, as today.
+        if self.profile.tx_policy.attribution(token) == "tx_other":
+            return ActuationResult.ACCEPTED
         return (
-            ActuationResult.ACCEPTED if not transmitting else ActuationResult.UNCERTAIN
+            ActuationResult.ACCEPTED
+            if not self._interpret_ptt_token(token)
+            else ActuationResult.UNCERTAIN
         )
 
     def _warn_ptt_unrecognised(self, state: str) -> None:
