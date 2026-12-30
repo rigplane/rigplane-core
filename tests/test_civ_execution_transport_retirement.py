@@ -50,7 +50,10 @@ class _WireTransport:
         self.sent_packets.append(packet)
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        return await asyncio.wait_for(self._received.get(), timeout)
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._received.get()
 
     async def disconnect(self) -> None:
         if self.on_disconnect is not None:

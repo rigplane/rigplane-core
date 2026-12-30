@@ -57,8 +57,11 @@ import asyncio
 from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.exceptions import ConnectionError
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.types import AudioCodec
@@ -200,7 +203,8 @@ async def test_icom_serial_owner_stop_during_connect_runs_no_recovery() -> None:
     await asyncio.wait_for(in_read.wait(), timeout=5.0)
     await radio.disconnect()  # the owner stops the radio mid-connect
     gate.set()
-    await asyncio.wait_for(connect_task, timeout=5.0)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(connect_task, timeout=5.0)
 
     assert driver.rx_running is False  # nothing re-armed on the dead link
     assert _recovery_events(recovery_cb) == []  # no RECOVERING/FAILED at all

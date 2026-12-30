@@ -229,7 +229,7 @@
     padding: 1px;
     border: 1px solid var(--v2-border-panel, rgba(255, 255, 255, 0.12));
     border-radius: var(--vfo-ops-badge-radius, 4px);
-    background: var(--v2-surface-muted, rgba(255, 255, 255, 0.04));
+    background: rgba(255, 255, 255, 0.04);
     box-sizing: border-box;
     font-family: 'Roboto Mono', monospace;
   }

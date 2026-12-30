@@ -21,6 +21,7 @@ from rigplane.core.tx_interlock_contract import (
     TxInterlockCommandFamilyMetadata,
     TxInterlockDisposition,
 )
+from rigplane.core.tx_observation import RADIO_READBACK_SOURCES
 from rigplane.runtime._poller_types import (
     MemoryClear,
     MemoryToVfo,
@@ -254,7 +255,12 @@ class DeferredTxCommandLane:
 _PTT_PATH = FieldPath.global_("tx_state", "ptt")
 
 
-def resolve_rf_state(snapshot: StateSnapshot) -> RfState:
+def resolve_rf_state(
+    snapshot: StateSnapshot,
+    *,
+    readback_only: bool = False,
+    observed_after: float | None = None,
+) -> RfState:
     """Resolve RF state from the bool ``tx_state.ptt`` observation.
 
     Applies the predicate set of ``core.tx_observation.project_observed_ptt``,
@@ -262,12 +268,20 @@ def resolve_rf_state(snapshot: StateSnapshot) -> RfState:
     provider generation: the age is recomputed from the snapshot instead
     of trusting the FRESH flag, so an observation past its TTL reads UNKNOWN
     even when no freshness tick has cleared the flag yet.
+
+    Verdicts opt into readback provenance and validate the reading's own age
+    and timestamp even when a later write echo supplies the displayed state.
     """
 
     try:
         field = snapshot.field(_PTT_PATH)
     except KeyError:
         return RfState.UNKNOWN
+    if readback_only:
+        if field.source.source == "write_echo":
+            field = field.before_write_echo or field
+        if field.source.source not in RADIO_READBACK_SOURCES:
+            return RfState.UNKNOWN
     timing = (
         snapshot.generated_at_monotonic,
         field.last_observed_monotonic,
@@ -292,6 +306,10 @@ def resolve_rf_state(snapshot: StateSnapshot) -> RfState:
         or snapshot.generated_at_monotonic < field.last_observed_monotonic
         or snapshot.generated_at_monotonic - field.last_observed_monotonic
         >= field.max_age
+        or (
+            observed_after is not None
+            and field.last_observed_monotonic <= observed_after
+        )
     ):
         return RfState.UNKNOWN
     return RfState.TX if field.value else RfState.RX

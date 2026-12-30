@@ -78,8 +78,8 @@
   }
 
   .lcd-mode-btn:hover {
-    border-color: var(--v2-border-lighter, #555);
-    color: var(--v2-text, #ddd);
+    border-color: #555;
+    color: var(--v2-text-primary);
   }
 
   .lcd-mode-btn.active {

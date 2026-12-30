@@ -13,6 +13,7 @@ import asyncio
 import io
 import json
 import signal
+import socket
 import struct
 import sys
 import wave
@@ -1293,6 +1294,12 @@ async def test_subprocess_serial_end_to_end(tmp_path: Path) -> None:
         reappear = await _wait_trace_record(line["control"], "usb_reappear")
         assert reappear["kind"] == "event" and reappear["result"] == {"ok": True}
 
+        # The trace records the reappear before the endpoint listens again.
+        def listening() -> bool:
+            with socket.socket() as probe:
+                return probe.connect_ex((host, int(port))) == 0
+
+        await await_until(listening, description="the sim listening again")
         reader2, writer2 = await asyncio.open_connection(host, int(port))
         assert (await _wire_identity(reader2, writer2, ident)).data == b"\x94"
         writer2.close()

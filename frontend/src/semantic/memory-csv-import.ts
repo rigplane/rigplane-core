@@ -116,7 +116,14 @@ export function planCsvImport(
       if (channel[field as MemoryCsvField] != null || (field === 'duplex' && channel.split)) lost.add(column);
     }
     for (const note of row.notes) if (note.column !== null) lost.add(note.column);
-    const mode = channel.mode ?? null;
+    // Our extra column (MOR-6530): the real mode, but only for a radio that
+    // has it — the same `includes` check the questions below use. Otherwise
+    // the row reads exactly as before the column existed: no extra choice,
+    // and Import stays enabled.
+    const rigplane = row.rigplaneMode;
+    const mode = rigplane !== null && (radioModes.length === 0 || radioModes.includes(rigplane))
+      ? rigplane
+      : (channel.mode ?? null);
     // An unnamed channel is named by its frequency, as "Save frequency" does.
     const name = channel.name?.trim() || formatFrequencyText(frequencyHz);
     const replaced = mode !== null && !radioModes.includes(mode) ? wideMode(mode, radioModes) : null;

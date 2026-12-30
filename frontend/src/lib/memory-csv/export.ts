@@ -16,9 +16,11 @@ import {
   guardFormulaCell,
   quoteField,
   stripControlChars,
+  unguardFormulaCell,
 } from './table';
 import {
   NEUTRAL_TONE_CELLS,
+  RIGPLANE_MODE_COLUMN,
   exportedColumns,
   exportedCsvMode,
   formatDtcsPolarity,
@@ -90,16 +92,21 @@ function exportRow(
   channel: MemoryCsvChannel,
   index: number,
   commentFor: MemoryCsvExportOptions['commentFor'],
-): { cells: CsvCells | null; result: MemoryCsvExportRowResult } {
+): { cells: CsvCells | null; rigplaneMode: string | null; result: MemoryCsvExportRowResult } {
   const notes: MemoryCsvNote[] = [];
-  const fail = (error: MemoryCsvRowError): { cells: CsvCells | null; result: MemoryCsvExportRowResult } => ({
+  const fail = (error: MemoryCsvRowError): {
+    cells: CsvCells | null;
+    rigplaneMode: string | null;
+    result: MemoryCsvExportRowResult;
+  } => ({
     cells: null,
+    rigplaneMode: null,
     result: { row: index, ok: false, error, notes },
   });
 
   if (channel.empty) {
     notes.push({ row: index, column: null, field: 'empty', code: 'skipped-empty', from: 'true', to: null });
-    return { cells: null, result: { row: index, ok: true, error: null, notes } };
+    return { cells: null, rigplaneMode: null, result: { row: index, ok: true, error: null, notes } };
   }
 
   if (!Number.isInteger(channel.channel) || channel.channel < 0) {
@@ -281,9 +288,16 @@ function exportRow(
   const named = textCell(index, 'Name', 'name', channel.name ?? '');
   if (named.note) notes.push(named.note);
 
-  // An unknown mode would make CHIRP refuse the row: the nearest one is written.
+  // An unknown mode would make CHIRP refuse the row: the nearest one is
+  // written, and the real one travels in the extra last column (MOR-6530).
   const mode = channel.mode?.trim() ?? '';
   const spelled = exportedCsvMode(mode);
+  let rigplaneMode: string | null = null;
+  if (mode !== '' && !spelled.known) {
+    const guarded = textCell(index, RIGPLANE_MODE_COLUMN, 'mode', mode);
+    if (guarded.note) notes.push(guarded.note);
+    rigplaneMode = guarded.cell;
+  }
   if (!spelled.known) {
     notes.push({
       row: index,
@@ -318,6 +332,7 @@ function exportRow(
       Mode: spelled.text,
       Comment: commented.cell,
     },
+    rigplaneMode,
     result: { row: index, ok: true, error: null, notes },
   };
 }
@@ -328,17 +343,34 @@ export function exportMemoryCsv(
 ): MemoryCsvExportResult {
   const rows: MemoryCsvExportRowResult[] = [];
   const written: CsvCells[] = [];
+  const rigplaneModes: (string | null)[] = [];
   channels.forEach((channel, index) => {
-    const { cells, result } = exportRow(channel, index, options.commentFor);
+    const { cells, rigplaneMode, result } = exportRow(channel, index, options.commentFor);
     rows.push(result);
-    if (cells !== null) written.push(cells);
+    if (cells !== null) {
+      written.push(cells);
+      rigplaneModes.push(rigplaneMode);
+    }
   });
-  const columns = exportedColumns(written);
+  // The extra column goes last, and only when a written row needs it: a file
+  // that needs no extra mode stays byte-for-byte as before. A name or comment
+  // the guard gave a second apostrophe needs it too: import undoes that guard
+  // only in a file with the column, so any other file reads as before.
+  const newerReading = (text: string | undefined): boolean =>
+    text !== undefined && unguardFormulaCell(text, true) !== unguardFormulaCell(text);
+  const marked = rigplaneModes.some((cell) => cell !== null)
+    || written.some((cells) => newerReading(cells.Name) || newerReading(cells.Comment));
+  const columns: (MemoryCsvCanonicalColumn | typeof RIGPLANE_MODE_COLUMN)[] = marked
+    ? [...exportedColumns(written), RIGPLANE_MODE_COLUMN]
+    : exportedColumns(written);
   const neutral: CsvCells = NEUTRAL_TONE_CELLS;
   const lines = [
     columns.join(','),
-    ...written.map((cells) =>
-      columns.map((column) => quoteField(cells[column] || neutral[column] || '', ',')).join(',')),
+    ...written.map((cells, at) =>
+      columns.map((column) => quoteField(
+        column === RIGPLANE_MODE_COLUMN ? (rigplaneModes[at] ?? '') : (cells[column] || neutral[column] || ''),
+        ',',
+      )).join(',')),
   ];
   return { csv: lines.join('\n'), rows, fileNotes: [] };
 }

@@ -177,8 +177,11 @@ class _WakeFakeLink:
         if not self.connected:
             return None
         timeout_s = 0.05 if timeout is None else timeout
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and the pump then never stops (MOR-3575).
         try:
-            return await asyncio.wait_for(self._responses.get(), timeout=timeout_s)
+            async with asyncio.timeout(timeout_s):
+                return await self._responses.get()
         except asyncio.TimeoutError:
             return None
 
