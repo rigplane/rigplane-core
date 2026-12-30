@@ -339,14 +339,17 @@
   );
   let carrierPresent = $state(false);
   let nowPlaying = $derived(carrierChannelHz === null || carrierPresent ? identified : null);
-  let txController: ReturnType<typeof getManagedAppTxController> | null = null;
-  try {
-    txController = getManagedAppTxController();
-  } catch {
-    // Mounted without the provider: no transmission of ours to leave out.
-  }
   $effect(() => {
     if (carrierChannelHz === null) return;
+    // Resolve the controller only while a channel is actually watched: the
+    // App-root facade stays the only authority, and a bar with no hint to
+    // confirm takes no controller and no subscription (MOR-6492).
+    let txController: ReturnType<typeof getManagedAppTxController> | null = null;
+    try {
+      txController = getManagedAppTxController();
+    } catch {
+      // Mounted without the provider: no transmission of ours to leave out.
+    }
     const stop = watchCarrier(runtime.scope.stream('hardware'), carrierChannelHz, {
       transmitting: () => {
         const tx = txController?.snapshot();

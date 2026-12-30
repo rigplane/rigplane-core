@@ -15,30 +15,15 @@
  * CW signal is SYNTHETIC: the recorded lines with and without the signal,
  * switched in Morse rhythm.
  */
-import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseCurrentScopeFrame, type ScopeFrame } from '../scope-frame';
+import type { ScopeFrame } from '../scope-frame';
 import { CARRIER_LOST_MS, CARRIER_WINDOW_MS, watchCarrier } from '../carrier-watch';
+import { loadRecordedScopeLines } from './scope-wire-fixture';
 
 const LINE_MS = 242; // tests/fixtures/ic705/scope_cadence.json, USB median
 
-function recording(path: string): ScopeFrame[] {
-  const bytes = readFileSync(path);
-  const frames: ScopeFrame[] = [];
-  for (let offset = 0; offset < bytes.length;) {
-    const length = bytes.readUInt32LE(offset);
-    offset += 4;
-    const wire = Uint8Array.from(bytes.subarray(offset, offset + length)).buffer;
-    offset += length;
-    const parsed = parseCurrentScopeFrame(wire, { source: 'radio', sourceId: 'recording', epoch: 1 });
-    if (!parsed.ok) throw new Error(parsed.reason);
-    frames.push(parsed.frame);
-  }
-  return frames;
-}
-
-const air = (name: string) => recording(`../tests/fixtures/scope-wire/${name}.frames`);
-const [withSignal, withoutSignal] = recording('src/lib/renderers/__tests__/fixtures/ic705-native-475-7074.frames');
+const air = (name: string) => loadRecordedScopeLines(`../tests/fixtures/scope-wire/${name}.frames`);
+const [withSignal, withoutSignal] = loadRecordedScopeLines('src/lib/renderers/__tests__/fixtures/ic705-native-475-7074.frames');
 /** Centre of points 168-170 of the first line. */
 const CHANNEL_HZ = 7_045_368;
 

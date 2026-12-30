@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { parseCurrentScopeFrame } from '../scope-frame';
 import type { ScopeFrame, ScopeLevels } from '../scope-frame';
 import type { ScopeGranted, ScopeSubscribeMessage } from '../scope-view';
 import type { WsIncoming } from '../../types/protocol';
@@ -254,4 +255,25 @@ export function loadScrollCScopeGolden(name: 'ic705' | 'ic7300'): { buffer: Arra
   const bytes = readFileSync(resolve(root, `${name}.bin`));
   return { buffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
     expected: JSON.parse(readFileSync(resolve(root, `${name}.json`), 'utf8')) };
+}
+
+/**
+ * MOR-6492: recorded panorama lines (`*.frames` — u32-LE-length-prefixed wire
+ * frames, paths relative to the frontend root) decoded through the product
+ * frame decoder. A recording that stops decoding fails loudly, like a corrupt
+ * fixture should.
+ */
+export function loadRecordedScopeLines(path: string): ScopeFrame[] {
+  const bytes = readFileSync(resolve(process.cwd(), path));
+  const frames: ScopeFrame[] = [];
+  for (let offset = 0; offset < bytes.length;) {
+    const length = bytes.readUInt32LE(offset);
+    offset += 4;
+    const wire = Uint8Array.from(bytes.subarray(offset, offset + length)).buffer;
+    offset += length;
+    const parsed = parseCurrentScopeFrame(wire, { source: 'radio', sourceId: 'recording', epoch: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    frames.push(parsed.frame);
+  }
+  return frames;
 }
