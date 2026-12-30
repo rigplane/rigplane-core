@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ from rigplane.rigctld.handler import RigctldHandler
 from rigplane.runtime.radio import IcomRadio
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo, VfoSwap
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
+from rigplane.web.server import WebServer
 from rigplane_testkit.icom import MockIcomRadio
 
 
@@ -59,14 +61,15 @@ def test_front_panel_exchange_profile_data(tmp_path: Path) -> None:
         ("IC-7300", "front-panel", "B"),
         ("IC-705", "front-panel", "B"),
         ("IC-705", "front-panel-between", None),
+        ("IC-7300", "front-panel-retuned", None),
         ("IC-7300", "dial-turn", "A"),
         ("IC-7300", "equal-frequency-mode", "B"),
         ("IC-7300", "equal-frequency-data", "B"),
         ("IC-7300", "equal-frequency-filter", "B"),
         ("IC-7300", "identical", "A"),
         ("IC-7300", "one-poll", "A"),
-        ("IC-7300", "tx", "A"),
-        ("IC-7300", "split", "A"),
+        ("IC-7300", "tx", None),
+        ("IC-7300", "split", None),
         ("IC-7300", "stale-identical", None),
         ("IC-7300", "stale-split", None),
         ("IC-705", "stale-split", None),
@@ -267,6 +270,10 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         sim._swap_selected_unselected()
         if scenario != "absolute":
             sim._selected_vfo_letter = "B"
+        if scenario == "front-panel-retuned":
+            # The operator turns the dial after pressing B, before either
+            # poll observes the exchanged pair.
+            sim._frequency += 1000
 
     if scenario == "front-panel-between":
         await poll_side(0)
@@ -293,7 +300,16 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
             await receive(reply)
     else:
         await poll_pair()
-    assert public_main()["activeSlot"] == ("B" if scenario == "web-select" else "A")
+    # During TX or SPLIT a changed pair cannot be attributed, so the letter is
+    # dropped at the first such poll.
+    first = (
+        None
+        if scenario in {"tx", "split"}
+        else "B"
+        if scenario == "web-select"
+        else "A"
+    )
+    assert public_main()["activeSlot"] == first
 
     if scenario == "one-poll":
         sim._swap_selected_unselected()
@@ -307,6 +323,7 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         assert after["freqHz"] == after["vfoB"]["freqHz"]
         assert after["unselectedVfo"]["freqHz"] == after["vfoA"]["freqHz"]
         assert await radio.get_vfo_slot() == "B"
+        assert radio.radio_state.main.active_slot == "B"
         assert radio.radio_state.main.vfo_a.freq_hz == sim._unselected_frequency
         assert radio.radio_state.main.vfo_b.freq_hz == sim._frequency
     if scenario == "front-panel":
@@ -332,15 +349,29 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         assert after["unselectedVfo"]["freqHz"] == sim._unselected_frequency
         assert after["vfoA"]["freqHz"] is None
         assert after["vfoB"]["freqHz"] is None
+        # Web and SDK agree the letter is unknown: no stale A/B anywhere.
+        assert radio.radio_state.main.active_slot is None
+        assert await radio.get_vfo_slot() is None
         for slot in ("A", "B"):
             for leaf in ("freq_hz", "mode", "filter_num", "data_mode"):
                 with pytest.raises(KeyError):
                     store.field(FieldPath.vfo_slot("0", slot, "freq_mode", leaf))
-        for (active, other), (selected_value, other_value) in zip(
-            relative_paths, before_pair, strict=True
-        ):
-            assert store.field(active).value == other_value
-            assert store.field(other).value == selected_value
+        if scenario == "front-panel-retuned":
+            # The retuned selected side carries the dialled frequency; every
+            # other leaf still shows the exchanged pair.
+            assert store.field(relative_paths[0][0]).value == sim._frequency
+            assert store.field(relative_paths[0][1]).value == sim._unselected_frequency
+            for (active, other), (selected_value, other_value) in zip(
+                relative_paths[1:], before_pair[1:], strict=True
+            ):
+                assert store.field(active).value == other_value
+                assert store.field(other).value == selected_value
+        else:
+            for (active, other), (selected_value, other_value) in zip(
+                relative_paths, before_pair, strict=True
+            ):
+                assert store.field(active).value == other_value
+                assert store.field(other).value == selected_value
     if scenario == "absolute":
         assert after["vfoA"]["freqHz"] == sim._frequency
         assert after["vfoB"]["freqHz"] == sim._unselected_frequency
@@ -372,4 +403,65 @@ async def test_front_panel_vfo_b_selection_is_reflected_in_published_state(
         await radio.send_civ(0x0F)
         await poll_pair()
         await poll_pair()
-        assert public_main()["activeSlot"] == "A"
+        # The interrupted comparison dropped the binding while TX/split was
+        # on; switching it off recovers the readings, never the old letter.
+        dropped = public_main()
+        assert dropped["activeSlot"] is None
+        assert dropped["freqHz"] == sim._frequency
+        assert dropped["unselectedVfo"]["freqHz"] == sim._unselected_frequency
+        assert dropped["vfoA"]["freqHz"] is None
+        assert dropped["vfoB"]["freqHz"] is None
+        assert radio.radio_state.main.active_slot is None
+        assert await radio.get_vfo_slot() is None
+
+
+class _HttpWriter:
+    """Minimal asyncio.StreamWriter stand-in that captures response bytes."""
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.buffer.extend(data)
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+def _http_json_body(writer: _HttpWriter) -> dict[str, Any]:
+    text = writer.buffer.decode("ascii", errors="replace")
+    body_start = text.index("\r\n\r\n") + 4
+    return json.loads(text[body_start:])
+
+
+@pytest.mark.asyncio
+async def test_g7250_vfo_readback_follows_live_transport_in_server_responses() -> None:
+    """The G7250 vfoReadback follows the live transport in real responses.
+
+    USB serial reads the selected/unselected VFO while LAN reads absolute
+    A/B frequencies, so the VFO presentation and selector availability
+    differ per link. Both HTTP documents must publish the effective value
+    for the backend actually attached.
+    """
+    lan = IcomRadio("127.0.0.1", model="G7250")
+    usb = XieguSerialRadio(device="/dev/null", model="G7250")
+    assert control_transport_of(lan) is RadioTransport.LAN
+    assert control_transport_of(usb) is RadioTransport.SERIAL
+    for radio, expected in (
+        (lan, "none"),
+        (usb, "selected_unselected"),
+    ):
+        server = WebServer(radio)
+        info_writer = _HttpWriter()
+        await server._serve_info(info_writer)  # noqa: SLF001
+        info = _http_json_body(info_writer)
+        assert info["capabilities"]["vfoReadback"] == expected
+        caps_writer = _HttpWriter()
+        await server._serve_capabilities(caps_writer)  # noqa: SLF001
+        assert _http_json_body(caps_writer)["vfoReadback"] == expected

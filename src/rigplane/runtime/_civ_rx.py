@@ -738,6 +738,61 @@ class _PttNotQuiescent(CommandError):
     pass
 
 
+_VFO_ATTRIBUTION_LEAVES = ("freq_hz", "mode", "filter_num", "data_mode")
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontPanelVfoAttribution:
+    """Typed StateStore → RadioState attribution from one relative-VFO batch.
+
+    ``slot`` is ``"A"``/``"B"`` with the bound leaves when the store proved
+    the letter, ``None`` when the store dropped the binding (the web then
+    shows unknown). Both outcomes travel explicitly, so RadioState can
+    never keep a stale letter the web no longer shows.
+    """
+
+    slot: str | None
+    vfo_a: VfoSlotState | None
+    vfo_b: VfoSlotState | None
+
+    @classmethod
+    def from_changeset(cls, changeset: ChangeSet) -> _FrontPanelVfoAttribution | None:
+        """Read the attribution outcome out of one applied changeset."""
+        slot_path = FieldPath.active_slot("0")
+        letter: str | None = None
+        dropped = False
+        for change in changeset.changes:
+            if change.path == slot_path:
+                if change.current in ("A", "B"):
+                    letter = change.current
+                elif change.current is None:
+                    dropped = True
+        if letter is not None:
+            return cls(
+                slot=letter,
+                vfo_a=cls._slot_state(changeset, VfoSlot.A),
+                vfo_b=cls._slot_state(changeset, VfoSlot.B),
+            )
+        if dropped:
+            return cls(slot=None, vfo_a=None, vfo_b=None)
+        return None
+
+    @staticmethod
+    def _slot_state(changeset: ChangeSet, slot: VfoSlot) -> VfoSlotState | None:
+        """Build one slot state when the batch rewrote all its leaves."""
+        values = {
+            change.path.name: change.current
+            for change in changeset.changes
+            if change.path.slot is slot and change.path.name in _VFO_ATTRIBUTION_LEAVES
+        }
+        if set(values) != set(_VFO_ATTRIBUTION_LEAVES):
+            # A partial batch (an unchanged leaf emits no change) leaves
+            # the slot alone instead of default-filling it; the per-frame
+            # 25/26 handlers converge the leaves anyway.
+            return None
+        return VfoSlotState(**values)
+
+
 @dataclass(slots=True)
 class _PttReadContext:
     is_current: Callable[[], bool] | None
@@ -3127,20 +3182,17 @@ class CivRuntime:
         rs = getattr(self._host, "_radio_state", None)
         if rs is None:
             return
-        slot_path = FieldPath.active_slot("0")
-        for change in changeset.changes:
-            if change.path == slot_path and change.current in ("A", "B"):
-                values = {
-                    slot: {
-                        alias.path.name: alias.current
-                        for alias in changeset.changes
-                        if alias.path.slot is slot
-                    }
-                    for slot in (VfoSlot.A, VfoSlot.B)
-                }
-                rs.main.vfo_a = VfoSlotState(**values[VfoSlot.A])
-                rs.main.vfo_b = VfoSlotState(**values[VfoSlot.B])
-                rs.main.active_slot = change.current
+        outcome = _FrontPanelVfoAttribution.from_changeset(changeset)
+        if outcome is None:
+            return
+        if outcome.slot in ("A", "B"):
+            if outcome.vfo_a is not None:
+                rs.main.vfo_a = outcome.vfo_a
+            if outcome.vfo_b is not None:
+                rs.main.vfo_b = outcome.vfo_b
+            rs.main.active_slot = outcome.slot
+        elif outcome.slot is None:
+            rs.main.active_slot = None
 
     def _record_scheduler_results_for_changeset(self, changeset: ChangeSet) -> None:
         scheduler = getattr(self._host, "_acquisition_scheduler", None)
@@ -4529,6 +4581,10 @@ class CivRuntime:
             if self._mirror_relative_vfos_on_main():
                 main = rs.receiver("MAIN")
                 slot = main.active_slot
+                if slot not in ("A", "B"):
+                    # The A/B attribution was dropped: skip unattributable
+                    # leaves instead of filing them under a stale letter.
+                    return
                 if rcvr_byte == 0x01:
                     slot = "B" if slot == "A" else "A"
                 attr = "vfo_b" if slot == "B" else "vfo_a"
@@ -4556,6 +4612,10 @@ class CivRuntime:
             if self._mirror_relative_vfos_on_main():
                 main = rs.receiver("MAIN")
                 slot = main.active_slot
+                if slot not in ("A", "B"):
+                    # The A/B attribution was dropped: skip unattributable
+                    # leaves instead of filing them under a stale letter.
+                    return
                 if rcvr_byte == 0x01:
                     slot = "B" if slot == "A" else "A"
                 attr = "vfo_b" if slot == "B" else "vfo_a"

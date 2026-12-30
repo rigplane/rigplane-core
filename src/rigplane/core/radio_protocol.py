@@ -1917,8 +1917,13 @@ class VfoSlotCapable(Protocol):
     ``"B"``), case-insensitive on input and upper-case on output.
     """
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
-        """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``."""
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
+        """Return the active VFO slot for ``receiver``.
+
+        ``"A"`` or ``"B"`` when the attribution is proven, ``None`` while
+        it is unproven (selected/unselected readback with a dropped A/B
+        binding).
+        """
         ...
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:

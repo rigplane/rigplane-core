@@ -1374,10 +1374,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 f"for receiver_count={count}"
             )
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
         """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``.
 
         Reads cached :attr:`ReceiverState.active_slot` (poller-populated).
+        Returns ``None`` while the A/B attribution is unproven (the store
+        dropped the binding and publishes selected/unselected instead).
         Single-RX rigs only accept ``receiver == 0``; out-of-range indices
         raise :class:`ValueError`.
         """
@@ -1389,6 +1391,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         else:
             rx_state = self._radio_state.main
         slot = getattr(rx_state, "active_slot", "A")
+        if str(slot).upper() not in ("A", "B"):
+            return None
         return "B" if str(slot).upper() == "B" else "A"
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:

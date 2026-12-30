@@ -74,7 +74,9 @@ class ReceiverState:
 
     vfo_a: VfoSlotState = field(default_factory=VfoSlotState)
     vfo_b: VfoSlotState = field(default_factory=VfoSlotState)
-    active_slot: str = "A"  # "A" or "B"
+    # "A" or "B"; None while the A/B attribution is unproven (the store
+    # dropped the binding and publishes selected/unselected instead).
+    active_slot: str | None = "A"
     filter_width: int | None = None
     filter_width_radio_default: bool | None = None
     att: int = 0  # dB: 0, 3, 6, …, 45
@@ -458,7 +460,9 @@ class RadioState:
                 **{k: v for k, v in d["vfo_b"].items() if k in slot_keys}
             )
         if "active_slot" in d:
-            rx.active_slot = str(d["active_slot"])
+            rx.active_slot = (
+                d["active_slot"] if d["active_slot"] in ("A", "B") else None
+            )
         if "vfo_a" not in d:
             # Legacy fallback: top-level freq/mode/filter/data_mode → vfo_a.
             rx.vfo_a = VfoSlotState(
