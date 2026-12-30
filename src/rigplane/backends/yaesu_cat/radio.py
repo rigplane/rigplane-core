@@ -1909,6 +1909,24 @@ class YaesuCatRadio:
                         read_cmd,
                         CatParseError(parser.template, raw + ";", str(exc)),
                     ) from exc
+        elif cmd_name in {"get_freq", "get_freq_sub"}:
+            # MOR-6818: a 0 Hz reply is not a frequency, so it is a bad
+            # frame (the MOR-6306 / MOR-6471 rule), not a reading. The
+            # repo's CAT evidence does not say what FB; answers with the
+            # receiver in memory mode, so nothing here guesses that
+            # answer's shape — any reply that parses to a non-positive
+            # frequency fails closed instead. _safe_read then skips the
+            # field, so no observation publishes 0 and the served leaf
+            # stays null (MOR-2513) instead of rendering as .000.000.
+            if int(result["freq"]) <= 0:
+                raise CatReadParseError(
+                    read_cmd,
+                    CatParseError(
+                        parser.template,
+                        raw + ";",
+                        "frequency 0 Hz is not a usable reading",
+                    ),
+                )
         elif cmd_name == "get_id":
             value = result.get("model")
             if isinstance(value, str):

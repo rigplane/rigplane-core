@@ -32,10 +32,12 @@ from rigplane.core.state_store import StateStore
 from rigplane.rig_loader import load_rig
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
+from rigplane.backends.yaesu_cat.parser import CatParseError
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
 
+_MAIN_FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
 _SUB_FREQ = FieldPath.active("sub", "freq_mode", "freq_hz")
 _SUB_MODE = FieldPath.active("sub", "freq_mode", "mode")
 _SUB_FILTER_WIDTH = FieldPath.active("sub", "freq_mode", "filter_width")
@@ -280,6 +282,44 @@ async def test_sub_state_is_acquired_in_single_receive() -> None:
     # Table 5 code 20 → 3000 Hz).
     assert snapshot.field(_MAIN_FILTER_WIDTH).value == 3000
     assert snapshot.field(_SUB_S_METER).value == -36
+
+
+@pytest.mark.asyncio
+async def test_sub_zero_frequency_reply_is_not_published() -> None:
+    """MOR-6818: SUB sat on a MEMORY channel while the UI showed .000.000
+    for a radio whose frequency never changed.
+
+    The repo's CAT evidence does not say what ``FB;`` answers with SUB in
+    memory mode (fixtures only show VFO answers, the 2508-C PDF is not
+    committed, ``OI`` is unimplemented), so the backend must not publish
+    what it cannot prove: a 0 Hz reply is not a frequency. The medium pass
+    still publishes MAIN's real reading and withholds SUB's, so the served
+    leaf stays null (MOR-2513) instead of 0.
+    """
+    radio = _bench_radio()
+    answers = {**_CAT_ANSWERS, "FB;": "FB000000000"}
+    radio._transport.query = AsyncMock(side_effect=lambda command: answers[command])
+    store = _single_receive_store()
+    radio._state_store = store
+
+    adapter = YaesuObservationAdapter.from_radio(radio)
+    for observation in await adapter.poll_medium():
+        store.apply(observation)
+
+    snapshot = store.snapshot()
+    assert snapshot.field(_MAIN_FREQ).value == 14_043_200
+    with pytest.raises(KeyError):
+        snapshot.field(_SUB_FREQ)
+
+
+@pytest.mark.asyncio
+async def test_read_freq_rejects_zero_hz_reply() -> None:
+    """MOR-6818: ``read_freq`` fails closed on a 0 Hz reply instead of
+    returning 0 for callers to publish."""
+    radio = _bench_radio()
+    radio._transport.query = AsyncMock(return_value="FB000000000")
+    with pytest.raises(CatParseError):
+        await radio.read_freq(1)
 
 
 @pytest.mark.asyncio
