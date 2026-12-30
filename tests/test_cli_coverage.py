@@ -2975,9 +2975,7 @@ async def test_cli_bridge_gain_flags_reach_playback_and_transmitted_pcm(
 
         if route != "audio":
             await asyncio.wait_for(serving.wait(), timeout=2)
-        await until(
-            lambda: (backend.rx_streams and backend.rx_streams[0].running)
-        )
+        await until(lambda: backend.rx_streams and backend.rx_streams[0].running)
         frame = b"\xd0\x07\x30\xf8" * (SAMPLES_PER_FRAME // 2)  # +2000, -2000
         # Gate closed: received audio reaches the cable (MOR-4935 holds it
         # off while the radio is keyed).
@@ -2998,8 +2996,9 @@ async def test_cli_bridge_gain_flags_reach_playback_and_transmitted_pcm(
             for _ in range(_echo_tail_frame_count() - 1):
                 backend.rx_streams[0].inject_frame(frame)
             await until(
-                lambda: bridge._tx_queue.empty()
-                and bridge._tx_gate_echo_budget_bytes <= 0
+                lambda: (
+                    bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0
+                )
             )
         backend.rx_streams[0].inject_frame(frame)
         await until(lambda: radio.pushed)

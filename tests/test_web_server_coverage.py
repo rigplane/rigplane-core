@@ -2367,8 +2367,10 @@ async def test_bridge_patch_updates_running_gain_and_get_reports_values(
         for _ in range(tail_frames - 1):
             backend.rx_streams[0].inject_frame(pcm)
         await await_until(
-            lambda: bridge._tx_queue.empty()  # noqa: SLF001
-            and bridge._tx_gate_echo_budget_bytes <= 0,  # noqa: SLF001
+            lambda: (
+                bridge._tx_queue.empty()  # noqa: SLF001
+                and bridge._tx_gate_echo_budget_bytes <= 0
+            ),  # noqa: SLF001
             timeout=5.0,
             description="echo-tail frames taken",
         )
