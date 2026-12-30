@@ -1,11 +1,9 @@
 """MOR-5400: what an unconfirmed release still writes after a new start.
 
-Our PTT is released, the radio obeys but the confirmation is lost, and one
-second later something else starts. Every number is PTT-off writes that reach
-the radio after the new start, in seconds after it. A radio that answers the
-state poll has shown receive by then, so nothing more is written. A radio that
-stays silent cannot show it: our own release keeps being repeated, and a repeat
-may land in what follows (stuck-transmitter protection wins).
+A measurement, not a wish: our PTT is released, the radio obeys but the
+confirmation is lost, and one second later something else starts. Every number
+is PTT-off writes that reach the radio after the new start, in seconds after
+it. Our own release is always sent, so a repeat may land in what follows.
 
 Two rig profiles through their own ``actuate``; only the wire is faked.
 Virtual time; nothing here can key a real radio.
@@ -51,6 +49,10 @@ class _Air:
         #: The operator keyed at the radio (MOR-5400): a CAT PTT-off write
         #: reaches the radio but cannot end this transmission.
         self.remote = False
+        #: Our own CAT key stuck on (MOR-5400): a PTT-off write reaches
+        #: the radio but the key stays asserted, so the readback keeps
+        #: saying ``"1"``.
+        self.stuck_cat = False
 
     def ptt(self, on: bool) -> None:
         self.transmitting = on
@@ -67,10 +69,12 @@ class _Ftx1(_YaesuStartupFake):
         if command == "set_ptt":
             if params["state"] == "1":
                 self.air.remote = False
+                self.air.stuck_cat = False
                 self.air.ptt(True)
-            elif self.air.remote:
+            elif self.air.remote or self.air.stuck_cat:
                 # A CAT PTT-off write reaches the radio (count it) but
-                # cannot end a transmission the radio itself keyed.
+                # cannot end this transmission: the radio keyed it itself
+                # (``remote``), or our own CAT key is stuck on.
                 self.air.offs.append(self.air.clock())
             else:
                 self.air.ptt(False)
@@ -127,14 +131,15 @@ async def _new_ptt(composition: ManagedTxComposition, _air: _Air) -> None:
     await key.wait_settlement()
 
 
+_REPEATS_FOR_5_S = [0.5, 2.0, 3.5, 5.0]
 _REPEATS_FOR_EVER = [0.5 + 1.5 * n for n in range(20)]
 
 
 @pytest.mark.parametrize(
     ("start", "answers", "expected"),
     [
-        pytest.param(_cw_or_tune, True, [], id="cw-or-tune"),
-        pytest.param(_at_the_radio, True, [], id="at-the-radio"),
+        pytest.param(_cw_or_tune, True, _REPEATS_FOR_5_S, id="cw-or-tune"),
+        pytest.param(_at_the_radio, True, _REPEATS_FOR_5_S, id="at-the-radio"),
         pytest.param(_new_ptt, True, [], id="new-ptt"),
         pytest.param(_cw_or_tune, False, _REPEATS_FOR_EVER, id="cw-or-tune-silent"),
         pytest.param(_at_the_radio, False, _REPEATS_FOR_EVER, id="at-the-radio-silent"),
@@ -178,11 +183,7 @@ async def test_ptt_off_writes_after_a_new_start(
         await authority.submit_ptt(False, "client")
         await virtual_clock.elapse(1.0)
         assert not air.transmitting
-        # MOR-5400: while the radio still answers the ordinary poll, the
-        # solicited RECEIVE confirms the owed release on arrival — before
-        # any retry is due — so a later start finds no debt. A silent
-        # radio still owes it.
-        assert authority.snapshot_nowait().state.release_required is not answers
+        assert authority.snapshot_nowait().state.release_required
         air.offs.clear()
         started = virtual_clock()
         await start(composition, air)  # type: ignore[misc]
@@ -250,11 +251,10 @@ async def test_release_confirmed_when_operator_keys_at_radio_ftx1(
 
     The release confirmation is lost, and the operator keys at the radio
     while our key is still held. The ordinary poll therefore keeps
-    reporting transmit — no RECEIVE arrives to confirm the owed release
-    early — and the next PTT-off retry reads the radio-keyed token: our
-    CAT key is off, so the release is confirmed and nothing further is
-    written, even though the operator stays on the air with no notice
-    recorded.
+    reporting transmit, and the next PTT-off retry reads the radio-keyed
+    token: our CAT key is off, so the release is confirmed and nothing
+    further is written, even though the operator stays on the air with no
+    notice recorded.
     """
     composition, store, air = await _keyed_composition(
         virtual_clock, monkeypatch, tmp_path, "FTX-1"
@@ -298,83 +298,41 @@ async def test_release_confirmed_when_operator_keys_at_radio_ftx1(
         await shutdown
 
 
-@pytest.mark.parametrize("model", ["FTX-1", "IC-7610"])
-async def test_owed_release_confirmed_by_solicited_receive_poll(
+async def test_release_repeats_while_our_own_key_stays_on_ftx1(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    model: str,
 ) -> None:
-    """MOR-5400 Part B: a verified RECEIVE poll ends the repeats.
+    """MOR-5400 Part A guard: a ``TX;`` = "1" readback never confirms.
 
-    The release confirmation is lost but the radio obeyed, so the ordinary
-    state poll keeps reporting receive. The owed release is confirmed when
-    that solicited RECEIVE arrives — before any retry is due — instead of
-    writing another PTT-off.
+    Our own CAT key is stuck on after the release: the confirmation is
+    lost, every PTT-off retry reaches the radio but the key stays
+    asserted, and the readback keeps saying our key is on. That answer is
+    ours still transmitting, so the owed release is never confirmed from
+    it and the repeats go on exactly as before — the ordinary poll stays
+    silent here, so no give-up bound stops them either.
     """
-    composition, store, air = await _keyed_composition(
-        virtual_clock, monkeypatch, tmp_path, model
+    composition, _store, air = await _keyed_composition(
+        virtual_clock, monkeypatch, tmp_path, "FTX-1"
     )
     authority = composition.authority
-
-    async def poll() -> None:
-        while True:
-            _radio_reports(store, air.transmitting, now=virtual_clock())
-            await asyncio.sleep(0.2)
-
-    polling = asyncio.create_task(poll())
     try:
         air.confirms = False
+        # Our own CAT key stays asserted: a PTT-off write reaches the
+        # radio but cannot end this transmission.
+        air.stuck_cat = True
         await authority.submit_ptt(False, "client")
         await virtual_clock.elapse(1.0)
-        assert not air.transmitting
-        assert not authority.snapshot_nowait().state.release_required
-        air.offs.clear()
-        started = virtual_clock()
-        await virtual_clock.elapse(29.5)
-        written = [round(at - started, 2) for at in air.offs]
-        assert written == []
-        assert not air.transmitting
-        assert not authority.snapshot_nowait().state.release_required
-        assert authority.snapshot_nowait().state.notice is None
-    finally:
-        air.confirms = True
-        polling.cancel()
-        await asyncio.gather(polling, return_exceptions=True)
-        shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
-        await virtual_clock.elapse(10.0)
-        await shutdown
-
-
-@pytest.mark.parametrize("model", ["FTX-1", "IC-7610"])
-async def test_stale_receive_poll_does_not_confirm_release(
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    model: str,
-) -> None:
-    """MOR-5400 Part B guard: a RECEIVE poll older than the PTT-off write
-    never confirms the owed release; repeats go on as today."""
-    composition, store, air = await _keyed_composition(
-        virtual_clock, monkeypatch, tmp_path, model
-    )
-    authority = composition.authority
-    # One RECEIVE reading from before the release, and no live poll after
-    # it: the reading stays fresh (the 60 s TTL outlives the run) but is
-    # older than every PTT-off write.
-    _radio_reports(store, False, now=virtual_clock())
-    try:
-        air.confirms = False
-        await authority.submit_ptt(False, "client")
-        await virtual_clock.elapse(1.0)
-        assert not air.transmitting
+        assert air.transmitting  # our own key, still asserted
         assert authority.snapshot_nowait().state.release_required
+        # The link answers again; the readback keeps saying "1".
+        air.confirms = True
         air.offs.clear()
         started = virtual_clock()
         await virtual_clock.elapse(29.5)
         written = [round(at - started, 2) for at in air.offs]
         assert written == _REPEATS_FOR_EVER
-        assert not air.transmitting
+        assert air.transmitting
         assert authority.snapshot_nowait().state.release_required
     finally:
         air.confirms = True

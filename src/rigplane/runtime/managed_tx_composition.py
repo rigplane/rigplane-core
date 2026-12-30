@@ -35,11 +35,7 @@ from rigplane.runtime.managed_tx_effect_lane import (
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
-from rigplane.runtime.tx_interlock import (
-    RfState,
-    resolve_rf_state,
-    resolve_solicited_rf_state,
-)
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
 
@@ -309,20 +305,6 @@ class ManagedTxComposition:
     def radio_rx_since(self, since: float) -> bool:
         """Whether the radio reported RX in an observation newer than ``since``."""
         return self._rf_state_since(since, readback_only=True) is RfState.RX
-
-    def radio_solicited_rx_since(self, since: float) -> bool:
-        """Whether a solicited verified RX answer is newer than ``since``.
-
-        MOR-5400: the owed-release confirmation leg. Only an answer to a
-        query the radio was asked counts, never a volunteered broadcast.
-        """
-        store = self._state_store
-        if store is None:
-            return False
-        return (
-            resolve_solicited_rf_state(store.snapshot(), observed_after=since)
-            is RfState.RX
-        )
 
     def _control_rf_state_since(self, since: float) -> RfState:
         return self._rf_state_since(since, readback_only=False)

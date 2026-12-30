@@ -83,9 +83,7 @@ def test_rx_rejects_either_retained_timing_field(timing: dict[str, float]) -> No
 
 def test_observation_is_structurally_not_an_authority_event() -> None:
     assert not hasattr(subject, "ObservedPtt")
-    # MOR-5400: ReleaseConfirmed settles the debt from a probe verdict, the
-    # same way ReleaseGivenUp does — still no observation object is reduced.
-    assert len(get_args(ManagedTxEvent)) == 9
+    assert len(get_args(ManagedTxEvent)) == 8
     assert "IGNORED" not in ManagedTxOutcome.__members__
 
 

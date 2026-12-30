@@ -242,16 +242,6 @@ class ReleaseGivenUp:
 
 
 @dataclass(frozen=True, slots=True)
-class ReleaseConfirmed:
-    """MOR-5400: an owed release confirmed by a later verified RECEIVE poll.
-
-    The radio's ordinary state poll answered receive, solicited and verified,
-    strictly newer than the last PTT-off write. Settles the owed release the
-    way a confirmed readback would; carries no effect and no second state.
-    """
-
-
-@dataclass(frozen=True, slots=True)
 class AbortFailed:
     token: EffectToken
     operation: AbortOperation
@@ -265,7 +255,6 @@ ManagedTxEvent: TypeAlias = (
     | ForceOff
     | RetryForceReceive
     | ReleaseGivenUp
-    | ReleaseConfirmed
     | ActuationSettled
     | AbortFailed
 )
@@ -479,20 +468,6 @@ def reduce_managed_tx(
                 last_error=None,
                 notice=RELEASE_UNCONFIRMED_NOTICE,
             ),
-            ManagedTxOutcome.APPLIED,
-        )
-
-    if isinstance(event, ReleaseConfirmed):
-        if (
-            state.intent.kind is not ManagedTxIntentKind.RX
-            or state.release_plan is None
-            or state.pending_effect is not None
-        ):
-            return ManagedTxTransition(state, ManagedTxOutcome.REJECTED)
-        # The same clearing a confirmed FORCE_RECEIVE readback performs in
-        # ``_settle``: no debt, no stale error, notices untouched.
-        return ManagedTxTransition(
-            replace(state, release_plan=None, last_error=None),
             ManagedTxOutcome.APPLIED,
         )
 

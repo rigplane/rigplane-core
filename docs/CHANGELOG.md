@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
-- A lost PTT-release confirmation stops repeating PTT-off once there is proof the release worked: a Yaesu answer that says the radio itself is transmitting (our CAT key is off) confirms it, and so does a solicited verified receive reading from the ordinary state poll that is newer than the release write. Anything still transmitting that is ours, a silent radio, or a stale reading repeats as before. (MOR-5400)
+- On radios that report who keyed (Yaesu FTX-1), a transmission you key on the radio itself right after RigPlane's release is no longer reported as RigPlane still transmitting, and RigPlane stops repeating its release. (MOR-5400)
 
 ## [3.6.12] - 2026-12-27
 

@@ -2683,7 +2683,7 @@ class YaesuCatRadio:
         # answer, or a raised read is UNCERTAIN, which keeps the release
         # owed (``managed_tx_state.py: _settle``).
         try:
-            token = await self.read_ptt_token(is_current=is_current, tier=tier)
+            answer = await self.read_ptt_token(is_current=is_current, tier=tier)
         except Exception:
             return ActuationResult.UNCERTAIN
         # MOR-5400: the three-valued ``TX;`` answer is self-attributing. The
@@ -2693,11 +2693,11 @@ class YaesuCatRadio:
         # answer as transmitting everywhere else; only this confirming
         # readback treats it as our release done. A profile with no map
         # attributes nothing and falls through to the boolean rule, as today.
-        if self.profile.tx_policy.attribution(token) == "tx_other":
+        if self.profile.tx_policy.attribution(answer) == "tx_other":
             return ActuationResult.ACCEPTED
         return (
             ActuationResult.ACCEPTED
-            if not self._interpret_ptt_token(token)
+            if not self._interpret_ptt_token(answer)
             else ActuationResult.UNCERTAIN
         )
 

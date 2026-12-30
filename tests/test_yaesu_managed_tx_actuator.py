@@ -311,6 +311,50 @@ async def test_force_receive_settles_on_the_confirmed_ptt_readback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("TX0", ActuationResult.ACCEPTED),
+        ("TX2", ActuationResult.ACCEPTED),
+        ("TX1", ActuationResult.UNCERTAIN),
+        (None, ActuationResult.UNCERTAIN),
+    ],
+    ids=["rx", "radio-keyed", "cat-keyed", "silent"],
+)
+async def test_force_receive_confirms_only_our_key_off(
+    reply: str | None, expected: ActuationResult
+) -> None:
+    """MOR-5400: only a readback that is not our key confirms the release.
+
+    The three-valued ``TX;`` answer is self-attributing: ``"2"`` (the radio
+    keyed itself) means our CAT key is off and confirms our release, while
+    ``"1"`` (our CAT key still on), silence, and a malformed answer keep
+    the release owed.
+    """
+    radio = _profile_radio()
+    if reply is None:
+        radio._transport.query = AsyncMock(
+            side_effect=CatTimeoutError("CAT read timed out", command="TX;")
+        )
+    else:
+        radio._transport.query = AsyncMock(return_value=reply)
+
+    def current() -> bool:
+        return True
+
+    result = await radio.actuate(
+        _token(), ActuationOperation.FORCE_RECEIVE, is_current=current
+    )
+
+    assert result is expected
+    radio._transport.write.assert_awaited_once_with(
+        format_command(_PROFILE_TEMPLATES["set_ptt"].write, state="0"),
+        is_current=current,
+        tier=ExchangeTier.FORCE_RELEASE,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("operation", "profile_key", "params"),
     [
         # KY P1 P2 with P2 0 = STOP (CAT 2508-C printed p.18), MOR-3678.
