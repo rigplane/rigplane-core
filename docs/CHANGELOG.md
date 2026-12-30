@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- If you quit the program while a transmission RigPlane started is on and the radio link has just come back, the stop-transmit command is now sent as soon as the link is open again, without first waiting for the radio to answer a read. (MOR-6465)
+- If you quit the program while a transmission RigPlane started is on and the radio link has just come back, RigPlane now tries to send the stop-transmit command as soon as the link is open again, without first waiting for the radio to answer a read. (MOR-6465)
+- In the light themes, bottom sheets, dialogs, collapsed panel buttons and the station list now follow the theme instead of staying dark. (MOR-6393)
 - On the first press of LIVE the window says it is connecting until the first sound arrives, instead of saying the audio link was lost. (MOR-1822)
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
