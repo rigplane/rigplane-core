@@ -5,7 +5,6 @@ and retransmit requests using asyncio.DatagramProtocol.
 """
 
 import asyncio
-import contextlib
 import logging
 import socket
 import struct
@@ -231,7 +230,9 @@ class IcomTransport:
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._udp_peer_addr: tuple[str, int] | None = None
         self._udp_close_event: asyncio.Event | None = None
-        # Set by radio_answers(): its socket closes without an INFO line.
+        # Kept for the close log below: the shared unicast probe
+        # (radio_answers) opens no transport of its own, so nothing sets
+        # this anymore and closes always log at INFO.
         self._quiet = False
         # Sub-stream discovery (MOR-4436): while _discover() waits for
         # I-Am-Here, a ping REQUEST from the radio may arrive instead
@@ -515,33 +516,44 @@ class IcomTransport:
         """Ask one "Are You There" and report whether the radio answered.
 
         For a transport of its own, used for nothing else (MOR-6716): it
-        sends no login and no DISCONNECT, so it opens no session.
+        sends no login and no DISCONNECT, so it opens no session. Runs the
+        shared unicast probe (:mod:`rigplane.core.lan_probe`) — the same
+        exchange :func:`probe_lan_radio` runs — on an unconnected socket,
+        so an answer from the target address on another port counts instead
+        of being filtered by the kernel (MOR-6716).
         """
-        self._quiet = True
-        self.state = ConnectionState.CONNECTING
-        self._udp_close_event = asyncio.Event()
+        # Deferred: lan_probe builds on this module's packet builder, so a
+        # top-level import would cycle.
+        from rigplane.core.lan_probe import UnicastLanProbe, run_unicast_lan_probe
+
+        import threading
+
+        loop = asyncio.get_running_loop()
         try:
-            await asyncio.get_running_loop().create_datagram_endpoint(
-                lambda: _UdpProtocol(self),
-                remote_addr=(host, port),
-                local_addr=(local_host, 0) if local_host else None,
+            infos = await loop.getaddrinfo(
+                host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
             )
-            assert self._udp_transport is not None
-            sockname = self._udp_transport.get_extra_info("sockname")
-            self.my_id = (sockname[1] & 0xFFFF) | 0x10000
-            await self._discover(attempts=1)
-            return True
-        except (_DiscoveryTimeout, OSError):  # no answer, or no route
+        except OSError:  # includes socket.gaierror (unresolvable name)
+            return False
+        target = infos[0][4]
+        stop = threading.Event()
+        probe = UnicastLanProbe(
+            target=(str(target[0]), int(target[1])),
+            timeout=DISCOVERY_TIMEOUT,
+            local_host=local_host,
+            caller="radio_answers",
+        )
+
+        def _run() -> bool:
+            return run_unicast_lan_probe(probe, stop=stop)
+
+        future = loop.run_in_executor(None, _run)
+        try:
+            return await future
+        except OSError:  # no route, or no local socket
             return False
         finally:
-            udp, self._udp_transport = self._udp_transport, None
-            self.state = ConnectionState.DISCONNECTED
-            if udp is not None:
-                # Nothing to flush: a close that waited on a send would hold
-                # the caller's pause open.
-                udp.abort()
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._udp_close_event.wait(), 1.0)
+            stop.set()
 
     async def _discover(self, *, attempts: int | None = None) -> None:
         """Send 'Are You There' and wait for 'I Am Here' to learn remote_id.

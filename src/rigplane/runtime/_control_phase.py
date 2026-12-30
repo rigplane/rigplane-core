@@ -1758,6 +1758,12 @@ class ControlPhaseSessionMechanism:
     def last_control_packet_at(self) -> float | None:
         return self._cp.last_control_packet_at()
 
+    async def probe_kept_session(self) -> bool:
+        """Two-way check: the kept session must answer a token renewal."""
+        if self._cp.last_control_packet_at() is None:
+            return False
+        return await self._cp.probe_control_session() is None
+
     async def forget_kept_session(self) -> None:
         # ``release`` of the control phase, not of this adapter: the recovery
         # goes on, so supervised TX is not shut down (as after a busy answer).

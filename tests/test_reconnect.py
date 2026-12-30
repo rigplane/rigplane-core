@@ -1,6 +1,7 @@
 """Tests for watchdog and auto-reconnect."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -8,9 +9,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.runtime import radio_reconnect
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.exceptions import AuthenticationError
 from rigplane.radio import IcomRadio
+from rigplane.runtime.reconnect_pause import ReconnectPause
 from rigplane.runtime.session_lifecycle import LifecycleEvent, LifecycleState
 from rigplane.web.server import WebConfig, WebServer
 
@@ -891,3 +894,81 @@ class TestWebReconnectStatusSurface:
         # stop() detaches — the radio must not keep a stale server reference.
         srv._detach_reconnect_status_listener()
         assert radio._on_reconnect_status is None
+
+
+def _pause_test_radio() -> SimpleNamespace:
+    """Minimal radio surface for ``_pause_before_retry`` (MOR-6716)."""
+    return SimpleNamespace(
+        _host="192.168.1.50",
+        _port=50001,
+        _control_unanswered=True,
+        _control_phase=SimpleNamespace(_resolve_local_bind_host=lambda: "0.0.0.0"),
+        _session_lifecycle=SimpleNamespace(reconnect_pause=ReconnectPause()),
+    )
+
+
+class TestProbeErrorKeepsPause:
+    @pytest.mark.asyncio
+    async def test_probe_error_keeps_full_pause(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        virtual_clock: VirtualClock,
+    ) -> None:
+        """MOR-6716 review: a failing probe must not cut the retry pause.
+
+        Before the fix the probe task died on the error, FIRST_COMPLETED
+        ended the wait at once, and the next attempt started early with
+        no answer from the radio.
+        """
+        monkeypatch.setattr(radio_reconnect, "_SILENT_RADIO_ASK_INTERVAL_S", 0.01)
+
+        async def _boom(host: str, port: int, *, local_host: str | None = None) -> bool:
+            raise OSError("no local socket")
+
+        monkeypatch.setattr(
+            radio_reconnect,
+            "IcomTransport",
+            lambda: SimpleNamespace(radio_answers=_boom),
+        )
+        radio = _pause_test_radio()
+        delay = 0.2
+        with caplog.at_level(
+            logging.WARNING, logger="rigplane.runtime.radio_reconnect"
+        ):
+            waiting = asyncio.ensure_future(
+                radio_reconnect._pause_before_retry(radio, delay)
+            )
+            await virtual_clock.elapse(delay / 2)
+            assert not waiting.done()
+            await virtual_clock.elapse(delay)
+            assert waiting.done()
+            await waiting
+        assert any(
+            "keeping the pause" in record.getMessage() for record in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_answered_probe_still_cuts_pause_short(
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    ) -> None:
+        """An answering radio still ends the pause at once (MOR-6716)."""
+        monkeypatch.setattr(radio_reconnect, "_SILENT_RADIO_ASK_INTERVAL_S", 0.01)
+
+        async def _answers(
+            host: str, port: int, *, local_host: str | None = None
+        ) -> bool:
+            return True
+
+        monkeypatch.setattr(
+            radio_reconnect,
+            "IcomTransport",
+            lambda: SimpleNamespace(radio_answers=_answers),
+        )
+        radio = _pause_test_radio()
+        waiting = asyncio.ensure_future(
+            radio_reconnect._pause_before_retry(radio, 30.0)
+        )
+        await virtual_clock.elapse(1.0)
+        assert waiting.done()
+        await waiting

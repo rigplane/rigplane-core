@@ -72,6 +72,7 @@ class FakeMechanism:
         self.release_calls = 0
         self.soft_reconnect_calls = 0
         self.forget_calls = 0
+        self.probe_calls = 0
         self.scan_calls = 0
         # True between a successful/partial claim and its release.
         self.claimed = False
@@ -124,6 +125,15 @@ class FakeMechanism:
     async def forget_kept_session(self) -> None:
         self.forget_calls += 1
         self.ops.append("forget_kept_session")
+
+    # Two-way path check (MOR-6716): True while the radio answers requests,
+    # False under one-way loss (inbound only). Tests flip it.
+    kept_session_answers = True
+
+    async def probe_kept_session(self) -> bool:
+        self.probe_calls += 1
+        self.ops.append("probe_kept_session")
+        return self.kept_session_answers
 
     def set_soft_reconnect_failures(self, n: int) -> None:
         self._soft_reconnect_failures = n
@@ -1826,6 +1836,85 @@ async def test_a_link_that_answers_again_gives_the_kept_session_up_once(
     # The logins after the released session are paced.
     after = attempts[released_after[0] :]
     assert len(after) == 2 and after[1] - after[0] >= 2.0, attempts
+
+
+async def test_one_way_path_never_gives_the_kept_session_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6716 review: inbound packets alone must not end the session.
+
+    The link comes back one way only: the radio's packets reach us (so
+    ``last_control_packet_at`` keeps moving and every resume is counted),
+    but our packets never reach it — a token renewal sent to check gets
+    no answer. Forgetting the session now would close it locally while
+    the radio still holds it, and the full recovery afterwards would
+    need a fresh login plus a busy wait. The kept session survives to
+    exhaustion instead, and the two-way check ran on every counted
+    attempt.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    lc._recovery_backoff_s = (0.0,)
+    silent_from = clock.now
+    back_at = silent_from + 30.0
+    mech.kept_session_answers = False
+
+    async def resume() -> None:
+        raise ConnectionError("soft reconnect failed (fake)")
+
+    def last_packet() -> float | None:
+        # Silent, then inbound only: the radio transmits, we cannot tell
+        # whether it hears us.
+        return silent_from if clock.now < back_at else clock.now - 0.25
+
+    mech.soft_reconnect_once = resume  # type: ignore[method-assign]
+    monkeypatch.setattr(mech, "last_control_packet_at", last_packet)
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
+    assert mech.probe_calls == 3
+    assert mech.forget_calls == 0
+    assert mech.release_calls == 1
+
+
+async def test_probe_error_counts_as_no_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A two-way probe that itself fails keeps the session too.
+
+    The control transport may be torn down under the check; that error
+    proves nothing about the path, so the attempt is counted and
+    retried instead of giving the kept session up.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    lc._recovery_backoff_s = (0.0,)
+    silent_from = clock.now
+    back_at = silent_from + 30.0
+    calls = 0
+
+    async def _boom() -> bool:
+        nonlocal calls
+        calls += 1
+        raise OSError("control transport gone")
+
+    async def resume() -> None:
+        raise ConnectionError("soft reconnect failed (fake)")
+
+    def last_packet() -> float | None:
+        return silent_from if clock.now < back_at else clock.now - 0.25
+
+    mech.probe_kept_session = _boom  # type: ignore[method-assign]
+    mech.soft_reconnect_once = resume  # type: ignore[method-assign]
+    monkeypatch.setattr(mech, "last_control_packet_at", last_packet)
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
+    assert calls == 3
+    assert mech.forget_calls == 0
+    assert mech.release_calls == 1
 
 
 async def test_a_control_channel_that_drops_again_keeps_the_session(

@@ -3062,6 +3062,41 @@ class TestProbeLanRadioRealSocket:
 
 
 # ---------------------------------------------------------------------------
+# radio_answers() runs the shared unicast probe (MOR-6716)
+# ---------------------------------------------------------------------------
+
+
+class TestRadioAnswersSharesUnicastProbe:
+    async def test_answer_from_target_ip_on_another_port_counts(self) -> None:
+        # The regression: radio_answers() probed through a connected UDP
+        # socket, whose kernel filter drops answers from any other port of
+        # the same IP. The shared probe is unconnected, so the pinned
+        # probe_lan_radio rule holds here too: the target address counts
+        # on any port, and with no session held nothing says goodbye.
+        addr = ("192.168.1.50", 50002)
+        reply = _i_am_here(0xDEADBEEF)
+        fake = _FakeUdpSocket({1: [(reply, addr)]})
+        with _patched_lan_socket(fake):
+            result = await IcomTransport().radio_answers("192.168.1.50", 50001)
+
+        assert result is True
+        assert fake.received == [(reply, addr)]
+        assert fake.sent_to == [("192.168.1.50", 50001)]
+        assert fake.goodbyes == []
+        assert fake.closed
+
+    async def test_answer_from_another_host_does_not_count(self) -> None:
+        other = ("192.168.1.99", 50001)
+        fake = _FakeUdpSocket({1: [(_i_am_here(0x1), other)]})
+        with _patched_lan_socket(fake):
+            result = await IcomTransport().radio_answers("192.168.1.50", 50001)
+
+        assert result is False
+        assert fake.goodbyes == []
+        assert fake.closed
+
+
+# ---------------------------------------------------------------------------
 # The probes' goodbye (MOR-6784)
 #
 # Measured on a real radio on 2026-12-27:

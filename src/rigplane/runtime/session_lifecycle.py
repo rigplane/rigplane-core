@@ -673,6 +673,15 @@ class SessionMechanism(Protocol):
         """
         ...
 
+    async def probe_kept_session(self) -> bool:
+        """Ask the kept control session for an answer (two-way path check).
+
+        ``True`` when the radio answers a request on the kept session, so
+        outbound packets reach it and a release would too. ``False`` when
+        only inbound packets arrive (one-way path) or no session is kept.
+        """
+        ...
+
     async def forget_kept_session(self) -> None:
         """Give the kept control session back without ending the recovery.
 
@@ -1453,9 +1462,10 @@ class CoreRadioSessionLifecycle:
         kept session up, so the next one logs in afresh (MOR-6716).  An
         attempt already running when the radio came back does not: the one
         after it may still resume.  The radio must still be answering when
-        that attempt fails, so the release reaches it.  A link whose control
-        channel never went silent keeps the session as before.  If the fresh
-        login fails, the next one waits.
+        that attempt fails, and must answer a request on the kept session
+        (two-way path), so the release reaches a radio that still holds it.
+        A link whose control channel never went silent keeps the session as
+        before.  If the fresh login fails, the next one waits.
         """
         from rigplane.runtime._control_phase import ControlPhaseRuntime
 
@@ -1527,8 +1537,23 @@ class CoreRadioSessionLifecycle:
                         and last_packet is not None
                         and now - last_packet <= 2 * PING_PERIOD
                     ):
-                        forgotten = True
-                        await self._mech.forget_kept_session()
+                        # One-way guard (MOR-6716): inbound packets prove
+                        # the radio transmits, not that our release would
+                        # reach it. Ask for an answer first; while only
+                        # inbound flows, keep the session and retry. A
+                        # probe that itself fails proves nothing about
+                        # the path, so it counts as no answer.
+                        try:
+                            two_way = await self._mech.probe_kept_session()
+                        except Exception:
+                            _logger.warning(
+                                "lifecycle.soft_reconnect.probe_failed",
+                                exc_info=True,
+                            )
+                            two_way = False
+                        if two_way:
+                            forgotten = True
+                            await self._mech.forget_kept_session()
                     continue
                 if (
                     now - last_packet

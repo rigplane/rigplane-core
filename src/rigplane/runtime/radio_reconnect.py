@@ -155,15 +155,28 @@ _SILENT_RADIO_ASK_INTERVAL_S = 3.0
 
 
 async def _ask_until_answered(radio: IcomRadio) -> None:
-    """Return once the radio answers discovery; sends no login."""
+    """Return once the radio answers discovery; sends no login.
+
+    A failed probe (no local socket, no route) is logged and asked again:
+    it must never end the pause — the radio may simply not have answered
+    yet (MOR-6716).
+    """
     while True:
         await asyncio.sleep(_SILENT_RADIO_ASK_INTERVAL_S)
-        # Resolved each time: the local interface may have changed.
-        if await IcomTransport().radio_answers(
-            radio._host,
-            radio._port,
-            local_host=radio._control_phase._resolve_local_bind_host(),
-        ):
+        try:
+            # Resolved each time: the local interface may have changed.
+            answered = await IcomTransport().radio_answers(
+                radio._host,
+                radio._port,
+                local_host=radio._control_phase._resolve_local_bind_host(),
+            )
+        except Exception:
+            logger.warning(
+                "reconnect: silent-radio probe failed; keeping the pause",
+                exc_info=True,
+            )
+            continue
+        if answered:
             return
 
 
