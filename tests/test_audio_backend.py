@@ -1579,6 +1579,159 @@ class TestPortAudioBackendDeps:
 
 
 # ---------------------------------------------------------------------------
+# MOR-6799 — cumulative inserted silence in adaptive playback stream health
+# ---------------------------------------------------------------------------
+
+
+class TestPortAudioTxSilenceHealth:
+    """`callback_silence_audio_ms` counts zero-filled adaptive output (MOR-6799).
+
+    The adaptive callback zero-fills the whole starved block and every refill
+    block, while `callback_underrun_audio_ms` holds only the first block's
+    input shortfall. The cumulative silence counter is what consumers use to
+    learn how much silence was actually played.
+    """
+
+    FRAME_SAMPLES = 960  # 20 ms @ 48 kHz mono
+    FRAME_BYTES = FRAME_SAMPLES * 2
+
+    def _make_stream(
+        self, *, immediate: bool = False
+    ) -> tuple[_PortAudioTxStream, list[Callable[..., None]]]:
+        callbacks: list[Callable[..., None]] = []
+
+        class FakeSd:
+            class OutputStream:
+                def __init__(
+                    self, *, callback: Callable[..., None], **kw: object
+                ) -> None:
+                    callbacks.append(callback)
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+        backend = PortAudioBackend(dependency_loader=lambda: (FakeSd(), np))
+        stream = backend.open_tx(
+            AudioDeviceId(0),
+            sample_rate=48_000,
+            channels=1,
+            frame_ms=20,
+            playout="immediate" if immediate else "adaptive",
+        )
+        assert isinstance(stream, _PortAudioTxStream)
+        return stream, callbacks
+
+    def test_silence_counter_defaults_to_none(self) -> None:
+        """A stream that does not measure inserted silence reports None, not 0."""
+        assert TxStreamHealth().callback_silence_audio_ms is None
+        assert TxStreamHealth().to_dict()["callback_silence_audio_ms"] is None
+
+    @pytest.mark.asyncio()
+    async def test_adaptive_silence_counts_starved_and_refill_blocks(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("INFO", logger="rigplane.audio.backend")
+        stream, callbacks = self._make_stream()
+        await stream.start()
+        try:
+            callback = callbacks[0]
+            silence = b"\x00" * self.FRAME_BYTES
+            pcm = b"\x44\x44" * self.FRAME_SAMPLES
+
+            # Prime with exactly 300 ms (15 x 20 ms); the first block plays audio.
+            for _ in range(15):
+                await stream.write(pcm)
+            outdata = bytearray(self.FRAME_BYTES)
+            callback(outdata, self.FRAME_SAMPLES, None, None)
+            assert bytes(outdata) == pcm
+            assert stream.write_health.callback_silence_audio_ms == 0.0
+
+            # Drain without replenishing until the ring goes dry: the dry
+            # block is full-block silence.
+            for _ in range(20):
+                callback(outdata, self.FRAME_SAMPLES, None, None)
+                if stream.write_health.refill_events == 1:
+                    break
+            assert stream.write_health.refill_events == 1
+            assert bytes(outdata) == silence
+
+            # Further starved blocks are silent refill blocks.
+            extra = 3
+            for _ in range(extra):
+                callback(outdata, self.FRAME_SAMPLES, None, None)
+                assert bytes(outdata) == silence
+
+            health = stream.write_health
+            expected_silence_ms = (1 + extra) * 20.0
+            assert health.callback_silence_audio_ms == pytest.approx(
+                expected_silence_ms
+            )
+            assert health.to_dict()["callback_silence_audio_ms"] == pytest.approx(
+                expected_silence_ms
+            )
+            # The underrun counter holds only the first block's input
+            # shortfall, not the whole silence actually played.
+            assert health.callback_underrun_audio_ms < expected_silence_ms
+
+            # Refill to the target and resume: the pending dry episode is
+            # reported on the log line, and the cumulative counter survives it.
+            await stream.discard_queued()
+            for _ in range(15):
+                await stream.write(pcm)
+            callback(outdata, self.FRAME_SAMPLES, None, None)
+            assert bytes(outdata) == pcm
+            await stream.write(pcm)
+            dry_msgs = [
+                record.getMessage()
+                for record in caplog.records
+                if "adaptive dry" in record.getMessage()
+            ]
+            assert len(dry_msgs) == 1
+            assert f"silence_ms={expected_silence_ms:.3f}" in dry_msgs[0]
+            assert stream.write_health.callback_silence_audio_ms == pytest.approx(
+                expected_silence_ms
+            )
+
+            # A second dry episode grows the cumulative counter further.
+            for _ in range(20):
+                callback(outdata, self.FRAME_SAMPLES, None, None)
+                if stream.write_health.refill_events == 2:
+                    break
+            assert stream.write_health.refill_events == 2
+            assert bytes(outdata) == silence
+            extra2 = 1
+            for _ in range(extra2):
+                callback(outdata, self.FRAME_SAMPLES, None, None)
+                assert bytes(outdata) == silence
+            assert stream.write_health.callback_silence_audio_ms == pytest.approx(
+                expected_silence_ms + (1 + extra2) * 20.0
+            )
+        finally:
+            await stream.stop()
+
+    @pytest.mark.asyncio()
+    async def test_immediate_stream_reports_no_silence_counter(self) -> None:
+        """`immediate` playout zero-fills starved blocks without measuring them."""
+        stream, callbacks = self._make_stream(immediate=True)
+        await stream.start()
+        try:
+            outdata = bytearray(self.FRAME_BYTES)
+            callbacks[0](outdata, self.FRAME_SAMPLES, None, None)
+            assert bytes(outdata) == b"\x00" * self.FRAME_BYTES
+            health = stream.write_health
+            assert health.callback_silence_audio_ms is None
+            assert health.to_dict()["callback_silence_audio_ms"] is None
+        finally:
+            await stream.stop()
+
+
+# ---------------------------------------------------------------------------
 # MOR-4013 — RX playback fill target + device-clock drift compensation
 # ---------------------------------------------------------------------------
 
