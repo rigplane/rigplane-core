@@ -32,6 +32,12 @@ export interface LocalExtensionFloatingPosition {
 export interface LocalExtensionViewport {
   width: number;
   height: number;
+  /**
+   * Host px kept clear above the sheets (MOR-6398): the phone's landscape
+   * overlay bar covers the top of the host, so narrow sheets stack below it.
+   * Absent means zero; wide placements ignore it and clamp in CSS instead.
+   */
+  topReserve?: number;
 }
 
 /** Width and height of a floating panel, in px inside the host area. */
@@ -435,7 +441,8 @@ export interface LocalExtensionPanelRect {
  * Pure placement: one rectangle per panel id inside the host area. Docked
  * panels share their side in input order; floating panels keep a dragged
  * position or cascade from the bottom right; a narrow viewport stacks every
- * open panel in the full-width bottom sheet (MOR-6343 adds per-mode sizes).
+ * open panel in the full-width bottom sheet (MOR-6343 adds per-mode sizes);
+ * the sheets stack in the area below `viewport.topReserve` (MOR-6398).
  */
 export function layoutLocalExtensionPanels(
   panels: LocalExtensionLayoutPanel[],
@@ -455,16 +462,20 @@ export function layoutLocalExtensionPanels(
   }
 
   if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    // The host reaches behind the landscape overlay bar: stack the sheets in
+    // the area below it, so no sheet starts over PTT or UNKEY (MOR-6398).
+    const topReserve = Math.max(0, Math.min(viewport.topReserve ?? 0, viewport.height));
+    const span = viewport.height - topReserve;
     const width = Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_SHEET_MARGIN);
-    const total = Math.max(0, Math.min(420, Math.round(0.52 * viewport.height),
-      viewport.height - 2 * LOCAL_EXTENSION_SHEET_MARGIN));
+    const total = Math.max(0, Math.min(420, Math.round(0.52 * span),
+      span - 2 * LOCAL_EXTENSION_SHEET_MARGIN));
     const gaps = LOCAL_EXTENSION_LAYOUT_GAP * (open.length - 1);
     // At least 180px each while that fits; never more than the host holds, so
     // the first panel's header stays on screen.
     const share = open.length > 0
       ? Math.min(
         Math.max(Math.min(180, total), Math.floor((total - gaps) / open.length)),
-        Math.max(0, Math.floor((viewport.height - 2 * LOCAL_EXTENSION_SHEET_MARGIN - gaps) / open.length)),
+        Math.max(0, Math.floor((span - 2 * LOCAL_EXTENSION_SHEET_MARGIN - gaps) / open.length)),
       )
       : 0;
     let y = viewport.height - LOCAL_EXTENSION_SHEET_MARGIN;

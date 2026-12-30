@@ -260,7 +260,24 @@
     });
   }
 
-  const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), viewport));
+  // MOR-6398: on a narrow phone screen the sheets stack below the landscape
+  // overlay bar. The bar publishes its lower edge on the document; the
+  // reserve is that edge minus the host top, so portrait (no edge set)
+  // reserves nothing. Wide placements ignore the reserve and clamp in CSS.
+  const layoutViewport = $derived.by(() => {
+    if (typeof document === 'undefined' || viewport.width > LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+      return viewport;
+    }
+    const edge = Number.parseFloat(
+      getComputedStyle(document.documentElement).getPropertyValue('--m-ls-overlay-bottom'));
+    if (!Number.isFinite(edge) || edge <= 0) {
+      return viewport;
+    }
+    const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
+    return { ...viewport, topReserve: Math.max(0, Math.round(edge - hostTop)) };
+  });
+
+  const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), layoutViewport));
 
   function measureViewport(): void {
     const width = window.innerWidth;
@@ -733,6 +750,9 @@
         inert={currentMode === 'collapsed'}
         data-local-extension-mount={extension.mount}
         data-local-extension-dock-mode={currentMode}
+        data-local-extension-restore-mode={currentMode === 'collapsed'
+          ? getLocalExtensionRestoreMode(dockLayout, extension.id)
+          : undefined}
         style={panelStyle(extension.id)}
         onpointerdowncapture={() => {
           bringToFront(extension.id);
@@ -1082,6 +1102,12 @@
       min-height: 0;
       max-height: min(52dvh, 420px, var(--lx-available-height));
     }
+
+    /* The sheets stack below the overlay bar; this clamp is the live guard
+       while the bar's edge moves (MOR-6398). */
+    :global(:root:has(.m-landscape)) .local-extension-panel:not(.local-extension-panel--collapsed) {
+      top: max(var(--lx-y, 0px), calc(var(--lx-top-edge) + 6px));
+    }
   }
 
   @media (min-width: 761px) {
@@ -1091,6 +1117,13 @@
     }
 
     :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel[data-local-extension-dock-mode='floating'] {
+      min-height: 0;
+      max-height: var(--lx-available-height);
+    }
+
+    /* A collapsed panel keeps its restore height, so the content keeps its
+       scroll place across Collapse and Restore (MOR-6398). */
+    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel--collapsed[data-local-extension-restore-mode='floating'] {
       min-height: 0;
       max-height: var(--lx-available-height);
     }
