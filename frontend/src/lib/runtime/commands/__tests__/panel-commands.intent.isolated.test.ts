@@ -456,6 +456,46 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(h.patchRadioState).not.toHaveBeenCalled();
   });
 
+  it('ends the three-way notch choice in exactly the chosen state (MOR-2633)', () => {
+    const dsp = makeDspHandlers();
+
+    // AUTO while manual is on: auto on AND manual off — never auto on alone.
+    (h.state!.main as any).autoNotch = false;
+    (h.state!.main as any).manualNotch = true;
+    dsp.onNotchModeChange('auto');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: true, receiver: 0 }],
+      ['set_manual_notch', { on: false, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+
+    // MANUAL while auto is on: manual on AND auto off — never manual on alone.
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    (h.state!.main as any).autoNotch = true;
+    (h.state!.main as any).manualNotch = false;
+    dsp.onNotchModeChange('manual');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: false, receiver: 0 }],
+      ['set_manual_notch', { on: true, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+
+    // OFF from both on: both off (MOR-1541, unchanged).
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    (h.state!.main as any).autoNotch = true;
+    (h.state!.main as any).manualNotch = true;
+    dsp.onNotchModeChange('off');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: false, receiver: 0 }],
+      ['set_manual_notch', { on: false, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+    expect(h.patchActiveReceiver).not.toHaveBeenCalled();
+    expect(h.patchRadioState).not.toHaveBeenCalled();
+  });
+
   it('keeps band/preset on the known physical receiver without inspecting A/B frequency topology', () => {
     h.state = state('SUB');
     makeBandHandlers().onBandSelect('60m', 5_357_000);
