@@ -49,7 +49,7 @@ from rigplane.core.radio_protocol import (
     is_rx_only_audio_provider,
 )
 from rigplane.core.types import AudioCodec
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 # ---------------------------------------------------------------------------
@@ -1120,14 +1120,6 @@ async def test_bridge_tx_silence_gate_counts_suppressed_frames_separately():
     radio.push_audio_tx_pcm.assert_not_awaited()
 
 
-async def _closed() -> bool:
-    return False
-
-
-async def _open() -> bool:
-    return True
-
-
 def _loud_frame(sample: int) -> bytes:
     return sample.to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
 
@@ -1170,39 +1162,63 @@ async def test_closed_gate_suppresses_nonsilent_frames_without_pushing():
     radio.push_audio_tx_pcm.assert_not_awaited()
 
 
-async def test_opening_gate_drops_frames_queued_while_closed():
+@pytest.mark.timeout(30)
+async def test_opening_gate_drops_frames_queued_while_closed(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+):
+    """MOR-4935: the closed→open edge drops the queued echo, the 0.30 s
+    tail after it, and passes frames captured past the tail."""
+    from rigplane.audio import bridge as bridge_module
+
+    virtual_clock.scope_to(monkeypatch, bridge_module)
+
     sent: list[bytes] = []
 
     async def push_audio_tx_pcm(frame: bytes) -> None:
         sent.append(frame)
 
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
     radio = _bare_radio(push_audio_tx_pcm=AsyncMock(side_effect=push_audio_tx_pcm))
-    bridge = AudioBridge(radio, tx_gate=lambda: _closed())
+    bridge = AudioBridge(radio, tx_gate=gate)
     bridge._running = True
     bridge._tx_stream = types.SimpleNamespace(running=True)
     echo = _loud_frame(1000)
     later = _loud_frame(2000)
     bridge._enqueue_tx(echo)
     bridge._tx_task = asyncio.create_task(bridge._tx_loop())
-    started = time.monotonic()
-    while bridge._tx_gate_suppressed < 1:
-        if time.monotonic() - started > 1.0:
-            raise AssertionError("closed gate did not suppress the echo")
-        await asyncio.sleep(0)
-    bridge._running = False
-    await bridge._tx_task
+    try:
+        await await_until(
+            lambda: bridge._tx_gate_suppressed >= 1,
+            timeout=2.0,
+            description="closed gate suppression",
+        )
+        assert bridge._tx_gate_was_closed
 
-    bridge._tx_gate = lambda: _open()
-    bridge._running = True
-    bridge._enqueue_tx(echo)
-    bridge._tx_task = asyncio.create_task(bridge._tx_loop())
-    for _ in range(8):
-        await asyncio.sleep(0)
-    bridge._enqueue_tx(later)
-    await _run_tx_until(bridge, frames=1)
+        # The key: the frame queued while closed is dropped, and so is a
+        # frame captured 0.10 s later — still inside the echo tail.
+        state["keyed"] = True
+        bridge._enqueue_tx(echo)
+        await virtual_clock.elapse(0.10)
+        assert sent == []
+        assert bridge._tx_frames == 0
 
-    assert sent == [later]
-    assert bridge._tx_frames == 1
+        # Past the 0.30 s tail the next captured frame goes to the radio.
+        await virtual_clock.elapse(0.25)
+        bridge._enqueue_tx(later)
+        await await_until(
+            lambda: bridge._tx_frames >= 1,
+            timeout=2.0,
+            description="post-tail push",
+        )
+        assert sent == [later]
+    finally:
+        bridge._running = False
+        bridge._tx_task.cancel()
+        await bridge._tx_task
 
 
 async def test_failing_or_unknown_gate_drops_frames():
@@ -1250,6 +1266,128 @@ async def test_open_gate_passes_the_first_frame_immediately():
     assert bridge._tx_frames == 1
     assert bridge.metrics.tx_gate_suppressed == 0
     radio.push_audio_tx_pcm.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# RX mute while keyed (MOR-4935)
+# ---------------------------------------------------------------------------
+
+
+async def _feed_rx_packet(radio: types.SimpleNamespace, seq: int, frame: bytes) -> None:
+    """Deliver one received-audio packet and let the bridge write it."""
+    radio.audio_bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=seq, data=frame))
+    await _drain_bridge_callbacks()
+
+
+async def test_rx_loop_writes_silence_while_keyed_and_audio_after_release():
+    """Keyed + TX armed: the cable gets same-length silence, not RX audio."""
+    state = {"keyed": False}
+
+    async def gate() -> bool:
+        return state["keyed"]
+
+    radio = _make_radio()
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_enabled=True,
+        backend=backend,
+        tx_gate=gate,
+    )
+    await bridge.start()
+    try:
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+
+        state["keyed"] = True
+        await _feed_rx_packet(radio, 2, loud)
+        muted = backend.tx_streams[0].written_frames[-1]
+        assert len(muted) == len(loud)
+        assert muted == b"\x00" * len(loud)
+
+        state["keyed"] = False
+        await _feed_rx_packet(radio, 3, loud)
+        assert backend.tx_streams[0].written_frames[-1] == loud
+    finally:
+        await bridge.stop()
+
+
+async def test_rx_only_bridge_ignores_keyed_gate():
+    """RX-only bridges behave as today even while the gate reports keyed."""
+
+    async def gate() -> bool:
+        return True
+
+    radio = _make_radio()
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_enabled=False,
+        backend=backend,
+        tx_gate=gate,
+    )
+    await bridge.start()
+    try:
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+    finally:
+        await bridge.stop()
+
+
+async def test_rx_loop_without_gate_passes_audio_through():
+    """A bridge with no gate behaves exactly as today."""
+    radio = _make_radio()
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_enabled=True,
+        backend=backend,
+    )
+    await bridge.start()
+    try:
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+    finally:
+        await bridge.stop()
+
+
+async def test_rx_flows_while_raising_gate_keeps_tx_closed():
+    """A raising gate counts as not keyed for RX but stays closed for TX."""
+
+    async def raising() -> bool:
+        raise RuntimeError("gate unavailable")
+
+    radio = _make_radio()
+    backend = _bridge_backend()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        tx_enabled=True,
+        backend=backend,
+        tx_gate=raising,
+    )
+    await bridge.start()
+    try:
+        loud = _loud_frame(2000)
+        await _feed_rx_packet(radio, 1, loud)
+        assert backend.tx_streams[0].written_frames == [loud]
+
+        backend.rx_streams[0].inject_frame(loud)
+        await await_until(
+            lambda: bridge.metrics.tx_gate_suppressed >= 1,
+            timeout=2.0,
+            description="raising-gate TX suppression",
+        )
+        assert bridge._tx_frames == 0
+        radio.push_audio_tx_pcm.assert_not_awaited()
+    finally:
+        await bridge.stop()
 
 
 # ---------------------------------------------------------------------------

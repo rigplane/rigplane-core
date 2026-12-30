@@ -110,6 +110,14 @@ FRAME_BYTES = SAMPLES_PER_FRAME * CHANNELS * BYTES_PER_SAMPLE  # 1920
 # saturation counter live on the shared ``bounded_portaudio_pool``.
 _BRIDGE_PORTAUDIO_TIMEOUT_S = 8.0
 
+# Echo-tail drop after the TX gate opens (MOR-4935). The virtual cable is
+# one loop device: while the radio is keyed the bridge keeps writing
+# received audio into it and the capture leg replays it back, so audio
+# already sitting in the cable's buffers would go on the air. The measured
+# echo tail was 0.22 s; captured frames are discarded for 0.30 s after the
+# closed-to-open edge.
+_TX_ECHO_TAIL_DROP_S = 0.30
+
 # Virtual loopback device name candidates for auto-detection.
 # The RigPlane driver is first: other platforms' loopbacks follow in their
 # previous relative order.
@@ -462,6 +470,9 @@ class AudioBridge:
         self._on_metrics = on_metrics
         self._tx_gate = tx_gate
         self._tx_gate_was_closed = False
+        # Monotonic time of the last closed-to-open gate edge, while the
+        # echo-tail window is still running; None otherwise (MOR-4935).
+        self._tx_gate_opened_at: float | None = None
 
         # Silence frame (raw PCM bytes)
         frame_bytes = self._samples_per_frame * channels * BYTES_PER_SAMPLE
@@ -1180,18 +1191,35 @@ class AudioBridge:
                 self._tx_capture_handoff = handoff
             handoff.submit(frame)
 
-    async def _tx_gate_is_closed(self) -> bool:
-        """Fail-closed (MOR-2863): only an explicit ``True`` opens the gate."""
+    async def _tx_gate_keyed(self) -> bool:
+        """Whether the TX gate reports keyed right now (MOR-4935).
+
+        The one helper that asks the gate: only an explicit ``True``
+        counts as keyed. No gate, any other result, or an exception
+        counts as not keyed — the TX side still fails closed through
+        :meth:`_tx_gate_is_closed`.
+        """
         gate = self._tx_gate
         if gate is None:
             return False
         try:
-            closed = await gate() is not True
+            return await gate() is True
         except Exception:
             logger.debug("%s: TX gate failed closed", self._label, exc_info=True)
-            closed = True
+            return False
+
+    async def _tx_gate_is_closed(self) -> bool:
+        """Fail-closed (MOR-2863): only an explicit ``True`` opens the gate."""
+        if self._tx_gate is None:
+            return False
+        closed = not await self._tx_gate_keyed()
         if closed:
             self._tx_gate_was_closed = True
+            self._tx_gate_opened_at = None
+        elif self._tx_gate_was_closed and self._tx_gate_opened_at is None:
+            # Closed-to-open edge (MOR-4935): stamp it so the TX loop can
+            # drop the echo tail still sitting in the cable's buffers.
+            self._tx_gate_opened_at = time.monotonic()
         return closed
 
     def _drop_queued_tx(self) -> None:
@@ -1310,6 +1338,12 @@ class AudioBridge:
                     if self._input_channels == 2:
                         out_data = _downmix_stereo_to_mono(out_data)
                     out_data = _apply_pcm_gain_db(out_data, self._output_gain_db)
+                    if self._tx_enabled and await self._tx_gate_keyed():
+                        # Keyed while TX is armed (MOR-4935): the cable is
+                        # one loop device, so received audio written now
+                        # would be captured back and put on the air —
+                        # write silence of the same length instead.
+                        out_data = b"\x00" * len(out_data)
                     self._rx_frames += 1
                     self._last_rx_level_dbfs = _rms_dbfs(out_data)
                     if self._rx_frames % 50 == 0:
@@ -1358,9 +1392,19 @@ class AudioBridge:
                     self._tx_gate_suppressed += 1
                     continue
                 if self._tx_gate_was_closed:
-                    self._tx_gate_was_closed = False
+                    # Closed-to-open edge (MOR-4935): drop everything
+                    # captured while the gate was closed, then keep
+                    # discarding until the cable's buffers have drained
+                    # past the echo tail.
                     self._drop_queued_tx()
-                    continue
+                    opened_at = self._tx_gate_opened_at
+                    if (
+                        opened_at is not None
+                        and time.monotonic() - opened_at < _TX_ECHO_TAIL_DROP_S
+                    ):
+                        continue
+                    self._tx_gate_was_closed = False
+                    self._tx_gate_opened_at = None
 
                 pcm_bytes = _apply_pcm_gain_db(pcm_bytes, self._input_gain_db)
                 samples = _pcm16le_samples(pcm_bytes)

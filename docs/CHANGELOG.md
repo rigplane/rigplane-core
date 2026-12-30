@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
+- While the radio is keyed, the audio bridge writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; captured frames are discarded for 0.30 s after keying to drain the echo tail. (MOR-4935)
 
 ## [3.6.12] - 2026-12-27
 
