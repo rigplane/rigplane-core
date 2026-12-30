@@ -1964,11 +1964,18 @@
     padding: 2px 4px;
   }
 
+  /* MOR-6398: the landscape picker opens above extension panels (the
+     extension host sits at z-index 1250); its backdrop covers them so a
+     tap outside the picker closes it instead of hitting a panel. */
+  .m-landscape .m-step-picker-backdrop {
+    z-index: 1260;
+  }
+
   .m-ls-step-picker {
     position: fixed;
     bottom: 50%;
     right: env(safe-area-inset-right, 8px);
-    z-index: 1000;
+    z-index: 1270;
     display: flex;
     flex-direction: column;
     gap: 2px;

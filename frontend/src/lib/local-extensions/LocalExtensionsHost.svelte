@@ -260,12 +260,14 @@
     });
   }
 
-  // MOR-6398: on a narrow phone screen the sheets stack below the landscape
-  // overlay bar. The bar publishes its lower edge on the document; the
-  // reserve is that edge minus the host top, so portrait (no edge set)
-  // reserves nothing. Wide placements ignore the reserve and clamp in CSS.
+  // MOR-6398: the phone's landscape overlay bar covers the top of the host,
+  // so the sheet sits below the bar's lower edge (published on the document;
+  // the reserve is that edge minus the host top). Portrait sets no edge and
+  // reserves nothing. A reserve also marks a phone landscape wider than the
+  // sheet breakpoint, which takes the same single sheet; desktop and tablet
+  // never set the edge, so their wide placements are unchanged (CSS clamps).
   const layoutViewport = $derived.by(() => {
-    if (typeof document === 'undefined' || viewport.width > LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (typeof document === 'undefined') {
       return viewport;
     }
     const edge = Number.parseFloat(
@@ -276,6 +278,16 @@
     const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
     return { ...viewport, topReserve: Math.max(0, Math.round(edge - hostTop)) };
   });
+
+  /** Phone sheet behavior: narrow, or a landscape overlay reserve (MOR-6398). */
+  const phoneSheet = $derived(viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH
+    || (layoutViewport.topReserve ?? 0) > 0);
+
+  /** A real phone layout is mounted (portrait strip or landscape overlay). */
+  function isPhoneLayout(): boolean {
+    return typeof document !== 'undefined'
+      && document.querySelector('.m-tuning-strip, .m-landscape') !== null;
+  }
 
   const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), layoutViewport));
 
@@ -406,6 +418,28 @@
     };
   });
 
+  // A stored layout can name two open panels; the phone keeps the first and
+  // collapses the rest, so only one sheet ever shows (MOR-6398).
+  $effect(() => {
+    void [renderedExtensions, dockLayout, firstOpen];
+    if (!isPhoneLayout()) {
+      return;
+    }
+    const open = renderedExtensions.filter(({ id }) => modeFor(id) !== 'collapsed');
+    if (open.length <= 1) {
+      return;
+    }
+    untrack(() => {
+      for (const { id } of open.slice(1)) {
+        if (panelSection(id)?.contains(document.activeElement)) {
+          releasePanelKeyboard(id);
+        }
+        dockLayout = setLocalExtensionDockMode(dockLayout, id, 'collapsed');
+      }
+      saveLocalExtensionDockLayout(dockLayout);
+    });
+  });
+
   // The host element appears only once a panel is registered, so the first
   // measurement in onMount sees the whole window. Measure again when the host
   // binds and whenever its bounds change (app chrome, window, zoom).
@@ -424,7 +458,7 @@
 
   /** Current floating size: live resize, stored size, else the window-based default. */
   function sizeFor(id: string): LocalExtensionFloatingSize | undefined {
-    if (modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (modeFor(id) !== 'floating' || phoneSheet) {
       return undefined;
     }
     if (dragSize?.id === id) {
@@ -439,7 +473,7 @@
 
   /** Where a floating panel sits when the user or the first-open check moved it. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
-    if (modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (modeFor(id) !== 'floating' || phoneSheet) {
       return undefined;
     }
     if (floatingPosition(id)) {
@@ -474,7 +508,7 @@
       return;
     }
     measureViewport();
-    if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (phoneSheet) {
       return;
     }
     const header = event.currentTarget as HTMLElement;
@@ -547,7 +581,7 @@
       return;
     }
     measureViewport();
-    if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (phoneSheet) {
       return;
     }
     event.stopPropagation();
@@ -634,6 +668,17 @@
     }
     if (resizeSession?.id === id) {
       cancelResizeDrag();
+    }
+    if (mode !== 'collapsed' && isPhoneLayout()) {
+      // The phone shows one panel at a time: opening another collapses the first.
+      for (const other of renderedExtensions) {
+        if (other.id !== id && modeFor(other.id) !== 'collapsed') {
+          if (panelSection(other.id)?.contains(document.activeElement)) {
+            releasePanelKeyboard(other.id);
+          }
+          dockLayout = setLocalExtensionDockMode(dockLayout, other.id, 'collapsed');
+        }
+      }
     }
     if (mode !== 'collapsed') {
       // Keep an automatically chosen position across a manual collapse and Restore.
@@ -935,6 +980,13 @@
     visibility: hidden;
   }
 
+  /* MOR-6398: one row of pills on the phone — a wrapped second row would
+     cover the bottom controls. Extra pills scroll inside the row. */
+  :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
   .local-extension-resize {
     position: absolute;
     z-index: 3;
@@ -1103,7 +1155,7 @@
       max-height: min(52dvh, 420px, var(--lx-available-height));
     }
 
-    /* The sheets stack below the overlay bar; this clamp is the live guard
+    /* The sheet sits below the overlay bar; this clamp is the live guard
        while the bar's edge moves (MOR-6398). */
     :global(:root:has(.m-landscape)) .local-extension-panel:not(.local-extension-panel--collapsed) {
       top: max(var(--lx-y, 0px), calc(var(--lx-top-edge) + 6px));

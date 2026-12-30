@@ -250,10 +250,10 @@ for (const { width, height, landscape, mode } of [
   });
 }
 
-/* Two open panels share the narrow landscape height below the overlay bar:
-   neither starts over PTT/UNKEY, neither covers the other's header, and the
-   PTT centre still hits PTT. */
-test('two expanded panels leave PTT and UNKEY clear at 700×390 (MOR-6398)', async ({ page }) => {
+/* One panel at a time on the phone: a stored second open panel collapses,
+   and restoring it collapses the first — no stacking, no cover over
+   PTT/UNKEY (MOR-6398). */
+test('only one phone panel stays open at a time at 700×390 (MOR-6398)', async ({ page }) => {
   await prepareExtensionPage(page, {
     extensions: EXTENSIONS,
     layout: {
@@ -267,51 +267,55 @@ test('two expanded panels leave PTT and UNKEY clear at 700×390 (MOR-6398)', asy
   });
   await page.setViewportSize({ width: 700, height: 390 });
   await page.goto('/');
-  await settled(page, 0, '.m-landscape');
+  await settled(page, 1, '.m-landscape');
 
-  const panels = page.locator('.local-extension-panel:not(.local-extension-panel--collapsed)');
-  await expect(panels).toHaveCount(2);
-  await expect(panels.locator('.local-extension-content > div')).toHaveCount(2);
+  const open = page.locator('.local-extension-panel:not(.local-extension-panel--collapsed)');
+  await expect(open).toHaveCount(1);
+  await expect(open.locator('.local-extension-content > div')).toHaveCount(1);
 
-  const measured = await panels.evaluateAll((sections) => {
+  const measured = await open.evaluate((panel) => {
     const ptt = document.querySelector('.m-ls-ptt');
     const bar = ptt?.closest('.m-ls-bar');
     if (!ptt || !bar) throw new Error('the phone PTT button or its bar is missing');
+    const content = panel.querySelector('.local-extension-content');
     const pttRect = ptt.getBoundingClientRect();
     const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
+    const panelRect = panel.getBoundingClientRect();
     const barRect = bar.getBoundingClientRect();
     return {
       pttHitsPtt: hit?.closest('.m-ls-ptt') === ptt,
       hitHtml: hit?.outerHTML.slice(0, 120) ?? String(hit),
-      tops: sections.map((panel) => panel.getBoundingClientRect().top),
-      bottoms: sections.map((panel) => panel.getBoundingClientRect().bottom),
+      panelTop: panelRect.top,
+      panelBottom: panelRect.bottom,
       barEdge: barRect.bottom,
       viewportHeight: window.innerHeight,
-      scrolls: sections.map((panel) => {
-        const content = panel.querySelector('.local-extension-content');
-        return content ? content.scrollHeight > content.clientHeight + 1 : false;
-      }),
+      contentScrolls: content ? content.scrollHeight > content.clientHeight + 1 : false,
     };
   });
   expect(measured.pttHitsPtt, `the PTT centre must hit PTT, hit ${measured.hitHtml}`).toBe(true);
-  for (const top of measured.tops) {
-    expect(top, 'an expanded panel starts below the landscape bar')
-      .toBeGreaterThanOrEqual(measured.barEdge - 1);
-  }
-  for (const bottom of measured.bottoms) {
-    expect(bottom, 'an expanded panel ends inside the viewport')
-      .toBeLessThanOrEqual(measured.viewportHeight + 1);
-  }
-  // The sheets stack from the bottom: the first panel ends above the second.
-  const topFirst = measured.tops[0] <= measured.tops[1] ? 0 : 1;
-  expect(measured.bottoms[topFirst], 'the upper panel must not cover the lower one')
-    .toBeLessThanOrEqual(measured.tops[1 - topFirst] + 1);
-  for (const scrolls of measured.scrolls) {
-    expect(scrolls, 'the tall extension content must scroll inside the panel').toBe(true);
-  }
+  expect(measured.panelTop, 'the expanded panel starts below the landscape bar')
+    .toBeGreaterThanOrEqual(measured.barEdge - 1);
+  expect(measured.panelBottom, 'the expanded panel ends inside the viewport')
+    .toBeLessThanOrEqual(measured.viewportHeight + 1);
+  expect(measured.contentScrolls, 'the tall extension content must scroll inside the panel').toBe(true);
+
+  // Restoring the collapsed panel collapses the open one.
+  await page.getByRole('button', { name: 'Restore CW CONSOLE' }).click();
+  await expect(page.locator('.local-extension-panel:not(.local-extension-panel--collapsed)')).toHaveCount(1);
+  await expect(page.locator(
+    '.local-extension-panel[data-local-extension-dock-mode="dock-right"]:not(.local-extension-panel--collapsed)',
+  )).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Restore ASSISTANT' })).toBeVisible();
+  const again = await page.evaluate(() => {
+    const ptt = document.querySelector('.m-ls-ptt')!;
+    const pttRect = ptt.getBoundingClientRect();
+    const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
+    return hit?.closest('.m-ls-ptt') === ptt;
+  });
+  expect(again, 'the PTT centre must still hit PTT after the switch').toBe(true);
 });
 
-test('a panel the user moved over the landscape PTT bar is held below it; the pills stay short (MOR-6398)', async ({ page }) => {
+test('a stored phone position over the landscape bar is ignored; the pills stay short (MOR-6398)', async ({ page }) => {
   await prepareExtensionPage(page, {
     extensions: EXTENSIONS,
     layout: {
@@ -326,20 +330,22 @@ test('a panel the user moved over the landscape PTT bar is held below it; the pi
   await page.goto('/');
   await settled(page, 1, '.m-landscape');
 
-  const panel = page.locator('.local-extension-panel--free');
+  // Phones take the single sheet: no free placement, no side dock.
+  const panel = page.locator('.local-extension-panel');
   await expect(panel).toBeVisible();
+  await expect(panel).not.toHaveClass(/local-extension-panel--free/);
   const panelBox = (await panel.boundingBox())!;
   const barBox = (await page.locator('.m-ls-bar').boundingBox())!;
-  expect(panelBox.y, 'the moved panel starts over the bar').toBeGreaterThanOrEqual(barBox.y + barBox.height - 1);
-  expect(panelBox.y + panelBox.height, 'the moved panel ends past the viewport').toBeLessThanOrEqual(390);
+  expect(panelBox.y, 'the sheet starts below the bar').toBeGreaterThanOrEqual(barBox.y + barBox.height - 1);
+  expect(panelBox.y + panelBox.height, 'the sheet ends inside the viewport').toBeLessThanOrEqual(390);
   const pillBox = (await page.locator('.local-extension-pill').boundingBox())!;
   expect(pillBox.height, 'the collapsed pill is stretched').toBeLessThan(60);
   // The host itself takes no pointer: taps between the panel and the pills
   // reach the scope behind them.
   await expect(page.locator('.local-extension-host')).toHaveCSS('pointer-events', 'none');
-  const gap = await page.evaluate((panel: { x: number; y: number }) => {
-    // Left of the moved panel, below the bar: scope, not a panel.
-    const hit = document.elementFromPoint(panel.x / 2, panel.y + 50);
+  const gap = await page.evaluate((box: { x: number; y: number }) => {
+    // Left of the sheet, below the bar: scope, not a panel.
+    const hit = document.elementFromPoint(box.x / 2, box.y + 50);
     return {
       hitHtml: hit instanceof Element ? (hit.outerHTML ?? '').slice(0, 120) : String(hit),
       onPanel: hit instanceof Element
@@ -347,4 +353,71 @@ test('a panel the user moved over the landscape PTT bar is held below it; the pi
     };
   }, { x: panelBox.x, y: panelBox.y });
   expect(gap.onPanel, `the scope left of the panel stays tappable, hit ${gap.hitHtml}`).toBe(false);
+});
+
+test('collapsed pills stay in one row on a narrow phone (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, {
+    extensions: [...EXTENSIONS,
+      { id: 'extra', entry: '/ext/extra.js', mount: 'floating-overlay', title: 'EXTRA LONG CONSOLE' }],
+    layout: {
+      version: 1,
+      extensions: {
+        assistant: { mode: 'collapsed' },
+        'cw-console': { mode: 'collapsed' },
+        extra: { mode: 'collapsed' },
+      },
+    },
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page, 3);
+
+  // A wrapped second row would cover the bottom controls; extra pills
+  // scroll inside the single row instead.
+  const tops = await page.locator('.local-extension-pill').evaluateAll((pills) =>
+    pills.map((pill) => pill.getBoundingClientRect().top));
+  expect(tops).toHaveLength(3);
+  for (const top of tops) {
+    expect(top, 'every pill stays in the single row').toBeCloseTo(tops[0], 0);
+  }
+  const pttHitsPtt = await page.evaluate(() => {
+    const ptt = document.querySelector<HTMLElement>('.m-tuning-strip .ptt-fab');
+    if (!ptt) throw new Error('the .ptt-fab button is missing');
+    const pttRect = ptt.getBoundingClientRect();
+    const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
+    return hit instanceof Element && hit.closest('.ptt-fab') === ptt;
+  });
+  expect(pttHitsPtt, 'the PTT centre must hit PTT').toBe(true);
+});
+
+test('the landscape step picker opens above an open panel (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, {
+    extensions: EXTENSIONS,
+    layout: {
+      version: 1,
+      extensions: {
+        assistant: { mode: 'floating' },
+        'cw-console': { mode: 'collapsed' },
+      },
+    },
+    contentHeight: 1200,
+  });
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.goto('/');
+  await settled(page, 1, '.m-landscape');
+
+  await page.locator('.m-ls-step-btn').click();
+  const lastStep = page.locator('.m-ls-step-picker .m-step-option').last();
+  await expect(lastStep).toBeVisible();
+  const box = (await lastStep.boundingBox())!;
+  const hit = await page.evaluate(({ x, y }: { x: number; y: number }) => {
+    const element = document.elementFromPoint(x, y);
+    return {
+      hitHtml: element?.outerHTML.slice(0, 120) ?? String(element),
+      onStep: !!element?.closest('.m-step-option'),
+    };
+  }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
+  expect(hit.onStep, `the step option must take the tap, hit ${hit.hitHtml}`).toBe(true);
+  await lastStep.click();
+  await expect(page.locator('.m-ls-step-picker')).toHaveCount(0);
 });

@@ -33,9 +33,10 @@ export interface LocalExtensionViewport {
   width: number;
   height: number;
   /**
-   * Host px kept clear above the sheets (MOR-6398): the phone's landscape
-   * overlay bar covers the top of the host, so narrow sheets stack below it.
-   * Absent means zero; wide placements ignore it and clamp in CSS instead.
+   * Host px kept clear above the sheet (MOR-6398): the phone's landscape
+   * overlay bar covers the top of the host, so the phone sheet sits below
+   * it. Absent means zero; desktop and tablet never set it, so their wide
+   * placements are unchanged and clamp in CSS instead.
    */
   topReserve?: number;
 }
@@ -440,9 +441,10 @@ export interface LocalExtensionPanelRect {
 /**
  * Pure placement: one rectangle per panel id inside the host area. Docked
  * panels share their side in input order; floating panels keep a dragged
- * position or cascade from the bottom right; a narrow viewport stacks every
- * open panel in the full-width bottom sheet (MOR-6343 adds per-mode sizes);
- * the sheets stack in the area below `viewport.topReserve` (MOR-6398).
+ * position or cascade from the bottom right; a phone viewport (narrow, or
+ * a landscape overlay reserve) lays every open panel out as the same
+ * full-width sheet below the top bar — the host keeps only one panel open
+ * there, so sheets never stack (MOR-6398).
  */
 export function layoutLocalExtensionPanels(
   panels: LocalExtensionLayoutPanel[],
@@ -461,28 +463,19 @@ export function layoutLocalExtensionPanels(
     rects[panel.id] = layoutLocalExtensionPanels(restored, viewport)[panel.id];
   }
 
-  if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
-    // The host reaches behind the landscape overlay bar: stack the sheets in
-    // the area below it, so no sheet starts over PTT or UNKEY (MOR-6398).
+  if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH || (viewport.topReserve ?? 0) > 0) {
+    // The phone shows one panel at a time: every open panel gets the same
+    // full-width sheet below the top bar (the host collapses the rest, so
+    // this never stacks). The height is counted from below the top bar
+    // (span), never from the viewport top (MOR-6398).
     const topReserve = Math.max(0, Math.min(viewport.topReserve ?? 0, viewport.height));
     const span = viewport.height - topReserve;
     const width = Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_SHEET_MARGIN);
-    const total = Math.max(0, Math.min(420, Math.round(0.52 * span),
+    const height = Math.max(0, Math.min(420, Math.round(0.52 * span),
       span - 2 * LOCAL_EXTENSION_SHEET_MARGIN));
-    const gaps = LOCAL_EXTENSION_LAYOUT_GAP * (open.length - 1);
-    // At least 180px each while that fits; never more than the host holds, so
-    // the first panel's header stays on screen.
-    const share = open.length > 0
-      ? Math.min(
-        Math.max(Math.min(180, total), Math.floor((total - gaps) / open.length)),
-        Math.max(0, Math.floor((span - 2 * LOCAL_EXTENSION_SHEET_MARGIN - gaps) / open.length)),
-      )
-      : 0;
-    let y = viewport.height - LOCAL_EXTENSION_SHEET_MARGIN;
-    for (const panel of [...open].reverse()) {
-      y -= share;
-      rects[panel.id] = { x: LOCAL_EXTENSION_SHEET_MARGIN, y, width, height: share };
-      y -= LOCAL_EXTENSION_LAYOUT_GAP;
+    const y = viewport.height - LOCAL_EXTENSION_SHEET_MARGIN - height;
+    for (const panel of open) {
+      rects[panel.id] = { x: LOCAL_EXTENSION_SHEET_MARGIN, y, width, height };
     }
     return rects;
   }
