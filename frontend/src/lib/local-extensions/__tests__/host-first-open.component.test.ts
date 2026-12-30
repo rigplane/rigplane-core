@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import LocalExtensionsHost from '../LocalExtensionsHost.svelte';
 import { LOCAL_SUPERVISOR_META_NAME, type LocalExtensionManifest } from '../manifest';
-import type { LocalExtensionHostApiV3, LocalExtensionHostWindow } from '../host-api';
+import type { LocalExtensionHostApiV3, LocalExtensionHostWindow, LocalExtensionRegistration } from '../host-api';
 import {
+  LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY,
   localExtensionRectsOverlap,
   placeLocalExtensionClear,
   type LocalExtensionRect,
 } from '../dock-layout';
+import { isLocalExtensionKeyboardScopeActive } from '../keyboard-scope';
 import { UNKEY_ATTRIBUTE } from '../../transmit-capabilities';
 
 const manifest: LocalExtensionManifest = {
@@ -39,12 +41,12 @@ function addUnkey() {
   document.body.append(row);
   return row;
 }
-async function start() {
+async function start(render: LocalExtensionRegistration['render'] = () => {}) {
   app = mount(LocalExtensionsHost, { target: document.body });
   await vi.waitFor(() => expect((window as LocalExtensionHostWindow).rigplaneExtensionHost).toBeDefined());
   const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
   await vi.waitFor(() => {
-    host.register({ id: 'alpha', render: () => {} });
+    host.register({ id: 'alpha', render });
     flushSync();
     expect(panel()).not.toBeNull();
   });
@@ -64,9 +66,9 @@ beforeEach(() => {
     if (this.hasAttribute(UNKEY_ATTRIBUTE)) return rect(button.left, button.top, 206, 28);
     if (this.classList.contains('local-extension-host')) return rect(0, 0, window.innerWidth, window.innerHeight);
     const style = (this as HTMLElement).style;
-    const x = style.getPropertyValue('--lx-x');
-    return x ? rect(parseInt(x, 10), parseInt(style.getPropertyValue('--lx-y'), 10), 560, 600)
-      : rect(window.innerWidth - 572, window.innerHeight - 612, 560, 600);
+    const [x, y, width, height] = ['--lx-x', '--lx-y', '--lx-w', '--lx-h']
+      .map((property) => parseInt(style.getPropertyValue(property), 10));
+    return rect(x, y, width, height);
   });
 });
 
@@ -82,10 +84,57 @@ afterEach(async () => {
 describe('first-open place of a floating window (MOR-6412)', () => {
   it('moves clear when the buttons first appear after the window', async () => {
     await start();
-    expect(place()).toBe('');
-    addUnkey();
+    expect(place()).toBe('1028px');
+    const unkey = addUnkey();
     await frames();
     expect(place()).toBe('810px');
+    expect(localStorage.getItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY)).toBeNull();
+
+    unkey.remove();
+    panel().querySelector<HTMLButtonElement>('[aria-label="Collapse ALPHA"]')!.click();
+    flushSync();
+    document.querySelector<HTMLButtonElement>('[aria-label="Restore ALPHA"]')!.click();
+    await frames();
+    expect(place()).toBe('810px');
+  });
+
+  it('keeps a rendered panel and releases its keyboard when a late control forces it to collapse', async () => {
+    setViewport(390, 844);
+    button = { left: 165, top: 725 };
+    const dispose = vi.fn();
+    const render = vi.fn<LocalExtensionRegistration['render']>((container) => {
+      container.append(document.createElement('input'));
+      return dispose;
+    });
+    await start(render);
+    const [content, api] = render.mock.calls[0];
+    const input = content.querySelector('input')!;
+    input.value = 'unsent draft';
+    content.scrollTop = 42;
+    input.focus();
+    api.setKeyboardScope('alpha');
+    expect(document.activeElement).toBe(input);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+
+    addUnkey();
+    await frames();
+    expect(panel().dataset.localExtensionDockMode).toBe('collapsed');
+    expect(panel().inert).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+    api.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+    expect(localStorage.getItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY)).toBeNull();
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Restore ALPHA"]')!.click();
+    await frames();
+    expect(panel().dataset.localExtensionDockMode).toBe('floating');
+    expect(panel().querySelector('[data-local-extension-container]')).toBe(content);
+    expect(content.querySelector('input')).toBe(input);
+    expect(input.value).toBe('unsent draft');
+    expect(content.scrollTop).toBe(42);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(dispose).not.toHaveBeenCalled();
   });
 
   it('is placed again when the window size changes', async () => {

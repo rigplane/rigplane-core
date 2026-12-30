@@ -648,3 +648,51 @@ describe('layout fallback chain terminates', () => {
     expect(resolveFresh('dual-sdr-face')).toBe('desktop-v2');
   });
 });
+
+describe('MOR-6568 — fallback walk skips hidden layouts in release builds', () => {
+  afterEach(() => {
+    localStorage.removeItem('rigplane:show-hidden-layouts');
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  async function loadReleaseRegistry() {
+    vi.resetModules();
+    return import('../registry');
+  }
+
+  it.each(['flagship-probe', 'dual-receiver-cockpit'] as const)(
+    'skips hidden sdr-test fallback for %s on a single-receiver radio in release mode',
+    async (qaLayout) => {
+      vi.stubEnv('DEV', false);
+      localStorage.removeItem('rigplane:show-hidden-layouts');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { resolveSkinId: resolveRelease } = await loadReleaseRegistry();
+
+      expect(resolveRelease({
+        capabilities: SINGLE_AB, layoutPreference: qaLayout, isMobile: false, hasAnyScope: false,
+      })).toBe('desktop-v2');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect((warn.mock.calls[0] as [string])[0]).toContain('mounting "desktop-v2" instead');
+
+      // Dual-receiver radio still mounts the QA layout itself.
+      expect(resolveRelease({
+        capabilities: MAIN_SUB, layoutPreference: qaLayout, isMobile: false, hasAnyScope: false,
+      })).toBe(qaLayout);
+    },
+  );
+
+  it.each(['flagship-probe', 'dual-receiver-cockpit'] as const)(
+    'keeps falling back to sdr-test for %s when rigplane:show-hidden-layouts is enabled',
+    async (qaLayout) => {
+      vi.stubEnv('DEV', false);
+      localStorage.setItem('rigplane:show-hidden-layouts', '1');
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { resolveSkinId: resolveRelease } = await loadReleaseRegistry();
+
+      expect(resolveRelease({
+        capabilities: SINGLE_AB, layoutPreference: qaLayout, isMobile: false, hasAnyScope: false,
+      })).toBe('sdr-test');
+    },
+  );
+});

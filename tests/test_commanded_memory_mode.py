@@ -436,14 +436,24 @@ async def test_ftx1_return_does_not_use_an_outdated_observation(case: str) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("setting", ["FA", "MD0", "CN00"])
-async def test_ftx1_return_is_silent_when_the_operators_vfo_came_back(
+@pytest.mark.parametrize("setting", ["FA", "MD0"])
+async def test_ftx1_return_is_silent_when_frequency_or_mode_differs_from_the_channel(
     setting: str,
 ) -> None:
     sim = _Ftx1()
     sim.comes_back_to = {**sim.stored, setting: sim.vfo[setting]}
     sim.vfo, sim.memory = dict(sim.stored), "1"
     await sim.radio.select_tuning_source(TuningSource.VFO)
+    assert (sim.writes, sim.vfo) == (["VM000"], sim.comes_back_to)
+
+
+@pytest.mark.asyncio
+async def test_ftx1_return_warns_when_only_tone_differs_from_the_channel() -> None:
+    sim = _Ftx1()
+    sim.comes_back_to = {**sim.stored, "CN00": sim.vfo["CN00"]}
+    sim.vfo, sim.memory = dict(sim.stored), "1"
+    with pytest.raises(VfoNotRestoredError, match="may still match the memory channel"):
+        await sim.radio.select_tuning_source(TuningSource.VFO)
     assert (sim.writes, sim.vfo) == (["VM000"], sim.comes_back_to)
 
 

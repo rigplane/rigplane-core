@@ -40,6 +40,7 @@ import type {
   Availability, MeterField, MeterRfState, MetersViewModel, MeterValueDomain, RadioViewModel,
 } from '../radio-view-model';
 import { RF_LABEL, RF_MARK } from '../rx-tx-surface';
+import { sMeterStopTitle } from '../s-meter-stop-text';
 import { dimColor } from '../../components-v2/meters/bar-gauge-utils';
 import type { Capabilities } from '$lib/types/capabilities';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
@@ -142,6 +143,36 @@ it('keeps the SWR-only caption on its independent relevance and projected value'
     expect(caption.querySelector('.meter-native-value')!.textContent)
       .toBe(projectSwrMeter(view)!.displayText);
     expect(surface.tile('swr')!.querySelectorAll('[data-lower-relevant] text').length).toBeGreaterThan(0);
+  });
+});
+
+it('binds the AGC-off tooltip only while the tile shows the received signal (MOR-6475)', () => {
+  const withStop = (view: RadioViewModel): RadioViewModel => ({
+    ...view,
+    meters: { ...view.meters!, signal: { ...view.meters!.signal, stoppedBy: 'agc-off' } },
+  });
+  // Signal showing: the tooltip explains the parked needle.
+  withSurface(withStop(base()), (s) => {
+    expect(s.tile('signal')).not.toBeNull();
+    expect(s.tile('signal')!.getAttribute('title')).toBe(sMeterStopTitle('agc-off'));
+  });
+  // SWR borrowing the seat while the signal is absent: no stale tooltip.
+  let swrView = withField(base(), 'signal', {
+    availability: { structural: false, operational: false }, relevant: false,
+  });
+  swrView = withMeterDomain(withRaw(swrView, 'swr', 1.5), 'swr', { kind: 'engineering', unit: 'ratio' });
+  swrView = {
+    ...swrView,
+    meters: {
+      ...swrView.meters!,
+      swr: { ...swrView.meters!.swr, relevant: true },
+      signal: { ...swrView.meters!.signal, stoppedBy: 'agc-off' },
+    },
+  };
+  withSurface(swrView, (s) => {
+    expect(s.tile('signal')).toBeNull();
+    expect(s.tile('swr')).not.toBeNull();
+    expect(s.tile('swr')!.getAttribute('title')).toBeNull();
   });
 });
 
