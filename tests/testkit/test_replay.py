@@ -228,12 +228,17 @@ class TestReplayFromRecordedSession:
                         pass
             except TimeoutError:
                 pytest.fail(f"no fresh frequency reply; {_wire_note()}")
+            # The checks below are about the exchange above. disconnect() then
+            # releases PTT, and the radio's answer to that write can arrive
+            # after the readback was sent, which pairs it with the wrong
+            # request (MOR-6908).
+            recorded_before_disconnect = recorder.records_written
             await radio.disconnect()
         finally:
             await recorder.stop()
             await mock.stop()
 
-        recording = Recording.load(out)
+        recording = Recording(Recording.load(out).records[:recorded_before_disconnect])
         trace = _civ_trace(recording)
         responder = ReplayResponder(recording)
         req = _civ(0x03, to=_RADIO_ADDR, frm=_CONTROLLER)
