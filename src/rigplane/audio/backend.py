@@ -1499,6 +1499,19 @@ class _PortAudioTxStream:
         # stream starts primed: the priming gate only ever gates adaptive RX
         # playback.
         self._primed = playout == "immediate"
+        # Immediate (TX-to-radio) splice shaping (MOR-5849): whether the
+        # next consumed block resumes after starved output and must blend
+        # in from what the device heard last. Armed only while playback
+        # is live — set on a starved callback that follows played audio,
+        # cleared once real audio resumes, and disarmed (with
+        # ``_immediate_last_out`` reset to ``None``) by a discard or a
+        # stream start until real audio is consumed again, so the block
+        # after a discard stays byte-exact silence. ``_immediate_last_out``
+        # is the last per-channel output sample, so a drop splice blends
+        # from the played value instead of stepping. Adaptive playback
+        # never reads either.
+        self._immediate_fade_in = False
+        self._immediate_last_out: tuple[int, ...] | None = None
         self._refill_events: int = 0
         self._drift_ratio: float = 1.0
         self._drift_phase: float = 0.0
@@ -1669,11 +1682,12 @@ class _PortAudioTxStream:
                     dropped_bytes += queued_drop + incoming_trim
             else:
                 overflowed = self._buffered_bytes + len(data) > self._capacity_bytes
+                queued_dropped = 0
                 while (
                     self._buffered_bytes + len(data) > self._capacity_bytes
                     and self._frame_lengths
                 ):
-                    dropped_bytes += self._drop_oldest_locked(self._frame_lengths[0])
+                    queued_dropped += self._drop_oldest_locked(self._frame_lengths[0])
                 remaining_overflow = max(
                     0,
                     self._buffered_bytes + len(data) - self._capacity_bytes,
@@ -1682,7 +1696,8 @@ class _PortAudioTxStream:
                     drop_bytes = self._align_byte_count(
                         remaining_overflow, round_up=True
                     )
-                    dropped_bytes += self._drop_oldest_locked(drop_bytes)
+                    queued_dropped += self._drop_oldest_locked(drop_bytes)
+                dropped_bytes += queued_dropped
             if incoming_drop_bytes or overflowed:
                 self._overrun_events += 1
             if dropped_bytes:
@@ -1690,6 +1705,17 @@ class _PortAudioTxStream:
                 self._dropped_audio_ms += dropped_audio_ms
                 self._overrun_audio_ms += dropped_audio_ms
 
+            if (
+                incoming_drop_bytes
+                and self._playout == "immediate"
+                and self._immediate_last_out is not None
+            ):
+                # A single write larger than the whole ring (never a real
+                # 20 ms TX frame): the retained head no longer continues
+                # the queued tail, so blend it from what played last.
+                # Only while playback is live: before anything was ever
+                # consumed the bytes stay untouched.
+                data = self._faded_head_bytes(data, self._immediate_last_out)
             self._write_ring_locked(data)
             self._frame_lengths.append(len(data))
             self._frames_queued += 1
@@ -1713,6 +1739,15 @@ class _PortAudioTxStream:
                     )
                     self._reset_adaptive_window()
             else:
+                if queued_dropped and self._immediate_last_out is not None:
+                    # Dropped stale audio leaves a splice between what the
+                    # device already played and the new ring head: blend
+                    # the head from the played value with the same short
+                    # fade the adaptive trim uses. Counts and latency are
+                    # unchanged. Only while playback is live: before
+                    # anything was consumed there is no played value to
+                    # blend from, and the bytes stay untouched.
+                    self._apply_trim_fade_locked(self._immediate_last_out)
                 log_drops = dropped_bytes and (
                     self._dropped_frames <= 3 or self._dropped_frames % 500 == 0
                 )
@@ -1794,7 +1829,50 @@ class _PortAudioTxStream:
                 else:
                     consumed_bytes = self._read_ring_partial_locked(dest)
                     if consumed_bytes < byte_count:
-                        dest[consumed_bytes:] = b"\x00" * (byte_count - consumed_bytes)
+                        if consumed_bytes == 0:
+                            # Wholly starved: no consumed audio whose tail
+                            # could be shaped, so the step would be from
+                            # the last played sample straight to zero.
+                            # Zero-fill first, then ramp the head of the
+                            # silence down from that sample — but only
+                            # while playback is live (after a discard or
+                            # a stream start the zeros already continue
+                            # the silence, and the next frame must stay
+                            # byte-exact, so shaping stays disarmed).
+                            dest[:] = b"\x00" * byte_count
+                            if self._immediate_last_out is not None:
+                                self._fade_silence_head_locked(
+                                    dest, byte_count, self._immediate_last_out
+                                )
+                                self._immediate_fade_in = True
+                        else:
+                            # Starved: shape the tail of what is there down
+                            # into the silence so the edge does not click,
+                            # then count the underrun exactly as before.
+                            # Consuming real audio means playback is live,
+                            # so the resume blends back in.
+                            self._fade_immediate_tail_locked(dest, consumed_bytes)
+                            dest[consumed_bytes:] = b"\x00" * (
+                                byte_count - consumed_bytes
+                            )
+                            self._immediate_fade_in = True
+                    elif self._immediate_fade_in:
+                        # Resuming after a break: blend the head from what
+                        # the device heard last (silence after a starve).
+                        # Steady audio stays bit-exact.
+                        self._fade_immediate_head_locked(
+                            dest, consumed_bytes, self._immediate_last_out
+                        )
+                        self._immediate_fade_in = False
+                    base_off = byte_count - self._channels * 2
+                    self._immediate_last_out = tuple(
+                        int.from_bytes(
+                            dest[base_off + 2 * c : base_off + 2 * c + 2],
+                            "little",
+                            signed=True,
+                        )
+                        for c in range(self._channels)
+                    )
             self._record_callback_complete(
                 consumed_bytes=consumed_bytes,
                 output_bytes=byte_count,
@@ -2011,9 +2089,16 @@ class _PortAudioTxStream:
         )
         self._adaptive_max_fill_bytes = max(self._adaptive_max_fill_bytes, fill_before)
 
-    def _apply_trim_fade_locked(self) -> None:
+    def _apply_trim_fade_locked(
+        self, from_samples: tuple[int, ...] | None = None
+    ) -> None:
         """Short fade-in over the ring head after a trim so the splice where
-        stale audio was dropped does not click; caller holds the lock."""
+        stale audio was dropped does not click; caller holds the lock.
+
+        The head blends from ``from_samples`` (one per channel) instead
+        of stepping from it; ``None`` is silence, which is what the
+        adaptive trim always used.
+        """
         buffered_frames = self._buffered_bytes // self._bytes_per_audio_frame
         fade_frames = min(self._trim_fade_frames, buffered_frames // 2)
         if fade_frames < 2:
@@ -2023,14 +2108,128 @@ class _PortAudioTxStream:
         channels = self._channels
         for i in range(len(segment) // 2):
             scale = ((i // channels) + 1) / fade_frames
+            base = (
+                from_samples[i % channels]
+                if from_samples is not None and len(from_samples) == channels
+                else 0
+            )
             value = int.from_bytes(segment[2 * i : 2 * i + 2], "little", signed=True)
-            segment[2 * i : 2 * i + 2] = int(value * scale).to_bytes(
+            segment[2 * i : 2 * i + 2] = int(base + (value - base) * scale).to_bytes(
                 2, "little", signed=True
             )
         first = min(byte_count, self._capacity_bytes - self._read_pos)
         self._buffer[self._read_pos : self._read_pos + first] = segment[:first]
         if first < byte_count:
             self._buffer[: byte_count - first] = segment[first:]
+
+    def _faded_head_bytes(
+        self, data: bytes, from_samples: tuple[int, ...] | None
+    ) -> bytes:
+        """Copy of *data* with its head blended from ``from_samples``.
+
+        For an immediate stream whose single write outgrew the ring: the
+        retained head no longer continues the queued tail. ``None`` is
+        silence. Caller holds the lock.
+        """
+        frame_bytes = self._channels * 2
+        frames = len(data) // frame_bytes
+        fade_frames = min(self._trim_fade_frames, frames // 2)
+        if fade_frames < 1:
+            return data
+        channels = self._channels
+        out = bytearray(data)
+        for frame in range(fade_frames):
+            scale = (frame + 1) / fade_frames
+            for channel in range(channels):
+                base = (
+                    from_samples[channel]
+                    if from_samples is not None and len(from_samples) == channels
+                    else 0
+                )
+                off = (frame * channels + channel) * 2
+                value = int.from_bytes(out[off : off + 2], "little", signed=True)
+                out[off : off + 2] = int(base + (value - base) * scale).to_bytes(
+                    2, "little", signed=True
+                )
+        return bytes(out)
+
+    def _fade_immediate_head_locked(
+        self,
+        dest: memoryview,
+        consumed_bytes: int,
+        from_samples: tuple[int, ...] | None,
+    ) -> None:
+        """Blend the head of just-consumed audio from ``from_samples``.
+
+        The previous callback output ended there (silence after a starve),
+        so the first samples ramp from it instead of stepping. ``None``
+        is silence. Caller holds the lock; only the output block is
+        touched.
+        """
+        channels = self._channels
+        frame_bytes = channels * 2
+        fade_frames = min(self._trim_fade_frames, consumed_bytes // frame_bytes // 2)
+        for frame in range(fade_frames):
+            scale = (frame + 1) / fade_frames
+            for channel in range(channels):
+                base = (
+                    from_samples[channel]
+                    if from_samples is not None and len(from_samples) == channels
+                    else 0
+                )
+                off = (frame * channels + channel) * 2
+                value = int.from_bytes(dest[off : off + 2], "little", signed=True)
+                dest[off : off + 2] = int(base + (value - base) * scale).to_bytes(
+                    2, "little", signed=True
+                )
+
+    def _fade_immediate_tail_locked(
+        self, dest: memoryview, consumed_bytes: int
+    ) -> None:
+        """Shape the tail of just-consumed audio down into silence (MOR-5849).
+
+        A starved immediate block is followed by zeros in the same
+        output; ramping the last samples down removes the step.
+        Caller holds the lock; only the output block is touched.
+        """
+        frame_bytes = self._channels * 2
+        fade_frames = min(self._trim_fade_frames, consumed_bytes // frame_bytes // 2)
+        start = consumed_bytes - fade_frames * frame_bytes
+        for frame in range(fade_frames):
+            scale = (fade_frames - frame) / fade_frames
+            for channel in range(self._channels):
+                off = start + (frame * self._channels + channel) * 2
+                value = int.from_bytes(dest[off : off + 2], "little", signed=True)
+                dest[off : off + 2] = int(value * scale).to_bytes(
+                    2, "little", signed=True
+                )
+
+    def _fade_silence_head_locked(
+        self,
+        dest: memoryview,
+        byte_count: int,
+        from_samples: tuple[int, ...],
+    ) -> None:
+        """Ramp the head of an all-silence immediate block down (MOR-5849).
+
+        A wholly starved callback consumed nothing, so there is no tail
+        to shape: without this the output steps from the last played
+        sample straight to zero. The first faded samples continue from
+        ``from_samples`` (one per channel) and reach zero within the
+        fade, so the rest of the block stays untouched silence. Caller
+        holds the lock; only the output block is touched.
+        """
+        channels = self._channels
+        frame_bytes = channels * 2
+        fade_frames = min(self._trim_fade_frames, byte_count // frame_bytes // 2)
+        for frame in range(fade_frames):
+            scale = (fade_frames - 1 - frame) / fade_frames
+            for channel in range(channels):
+                base = from_samples[channel] if len(from_samples) == channels else 0
+                off = (frame * channels + channel) * 2
+                dest[off : off + 2] = int(base * scale).to_bytes(
+                    2, "little", signed=True
+                )
 
     def _write_ring_locked(self, data: bytes) -> None:
         first = min(len(data), self._capacity_bytes - self._write_pos)
@@ -2100,8 +2299,14 @@ class _PortAudioTxStream:
         self._buffered_bytes = 0
         self._frame_lengths.clear()
         # An adaptive stream re-primes after its ring is dropped; an
-        # immediate TX-to-radio stream never gates on priming.
+        # immediate TX-to-radio stream never gates on priming. A discard
+        # (like a stream start) disarms the immediate splice shaping:
+        # the silent block after it is all zeros and the first frame
+        # after it plays byte-exact (MOR-3760); shaping re-arms only once
+        # real audio has been consumed again.
         self._primed = self._playout == "immediate"
+        self._immediate_fade_in = False
+        self._immediate_last_out = None
         self._reset_drift_locked()
 
     def _audio_ms_for_bytes(self, byte_count: int) -> float:

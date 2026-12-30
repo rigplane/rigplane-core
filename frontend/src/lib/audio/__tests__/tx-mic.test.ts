@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { TxMic } from '../tx-mic';
+import { TxMic, TxPcmResampler } from '../tx-mic';
 import type { TxCaptureFailureCode } from '../tx-mic';
 import { setTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY } from '../../stores/tx-mic-processing.svelte';
 import {
@@ -985,6 +985,42 @@ describe('TxMic', () => {
       await expect(new TxMic(vi.fn()).start()).resolves.toMatchObject({
         code: 'unsupported', category: 'capture-unsupported',
       });
+    });
+  });
+
+  describe('streaming PCM resampler (MOR-5849)', () => {
+    it('chunked 44.1 kHz input matches a whole-signal resample with no boundary steps', () => {
+      const inRate = 44100, outRate = 48000, freq = 1000, seconds = 1;
+      const input: number[] = [];
+      for (let n = 0; n < inRate * seconds; n += 1) {
+        input.push(0.5 * Math.sin((2 * Math.PI * freq * n) / inRate));
+      }
+      const step = inRate / outRate;
+      const frameSamples = 960;
+      const wholeLen = Math.floor((input.length - 2) / step) + 1;
+      const wholeOut = new TxPcmResampler().push(input, wholeLen, step);
+      expect(wholeOut).toHaveLength(1);
+      const whole = wholeOut[0] as Float32Array;
+
+      const chunked = new TxPcmResampler();
+      const frames: number[] = [];
+      for (let at = 0; at < input.length; at += 1024) {
+        for (const frame of chunked.push(input.slice(at, at + 1024), frameSamples, step)) {
+          frames.push(...frame);
+        }
+      }
+      const common = Math.min(whole.length, frames.length);
+      let diff = 0;
+      for (let i = 0; i < common; i += 1) {
+        diff = Math.max(diff, Math.abs((whole[i] ?? 0) - (frames[i] ?? 0)));
+      }
+      expect(diff).toBeLessThan(1e-6);
+      let stepMax = 0;
+      for (let i = 1; i < frames.length; i += 1) {
+        stepMax = Math.max(stepMax, Math.abs((frames[i] ?? 0) - (frames[i - 1] ?? 0)));
+      }
+      // A 0.5-amplitude 1 kHz tone at 48 kHz steps ~0.065 per sample.
+      expect(stepMax).toBeLessThan(0.1);
     });
   });
 
