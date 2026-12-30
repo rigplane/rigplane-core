@@ -6,9 +6,10 @@ import { getRadioState, subscribeRadioState } from '$lib/stores/radio.svelte';
 import { dispatchRadioIntentWithResult, type RadioIntent } from '$lib/runtime/commands/radio-intents';
 import { makeRxAudioHandlers } from '$lib/runtime/commands/panel-commands';
 import { setLayoutMode } from '$lib/stores/layout.svelte';
+import { controllerClient } from '$lib/transport/controller-client';
 import { getAvailableThemes, setThemeUserChoice } from '../../components-v2/theme/theme-switcher';
 import {
-  getHostUi, getHostSnapshot, subscribeHostSnapshot, getLayoutOptions,
+  getHostUi, getHostSnapshot, subscribeHostSnapshot, getLayoutOptions, isLayoutOffered,
   subscribeListening,
   type HostSnapshot, type ListeningSnapshot,
 } from './host-ui';
@@ -46,6 +47,8 @@ export interface LocalExtensionHostApiV3 extends Omit<LocalExtensionHostApiV2, '
   connect(): boolean;
   disconnect(): boolean;
   setRadioPower(on: boolean): boolean;
+  /** Submit CW text once through the local supervisor using the page's controller session. */
+  sendCwText?(text: string): Promise<Response>;
   openRadioControls(): boolean;
   getLayouts(): ReturnType<typeof getLayoutOptions>;
   setLayout(id: string): boolean;
@@ -123,12 +126,28 @@ export function createLocalExtensionHostApi(
     connect: () => getHostUi()?.connect() ?? false,
     disconnect: () => getHostUi()?.disconnect() ?? false,
     setRadioPower: (on) => typeof on === 'boolean' && (getHostUi()?.setRadioPower(on) ?? false),
+    sendCwText: (text) => controllerClient.request('/api/local/v1/cw/tx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+      redirect: 'error',
+    }),
     openRadioControls: () => getHostUi()?.openRadioControls() ?? false,
-    getLayouts: () => getLayoutOptions(),
+    getLayouts: () => getLayoutOptions(undefined, deps.getCapabilities()),
     setLayout(id) {
-      const option = getLayoutOptions().find(option => option.value === id);
-      if (!option) return false;
-      setLayoutMode(option.value);
+      // MOR-6667: 'auto' has no entry of its own (the list shows Standard),
+      // but it stays an accepted id — a saved 'auto' keeps working and the
+      // public host API keeps accepting it. It stores literally: resolution
+      // and display map it to Standard. The validation is the shipped offer
+      // (the development gate), never the receiver-based visibility of the
+      // list: a two-receiver id stays accepted on a one-receiver radio and
+      // the screen shows its manifest fallback.
+      if (id === 'auto') {
+        setLayoutMode('auto');
+        return true;
+      }
+      if (!isLayoutOffered(id)) return false;
+      setLayoutMode(id);
       return true;
     },
     getThemes: () => getAvailableThemes().map(theme => ({ ...theme, preview: [...theme.preview] })),

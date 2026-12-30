@@ -711,7 +711,7 @@ inputs = [
     { value = 0, name = "MIC" },
     { value = 1, name = "USB" },
     { value = 2, name = "M/U" },
-    { value = 3, name = "WLAN" },
+    { value = 3, name = "WLAN", role = "network" },
 ]
 
 [filters]

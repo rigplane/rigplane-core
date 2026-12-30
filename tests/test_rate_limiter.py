@@ -123,11 +123,16 @@ def _make_server(
 
 
 class TestRateLimitNone:
+    # The server's command timeout and the wait for each reply run on the
+    # virtual clock, which nothing advances here, so a paused host cannot
+    # expire either of them (MOR-6952). The mark ends a stuck run.
+    @pytest.mark.timeout(30)
     async def test_unlimited_many_commands(
         self,
         mock_radio: MagicMock,
         proto: MagicMock,
         handler: MagicMock,
+        virtual_clock: VirtualClock,
     ) -> None:
         """command_rate_limit=None → all commands pass regardless of rate."""
         srv = _make_server(mock_radio, proto, handler, rate_limit=None)
@@ -137,7 +142,7 @@ class TestRateLimitNone:
             for _ in range(20):
                 w.write(b"f\n")
                 await w.drain()
-                data = await _read(r)
+                data = await r.read(4096)
                 assert data == _OK_BYTES, "expected OK, got rate-limited response"
             await _close(w)
 

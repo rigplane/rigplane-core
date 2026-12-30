@@ -657,7 +657,7 @@ inputs = [
     { value = 2, name = "ACC" },
     { value = 3, name = "MIC+USB" },
     { value = 4, name = "MIC+ACC" },
-    { value = 5, name = "LAN" },
+    { value = 5, name = "LAN", role = "network" },
 ]
 
 [filters]

@@ -412,7 +412,7 @@
   }
 
   .eibi-modal {
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 8px;
     width: 90vw;
@@ -463,7 +463,7 @@
     background: rgba(0, 212, 255, 0.1);
     border: 1px solid rgba(0, 212, 255, 0.3);
     border-radius: 4px;
-    color: #00d4ff;
+    color: light-dark(var(--v2-badge-cyan-text), #00d4ff);
     cursor: pointer;
   }
 
@@ -570,7 +570,7 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
   }
 
   .eibi-table th {
@@ -589,7 +589,7 @@
   }
 
   .eibi-table th.sortable:hover {
-    color: #00d4ff;
+    color: light-dark(var(--v2-meter-source-s-text), #00d4ff);
   }
 
   .eibi-table td {
@@ -616,11 +616,11 @@
   }
 
   .station-row.expanded {
-    background: rgba(0, 212, 255, 0.05);
+    background: rgba(0, 212, 255, 0.03);
   }
 
   .col-fav { width: 30px; text-align: center; }
-  .col-freq { width: 80px; font-weight: 600; color: #00d4ff !important; }
+  .col-freq { width: 80px; font-weight: 600; color: light-dark(var(--v2-meter-source-s-text), #00d4ff) !important; }
   .col-station { min-width: 150px; }
   .col-lang { width: 80px; }
   .col-time { width: 120px; font-size: 10px; }
@@ -677,7 +677,7 @@
     background: rgba(0, 212, 255, 0.15);
     border: 1px solid rgba(0, 212, 255, 0.4);
     border-radius: 6px;
-    color: #00d4ff;
+    color: light-dark(var(--v2-badge-cyan-text), #00d4ff);
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
@@ -717,7 +717,7 @@
   }
 
   .page-btn:hover:not(:disabled) {
-    color: #00d4ff;
+    color: light-dark(var(--v2-meter-source-s-text), #00d4ff);
     border-color: rgba(0, 212, 255, 0.3);
   }
 

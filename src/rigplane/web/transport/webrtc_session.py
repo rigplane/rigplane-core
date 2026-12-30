@@ -707,7 +707,16 @@ class WebRtcSessionManager:
                             payload, require_key=kind != "api"
                         )
                     break
-        except (TimeoutError, EOFError):
+        except TimeoutError:
+            logger.info(
+                "WebRTC: %r channel sent no attach frame within %.0f s; closing",
+                kind,
+                _ATTACH_TIMEOUT_S,
+            )
+            with contextlib.suppress(Exception):
+                await conn.close(1000, "no attach frame")
+            return
+        except EOFError:  # the client closed the channel first: not a failure
             with contextlib.suppress(Exception):
                 await conn.close(1000, "no attach frame")
             return

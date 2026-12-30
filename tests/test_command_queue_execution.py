@@ -577,3 +577,19 @@ async def test_kernel_split_reply_then_owner_cancel_joins_cleanup_once(name, out
         release.set()
         reply.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("passes_after_wake", [0, 1, 2])
+async def test_wait_keeps_a_cancel_that_meets_a_wake(passes_after_wake: int) -> None:
+    """The poller's queue wait ends cancelled when it accepted the cancel (MOR-6664)."""
+    queue = queue_types.CommandQueue()
+    task = asyncio.create_task(queue.wait(timeout=5.0))
+    await asyncio.sleep(0)
+    queue._notify.set()  # noqa: SLF001
+    for _ in range(passes_after_wake):
+        await asyncio.sleep(0)
+
+    accepted = task.cancel()
+
+    await asyncio.wait({task})
+    assert task.cancelled() is accepted

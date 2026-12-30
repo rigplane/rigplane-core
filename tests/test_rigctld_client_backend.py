@@ -27,6 +27,7 @@ from rigplane.backends.rigctld_client.radio import (
     RigctldClientObservationPoller,
     _float_to_level_255,
     _level_255_to_float,
+    _parse_swr,
     _preamp_db_to_level,
     _preamp_level_to_db,
 )
@@ -1395,12 +1396,7 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
             assert radio.radio_ready
             assert radio.backend_id == "rigctld"
             assert radio.model == "External rigctld"
-            # MOR-6177: the dummy daemon's recorded masks list the meter
-            # levels, so ``meters`` joins the set. ``power_control`` is
-            # the power ON/OFF button an external daemon cannot do, so
-            # it is never declared -- the RF power *level* still works
-            # through ``PowerControlCapable`` (see
-            # ``test_rf_power_level_works_without_power_control_cap``).
+            # The daemon lists the meters. The power ON/OFF button is absent.
             assert radio.capabilities == {
                 "tx",
                 "vfo",
@@ -2880,9 +2876,8 @@ def test_dump_state_level_support_unparsable_is_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rigctld_meters_and_power_roundtrip() -> None:
-    """The reads decode Hamlib's own units; the write takes a 0-255 level."""
-    state = FakeRigctldState(strength_db=-6, power_meter=0.5, swr=1.5, rfpower=0.25)
+async def test_rigctld_meters_decode_hamlib_units() -> None:
+    state = FakeRigctldState(strength_db=-6, power_meter=0.5, swr=1.5)
     async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
@@ -2890,13 +2885,21 @@ async def test_rigctld_meters_and_power_roundtrip() -> None:
             assert await radio.get_s_meter() == -6
             assert await radio.get_power_meter() == 128
             assert await radio.get_swr() == pytest.approx(1.5)
-            assert await radio.get_rf_power() == 64
-            await radio.set_rf_power(255)
-            assert server.state.rfpower == 1.0
-            assert "L RFPOWER 1.000" in server.commands_seen
-            assert await radio.get_rf_power() == 255
         finally:
             await radio.disconnect()
+
+
+def test_parse_swr_rejects_readings_below_unity() -> None:
+    """MOR-6449: an SWR below 1.0 is a broken daemon, not a reading.
+
+    ``get_swr`` promises a calibrated ratio of 1.0 or more; the parser
+    must refuse 0..1 instead of passing it through as a true ratio.
+    """
+    assert _parse_swr("1.0") == pytest.approx(1.0)
+    assert _parse_swr("1.5") == pytest.approx(1.5)
+    for bad in ("0.0", "0.5", "0.999", "-1.0", "nan", "inf", "-inf", "bogus", ""):
+        with pytest.raises(CommandError, match="[Ii]nvalid SWR|[Mm]alformed SWR"):
+            _parse_swr(bad)
 
 
 @pytest.mark.asyncio
@@ -2926,12 +2929,7 @@ async def test_rigctld_meter_methods_refuse_levels_the_daemon_does_not_list() ->
 
 @pytest.mark.asyncio
 async def test_rigctld_capabilities_include_meters_but_never_power_control() -> None:
-    """``meters`` follows the daemon listing; ``power_control`` never appears.
-
-    That tag is the power ON/OFF button, which an external daemon cannot
-    do -- the RF power *level* is covered by
-    ``test_rf_power_level_works_without_power_control_cap``.
-    """
+    """Meters follow the daemon listing; power ON/OFF is never offered."""
     async with FakeRigctldServer() as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
@@ -2952,30 +2950,19 @@ async def test_rigctld_capabilities_include_meters_but_never_power_control() -> 
 
 
 @pytest.mark.asyncio
-async def test_rf_power_level_works_without_power_control_cap() -> None:
-    """The RF power level needs no ``power_control`` tag (MOR-6177).
-
-    The web ``set_rf_power`` path gates on ``tx`` with a known
-    ``power_level`` and on the ``PowerControlCapable`` protocol, which
-    this backend answers structurally -- while the ON/OFF button tag
-    stays undeclared and the power-STATE surface keeps refusing.
-    """
-    from rigplane.core.radio_protocol import PowerControlCapable
-
+async def test_rf_power_methods_refuse_even_when_the_daemon_lists_rfpower() -> None:
     async with FakeRigctldServer() as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
-            assert "power_control" not in radio.capabilities
-            assert isinstance(radio, PowerControlCapable)
-            assert await radio.get_rf_power() == 128
-            await radio.set_rf_power(255)
-            assert server.state.rfpower == 1.0
-            assert await radio.get_rf_power() == 255
-            with pytest.raises(CommandError):
-                await radio.get_powerstat()
-            with pytest.raises(CommandError):
-                await radio.set_powerstat(False)
+            assert not radio.supports_command("get_rf_power")
+            assert not radio.supports_command("set_rf_power")
+            before = list(server.commands_seen)
+            with pytest.raises(CommandError, match="RFPOWER"):
+                await radio.get_rf_power()
+            with pytest.raises(CommandError, match="RFPOWER"):
+                await radio.set_rf_power(255)
+            assert server.commands_seen == before
         finally:
             await radio.disconnect()
 

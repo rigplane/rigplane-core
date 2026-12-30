@@ -9,6 +9,7 @@ refuses or blocks anything, and an accepted command alone confirms nothing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -16,29 +17,42 @@ from types import SimpleNamespace
 
 import pytest
 
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.diagnostics.contributors.radio import (
     RadioContributor,
     parse_managed_transmit_report,
 )
 from rigplane.runtime.managed_tx_authority import (
+    NOT_TRANSMITTING_CHECK_DELAY_S,
+    RADIO_TX_REFUSAL,
     RELEASE_CHECK_DELAY_S,
     ManagedTxAuthority,
     RadioTxReading,
     ReleaseVerdict,
+    ShutdownResult,
 )
+from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.managed_tx_state import (
+    TX_STATE_UNKNOWN_LAST_ERROR,
     ActuationOperation,
     ActuationResult,
     ManagedTxIntentKind,
     ManagedTxOutcome,
 )
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 from test_managed_tx_authority import _Answering, _owed_release, _retry_ticks
 from test_managed_tx_not_transmitting import (
     FakeClock,
     FakeLane,
     FakeProbe,
     LegacyProbe,
+    StubActuator,
     _authority,
+    _ptt_store,
 )
 
 KEYED_AT = 100.0
@@ -138,6 +152,106 @@ async def test_the_radios_own_reading_decides(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("readback", "verdict"),
+    [
+        pytest.param(None, ReleaseVerdict.UNVERIFIED, id="echo-only"),
+        pytest.param(True, ReleaseVerdict.STILL_TRANSMITTING, id="tx-before-echo"),
+        pytest.param(False, ReleaseVerdict.CONFIRMED, id="rx-after-echo"),
+    ],
+)
+async def test_release_verdict_uses_readback_even_when_ptt_was_echoed(
+    tmp_path: Path, readback: bool | None, verdict: ReleaseVerdict
+) -> None:
+    store, store_clock = _ptt_store("poll_response", value=False, at=KEYED_AT)
+    ptt = FieldPath.global_("tx_state", "ptt")
+    composition = ManagedTxComposition(StubActuator(), config_path=tmp_path / "tx.json")
+    await composition.bind_state_store(store)
+    managed, clock, lane = await _released(composition)
+    try:
+        if readback is True:
+            store.apply(
+                Observation(
+                    ptt,
+                    True,
+                    SourceMetadata(source="poll_response", provider="test"),
+                    RELEASED_AT + 0.1,
+                    max_age=2.0,
+                )
+            )
+        store.apply(
+            Observation(
+                ptt,
+                False,
+                SourceMetadata(source="write_echo", provider="test"),
+                RELEASED_AT + 0.2,
+                max_age=2.0,
+            )
+        )
+        if readback is False:
+            store.apply(
+                Observation(
+                    ptt,
+                    False,
+                    SourceMetadata(source="poll_response", provider="test"),
+                    RELEASED_AT + 0.3,
+                    max_age=2.0,
+                )
+            )
+        sent = len(lane.effects)
+        store_clock.advance(CHECK_AT - KEYED_AT)
+        clock.now = CHECK_AT
+        await managed._process_due()
+        projection = await managed.snapshot()
+        assert projection.last_release is not None
+        assert projection.last_release.verdict is verdict
+        assert not projection.state.release_required
+        assert len(lane.effects) == sent
+        assert composition.authority.radio_tx_refusal_nowait() is None
+        if readback is True:
+            store_clock.advance(1.15)
+            assert resolve_rf_state(store.snapshot()) is RfState.RX
+            assert not composition.radio_tx_since(RELEASED_AT)
+            assert not composition.radio_rx_since(RELEASED_AT)
+    finally:
+        await managed.close()
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
+async def test_key_echo_sets_control_state_without_confirming_transmission(
+    tmp_path: Path,
+) -> None:
+    store, store_clock = _ptt_store("poll_response", value=False, at=KEYED_AT)
+    composition = ManagedTxComposition(StubActuator(), config_path=tmp_path / "tx.json")
+    await composition.bind_state_store(store)
+    managed, clock, lane = _authority(composition)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        store.apply(
+            Observation(
+                FieldPath.global_("tx_state", "ptt"),
+                True,
+                SourceMetadata(source="write_echo", provider="test"),
+                KEYED_AT + 0.1,
+                max_age=2.0,
+            )
+        )
+        store_clock.advance(NOT_TRANSMITTING_CHECK_DELAY_S)
+        clock.now = KEYED_AT + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        projection = await managed.snapshot()
+        assert projection.state.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert projection.state.intent.kind is ManagedTxIntentKind.PTT
+        assert len(lane.effects) == 1
+        assert composition.authority.radio_tx_refusal_nowait() == RADIO_TX_REFUSAL
+    finally:
+        await managed.ptt_up("owner")
+        await managed.close()
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("probe", [_NoReadbackProbe(), LegacyProbe(), None])
 async def test_a_radio_without_readback_is_never_called_confirmed(
     probe: object,
@@ -174,6 +288,62 @@ async def test_a_new_key_is_admitted_and_closes_the_open_check() -> None:
         assert after.last_release.verdict is ReleaseVerdict.UNVERIFIED
         assert after.state.intent.kind is ManagedTxIntentKind.PTT
         await managed.ptt_up("owner")
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_clean_shutdown_records_a_pending_check_as_unverified(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    probe = FakeProbe()
+    managed, clock, lane = await _released(probe)
+    attempt = lane.effects[-1].token.attempt_id
+    clock.now = RELEASED_AT + 0.2
+    probe.observe(clock.now, tx=False)
+
+    async def retire(_generation: int) -> None:
+        pass
+
+    with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_authority"):
+        result = await managed.shutdown(
+            retire_provider=retire, termination=asyncio.Event()
+        )
+    assert result is ShutdownResult.DRAINED
+    record = (await managed.snapshot()).last_release
+    assert record is not None
+    assert (record.attempt_id, record.verdict) == (attempt, ReleaseVerdict.UNVERIFIED)
+    message = f"managed TX release attempt {attempt}: unverified"
+    assert sum(line.startswith(message) for line in caplog.messages) == 1
+    assert len(lane.effects) == 2
+
+
+@pytest.mark.asyncio
+async def test_second_force_off_records_the_displaced_check(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    probe = FakeProbe()
+    managed, clock, lane = _authority(probe)
+    try:
+        clock.now = RELEASED_AT
+        assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+        first = lane.effects[-1].token.attempt_id
+        probe.observe(RELEASED_AT + 0.1, tx=True)
+        clock.now = RELEASED_AT + 0.2
+        with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_authority"):
+            assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+        second = lane.effects[-1].token.attempt_id
+        assert second != first
+        message = f"managed TX release attempt {first}: unverified"
+        assert sum(line.startswith(message) for line in caplog.messages) == 1
+
+        probe.observe(RELEASED_AT + 0.3, tx=False)
+        clock.now += RELEASE_CHECK_DELAY_S
+        await managed._process_due()
+        record = (await managed.snapshot()).last_release
+        assert record is not None
+        assert (record.attempt_id, record.verdict) == (second, ReleaseVerdict.CONFIRMED)
+        assert len(lane.effects) == 2
     finally:
         await managed.close()
 

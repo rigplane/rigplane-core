@@ -245,6 +245,21 @@ describe('toggle (MOR-618)', () => {
     expect(deriveAutoLanModInputProps().available).toBe(false);
   });
 
+  it('is not available when no network source is published', () => {
+    setState({ main: receiver(1), data1ModInput: 0 });
+    expect(deriveAutoLanModInputProps().available).toBe(true);
+
+    setCapabilities({
+      capabilities: ['data_mode'],
+      audioTx: true,
+      audioTxRoute: 'lan',
+      audioTxRequiredModInputSource: null,
+      stateContractVersion: 1,
+      providerGeneration: 0,
+    } as never);
+    expect(deriveAutoLanModInputProps().available).toBe(false);
+  });
+
   // MOR-2425/T201: `unavailable` and `undeclared` are absences too. The
   // gate read `!== 'missing'` before this change, so both showed the
   // toggle for a group the backend had never read.
@@ -484,6 +499,38 @@ describe('confirmed restore after local TX audio stop (MOR-618, MOR-990, MOR-140
     });
     expect(sendCommand).not.toHaveBeenCalled();
   });
+
+  it.each(['resolves', 'rejects'] as const)(
+    'lets a new start replace a cancelled start and keeps its mic when the old start %s',
+    async (settlement) => {
+      const firstMic = deferred<string | null>();
+      const secondMic = deferred<string | null>();
+      vi.mocked(runtime.startTx).mockReturnValueOnce(firstMic.promise).mockReturnValueOnce(secondMic.promise);
+      const control = getTxAudioControl();
+      const first = control.startManagedTx();
+      control.stopLocalAudio();
+      const second = control.startManagedTx();
+      try {
+        expect(runtime.startTx).toHaveBeenCalledTimes(2);
+        if (settlement === 'resolves') {
+          firstMic.resolve(null);
+          await expect(first).resolves.toBeNull();
+        } else {
+          const error = new Error('capture rejected');
+          firstMic.reject(error);
+          await expect(first).rejects.toBe(error);
+        }
+        expect(runtime.stopTx).toHaveBeenCalledTimes(1);
+        secondMic.resolve(null);
+        await expect(second).resolves.toBeNull();
+      } finally {
+        firstMic.resolve(null);
+        secondMic.resolve(null);
+        await Promise.allSettled([first, second]);
+        control.stopLocalAudio();
+      }
+    },
+  );
 
   it('retains cancellation and cleanup when a late start returns an error', async () => {
     const pendingStart = deferred<string | null>();

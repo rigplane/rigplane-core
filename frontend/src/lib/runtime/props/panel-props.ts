@@ -79,6 +79,19 @@ function activeFieldShown(state: ServerState | null, field: string): boolean {
   return isFieldRead(state, `${activeReceiverKey(state)}.${field}`);
 }
 
+/**
+ * MOR-6872: whether the active receiver's radio AF level carries an observed
+ * reading. The one freshness check the shipped panel and the instrument host
+ * share: `toRxAudioProps.afLevelObserved` (which `RxAudioPanel.svelte` gates
+ * its silence hint on) and `deriveRxAudio`'s `afLevel.reading.status` (which
+ * `RxAudioInstrumentHost.svelte` gates its silence hint on) — a stored 0
+ * with no observation must read as unread in both, never as radio silence.
+ */
+export function isActiveRadioAfObserved(state: ServerState | null): boolean {
+  if (!state) return false;
+  return topFieldAvailable(state, `${activeReceiverKey(state)}.afLevel`);
+}
+
 function fieldObserved(state: ServerState | null, field: string): boolean {
   const status = state?.fieldStatus?.[field];
   return status?.observed === true
@@ -1328,7 +1341,7 @@ export interface CwProps {
    * lists (MOR-6253), or null when it publishes none; `CwPanel.svelte` then
    * keeps the 0..255 percent slider.
    */
-  breakInDelaySteps: number[] | null;
+  breakInDelaySteps: readonly number[] | null;
 }
 
 export function toCwProps(
@@ -1417,6 +1430,15 @@ export function toMeterProps(
 export interface RxAudioProps {
   monitorMode: 'local' | 'live' | 'mute';
   afLevel: number;
+  /**
+   * MOR-6872: whether the active receiver's radio AF level carries an
+   * observed reading (the shared `isActiveRadioAfObserved` check). The
+   * level above keeps its public panel-prop contract — the stored value,
+   * `NaN` only with no state at all — and the panel reads this flag only
+   * for its "AF is zero" hint, so an unobserved stored 0 never poses as
+   * radio silence.
+   */
+  afLevelObserved: boolean;
   /** Radio AF-level control capability; independent from browser live audio. */
   hasAfLevel: boolean;
   hasLiveAudio: boolean;
@@ -1457,6 +1479,9 @@ export function toRxAudioProps(
   // MOR-1409 A12: no fabricated 0.5 normalized AF-level stand-in for an
   // unobserved receiver in local mode. `RxAudioPanel.svelte` (this field's
   // only production consumer) is gated on `hasAfLevel || hasLiveAudio`.
+  // MOR-6872: the silence hint's freshness input is the `afLevelObserved`
+  // flag below, not the level — the level keeps its stored value so the
+  // panel-prop contract (`host-listening.isolated.test.ts`) holds.
   const afLevel =
     monitorMode === 'live'
       ? audioState.volume / 100
@@ -1466,6 +1491,7 @@ export function toRxAudioProps(
   return {
     monitorMode,
     afLevel,
+    afLevelObserved: isActiveRadioAfObserved(state),
     hasAfLevel,
     hasLiveAudio,
     isAudioConnected: audioConnected,

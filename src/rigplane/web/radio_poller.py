@@ -1326,7 +1326,8 @@ class RadioPoller:
         caller decides whether to retry or move on.
         """
         try:
-            await asyncio.wait_for(getter(), timeout=self._SCOPE_GETTER_TIMEOUT)
+            async with asyncio.timeout(self._SCOPE_GETTER_TIMEOUT):
+                await getter()
             return True
         except asyncio.TimeoutError:
             logger.debug(
@@ -1357,7 +1358,8 @@ class RadioPoller:
         own call site.
         """
         try:
-            await asyncio.wait_for(getter(), timeout=self._SCOPE_GETTER_TIMEOUT)
+            async with asyncio.timeout(self._SCOPE_GETTER_TIMEOUT):
+                await getter()
         except asyncio.TimeoutError:
             logger.debug(
                 "radio-poller: %s reconfirm timed out after %.0f ms (response dropped)",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as web_server
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebConfig, WebServer
@@ -352,6 +353,12 @@ def test_second_signal_waits_for_protected_wire_release(
 
     monkeypatch.setattr(run.radio, "finish", gated_finish)
     victim = loop.create_task(asyncio.Event().wait())
+    # The release has a bound on the loop's clock (8 s). This test is about the
+    # order of the signals, not that bound, so from here loop time stands still:
+    # a stalled host cannot expire it between two steps (MOR-5212). The first
+    # signal is delivered on this clock, so every deadline it starts is on it.
+    clock = VirtualClock(start=loop.time())
+    clock.install(loop)
     try:
         loop.call_soon(run.signal)
         if back_to_back:
@@ -378,7 +385,9 @@ def test_second_signal_waits_for_protected_wire_release(
         # Wait outside tasks: the promised cancellation must also reach the
         # unrelated teardown, while the protected release finishes DRAINED.
         victim.add_done_callback(lambda _task: loop.stop())
-        watchdog = loop.call_later(5, loop.stop)
+        # A real-time watchdog: a loop timer would not fire on the still clock.
+        watchdog = threading.Timer(30, loop.call_soon_threadsafe, (loop.stop,))
+        watchdog.start()
         loop.run_forever()
         watchdog.cancel()
         assert victim.cancelled()
@@ -394,6 +403,7 @@ def test_second_signal_waits_for_protected_wire_release(
             or "the rig may still be keyed" in r.message
         ]
     finally:
+        clock.uninstall(loop)
         release_gate.set()
         run.resume.set()
         # Drain the cancel-all wave before starting the harness cleanup task.
