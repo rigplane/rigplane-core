@@ -104,7 +104,7 @@
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onMount } from 'svelte';
   import { Radio, Cable, Activity, Volume2, ArrowDownUp, Power, Unplug, Palette, Monitor, Tv, SlidersHorizontal, Bug } from 'lucide-svelte';
-  import { bindHostRadioControls, getHostUi, getLayoutOptions, readHostDeclaration } from '$lib/local-extensions/host-ui';
+  import { bindHostRadioControls, getHostUi, getLayoutOptions, readHostDeclaration, resolveLayoutDisplay } from '$lib/local-extensions/host-ui';
   import ThemePicker from '../controls/ThemePicker.svelte';
   import ManagedTotStatusControl from '../controls/ManagedTotStatusControl.svelte';
   import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
@@ -153,16 +153,17 @@
     declared = new Set<SemanticSurfaceName>(),
   }: Props = $props();
 
-  // Canonicalize legacy 'lcd' to 'lcd-cockpit' for UI binding — the persisted
-  // value may still be 'lcd' (from pre-#889 installs), but the dropdown only
-  // exposes 'lcd-cockpit' / 'lcd-scope'. Without normalization the <select>
-  // would show no highlighted option for legacy users (codex P2 on PR #913).
-  let layoutMode = $derived.by<LayoutMode>(() => {
-    const raw = getLayoutMode();
-    return raw === 'lcd' ? 'lcd-cockpit' : raw;
-  });
-  // Shared catalogue keeps release filtering identical to the extension API.
-  const skinOptions = getLayoutOptions();
+  // Canonicalize for UI binding: legacy 'lcd' shows as 'lcd-cockpit' (the
+  // persisted value may still be 'lcd' from pre-#889 installs), and a saved
+  // 'auto' shows as 'standard' (MOR-6667: the list has one Standard entry;
+  // codex P2 on PR #913 for the original lcd case), and a saved
+  // two-receiver layout on a one-receiver radio shows its manifest fallback
+  // instead of a blank select. `resolveLayoutDisplay` is the shared mapping
+  // the settings panel uses too.
+  const layoutMode = $derived(resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps));
+  // Shared catalogue keeps release filtering identical to the extension API;
+  // reactive so two-receiver entries leave once capabilities arrive.
+  const skinOptions = $derived(getLayoutOptions(undefined, runtime.caps));
   const hostDeclaration = readHostDeclaration();
 
   function handleSkinChange(ev: Event) {
@@ -576,7 +577,7 @@
         onchange={handleSkinChange}
       >
         {#each skinOptions as opt (opt.value)}
-          <option value={opt.value}>{opt.label}</option>
+          <option value={opt.value} title={opt.hint}>{opt.label}</option>
         {/each}
       </select>
     </label>

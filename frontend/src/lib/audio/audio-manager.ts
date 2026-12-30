@@ -10,7 +10,7 @@
 
 import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-player';
 import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec, type TxInputFacts } from './tx-mic';
-import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
+import { CODEC_OPUS, CODEC_PCM16, parseRxHeader, SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import {
   bindRxNoiseSuppression, DEFAULT_RX_NOISE_SUPPRESSION_SETTINGS, noiseSuppressionPercent,
   RX_NOISE_SUPPRESSION_STORAGE_KEY, RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY,
@@ -18,7 +18,8 @@ import {
   type RxNoiseSuppressionAck, type RxNoiseSuppressionSettings, type RxNoiseSuppressionState,
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
-import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { setRxAudioStreaming } from '../stores/rx-silence.svelte';
+import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setRxAttemptFailed, setTxError } from '../stores/audio.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
@@ -212,6 +213,11 @@ type OperatorNotifier = (
   params?: Record<string, string>,
 ) => void;
 
+interface RxStartNotifications {
+  retryPending(): boolean;
+  clearFailures(codes: readonly string[]): void;
+}
+
 export interface AudioControllerBinding {
   remote(): boolean;
   ready(): boolean;
@@ -317,6 +323,8 @@ class AudioManager {
   // Injected by frontend-runtime.ts, which owns the transport import;
   // lib/audio must not import it directly (radio-authority/structural-boundary).
   private _operatorNotifier: OperatorNotifier | null = null;
+  private _rxStartNotifications: RxStartNotifications | undefined;
+  private readonly rxStartFailureCodes = new Set<string>();
   private _lastRxResumeError: string | null = null;
   // MOR-4740: silent-while-fed episode detection over consecutive
   // audio_stats intervals (see AudioStatsUplink.rxSilentWhileFed). null =
@@ -335,6 +343,8 @@ class AudioManager {
   // for an unclassified refusal waits for one read; an attempt that is no
   // longer the current one says nothing — the new one reports itself.
   private rxStartGeneration = 0;
+  private nextRxStartAutomatic = false;
+  private rxStartAutomatic = false;
   private rxSocketEpoch = 0;
   private rxNoiseRequested = false;
   private rxNoiseSettings = DEFAULT_RX_NOISE_SUPPRESSION_SETTINGS;
@@ -390,8 +400,9 @@ class AudioManager {
   }
 
   /** Inject (or clear, with null) the sink for audio-failure banners. */
-  setOperatorNotifier(notify: OperatorNotifier | null): void {
+  setOperatorNotifier(notify: OperatorNotifier | null, rxStart?: RxStartNotifications): void {
     this._operatorNotifier = notify;
+    this._rxStartNotifications = rxStart;
   }
 
   setControllerBinding(binding: AudioControllerBinding): void {
@@ -502,6 +513,10 @@ class AudioManager {
   private sendRxStart(ws: MessageTransport): void {
     if (!this.canConfigureRx()) return;
     this.rxNoiseAck = null;
+    // The first send belongs to startRx, including when it waits for socket open.
+    // Later sends for the same demand come from socket reconnects.
+    this.rxStartAutomatic = this.nextRxStartAutomatic;
+    this.nextRxStartAutomatic = true;
     ws.send(JSON.stringify({
       type: 'audio_start',
       direction: 'rx',
@@ -513,16 +528,20 @@ class AudioManager {
     }));
   }
 
-  startRx(): void {
+  startRx(options?: { automatic?: boolean }): void {
     this.ensureCapabilitiesSubscription();
     if (this.controller?.remote() && !this.controller.ready()) return;
     if (this._rxEnabled) return;
     this._rxEnabled = true;
+    this.nextRxStartAutomatic = options?.automatic === true;
     this.rxStartGeneration += 1;
     setRxEnabled(true);
+    // MOR-1822: a new LIVE request — nothing of it was live yet.
+    setRxAudioStreaming(false);
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
     setRxError(false);
+    setRxAttemptFailed(false);
     const audioCfg = getCapabilities()?.audioConfig;
     if (audioCfg?.jitterFloorMs !== undefined && audioCfg?.jitterCeilingMs !== undefined) {
       this.rxPlayer.setJitterBounds(audioCfg.jitterFloorMs, audioCfg.jitterCeilingMs);
@@ -548,6 +567,7 @@ class AudioManager {
     if (!options?.automatic) {
       this.controller?.attached?.(this);
       setRxError(false);
+      setRxAttemptFailed(false);
       this.rxStartGeneration += 1;
     }
     if (!this._rxEnabled) return;
@@ -812,6 +832,9 @@ class AudioManager {
   // ── WS lifecycle ──
 
   private async _reauthAndRetry(epoch: number): Promise<void> {
+    // MOR-1822: the probe settles after LIVE was turned off and on again —
+    // its verdict belongs to the superseded attempt, never the new one.
+    const attempt = this.rxStartGeneration;
     const outcome = await this.controller?.recover?.(this, epoch, (error) => {
       this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
     });
@@ -819,7 +842,7 @@ class AudioManager {
     // unsent: another probe is scheduled first, and only its verdict re-opens
     // the audio upgrade. A stop is terminal — the operator is told once.
     if (outcome === 'inconclusive') { this._scheduleRecoveryProbe(epoch); return; }
-    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped); return; }
+    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped, attempt === this.rxStartGeneration); return; }
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -841,7 +864,10 @@ class AudioManager {
   }
 
   /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
-  private _recoveryStopped(stop: RecoveryStop): void {
+  private _recoveryStopped(stop: RecoveryStop, currentAttempt: boolean): void {
+    // MOR-1822: nothing will retry this attempt by itself — a LIVE request
+    // still waiting for its first frame reads lost from here on.
+    if (currentAttempt) setRxAttemptFailed(true);
     if (stop === 'unauthorized') this._notifyKeyedRefusal(RECOVERY_STOP_REASON.unauthorized);
     else this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
   }
@@ -913,6 +939,7 @@ class AudioManager {
       // The link is back under live demand: a fault latched while it was
       // down no longer holds. A fresh refusal re-latches per direction.
       if (this._rxEnabled) setRxError(false);
+      if (this._rxEnabled) setRxAttemptFailed(false);
       if (this._txEnabled) setTxError(false);
       console.log('[audio-ws] connected');
       if (this._rxEnabled) {
@@ -938,9 +965,15 @@ class AudioManager {
     });
 
     ws.onBinary((data) => {
-      if (protocols.length > 0 && (this.ws !== ws || this.controller?.current(epoch) !== true)) return;
+      if (this.ws !== ws || (protocols.length > 0 && this.controller?.current(epoch) !== true)) return;
+      if (this._rxEnabled && this.rxStartFailureCodes.size > 0) this._clearRxStartFailures(data);
       if (this.rxHeldForTx) return;
-      this.rxPlayer.feed(data);
+      // MOR-1822: the first frame of this LIVE request — from here on the
+      // stream was live, so a later drop is a loss, not a connection still
+      // in progress. Only a frame the player accepts as RX audio ends the
+      // wait: a binary packet the parser rejects is not a stream. A held or
+      // superseded frame above never reached the player and does not count.
+      if (this.rxPlayer.feed(data) && this._rxEnabled) setRxAudioStreaming(true);
     });
 
     ws.onText((text) => {
@@ -1002,7 +1035,13 @@ class AudioManager {
       this._setTxCodecFallback(false);
       this.notify();
       if (reauthOwnsReconnect) return;  // the re-auth retry owns the reconnect
-      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) return;
+      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) {
+        // MOR-1822: this close schedules no retry while RX is demanded — the
+        // attempt is over, so a request still waiting for its first frame
+        // reads lost from here on, never connecting.
+        if (this._rxEnabled) setRxAttemptFailed(true);
+        return;
+      }
       // Reconnect with backoff
       const delay = this.backoff;
       this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -1064,40 +1103,42 @@ class AudioManager {
         // MOR-3753: stopRx cleared the demand, so latch the refusal itself —
         // demand alone would hide it as idle. Cleared by an explicit stop
         // or a new attempt; a failed retry re-latches.
+        const automatic = this.rxStartAutomatic;
         this.stopRx();
         setRxError(true);
+        // MOR-1822: the refusal ended the attempt — demand is gone and no
+        // retry follows, so a request that never got its first frame reads
+        // lost, never connecting.
+        setRxAttemptFailed(true);
+        if (automatic && this._rxStartNotifications?.retryPending()) return;
         // MOR-3823: the frame's `reason` is the publishable category. A USB
         // pairing refusal is actionable only on the station computer, but no
         // client-side signal proves the reader sits there (see above), so
         // every client gets the same neutral toast: no flags, no paths.
         if (typeof msg.reason === 'string' && SERVER_RX_DEVICE_REASONS.has(msg.reason)) {
-          this._operatorNotifier?.('error', STATION_DEVICE_NEEDED.text, STATION_DEVICE_NEEDED.code);
+          this._notifyRxStartFailure(STATION_DEVICE_NEEDED.text, STATION_DEVICE_NEEDED.code);
         } else if (msg.reason === SERVER_RX_DEVICE_IN_USE) {
           const holder = (msg as { holder?: unknown }).holder;
           const detailReason = (msg as { detailReason?: unknown }).detailReason;
           if (detailReason === 'card_held_not_listed') {
             // MOR-6256: the card is held, not absent — the advice says where
             // to look; no device, program or person name.
-            this._operatorNotifier?.('error', RX_AUDIO_CARD_HELD.text, RX_AUDIO_CARD_HELD.code);
+            this._notifyRxStartFailure(RX_AUDIO_CARD_HELD.text, RX_AUDIO_CARD_HELD.code);
           } else if (typeof holder === 'string' && HOLDER_PROGRAM_NAME.test(holder)) {
-            this._operatorNotifier?.(
-              'error',
+            this._notifyRxStartFailure(
               `The radio's audio input is in use by ${holder}. Close it, then turn the audio on again.`,
               'rxAudioDeviceInUseBy',
               { program: holder },
             );
           } else {
-            this._operatorNotifier?.(
-              'error',
+            this._notifyRxStartFailure(
               'The radio\'s audio input is in use by another program. Close it, then turn the audio on again.',
               'rxAudioDeviceInUse',
             );
           }
         } else if (msg.reason === 'audio_library_missing') {
           const reason = 'Audio library missing on the station computer. On Debian or Raspberry Pi OS, run sudo apt install libportaudio2, then restart RigPlane.';
-          this._operatorNotifier?.(
-            'error', reason, 'rxAudioStartFailed', { reason },
-          );
+          this._notifyRxStartFailure(reason, 'rxAudioStartFailed', { reason });
         } else {
           // MOR-5389: every category says what happened and what to try.
           // `other`, a category this client does not know, or a frame without
@@ -1105,7 +1146,7 @@ class AudioManager {
           const category = typeof msg.reason === 'string' ? msg.reason : undefined;
           const advice = category === undefined ? undefined : SERVER_RX_FAILURE_ADVICE.get(category);
           if (advice !== undefined) {
-            this._operatorNotifier?.('error', advice.text, advice.code);
+            this._notifyRxStartFailure(advice.text, advice.code);
           } else {
             void this._notifyUnclassifiedRxStartFailure(category);
           }
@@ -1167,6 +1208,24 @@ class AudioManager {
     admission?.resolve(null);
   }
 
+  private _notifyRxStartFailure(message: string, code: string, ...params: [Record<string, string>?]): void {
+    if (this._operatorNotifier === null) return;
+    this.rxStartFailureCodes.add(code);
+    this._operatorNotifier('error', message, code, ...params);
+  }
+
+  private _clearRxStartFailures(data: ArrayBuffer): void {
+    // A refusal can also be followed by audio_format. Wait for actual RX data.
+    const frame = parseRxHeader(data);
+    if (!frame || (frame.codec !== CODEC_PCM16 && frame.codec !== CODEC_OPUS)
+      || (frame.channels !== 1 && frame.channels !== 2)
+      || frame.sampleRate <= 0 || frame.payload.byteLength === 0
+      || (frame.codec === CODEC_PCM16 && frame.payload.byteLength % (2 * frame.channels) !== 0)) return;
+    const codes = [...this.rxStartFailureCodes];
+    this.rxStartFailureCodes.clear();
+    this._rxStartNotifications?.clearFailures(codes);
+  }
+
   /** MOR-5389: the advice for an RX start failure that has none of its own:
    *  `other`, an unknown category, or a frame without one. The internal
    *  reason behind it names a device choice to make again or a device to
@@ -1179,8 +1238,7 @@ class AudioManager {
     // The operator retried or stopped RX while the record was read.
     if (generation !== this.rxStartGeneration) return;
     const advice = reason === null ? undefined : SERVER_RX_OTHER_ADVICE.get(reason);
-    this._operatorNotifier?.(
-      'error',
+    this._notifyRxStartFailure(
       advice?.text ?? SUPPORT_REPORT.text,
       advice?.code ?? SUPPORT_REPORT.code,
       // The reason follows the advice, so the operator can quote it.

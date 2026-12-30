@@ -152,9 +152,10 @@ class _FakeSerialCivLink:
 
     async def receive(self, timeout: float | None = None) -> bytes | None:
         try:
-            return await asyncio.wait_for(
-                self._responses.get(), timeout=0.02 if timeout is None else timeout
-            )
+            # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+            # cancellation, and the pump then never stops (MOR-3575).
+            async with asyncio.timeout(0.02 if timeout is None else timeout):
+                return await self._responses.get()
         except asyncio.TimeoutError:
             return None
 

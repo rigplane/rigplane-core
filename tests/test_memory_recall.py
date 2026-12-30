@@ -33,7 +33,8 @@ from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK, parse_civ_frame
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.command_dispatch import CommandUnsupportedError
-from rigplane.core.exceptions import CommandError, CommandRejectedError
+from rigplane.core.exceptions import CommandError, CommandRejectedError, ConnectionError
+from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
 from rigplane.core.radio_protocol import TuningSource
 from rigplane.core.state_store import FreshnessClock, StateSnapshot, StateStore
 from rigplane.core.state_pipeline_contracts import (
@@ -138,6 +139,36 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
     assert len(transport.sent_packets) == 3
     for packet, frame in zip(transport.sent_packets, expected, strict=True):
         assert packet.endswith(bytes.fromhex(frame))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["recall", "write"])
+@pytest.mark.parametrize("after_ack", [1, 2], ids=["group-select", "channel-select"])
+async def test_memory_operation_stops_sending_after_provider_changes(
+    monkeypatch: pytest.MonkeyPatch, operation: str, after_ack: int
+) -> None:
+    radio = _radio("IC-705", MockTransport())
+    sent: list[bytes] = []
+
+    async def acknowledge(frame: bytes, **_: object) -> CivFrame:
+        sent.append(frame)
+        if len(sent) == after_ack:
+            radio.state_store.begin_provider_generation()
+        return CivFrame(CONTROLLER_ADDR, 0xA4, _CMD_ACK, None, b"", 0x00)
+
+    monkeypatch.setattr(radio, "_send_civ_expect", acknowledge)
+    try:
+        with pytest.raises(
+            ConnectionError, match=f"Connection changed during memory {operation}"
+        ):
+            if operation == "recall":
+                await radio.set_memory_mode(4, group=12)
+            else:
+                await radio.memory_write(4, group=12)
+    finally:
+        radio._connected = False
+
+    assert [frame[4:-1].hex() for frame in sent] == ["08a00012", "080004"][:after_ack]
 
 
 @pytest.mark.asyncio
@@ -920,6 +951,61 @@ async def test_explicit_web_recall_surfaces_memory_mode_nak(
         bytes.fromhex("fefe94e0080004fd"),
         bytes.fromhex("fefe94e008fd"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("model", "addr", "group", "frame_count"),
+    [("IC-705", 0xA4, 12, 3), ("IC-7300", 0x94, 0, 2), ("IC-7610", 0x98, 0, 2)],
+)
+async def test_recall_with_no_final_ack_withdraws_the_previous_channel(
+    model: str,
+    addr: int,
+    group: int,
+    frame_count: int,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _recall_web_stack(model, virtual_clock, monkeypatch, count=2) as (
+        web,
+        transport,
+        _entries,
+        consumer,
+    ):
+        radio = web._radio
+        assert isinstance(radio, IcomRadio)
+        radio._civ_get_timeout = 0.5
+        _ack_each(transport, 2 * frame_count - 1, addr)
+        params = {"group": group, "channel": 4, "recall": True}
+        _, first = await _finish(
+            asyncio.create_task(_request(web, "ws", "set_memory_mode", params)),
+            virtual_clock,
+            "the first recall",
+        )
+        assert first["ok"] is True
+        assert _commanded_tuning_pair(radio) == ("memory", 4)
+
+        _, second = await _finish(
+            asyncio.create_task(
+                _request(web, "ws", "set_memory_mode", {**params, "channel": 5})
+            ),
+            virtual_clock,
+            "the second recall without its final ACK",
+        )
+        with pytest.raises(RigplaneTimeoutError, match="was not confirmed"):
+            await consumer
+
+        assert transport.send_seq == 2 * frame_count
+        assert transport.sent_packets[-1][CIV_HEADER_SIZE:] == bytes(
+            [0xFE, 0xFE, addr, CONTROLLER_ADDR, 0x08, 0xFD]
+        )
+        assert second["ok"] is False
+        assert second["error"] == "command_timeout"
+        assert _commanded_tuning_pair(radio) == (None, None)
+        snapshot = radio._state_store.snapshot()
+        assert _field_value(snapshot, _LAST_RECALLED_GROUP_PATH) is None
+        assert radio._last_memory_recall is None
 
 
 @pytest.mark.asyncio

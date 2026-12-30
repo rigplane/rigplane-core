@@ -24,7 +24,7 @@ vi.mock('../../../lib/audio/rx-player', () => ({
 vi.mock('../../../lib/stores/connection.svelte', () => ({ setAudioConnected: vi.fn() }));
 vi.mock('../../../lib/stores/audio.svelte', () => ({
   setRxEnabled: vi.fn(), setTxEnabled: vi.fn(), setTxCodecFallback: vi.fn(),
-  setRxError: vi.fn(), setTxError: vi.fn(),
+  setRxError: vi.fn(), setRxAttemptFailed: vi.fn(), setTxError: vi.fn(),
 }));
 vi.mock('$lib/stores/capabilities.svelte', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/stores/capabilities.svelte')>(),

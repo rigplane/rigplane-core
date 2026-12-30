@@ -210,9 +210,10 @@ class ScriptedCivLink:
         if not self.connected:
             return None
         try:
-            return await asyncio.wait_for(
-                self._replies.get(), timeout=0.05 if timeout is None else timeout
-            )
+            # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+            # cancellation, and the pump then never stops (MOR-3575).
+            async with asyncio.timeout(0.05 if timeout is None else timeout):
+                return await self._replies.get()
         except asyncio.TimeoutError:
             return None
 

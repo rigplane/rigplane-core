@@ -20,13 +20,17 @@ import { setLocale } from '$lib/i18n';
 import { _resetLocale } from '$lib/i18n/store.svelte';
 
 type Handler = (msg: Record<string, unknown>) => void;
+type ClearHandler = (codes: readonly string[]) => void;
 let registered: Handler[] = [];
+let clearHandlers: ClearHandler[] = [];
 
 vi.mock('../../../lib/transport/ws-client', () => ({
-  onMessage: (h: Handler) => {
+  onMessage: (h: Handler, clear?: ClearHandler) => {
     registered.push(h);
+    if (clear) clearHandlers.push(clear);
     return () => {
       registered = registered.filter((x) => x !== h);
+      clearHandlers = clearHandlers.filter((x) => x !== clear);
     };
   },
 }));
@@ -81,6 +85,7 @@ if (typeof (Element.prototype as any).animate !== 'function') {
 
 beforeEach(() => {
   registered = [];
+  clearHandlers = [];
   host = document.createElement('div');
   document.body.appendChild(host);
   localStorage.clear();
@@ -452,6 +457,25 @@ describe('Toast — identical-notice replacement (MOR-6352)', () => {
     flushSync();
 
     expect(countToasts()).toBe(2);
+  });
+
+  it('clears the requested RX failures and leaves TX and unrelated toasts visible', () => {
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    const rxCodes = ['rxAudioRadioNotConnected', 'rxAudioStationDeviceNeeded'];
+    for (const code of rxCodes) dispatchNotification({ level: 'error', code });
+    dispatchNotification({ level: 'error', code: 'txAudioStationDeviceMissing' });
+    dispatchNotification({ level: 'warning', message: 'Unrelated notice' });
+    flushSync();
+    const [, , txError, warning] = host.querySelectorAll('.toast');
+    expect(countToasts()).toBe(4);
+
+    for (const clear of clearHandlers) clear(rxCodes);
+    flushSync();
+    settle(0);
+
+    expect([...host.querySelectorAll('.toast')]).toEqual([txError, warning]);
   });
 
   it('lets a repeated warning live its full time from the last repeat', () => {

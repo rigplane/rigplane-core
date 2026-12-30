@@ -655,7 +655,9 @@ async def test_a_tx_no_owner_keyed_refuses_keying_but_force_off_still_unkeys() -
             await managed.ptt_down("websocket-1")
         with pytest.raises(ControllerError, match="radio_tx_unowned"):
             await managed.transmit_on()
-        assert await managed.ptt_up("websocket-1") is REJECTED
+        # MOR-6828: nothing of this session's is keyed, so its unkey is a
+        # no-op. It never unkeys the operator at the radio; only force_off does.
+        assert await managed.ptt_up("websocket-1") is ACCEPTED
         assert lane.effects == []
         # The emergency release is never gated: it unkeys whoever keyed.
         assert await managed.force_off() is ACCEPTED

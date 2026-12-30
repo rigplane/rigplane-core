@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Toast from '../../../components/shared/Toast.svelte';
-import type { ControllerRole } from '../../transport/message-transport';
+import type { ControllerRole, TransportCloseHandler } from '../../transport/message-transport';
 import { setLocale } from '$lib/i18n';
 import { _resetLocale } from '$lib/i18n/store.svelte';
 import { validateCapabilities } from '$lib/types/capabilities';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { RxPlayer } from '../rx-player';
 import type { TxCaptureFailure } from '../tx-mic';
+import type { AudioControllerBinding } from '../audio-manager';
 type ConsumedRouting = Pick<RxPlayer, 'focus' | 'splitStereo' | 'setFocus' | 'setSplitStereo'>;
 
 const txFailure = (code: TxCaptureFailure['code'], category: string, reason: string): TxCaptureFailure => ({
@@ -1252,5 +1253,174 @@ describe('real capture results after manager stop (MOR-3753)', () => {
     expect(getAudioState().txError).toBe(true);
     expect(audioManager.txEnabled).toBe(false);
     expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+});
+
+/* MOR-1822 — a socket death is not an ended attempt. The latching `rxError`
+ * fires on every death (the status-bar chip still reads it), but the LIVE
+ * "connecting" indication keys on `rxAttemptFailed`: it stays false while a
+ * retry (or the recovery) is still scheduled, and turns true only at a point
+ * with nothing after it — a server refusal, a given-up recovery, or a close
+ * that schedules no retry. Reads go through the real stores, like the
+ * first-frame wait above. */
+describe('AudioManager RX attempt end is separate from a socket death (MOR-1822)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost' });
+    vi.useFakeTimers();
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('a close before the first frame leaves the attempt open while a retry is scheduled', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+    const silence = await import('../../stores/rx-silence.svelte');
+
+    audioManager.startRx();
+    const first = FakeWebSocket.instances[0];
+    first.open();
+    expect(silence.isRxAudioStreaming()).toBe(false);
+
+    // No frame arrived yet: the drop latches the chip fault, but the attempt
+    // stays open — a retry is already scheduled.
+    first.onclose?.({ code: 1006, reason: '' });
+    expect(audio.getAudioState().rxError).toBe(true);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+    expect(silence.isRxAudioStreaming()).toBe(false);
+
+    vi.advanceTimersByTime(600);
+    const second = FakeWebSocket.instances[1];
+    expect(second).toBeDefined();
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+
+    second.open();
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+
+    audioManager.stopRx();
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+  });
+
+  it('a server refusal ends the attempt; a new attempt reopens it', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+
+    audioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device busy',
+    });
+    expect(audioManager.rxEnabled).toBe(false);
+    expect(audio.getAudioState().rxError).toBe(true);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(true);
+
+    // A new LIVE request supersedes the ended one.
+    audioManager.startRx();
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+    expect(audioManager.rxEnabled).toBe(true);
+  });
+
+  it('a given-up recovery ends the attempt', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+    const binding: AudioControllerBinding = {
+      remote: () => false,
+      ready: () => true,
+      epoch: () => 7,
+      current: () => true,
+      protocols: () => ['key'],
+      role: () => 'primary',
+      recover: async () => ({ stopped: 'unanswered' as const }),
+    };
+    audioManager.setControllerBinding(binding);
+
+    audioManager.startRx();
+    const first = FakeWebSocket.instances[0];
+    // Never opened: the close carries the keyed refusal into the re-auth
+    // retry, which gives recovery up at once.
+    first.onclose?.({ code: 1006, reason: '' });
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(true);
+  });
+
+  it('a late 401 from a superseded probe does not fail the new attempt (MOR-1822)', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+
+    let resolveProbe!: (outcome: { stopped: 'unauthorized' }) => void;
+    const binding: AudioControllerBinding = {
+      remote: () => false,
+      ready: () => true,
+      epoch: () => 7,
+      current: () => true,
+      protocols: () => ['key'],
+      role: () => 'primary',
+      recover: () => new Promise<{ stopped: 'unauthorized' }>((resolve) => { resolveProbe = resolve; }),
+    };
+    audioManager.setControllerBinding(binding);
+
+    audioManager.startRx();
+    const first = FakeWebSocket.instances[0];
+    // Never opened: the close carries the keyed refusal into the re-auth
+    // probe, which stays in flight.
+    first.onclose?.({ code: 1006, reason: '' });
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+
+    // LIVE off and on again while the old probe is still in flight: the new
+    // attempt has its own socket, still opening.
+    audioManager.stopRx();
+    audioManager.startRx();
+    expect(FakeWebSocket.instances[1]).toBeDefined();
+
+    // The old probe answers 401 late: the new attempt must stay connecting.
+    resolveProbe({ stopped: 'unauthorized' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(audioManager.rxEnabled).toBe(true);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(false);
+  });
+
+  it('a close that schedules no retry ends the attempt', async () => {
+    const { installBundle } = await import('../../transport/transport-bundle');
+    const { audioManager } = await import('../audio-manager');
+    const audio = await import('../../stores/audio.svelte');
+
+    // A non-websocket bundle never reconnects on its own.
+    let fireClose: TransportCloseHandler | null = null;
+    installBundle({
+      kind: 'datachannel',
+      apiFetch: async () => ({} as Response),
+      openChannel: () => ({
+        state: 'connecting' as const,
+        attachedProtocol: '',
+        open: () => undefined,
+        send: () => undefined,
+        close: () => undefined,
+        onOpen: () => () => undefined,
+        onText: () => () => undefined,
+        onBinary: () => () => undefined,
+        onError: () => () => undefined,
+        onClose: (handler: TransportCloseHandler) => {
+          fireClose = handler;
+          return () => { fireClose = null; };
+        },
+      }),
+    });
+
+    audioManager.startRx();
+    expect(fireClose).not.toBeNull();
+    fireClose!({ code: 1006, reason: '', wasClean: false });
+    expect(audio.getAudioState().rxError).toBe(true);
+    expect(audio.getAudioState().rxAttemptFailed).toBe(true);
   });
 });
