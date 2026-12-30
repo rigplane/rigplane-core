@@ -350,9 +350,7 @@ def resolve_solicited_rf_state(
         source = before.source.source if before is not None else source
     if source not in SOLICITED_READBACK_SOURCES:
         return RfState.UNKNOWN
-    return resolve_rf_state(
-        snapshot, readback_only=True, observed_after=observed_after
-    )
+    return resolve_rf_state(snapshot, readback_only=True, observed_after=observed_after)
 
 
 # These structural exemptions are intentionally checked before all disruptive

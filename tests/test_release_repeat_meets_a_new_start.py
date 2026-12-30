@@ -1,9 +1,11 @@
 """MOR-5400: what an unconfirmed release still writes after a new start.
 
-A measurement, not a wish: our PTT is released, the radio obeys but the
-confirmation is lost, and one second later something else starts. Every number
-is PTT-off writes that reach the radio after the new start, in seconds after
-it. Our own release is always sent, so a repeat may land in what follows.
+Our PTT is released, the radio obeys but the confirmation is lost, and one
+second later something else starts. Every number is PTT-off writes that reach
+the radio after the new start, in seconds after it. A radio that answers the
+state poll has shown receive by then, so nothing more is written. A radio that
+stays silent cannot show it: our own release keeps being repeated, and a repeat
+may land in what follows (stuck-transmitter protection wins).
 
 Two rig profiles through their own ``actuate``; only the wire is faked.
 Virtual time; nothing here can key a real radio.
@@ -125,15 +127,14 @@ async def _new_ptt(composition: ManagedTxComposition, _air: _Air) -> None:
     await key.wait_settlement()
 
 
-_REPEATS_FOR_5_S = [0.5, 2.0, 3.5, 5.0]
 _REPEATS_FOR_EVER = [0.5 + 1.5 * n for n in range(20)]
 
 
 @pytest.mark.parametrize(
     ("start", "answers", "expected"),
     [
-        pytest.param(_cw_or_tune, True, _REPEATS_FOR_5_S, id="cw-or-tune"),
-        pytest.param(_at_the_radio, True, _REPEATS_FOR_5_S, id="at-the-radio"),
+        pytest.param(_cw_or_tune, True, [], id="cw-or-tune"),
+        pytest.param(_at_the_radio, True, [], id="at-the-radio"),
         pytest.param(_new_ptt, True, [], id="new-ptt"),
         pytest.param(_cw_or_tune, False, _REPEATS_FOR_EVER, id="cw-or-tune-silent"),
         pytest.param(_at_the_radio, False, _REPEATS_FOR_EVER, id="at-the-radio-silent"),
@@ -229,7 +230,9 @@ async def _keyed_composition(
     polling = asyncio.create_task(keyed_poll())
     try:
         await virtual_clock.elapse(1.0)
-        assert await composition.authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+        assert (
+            await composition.authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+        )
         assert air.transmitting
         await virtual_clock.elapse(10.0)
     finally:
