@@ -616,6 +616,29 @@ async def test_recovery_exhaustion_closes_and_releases() -> None:
 # ---------------------------------------------------------------------------
 
 
+async def test_cancelling_lan_joiner_still_cancels_the_run(
+    virtual_clock: VirtualClock,
+) -> None:
+    lc, mech, _events = make_lifecycle()
+    mech.queue_ok()
+    await lc.connect()
+    gate = asyncio.Event()
+    mech.soft_reconnect_once = gate.wait  # type: ignore[method-assign,assignment]
+    driver = asyncio.create_task(lc.soft_reconnect())
+    joiner = asyncio.create_task(lc.soft_reconnect())
+    try:
+        await virtual_clock.elapse(0)
+        run = lc._recover_task
+        assert run is not None and len(lc._recovery_waiters) == 2
+        joiner.cancel()
+        await virtual_clock.elapse(0)
+        assert run.cancelled() and driver.cancelled() and joiner.cancelled()
+    finally:
+        gate.set()
+        await asyncio.gather(driver, joiner, return_exceptions=True)
+        await lc.disconnect()
+
+
 @pytest.mark.parametrize("superseded", [True, False])
 async def test_coalesced_waiters_on_a_cancelled_recovery(superseded: bool) -> None:
     """MOR-3350 P1: callers coalesced onto a cancelled recovery run.

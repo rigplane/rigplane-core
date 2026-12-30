@@ -502,7 +502,7 @@ class TestUsbDriverDuplex:
         the driver must opt its TX paths out: ``start_tx`` passes
         ``playout="immediate"`` and the duplex TX leg passes
         ``tx_playout="immediate"`` (MOR-4013). Without this a freshly
-        written TX frame would wait behind the 150 ms priming gate.
+        written TX frame would wait behind the 300 ms priming gate.
         """
         backend = FakeAudioBackend(devices=[DUPLEX_DEVICE, SEPARATE_RX_DEVICE])
         driver = UsbAudioDriver(

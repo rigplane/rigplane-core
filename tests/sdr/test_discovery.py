@@ -378,7 +378,8 @@ async def test_frozen_discovery_runs_the_real_cli_handler(
     result = await runtime.discover_iq_sources(
         params_by_kind={
             "soapy": {"device_args": "driver=sdrplay", "sample_rate_hz": 2_000_000}
-        }
+        },
+        timeout_s=_REAL_CHILD_DEADLINE_S,
     )
     assert result.providers["soapy"].state == "found"
     assert len(result.sources) == 2
@@ -515,6 +516,13 @@ def test_soapy_picks_one_single_tuner_path_per_remote_rspduo(monkeypatch):
         assert args["mode"] == "ST"
 
 
+#: Discovery deadline for the tests that run the real probe child. They check
+#: what the child reports, not how fast it starts: the 3 s default is a
+#: wall-clock bound that a loaded runner can exceed. The deadline itself is
+#: tested on the virtual clock.
+_REAL_CHILD_DEADLINE_S = 30.0
+
+
 @pytest.fixture
 def sdrplay_binding(tmp_path, monkeypatch):
     (tmp_path / "SoapySDR.py").write_text(
@@ -565,7 +573,8 @@ async def test_soapy_picks_one_single_tuner_path_per_rspduo(sdrplay_binding):
     result = await runtime.discover_iq_sources(
         params_by_kind={
             "soapy": {"device_args": "driver=sdrplay", "sample_rate_hz": 2_000_000}
-        }
+        },
+        timeout_s=_REAL_CHILD_DEADLINE_S,
     )
     assert len(result.sources) == 2
     assert len({source.label for source in result.sources}) == 2
@@ -591,7 +600,8 @@ async def test_soapy_probe_reports_api_evidence(
 ):
     monkeypatch.setenv("TEST_SOAPY_SCENARIO", scenario)
     result = await runtime.discover_iq_sources(
-        params_by_kind={"soapy": {"device_args": "driver=sdrplay"}}
+        params_by_kind={"soapy": {"device_args": "driver=sdrplay"}},
+        timeout_s=_REAL_CHILD_DEADLINE_S,
     )
     availability, state, reason = expected
     assert result.providers["soapy"] == IqProviderDiscovery(

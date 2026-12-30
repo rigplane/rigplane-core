@@ -16,6 +16,13 @@ let audioState = $state({
   // only by those failure paths; cleared by an explicit stop or a new
   // attempt (startRx/startTx), which supersedes it. Never set while idle.
   rxError: false,
+  // MOR-1822: the current RX attempt is over — refused, recovery gave up, or
+  // the close scheduled no retry — so a LIVE request still waiting for its
+  // first frame reads lost, never connecting. Unlike `rxError`, which latches
+  // on every socket death even while a retry is still scheduled, this stays
+  // false until nothing will retry the attempt by itself. Cleared like
+  // `rxError`: an explicit stop or a new attempt supersedes it.
+  rxAttemptFailed: false,
   txError: false,
   // MOR-1791: the server reported it cannot decode Opus, so browser TX runs
   // on the PCM16 capture path instead. A working state, not a fault — it is
@@ -104,6 +111,10 @@ export function setBridgeRunning(v: boolean): void {
 
 export function setRxError(v: boolean): void {
   audioState.rxError = v;
+}
+
+export function setRxAttemptFailed(v: boolean): void {
+  audioState.rxAttemptFailed = v;
 }
 
 export function setTxError(v: boolean): void {

@@ -45,9 +45,10 @@ export { normalizeLayoutMode, type LayoutMode, type CanonicalLayoutMode } from '
  * the shipped build offers — `peer-split`/`unified-instrument`/
  * `panadapter-first` therefore read as their manifest fallback
  * (`lcd-cockpit`), while `sdr-test`/`dual-sdr-face` (no fallback declared)
- * still read as AUTO. The stored workspace value is untouched (the validator
- * still accepts it), so a development build or the e2e opt-in keeps mounting
- * the stored layout.
+ * still read as AUTO.
+ * The stored workspace value is untouched (the validator still accepts it),
+ * so `getLayoutMode()` still returns it in a development build or with the
+ * e2e opt-in.
  */
 export function getLayoutMode(development = import.meta.env.DEV): LayoutMode {
   const stored = getWorkspace().layout;

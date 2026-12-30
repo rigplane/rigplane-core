@@ -67,7 +67,10 @@ class QueuedAudioTransport:
         self.send_tracked = AsyncMock()
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        return await asyncio.wait_for(self._queue.get(), timeout=timeout)
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._queue.get()
 
     async def connect(self, host: str, port: int) -> None:
         pass

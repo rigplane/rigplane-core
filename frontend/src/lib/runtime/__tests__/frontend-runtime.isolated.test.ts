@@ -110,6 +110,7 @@ vi.mock('$lib/stores/audio.svelte', () => ({
   // MOR-3753 error setters; without them its disconnect paths throw on the
   // mock. Vitest factory mocks throw on access to an undefined export.
   setRxError: vi.fn(),
+  setRxAttemptFailed: vi.fn(),
   setTxError: vi.fn(),
 }));
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const factory = vi.hoisted(() => vi.fn(() => Object.freeze({ onRecall: vi.fn(), onStore: vi.fn(), onClear: vi.fn() })));
+const factory = vi.hoisted(() => vi.fn(() => Object.freeze({ onRecall: vi.fn(), onClear: vi.fn() })));
 vi.mock('$lib/runtime/commands/panel-commands', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/runtime/commands/panel-commands')>(),
   makeMemoryHandlers: factory,

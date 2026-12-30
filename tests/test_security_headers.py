@@ -10,17 +10,25 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import re
+import sys
+import threading
+import traceback
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from rigplane.rigctld.state_cache import StateCache
+from rigplane.testing.timing import _spinning_task_stacks
 from rigplane.web.server import WebConfig, WebServer
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+# Bound of a stuck run for a response, not a claim about the server: a loop-host
+# run can stall for more than 5 s (MOR-5212).
+_STUCK_S = 25.0
 
 
 def _make_radio() -> MagicMock:
@@ -79,6 +87,43 @@ async def _read_http_response(
     return status_code, headers, body
 
 
+def _other_thread_stacks() -> str:
+    """Stacks of every thread but this one, for a timed-out read's diagnostics."""
+    current = threading.current_thread().ident
+    frames = sys._current_frames()
+    lines: list[str] = []
+    for thread in threading.enumerate():
+        ident = thread.ident
+        if ident is None or ident == current:
+            continue
+        frame = frames.get(ident)
+        if frame is None:
+            continue
+        lines.append(f"--- thread {thread.name!r}:")
+        lines.extend(f"    {line}" for line in traceback.format_stack(frame, limit=8))
+    return "\n".join(lines)
+
+
+def _timed_out_read_diagnostics(reader: asyncio.StreamReader, path: str) -> str:
+    """What was pending when a response read hit _http_get's wait_for bound.
+
+    test_content_security_policy once failed in a long full run with a bare
+    TimeoutError from that wait_for, with no way to tell a slow server from an
+    event loop blocked for the whole bound by some other task. The raised
+    failure now names the pending asyncio tasks (the stack walker from
+    rigplane.testing.timing), the other threads, and how many response bytes
+    had already arrived but not been consumed. These are observations taken
+    after the timeout, not proof of what held the read up.
+    """
+    return (
+        f"GET {path}: response read timed out, {len(reader._buffer)} response "
+        f"bytes received but unconsumed (EOF seen: {reader._eof}); "
+        f"pending asyncio tasks:\n"
+        f"{_spinning_task_stacks()}\n"
+        f"other threads:\n{_other_thread_stacks()}"
+    )
+
+
 async def _http_get(
     host: str, port: int, path: str
 ) -> tuple[int, dict[str, str], bytes]:
@@ -90,7 +135,14 @@ async def _http_get(
         )
         writer.write(request.encode())
         await writer.drain()
-        return await asyncio.wait_for(_read_http_response(reader), timeout=5.0)
+        try:
+            return await asyncio.wait_for(_read_http_response(reader), timeout=_STUCK_S)
+        except asyncio.TimeoutError as exc:
+            # Diagnostics only: the failure says what was pending when the
+            # read ran out of time.
+            raise asyncio.TimeoutError(
+                _timed_out_read_diagnostics(reader, path)
+            ) from exc
     finally:
         writer.close()
         try:

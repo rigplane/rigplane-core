@@ -148,7 +148,18 @@ describe('audio store', () => {
     it('starts clear', () => {
       const s = store.getAudioState();
       expect(s.rxError).toBe(false);
+      expect(s.rxAttemptFailed).toBe(false);
       expect(s.txError).toBe(false);
+    });
+
+    // MOR-1822: the ended-attempt flag latches and clears independently of
+    // the socket-death latch beside it.
+    it('latches and clears the ended-attempt flag independently', () => {
+      store.setRxAttemptFailed(true);
+      expect(store.getAudioState().rxAttemptFailed).toBe(true);
+      expect(store.getAudioState().rxError).toBe(false);
+      store.setRxAttemptFailed(false);
+      expect(store.getAudioState().rxAttemptFailed).toBe(false);
     });
 
     it('latches and clears independently', () => {

@@ -69,9 +69,10 @@ class _FakeSerialCivLink:
 
     async def receive(self, timeout: float | None = None) -> bytes | None:
         try:
-            return await asyncio.wait_for(
-                self._responses.get(), timeout=0.02 if timeout is None else timeout
-            )
+            # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+            # cancellation, and the pump then never stops (MOR-3575).
+            async with asyncio.timeout(0.02 if timeout is None else timeout):
+                return await self._responses.get()
         except asyncio.TimeoutError:
             return None
 
@@ -242,7 +243,8 @@ async def _ws_connect(
     )
     writer.write(req.encode("ascii"))
     await writer.drain()
-    resp = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+    # Bound of a stuck run for the upgrade reply (MOR-6908).
+    resp = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=25.0)
     accept = base64.b64encode(
         hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()
     ).decode("ascii")
