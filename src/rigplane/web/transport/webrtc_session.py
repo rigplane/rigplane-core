@@ -162,6 +162,8 @@ class _Session:
         # The split-kind half (scope/audio) waiting for its partner, at most
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
+        # The peer's lossy channels (audio, scope): one send budget for all.
+        self.media_channels: list[RTCDataChannel] = []
 
     async def start_audio(
         self,
@@ -605,6 +607,12 @@ class WebRtcSessionManager:
         ):
             channel.close()
             return
+        if spec.max_retransmits == 0:
+            session.media_channels[:] = [
+                source
+                for source in session.media_channels
+                if source.readyState != "closed"
+            ] + [channel]
         if spec.carries == "all":
             conn = WebRtcDataChannelConnection(channel, session.pc)
         else:
@@ -620,7 +628,9 @@ class WebRtcSessionManager:
                     with contextlib.suppress(Exception):
                         channel.close()
                     return
-                first = WebRtcDataChannelConnection(channel, session.pc)
+                first = WebRtcDataChannelConnection(
+                    channel, session.pc, media_channels=session.media_channels
+                )
                 session.unpaired[own_key] = first
                 asyncio.get_running_loop().call_later(
                     _ATTACH_TIMEOUT_S, self._close_unpaired, session, own_key, first

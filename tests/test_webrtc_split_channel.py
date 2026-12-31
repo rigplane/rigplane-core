@@ -248,6 +248,34 @@ def test_halves_pair_in_either_order() -> None:
     asyncio.run(_run())
 
 
+def test_audio_and_scope_of_one_peer_get_one_send_budget() -> None:
+    """MOR-6858: they share one SCTP association, so also one backlog limit;
+    another peer's backlog does not count."""
+
+    async def _run() -> None:
+        manager, session, served = _answerer()
+        channels = {
+            label: _FakeChannel(label)
+            for label in ("audio-text", "audio", "scope", "scope-text", "control")
+        }
+        for channel in channels.values():
+            manager._dispatch_channel("sid", session, channel)
+        await asyncio.gather(*session.tasks)
+        audio = next(c for c in served if c._channel is channels["audio"])
+        channels["control"].bufferedAmount = 10 * webrtc.MEDIA_BACKLOG_BYTES  # type: ignore[attr-defined]
+        assert audio.admits_media(1928)
+        channels["scope"].bufferedAmount = webrtc.MEDIA_BACKLOG_BYTES  # type: ignore[attr-defined]
+        assert not audio.admits_media(1928)
+
+        _, _, others = other = _answerer()
+        for label in ("audio", "audio-text"):
+            other[0]._dispatch_channel("sid", other[1], _FakeChannel(label))
+        await asyncio.gather(*other[1].tasks)
+        assert others[0].admits_media(1928)
+
+    asyncio.run(_run())
+
+
 def test_a_second_simultaneous_half_of_the_same_key_is_closed_at_once() -> None:
     """One pair per kind at a time: while an ``audio`` half waits, another
     ``audio`` half is closed instead of risking a crossed pair; the waiting

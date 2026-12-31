@@ -97,14 +97,15 @@ from typing import (
     Any,
     Final,
     Literal,
+    Protocol,
     cast,
     get_args,
     get_origin,
     get_type_hints,
+    runtime_checkable,
 )
 
 from ..ws import WS_OP_BINARY  # noqa: TID251
-from .transport import BackpressureSource  # noqa: TID251
 
 if TYPE_CHECKING:
     from .channel_attach import DataChannelSpec  # noqa: TID251
@@ -498,6 +499,19 @@ def api_channel_wire_definition() -> ApiWireDefinition:
         # set excludes CAT. CAT offerers use the public Core attach codecs.
         data_channels=tuple(spec for spec in DATA_CHANNELS if spec.kind != "rigctl"),
     )
+
+
+@runtime_checkable
+class _BackpressureSource(Protocol):
+    """A connection that reports its unsent send buffer (aiortc exposes it)."""
+
+    def buffered_bytes(self) -> int:
+        """Unsent bytes currently buffered by the transport."""
+        ...
+
+    def set_buffer_low_watermark(self, value: int) -> None:
+        """Ask the transport to mark the drain-resume level (best effort)."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -913,7 +927,7 @@ class ApiChannelHandler:
         self._highest_id = 0
         self._in_flight = 0
         self._done = False
-        source = conn if isinstance(conn, BackpressureSource) else None
+        source = conn if isinstance(conn, _BackpressureSource) else None
         if source is not None:
             with contextlib.suppress(Exception):
                 source.set_buffer_low_watermark(SEND_LOW_WATER_BYTES)
@@ -1193,7 +1207,7 @@ class ApiChannelHandler:
         the channel is closed as unwritable and the send raises
         :class:`TimeoutError`.
         """
-        source = self._conn if isinstance(self._conn, BackpressureSource) else None
+        source = self._conn if isinstance(self._conn, _BackpressureSource) else None
         if timeout is None:
             while (
                 source is not None and source.buffered_bytes() > SEND_HIGH_WATER_BYTES

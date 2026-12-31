@@ -59,7 +59,6 @@ from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
-from ..api_channel import SEND_HIGH_WATER_BYTES  # noqa: TID251
 from ..api_contract import (  # noqa: TID251
     AudioBusyFactsRecord,
     AudioBusyHolderRecord,
@@ -85,7 +84,7 @@ from ..runtime_helpers import (  # noqa: TID251
     primary_receiver_snapshot_ids,
     runtime_capabilities,
 )
-from ..transport import BackpressureSource, Connection  # noqa: TID251
+from ..transport import Connection, MediaBudget  # noqa: TID251
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -961,10 +960,6 @@ class _ClientListeningState:
     voice_channels: tuple[int, ...] = ()
     pipelines: dict[int, ListeningPipeline] = field(default_factory=dict)
     error: RxNoiseSuppressionError | None = None
-
-
-#: Frames of the current size a data channel may hold unsent (20 ms each: 320 ms).
-_SEND_BACKLOG_FRAMES = 16
 
 
 class AudioBroadcaster:
@@ -4059,7 +4054,7 @@ class AudioHandler:
         """Send queued audio frames to the WebSocket client."""
         sent = 0
         skipped = 0
-        source = self._ws if isinstance(self._ws, BackpressureSource) else None
+        budget = self._ws if isinstance(self._ws, MediaBudget) else None
         try:
             while not self._done.is_set():
                 try:
@@ -4068,11 +4063,8 @@ class AudioHandler:
                     # A data channel takes every frame at once, so the bounded
                     # client queue never fills and a slow link would queue audio
                     # without limit in the SCTP association it shares with the
-                    # control channel (MOR-6858). Skip fresh audio instead. The
-                    # frame count bounds small Opus frames in time as well.
-                    if source is not None and source.buffered_bytes() + len(
-                        frame
-                    ) > min(SEND_HIGH_WATER_BYTES, _SEND_BACKLOG_FRAMES * len(frame)):
+                    # control channel (MOR-6858). Skip fresh audio instead.
+                    if budget is not None and not budget.admits_media(len(frame)):
                         skipped += 1
                         self._broadcaster.count_send_skip(self._frame_queue)
                         if skipped == 1 or skipped % 500 == 0:

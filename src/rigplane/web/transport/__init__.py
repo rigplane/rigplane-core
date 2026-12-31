@@ -9,6 +9,6 @@ the handlers.
 
 from __future__ import annotations
 
-from .connection import BackpressureSource, Connection  # noqa: TID251
+from .connection import Connection, MediaBudget  # noqa: TID251
 
-__all__ = ["BackpressureSource", "Connection"]
+__all__ = ["Connection", "MediaBudget"]

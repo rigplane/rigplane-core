@@ -60,13 +60,13 @@ class Connection(Protocol):
 
 
 @runtime_checkable
-class BackpressureSource(Protocol):
-    """A connection that reports its unsent send buffer (aiortc exposes it)."""
+class MediaBudget(Protocol):
+    """A connection whose transport queues without limit, so the sender must ask.
 
-    def buffered_bytes(self) -> int:
-        """Unsent bytes currently buffered by the transport."""
-        ...
+    Only for frames that may be lost (received audio, spectrum). Text, replies
+    and commands are never refused: send them without asking.
+    """
 
-    def set_buffer_low_watermark(self, value: int) -> None:
-        """Ask the transport to mark the drain-resume level (best effort)."""
+    def admits_media(self, size: int) -> bool:
+        """False when a droppable frame of ``size`` bytes should be skipped now."""
         ...
