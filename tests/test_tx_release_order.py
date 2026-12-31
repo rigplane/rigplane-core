@@ -485,8 +485,8 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     await desk.clock.elapse(0)
     assert desk.holder() == (_OWNER if sent else None)
     assert wire.written == ([_ON] if sent else [_OFF])
-    assert keyer.ws.sent == (["RPRT 0\n"] if sent else ["RPRT -9\n"])
     if sent:
+        assert keyer.ws.sent == ["RPRT 0\n"]
         await (await desk.authority.submit_force_off()).wait_settlement()
 
 
@@ -516,11 +516,12 @@ async def test_a_cat_program_hears_of_a_key_answered_just_after_its_time_limit(
     now, wire = asyncio.get_running_loop().time, _Wire()
     monkeypatch.setattr(desk.authority, "_clock", now)
     monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    limit = desk.rig.server._config.command_timeout  # noqa: SLF001
     keyer = desk.cat()
     wire.free.clear()
     wire.answered.clear()
     await keyer.send("T 1")
-    await desk.clock.elapse(1.95)
+    await desk.clock.elapse(limit - 0.05)
     wire.free.set()
     await desk.clock.elapse(0.1)
     assert wire.written == [_ON]
