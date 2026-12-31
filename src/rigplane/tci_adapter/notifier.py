@@ -17,6 +17,7 @@ from ..audio.route import profile_data_mode_count
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
+from ..profiles import is_data_mode_name
 from .commands import (
     CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
@@ -180,7 +181,7 @@ def _canonical_native_mode(name: str) -> tuple[str, bool]:
         return _NATIVE_DATA_PARTNERS[upper]
     if upper in _NATIVE_BASE_ALIASES:
         return (_NATIVE_BASE_ALIASES[upper], False)
-    data = upper.endswith("-D") or "DATA" in upper
+    data = is_data_mode_name(upper)
     base = upper.replace("DATA", "").strip("- _")
     if data and base in ("U", "USB"):
         return ("USB", True)

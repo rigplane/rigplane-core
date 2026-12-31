@@ -29,6 +29,7 @@ from test_web_server import (
 from rigplane.audio import AudioPacket
 from rigplane.audio._transcoder import create_pcm_opus_transcoder
 from rigplane.audio_bus import AudioBus
+from rigplane.profiles import resolve_radio_profile
 from rigplane.core.exceptions import AudioCodecBackendError
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -1255,3 +1256,134 @@ class TestRxOpusProfiles:
                 assert all(frame[:2] == (AUDIO_CODEC_PCM16, 10) for frame in frames)
         finally:
             await source.unsubscribe(q)
+
+
+class TestDigitalRxReviewFindings:
+    """Review findings on the remote-RX Opus profiles (MOR-6855)."""
+
+    async def test_auto_profile_hears_digital_on_both_naming_schemes(self) -> None:
+        """Finding 1: one shared classification, no assumed receiver.
+
+        Mode names come from profile data of two radios: the FTX-1
+        supplies the previously missed ``DATA-FM-N``/``RTTY-L``/``RTTY-U``,
+        the IC-7610 supplies already-covered ``RTTY``/``PSK``. Each is
+        observed under the Icom (``"0"``) and the Yaesu (``"main"``)
+        receiver id, and an ``auto`` subscriber must pick 128 kbit/s for
+        every one of them — 64 kbit/s with no receiver selected, and a
+        boolean data flag must not count as a data indication.
+        """
+        ftx1 = resolve_radio_profile(model="FTX-1")
+        ic7610 = resolve_radio_profile(model="IC-7610")
+        missed = ("DATA-FM-N", "RTTY-L", "RTTY-U")
+        assert all(name in ftx1.modes for name in missed)
+        covered = ("RTTY", "PSK")
+        assert all(name in ic7610.modes for name in covered)
+
+        radio, _ = _make_radio()
+        encoder = MagicMock()
+        encoder.pcm_to_opus.return_value = b"opus"
+
+        async def bitrate(
+            receiver: str, mode: str, data: object, *, active: bool
+        ) -> int:
+            store = StateStore()
+            if active:
+                _observe(store, FieldPath.global_("slow_state", "active"), "MAIN")
+            _observe(store, FieldPath.active(receiver, "freq_mode", "mode"), mode)
+            _observe(
+                store, FieldPath.active(receiver, "freq_mode", "data_mode"), data
+            )
+            source = AudioBroadcaster(radio, state_store=store)
+            handler = AudioHandler(_make_ws(), radio, source)
+            await handler._handle_control(
+                {
+                    "type": "audio_start",
+                    "direction": "rx",
+                    "preferred_rx_codec": "pcm16",
+                    "rx_opus_profile": "auto",
+                }
+            )
+            try:
+                with patch(
+                    "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                    return_value=encoder,
+                ):
+                    source._encode_client_rx_frame(
+                        id(handler._frame_queue), PCM_PAYLOAD, 20
+                    )
+            finally:
+                await handler._stop_rx()
+            return int(encoder.set_opus_bitrate.call_args.args[0])
+
+        # No receiver selected: never assume MAIN, even with DATA present.
+        assert await bitrate("0", "DATA-U", 0, active=False) == 64000
+        for receiver in ("0", "main"):
+            for name in (*missed, *covered):
+                assert (
+                    await bitrate(receiver, name, 0, active=True) == 128000
+                ), (receiver, name)
+        # A boolean data flag is not a real data indication.
+        assert await bitrate("0", "USB", True, active=True) == 64000
+
+    async def test_unchanged_format_refresh_keeps_partial_buffers(self) -> None:
+        """Finding 2: invalidating the codec cache must not drop the
+        other subscriber's partial Opus input while the stream format is
+        unchanged; a real format change still drops it."""
+        radio, _ = _make_radio()
+        source = AudioBroadcaster(radio)
+        qa = await source.subscribe(preferred_rx_codec=AUDIO_CODEC_OPUS)
+        qb = await source.subscribe(preferred_rx_codec=AUDIO_CODEC_OPUS)
+        ida, idb = id(qa), id(qb)
+        enca, encb, enc_new = _FakeTranscoder(), _FakeTranscoder(), _FakeTranscoder()
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                side_effect=[enca, encb, enc_new],
+            ):
+                assert source._encode_client_rx_frame(ida, PCM_PAYLOAD[:960], 10) == []
+                assert source._encode_client_rx_frame(idb, PCM_PAYLOAD[:960], 10) == []
+                # One subscriber's audio_config invalidates the cache; the
+                # next relay iteration refreshes with an unchanged format.
+                source.invalidate_codec_state()
+                source._refresh_codec_state()
+                for client, enc in ((idb, encb), (ida, enca)):
+                    frames = source._encode_client_rx_frame(
+                        client, PCM_PAYLOAD[960:], 10
+                    )
+                    assert frames == [(AUDIO_CODEC_OPUS, 20, b"opus-frame")]
+                    assert enc.frames == [PCM_PAYLOAD]
+                # A real format change still drops partial input as before.
+                assert (
+                    source._encode_client_rx_frame(idb, PCM_PAYLOAD[:960], 10) == []
+                )
+                radio.audio_codec = AudioCodec.PCM_2CH_16BIT
+                source._refresh_codec_state()
+                assert source._client_opus_pcm_buffers[idb] == bytearray()
+                stereo = b"\x01\x02" * 1920
+                frames = source._encode_client_rx_frame(idb, stereo, 20)
+                assert frames == [(AUDIO_CODEC_OPUS, 20, b"opus-frame")]
+                assert enc_new.frames == [stereo]
+        finally:
+            await source.unsubscribe(qa)
+            await source.unsubscribe(qb)
+
+    async def test_opus_native_passthrough_header_uses_packet_duration(self) -> None:
+        """Finding 3: a radio-native Opus packet passes through unchanged,
+        also for a profiled subscriber, and its header duration comes
+        from the packet — not from its byte length as PCM16."""
+        radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
+        source = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, source)
+        await handler._start_rx(
+            preferred_rx_codec=AUDIO_CODEC_PCM16, rx_opus_profile="digital"
+        )
+        try:
+            payload = b"\xf8" + bytes(59)  # one 20 ms Opus frame
+            await _inject(bus, handler._frame_queue, payload=payload)
+            frame = handler._frame_queue.get_nowait()
+            assert frame[1] == AUDIO_CODEC_OPUS
+            assert frame[AUDIO_HEADER_SIZE:] == payload
+            assert frame[7] == 20
+            assert source._client_opus_transcoders == {}
+        finally:
+            await handler._stop_rx()

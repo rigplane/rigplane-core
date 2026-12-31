@@ -35,6 +35,7 @@ from rigplane.audio.backend import (
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
+from ...audio.lan_stream import _opus_timing
 from ...audio.session import AudioSession, RxSubscription
 from ...audio._usb_pairing import AudioCandidate, AudioCandidateList
 from ...audio.usb_driver import (
@@ -55,7 +56,7 @@ from ...dsp.tap_registry import TapHandle, TapRegistry
 from ...env_config import (
     get_audio_broadcaster_high_watermark,
 )
-from ...profiles import RadioProfile
+from ...profiles import RadioProfile, is_digital_mode_name
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
@@ -1051,8 +1052,9 @@ class AudioBroadcaster:
         ] = {}
         # Per-client PCM reframing accumulators for Opus egress (MOR-596):
         # s16le bytes buffered until a full 20 ms frame is available.
-        # Cleared on unsubscribe/reap, adaptive switch to PCM16, and any
-        # codec-state refresh (sample rate / channel changes).
+        # Cleared on unsubscribe/reap, adaptive switch to PCM16, and a
+        # real format change (sample rate / channel moves); a refresh
+        # that finds the format unchanged keeps every buffer.
         self._client_opus_pcm_buffers: dict[int, bytearray] = {}
         # Per-client link-quality state (MOR-585, ADR §3.6): the latest
         # client-reported ``audio_stats`` snapshot plus the server-side
@@ -1640,6 +1642,7 @@ class AudioBroadcaster:
         """
         # Resolve browser transport from the radio-native codec plus profile
         # consumer policy; this must not feed back into the radio conninfo codec.
+        old_format = (self._radio_codec, self._sample_rate, self._channels)
         _codec = getattr(self._radio, "audio_codec", None)
         if isinstance(_codec, AudioCodec):
             self._radio_codec = _codec
@@ -1678,9 +1681,14 @@ class AudioBroadcaster:
             self._sample_rate,
             self._channels,
         )
-        # Format may have changed — drop partial reframing buffers so no
+        # A real format change drops partial reframing buffers so no
         # stale PCM concatenates across a codec/format switch (MOR-596).
-        self._client_opus_pcm_buffers.clear()
+        # Anything else — e.g. one subscriber's listening or focus change
+        # that only invalidated the cache — keeps every subscriber's
+        # partial input and encoder; the changed subscriber alone is
+        # reset through its own listening path.
+        if (self._radio_codec, self._sample_rate, self._channels) != old_format:
+            self._client_opus_pcm_buffers.clear()
         if not first:
             self._refresh_listening_clients()
         # Re-check DSP-on-Opus after the codec may have just flipped.
@@ -2230,12 +2238,31 @@ class AudioBroadcaster:
         task.add_done_callback(self._ack_tasks.discard)
 
     def _digital_rx(self) -> bool:
-        """Follow fresh data indications. Plain USB alone says nothing about data."""
+        """Whether the listened receiver currently carries digital audio.
+
+        Receiver routing mirrors ``_listening_voice_channels``: both
+        receivers only on dual-RX routing, the single receiver alone on
+        single-receiver profiles, otherwise the observed selected
+        receiver — never an assumed one. A numeric data indication
+        counts only as a real int above 0.
+        """
         store = self._state_store
         if store is None:
             return False
-        active = derive_active_receiver_value(store) or "MAIN"
-        receivers = ("MAIN", "SUB") if self._channels == 2 else (active,)
+        profile = getattr(self._radio, "profile", None)
+        if (
+            self._channels == 2
+            and self._radio is not None
+            and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
+        ):
+            receivers = ("MAIN", "SUB")
+        elif isinstance(profile, RadioProfile) and profile.receiver_count == 1:
+            receivers = ("MAIN",)
+        else:
+            active = derive_active_receiver_value(store)
+            if active not in _LISTENING_RECEIVER_IDS:
+                return False
+            receivers = (active,)
         for receiver in receivers:
             for key in _LISTENING_RECEIVER_IDS.get(receiver, ()):
                 mode = self._fresh_monitor_value(
@@ -2244,25 +2271,9 @@ class AudioBroadcaster:
                 data = self._fresh_monitor_value(
                     FieldPath.active(key, "freq_mode", "data_mode")
                 )
-                if isinstance(data, int) and data > 0:
+                if type(data) is int and data > 0:
                     return True
-                if isinstance(mode, str) and mode in (
-                    "DATA-U",
-                    "DATA-L",
-                    "DATA-FM",
-                    "USB-D",
-                    "LSB-D",
-                    "DIGU",
-                    "DIGL",
-                    "PKTUSB",
-                    "PKTLSB",
-                    "RTTY",
-                    "RTTY-R",
-                    "PSK",
-                    "PSK-R",
-                    "FT8",
-                    "FT4",
-                ):
+                if isinstance(mode, str) and is_digital_mode_name(mode):
                     return True
         return False
 
@@ -2288,7 +2299,18 @@ class AudioBroadcaster:
         if self._client_egress_codec(client_id) != AUDIO_CODEC_OPUS:
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
         if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
-            return [(AUDIO_CODEC_OPUS, frame_ms, pcm_data)]
+            # Opus-native passthrough: the radio's own packets go out
+            # unchanged — also for profiled subscribers (the profile only
+            # retunes the PCM→Opus encoder below). The PCM-byte-length
+            # frame_ms does not apply here; read the header duration from
+            # the packet itself.
+            duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
+            header_ms = (
+                max(1, min(round(duration_s * 1000), 255))
+                if duration_s > 0
+                else frame_ms
+            )
+            return [(AUDIO_CODEC_OPUS, header_ms, pcm_data)]
 
         key = (self._sample_rate, self._channels, OPUS_EGRESS_FRAME_MS)
         frame_bytes = (
@@ -2311,6 +2333,9 @@ class AudioBroadcaster:
                 self._client_opus_transcoders[client_id] = entry
             profile = self._rx_profiles.get(client_id)
             if profile is not None:
+                # Opus-native radios never reach here — their packets
+                # pass through unchanged above. The profile only picks
+                # the PCM→Opus encoder bitrate below.
                 digital = profile == "digital" or self._digital_rx()
                 entry[0].set_opus_bitrate(128000 if digital else 64000)
             data = bytes(pending) + pcm_data
