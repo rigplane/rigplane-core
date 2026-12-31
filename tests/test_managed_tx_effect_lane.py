@@ -316,6 +316,7 @@ async def test_force_receive_does_not_repeat_for_drained_provider(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(20)
 @pytest.mark.parametrize(
     "mode", ["success", "failure", "already_isolated", "deadline", "cancel"]
 )
