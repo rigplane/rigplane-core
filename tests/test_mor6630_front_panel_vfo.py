@@ -19,6 +19,7 @@ from rigplane.core.types import CivFrame
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.runtime.radio import IcomRadio
+from rigplane.tci_adapter.notifier import project_state
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.server import WebServer
@@ -112,6 +113,9 @@ async def test_relative_vfo_follows_selection_without_naming_it(
         assert freq.values == [str(sim._frequency)]
         mode = await handler._cmd_get_mode(RigctldCommand("m", "get_mode"))
         assert mode.values[0] == rx.mode
+        # No fallback getters: both TCI channels must come from the role paths.
+        tci = await project_state(SimpleNamespace(), store)
+        assert (tci.freq_a, tci.freq_b) == (sim._frequency, sim._unselected_frequency)
 
     await radio.send_civ(0x1C, sub=0x00)
     await radio.send_civ(0x0F)

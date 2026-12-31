@@ -319,17 +319,20 @@ describe('command lifecycle store', () => {
     } as unknown as ServerState);
 
     it.each(['selected', 'unselected'] as const)('confirms only a fresh %s reading', (slot) => {
-      const relative = (selected: number, unselected: number, at: number) => {
+      const relative = (selected: number, unselected: number, at: number): ServerState => {
         const state = radio(7_075_000, 7_075_000, at, at);
         return {
           ...state,
-          main: { ...state.main!, freqHz: selected, unselectedVfo: { freqHz: unselected } },
+          main: {
+            ...state.main!, activeSlot: null, freqHz: selected,
+            unselectedVfo: { freqHz: unselected, mode: null, filterNum: null, dataMode: null },
+          },
           fieldStatus: {
             ...state.fieldStatus,
             'main.freqHz': state.fieldStatus!['main.vfoA.freqHz'],
             'main.unselectedVfo.freqHz': state.fieldStatus!['main.vfoB.freqHz'],
           },
-        } as ServerState;
+        };
       };
       acceptedState = relative(14_074_000, 7_074_000, 1);
       const command = store.beginCommand({
