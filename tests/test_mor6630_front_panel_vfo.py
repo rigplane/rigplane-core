@@ -72,7 +72,7 @@ async def test_relative_vfo_follows_selection_without_naming_it(
         body = frame[4:-1]
         sent.append(body)
         await radio._civ_runtime._send_ptt_accounted(
-            transport, frame, parse_civ_frame(frame)
+            transport, frame, parse_civ_frame(frame), frame
         )
         raw = sim._dispatch_civ(body[0], body[1:], frame[3])
         if raw is None:
@@ -328,7 +328,7 @@ async def _unknown_letter_usb_session(
         body = frame[4:-1]
         sent.append(body)
         await radio._civ_runtime._send_ptt_accounted(
-            transport, frame, parse_civ_frame(frame)
+            transport, frame, parse_civ_frame(frame), frame
         )
         raw = sim._dispatch_civ(body[0], body[1:], frame[3])
         if raw is None:
