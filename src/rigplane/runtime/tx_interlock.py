@@ -655,8 +655,7 @@ def check_receive_only_frame(
 
     Pure admission beside the TX-interlock policy. ``admitted_bodies`` is
     the profile's exact admitted bare bodies
-    (``RadioProfile.receive_only_bodies``: declared ``get_*`` reads that
-    stay plain reads, ``allowed_writes`` entries, the four stops) —
+    (``RadioProfile.receive_only_bodies``: the spec's ``allowed`` set) —
     ``None`` (every profile without the ``[receive_only]`` table) keeps
     today's behaviour: one ``None`` test, no parsing, no profile import.
     The frame is admitted only if it is one well-formed envelope addressed

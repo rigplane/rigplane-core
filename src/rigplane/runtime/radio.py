@@ -4745,6 +4745,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Fire-and-forget SET command.
         """
         self._check_connected()
+        if value != 0 and self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused tune must leave no transmission of ours behind.
+            raise receive_only_refusal("Tuner")
         civ = self._commands.set_tuner_status(value, to_addr=self._radio_addr)
         if value == 0 or self._local_tx_work is None:
             await self._send_civ_raw(civ, wait_response=False)
@@ -6175,6 +6179,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         admit_cw_text(self.profile, text)
         self._check_connected()
+        if self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused text must leave no transmission of ours behind.
+            raise receive_only_refusal("CW text")
         frames = self._commands.send_cw(text, to_addr=self._radio_addr)
 
         async def send_frames(
