@@ -104,9 +104,19 @@ async def rigctld(
         await server.stop()
 
 
-def _channel(server: RigctldServer, ws: _FakeWs, owner: str = _OWNER) -> Any:
+def _channel(
+    server: RigctldServer,
+    ws: _FakeWs,
+    owner: str = _OWNER,
+    *,
+    datachannel: bool = False,
+) -> Any:
     handler = RigctlChannelHandler(
-        cast(Connection, ws), server.open_channel, owner, _PEER
+        cast(Connection, ws),
+        server.open_channel,
+        owner,
+        _PEER,
+        datachannel=datachannel,
     )
     return asyncio.create_task(handler.run())
 
