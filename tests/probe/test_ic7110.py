@@ -14,6 +14,7 @@ from rigplane.cli import _probe, _rigs_dir, main, probe_main
 from rigplane.cli._probe import _civ_exchange
 from rigplane.commands import build_civ_frame
 from rigplane.commands.command_spec import AbsentCommandSpec, CivCommandSpec
+from rigplane.probe import render
 from rigplane.probe.checks import ChecksRequest
 from rigplane.probe.model import ProbeFile
 from rigplane.probe.readlist import ReadRequest, build_read_plan
@@ -226,8 +227,9 @@ async def test_declared_only_skips_undeclared_transceiver_id() -> None:
         },
     )
     plan = build_read_plan(config)
-    assert [item.body for item in plan.asked] == [b"\x02", b"\x03", b"\x04"]
+    assert [item.body for item in plan.asked] == [b"\x03", b"\x04"]
     assert {item.name for item in plan.skipped} == {
+        "get_band_edges",
         "get_extra",
         "get_transceiver_id",
     }
@@ -546,12 +548,10 @@ def test_sidecar_rejects_before_open(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_core_help_names_ic7110_usb_keying() -> None:
-    from rigplane.probe import render as _render
-
-    core_help = _render.probe_help(core=True)
+    core_help = render.probe_help(core=True)
     assert "IC-7110" in core_help
-    assert "does not transmit" in core_help
+    assert "and key the radio" in core_help
     assert "DTR" in core_help and "RTS" in core_help
     assert "USB SEND" in core_help and "OFF" in core_help
-    assert "IC-7110" not in _render.probe_help()
+    assert "IC-7110" not in render.probe_help()
     assert "IC-7110" not in _probe.build_probe_parser().format_help()

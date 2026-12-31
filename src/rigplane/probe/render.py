@@ -145,10 +145,10 @@ one is yours. You can also name the model and port yourself:
 """
     if core:
         text += (
-            "The experimental IC-7110 check sends read commands only"
-            " and does not transmit.\n"
-            "A USB driver may pulse DTR or RTS when the port opens,"
-            " so USB SEND and USB keying must be OFF on the IC-7110 first.\n"
+            "The experimental IC-7110 check sends read commands only.\n"
+            "A USB driver may still pulse DTR or RTS when the port opens and key"
+            " the radio,\nso USB SEND and USB keying must be OFF on the IC-7110"
+            " first.\n"
         )
     return text
 

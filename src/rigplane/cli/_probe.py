@@ -695,10 +695,7 @@ async def execute(
             checks=checks,
         )
     )
-    try:
-        sys.stdout.flush()
-    except Exception:
-        pass
+    sys.stdout.flush()  # the warning must be out before the port opens
     if not yes and not _is_yes(ask("Continue? [Y/n] ")):
         return 0
 
