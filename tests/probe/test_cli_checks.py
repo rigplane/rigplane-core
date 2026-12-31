@@ -1204,7 +1204,10 @@ def test_start_screen_with_checks_does_not_claim_read_only() -> None:
         "Radio profile: FT-991A    Port: COM5 @ 38400\n"
         "This run asks about 140 read questions, one at a time, "
         "usually under a minute.\n"
-        "The read part changes nothing and never transmits; each optional check "
-        "after it asks you first. Press Ctrl-C at any time to stop.\n"
+        "The read part sends no command that transmits or changes a setting; "
+        "each optional check after it asks you first. "
+        "Opening the port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first. "
+        "Press Ctrl-C at any time to stop.\n"
         "Continue? [Y/n] "
     )

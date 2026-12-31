@@ -232,6 +232,44 @@ def test_discovery_announcement_mentions_read_only_identity() -> None:
     assert text.isascii()
 
 
+def test_discovery_announcement_carries_keying_precaution() -> None:
+    text = render.discovery_announcement()
+    assert "sends no command that transmits" in text
+    assert "DTR" in text and "RTS" in text
+    assert "switch that off first" in text
+    assert "never transmits" not in text
+    assert "does not transmit" not in text
+
+
+async def test_scan_prints_precaution_before_opening_ports(
+    tmp_path: Path,
+) -> None:
+    # MOR-7013 C: with no port the scan opens every USB port itself,
+    # so the DTR/RTS precaution must print before discovery runs.
+    from rigplane.cli._probe import select_radio
+
+    emitted: list[str] = []
+
+    async def discover_after_precaution() -> list:
+        assert any("DTR" in line and "RTS" in line for line in emitted)
+        return []
+
+    result = await select_radio(
+        rigs=RIGS,
+        rigs_dir=tmp_path,
+        profile_name=None,
+        baud_override=None,
+        address_override=None,
+        yes=True,
+        is_tty=True,
+        ask=lambda prompt: "y",
+        emit=emitted.append,
+        discover=discover_after_precaution,
+    )
+    assert result == 3
+    assert any("switch that off first" in line for line in emitted)
+
+
 def test_found_line_format() -> None:
     assert render.found_line("FT-991A", "COM5") == "Found: FT-991A on COM5"
     assert render.confirm_radio_prompt() == "Is this your radio? [Y/n] "

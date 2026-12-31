@@ -1212,3 +1212,172 @@ async def test_send_gate_refuses_a_body_off_the_allow_list() -> None:
             attribute=lambda chunk: True,
             garbled=lambda chunk: False,
         )
+
+
+async def test_answer_after_many_strays_is_found() -> None:
+    # MOR-7013 A: a scope left on sends a burst of pushes (11 frames
+    # per waveform) before the answer; only the reply deadline ends
+    # the wait, so the answer still settles the row. The report keeps
+    # only the first few pushes. The fake clock advances on every
+    # exchange call, the way the timestamp test next door drives time.
+    from unittest.mock import patch
+
+    config = _load("ftx1")
+    now = [1000.0]
+    pending: list[bytes | None] = []
+    freq_calls = 0
+
+    async def exchange(request: bytes | None, timeout: float) -> bytes | None:
+        nonlocal freq_calls
+        now[0] += 0.01
+        if request is not None:
+            if request == b"ID;":
+                return b"ID0840;"
+            if request == b"FA;":
+                freq_calls += 1
+                if freq_calls == 2:
+                    pending.extend([b"TX0;"] * 30 + [b"FA14074000;"])
+                    return pending.pop(0)
+                return b"FA14074000;"
+            return b"?;"
+        if pending:
+            return pending.pop(0)
+        return None
+
+    with patch("time.monotonic", side_effect=lambda: now[0]):
+        report = await runner.run_probe(
+            config,
+            config_toml_sha256="0" * 64,
+            exchange=exchange,
+            port_kind="usb",
+            baud=YAESU_BAUD,
+            label="",
+            include_private=False,
+            gap_s=GAP,
+            timeout_s=TIMEOUT,
+            items=_subset(config, "get_freq"),
+        )
+    assert [row.outcome for row in report.file.commands] == ["data"]
+    assert report.file.commands[0].reply_hex == b"FA14074000;".hex()
+    assert report.aborted is None
+    assert [row.hex for row in report.file.unsolicited] == [b"TX0;".hex()] * 8
+
+
+async def test_endless_strays_end_at_the_deadline() -> None:
+    # MOR-7013 A: pushes that never stop end the wait at the reply
+    # deadline; the row is unsolicited and the run goes on. The fake
+    # clock reaches the short window after a few exchange calls, so
+    # no real time passes.
+    from unittest.mock import patch
+
+    config = _load("ftx1")
+    now = [1000.0]
+    freq_calls = 0
+
+    async def exchange(request: bytes | None, timeout: float) -> bytes | None:
+        nonlocal freq_calls
+        now[0] += 0.01
+        if request == b"ID;":
+            return b"ID0840;"
+        if request == b"FA;":
+            freq_calls += 1
+            if freq_calls == 2:
+                return b"TX0;"
+            return b"FA14074000;"
+        if request is None:
+            return b"TX0;"
+        return b"?;"
+
+    with patch("time.monotonic", side_effect=lambda: now[0]):
+        report = await runner.run_probe(
+            config,
+            config_toml_sha256="0" * 64,
+            exchange=exchange,
+            port_kind="usb",
+            baud=YAESU_BAUD,
+            label="",
+            include_private=False,
+            gap_s=GAP,
+            timeout_s=SHORT_TIMEOUT,
+            items=_subset(config, "get_freq"),
+        )
+    assert [row.outcome for row in report.file.commands] == ["unsolicited"]
+    assert report.file.commands[0].reply_hex is None
+    assert report.aborted is None
+    assert [row.hex for row in report.file.unsolicited] == [b"TX0;".hex()] * 5
+
+
+async def test_broken_link_leaves_after_snapshot_unobserved() -> None:
+    # MOR-7013 B: when the run stops before the second snapshot, every
+    # name stays not observed instead of repeating the first snapshot,
+    # and nothing counts as changed.
+    from rigplane.probe.model import ProbeFile
+
+    config = _load("ftx1")
+
+    async def exchange(request: bytes | None, timeout: float) -> bytes | None:
+        if request == b"ID;":
+            return b"ID0840;"
+        if request == b"FA;":
+            return b"FA14074000;"
+        if request == b"KS;":
+            raise OSError("device is gone")
+        if request is None:
+            return None
+        return b"?;"
+
+    report = await runner.run_probe(
+        config,
+        config_toml_sha256="0" * 64,
+        exchange=exchange,
+        port_kind="usb",
+        baud=YAESU_BAUD,
+        label="",
+        include_private=False,
+        gap_s=GAP,
+        timeout_s=TIMEOUT,
+        items=_subset(config, "get_freq", "get_keyer_speed"),
+    )
+    assert "Transport error" in (report.aborted or "")
+    before = report.file.snapshot.before
+    after = report.file.snapshot.after
+    assert set(after) == set(before)
+    assert any(value is not None for value in before.values())
+    assert all(value is None for value in after.values())
+    assert report.file.snapshot.changed == []
+    file = ProbeFile.from_json(report.file.to_json())
+    assert all(value is None for value in file.snapshot.after.values())
+    assert file.snapshot.changed == []
+
+
+async def test_completed_run_after_snapshot_stays_observed() -> None:
+    # MOR-7013 B: a run that reads the second snapshot keeps its
+    # values; equal values are a match, neither a change nor unobserved.
+    config = _load("ftx1")
+
+    async def exchange(request: bytes | None, timeout: float) -> bytes | None:
+        if request == b"ID;":
+            return b"ID0840;"
+        if request == b"FA;":
+            return b"FA14074000;"
+        if request is None:
+            return None
+        return b"?;"
+
+    report = await runner.run_probe(
+        config,
+        config_toml_sha256="0" * 64,
+        exchange=exchange,
+        port_kind="usb",
+        baud=YAESU_BAUD,
+        label="",
+        include_private=False,
+        gap_s=GAP,
+        timeout_s=TIMEOUT,
+        items=_subset(config, "get_freq"),
+    )
+    assert report.aborted is None
+    assert report.file.snapshot.before["get_freq"] == "FA14074000;"
+    assert report.file.snapshot.after["get_freq"] == "FA14074000;"
+    assert all(value is not None for value in report.file.snapshot.after.values())
+    assert report.file.snapshot.changed == []

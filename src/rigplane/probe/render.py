@@ -131,8 +131,9 @@ def probe_help(prog: str = DEFAULT_PROBE_PROG, *, core: bool = False) -> str:
         "It sends no command that\nchanges a setting, transmits, starts the tuner"
         " or writes to radio memory."
         if core
-        else "It does not\nchange any setting, does not transmit, does not start the"
-        " tuner and does not\nwrite to radio memory."
+        else "It sends no command that\ntransmits, changes a setting, starts the"
+        " tuner or writes to radio memory.\nOpening the port can still pulse"
+        " DTR or RTS; if your radio keys from\nthose lines, switch that off first."
     )
     text = f"""{prog} - record how your radio answers, into one file you can send to us.
 
@@ -167,7 +168,12 @@ def start_screen(
     declared_only: bool = False,
 ) -> str:
     """The screen shown before the read pass starts (``checks``: checks follow)."""
-    title, promise = ("READ ONLY", "It changes nothing and never transmits.")
+    title, promise = (
+        "READ ONLY",
+        "It sends no command that transmits or changes a setting. "
+        "Opening the port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first.",
+    )
     if declared_only:
         promise = (
             "CI-V read requests only. Before opening the port, set USB SEND, "
@@ -177,8 +183,10 @@ def start_screen(
     if checks:
         title = "read, then optional checks"
         promise = (
-            "The read part changes nothing and never transmits; "
-            "each optional check after it asks you first."
+            "The read part sends no command that transmits or changes a setting; "
+            "each optional check after it asks you first. "
+            "Opening the port can still pulse DTR or RTS; "
+            "if your radio keys from those lines, switch that off first."
         )
     return (
         f"RigPlane radio probe - {title}\n"
@@ -360,11 +368,17 @@ def closing_line(path: str, *, declared_only: bool = False) -> str:
 
 
 def discovery_announcement() -> str:
-    """The lines printed before scanning USB serial ports for the radio."""
+    """The lines printed before scanning USB serial ports for the radio.
+
+    The scan itself opens every port, so the DTR/RTS precaution prints
+    here, before the first open, not only on the later start screen.
+    """
     return (
         "Looking for your radio on USB serial ports...\n"
         "This only asks each port a read-only identity question; "
-        "it changes nothing.\n"
+        "it sends no command that transmits or changes a setting.\n"
+        "Opening a port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first.\n"
     )
 
 
