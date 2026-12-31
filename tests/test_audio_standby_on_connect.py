@@ -576,6 +576,66 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
 
 
 @pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator and audio adoption")
+async def test_stop_rx_drops_packet_queued_during_stop() -> None:
+    """A DATA packet arriving while RX stops must not stay queued (MOR-7001)."""
+    sim = MockIcomRadio(enable_audio=True)
+    async with _session(sim) as radio:
+        standby = await _await_audio_standby(radio)
+        received: list = []
+        await radio.start_rx(received.append)
+        assert radio._audio_transport is standby  # noqa: SLF001
+        stream = radio._audio_stream  # noqa: SLF001
+        assert stream is not None
+        orig_stop_rx = stream.stop_rx
+
+        async def stop_rx_with_late_packet() -> None:
+            await orig_stop_rx()
+            # The discard flag is already set before the await, so this
+            # DATA datagram arriving while the stream stops is dropped.
+            standby._handle_packet(standby._build_control(ptype=0, seq=0))  # noqa: SLF001
+
+        stream.stop_rx = stop_rx_with_late_packet  # type: ignore[method-assign]
+        await radio.stop_rx()
+        assert standby._packet_queue.qsize() == 0  # noqa: SLF001
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator streams RX audio for seconds")
+async def test_stop_rx_during_restart_keeps_new_rx_live() -> None:
+    """A start_rx racing an in-flight stop_rx must stay live (MOR-7001)."""
+    sim = MockIcomRadio(enable_audio=True, substream_discovery="ping")
+    async with _session(sim) as radio:
+        standby = await _await_audio_standby(radio)
+        first: list = []
+        await radio.start_rx(first.append)
+        assert radio._audio_transport is standby  # noqa: SLF001
+        stream = radio._audio_stream  # noqa: SLF001
+        assert stream is not None
+        second: list = []
+        orig_stop_rx = stream.stop_rx
+
+        async def stop_rx_with_restart() -> None:
+            await orig_stop_rx()
+            # The stream is IDLE and the old stop has not resumed yet:
+            # a concurrent start_rx re-arms live RX in this window.
+            await radio.start_rx(second.append)
+
+        stream.stop_rx = stop_rx_with_restart  # type: ignore[method-assign]
+        try:
+            await radio.stop_rx()
+            assert standby._discard_data_packets is False  # noqa: SLF001
+            await await_until(
+                lambda: any(packet is not None for packet in second),
+                timeout=10.0,
+                description="restarted RX delivers live audio",
+            )
+        finally:
+            stream.stop_rx = orig_stop_rx  # type: ignore[method-assign]
+            await radio.stop_rx()
+
+
+@pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP endpoint attach without a radio")
 async def test_establish_then_close_leaves_no_socket_or_task() -> None:
     """Closing a fresh standby releases its socket and retires its task."""

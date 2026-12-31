@@ -4,14 +4,80 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
+  advanceWheel,
   freqTickDecimals,
   getDragInterval,
+  idleWheel,
   isRadioOwnedWindowScope,
   freqFromPixel,
   nativeWidthFromSpanChoice,
+  wheelPacket,
 } from '../spectrum-logic';
 import { isSpanApplicable } from '../spectrum-toolbar-logic';
 import fixture from '../../../../../contracts/scope-mode-families.json';
+
+describe('Panorama wheel sequences', () => {
+  const input = {
+    timeStamp: 0, deltaMode: 0, deltaX: 0, deltaY: -100, shiftKey: false,
+    ctrlKey: false, altKey: false, metaKey: false, defaultPrevented: false,
+  };
+
+  function sequence() {
+    let state = idleWheel;
+    return (timeStamp: number, deltaX: number, deltaY: number, deltaMode = 0) => {
+      const packet = wheelPacket({ ...input, timeStamp, deltaMode, deltaX, deltaY });
+      if (!packet) throw new Error('Expected a valid wheel packet');
+      state = advanceWheel(state, packet);
+      return state.step;
+    };
+  }
+
+  it.each([
+    [-4.000244, 0], [-0.1, 1], [-33.33, 0], [-100, 0], [-1, 2],
+  ])('steps once for a notch of %f in mode %i', (deltaY, mode) => {
+    const wheel = sequence();
+    expect(wheel(0, 0, deltaY, mode)).toBe(1);
+    expect(wheel(100, 0, -deltaY, mode)).toBe(-1);
+  });
+
+  it('steps twice for two slow notches 100 ms apart', () => {
+    const wheel = sequence();
+    expect([wheel(0, 0, -4.000244), wheel(100, 0, -4.000244)]).toEqual([1, 1]);
+  });
+
+  it('steps once for six 8 px packets with two small diagonal packets', () => {
+    const wheel = sequence();
+    expect([2, 8, 8, 8, 2, 8, 8, 8].map((y, i) => wheel(i * 10, y === 2 ? 1 : 0, -y)))
+      .toEqual([0, 0, 0, 0, 0, 1, 0, 0]);
+  });
+
+  it('ignores sideways packets in a vertical sequence and resets residue on reversal', () => {
+    const wheel = sequence();
+    expect(wheel(0, 0, 32)).toBe(-1);
+    expect(wheel(10, 0, 24)).toBe(0);
+    expect(wheel(20, 60, 40)).toBe(0);
+    expect(wheel(30, 0, -16)).toBe(0);
+    expect(wheel(40, 0, -16)).toBe(1);
+    expect(wheel(50, 0, -31)).toBe(0);
+    expect(wheel(60, 0, -100)).toBe(1);
+  });
+
+  it('uses CSS pixels and keeps the horizontal lock until 250 ms of quiet', () => {
+    const wheel = sequence();
+    expect(wheel(0, 0.15, 0, 1)).toBe(0);
+    expect(wheel(249, 0, -100)).toBe(0);
+    expect(wheel(499, 0, -100)).toBe(1);
+    expect(wheelPacket({ ...input, deltaMode: 2, deltaX: 0.5, deltaY: -1 }))
+      .toMatchObject({ x: 400, y: -800 });
+  });
+
+  it('does not admit consumed, empty or invalid packets', () => {
+    for (const overrides of [{ defaultPrevented: true }, { deltaY: 0 }, { timeStamp: NaN },
+      { deltaX: Infinity }, { deltaY: NaN }, { deltaMode: 3 }, { deltaY: Number.MAX_VALUE, deltaMode: 2 }]) {
+      expect(wheelPacket({ ...input, ...overrides })).toBeNull();
+    }
+  });
+});
 
 describe('freqTickDecimals', () => {
   it('keeps kHz resolution for wide windows', () => {
