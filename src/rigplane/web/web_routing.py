@@ -22,12 +22,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
-from rigplane.runtime.controller_authority import (
-    ControllerAuthority,
-    ControllerError,
-    received_in_doubt,
-)
-from rigplane.runtime.local_tx_work import ReceivedWork, received_work_is_current
+from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.local_tx_work import ReceivedWork, running_received_work
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.tx_interlock import (
     is_exact_raw_transmission_end_frame,
@@ -1038,13 +1034,8 @@ async def dispatch_http_with_controller_gate(
         received = server.note_received_work(
             (headers or {}).get("x-rigplane-controller")
         )
-    current = received_work_is_current.set(received.is_current)
-    doubt = received_in_doubt.set(received.in_doubt)
-    try:
+    with running_received_work(received):
         await _dispatch_gated(server, writer, method, path, headers, reader, query)
-    finally:
-        received_in_doubt.reset(doubt)
-        received_work_is_current.reset(current)
 
 
 async def _dispatch_gated(
