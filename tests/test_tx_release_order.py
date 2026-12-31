@@ -622,6 +622,8 @@ async def test_a_press_that_expires_at_the_write_is_answered_as_refused(
     assert _ON not in wire.written
     assert [reply["ok"] for reply in web.replies] == [False]
     assert desk.holder() is None
+    await (await desk.authority.submit_force_off()).wait_settlement()
+    assert wire.written == [_OFF]
 
 
 async def test_a_key_refused_at_receipt_stays_refused(

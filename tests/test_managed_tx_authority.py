@@ -348,6 +348,25 @@ async def test_the_bound_starts_only_once_a_release_reached_the_radio() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_refused_key_does_not_start_the_release_bound() -> None:
+    """No release was attempted yet, and none of the attempts gets through."""
+    probe = _Answering(False)
+    managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    probe.clock = clock
+    lane.results.append(ActuationResult.REJECTED)
+    lane.results.extend([ActuationResult.UNCERTAIN] * 60)
+    await managed.ptt_down("owner")
+    assert (await managed.snapshot()).state.release_required
+    probe.answers, lane.error = True, ATTEMPT_EXPIRED_ERROR
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.error = None
+    await _retry_ticks(clock, wakeup, 6)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
 async def test_a_new_stop_starts_the_release_bound_over() -> None:
     managed, clock, wakeup, lane = await _owed_release(_Answering(True))
     await _retry_ticks(clock, wakeup, 2)

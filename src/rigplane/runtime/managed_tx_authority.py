@@ -2139,8 +2139,13 @@ class ManagedTxAuthority:
             self._release_answering_since = None
             return False
         if self._release_answering_since is None:
-            # The bound counts only from a release that reached the radio.
-            if self._state.last_error in (
+            # The bound counts only from a release that reached the radio: not
+            # from a refused key, whose release was not attempted yet.
+            last = self._state.last_actuation
+            if (
+                last is not None
+                and last.operation is not ActuationOperation.FORCE_RECEIVE
+            ) or self._state.last_error in (
                 ATTEMPT_EXPIRED_ERROR,
                 STALE_BEFORE_DISPATCH_ERROR,
             ):
