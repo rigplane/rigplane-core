@@ -564,6 +564,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
+        # Session-owned until the first successful RX/TX adoption.
+        self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
@@ -1894,6 +1896,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1924,7 +1929,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:

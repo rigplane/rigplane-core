@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Over LAN, the program now keeps the radio's audio channel alive from session start even when nobody is listening: it answers the radio's audio keep-alive pings and discards incoming audio until a listener starts, so the radio never sends to a port where nothing listens. The audio stream itself still opens on demand. (MOR-6892)
 - A PTT press that is still waiting for a slow radio or a lost link is cancelled by a release, Stop, a closed connection or its own time limit, whichever client or CAT program sent it; before, the radio could start transmitting after the release. A release takes effect as soon as it arrives, also from a TCI program that has commands waiting. CW text and tuning received before a Stop are not started. (MOR-6862)
 - RigPlane stops repeating an unconfirmed release only after one that was really sent to the radio. (MOR-6862)
 - CW text or a tune that waited on the control channel during a network cut is refused instead of going on the air when the link returns, seconds after the operator saw it fail. The same requests and a latched `transmit_on` sent over HTTP are refused when they reach the server during the cut or in about 2 seconds after it; an HTTP request that arrives later is still accepted. The answer is `controller_not_ready`. A held PTT, every release and Stop, CAT programs and clients without a controller session work as before. (MOR-6805)
