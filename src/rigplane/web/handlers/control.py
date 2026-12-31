@@ -46,7 +46,6 @@ from ...runtime.controller_authority import (
     ControllerError,
     ControllerTicket,
     received_in_doubt,
-    received_stamped,
 )
 from ...core.state_store import FreshnessState, StateStore
 from ..monitor_mute import MonitorMuteState, apply_monitor_mute  # noqa: TID251
@@ -817,25 +816,6 @@ def starts_transmission(name: str, params: Mapping[str, Any]) -> bool:
     )
 
 
-def _refuse_stale_control_command(name: str, params: Mapping[str, Any]) -> bool:
-    """True when a stale control command is refused (MOR-6982).
-
-    The exemptions are the existing predicates, no new list: reads
-    (``get_*``), transmission ends
-    (:func:`is_typed_transmission_end_command`) and stops (``stop_cw_text``
-    and a tuner stop). Everything else — frequency, mode and PTT commands
-    included — is refused with ``controller_not_ready`` when its send mark
-    judges it stale.
-    """
-    if name.startswith("get_") or name == "stop_cw_text":
-        return False
-    if not isinstance(params, Mapping):
-        return True
-    if is_tuner_stop(name, params.get("value")):
-        return False
-    return not is_typed_transmission_end_command(name, params)
-
-
 def _strict_memory_address(
     params: Mapping[str, Any], memory: MemoryProfile
 ) -> tuple[int, int]:
@@ -898,13 +878,6 @@ class _PendingControlCommand:
     is_current: Callable[[], bool] | None = None
     #: Whether the controller link was in doubt when the frame was received.
     in_doubt: bool = False
-    #: Whether the frame carried a send mark that judged stale (MOR-6982).
-    stale: bool = False
-    #: Whether the frame carried a send mark at all (stamps replace the
-    #: heartbeat gap rule for its message).
-    stamped: bool = False
-    #: The stale command's age in ms, for the refusal log.
-    stale_age_ms: float | None = None
 
 
 def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
@@ -1384,28 +1357,13 @@ class ControlHandler:
                 opcode, payload = await self._ws.recv()
                 if opcode != WS_OP_TEXT:
                     continue
-                # What the connection judged when this text arrived (plain
-                # attributes on any other transport read as unstamped).
-                stamped = getattr(self._ws, "last_text_stamped", False) is True
-                stale = (
-                    stamped
-                    and getattr(self._ws, "last_text_stale", False) is True
-                )
-                age_ms = getattr(self._ws, "last_text_age_ms", None)
-                if type(age_ms) not in (int, float):
-                    age_ms = None
                 try:
                     text = payload.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     logger.debug("control: invalid UTF-8: %s", exc)
                     continue
                 await self._handle_text(
-                    text,
-                    commands=commands,
-                    ingress_reply_failed=ingress_reply_failed,
-                    stale=stale,
-                    stamped=stamped,
-                    stale_age_ms=age_ms,
+                    text, commands=commands, ingress_reply_failed=ingress_reply_failed
                 )
         except EOFError:
             pass
@@ -1438,16 +1396,9 @@ class ControlHandler:
                     continue
             scope = received_work_is_current.set(item.is_current)
             doubt = received_in_doubt.set(item.in_doubt)
-            stamped = received_stamped.set(item.stamped)
             try:
-                await self._handle_message(
-                    msg,
-                    ptt_key=ptt_key,
-                    stale=item.stale,
-                    stale_age_ms=item.stale_age_ms,
-                )
+                await self._handle_message(msg, ptt_key=ptt_key)
             finally:
-                received_stamped.reset(stamped)
                 received_in_doubt.reset(doubt)
                 received_work_is_current.reset(scope)
                 if ptt_key is not None and self._managed_tx_authority is not None:
@@ -1632,9 +1583,6 @@ class ControlHandler:
         *,
         commands: asyncio.Queue[_PendingControlCommand | None] | None = None,
         ingress_reply_failed: Callable[[], None] | None = None,
-        stale: bool = False,
-        stamped: bool = False,
-        stale_age_ms: float | None = None,
     ) -> None:
         try:
             msg = decode_json(text)
@@ -1694,31 +1642,19 @@ class ControlHandler:
         elif kind == "unsubscribe":
             await self._handle_unsubscribe(msg)
         elif commands is None:
-            await self._handle_message(msg, stale=stale, stale_age_ms=stale_age_ms)
+            await self._handle_message(msg)
         else:
             authority = self._managed_tx_authority
             commands.put_nowait(
                 _PendingControlCommand(
                     msg,
-                    # A stale key-down registers no waiting key, cancels
-                    # nothing and ends nothing; its refusal still answers
-                    # in the reply order from the worker.
-                    None if stale else self._receive_ptt_key(msg),
+                    self._receive_ptt_key(msg),
                     stop,
                     authority.receive_work()
                     if authority is not None and _starts_local_tx_work(msg)
                     else None,
-                    # A stamped message replaces the heartbeat gap rule
-                    # for itself: stamps know better.
-                    False
-                    if stamped
-                    else (
-                        self._ticket is not None
-                        and self._ticket.authority.link_in_doubt(self._ticket)
-                    ),
-                    stale,
-                    stamped,
-                    stale_age_ms,
+                    self._ticket is not None
+                    and self._ticket.authority.link_in_doubt(self._ticket),
                 )
             )
 
@@ -1758,14 +1694,10 @@ class ControlHandler:
         msg: dict[str, Any],
         *,
         ptt_key: TxKey | None = None,
-        stale: bool = False,
-        stale_age_ms: float | None = None,
     ) -> None:
         msg_type = msg.get("type")
         if msg_type == "cmd":
-            await self._handle_command(
-                msg, ptt_key=ptt_key, stale=stale, stale_age_ms=stale_age_ms
-            )
+            await self._handle_command(msg, ptt_key=ptt_key)
         elif msg_type == "ping":
             await self._send_direct(encode_json({"type": "pong"}))
         else:
@@ -1916,8 +1848,6 @@ class ControlHandler:
         msg: dict[str, Any],
         *,
         ptt_key: TxKey | None = None,
-        stale: bool = False,
-        stale_age_ms: float | None = None,
     ) -> None:
         cmd_id = msg.get("id", "")
         name = msg.get("name", "")
@@ -1964,20 +1894,6 @@ class ControlHandler:
                 await self._send_command_failure(cmd_id, name, exc)
                 return
 
-        if stale:
-            # Judged when it arrived: paced coalescing must neither delay
-            # the refusal nor merge it into a later frame. The worker runs
-            # FIFO, so the reply keeps its place in the reply order.
-            await self._dispatch_command(
-                cmd_id,
-                name,
-                params,
-                ptt_key=ptt_key,
-                stale=True,
-                stale_age_ms=stale_age_ms,
-            )
-            return
-
         # ── Server-side rate limiting (per client, per command) ──
         # Only pace SET commands (continuous slider/knob drag). GET and
         # read-only commands pass through. MOR-1427: a command arriving
@@ -2021,9 +1937,7 @@ class ControlHandler:
                 return
             self._cmd_last[key] = now
 
-        await self._dispatch_command(
-            cmd_id, name, params, ptt_key=ptt_key, stale=stale, stale_age_ms=stale_age_ms
-        )
+        await self._dispatch_command(cmd_id, name, params, ptt_key=ptt_key)
 
     def _coalesce_key(self, name: str, params: dict[str, Any]) -> str:
         """Coalescing-bucket key for a SET command (MOR-1499).
@@ -2187,26 +2101,10 @@ class ControlHandler:
         *,
         ptt_key: TxKey | None = None,
         ingress_reply_failed: Callable[[], None] | None = None,
-        stale: bool = False,
-        stale_age_ms: float | None = None,
     ) -> None:
         """Validate, enqueue, and ACK a single command."""
         if name not in self._COMMANDS:
             await self._send_unknown_command(cmd_id, name)
-            return
-
-        if stale and _refuse_stale_control_command(name, params):
-            # Refused where it arrived in the reply order (MOR-6982): a
-            # stale key-down registered no waiting key above, and cancels
-            # and ends nothing here.
-            age = "?" if stale_age_ms is None else f"{stale_age_ms:.0f}"
-            logger.warning("control: stale %s refused, age %s ms", name, age)
-            await self._send_command_failure(
-                cmd_id,
-                name,
-                ControllerError("controller_not_ready", 503),
-                announce=False,
-            )
             return
 
         early = ingress_reply_failed is not None
@@ -2358,27 +2256,21 @@ class ControlHandler:
         )
 
     async def _send_command_failure(
-        self, cmd_id: Any, name: str, exc: Exception, *, announce: bool = True
+        self, cmd_id: Any, name: str, exc: Exception
     ) -> None:
-        # A caller that already logged the refusal (a stale command, with
-        # its age) passes ``announce=False`` so it is logged once.
-        if announce:
-            if isinstance(exc, _PROGRAMMER_ERRORS):
-                logger.error(
-                    "control: command %r failed with a programmer error: %s",
-                    name,
-                    exc,
-                    exc_info=exc,
-                )
-            elif isinstance(exc, _ManagedPttRefused):
-                logger.warning(
-                    "control: command %r failed: %s code=%s",
-                    name,
-                    exc,
-                    exc.reason.value,
-                )
-            else:
-                logger.warning("control: command %r failed: %s", name, exc)
+        if isinstance(exc, _PROGRAMMER_ERRORS):
+            logger.error(
+                "control: command %r failed with a programmer error: %s",
+                name,
+                exc,
+                exc_info=exc,
+            )
+        elif isinstance(exc, _ManagedPttRefused):
+            logger.warning(
+                "control: command %r failed: %s code=%s", name, exc, exc.reason.value
+            )
+        else:
+            logger.warning("control: command %r failed: %s", name, exc)
         message = str(exc)
         if isinstance(exc, CwTextSendCancelledError):
             # MOR-3700: a CW stop or a transmit abort ended the send.

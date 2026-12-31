@@ -112,10 +112,6 @@ class _Session:
 _current: ContextVar[ControllerTicket | None] = ContextVar("controller", default=None)
 #: Whether the link was in doubt when the request being handled was received.
 received_in_doubt: ContextVar[bool] = ContextVar("received_in_doubt", default=False)
-#: Whether the message being handled carried a send stamp (MOR-6982).
-#: A stamped message replaces the heartbeat gap rule for itself: stamps
-#: know better than the lease's heartbeats.
-received_stamped: ContextVar[bool] = ContextVar("received_stamped", default=False)
 
 
 @contextmanager

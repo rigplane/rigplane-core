@@ -31,13 +31,6 @@ class ReceivedWork(NamedTuple):
     is_current: CurrencyCheck | None
     #: Whether the link of the controller session that sent it was in doubt.
     in_doubt: bool
-    #: Whether the request's send stamp judged it stale (MOR-6982): sent
-    #: before the end of the latest break, received at or after that end,
-    #: 0.3 s old or more.
-    stale: bool = False
-    #: Whether the request carried a send stamp at all. Stamps replace the
-    #: heartbeat gap rule for their message (``in_doubt`` reads False).
-    stamped: bool = False
 
 
 async def _drain(task: asyncio.Task[object]) -> None:

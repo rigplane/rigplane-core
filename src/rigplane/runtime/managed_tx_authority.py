@@ -17,7 +17,6 @@ from rigplane.runtime.controller_authority import (
     ControllerError,
     ControllerTicket,
     received_in_doubt,
-    received_stamped,
 )
 from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
@@ -717,10 +716,7 @@ class ManagedTxAuthority:
             self._controller.validate_positive(controller_ticket)
             if action == "transmit_on" and (
                 received_in_doubt.get()
-                or (
-                    self._controller.link_in_doubt(controller_ticket)
-                    and not received_stamped.get()
-                )
+                or self._controller.link_in_doubt(controller_ticket)
             ):
                 # Nobody holds it, so its release would not follow (MOR-6805).
                 logger.warning("transmit_on refused: sent before or in a link gap")
