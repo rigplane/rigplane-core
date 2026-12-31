@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from rigplane.web.api_channel import SEND_HIGH_WATER_BYTES
 from rigplane.web.handlers.audio import AudioBroadcaster, AudioHandler
 from rigplane.web.transport import BackpressureSource
@@ -39,11 +41,12 @@ async def _send_all(handler: AudioHandler, frames: list[bytes]) -> None:
     await sender
 
 
-def _frames(first: int, count: int) -> list[bytes]:
-    return [bytes([index]) * 1928 for index in range(first, first + count)]
+def _frames(first: int, count: int, size: int = 1928) -> list[bytes]:
+    return [bytes([index]) * size for index in range(first, first + count)]
 
 
-async def test_a_stalled_data_channel_holds_a_bounded_backlog() -> None:
+@pytest.mark.parametrize("size", [1928, 3848, 168], ids=["pcm", "stereo", "opus"])
+async def test_a_stalled_data_channel_holds_a_bounded_backlog(size: int) -> None:
     channel = _DataChannel()
     assert isinstance(channel, BackpressureSource)
     broadcaster = AudioBroadcaster(None)
@@ -52,16 +55,17 @@ async def test_a_stalled_data_channel_holds_a_bounded_backlog() -> None:
     handler = AudioHandler(channel, None, broadcaster)
     handler._frame_queue = queue
 
-    await _send_all(handler, _frames(0, 100))
+    await _send_all(handler, _frames(0, 100, size))
 
-    assert channel.buffered <= SEND_HIGH_WATER_BYTES + 1928
+    assert channel.buffered <= SEND_HIGH_WATER_BYTES + size
     sent = len(channel.sent)
+    assert sent <= 17  # 340 ms, whatever the codec
     assert broadcaster._client_queue_drops[id(queue)] == 100 - sent
 
     # The link drains: the next frames go out, the skipped ones never do.
     channel.buffered = 0
-    await _send_all(handler, _frames(100, 3))
-    assert channel.sent[sent:] == _frames(100, 3)
+    await _send_all(handler, _frames(100, 3, size))
+    assert channel.sent[sent:] == _frames(100, 3, size)
 
 
 async def test_a_transport_without_a_buffer_reading_sends_every_frame() -> None:

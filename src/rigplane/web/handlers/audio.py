@@ -963,6 +963,10 @@ class _ClientListeningState:
     error: RxNoiseSuppressionError | None = None
 
 
+#: Frames of the current size a data channel may hold unsent (20 ms each: 320 ms).
+_SEND_BACKLOG_FRAMES = 16
+
+
 class AudioBroadcaster:
     """Single-instance RX audio broadcaster shared by all AudioHandler clients.
 
@@ -4064,10 +4068,10 @@ class AudioHandler:
                     # A data channel takes every frame at once, so the bounded
                     # client queue never fills and a slow link would queue audio
                     # without limit in the SCTP association it shares with the
-                    # control channel (MOR-6858). Skip fresh audio instead.
-                    if (
-                        source is not None
-                        and source.buffered_bytes() > SEND_HIGH_WATER_BYTES
+                    # control channel (MOR-6858). Skip fresh audio instead. The
+                    # frame count bounds small Opus frames in time as well.
+                    if source is not None and source.buffered_bytes() > min(
+                        SEND_HIGH_WATER_BYTES, _SEND_BACKLOG_FRAMES * len(frame)
                     ):
                         skipped += 1
                         self._broadcaster.count_send_skip(self._frame_queue)
