@@ -37,7 +37,11 @@ from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
-from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
+from rigplane.core.state_pipeline_contracts import (
+    PowerScaleByTransport,
+    PowerWriteQuantum,
+    RfPowerScale,
+)
 from rigplane.core.types import (
     MeterCalibrationPoint,
     ScopeFixedEdgeRange,
@@ -80,7 +84,9 @@ __all__ = [
     "IqLanSpec",
     "MeterCalibrationPoint",
     "ModeEntry",
+    "PowerScaleByTransport",
     "PowerWriteQuantum",
+    "RfPowerScale",
     "RadioProfile",
     "RuleSpec",
     "TransportCapabilityGaps",
@@ -795,6 +801,12 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-6506: ``[controls.rf_power].scale_by_transport`` — per-transport
+    # raw-byte <-> watts storage maps; all-``None`` (every profile without
+    # the table) keeps the profile-level (USB) map on every transport.
+    power_scale_by_transport: PowerScaleByTransport = field(
+        default_factory=PowerScaleByTransport, kw_only=True
+    )
     # MOR-5021: ``[power].power_on_by_command`` per transport.
     # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
     power_on_by_command: PowerOnByCommandByTransport = field(
@@ -1067,6 +1079,13 @@ class RadioProfile:
     #: today's behaviour: no admission check. Keyword-only and appended so
     #: no positional argument shifts.
     receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
+    #: MOR-7003: an explicit-name-only profile whose hardware is unverified
+    #: (``[radio].experimental``). Selectable by model name or id like any
+    #: other profile, but never chosen from a CI-V address, offered by
+    #: discovery, used as a default, lent probe commands from, or counted
+    #: for ``preferred_serial_bauds``. Keyword-only and appended so no
+    #: positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
 
     @property
     def receive_only_bodies(self) -> frozenset[bytes] | None:
@@ -1326,6 +1345,18 @@ class RadioProfile:
         override = self.vfo_readback_by_transport.for_transport(transport)
         return override if override is not None else self.vfo_readback
 
+    def power_scale_for_transport(
+        self, transport: RadioTransport
+    ) -> RfPowerScale | None:
+        """Effective ``[controls.rf_power]`` storage map for the link in use.
+
+        A transport entry in ``[controls.rf_power].scale_by_transport``
+        wins; everything else — no entry, ``remote``/``unknown`` transports
+        — returns ``None``, which keeps the profile-level (USB) storage map,
+        so every profile without the table behaves exactly as before.
+        """
+        return self.power_scale_by_transport.for_transport(transport)
+
     def vfo_registers_unlabeled(self, transport: RadioTransport) -> bool:
         """Whether CI-V selector registers have no stable VFO identity on this link."""
         return self.vfo_readback_for_transport(transport) == "unlabeled"
@@ -1492,7 +1523,11 @@ def _ensure_loaded() -> dict[str, RadioProfile]:
                 _profiles[model] = profile
                 _by_normalized[_normalize(model)] = profile
                 _by_id[_normalize(profile.id)] = profile
-                _by_civ_addr.setdefault(profile.civ_addr, profile)
+                # MOR-7003: an experimental profile is selectable by
+                # explicit model name or id only — never from a CI-V
+                # address, so it must not claim one here.
+                if not profile.experimental:
+                    _by_civ_addr.setdefault(profile.civ_addr, profile)
             if rigs:
                 logger.debug(
                     "Loaded %d rig profiles from %s: %s",
@@ -1543,7 +1578,9 @@ def preferred_serial_bauds(protocol_type: str) -> tuple[int, ...]:
     bauds = {
         profile.default_baud
         for profile in _ensure_loaded().values()
-        if profile.protocol_type == protocol_type
+        # MOR-7003: an experimental profile is explicit-name-only — it
+        # must not contribute its baud to the discovery order.
+        if profile.protocol_type == protocol_type and not profile.experimental
     }
     return tuple(sorted(bauds, reverse=True))
 
@@ -1554,14 +1591,15 @@ def profile_by_xiegu_model_id(model_id: bytes) -> RadioProfile | None:
     ``model_id`` is the payload of a CI-V ``0x1D 0x19`` reply (e.g.
     ``b"\x72\x50"``). Returns ``None`` when no loaded profile declares a
     matching value — an unlisted Xiegu stays unnamed rather than falling
-    back to a known profile. Data-driven (MOR-4352): adding a Xiegu radio
+    back to a known profile. An experimental profile never matches: only its
+    name selects it (MOR-7003). Data-driven (MOR-4352): adding a Xiegu radio
     means adding ``xiegu_model_id`` to its TOML, nothing here.
     """
     if not model_id:
         return None
     value = int.from_bytes(model_id, "big")
     for profile in _ensure_loaded().values():
-        if profile.xiegu_model_id == value:
+        if profile.xiegu_model_id == value and not profile.experimental:
             return profile
     return None
 

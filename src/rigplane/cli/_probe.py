@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -37,7 +38,7 @@ from rigplane.commands import (
     parse_civ_frame,
 )
 from rigplane.core.serial_open import open_serial_port
-from rigplane.profiles.rig_loader import RigConfig, discover_rigs
+from rigplane.profiles.rig_loader import RigConfig
 from rigplane.probe import render
 from rigplane.probe.checks import ASK_TIMEOUT_S, ChecksRequest
 from rigplane.probe.journal import (
@@ -115,9 +116,13 @@ class RadioSelection:
 def _config_for_result(
     rigs: Mapping[str, RigConfig], result: RadioDiscoveryResult
 ) -> RigConfig | None:
-    """The shipped profile for a discovered radio, or None without one."""
+    """The shipped profile for a discovered radio, or None without one.
+
+    Never an experimental one: only its name selects it (MOR-7003).
+    """
     for key in (result.model, result.profile_id):
-        if key and (matched := match_rig(rigs, key)) is not None:
+        matched = match_rig(rigs, key) if key else None
+        if matched is not None and not matched.experimental:
             return matched
     return None
 
@@ -293,13 +298,12 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
             writer.write(request)
             await writer.drain()
         try:
-            if request is not None:
-                return await asyncio.wait_for(reader.readuntil(b";"), timeout)
-            while True:
-                raw: bytes = await asyncio.wait_for(reader.readuntil(b";"), timeout)
-                if raw == last_sent:
-                    continue  # USB echo of our own request, not the answer
-                return raw
+            async with asyncio.timeout(timeout):  # one deadline for every echo
+                while True:
+                    raw: bytes = await reader.readuntil(b";")
+                    if request is None and raw == last_sent:
+                        continue  # USB echo of our own request, not the answer
+                    return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -392,11 +396,12 @@ async def _civ_exchange(
             # failure.
             return await _declared_reply(reader, last_sent, radio_addr, timeout)
         try:
-            while True:
-                raw: bytes = await asyncio.wait_for(reader.readuntil(b"\xfd"), timeout)
-                if raw == last_sent:
-                    continue  # USB echo of our own frame, not the answer
-                return raw
+            async with asyncio.timeout(timeout):  # one deadline for every echo
+                while True:
+                    raw: bytes = await reader.readuntil(b"\xfd")
+                    if raw == last_sent:
+                        continue  # USB echo of our own frame, not the answer
+                    return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -1031,41 +1036,39 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
         print(render.port_without_profile_message(prog))
         return 2
     rigs_dir = _rigs_dir()
-    if (
-        getattr(args, "core_probe", False)
-        and profile is not None
-        and match_rig(rigs, profile) is None
-    ):
-        # Only an explicit name can select a probe-only profile. Never offer
-        # it to auto-discovery or as a source of commands for other radios.
-        try:
-            candidates = discover_rigs(rigs_dir / "probe")
-        except RigLoadError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        candidate = match_rig(candidates, profile)
-        if candidate is not None:
-            addr = args.address if args.address is not None else candidate.civ_addr
-            if (
-                not port
-                or not port.strip()
-                or "://" in port
-                or not 0x01 <= addr <= 0xDF
-                or not candidate.probe_declared_only
-                or getattr(args, "checks", False)
-                or args.include_private
-                or candidate.protocol_type != "civ"
-            ):
-                print(
-                    f"{candidate.model}: use --port with a local USB serial device "
-                    "at CI-V 0x01-0xDF. No --checks or --include-private."
-                )
-                return 2
+    candidate = match_rig(rigs, profile) if profile is not None else None
+    if candidate is not None and candidate.experimental:
+        # MOR-7003: only an explicit name selects an experimental profile,
+        # and only the Core probe entry probes it. An experimental profile
+        # is never offered to auto-discovery, never a source of borrowed
+        # commands, and never probed with checks, private reads, a network
+        # URL, or an out-of-range address — all driven by profile data.
+        if not getattr(args, "core_probe", False):
             print(
-                f"{candidate.model}: experimental read-only USB probe. Hardware unverified."
+                f"{candidate.model}: experimental receive-only profile. "
+                "Hardware unverified. The Pro radio-probe entry does not "
+                "probe experimental profiles.",
+                file=sys.stderr,
             )
-            rigs_dir = rigs_dir / "probe"
-            rigs = candidates
+            return 2
+        addr = args.address if args.address is not None else candidate.civ_addr
+        if (
+            not port
+            or not port.strip()
+            or "://" in port
+            or not 0x01 <= addr <= 0xDF
+            or getattr(args, "checks", False)
+            or args.include_private
+            or candidate.protocol_type != "civ"
+        ):
+            print(
+                f"{candidate.model}: use --port with a local USB serial device "
+                "at CI-V 0x01-0xDF. No --checks or --include-private."
+            )
+            return 2
+        print(
+            f"{candidate.model}: experimental read-only USB probe. Hardware unverified."
+        )
     if profile is not None and port is not None:
         try:
             config = resolve_config(profile, rigs)
@@ -1131,7 +1134,8 @@ async def _run_with_selection(
         yes=args.yes,
         is_tty=is_tty,
         ask=lambda prompt: input(prompt),
-        emit=print,
+        # Flushed: the keying precaution must be out before the scan opens a port.
+        emit=partial(print, flush=True),
         prog=prog,
     )
     if isinstance(selection, int):

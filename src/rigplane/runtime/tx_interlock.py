@@ -62,6 +62,7 @@ from rigplane.runtime._poller_types import (
 
 __all__ = [
     "DeferredTxCommandLane",
+    "RECEIVE_ONLY_REASON_CODE",
     "RfState",
     "TX_INTERLOCK_COMMAND_FAMILY_METADATA",
     "TxInterlockCommandFamily",
@@ -639,12 +640,18 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     return _is_exact_dekey_triple(command, sub, data)
 
 
+#: The reason code refusing any transmit start on a receive-only profile
+#: (MOR-7010). Shared by the refusal itself and every seat that decides the
+#: answer from it, so the code on the wire never drifts from this one.
+RECEIVE_ONLY_REASON_CODE = "receive_only"
+
+
 def receive_only_refusal(operation: str) -> TxInterlockRefusal:
     """The one refusal a receive-only profile answers with (MOR-7002)."""
 
     return TxInterlockRefusal(
         f"{operation} refused: the radio profile is receive-only",
-        reason_code="receive_only",
+        reason_code=RECEIVE_ONLY_REASON_CODE,
     )
 
 

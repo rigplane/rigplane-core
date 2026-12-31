@@ -100,8 +100,10 @@ from rigplane.profiles import (
     ModeEntry,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
+    PowerScaleByTransport,
     PowerWriteQuantum,
     RadioProfile,
+    RfPowerScale,
     ReceiveOnlySpec,
     RuleSpec,
     SelectedVfoReadFallback,
@@ -152,6 +154,7 @@ _CONTROL_KEYS = {
     "decode_quantum",
     "encode_rounding",
     "write_quantum_w",
+    "scale_by_transport",
     "mapping",
     "quantization",
     "restoration",
@@ -483,6 +486,28 @@ def _parse_control_spec(
                 f"{prefix}.write_quantum_w requires the declared raw band "
                 f"(raw_min/raw_max); missing {missing_band!r}"
             )
+    # MOR-6506: the per-transport RF power storage map. Validated here next
+    # to the quantum it refines; the typed fact is parsed after [power]
+    # (it composes the link span with [power].max_watts), and the key is
+    # stripped from the published control entry — consumers read
+    # normalized levels only and never learn about scales.
+    if "scale_by_transport" in raw:
+        if control_name != "rf_power":
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is only valid on [controls.rf_power]"
+            )
+        if "write_quantum_w" not in raw:
+            raise RigLoadError(f"{prefix}.scale_by_transport requires write_quantum_w")
+        if set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS:
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is a legacy-band key and cannot be "
+                "combined with an explicit domain"
+            )
+        if not isinstance(raw["scale_by_transport"], dict):
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport must be a table keyed by "
+                "transport (serial, lan)"
+            )
 
     for first, last, integer in (
         ("range_min", "range_max", True),
@@ -573,7 +598,12 @@ def _parse_control_spec(
 
     explicit = bool(set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS)
     if not explicit:
-        return cast(ControlSpec, dict(raw)), None
+        # MOR-6506: the per-transport power scale is a typed loader fact,
+        # not a published control entry — consumers read normalized levels
+        # and never learn about scales.
+        public = dict(raw)
+        public.pop("scale_by_transport", None)
+        return cast(ControlSpec, public), None
     if "mapping" not in raw:
         raise RigLoadError(f"{prefix}.mapping is required for an explicit domain")
 
@@ -961,6 +991,12 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-6506: ``[controls.rf_power].scale_by_transport`` lifted beside
+    # the other power facts. All-``None`` for every radio that declares
+    # no table.
+    power_scale_by_transport: PowerScaleByTransport = field(
+        default_factory=PowerScaleByTransport
+    )
     # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport
@@ -1068,6 +1104,11 @@ class RigConfig:
     # Keyword-only so no positional argument shifts.
     probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
+    # MOR-7003: ``[radio].experimental`` — an explicit-name-only profile
+    # whose hardware is unverified. Implies the declared-only probe limit
+    # and keeps the profile out of address/discovery/default selection.
+    # Keyword-only so no positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
     # the declared capability set on every transport. Keyword-only so no
@@ -1252,6 +1293,7 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_scale_by_transport=self.power_scale_by_transport,
             power_on_by_command=self.power_on_by_command,
             selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
@@ -1347,6 +1389,7 @@ class RigConfig:
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
             receive_only=self.receive_only,
+            experimental=self.experimental,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3220,6 +3263,75 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_POWER_SCALE_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_scale_by_transport(
+    filename: str,
+    rf_power: dict[str, Any] | None,
+    *,
+    max_watts: int | float | None,
+    has_lan: bool,
+) -> PowerScaleByTransport:
+    """Parse ``[controls.rf_power].scale_by_transport`` (MOR-6506).
+
+    An inline table keyed by control transport (``serial``, ``lan``); each
+    entry is a table holding the stored watts of raw 0 on that link
+    (``min_watts``), whose span runs to ``[power].max_watts`` — the same
+    top both links share. A transport left out keeps the profile-level
+    (USB) storage map, and so does the whole table when absent. A closed
+    key set: an unknown transport, an unknown entry key, or a non-table
+    entry is a load error, exactly as for the sibling transport tables. A
+    ``lan`` entry needs ``[radio].has_lan = true``. The scale refines the
+    whole-watt write quantum, so an entry without ``write_quantum_w``
+    (checked in ``_parse_control_spec``) or without ``[power].max_watts``
+    is a load error rather than a second, unquantized storage model.
+    """
+    where = f"{filename}: [controls.rf_power].scale_by_transport"
+    raw: Any = (rf_power or {}).get("scale_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[controls.rf_power].scale_by_transport",
+        raw,
+        frozenset(_POWER_SCALE_TRANSPORTS),
+    )
+    if not raw:
+        return PowerScaleByTransport()
+    if max_watts is None:
+        raise RigLoadError(f"{where} requires [power].max_watts")
+    values: dict[str, RfPowerScale | None] = {}
+    for transport in _POWER_SCALE_TRANSPORTS:
+        entry = raw.get(transport)
+        key = f"{where}.{transport}"
+        if entry is None:
+            values[transport] = None
+            continue
+        if not isinstance(entry, dict):
+            raise RigLoadError(f"{key} must be a table holding min_watts")
+        _reject_unknown_keys(
+            filename,
+            f"[controls.rf_power].scale_by_transport.{transport}",
+            entry,
+            frozenset({"min_watts"}),
+        )
+        if "min_watts" not in entry:
+            raise RigLoadError(f"{key} requires min_watts")
+        min_watts = _control_number(entry["min_watts"], f"{key}.min_watts")
+        if not 0 <= min_watts < max_watts:
+            raise RigLoadError(
+                f"{key}.min_watts must satisfy 0 <= min_watts < "
+                f"[power].max_watts ({max_watts!r}), got {min_watts!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} requires [radio].has_lan = true")
+        values[transport] = RfPowerScale(
+            min_watts=float(min_watts), max_watts=float(max_watts)
+        )
+    return PowerScaleByTransport(serial=values["serial"], lan=values["lan"])
+
+
 def _parse_front_panel_vfo_change_by_transport(
     filename: str,
     vfo: dict[str, Any],
@@ -4006,6 +4118,15 @@ def load_rig(path: Path) -> RigConfig:
             )
     else:
         civ_addr = 0
+
+    # MOR-7003: [radio].experimental marks an explicit-name-only profile
+    # whose hardware is unverified. Strict boolean, default false: an
+    # integer 0/1 must not opt a profile in or out by accident.
+    experimental = radio.get("experimental", False)
+    if not isinstance(experimental, bool):
+        raise RigLoadError(
+            f"{filename}: [radio].experimental must be a boolean, got {experimental!r}"
+        )
 
     # [radio].xiegu_model_id (MOR-4352): optional integer whose big-endian
     # bytes are the radio's 0x1D 0x19 reply (0x7250 -> b"\x72\x50").
@@ -5149,6 +5270,15 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [controls.rf_power].write_quantum_w requires "
             "[power].max_watts"
         )
+    # MOR-6506: the per-transport RF power storage map, from the raw
+    # control table (the published entry no longer carries the key).
+    rf_power_raw = (controls_raw or {}).get("rf_power")
+    power_scale_by_transport = _parse_power_scale_by_transport(
+        filename,
+        rf_power_raw if isinstance(rf_power_raw, dict) else None,
+        max_watts=max_watts,
+        has_lan=bool(radio["has_lan"]),
+    )
     _validate_band_max_power(filename, freq_ranges_data, max_watts)
 
     state_acquisition = _parse_state_acquisition(
@@ -5287,6 +5417,7 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_scale_by_transport=power_scale_by_transport,
         power_on_by_command=power_on_by_command,
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
@@ -5380,7 +5511,11 @@ def load_rig(path: Path) -> RigConfig:
         usb_identity=usb_identity,
         iq_lan=iq_lan,
         probe_checks=probe_section.checks,
-        probe_declared_only=probe_section.declared_only,
+        # MOR-7003: an experimental profile is probed declared-only even
+        # without its own [probe] section — its hardware is unverified, so
+        # the probe stays limited to the declared identity/freq/mode reads.
+        probe_declared_only=probe_section.declared_only or experimental,
+        experimental=experimental,
         transport_capability_gaps=transport_capability_gaps,
         receive_only=receive_only,
     )

@@ -509,6 +509,18 @@ raw_max = 255  # LIVE 2026-11-09: full setting, 14 0A reads 02 55 (100 W rated)
 # the encoder writes the SMALLEST raw whose stored watt reads back as the
 # target (5 W -> 13), so the exact-readback contract holds.
 write_quantum_w = 1
+# MOR-6506 (LIVE G7250 LAN 2026-12-31, firmware 2.0.1, receive only): over
+# LAN the radio stores watts = floor(5 + raw * 95 / 255), so raw 0 stores
+# 5 W where USB stores 0 W, while the top coincides (raw 255 = 100 W on
+# both links). Measured LAN-write -> USB-read pairs: 0->12, 13->22,
+# 26->35, 51->61, 102->109, 153->158, 204->206, 255->255 (two passes, same).
+# The first LAN read of a session is the true power in the LAN scale (raw
+# 38 while a USB read answers 48, both 19 W); a LAN read returns the last
+# value written over LAN. The span tops at [power].max_watts, shared with
+# the USB link — only the link's raw-0 floor is declared here.
+# A LAN read never sees a USB/panel change (own ticket for that gap); only a LAN write moves what LAN reads back.
+[controls.rf_power.scale_by_transport.lan]
+min_watts = 5
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-5 / page 5 and
 # Table 2-2 / page 4: CW pitch native 400-1200 Hz in 10 Hz steps; the full

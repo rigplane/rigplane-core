@@ -48,6 +48,11 @@ provider = "icom_civ"
 required_proof = "generic fixture plus profile conformance"
 
 [[profiles]]
+path = "rigs/ic7110.toml"
+provider = "icom_civ"
+required_proof = "MOR-7003 documented profile conformance; real IC-7110 proof pending"
+
+[[profiles]]
 path = "rigs/ic7300.toml"
 provider = "icom_civ"
 required_proof = "MOR-1410 real IC-7300"

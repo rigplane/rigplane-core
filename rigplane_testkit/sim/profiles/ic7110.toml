@@ -1,0 +1,43 @@
+# IC-7110 simulation profile (USB CI-V, tier C). Wire facts stay in
+# rigs/ic7110.toml. No IC-7110 has ever been on the bench: there is no
+# recording and no oracle file, so this profile is declarations only. The
+# hand-written wire vectors that pin the fake live in
+# tests/test_ic7110_simulator.py (the profile's evidence). Anything the
+# capability profile does not declare is left out, not guessed: no scope,
+# no audio, no Wi-Fi.
+#
+# The 19 00 identity answer is the shared unverified placeholder
+# (rigplane_testkit/sim/identity.py: neither the CI-V address 0xBA nor any
+# model's token); Core classifies it UNVERIFIED, never VERIFIED.
+
+schema = "rigplane-sim-profile/1"
+
+[sim]
+id = "ic7110-usb"
+radio = "IC-7110"
+fidelity = "C"
+evidence = ["tests/test_ic7110_simulator.py"]
+gaps = [
+    "synthetic: no recording of an IC-7110 exists, every reply below comes from the capability profile's declarations plus the assumptions in this list",
+    "identity unverified: 19 00 answers the explicit placeholder 00, never 0xBA and never a verified token; the real reply bytes are unknown",
+    "03, 04, 15 01 and 15 02 read the panel-selected receiver (assumption; the maker's guide does not name the receiver for these reads)",
+    "25 00 and 26 00 always read MAIN's selected VFO whatever the panel has selected; 25 01 and 26 01 read MAIN's other VFO, never SUB",
+    "07 D0, 07 D1 and 07 B0 stay unanswered (NAK): nothing here moves the operator's selection, only the panel does",
+    "USB CI-V echo off, assumed from the newer USB CI-V generation (the recorded IC-7300 USB port does not echo); unverified on this model",
+    "baud 115200 is the capability profile's default, unverified as a fixed rate; a link that reports no baud is never gated",
+    "zero reply latency: no timing was ever measured, answers go out at once",
+    "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
+    "receive side only: Core refuses every write before the wire (receive_only) except the stop commands such as PTT off (1C 00 00); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
+    "no scope frames, no receive audio, no Wi-Fi",
+]
+
+[transport.serial]
+baud = 115200
+echo = false
+# No reply bytes of 19 00 are known for this radio.
+identity = "unverified"
+
+[initial]
+frequency_hz = 14_074_000
+mode = "USB"
+filter = 1

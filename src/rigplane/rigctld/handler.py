@@ -46,6 +46,7 @@ from ..runtime.controller_authority import ControllerAuthority, ControllerError
 from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
     CivCommandCapable,
+    ReceiveOnlyCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
@@ -81,6 +82,7 @@ from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime.callable_support import split_tx_routes_unselected_selector
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_ingress import bind_managed_tx, refuse_key_without_owner
+from ..runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
 from ..runtime.managed_tx_submission import (
     ManagedKeyRefused,
     ManagedKeySetupError,
@@ -521,7 +523,7 @@ class _RigctldCommandExecutor:
         queue = self.handler._command_queue
         assert queue is not None
         try:
-            await execute_managed_ptt(
+            receipt = await execute_managed_ptt(
                 authority=authority,
                 queue=queue,
                 owner=owner,
@@ -541,6 +543,12 @@ class _RigctldCommandExecutor:
             raise _RigctldCommandFailure(HamlibError.ERJCTED) from exc
         except Exception as exc:
             raise _RigctldCommandFailure(HamlibError.EIO) from exc
+        if (
+            not on
+            and receipt.outcome is ManagedTxOutcome.REJECTED
+            and receipt.transition.state.intent.kind is not ManagedTxIntentKind.RX
+        ):
+            raise self.handler._refuse_foreign_unkey()
         return CommandExecutionResult()
 
     async def _execute_managed_tuner(
@@ -2109,6 +2117,18 @@ class RigctldHandler:
                 # BackgroundSendDropped, a local cap) stay on EINTERNAL.
                 logger.warning("rigctld: %s refused by the radio", cmd.long_cmd)
                 return _err(HamlibError.ERJCTED)
+            except tx_interlock.TxInterlockRefusal as exc:
+                # A receive-only profile refuses TX before the wire on every
+                # seat (managed, unmanaged, deferred): a refusal, not an
+                # internal error. Other interlock reasons keep today's
+                # answer. PTT off never raises, so polling goes on.
+                if getattr(exc, "reason_code", None) == "receive_only":
+                    logger.warning(
+                        "rigctld: %s refused: radio profile is receive-only",
+                        cmd.long_cmd,
+                    )
+                    return _err(HamlibError.ERJCTED)
+                raise
             except ReceiverNotSelectedError:
                 # MOR-3591: the target receiver is not the selected one and
                 # has no per-receiver address, so Core refused it before the
@@ -2775,6 +2795,24 @@ class RigctldHandler:
                 "rigctld: forced unkey failed for session %s", session_id, exc_info=True
             )
 
+    def _refuse_foreign_unkey(self) -> _RigctldCommandFailure:
+        """The answer to an unkey under a transmission it does not end (MOR-6926).
+
+        Success would say that the radio receives. What this session still
+        assumes about its earlier keys goes too, so the next ``t`` answers
+        what the radio reported.
+        """
+        session_id = self._session_id()
+        for assumed in self._command_service.pending_overlays(
+            source="rigctld",
+            session_id=session_id,
+            path=FieldPath.global_("tx_state", "ptt"),
+        ):
+            self._command_service.expire_command(
+                assumed.command_id, source="rigctld", session_id=session_id
+            )
+        return _RigctldCommandFailure(HamlibError.ERJCTED)
+
     async def _route_ptt(self, on: bool, *, session_id: str | None) -> None:
         """Key or unkey the rig, through the supervisor when the rig has one.
 
@@ -2804,19 +2842,23 @@ class RigctldHandler:
         happened tells WSJT-X it is transmitting when it is not.
 
         **Facade bound, unkey declined.** ``STALE``: nothing is keyed, or the
-        lease belongs to somebody else. This answers ``RPRT 0`` and writes
-        nothing, and both halves are the decision, not an oversight. Nothing is
-        written because rigctld holds no privileged surface (MOR-1175): a raw
+        lease belongs to somebody else. Nothing is written in either case,
+        because rigctld holds no privileged surface (MOR-1175): a raw
         ``set_ptt(False)`` here would be precisely the unsupervised bypass the
         facade exists to close, taking another owner's transmission down behind
         the supervisor's back and leaving that owner's lease — and its
-        watchdog — believing the rig is still keyed. ``RPRT 0`` because the
-        command *was* processed and the supervisor declined it by policy, while
-        WSJT-X reads a nonzero RPRT mid-sequence as a hard rig-control failure.
+        watchdog — believing the rig is still keyed. With nothing keyed the
+        answer is ``RPRT 0``: WSJT-X reads a nonzero RPRT mid-sequence as a
+        hard rig-control failure. Under somebody else's lease it is a refusal
+        (MOR-6926): the rig transmits, and success would deny it.
         The corner this leaves — a rig keyed by an owner rigctld cannot reach —
         is bounded by that owner's own teardown and by the max key-down
         watchdog, which is exactly where MOR-1175 put it.
         """
+        if on and isinstance(self._radio, ReceiveOnlyCapable):
+            # A receive-only profile refuses the key before any owner or
+            # supervisor question (MOR-7010): PTT off keeps its present way.
+            self._radio.refuse_tx_if_receive_only("PTT on")
         managed = bind_managed_tx(self._radio, "rigctld", session_id)
         if managed is None:
             if on and refuse_key_without_owner(self._radio, "rigctld", session_id):
@@ -2844,9 +2886,11 @@ class RigctldHandler:
             raise _RigctldCommandFailure(HamlibError.ERJCTED)
         logger.warning(
             "rigctld: managed TX declined the unkey (%s) — the lease is not "
-            "this session's and rigctld does not force; reporting RPRT 0",
+            "this session's and rigctld does not force",
             transition.outcome,
         )
+        if transition.snapshot.owner is not None:
+            raise self._refuse_foreign_unkey()
 
     async def _cmd_set_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:
@@ -3348,6 +3392,9 @@ class RigctldHandler:
                 and main_state is not None
                 and not _is_external_rigctld_radio(self._radio)
             ):
+                # The mirror holds the public profile-level byte on every
+                # transport (MOR-6506: converted at the CI-V decode edge),
+                # so the same watts answer the same level on LAN and USB.
                 raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
             if (
@@ -3355,14 +3402,17 @@ class RigctldHandler:
                 and CAP_METERS not in self._radio.capabilities
             ):
                 return _err(HamlibError.ENIMPL)
+            # The live GET answers the public profile-level byte on every
+            # transport (MOR-6506: converted at the CI-V decode edge).
             raw = await self._radio.get_rf_power()
+            live_power = raw / 255.0
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
-                raw,
+                live_power,
                 source="hamlib_response",
                 max_age=self._config.cache_ttl,
             )
-            return RigctldResponse(values=[f"{raw / 255.0:.6f}"])
+            return RigctldResponse(values=[f"{live_power:.6f}"])
 
         # SWR — meter call. ``get_swr`` already returns a calibrated
         # ratio (>= 1.0) per ``MetersCapable``; pass the float through
@@ -3503,10 +3553,11 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         # RFPOWER resolves ONCE here, inside intent construction: the same
-        # shared call produces the wire byte (``power_native``) and the
+        # shared call produces the public byte (``power_native``) and the
         # admitted readback (``power_level``) the pending overlay expects,
         # so a whole-watt radio (MOR-4352) never answers a readback the
-        # write did not store.
+        # write did not store. A per-transport wire byte is converted at
+        # the CI-V edge (MOR-6506), never here.
         power_facts: dict[str, Any] = {}
         if level == "RFPOWER":
             profile = getattr(self._radio, "profile", None)
@@ -3556,11 +3607,11 @@ class RigctldHandler:
             # Hamlib publishes RFPOWER on the normalized 0.0-1.0 domain; an
             # out-of-range client value (``L RFPOWER 1.5``) answers EINVAL
             # here with no radio call instead of scaling to an off-band raw
-            # level (MOR-2480). The raw byte was resolved ONCE when the
+            # level (MOR-2480). The public byte was resolved ONCE when the
             # intent was built (``power_native``, MOR-4352) — the same
             # resolution the pending readback expectation came from; the
             # resolver below only serves an intent that reached this seat
-            # without one.
+            # without one. The CI-V edge converts it to the wire byte.
             if not 0.0 <= value <= 1.0:
                 return HamlibError.EINVAL
             native = power_native
