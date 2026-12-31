@@ -1702,6 +1702,62 @@ class TestRxTimeline:
         finally:
             await handler._stop_rx()
 
+    async def test_capture_shorter_than_its_span_is_still_heard(self) -> None:
+        """A USB capture that fell back to 16 kHz: 320 samples in a span of 960."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        packets = [_timed_payload(bytes(640), 960, index * 960) for index in range(6)]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=_FakeTranscoder(),
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                assert len(await _drain(handler._frame_queue, 2)) == 2
+        finally:
+            await handler._stop_rx()
+
+    async def test_sound_without_a_position_never_joins_a_timed_frame(self) -> None:
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        encoders = [_FakeTranscoder(), _FakeTranscoder(), _FakeTranscoder()]
+        packets = [
+            _timed_payload(b"\x01\x01" * 480, 480, 0),
+            AudioPacket(ident=0x80, send_seq=1, data=b"\x02\x02" * 120),
+            _timed_payload(b"\x03\x03" * 960, 960, 480),
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                side_effect=encoders,
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                (frame,) = await _drain(handler._frame_queue, 1)
+            parsed = TimedRxReader().read(frame)
+            assert parsed is not None and parsed.start == 480
+            encoded = [frame for one in encoders for frame in one.frames]
+            assert encoded == [b"\x03\x03" * 960]
+        finally:
+            await handler._stop_rx()
+
     async def test_native_opus_passes_position_and_mark(self) -> None:
         radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
         broadcaster = AudioBroadcaster(radio)

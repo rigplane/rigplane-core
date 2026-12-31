@@ -2418,15 +2418,20 @@ class AudioBroadcaster:
         # A concealed unit can reach into the next one.
         pcm_data = pcm_data[: span.samples * sample_bytes]
         pending = self._client_opus_pcm_buffers.get(client_id)
-        if pending and self._rx_timeline[client_id] != (span.generation, span.start):
-            pending.clear()
+        if self._rx_timeline[client_id] != (span.generation, span.start):
+            # The encoder holds a few milliseconds of the old side as well.
+            self._client_opus_transcoders.pop(client_id, None)
+            if pending:
+                pending.clear()
         start = span.start - len(pending or b"") // sample_bytes
-        end = span.start + len(pcm_data) // sample_bytes
-        self._rx_timeline[client_id] = (span.generation, end)
+        # The span says what comes next: a USB capture that fell back to another
+        # rate has fewer samples than its span.
+        self._rx_timeline[client_id] = (span.generation, span.start + span.samples)
         frames = self._encode_client_rx_frame(client_id, pcm_data, frame_ms)
         if frames and frames[0][0] == AUDIO_CODEC_PCM16:
             # After a failure of the encoder the partial input may be gone.
-            start = end - sum(len(frame[2]) for frame in frames) // sample_bytes
+            held = sum(len(frame[2]) for frame in frames) - len(pcm_data)
+            start = span.start - held // sample_bytes
         timed: list[tuple[int, int, bytes, int]] = []
         for codec, header_ms, payload in frames:
             timed.append((codec, header_ms, payload, start))
@@ -2778,7 +2783,11 @@ class AudioBroadcaster:
                     # Listening providers preserve sample count, so frame
                     # duration still describes the processed PCM payload.
                     processed = self._process_client_listening(client_id, audio_data)
-                    span = pkt.span if client_id in self._rx_timeline else None
+                    span = None
+                    if client_id in self._rx_timeline:
+                        span = pkt.span
+                        if span is None:  # nothing with a position continues this
+                            self._rx_timeline[client_id] = (0, 0)
                     out_frames: Sequence[tuple[int, int, bytes, int | None]] = (
                         [
                             (*plain, None)
