@@ -894,7 +894,13 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             # start leaves it running, and teardown can still find the socket.
             standby = getattr(self, "_audio_standby", None)
             if standby is not None:
-                ready = await standby.wait_standby()
+                task = standby._standby_task
+                assert task is not None
+                if not task.done():
+                    await asyncio.wait((task,))
+                elif task.exception() is not None:
+                    await self._control_phase._close_audio_standby()
+                    standby = None
                 if (
                     self._audio_standby is not standby
                     or getattr(self, "_civ_epoch", None) != civ_epoch
@@ -904,14 +910,13 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                         "Audio transport rebuild superseded during standby"
                     )
                 self._audio_standby = None
-                if not ready:
-                    # The failed handshake released the port. Retry on demand.
-                    standby = None
 
             transport = standby or IcomTransport()
             audio_sock = getattr(self, "_audio_sock_pending", None)
             try:
-                if standby is None:
+                if standby is not None:
+                    task.result()  # Waiting for discovery used this call's attempt.
+                else:
                     await transport.connect(
                         self._host,
                         self._audio_port,
@@ -920,16 +925,12 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                         sock=audio_sock,
                     )
             except BaseException as exc:
-                if getattr(transport, "_udp_transport", None) is not None:
-                    # The endpoint exists only once ``_UdpProtocol.connection_made``
-                    # ran, so this failure happened past the bind: the transport
-                    # still holds the session's fixed ``_audio_local_port`` and
-                    # every later rebuild would fail with EADDRINUSE. Close it, and
-                    # drop it without recording its ``send_seq`` — a rebuild that
-                    # never carried this session's numbering must not overwrite
-                    # ``_audio_resume_seq``. The socket is asyncio's now; closing
-                    # ``audio_sock`` here would close its fd twice. CancelledError
-                    # is not suppressed, so a cancellation still propagates.
+                if (
+                    standby is not None
+                    or getattr(transport, "_udp_transport", None) is not None
+                ):
+                    # Release the advertised port without saving an unused send_seq.
+                    # Standby owns its socket even before connection_made.
                     with _suppress(Exception):
                         await transport.disconnect()
                     self._audio_sock_pending = None

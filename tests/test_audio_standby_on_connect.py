@@ -15,6 +15,7 @@ import asyncio
 import socket
 import struct
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -197,6 +198,33 @@ async def test_idle_standby_discards_then_live_on_start_rx(
 
 
 @pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator and audio adoption")
+async def test_standby_gaps_are_not_retransmitted_on_adoption() -> None:
+    sim = MockIcomRadio(enable_audio=True)
+    await sim.start()
+    radio = await _connect(sim)
+    try:
+        standby = await _await_audio_standby(radio)
+        control = IcomTransport()
+        control._discard_data_packets = True
+        for seq in (1, 3):
+            packet = standby._build_control(ptype=0, seq=seq)
+            standby._handle_packet(packet)
+            control._handle_packet(packet)
+        assert control.rx_missing == {2: 0}
+        assert standby.rx_last_seq is None
+        assert not standby.rx_missing
+        await radio._ensure_audio_transport()
+        assert radio._audio_transport is standby
+        standby._handle_packet(standby._build_control(ptype=0, seq=5))
+        assert standby.rx_last_seq == 5
+        assert standby._build_retransmit_requests() == []
+    finally:
+        await radio.disconnect()
+        await sim.stop()
+
+
+@pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP simulator and TX round trip")
 async def test_start_tx_adopts_standby_same_socket() -> None:
     """A TX-only start adopts the standby instead of opening a second leg."""
@@ -348,9 +376,9 @@ def _hold_audio_discovery(
 
 @pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP simulator and radio handshake")
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("outcome", ["ready", "cancel", "timeout"])
 async def test_start_rx_during_standby_handshake(
-    monkeypatch: pytest.MonkeyPatch, cancel: bool
+    monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     sim = MockIcomRadio(enable_audio=True)
     await sim.start()
@@ -363,7 +391,15 @@ async def test_start_rx_during_standby_handshake(
         rx = asyncio.create_task(radio.start_rx(received.append))
         await await_until(radio._audio_ensure_lock.locked, description="RX adopting")
         assert radio._audio_transport is None
-        if cancel:
+        if outcome == "timeout":
+            monkeypatch.setattr(transport_module, "DISCOVERY_RETRIES", 0)
+            with patch.object(IcomTransport, "connect") as connect:
+                gate.set()
+                with pytest.raises(DiscoveryTimeout):
+                    await rx
+                connect.assert_not_awaited()
+            return
+        if outcome == "cancel":
             rx.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await rx
@@ -515,90 +551,50 @@ async def test_reconnect_and_disconnect_close_and_recreate_standby() -> None:
         await sim.stop()
 
 
-def _advertised_dummy_audio_port(sim: MockIcomRadio) -> int:
-    """Mirror the simulator's dummy-port choice for a listener-less audio port."""
-    port = sim.civ_port
-    audio_port = port + 1 if port < 65535 else 65534
-    while audio_port in (port, sim.control_port, sim.civ_port):
-        audio_port = audio_port + 1 if audio_port < 65535 else 1
-    return audio_port
-
-
 @pytest.mark.timeout(120)
 @pytest.mark.realtime(reason="full discovery waits read the wall clock")
 async def test_silent_audio_port_connect_returns_fast_and_cat_works(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """An audio port that never answers: connect returns promptly, CAT works."""
-    sim: MockIcomRadio | None = None
-    guard: socket.socket | None = None
-    for _ in range(10):
-        candidate = MockIcomRadio()
-        await candidate.start()
-        dummy = _advertised_dummy_audio_port(candidate)
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            probe.bind((_HOST, dummy))
-        except OSError:
-            probe.close()
-            await candidate.stop()
-            continue
-        probe.setblocking(False)
-        sim = candidate
-        guard = probe
-        break
-    assert sim is not None and guard is not None
+    sim = MockIcomRadio(enable_audio=True)
+    await sim.start()
+    sim.audio_port_silence(at=0, for_seconds=120)
+    started = time.monotonic()
+    radio = await _connect(sim)
     try:
-        radio = IcomRadio(
-            _HOST,
-            port=sim.control_port,
-            username="testuser",
-            password="testpass",
-            model="IC-7610",
-            timeout=5.0,
-        )
-        started = time.monotonic()
-        with fast_connect():
-            await radio.connect()
-        elapsed = time.monotonic() - started
-        try:
-            assert radio._audio_port == dummy  # noqa: SLF001
-            # The connect did not wait for the silent audio port: a
-            # foreground handshake would have burned the full discovery
-            # budget before returning.
-            budget = (
-                transport_module.DISCOVERY_RETRIES * transport_module.DISCOVERY_TIMEOUT
-            )
-            assert elapsed < budget
-            # ...and the handshake is still in flight, not skipped.
-            standby = radio._audio_standby  # noqa: SLF001
-            assert standby is not None
-            assert standby._standby_task is not None
-            assert not standby._standby_task.done()
-            assert await radio.get_freq() == 14_074_000
+        budget = transport_module.DISCOVERY_RETRIES * transport_module.DISCOVERY_TIMEOUT
+        assert time.monotonic() - started < budget
+        standby = radio._audio_standby
+        assert standby is not None and standby._standby_task is not None
+        assert not standby._standby_task.done()
+        assert await radio.get_freq() == 14_074_000
 
-            await await_until(
-                standby._standby_task.done,
-                timeout=30.0,
-                description="standby handshake giving up",
-            )
-            # One warning, the socket released, nothing published.
-            assert standby.state == ConnectionState.DISCONNECTED
-            assert standby._udp_transport is None  # noqa: SLF001
-            assert radio._audio_transport is None  # noqa: SLF001
-            assert radio._audio_stream is None  # noqa: SLF001
-            assert any(
-                "LAN audio channel unavailable" in record.getMessage()
-                for record in caplog.records
-            )
-            # A later start_rx behaves exactly as without a standby: the
-            # foreground handshake fails the same way CAT never needed.
-            with pytest.raises(DiscoveryTimeout):
-                await radio.start_rx(lambda _packet: None)
-        finally:
-            await radio.disconnect()
+        await await_until(
+            standby._standby_task.done,
+            timeout=30.0,
+            description="standby handshake giving up",
+        )
+        assert standby.state == ConnectionState.DISCONNECTED
+        assert standby._udp_transport is not None
+        assert radio._audio_transport is radio._audio_stream is None
+        assert caplog.text.count("LAN audio channel unavailable") == 1
+
+        tapped = _tap_raw_send(standby)
+        ping, seq, when = _replayed_radio_ping(standby)
+        assert sim._audio_proto is not None
+        addr = (_HOST, radio._audio_local_port)
+        sim._audio_proto.send(standby._build_control(ptype=0, seq=1), addr)
+        sim._audio_proto.send(ping, addr)
+        await await_until(
+            lambda: _find_pong(tapped, seq=seq, when=when),
+            description="late PING answered on the advertised audio port",
+        )
+        assert standby._packet_queue.empty()
+        with pytest.raises(DiscoveryTimeout):
+            await radio.start_rx(lambda _packet: None)
+        assert standby._udp_transport is None
     finally:
-        guard.close()
+        await radio.disconnect()
         await sim.stop()
 
 

@@ -486,22 +486,15 @@ class IcomTransport:
                 self.state = ConnectionState.CONNECTED
                 self.start_ping_loop()
         except Exception as exc:
+            # Keep the advertised endpoint serving late PINGs until retirement.
+            self.state = ConnectionState.DISCONNECTED
             logger.warning(
                 "LAN audio channel unavailable at %s:%d (%s); CAT continues without audio",
                 host,
                 port,
                 exc,
             )
-            try:
-                await self.disconnect()
-            except Exception:
-                logger.debug("Audio standby cleanup failed", exc_info=True)
-
-    async def wait_standby(self) -> bool:
-        """A cancelled waiter must leave the session's discovery running."""
-        assert self._standby_task is not None
-        await asyncio.wait((self._standby_task,))
-        return self.state == ConnectionState.CONNECTED
+            raise
 
     async def reconnect(
         self,
@@ -1136,7 +1129,12 @@ class IcomTransport:
         """Track the sequence of a data packet, then route it (in order)."""
         # Number 0 is untracked where packets pass on as they arrive; where
         # they are ordered it is the number after 0xFFFF like any other.
-        if ptype == 0x00 and (seq != 0 or self.ordered_ingress):
+        # Standby audio has no retransmit loop to retire gaps before adoption.
+        if (
+            ptype == 0x00
+            and (seq != 0 or self.ordered_ingress)
+            and (self._standby_task is None or self._retransmit_task is not None)
+        ):
             last = self.rx_last_seq
             arrived_after_later = (
                 last is not None and 0 < ((last - seq) & 0xFFFF) < 0x8000
