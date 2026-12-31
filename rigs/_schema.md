@@ -541,8 +541,11 @@ inside a body, an entry that starts or arms a transmission or begins with
 other than exactly `ptt_off = [0x1C, 0x00, 0x00]`, `stop_cw = [0x17]` and
 `set_tuner_status = [0x1C, 0x01]` (`ptt_off` required, the other two only
 when declared, all three with no `value_variants`, so release always
-works). A profile with this table that also lists the `tx` capability is
-a load error, as is the table on a non-CI-V protocol.
+works). A profile must not contradict itself: every declared `get_*`
+command must be listed in `allowed`, and `[cmd29]` routes are not
+accepted, because Core polls what a profile declares. A profile with this
+table that also lists the `tx` capability is a load error, as is the
+table on a non-CI-V protocol.
 
 The search for a radio on serial ports, also after a USB reconnect,
 asks the read-only identity question `19 00` before any profile applies;
