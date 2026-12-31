@@ -28,11 +28,12 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from rigplane.core.acquisition_scheduler import AcquisitionScheduler
 from rigplane.core.state_store import StateStore
 from rigplane.rig_loader import load_rig
+from rigplane.web.web_startup import _abort_on_startup_defect
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
-from rigplane.backends.yaesu_cat.parser import CatParseError
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -285,41 +286,69 @@ async def test_sub_state_is_acquired_in_single_receive() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sub_zero_frequency_reply_is_not_published() -> None:
+async def test_sub_zero_frequency_reply_is_published_unknown() -> None:
     """MOR-6818: SUB sat on a MEMORY channel while the UI showed .000.000
     for a radio whose frequency never changed.
 
     The repo's CAT evidence does not say what ``FB;`` answers with SUB in
     memory mode (fixtures only show VFO answers, the 2508-C PDF is not
     committed, ``OI`` is unimplemented), so the backend must not publish
-    what it cannot prove: a 0 Hz reply is not a frequency. The medium pass
-    still publishes MAIN's real reading and withholds SUB's, so the served
-    leaf stays null (MOR-2513) instead of 0.
+    what it cannot prove: a 0 Hz reply decodes — the radio answered — but
+    publishes as unknown, and the served leaf stays null (MOR-2513)
+    instead of 0. The medium pass runs through the production scheduler
+    path: no defect is recorded (the startup gate's abort check passes),
+    SUB's frequency counts as answered, MAIN keeps its reading, and the
+    reads after SUB's frequency (mode, PTT) still run.
     """
     radio = _bench_radio()
+    radio._acquisition_scheduler = AcquisitionScheduler(
+        profile=radio.profile.state_acquisition
+    )
+    scheduler = radio._acquisition_scheduler
     answers = {**_CAT_ANSWERS, "FB;": "FB000000000"}
     radio._transport.query = AsyncMock(side_effect=lambda command: answers[command])
     store = _single_receive_store()
     radio._state_store = store
 
+    # Not a vacuous gate assertion below: the gate waits on SUB's
+    # frequency while it stays unanswered.
+    assert _SUB_FREQ in scheduler.unobserved_startup_paths(())
+
     adapter = YaesuObservationAdapter.from_radio(radio)
-    for observation in await adapter.poll_medium():
+    observations = await adapter.poll_medium()
+    for observation in observations:
         store.apply(observation)
 
+    by_path = {observation.path: observation.value for observation in observations}
+    assert by_path[_SUB_FREQ] is None
     snapshot = store.snapshot()
+    assert snapshot.field(_SUB_FREQ).value is None
     assert snapshot.field(_MAIN_FREQ).value == 14_043_200
-    with pytest.raises(KeyError):
-        snapshot.field(_SUB_FREQ)
+    assert snapshot.field(_SUB_MODE).value == "USB"
+    commands = [call.args[0] for call in radio._transport.query.await_args_list]
+    assert "MD1;" in commands
+    assert "TX;" in commands
+    assert scheduler.startup_defect is None
+    _abort_on_startup_defect(scheduler)
+    observed = tuple(field.path for field in snapshot.fields)
+    assert _SUB_FREQ not in scheduler.unobserved_startup_paths(observed)
+
+    # A second zero pass on a store holding unknown stays crash-free: an
+    # unknown frequency selects no preamp band group (the FTX-1 declares
+    # them), so the follower keeps the preamp's last step.
+    repeat = await adapter.poll_medium()
+    for observation in repeat:
+        store.apply(observation)
+    assert store.snapshot().field(_SUB_FREQ).value is None
 
 
 @pytest.mark.asyncio
-async def test_read_freq_rejects_zero_hz_reply() -> None:
-    """MOR-6818: ``read_freq`` fails closed on a 0 Hz reply instead of
-    returning 0 for callers to publish."""
+async def test_read_freq_returns_zero_hz_reply() -> None:
+    """MOR-6818: a 0 Hz reply decodes — the radio answered. Unknown is
+    published where state is published, never raised here."""
     radio = _bench_radio()
     radio._transport.query = AsyncMock(return_value="FB000000000")
-    with pytest.raises(CatParseError):
-        await radio.read_freq(1)
+    assert await radio.read_freq(1) == 0
 
 
 @pytest.mark.asyncio
