@@ -1,45 +1,28 @@
-# IC-7110 — experimental, receive-only profile of the MAIN receiver.
+# IC-7110 — experimental, receive-only profile (MOR-7003).
 #
 # Nothing here is hardware-verified: no IC-7110 has ever been on the bench,
-# so every fact below comes from the maker's paper, not from a measurement.
+# so every fact below comes from the maker's paper, not from a measurement
+# (Icom IC-7110 CI-V Reference Guide A7897-9EX (G), IC-7110 Basic Manual (B)).
 # Only an explicit model name selects this profile
 # (`rigplane --model IC-7110`, `rigplane probe IC-7110`); nothing selects it
 # by CI-V address, discovery, or default. Anything the cited pages do not
 # state is left out, not guessed: no audio, no scope, no TX of any kind.
-#
-# Sources, paraphrased (Icom IC-7110 CI-V Reference Guide A7897-9EX (G),
-# IC-7110 Basic Manual (B)):
-#   G p.4 — the default CI-V address is 0xBA and the radio accepts another.
-#   G p.5 — the 07 D2 reply reports which band is selected, MAIN or SUB.
-#   G p.6 — the 15 02 reply carries the S-meter, 0 for S0, 120 for S9 full
-#     scale, 241 for S9+60 dB.
-#   G p.7 — the 19 00 request asks the radio for its ID, but the guide gives
-#     no expected reply bytes; the 25 00 request reads the selected
-#     frequency.
-#   G p.19 — the 1C 00 request reads the transmit state, and 1C 00 00 is the
-#     PTT-off form that always releases.
-#   G p.20 — the 25 00 request reads the frequency of MAIN's selected VFO.
-#   G p.21 — the 03 request reads the operating frequency, the 04 request
-#     reads the operating mode.
-#   G p.32 — the 26 00 reply carries mode, then the DATA mode flag
-#     (00 off, 01 on), then the filter number; 26 01 is the same layout for
-#     MAIN's other VFO.
-#   B p.88 — the receive coverage is 0.030-199.999999 MHz and 400-470 MHz;
-#     the maker guarantees only parts of that span.
 
 [radio]
 id = "icom_ic7110"
 model = "IC-7110"
 # The default address; the radio's CI-V address setting can change it (G p.4).
 civ_addr = 0xBA
-# Host convention: the USB serial port needs no baud setting of its own
-# (G pp.3-5).
+# The USB serial port needs no baud setting of its own (G pp.3-5).
 default_baud = 115200
-# Two receivers; the panel selects which one 25 00 / 26 00 follow (G p.5).
+# Two receivers; 25 00 / 26 00 always read MAIN's selected VFO, whatever
+# band the panel has selected (G pp.20, 32).
 receiver_count = 2
-# USB and network both exist on the radio; Wi-Fi is not claimed.
-has_lan = true
-has_wifi = false
+# Wi-Fi only, no Ethernet jack. has_lan stays false: nothing in the loader
+# needs it for a later Wi-Fi ticket, and true would offer a LAN backend no
+# hardware has verified.
+has_lan = false
+has_wifi = true
 # Hardware unverified: explicit-name-only selection (MOR-7003).
 experimental = true
 
@@ -72,11 +55,12 @@ list = ["FIL1", "FIL2", "FIL3"]
 
 [vfo]
 scheme = "main_sub"
-# 25 00 / 26 00 follow MAIN's selected VFO (G pp.20, 32).
+# 25 00 / 26 00 read MAIN's selected VFO (G pp.20, 32).
 readback = "selected_unselected"
-# 25 01 / 26 01 address MAIN's other VFO (G p.32), never the SUB receiver.
+# 25 01 / 26 01 address MAIN's other VFO, never the SUB receiver (G p.32).
 split_tx_target = "main_unselected"
 
+# Receive coverage; the maker guarantees only parts of that span (B p.88).
 [[freq_ranges.ranges]]
 label = "HF-VHF"
 start_hz = 30_000
@@ -88,24 +72,24 @@ start_hz = 400_000_000
 end_hz = 470_000_000
 
 [power]
-# Power-on by command (MOR-5021): CI-V power-on does not wake this radio
-# over USB, so the bench rule stands — never switch it off by command.
+# Power commands (guide 18 01, 18 00) are not part of this stage: no
+# power-on claim by command on any transport.
 power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 
 [commands]
-# Reads the guide documents. Nothing here selects SUB, swaps, equalizes,
-# or moves the focus: the radio has no documented CI-V command for that.
+# 07 D0, 07 D1 and 07 B0 also select a band or VFO (G); left out on purpose,
+# so Core never moves the operator's selection.
 # 03 operating frequency (G p.21).
 get_freq = [0x03]
 # 04 operating mode (G p.21).
 get_mode = [0x04]
-# 25 00 frequency of MAIN's selected VFO (G pp.7, 20).
+# 25 00 frequency of MAIN's selected VFO, whatever band is selected (G p.20).
 get_selected_freq = [0x25, 0x00]
-# 26 00 mode, data mode flag and filter of MAIN's selected VFO (G p.32).
+# 26 00 mode, DATA flag and filter of MAIN's selected VFO (G p.32).
 get_selected_mode = [0x26, 0x00]
-# 25 01 frequency of MAIN's other VFO — not the SUB receiver (G p.32).
+# 25 01 frequency of MAIN's other VFO, never the SUB receiver (G p.32).
 get_unselected_freq = [0x25, 0x01]
-# 26 01 mode of MAIN's other VFO — not the SUB receiver (G p.32).
+# 26 01 mode of MAIN's other VFO, never the SUB receiver (G p.32).
 get_unselected_mode = [0x26, 0x01]
 # 19 00 transceiver ID request; the reply bytes are undocumented (G p.7).
 get_transceiver_id = [0x19, 0x00]
@@ -113,7 +97,7 @@ get_transceiver_id = [0x19, 0x00]
 get_main_sub_band = [0x07, 0xD2]
 # 16 59 dual watch (G p.7).
 get_dual_watch = [0x16, 0x59]
-# 15 02 S-meter (G p.6).
+# 15 02 S-meter: 0 is S0, 120 is S9, 241 is S9+60 dB (G p.6).
 get_s_meter = [0x15, 0x02]
 # 15 01 squelch state (G p.6).
 get_s_meter_sql_status = [0x15, 0x01]
@@ -123,16 +107,27 @@ get_transceiver_status = [0x1C, 0x00]
 ptt_off = [0x1C, 0x00, 0x00]
 
 [tx_policy]
-# Deliberately empty (MOR-7003): no receiving byte verified on IC-7110
-# hardware (no unit has ever been measured); its TX state is read through
+# No receiving byte verified on IC-7110 hardware; TX state reads through
 # the native 1C 00 decode, which does not consume tx_state_map.
 refused_during_tx = []
 tx_state_map = { }
 
 [receive_only]
-# No writes at all: receive-only means the admission check refuses every
-# command body except the declared reads above and the PTT release.
-allowed_writes = []
+# Every read [commands] declares, listed by hand; writes have no place here.
+allowed = [
+    [0x19, 0x00],
+    [0x03],
+    [0x04],
+    [0x25, 0x00],
+    [0x25, 0x01],
+    [0x26, 0x00],
+    [0x26, 0x01],
+    [0x07, 0xD2],
+    [0x16, 0x59],
+    [0x15, 0x01],
+    [0x15, 0x02],
+    [0x1C, 0x00],
+]
 
 [state_acquisition]
 provider = "icom_civ"
@@ -144,13 +139,12 @@ polling_only = [
     "receiver.main.active.freq_mode.filter_num",
     "receiver.main.unselected.freq_mode.freq_hz",
     "receiver.main.unselected.freq_mode.mode",
-    # The panel-selected band (G p.5). No SUB leaf is polled: SUB state
-    # is not available over CI-V.
+    # The panel-selected band (G p.5); no SUB leaf is polled.
     "global.slow_state.active",
-    # 15 01 files its plain answer under MAIN while 07 D2 says MAIN.
+    # 15 01 files its answer under MAIN while the panel has MAIN selected.
     "receiver.main.operator_toggles.dcd",
 ]
 stream_like_meters = [
-    # 15 02 files its plain answer under MAIN while 07 D2 says MAIN.
+    # 15 02 files its answer under MAIN while the panel has MAIN selected.
     "receiver.main.meters.s_meter",
 ]

@@ -137,7 +137,7 @@ async def test_stream_of_foreign_frames_ends_at_deadline(
 
 
 async def test_broadcast_from_probed_radio_is_unsolicited() -> None:
-    config = load_rig(_rigs_dir() / "probe" / "ic7110.toml")
+    config = load_rig(_rigs_dir() / "ic7110.toml")
     replies = {
         0x03: _reply(0x03, ADDR, bytes.fromhex("0040071400")),
         0x04: _reply(0x04, ADDR, b"\x01\x02"),
@@ -166,7 +166,7 @@ async def test_broadcast_from_probed_radio_is_unsolicited() -> None:
 
 
 async def test_short_and_non_bcd_replies_are_malformed() -> None:
-    config = load_rig(_rigs_dir() / "probe" / "ic7110.toml")
+    config = load_rig(_rigs_dir() / "ic7110.toml")
     short_freq = _reply(0x03, ADDR, bytes.fromhex("00400714"))
     bad_bcd_freq = _reply(0x03, ADDR, bytes.fromhex("00400f1400"))
     short_mode = _reply(0x04, ADDR, b"\x01")
@@ -326,7 +326,7 @@ async def _answer_yes(question: str) -> str | None:
 async def test_run_probe_refuses_checks_and_private_for_declared(
     tmp_path: Path,
 ) -> None:
-    config = load_rig(_rigs_dir() / "probe" / "ic7110.toml")
+    config = load_rig(_rigs_dir() / "ic7110.toml")
     request = ChecksRequest(
         consent=_agree, ask=_answer_yes, journal_path=tmp_path / "j.json"
     )
@@ -404,7 +404,7 @@ def test_declared_probe_closing_line(
     capsys: pytest.CaptureFixture[str],
     addr: int,
 ) -> None:
-    assert "IC-7110" not in discover_rigs(_rigs_dir())
+    assert "IC-7110" in discover_rigs(_rigs_dir())
     out = tmp_path / "result.json"
     sent: list[bytes] = []
     replies = {

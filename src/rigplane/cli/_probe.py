@@ -931,11 +931,7 @@ def add_probe_arguments(p: argparse.ArgumentParser, *, core: bool = False) -> No
         nargs="?",
         default=None,
         help="Radio model from `rigplane models` (omit to scan USB for it)"
-        + (
-            " or experimental <model> (read-only, requires --port)"
-            if core
-            else ""
-        ),
+        + (" or experimental IC-7110 (read-only, requires --port)" if core else ""),
     )
     p.add_argument(
         "--port",
