@@ -97,11 +97,12 @@ def _no_real_serial_io(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _freq_response_frame(freq_hz: int) -> bytes:
+    # MAIN's own 25 00 read: selector 00, then the frequency.
     return build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
-        _CMD_FREQ_GET,
-        data=bcd_encode(freq_hz),
+        0x25,
+        data=b"\x00" + bcd_encode(freq_hz),
     )
 
 

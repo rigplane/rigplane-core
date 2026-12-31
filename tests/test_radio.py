@@ -96,6 +96,22 @@ def _nak_response() -> bytes:
     return _wrap_civ_in_udp(civ)
 
 
+def _selected_freq_response(freq_hz: int) -> bytes:
+    """A CI-V 25 00 MAIN frequency response wrapped in UDP."""
+    civ = build_civ_frame(
+        CONTROLLER_ADDR, IC_7610_ADDR, 0x25, data=b"\x00" + bcd_encode(freq_hz)
+    )
+    return _wrap_civ_in_udp(civ)
+
+
+def _selected_mode_response(mode: Mode, filt: int = 1) -> bytes:
+    """A CI-V 26 00 MAIN mode response wrapped in UDP."""
+    civ = build_civ_frame(
+        CONTROLLER_ADDR, IC_7610_ADDR, 0x26, data=bytes([0x00, mode, 0x00, filt])
+    )
+    return _wrap_civ_in_udp(civ)
+
+
 def _power_response(level: int) -> bytes:
     """Build a CI-V power level response wrapped in UDP."""
     d = f"{level:04d}"
@@ -423,7 +439,7 @@ class TestFrequency:
     async def test_get_frequency(
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
-        mock_transport.queue_response(_freq_response(14_074_000))
+        mock_transport.queue_response(_selected_freq_response(14_074_000))
         freq = await radio.get_freq()
         assert freq == 14_074_000
 
@@ -443,7 +459,7 @@ class TestMode:
     async def test_get_mode(
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
-        mock_transport.queue_response(_mode_response(Mode.USB))
+        mock_transport.queue_response(_selected_mode_response(Mode.USB))
         mode_name, _filt = await radio.get_mode()
         assert mode_name == "USB"
 
@@ -488,15 +504,22 @@ class TestMode:
 
     @pytest.mark.asyncio
     async def test_get_mode_parses_psk_fil2(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self, mock_transport: MockTransport
     ) -> None:
         # Raw mode read cmd 0x04 answering data ``12 02`` = PSK, FIL2, as
-        # captured from a real IC-7610 over LAN on 2026-09-17.
+        # captured from a real IC-7610 over LAN on 2026-09-17. The subject
+        # is the plain 04 parse, so this runs on the single-receiver
+        # IC-7300, where get_mode still takes the plain path.
+        radio = IcomRadio("192.168.1.100", timeout=2.0, model="IC-7300")
+        radio._civ_transport = mock_transport
+        radio._ctrl_transport = mock_transport
+        radio._connected = True
         civ = build_civ_frame(
-            CONTROLLER_ADDR, IC_7610_ADDR, _CMD_MODE_GET, data=bytes([0x12, 0x02])
+            CONTROLLER_ADDR, radio._radio_addr, _CMD_MODE_GET, data=bytes([0x12, 0x02])
         )
         mock_transport.queue_response(_wrap_civ_in_udp(civ))
         mode_name, filt = await radio.get_mode()
+        radio._connected = False  # reset _conn_state so __del__ stays quiet
         assert mode_name == "PSK"
         assert filt == 2
 
@@ -1857,8 +1880,10 @@ class TestAckSinkRobustness:
             # reports it again (MOR-3591).
             observe_selected_receiver(radio, 0)
 
-            mock_transport.queue_response_on_send(1, _freq_response(14_074_000))
-            mock_transport.queue_response_on_send(2, _mode_response(Mode.USB))
+            mock_transport.queue_response_on_send(
+                1, _selected_freq_response(14_074_000)
+            )
+            mock_transport.queue_response_on_send(2, _selected_mode_response(Mode.USB))
 
             assert await radio.get_freq() == 14_074_000
             assert await radio.get_mode_info() == (Mode.USB, 1)
@@ -3013,7 +3038,7 @@ class TestCivTimeoutIsolation:
         assert radio._civ_request_tracker.pending_count == 0
 
         # Second command: queue response before calling
-        mock_transport.queue_response(_freq_response(7_074_000))
+        mock_transport.queue_response(_selected_freq_response(7_074_000))
         freq = await radio.get_freq()
         assert freq == 7_074_000
 
@@ -3036,7 +3061,7 @@ class TestCivTimeoutIsolation:
         assert radio._civ_request_tracker.pending_count == 0
 
         # Then a successful command
-        mock_transport.queue_response(_freq_response(14_074_000))
+        mock_transport.queue_response(_selected_freq_response(14_074_000))
         freq = await radio.get_freq()
         assert freq == 14_074_000
 

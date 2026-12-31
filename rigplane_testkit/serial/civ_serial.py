@@ -440,6 +440,7 @@ class CivSerialFake(UsbPresenceListeners):
         )
         self._memories: dict[tuple[int, int], tuple[int, int, int]] = {}
         self._refused: list[int] = []
+        self._muted_commands: set[int] = set()
         self._data_mode_read_refused = False
         # The ``time()``/``call_at()`` object delayed replies and the PTT
         # switch schedule on; tests mount a manual clock here, and the
@@ -804,6 +805,15 @@ class CivSerialFake(UsbPresenceListeners):
         link. Writes and every other request are answered as usual."""
         self._lost_answers.append(command)
 
+    def mute_commands(self, *commands: int) -> None:
+        """Hear these command bytes but never answer them, for good.
+
+        Old firmware that never answers a read (an IC-9700 before 1.10
+        stays silent on 25 00 / 26 00): the echo still goes out, the reply
+        never does, and the fault never expires like ``lose_next_answer``.
+        """
+        self._muted_commands.update(commands)
+
     def hold(self, key: bytes, value: bytes) -> None:
         """Model one setting as a register (MOR-4464 write checks): the body
         ``key`` answers ``key + value``; ``key`` plus a value of the same
@@ -921,6 +931,8 @@ class CivSerialFake(UsbPresenceListeners):
         if parsed.command in self._lost_answers:
             self._lost_answers.remove(parsed.command)
             return
+        if parsed.command in self._muted_commands:
+            return  # heard, never answered (the echo above already went out)
         delay = self._answer_delay_s(parsed, reply)
         identity_fault = (
             parsed.command == _CMD_TRANSCEIVER_ID and self._identity_delay_s > 0

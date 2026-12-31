@@ -71,7 +71,7 @@ from rigplane.runtime._civ_rx import (
 )
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
-from rigplane.runtime.callable_support import supports_callable
+from rigplane.runtime.callable_support import main_has_own_read, supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
@@ -2624,7 +2624,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         raising immediately, allowing callers to remain responsive while the
         radio is busy streaming scope data.
 
-        A read never switches the selection (MOR-3591). SUB is read through
+        A read never switches the selection (MOR-3591). On a MAIN-readable
+        profile (``main_has_own_read``) MAIN is read through its own 25 00
+        whatever the panel selection is, so an unknown selection is not an
+        error for MAIN; a silent radio that never answered since connect
+        still answers :class:`RadioNotReadyError`. SUB is read through
         selector 01 where profile data make that the physical SUB. Otherwise
         the plain command is used only while ``receiver`` is the selected
         receiver; for a receiver that is not selected the value last
@@ -2636,8 +2640,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._check_connected()
         self._require_receiver(receiver, operation="get_freq")
-        if receiver == RECEIVER_MAIN and self._addresses_main_directly():
-            return await self._get_frequency_main_direct(bypass_cache=bypass_cache)
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_frequency_main(bypass_cache=bypass_cache)
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
         if await self._establish_receiver_selection() == receiver:
@@ -2769,12 +2775,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """Get current mode and filter number (if reported by radio).
 
         On timeout falls back to the state cache when populated.
-        Receivers are read exactly like :meth:`get_freq` (MOR-3591).
+        Receivers are read exactly like :meth:`get_freq` (MOR-3591): on a
+        MAIN-readable profile MAIN goes through its own 26 00 whatever the
+        panel selection is, and only a radio that never answered since
+        connect answers :class:`RadioNotReadyError` for MAIN.
         """
         self._check_connected()
         self._require_receiver(receiver, operation="get_mode_info")
-        if receiver == RECEIVER_MAIN and self._addresses_main_directly():
-            return await self._get_mode_info_main_direct(update_cache=True)
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_mode_info_main(update_cache=True)
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
         if await self._establish_receiver_selection() == receiver:

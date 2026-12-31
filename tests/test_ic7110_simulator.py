@@ -54,7 +54,7 @@ from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     wire_parts_for_query,
 )
-from rigplane.runtime.callable_support import is_main_addressed
+from rigplane.runtime.callable_support import is_main_addressed, main_has_own_read
 from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
 from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane_testkit.serial import CivSerialFake, civ_serial
@@ -879,58 +879,213 @@ async def _assert_ptt_keys_as_before(
     assert len(keyed) == 1
 
 
+def _dual_band_radio_for(
+    model: str, addr: int, radio_cls: Any, fake: CivSerialFake
+) -> Any:
+    """The CLI's serial construction for a dual-band profile, fake-backed."""
+    link = SerialCivLink(
+        device=_DEVICE,
+        open_serial_connection=fake.open_serial_connection,
+    )
+    radio = radio_cls(
+        device=_DEVICE,
+        model=model,
+        civ_link=link,
+        _enumerate_serial_ports_fn=lambda: [],  # no real OS port enumeration
+    )
+    radio._civ_get_timeout = 0.2
+    assert main_has_own_read(radio._profile)
+    assert not is_main_addressed(radio._profile)
+    return radio
+
+
+async def _connect_serial(clock: VirtualClock, radio: Any, model: str) -> None:
+    """Connect on virtual time; identity may verify against the real ID."""
+    task = asyncio.create_task(radio.connect())
+    await clock.elapse_until(task.done, limit=10.0, description=f"connect {model}")
+    await task
+    assert radio.connected
+
+
 @virtual_clock
 @pytest.mark.timeout(120)
-async def test_older_dual_rx_models_keep_plain_reads(
+@pytest.mark.parametrize(
+    ("model", "addr", "radio_cls"),
+    (
+        ("IC-9700", 0xA2, Ic9700SerialRadio),
+        ("IC-7610", 0x98, Icom7610SerialRadio),
+    ),
+)
+async def test_older_dual_rx_models_read_main_direct(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """(f) IC-9700 and IC-7610 read MAIN through 25 00 / 26 00 too.
+
+    Core saw MAIN, then the panel moves to SUB: get_freq(0) and get_mode(0)
+    still return MAIN's values over the own-address reads, never SUB's; an
+    unasked 00 while MAIN is selected still files under MAIN as before."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = CivSerialFake(
+            model=model, model_id=bytes((addr,)), echo=False, synthesize_main_sub=True
+        )
+        fake.sub_frequency_hz = _FREQ_SUB
+        fake.sub_mode = 0x03
+        fake.sub_filter_width = 2
+        radio = _dual_band_radio_for(model, addr, radio_cls, fake)
+        try:
+            await _connect_serial(clock, radio, model)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            # Filing as before: an unasked 00 names the selected receiver,
+            # so one carrying SUB's bytes while MAIN is selected files MAIN.
+            fake.emit(f"FEFEE0{addr:02X}00" + "40070700" + "FD")
+            await clock.elapse(0.5)
+            store = radio._state_store.snapshot()
+            assert (
+                store.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
+                == _FREQ_SUB
+            )
+            # The panel moves behind Core's back: Core still believes MAIN
+            # is selected, the bench already listens on SUB.
+            fake.select_sub()
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            assert await _read(clock, radio.get_filter(0)) == 1
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2500") in bodies
+            assert bytes.fromhex("2600") in bodies
+            assert bytes.fromhex("03") not in bodies
+            assert bytes.fromhex("04") not in bodies
+            store = radio._state_store.snapshot()
+            assert (
+                store.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
+                == _FREQ_MAIN
+            )
+            assert (
+                store.field(FieldPath.active("0", "freq_mode", "mode")).value == "USB"
+            )
+            assert radio.radio_state.main.freq == _FREQ_MAIN
+            assert radio.radio_state.main.mode == "USB"
+
+            _assert_only_profile_reads(radio._profile, fake)
+            await _assert_ptt_keys_as_before(clock, radio, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(f) Control: IC-9700 and IC-7610 are not MAIN-addressed, so get_freq(0)
-    and get_mode(0) still take the old selection path (07 D2, never
-    25 00 / 26 00) and file 00 / 01 / 03 / 04 as before."""
+    """(g) An IC-9700 whose firmware never answers 25 00 / 26 00.
+
+    SUB selected from the start: MAIN is unreadable and nothing is cached,
+    so both reads time out instead of returning SUB's values. With MAIN
+    selected and split off the reads fall back to 03 / 04 and return MAIN's
+    values; back on SUB the cached MAIN value answers, never SUB's."""
     with _virtual_backend_time(monkeypatch, clock):
-        for model, addr, radio_cls in (
-            ("IC-9700", 0xA2, Ic9700SerialRadio),
-            ("IC-7610", 0x98, Icom7610SerialRadio),
-        ):
-            fake = CivSerialFake(model=model, model_id=bytes((addr,)), echo=False)
-            link = SerialCivLink(
-                device=_DEVICE,
-                open_serial_connection=fake.open_serial_connection,
+        fake = CivSerialFake(
+            model="IC-9700",
+            model_id=bytes((0xA2,)),
+            echo=False,
+            synthesize_main_sub=True,
+        )
+        fake.mute_commands(0x25, 0x26)
+        fake.sub_frequency_hz = _FREQ_SUB
+        fake.sub_mode = 0x03
+        fake.sub_filter_width = 2
+        fake.select_sub()
+        fake.hold(b"\x0f", b"\x00")  # the fake answers no split read natively
+        radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
+        try:
+            await _connect_serial(clock, radio, "IC-9700")
+            selected = await _read(
+                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            radio = radio_cls(
-                device=_DEVICE,
-                model=model,
-                civ_link=link,
-                _enumerate_serial_ports_fn=lambda: [],
+            assert selected is not None and bytes(selected.data) == b"\x01"
+            before = len(fake.wire_frames)
+            with pytest.raises(TimeoutError) as freq_exc:
+                await _read(clock, radio.get_freq(0))
+            assert not isinstance(freq_exc.value, RadioNotReadyError)
+            with pytest.raises(TimeoutError) as mode_exc:
+                await _read(clock, radio.get_mode(0))
+            assert not isinstance(mode_exc.value, RadioNotReadyError)
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2500") in bodies
+            assert bytes.fromhex("2600") in bodies
+            assert bytes.fromhex("03") not in bodies
+            assert bytes.fromhex("04") not in bodies
+            # MAIN selected and split off: the plain reads stand in.
+            fake.select_main()
+            selected = await _read(
+                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            radio._civ_get_timeout = 0.2
-            assert not is_main_addressed(radio._profile)
-            try:
-                task = asyncio.create_task(radio.connect())
-                await clock.elapse_until(
-                    task.done, limit=10.0, description=f"connect {model}"
-                )
-                await task
-                assert radio.connected
-                before = len(fake.wire_frames)
-                with pytest.raises(RadioNotReadyError):
-                    await _read(clock, radio.get_freq(0))
-                with pytest.raises(RadioNotReadyError):
-                    await _read(clock, radio.get_mode(0))
-                bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
-                assert bytes((0x07, 0xD2)) in bodies
-                assert bytes.fromhex("2500") not in bodies
-                assert bytes.fromhex("2600") not in bodies
-                # Filing as before: an unasked 00 names MAIN while MAIN is
-                # selected, straight into the store.
-                fake.emit(f"FEFEE0{addr:02X}00" + "40070700" + "FD")
-                await clock.elapse(0.5)
-                store = radio._state_store.snapshot()
-                assert (
-                    store.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
-                    == _FREQ_SUB
-                )
-                _assert_only_profile_reads(radio._profile, fake)
-                await _assert_ptt_keys_as_before(clock, radio, fake)
-            finally:
-                await radio.disconnect()
+            assert selected is not None and bytes(selected.data) == b"\x00"
+            split = await _read(clock, radio.send_civ(0x0F, wait_response=True))
+            assert split is not None and bytes(split.data) == b"\x00"
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2500") in bodies
+            assert bytes.fromhex("03") in bodies
+            assert bytes.fromhex("2600") in bodies
+            assert bytes.fromhex("04") in bodies
+            # Back on SUB: the cached MAIN value answers, never SUB's.
+            fake.select_sub()
+            selected = await _read(
+                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
+            )
+            assert selected is not None and bytes(selected.data) == b"\x01"
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2500") in bodies
+            assert bytes.fromhex("03") not in bodies
+
+            _assert_only_profile_reads(radio._profile, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_ic9700_answered_selected_read_never_falls_back(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(h) A 25 00 answered once stays answered: losing one answer returns
+    the cached MAIN value, never a 03 in its place. Same for 26 00 / 04."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = CivSerialFake(
+            model="IC-9700",
+            model_id=bytes((0xA2,)),
+            echo=False,
+            synthesize_main_sub=True,
+        )
+        radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
+        try:
+            await _connect_serial(clock, radio, "IC-9700")
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            fake.lose_next_answer(0x25)
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2500") in bodies
+            assert bytes.fromhex("03") not in bodies
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            fake.lose_next_answer(0x26)
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
+            assert bytes.fromhex("2600") in bodies
+            assert bytes.fromhex("04") not in bodies
+
+            _assert_only_profile_reads(radio._profile, fake)
+        finally:
+            await radio.disconnect()

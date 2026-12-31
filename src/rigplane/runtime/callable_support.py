@@ -57,22 +57,24 @@ def _vfo_readback_for_transport(
     return profile.vfo_readback_for_transport(transport)
 
 
-def is_main_addressed(
+def main_has_own_read(
     profile: RadioProfile, transport: RadioTransport | None = None
 ) -> bool:
-    """Whether 25 00 / 26 00 always read MAIN on this connection.
+    """Whether MAIN is readable through its own 25 00 / 26 00 on this connection.
 
-    A MAIN-addressed profile has more than one receiver, resolves its
-    0x25/0x26 readback to ``selected_unselected`` on this transport, and
-    declares the ``get_selected_freq`` / ``get_selected_mode`` pair as
-    exactly ``25 00`` / ``26 00``. On such a profile CI-V 03/04 (and the
-    unsolicited 00/01) name the panel-selected receiver without saying
-    which, so MAIN is addressable only through 25 00 / 26 00. Profile
-    data only; no model names.
+    Three profile facts, no model names: more than one receiver, the
+    ``get_selected_freq`` / ``get_selected_mode`` pair declared as exactly
+    ``25 00`` / ``26 00``, and the 0x25/0x26 readback on this transport not
+    ``absolute`` (there the selectors name A/B slots, so 25 00 is a slot
+    read, not MAIN's). This matches what the regular poll reads for MAIN
+    (``runtime._state_queries`` resolves MAIN's frequency/mode to the
+    selected pair everywhere except on an absolute link). Single-receiver
+    profiles fail the count; non-CI-V profiles (whose command maps name no
+    such CI-V pair) fail the command check.
     """
     if profile.receiver_count <= 1:
         return False
-    if _vfo_readback_for_transport(profile, transport) != "selected_unselected":
+    if _vfo_readback_for_transport(profile, transport) == "absolute":
         return False
     command_map = profile.command_map
     if command_map is None:
@@ -85,6 +87,23 @@ def is_main_addressed(
         0x25,
         0x00,
     ) and tuple(command_map.get("get_selected_mode")) == (0x26, 0x00)
+
+
+def is_main_addressed(
+    profile: RadioProfile, transport: RadioTransport | None = None
+) -> bool:
+    """Whether plain 00/01/03/04 frames naming MAIN are filed under MAIN here.
+
+    This is :func:`main_has_own_read` plus a ``selected_unselected``
+    readback on this transport, and it decides ONLY that filing question
+    (``CivRuntime._plain_frame_files_main``). On a MAIN-readable profile
+    without that readback the plain 03/04 (and the unsolicited 00/01)
+    still follow the panel dial, so one resolving to MAIN carries no MAIN
+    fact and is skipped instead. Profile data only; no model names.
+    """
+    return main_has_own_read(profile, transport) and (
+        _vfo_readback_for_transport(profile, transport) == "selected_unselected"
+    )
 
 
 def _absolute_vfo_frequency_readback(

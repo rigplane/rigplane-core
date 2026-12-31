@@ -201,7 +201,10 @@ def _assert_parity(relations, sources=None) -> None:
     assert {"_get_mode_info_main", "_get_unselected_mode"} <= _self_calls(
         CoreRadio, "get_mode_info", sources
     )
-    assert _command_calls(CoreRadio, "_get_mode_info_main", sources) == {"get_mode"}
+    assert _command_calls(CoreRadio, "_get_mode_info_main", sources) == {
+        "get_mode",
+        "get_selected_mode",
+    }
     assert _command_calls(CoreRadio, "_get_unselected_mode", sources) == {
         "get_unselected_mode"
     }

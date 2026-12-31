@@ -141,6 +141,25 @@ class SelectedReadFallback:
                 return acquisition_query_from_wire_tuple(cmd_map.get(plain))
         return None
 
+    def plain_read_may_stand_in(self, primary: AcquisitionQuery | None) -> bool:
+        """Whether the plain read may stand in for *primary* in a direct read.
+
+        Read-only: it never touches ``_attempts`` (the poll's record). True
+        only when the profile declares a plain read for *primary*, the
+        selected-VFO command has never been answered in this CI-V
+        generation (``note_reply`` marks that from every reply, awaited
+        reads included), and a plain answer now could only be MAIN's
+        (:meth:`_answer_is_mains`). A direct ``get_freq(0)`` /
+        ``get_mode_info(0)`` consults this after its own-address read
+        times out, and before sending one when the poll already fell back.
+        """
+
+        if primary is None or self.fallback_for(primary) is None:
+            return False
+        if primary.command in self._selected_answered:
+            return False
+        return self._answer_is_mains()
+
     def firmware_note(self, primary: AcquisitionQuery | None) -> str:
         """The profile's firmware hint when *primary* is a declared fallback read."""
 

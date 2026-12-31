@@ -2226,13 +2226,12 @@ async def test_get_filter_returns_filter_width(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """get_filter() returns filter width from mode response (lines 1117-1118)."""
-    from rigplane.commands import _CMD_MODE_GET
 
     mode_civ = build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
-        _CMD_MODE_GET,
-        data=bytes([Mode.USB.value, 2]),
+        0x26,
+        data=bytes([0x00, Mode.USB.value, 0x00, 2]),
     )
     mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
     result = await radio.get_filter()
