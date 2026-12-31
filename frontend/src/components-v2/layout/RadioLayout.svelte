@@ -914,6 +914,11 @@
           instruments.managedScope,
           toolbarHostsScopeStatus ? instruments.scopeDisplay : undefined,
         )}
+        <!-- Keep notices out of every panel's scroll range, including when TX is last. -->
+        <div class="desktop-tx-notices">
+          {@render instruments.txFaultRecovery()}
+          {@render instruments.modInputTxWarning()}
+        </div>
       </div>
 
       <div
@@ -923,13 +928,9 @@
         class:cross-drop-target={standardRightDrag?.isDropTarget}
       >
         {#if skinId === 'desktop-v2' && standardRightDrag}
-          {@render instruments.txFaultRecovery()}
-          {@render instruments.modInputTxWarning()}
           {@render standardServicePanels(standardRightDrag)}
         {:else}
           {@render instruments.rxTx()}
-          {@render instruments.txFaultRecovery()}
-          {@render instruments.modInputTxWarning()}
           {@render instruments.rxAudio()}
           {@render instruments.dsp()}
           {@render instruments.cwKeyer()}
@@ -1207,11 +1208,27 @@
   .desktop-control-face :global(.desktop-controls-left) { grid-area: 4 / 1 / 5 / 2; }
   .desktop-control-face :global(.desktop-controls-center) {
     grid-area: 4 / 2 / 5 / 3;
+    position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 320px;
   }
+  .desktop-tx-notices {
+    position: absolute;
+    inset: auto 8px 8px;
+    z-index: 31;
+    max-width: 480px;
+    margin-inline: auto;
+    max-height: calc(100% - 16px);
+    overflow: auto;
+    display: grid;
+    gap: 8px;
+    background: var(--v2-bg-card);
+    color: var(--v2-text-primary);
+    border-radius: 4px;
+  }
+  .desktop-tx-notices :global(.tx-fault-recovery) { padding: 8px; }
   .desktop-control-face :global(.desktop-controls-right) { grid-area: 4 / 3 / 5 / 4; }
   .desktop-control-face :global(.desktop-controls-left),
   .desktop-control-face :global(.desktop-controls-right) {
