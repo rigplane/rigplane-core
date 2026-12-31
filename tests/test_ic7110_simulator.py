@@ -37,6 +37,7 @@ from rigplane.core.acquisition_scheduler import (
     AcquisitionPriority,
     AcquisitionRequest,
     civ_acquisition_executor_for_provider,
+    civ_route_for_query,
 )
 from rigplane.core.exceptions import (
     CommandRejectedError,
@@ -724,7 +725,9 @@ async def test_sub_selected_start_stays_ready_without_main_meters(
             for path in meter_paths:
                 query = resolve(path)
                 assert query is not None
-                await server._send_one_state_query(query)
+                routed = civ_route_for_query(query, radio._profile.supports_cmd29)
+                assert routed is not None
+                await server._send_one_state_query(routed)
             await clock.elapse(2.0)
             assert radio.radio_ready
             store = radio._state_store.snapshot()
@@ -759,12 +762,7 @@ async def test_scope_refusal_skips_only_that_read(
         edge_body = bytes(base.command_map.get("get_scope_edge")) + b"\x00"
         edge_path = FieldPath.scope_control("display", "edge")
         meter_path = FieldPath.receiver("0", "meters", "s_meter")
-        meter_query = acquisition_query_resolver_for_profile(base)(meter_path)
-        assert meter_query is not None
-        command, sub, data = wire_parts_for_query(meter_query, 1)
-        assert (command, sub) == (0x29, None)
-        meter_body = bytes((command,)) + data
-        assert meter_body == bytes.fromhex("29001502")
+        meter_body = bytes(base.command_map.get("get_s_meter"))
         assert edge_body == bytes.fromhex("271600")
         profile = dataclasses.replace(
             base,
@@ -807,7 +805,8 @@ async def test_scope_refusal_skips_only_that_read(
             "icom_civ",
             send_query,
             resolve_query=resolve,
-            supports_cmd29=profile.supports_cmd29,
+            # A receive-only radio sends no 29 wrapper: MAIN's read is plain.
+            supports_cmd29=lambda command, sub=None: False,
         )
         result = await executor.execute(
             AcquisitionRequest(
@@ -976,6 +975,20 @@ async def test_older_dual_rx_models_read_main_direct(
             )
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
+
+            # Core knows SUB is selected and hears SUB's dial; a lost answer
+            # to MAIN's read is replaced by MAIN's last value, never SUB's.
+            selected = await _read(
+                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
+            )
+            assert selected is not None and bytes(selected.data) == b"\xd2\x01"
+            fake.emit(_literal(f"FEFEE0{addr:02X}00" + "0040070700" + "FD"))
+            fake.emit(_literal(f"FEFEE0{addr:02X}01" + "0302" + "FD"))
+            await clock.elapse(0.5)
+            fake.lose_next_answer(0x25)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            fake.lose_next_answer(0x26)
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
 
             _assert_only_profile_reads(radio._profile, fake)
             await _assert_ptt_keys_as_before(clock, radio, fake)

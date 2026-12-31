@@ -2870,18 +2870,19 @@ async def test_serial_scope_low_baud_guardrail_override_allows_with_warning(
 @pytest.mark.asyncio
 async def test_serial_scope_flood_does_not_starve_get_frequency() -> None:
     link = _FakeSerialCivLink()
-    for _ in range(120):
-        # Send #1 is the MOR-3071 identity read (answered by the fake
-        # itself), so the flood starts one send later than it used to.
-        link.queue_response_on_send(4, _scope_wave_frame(pixels=b"\x11\x12\x13"))
-    link.queue_response_on_send(4, _freq_response_frame(14_074_000))
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=link,
     )
     await radio.connect()
     await radio.enable_scope(policy="fast")
+    # The flood arrives with the frequency read itself, its answer last.
+    read_no = len(link.sent_frames) + 1
+    for _ in range(120):
+        link.queue_response_on_send(read_no, _scope_wave_frame(pixels=b"\x11\x12\x13"))
+    link.queue_response_on_send(read_no, _freq_response_frame(14_074_000))
     assert await radio.get_freq() == 14_074_000
+    assert link.sent_frames[read_no - 1][4:-1] == b"\x25\x00"
     await radio.disable_scope(policy="fast")
     await radio.disconnect()
 

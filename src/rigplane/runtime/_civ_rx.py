@@ -2569,14 +2569,17 @@ class CivRuntime:
                         len(frame.data),
                     )
                 else:
-                    receiver_id, _ = self._receiver_context(frame)
+                    # The cache stands in for a timed-out MAIN read: SUB's
+                    # own frames never enter it.
                     if self._operating_frequency_path(frame) == self._freq_mode_path(
-                        receiver_id=receiver_id, name="freq_hz"
+                        receiver_id="0", name="freq_hz"
                     ) and not self._plain_frame_files_main(frame):
                         freq = parse_frequency_response(frame)
                         host._state_cache.update_freq(freq)
-            elif frame.command in (0x04, 0x01) and not self._plain_frame_files_main(
-                frame
+            elif (
+                frame.command in (0x04, 0x01)
+                and self._receiver_context(frame)[0] == "0"
+                and not self._plain_frame_files_main(frame)
             ):
                 mode_name, filt = self._mode_status(frame)
                 host._state_cache.update_mode(mode_name, filt)
