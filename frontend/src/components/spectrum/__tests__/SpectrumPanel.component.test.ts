@@ -1103,6 +1103,17 @@ describe('Panorama wheel pan (MOR-6998)', () => {
     expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
   });
 
+  it('pans into the covered data from a crop that starts outside it, only in that direction', () => {
+    const { gates, zoom, pan } = setup(2);
+    zoom(); zoom();
+    emitFrame({ mode: 2, sequence: 2, coverageStartHz: 14_040_000, coverageEndHz: 14_090_000 });
+    pan(-100);
+    expect(gates()).toMatchObject({ viewStartHz: 14_037_500, viewEndHz: 14_062_500 });
+    pan(100, undefined, 300);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_065_000 });
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
   it('does not adopt an optimistic tuning target as the start of a pan', () => {
     const { spectrum, gates, zoom, pan } = setup();
     zoom();

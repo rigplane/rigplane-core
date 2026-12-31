@@ -1873,13 +1873,13 @@
     if (!dx || width <= 0 || !bounds || !scopeConnected || !scopeDemandOn || frameGeometry?.receiver !== receiver) return;
     const view = panAnchorHz !== null && requestedView ? requestedView : effectiveView;
     const span = viewSpanHz(view);
-    if (span <= 0 || span >= viewSpanHz(bounds)
-      || view.startHz < bounds.startHz || view.endHz > bounds.endHz) return;
+    if (span <= 0 || span >= viewSpanHz(bounds)) return;
     if ((followRequestTracked && !followSettled)
       || getPendingFrequencyHz(receiver) !== null || getTuningBurstFrequencyHz(receiver) !== null
       || (panoramaActive && panoramaCenter.settling(performance.now()))) return;
     const next = panView(view, dx * span / width, bounds);
-    if (next.startHz === view.startHz) return;
+    // A crop may start outside the covered data; the clamp must not move it against the gesture.
+    if (Math.sign(next.startHz - view.startHz) !== Math.sign(dx)) return;
     requestedView = next;
     panAnchorHz = frequencyHz;
   }
