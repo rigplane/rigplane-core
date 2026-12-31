@@ -754,7 +754,8 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
         before = list(rig.lane.effects)
         clients = rig.server._client_count  # noqa: SLF001
 
-        assert await exchange(0, "T 0") == "RPRT 0\n"
+        # MOR-6926: nothing of its own to end, and the radio transmits.
+        assert await exchange(0, "T 0") == "RPRT -9\n"
         await close(0)
         await await_until(
             lambda: rig.server._client_count == clients - 1,  # noqa: SLF001
