@@ -979,6 +979,14 @@ async def test_older_dual_rx_models_read_main_direct(
                 store.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
                 == _FREQ_SUB
             )
+            # MAIN's mode is changed on the panel (01 says so) and the next
+            # answer for it is lost: the mode read before is not MAIN's now.
+            fake.emit(_literal(f"FEFEE0{addr:02X}01" + "0301" + "FD"))
+            await clock.elapse(0.5)
+            fake.lose_next_answer(0x26)
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.set_filter(2, receiver=0))
+            assert not any(frame.command == 0x06 for frame in fake.commands)
             # The panel moves behind Core's back: Core still believes MAIN
             # is selected, the bench already listens on SUB.
             fake.select_sub()
@@ -1068,7 +1076,6 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
         fake.sub_mode = 0x03
         fake.sub_filter_width = 2
         fake.select_sub()
-        fake.hold(b"\x0f", b"\x00")  # the fake answers no split read natively
         radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
         try:
             await _connect_serial(clock, radio, "IC-9700")
@@ -1144,9 +1151,9 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
 async def test_ic9700_old_firmware_first_read_after_connect(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(g2) An SDK caller with no poll and no earlier split read: the first
-    get_freq(0) / get_mode(0) answer, the second does not wait for 25 00
-    again, and an incomplete confirmation is a no."""
+    """(g2) An SDK caller with no poll: the first get_freq(0) / get_mode(0)
+    answer, after two timeouts 25 00 is not waited for again, and the radio
+    is asked for its selection before every plain read."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = CivSerialFake(
             model="IC-9700",
@@ -1156,61 +1163,29 @@ async def test_ic9700_old_firmware_first_read_after_connect(
         )
         fake.mute_commands(0x25, 0x26)
         fake.sub_frequency_hz = _FREQ_SUB
-        fake.hold(b"\x0f", b"\x00")
         radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
         try:
             await _connect_serial(clock, radio, "IC-9700")
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert [raw[4:-1] for raw in fake.wire_frames[before:]] == [
                 bytes.fromhex("07D2"),
-                bytes.fromhex("0F"),
                 bytes.fromhex("03"),
-                bytes.fromhex("07D2"),
-                bytes.fromhex("0F"),
             ]
-            # A lost plain answer ends the shortcut: MAIN's own address first.
-            radio._state_cache.invalidate_freq()
-            fake.lose_next_answer(0x03)
-            with pytest.raises(TimeoutError):
-                await _read(clock, radio.get_freq(0))
-            before = len(fake.wire_frames)
-            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
-            assert fake.wire_frames[before][4:-1] == bytes.fromhex("2500")
-            # SUB pressed right before the plain read, and a select of MAIN
-            # queued right behind it: the radio says MAIN before and after,
-            # and still the value is SUB's.
-            send = radio._send_civ_expect
-
-            async def pressed_meanwhile(civ: bytes, **kwargs: Any) -> Any:
-                if kwargs.get("label") != "get_freq":
-                    return await send(civ, **kwargs)
-                fake.select_sub()
-                answer = await send(civ, **kwargs)
-                with radio._vfo_selection_change():
-                    fake.select_main()
-                return answer
-
-            radio._state_cache.invalidate_freq()
-            with monkeypatch.context() as patched:
-                patched.setattr(radio, "_send_civ_expect", pressed_meanwhile)
-                with pytest.raises(TimeoutError):
-                    await _read(clock, radio.get_freq(0))
-            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
-            # Split on: no plain read stands in.
-            fake.hold(b"\x0f", b"\x01")
-            radio._state_cache.invalidate_freq()
-            with pytest.raises(TimeoutError):
-                await _read(clock, radio.get_freq(0))
-            fake.hold(b"\x0f", b"\x00")
             # SUB pressed, and the answer that would say so comes cut short:
             # what Core remembers (MAIN) must not vouch for SUB's value.
+            radio._state_cache.invalidate_freq()
             fake.select_sub()
             fake.hold(b"\x07\xd2", b"")
+            before = len(fake.wire_frames)
             with pytest.raises(TimeoutError):
                 await _read(clock, radio.get_freq(0))
+            assert bytes.fromhex("03") not in {
+                raw[4:-1] for raw in fake.wire_frames[before:]
+            }
 
             _assert_only_profile_reads(radio._profile, fake)
         finally:
@@ -1222,8 +1197,8 @@ async def test_ic9700_old_firmware_first_read_after_connect(
 async def test_ic9700_lost_first_answer_does_not_end_the_own_read(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(g3) A healthy radio loses its very first 25 00 answer while split is
-    on, so no plain read can stand in: the next read asks 25 00 again."""
+    """(g3) A healthy radio loses its very first 25 00 answer: the plain read
+    stands in once, and the next read asks 25 00 again."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = CivSerialFake(
             model="IC-9700",
@@ -1231,15 +1206,16 @@ async def test_ic9700_lost_first_answer_does_not_end_the_own_read(
             echo=False,
             synthesize_main_sub=True,
         )
-        fake.hold(b"\x0f", b"\x01")
         fake.lose_next_answer(0x25)
         radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
         try:
             await _connect_serial(clock, radio, "IC-9700")
-            with pytest.raises(TimeoutError):
-                await _read(clock, radio.get_freq(0))
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
-            assert bytes.fromhex("03") not in {raw[4:-1] for raw in fake.wire_frames}
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert [raw[4:-1] for raw in fake.wire_frames[before:]] == [
+                bytes.fromhex("2500")
+            ]
 
             _assert_only_profile_reads(radio._profile, fake)
         finally:

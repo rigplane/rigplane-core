@@ -115,8 +115,8 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
-        #: Selected-VFO commands whose last direct read was answered plain.
-        self._direct_stand_ins: set[int] = set()
+        #: Direct reads of a selected-VFO command that went unanswered.
+        self._direct_timeouts: dict[int, int] = {}
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -125,7 +125,7 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
-        self._direct_stand_ins.clear()
+        self._direct_timeouts.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -151,8 +151,7 @@ class SelectedReadFallback:
 
         True only when the profile declares the plain read and the
         selected-VFO read has never been answered in this CI-V generation.
-        Whose answer the plain read brought is the caller's to confirm with
-        the radio. The poll's record (``_attempts``) is not involved.
+        Whether MAIN is selected is the caller's to ask. The poll's record (``_attempts``) is not involved.
         """
 
         return (
@@ -161,18 +160,15 @@ class SelectedReadFallback:
             and primary.command not in self._selected_answered
         )
 
-    def note_direct_stand_in(self, primary: AcquisitionQuery, *, worked: bool) -> None:
-        """A plain read stood in for a direct *primary*, or could not."""
+    def note_direct_timeout(self, primary: AcquisitionQuery) -> None:
+        """A direct read of *primary* went unanswered."""
 
-        if worked:
-            self._direct_stand_ins.add(primary.command)
-        else:
-            self._direct_stand_ins.discard(primary.command)
+        self._direct_timeouts[primary.command] = self.direct_timeouts(primary) + 1
 
-    def direct_stand_in_works(self, primary: AcquisitionQuery) -> bool:
-        """Whether the last stand-in for a direct *primary* worked."""
+    def direct_timeouts(self, primary: AcquisitionQuery) -> int:
+        """How many direct reads of *primary* went unanswered so far."""
 
-        return primary.command in self._direct_stand_ins
+        return self._direct_timeouts.get(primary.command, 0)
 
     def firmware_note(self, primary: AcquisitionQuery | None) -> str:
         """The profile's firmware hint when *primary* is a declared fallback read."""

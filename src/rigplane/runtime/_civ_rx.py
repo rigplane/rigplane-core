@@ -2559,6 +2559,17 @@ class CivRuntime:
             else:
                 _rx_name = _rs.active
             _rx = _rs.receiver(_rx_name)
+        if (
+            frame.command in (0x00, 0x01)
+            and self._main_has_own_read()
+            and host._selected_receiver() != 1
+        ):
+            # MAIN may have been moved on the panel. The frame does not name
+            # it, so it does not replace what was read, but that is old now.
+            if frame.command == 0x00:
+                host._state_cache.invalidate_freq()
+            else:
+                host._state_cache.invalidate_mode()
         try:
             if frame.command in (0x03, 0x00):
                 # Frequency: 0x03 = response to GET, 0x00 = unsolicited (e.g. VFO knob)

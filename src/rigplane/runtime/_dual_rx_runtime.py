@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, cast
 from rigplane.audio.route import profile_data_mode_count
 
 if TYPE_CHECKING:
-    from typing import Any, Awaitable, Callable, Iterator
+    from typing import Any, Callable, Iterator
 
     from rigplane.core.types import CivFrame
     from rigplane.commands.command_map import CommandMap
@@ -375,7 +375,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             or not cmd_map.has("get_main_sub_band")
         ):
             return selected
-        answer = await self._ask_selected_receiver()
+        try:
+            answer = await self._ask_selected_receiver()
+        except Exception:
+            logger.debug("receiver selection read failed", exc_info=True)
+            return self._selected_receiver()
         if answer is not None:
             self._record_selection("SUB" if answer else "MAIN")
         return self._selected_receiver()
@@ -389,7 +393,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 label="get_main_sub_band",
                 timeout=_SELECTION_READ_TIMEOUT_S,
             )
-        except Exception:
+        except (CommandError, TimeoutError, asyncio.TimeoutError):
             logger.debug("receiver selection read failed", exc_info=True)
             return None
         data = resp.data if resp.sub is None else bytes([resp.sub]) + resp.data
@@ -461,45 +465,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             return None
         return query
 
-    async def _plain_reads_name_main(self) -> bool:
-        """Ask the radio whether a plain 03/04 is MAIN's receive side now.
-
-        What is known already may be older than the operator's last press, so
-        only fresh whole answers count: 07 D2 says MAIN and 0F does not say
-        split on. Silence is a no.
-        """
-        if await self._ask_selected_receiver() != RECEIVER_MAIN:
-            return False
-        try:
-            resp = await self._send_civ_expect(
-                self._commands.get_split(to_addr=self._radio_addr),
-                label="get_split",
-                timeout=_SELECTION_READ_TIMEOUT_S,
-            )
-        except (CommandError, TimeoutError, asyncio.TimeoutError):
-            return False
-        # 00 split off, 10-12 simplex and duplex; only 01 is split on.
-        return len(resp.data) == 1 and resp.data != b"\x01"
-
-    async def _read_main_plain(self, read: Callable[[], Awaitable[CivFrame]]) -> Any:
-        """A plain read's answer if it can only be MAIN's, else ``None``.
-
-        The radio is asked before and after the read, and nothing here may
-        have moved the selection or the connection meanwhile: a queued
-        select would otherwise vouch for the other receiver's value.
-        """
-        selection_epoch, civ_epoch = self._vfo_selection_epoch, self._civ_epoch
-        if not await self._plain_reads_name_main():
-            return None
-        resp = await read()
-        if not await self._plain_reads_name_main():
-            return None
-        if self._civ_epoch != civ_epoch or self._vfo_selection_epoch_moved(
-            selection_epoch
-        ):
-            return None
-        return resp
-
     async def _request_main(
         self,
         operation: str,
@@ -513,8 +478,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
         Where MAIN has its own read (``main_has_own_read``) that read goes
         out whatever the panel selection is; elsewhere the plain read does.
-        Firmware that has never answered the own read is read plain after a
-        timeout (:meth:`_read_main_plain`), and at once while that works.
+
+        Firmware that never answers the own read is read plain, as it always
+        was, once the radio says that MAIN is selected. One timeout may be a
+        lost answer, so the own read is skipped only after two.
         """
 
         async def send(civ: bytes, key: str) -> CivFrame:
@@ -527,8 +494,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         silent = self._own_read_query(own_command)
         if (
             silent is None
-            or not fallback.direct_stand_in_works(silent)
-            or self._selected_receiver() != RECEIVER_MAIN
+            or fallback.direct_timeouts(silent) < 2
+            or await self._ask_selected_receiver() != RECEIVER_MAIN
         ):
             try:
                 return await send(own_civ(), own_command), True
@@ -538,18 +505,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 silent = self._own_read_query(own_command)
                 if silent is None:
                     raise
-        resp = None
-        try:
-            resp = await self._read_main_plain(lambda: send(plain_civ(), operation))
-        finally:
-            # A healthy radio may have lost one answer: after a stand-in that
-            # did not work the next read asks for MAIN's own address again.
-            fallback.note_direct_stand_in(silent, worked=resp is not None)
-        if resp is None:
-            raise TimeoutError(
-                f"{operation}: {self._profile.model} did not answer for MAIN"
-            )
-        return resp, False
+                fallback.note_direct_timeout(silent)
+                if await self._ask_selected_receiver() != RECEIVER_MAIN:
+                    raise
+        return await send(plain_civ(), operation), False
 
     async def _get_frequency_main(
         self, *, bypass_cache: bool = False, update_cache: bool = True
