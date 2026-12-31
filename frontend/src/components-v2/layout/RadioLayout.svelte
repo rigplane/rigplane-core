@@ -771,7 +771,7 @@
   </div>
 {/snippet}
 
-{#snippet standardServicePanels(owner: PanelDragOwner, showReset = false)}
+{#snippet standardServicePanels(owner: PanelDragOwner, showReset = false, afterRxTx?: Snippet)}
   {#if owner.order.includes('semantic-rf-front-end')}
     {@render instruments.rfFrontEnd(
       undefined, rfFrontEndFiniteLayout, panelChrome(owner, 'semantic-rf-front-end'),
@@ -813,6 +813,14 @@
     {@render instruments.rxTx(
       undefined, panelChrome(owner, 'semantic-rx-tx', 'TX'), standardTxLayout,
     )}
+  {/if}
+  {#if afterRxTx}
+    <!-- MOR-6737: the caller hands down what must stand directly below the
+         TX panel (the MOD-input banner on desktop-v2). It must never stand
+         above the transmit keys: appearing there mid-transmit pushes KEY and
+         UNKEY down under the operator's finger. Every other composition
+         already renders it after the transmit surface. -->
+    {@render afterRxTx()}
   {/if}
   {#if owner.order.includes('semantic-rx-audio')}
     {@render instruments.rxAudio(
@@ -924,8 +932,7 @@
       >
         {#if skinId === 'desktop-v2' && standardRightDrag}
           {@render instruments.txFaultRecovery()}
-          {@render instruments.modInputTxWarning()}
-          {@render standardServicePanels(standardRightDrag)}
+          {@render standardServicePanels(standardRightDrag, false, instruments.modInputTxWarning)}
         {:else}
           {@render instruments.rxTx()}
           {@render instruments.txFaultRecovery()}

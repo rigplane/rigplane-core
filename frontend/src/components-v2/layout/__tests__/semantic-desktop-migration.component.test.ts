@@ -40,6 +40,9 @@ const h = vi.hoisted(() => {
     ...box,
     audio,
     authoritySubscribers,
+    // MOR-6737: the MOD-input TX preflight the desktop drag column renders
+    // above the TX panel. Mutable so the new describe can show the banner.
+    modInputGuard: { visible: false, sourceLabel: null as string | null },
     runtime: {
     onTxAudioDied: () => () => {},
       get state() { return h.state; },
@@ -86,6 +89,14 @@ vi.mock('$lib/stores/layout.svelte', () => ({
   getLayoutMode: vi.fn(() => 'standard'),
   cycleLayoutMode: vi.fn(),
   setLayoutMode: vi.fn(),
+}));
+// MOR-6737: the MOD-input preflight's own adapter — stubbed so the new
+// describe drives the banner's real trigger (`visible`) without a live guard.
+vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
+  deriveModInputTxGuardProps: () => h.modInputGuard,
+  getModInputTxGuardHandlers: () => ({ onSetLan: vi.fn(), onDismiss: vi.fn() }),
+  armModInputTxGuard: vi.fn(),
+  dismissModInputTxGuard: vi.fn(),
 }));
 // MOR-5791 C2: only the mode-change driver is replaced. The Settings dialog's
 // spectrum preferences (mounted by every `renderAll` below) read the real step store.
@@ -3079,5 +3090,50 @@ describe('scopeControls is zone-owned on desktop-v2, retiring the toolbar fact-b
   // R9: relocating the toolbar's fact-backed half adds no key/unkey authority.
   it('adds no key authority when the scope-controls zone is declared', () => {
     expect(render('desktop-v2').querySelectorAll(KEY_AUTHORITIES).length).toBe(1);
+  });
+});
+
+/**
+ * MOR-6737 — the MOD-input warning must never move a desktop transmit key.
+ *
+ * On desktop-v2 the drag column rendered the banner BEFORE the TX panel, so
+ * when the warning appeared mid-transmit the whole panel — KEY and UNKEY —
+ * shifted down about one banner height under the operator's finger.
+ */
+describe('the MOD-input warning never moves the desktop transmit keys (MOR-6737)', () => {
+  beforeEach(() => {
+    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
+  });
+
+  afterEach(() => {
+    h.modInputGuard = { visible: false, sourceLabel: null };
+  });
+
+  it('renders the warning with its words on desktop-v2', () => {
+    const root = render('desktop-v2');
+    const warning = root.querySelector('[data-testid="mod-input-tx-warning"]');
+    expect(warning, 'the MOD-input warning is missing — the order test below proves nothing').not.toBeNull();
+    expect(warning!.textContent).toContain('MOD input is ACC');
+    expect(root.querySelector('[data-testid="mod-input-set-lan"]')).not.toBeNull();
+  });
+
+  it('places the warning after UNKEY in the right column', () => {
+    const root = render('desktop-v2');
+    const right = root.querySelector('.desktop-controls-right')!;
+    const unkey = right.querySelector('[data-testid="rx-tx-unkey"]')!;
+    const warning = right.querySelector('[data-testid="mod-input-tx-warning"]')!;
+    expect(unkey, 'no UNKEY in the right column — the test proves nothing').not.toBeNull();
+    expect(warning, 'no warning in the right column — the test proves nothing').not.toBeNull();
+    // The banner must not precede the transmit keys in the same flow: while
+    // it stands above them, appearing mid-transmit pushes UNKEY down under
+    // the finger that is about to stop.
+    expect(unkey.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('shows no warning while the preflight is satisfied', () => {
+    h.modInputGuard = { visible: false, sourceLabel: null };
+    const root = render('desktop-v2');
+    expect(root.querySelectorAll('[data-testid="mod-input-tx-warning"]')).toHaveLength(0);
+    expect(root.querySelector('.desktop-controls-right [data-testid="rx-tx-unkey"]')).not.toBeNull();
   });
 });
