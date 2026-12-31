@@ -132,7 +132,9 @@ class AudioRecoveryRuntime:
             jitter_depth=jitter_depth,
         )
 
-    async def recover(self, snapshot: _AudioSnapshot) -> None:
+    async def recover(
+        self, snapshot: _AudioSnapshot, *, is_current: Callable[[], bool] | None = None
+    ) -> None:
         """Re-establish audio after a transport reconnect.
 
         Session-managed audio (MOR-586, ADR §3.4 rule 4) re-establishes
@@ -144,27 +146,41 @@ class AudioRecoveryRuntime:
         remains only for direct legacy ``*_opus``/``*_pcm`` consumers with
         no live session demand.
 
-        Recovery failure is logged but does not raise.
+        Recovery failure is logged but does not raise. A retired connection
+        skips recovery and leaves the result of a pending open unreported.
         """
+
+        def current() -> bool:
+            return is_current is None or is_current()
+
+        if not current():
+            return
         if self._host._on_audio_recovery is not None:
             self._host._on_audio_recovery(AudioRecoveryState.RECOVERING)
 
         try:
             session = self._session_with_demand()
             if session is not None:
-                await session.reestablish()
-            else:
-                await self._replay_legacy(snapshot)
+                if is_current is None:
+                    await session.reestablish()
+                else:
+                    await session.reestablish(is_current=is_current)
+            elif current():
+                await self._replay_legacy(snapshot, is_current=current)
         except Exception as exc:
+            if not current():
+                return
             logger.warning("Audio auto-recovery failed: %s", exc)
             if self._host._on_audio_recovery is not None:
                 self._host._on_audio_recovery(AudioRecoveryState.FAILED)
             return
 
-        if self._host._on_audio_recovery is not None:
+        if current() and self._host._on_audio_recovery is not None:
             self._host._on_audio_recovery(AudioRecoveryState.RECOVERED)
 
-    async def _replay_legacy(self, snapshot: _AudioSnapshot) -> None:
+    async def _replay_legacy(
+        self, snapshot: _AudioSnapshot, *, is_current: Callable[[], bool]
+    ) -> None:
         """Replay the legacy ``*_opus``/``*_pcm`` starts from *snapshot*."""
         if snapshot.rx_active:
             if snapshot.pcm_mode and snapshot.pcm_rx_callback is not None:
@@ -182,7 +198,7 @@ class AudioRecoveryRuntime:
                     jitter_depth=snapshot.jitter_depth,
                 )
 
-        if snapshot.tx_active:
+        if snapshot.tx_active and is_current():
             if snapshot.pcm_mode and snapshot.pcm_params is not None:
                 sr, ch, fms = snapshot.pcm_params
                 await self._host.start_audio_tx_pcm(

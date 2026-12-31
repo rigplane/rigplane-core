@@ -122,7 +122,7 @@
     padding: 10px 12px 12px;
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 5px;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     box-shadow: 0 12px 40px rgb(0 0 0 / 60%);
   }
 

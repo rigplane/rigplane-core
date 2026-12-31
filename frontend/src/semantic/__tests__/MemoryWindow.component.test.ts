@@ -8,6 +8,7 @@ import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/m
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
 import { setLocale } from '$lib/i18n';
 import { isCommandFailureClaimed } from '$lib/stores/command-failure-claim';
+import type { RadioMemoryResult, RadioStoreRequest } from '$lib/runtime/commands/panel-commands';
 import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
 
 const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
@@ -1048,6 +1049,103 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toBe('The old channel is back: 01.');
   });
 
+  it('a failed edit-undo keeps its offer and says why', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({
+      radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' },
+      local: { onTune: vi.fn(() => true), modes: ['FM', 'USB'] },
+    });
+    (root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement).click();
+    flushSync();
+    await editName(root, 'Tuesday Net');
+
+    // Another tab changes the channel before the Undo.
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'Other Tab' },
+    }));
+    window.dispatchEvent(new StorageEvent('storage', { key: MEMORY_STORAGE_KEY }));
+    flushSync();
+
+    (root.querySelector('[data-testid="mw-undo-edit"]') as HTMLElement).click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('changed since it was read');
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Other Tab' });
+    // The offer stays: another try or a fresh edit can still take it back.
+    expect(root.querySelector('[data-testid="mw-undo-edit"]')).not.toBeNull();
+  });
+
+  it('local undo offers show only on the RigPlane tab', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const radio = radioOf();
+    const root = render({
+      radio, vfo: { frequencyHz: 146_520_000, mode: 'FM' },
+      local: { onTune: vi.fn(() => true), modes: ['FM', 'USB'] },
+    });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-place-local"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement).click();
+    flushSync();
+    await editName(root, 'Tuesday Net');
+    expect(root.querySelector('[data-testid="mw-undo-edit"]')).not.toBeNull();
+
+    (root.querySelector('[data-testid="mw-place-radio"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-edited"]')).toBeNull();
+
+    (root.querySelector('[data-testid="mw-place-local"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-undo-edit"]')).not.toBeNull();
+
+    // The delete undo behaves the same way.
+    (root.querySelector('[data-testid="mw-delete-local/1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-undo-delete"]')).not.toBeNull();
+    (root.querySelector('[data-testid="mw-place-radio"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-undo"]')).toBeNull();
+    (root.querySelector('[data-testid="mw-place-local"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-undo-delete"]')).not.toBeNull();
+  });
+
+  it('Undo keeps the keyboard with the window', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({
+      radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' },
+      local: { onTune: vi.fn(() => true), modes: ['FM', 'USB'] },
+    });
+    const section = root.querySelector('[data-testid="memory-window"]') as HTMLElement;
+
+    (root.querySelector('[data-testid="mw-edit-local/1"]') as HTMLElement).click();
+    flushSync();
+    await editName(root, 'Tuesday Net');
+    const undoEdit = root.querySelector('[data-testid="mw-undo-edit"]') as HTMLElement;
+    undoEdit.focus();
+    undoEdit.click();
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-edited"]')).toBeNull();
+    expect(document.activeElement).toBe(section);
+
+    (root.querySelector('[data-testid="mw-delete-local/1"]') as HTMLElement).click();
+    flushSync();
+    const undoDelete = root.querySelector('[data-testid="mw-undo-delete"]') as HTMLElement;
+    undoDelete.focus();
+    undoDelete.click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-undo"]')).toBeNull();
+    expect(document.activeElement).toBe(section);
+  });
+
   it('deletes with no confirmation and takes it back with one click', () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
@@ -1744,6 +1842,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
     expect(onStore).toHaveBeenCalledExactlyOnceWith({
       group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: { group: 0, channel: 2, empty: true, status: 'empty' },
     });
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Sent to 02.');
   });
@@ -1868,6 +1967,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(onStore).toHaveBeenCalledExactlyOnceWith({
       group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -1994,6 +2094,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 1, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -2168,6 +2269,29 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     );
   });
 
+  it('reports the slot read-back without claiming a timed-out Store succeeded', async () => {
+    const onStore = async ({ group, channel, frequencyHz, mode }: RadioStoreRequest): Promise<RadioMemoryResult> => {
+      const facts = { group, channel, frequencyHz, mode, message: null, outcome: 'timed-out' as const };
+      return {
+        ...facts, entry: null, confirmation: Promise.resolve({
+          ...facts, entry: { group: group ?? 0, channel, frequencyHz, mode, empty: false },
+        }),
+      };
+    };
+    const radio = writeRadio({ onStore });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent)
+      .toContain('The Store could not be confirmed.');
+    expect(root.querySelector('[data-testid="mw-row-radio/0/1"]')).not.toBeNull();
+  });
+
   it.each([
     ['memory_store_refused_restored', ''],
     ['memory_store_refused', ''],
@@ -2214,6 +2338,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     await settle();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 0, channel: 1, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: await probe.mock.results[0].value,
     });
   });
 
@@ -2235,6 +2360,7 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
     expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
       group: 0, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+      previousEntry: { group: 0, channel: 0, empty: true, status: 'empty' },
     });
   });
 

@@ -37,7 +37,7 @@ from contextlib import suppress
 from functools import cache
 from typing import TYPE_CHECKING, Final
 
-from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
+from ...ws import WS_OP_BINARY, WS_OP_TEXT, CloseNotifier  # noqa: TID251
 from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
@@ -92,7 +92,7 @@ def webrtc_available() -> bool:
     return True
 
 
-class WebRtcDataChannelConnection:
+class WebRtcDataChannelConnection(CloseNotifier):
     """A :class:`Connection` backed by one data channel, or a split pair.
 
     Bridges push-style ``message`` events into the pull-style ``recv()``
@@ -119,11 +119,11 @@ class WebRtcDataChannelConnection:
         *,
         text_channel: RTCDataChannel | None = None,
     ) -> None:
+        super().__init__()
         self._channel = channel
         self._text_channel = channel if text_channel is None else text_channel
         self._pc = pc
         self._queue: asyncio.Queue[tuple[int, bytes] | object] = asyncio.Queue()
-        self._closed = False
         self._rigctl_attach_pending = False
         self._rigctl_send_ready = asyncio.Event() if channel.label == "rigctl" else None
         if self._rigctl_send_ready is not None:
@@ -196,7 +196,7 @@ class WebRtcDataChannelConnection:
 
     def _mark_closed(self) -> None:
         if not self._closed:
-            self._closed = True
+            super()._mark_closed()
             if self._rigctl_send_ready is not None:
                 self._rigctl_send_ready.set()
                 while not self._queue.empty():

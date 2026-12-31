@@ -11,6 +11,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Icom LAN: `probe_lan_radio` and `discover_lan_radios` accept `holds_no_session=True`, which says goodbye (DISCONNECT) to radios that answered, so that a radio serving only the computer it answered last is free for other computers again. The default is `False` and sends nothing, and the command-line discovery keeps it: the radio takes a goodbye as the end of the whole session its sender's computer holds with it, whatever program holds it, so a probe that always said goodbye ended a live connection from the same computer. Pass `True` only when nothing else on this computer is connected to the radio. That has to hold for the whole call, so do not connect while it runs. `probe_lan_radio` says goodbye only to a reply from the probed address. (MOR-6784)
+
+### Fixed
+
+- Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+- Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
+
+## [3.6.12] - 2026-12-27
+
+### Changed
+
+- The layout list has one "Standard" entry instead of "Auto" and "Standard", offers two-receiver layouts only on radios with two receivers, and each entry has a tooltip. (#5602)
+
+### Fixed
+
+- A client keeps control of the radio while the radio is slow to answer; before, control could be dropped after six seconds on a healthy connection. (MOR-6850)
+- A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
+- Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
+- Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
+- The Undo offer after editing a memory channel in RigPlane stays until the undo succeeds, and is no longer shown on the radio tab. (MOR-6318)
+- Exporting memory channels to CSV and importing them again keeps the real mode. (MOR-6530)
+- Library panels return to where they were and keep their content when collapsed or moved. (MOR-6341)
+- A remote client that may key the radio can also send and stop CW. (#5567)
+- After a gap in network (LAN) audio, a late packet from before the gap no longer adds delay. (#5561)
+- The network sound input is found on radios that call it something other than "LAN". (MOR-6545)
+- Over LAN, the radio's CI-V echo of a value RigPlane has just written is no longer recorded as a reading from the radio. (MOR-6633)
+- Control programs using RigPlane's rigctld port: attenuator, ANF, APF, TONE and TSQL requests for VFOB act on the second receiver or are refused, and RF gain is reported as not available where the radio has none. With an external rigctld, small frequency steps are no longer reported as refused, and an SWR below 1.0 is rejected. (MOR-6503, MOR-6449, MOR-6471)
+- The "AGC off" note is shown only while the meter shows the received signal. (MOR-6449)
+- The More panel no longer closes by itself right after opening. (#5596)
+
+## [3.6.11] - 2026-12-26
+
+### Added
+
+- Icom LAN: the log and the support report now record what the radio said around a lost session: whether it still accepted RigPlane's session keep-alive (token renewal), whether it ended the session itself, and how long ago each of its ports last heard from the radio. (MOR-6735)
+
+### Fixed
+
+- Audio sent to WSJT-X and other digital-mode programs through the virtual cable keeps a steady pitch when the network delivers it unevenly; before, the pitch wandered with the delivery delay and whole FT8 slots were lost. The sound reaches the program a little later than before (about 0.1-0.3 s). Radio sound played on the local speakers goes through the same buffer, which now holds 300 ms instead of 150 ms before playback starts or resumes, so it is also delayed a little. (MOR-6741)
+- After the radio link drops and returns with LIVE on, the page asks for the sound once, when the radio is ready again, instead of on every reconnect attempt, and the note "The radio is not answering, so its audio could not start…" no longer stays on screen while the sound plays. A LIVE press is still sent at once. (MOR-6717, MOR-6695)
+- CAT programs that use RigPlane's rigctld port (such as WSJT-X) now ride out many short radio reconnects: a CAT read, or a frequency, mode, VFO or split set, that has not yet been sent waits up to 10 s for the radio to answer again. It can still return an error: the TS-2000 CAT port does not wait, a command already on its way when the link dropped can fail, and a held set can be dropped: for example, a frequency or mode set is not sent if RigPlane read a value before the gap and the radio then reports a different one. Other held settings are not checked this way. Transmit requests and releases are never held. (MOR-6735)
+- With a radio connected through an external rigctld, a transmit request from a CAT program no longer waits for the next polling cycle and the reads queued ahead of it; with a slow rigctld it used to time out. (MOR-6719)
+- A transmit press whose result RigPlane could not confirm (the link was lost right after the press, or the radio's answer did not arrive in time) is now reported as refused: the page says "The station could not start transmission." and CAT programs get an error. Before, it answered success although RigPlane had attempted to release the transmitter for safety. A quick tap released while the key command was still on its way is not a refusal. (MOR-6617)
+- On the latch-style PTT button, a press released before the microphone was ready no longer keys the radio for a moment afterwards; the microphone is stopped on release. A press that was already sent keeps its 300 ms double-tap window. A cancelled press whose microphone start is still finishing no longer blocks the next one: a second press, or the second tap that latches transmission, starts the microphone without waiting for it and keeps it when that first start ends. (MOR-6270)
+- Quitting while the radio link is down during a transmission RigPlane started now tries once more to release the transmitter if the link comes back within the 3-second quit window. The release can still fail, leaving the radio transmitting: check the radio. Quitting can take up to a second longer. (MOR-6714)
+- On Python 3.11, the server could hang forever on stop when a radio or client reply arrived at the same moment; it no longer does. (MOR-6664)
+
+## [3.6.10] - 2026-12-25
+
+### Fixed
+
+- LIVE sound comes back by itself after a USB radio is switched off and on, and pressing LIVE after a failed start asks for the sound again. (MOR-6690)
+
 ## [3.6.10rc1] - 2026-12-25
 
 ### Added
@@ -5673,7 +5728,8 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
 - Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
-[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.3.0...HEAD
+[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12...HEAD
+[3.6.12]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0
 [3.3.0rc5]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc4...v3.3.0rc5
 [3.3.0rc4]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc3...v3.3.0rc4

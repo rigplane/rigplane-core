@@ -313,10 +313,10 @@ class MockTransport:
             self._responses.put_nowait(pkt)
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        try:
-            return await asyncio.wait_for(self._responses.get(), timeout=timeout)
-        except asyncio.TimeoutError:
-            raise asyncio.TimeoutError()
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._responses.get()
 
     def discard_pending_audio(self) -> None:
         """Drop packets queued for ``receive_packet``.

@@ -25,6 +25,7 @@ vi.mock('$lib/stores/audio.svelte', () => ({
     txCodecFallback: false,
     rxError: false,
     txError: false,
+    rxAttemptFailed: false,
   })),
 }));
 
@@ -122,6 +123,7 @@ describe('StatusBar audio chip honesty (MOR-3753)', () => {
       txCodecFallback: false,
       rxError: scene.rxError ?? false,
       txError: scene.txError ?? false,
+      rxAttemptFailed: false,
     });
     vi.mocked(isAudioConnected).mockReturnValue(scene.audioConnected ?? false);
     vi.mocked(getRadioPowerOn).mockReturnValue(scene.powerOn ?? true);
