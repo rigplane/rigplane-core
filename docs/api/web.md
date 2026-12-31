@@ -402,8 +402,8 @@ After a network cut of 1-5 s, everything that waited in the data channels
 arrives in one burst. Frequency, mode and PTT commands up to seconds old
 must not run; a fresh command must never be refused on a healthy, lossy or
 quiet link. The rule is per peer connection. It is a break when nothing was
-received from the peer for 0.5 s while at least 10 packets went to it, or
-for 2.0 s; the break ends when something is received again. A command is
+received for 0.5 s from a peer heard at least 10 times in the second before,
+or for 2.0 s from any peer; the break ends when something is received again. A command is
 stale when its send time is before the end of the latest break, it was
 received at or after that end, and its age is 0.3 s or more. Age is
 `(arrival - stamp) - offset`, where `stamp` is the client's own monotonic

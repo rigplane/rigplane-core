@@ -285,17 +285,17 @@ class _Session:
 
 
 async def _sample_peer_link(session: _Session) -> None:
-    """Tell the session's :class:`PeerLink` what its peer sent and got so far."""
+    """Tell the session's :class:`PeerLink` how much its peer was heard."""
     try:
         while True:
             await asyncio.sleep(_LINK_SAMPLE_INTERVAL_S)
             sctp = session.pc.sctp
             if sctp is None:
                 continue
-            # aiortc publishes these counters only through RTP senders and
+            # aiortc publishes this counter only through RTP senders and
             # receivers, which a data-channel peer does not have.
             for stats in sctp.transport._get_stats().values():  # noqa: SLF001
-                session.peer_link.sample(stats.packetsReceived, stats.packetsSent)
+                session.peer_link.sample(stats.packetsReceived)
     except Exception:
         logger.exception(
             "WebRTC: packet counters are unreadable; send times are ignored"

@@ -16,10 +16,14 @@ from typing import Final, NamedTuple
 
 __all__ = ["Arrival", "PeerLink"]
 
-#: Under load a healthy peer was never silent for more than 0.12 s (5 % loss).
-_LOADED_BREAK_S: Final = 0.5
-_LOADED_PACKETS: Final = 10
-#: Without sound and spectrum it was, for up to 1.4 s.
+#: A peer that answers sound or spectrum was never silent for more than 0.12 s
+#: (5 % loss). What the station sends into the silence proves nothing: without
+#: answers it stops after a few packets.
+_BUSY_BREAK_S: Final = 0.5
+#: Heard so often in the last second before the silence, the peer was busy.
+_BUSY_PACKETS: Final = 10
+_BUSY_WINDOW_S: Final = 1.0
+#: Without sound and spectrum a healthy peer was silent for up to 1.4 s.
 _QUIET_BREAK_S: Final = 2.0
 #: A fresh command may itself end a silence, so crossing one is not enough.
 _STALE_AGE_S: Final = 0.3
@@ -43,15 +47,16 @@ class PeerLink:
         self._clock = clock
         self._received = 0
         self._heard_at = clock()
-        self._sent_when_heard = 0
+        #: ``(time, packets received)`` of the last second it was heard in.
+        self._heard: deque[tuple[float, int]] = deque()
         self._in_break = False
         self._break_ended_at: float | None = None
         self._sampled_at: float | None = None
         #: ``(arrival, arrival - stamp)``, offsets rising: the first is the smallest.
         self._offsets: deque[tuple[float, float]] = deque()
 
-    def sample(self, received: int, sent: int) -> None:
-        """Take the peer's packet counters; called about ten times a second."""
+    def sample(self, received: int) -> None:
+        """Take the count of the peer's packets; called about ten times a second."""
         now = self._sampled_at = self._clock()
         if received != self._received:
             if self._in_break:
@@ -59,11 +64,12 @@ class PeerLink:
                 self._break_ended_at = now
             self._received = received
             self._heard_at = now
-            self._sent_when_heard = sent
+            self._heard.append((now, received))
+            while now - self._heard[0][0] > _BUSY_WINDOW_S:
+                self._heard.popleft()
             return
-        silence = now - self._heard_at
-        loaded = sent - self._sent_when_heard >= _LOADED_PACKETS
-        if silence >= (_LOADED_BREAK_S if loaded else _QUIET_BREAK_S):
+        busy = bool(self._heard) and received - self._heard[0][1] >= _BUSY_PACKETS
+        if now - self._heard_at >= (_BUSY_BREAK_S if busy else _QUIET_BREAK_S):
             self._in_break = True
 
     def judge(self, stamp_ms: int) -> Arrival | None:

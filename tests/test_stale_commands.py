@@ -52,20 +52,24 @@ _FRESH = Arrival(age_ms=20, stale=False)
 
 
 class _Peer:
-    """A peer whose clock runs ``skew`` s apart; packets are sampled at 10 Hz."""
+    """A peer whose clock runs ``skew`` s apart; packets are sampled at 10 Hz.
 
-    def __init__(self, *, skew: float = -900.0) -> None:
+    A busy one is heard 30 times a second, else once.
+    """
+
+    def __init__(self, *, busy: bool = True, skew: float = -900.0) -> None:
+        self.busy = busy
         self.now = 1000.0
         self.skew = skew
         self.link = PeerLink(clock=lambda: self.now)
-        self.received = self.sent = 0
+        self.received = 0
 
-    def run(self, seconds: float, *, heard: bool = True, load: int = 5) -> None:
-        for _ in range(round(seconds * 10)):
+    def run(self, seconds: float, *, heard: bool = True) -> None:
+        for tick in range(round(seconds * 10)):
             self.now += 0.1
-            self.received += heard
-            self.sent += load
-            self.link.sample(self.received, self.sent)
+            if heard:
+                self.received += 3 if self.busy else tick % 10 == 0
+            self.link.sample(self.received)
 
     def stamp(self, *, age: float) -> int:
         """Of a message sent ``age`` s ago; the path itself takes 40 ms."""
@@ -77,18 +81,18 @@ class _Peer:
         return arrival
 
 
-def _after_a_cut(seconds: float, *, load: int = 5) -> _Peer:
-    peer = _Peer()
-    peer.run(1)
+def _after_a_cut(seconds: float, *, busy: bool = True) -> _Peer:
+    peer = _Peer(busy=busy)
+    peer.run(2)
     peer.arrives(age=0)  # what a heartbeat does: the offset is known
-    peer.run(seconds, heard=False, load=load)
+    peer.run(seconds, heard=False)
     return peer
 
 
 @pytest.mark.parametrize("sampled", [False, True], ids=["burst", "after-a-sample"])
-@pytest.mark.parametrize("load", [0, 5], ids=["quiet", "loaded"])
-def test_what_waited_in_a_cut_is_stale(load: int, sampled: bool) -> None:
-    peer = _after_a_cut(3, load=load)
+@pytest.mark.parametrize("busy", [False, True], ids=["quiet", "busy"])
+def test_what_waited_in_a_cut_is_stale(busy: bool, sampled: bool) -> None:
+    peer = _after_a_cut(3, busy=busy)
     if sampled:
         peer.run(0.1)
     old = peer.arrives(age=2)
@@ -96,9 +100,15 @@ def test_what_waited_in_a_cut_is_stale(load: int, sampled: bool) -> None:
     assert old.age_ms == pytest.approx(2000, abs=2)
 
 
-@pytest.mark.parametrize("load", [0, 5], ids=["quiet", "loaded"])
-def test_a_fresh_command_that_ends_the_silence_runs(load: int) -> None:
-    peer = _after_a_cut(3, load=load)
+def test_a_short_cut_of_a_busy_link_is_seen() -> None:
+    peer = _after_a_cut(1)
+    peer.run(0.7)
+    assert peer.arrives(age=1).stale
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["quiet", "busy"])
+def test_a_fresh_command_that_ends_the_silence_runs(busy: bool) -> None:
+    peer = _after_a_cut(3, busy=busy)
     assert not peer.arrives(age=0).stale
 
 
@@ -110,10 +120,10 @@ def test_a_command_sent_after_the_return_runs_however_late_it_is() -> None:
 
 
 @pytest.mark.parametrize(
-    ("silence", "load"), [(0.4, 5), (1.8, 0)], ids=["loaded", "quiet"]
+    ("silence", "busy"), [(0.4, True), (0.8, False)], ids=["busy", "quiet"]
 )
-def test_an_ordinary_silence_makes_nothing_stale(silence: float, load: int) -> None:
-    peer = _after_a_cut(silence, load=load)
+def test_an_ordinary_silence_makes_nothing_stale(silence: float, busy: bool) -> None:
+    peer = _after_a_cut(silence, busy=busy)
     assert not peer.arrives(age=silence).stale
 
 
