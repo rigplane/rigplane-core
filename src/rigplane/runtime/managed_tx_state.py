@@ -66,7 +66,9 @@ TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
 
 #: What ``ManagedTxState.notice`` holds after the repeats of an owed release
 #: ended unconfirmed (MOR-6189). Same notice-only lifecycle as the two above:
-#: it is not a failed state and the next accepted key clears it.
+#: it is not a failed state and the next accepted key clears it. Also shown
+#: while the radio transmits after a release it accepted (MOR-7023); there a
+#: receive reading clears it too.
 RELEASE_UNCONFIRMED_NOTICE = "release_unconfirmed"
 
 #: Every notice code (kept name for existing importers).

@@ -74,10 +74,10 @@ async def test_the_record_follows_the_radio_not_the_accepted_command(
         )
         assert sim.ptt_on is stays_keyed
         if stays_keyed:
-            # MOR-7023: the user is told, and the next off reaches the radio.
+            # MOR-7023: the user is told; UNKEY ends it and the notice goes.
             assert authority.snapshot_nowait().state.notice == "release_unconfirmed"
             monkeypatch.setattr(sim, "_dispatch_civ", dispatch)
-            await _unkey(client)
+            await (await authority.submit_force_off()).wait_settlement()
             await _wait_ptt(sim, False, _LEASE_BUDGET_S)
             await await_until(
                 lambda: authority.snapshot_nowait().state.notice is None,

@@ -63,11 +63,7 @@ from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
-from ...runtime.managed_tx_effect_lane import (
-    ReleaseLinkTiming,
-    note_received,
-    written_notice,
-)
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, written_notice
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -2690,10 +2686,9 @@ class YaesuCatRadio:
             transmitting = await self.read_ptt(is_current=is_current, tier=tier)
         except Exception:
             return ActuationResult.UNCERTAIN
-        if transmitting:
-            return ActuationResult.UNCERTAIN
-        note_received(is_current)
-        return ActuationResult.ACCEPTED
+        return (
+            ActuationResult.ACCEPTED if not transmitting else ActuationResult.UNCERTAIN
+        )
 
     def _warn_ptt_unrecognised(self, state: str) -> None:
         """Warn-once-then-DEBUG diagnostic for an unrecognised TX token.
