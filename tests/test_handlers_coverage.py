@@ -2212,12 +2212,9 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
         def __init__(self) -> None:
             self.disconnects: list[str] = []
 
-        def cancel_pending_ptt(self, session_id: str) -> None:
-            pass
-
-        def owner_disconnect(self, session_id: str):
+        def start_owner_disconnect(self, session_id: str) -> asyncio.Task[None]:
             self.disconnects.append(session_id)
-            return self._release()
+            return asyncio.create_task(self._release())
 
         async def _release(self) -> None:
             return None

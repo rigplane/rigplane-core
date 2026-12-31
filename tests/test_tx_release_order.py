@@ -8,7 +8,10 @@ the FIFO's worker reaches it; rows control the two moments separately.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
+import itertools
 import json
 from collections.abc import AsyncIterator
 from functools import partial
@@ -18,6 +21,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock
@@ -359,6 +363,86 @@ async def test_closing_the_holder_keeps_another_owners_pending_key(
     await desk.clock.elapse(0)
     assert waiting.ws.sent == ["RPRT 0\n", "RPRT 0\n"]
     assert desk.holder() == _OWNER
+
+
+def test_no_authority_lock_block_suspends() -> None:
+    """A release runs without the lock; a block that awaits would break that."""
+
+    def suspends(node: ast.AST) -> bool:
+        if isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith, ast.Yield)):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return False
+        return any(suspends(child) for child in ast.iter_child_nodes(node))
+
+    blocks = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(managed_tx_authority)))
+        if isinstance(node, ast.AsyncWith)
+        and ast.unparse(node.items[0].context_expr) == "self._lock"
+    ]
+    assert blocks
+    assert [
+        block.lineno
+        for block in blocks
+        if any(suspends(statement) for statement in block.body)
+    ] == []
+
+
+async def test_a_release_between_admission_and_write_refuses_the_key(
+    desk: SimpleNamespace,
+) -> None:
+    authority = desk.authority
+
+    async def release_once_admitted() -> None:
+        async with authority._lock:  # noqa: SLF001
+            assert desk.holder() == _OWNER
+            authority.start_ptt_submission(False, _OWNER)
+
+    async with authority._lock:  # noqa: SLF001
+        key = authority.start_ptt_submission(True, _OWNER)
+        await desk.clock.elapse(0)
+        release = asyncio.create_task(release_once_admitted())
+        await desk.clock.elapse(0)
+    await desk.clock.elapse(0)
+    await release
+    assert (await key).outcome is ManagedTxOutcome.REJECTED
+    assert _ON not in desk.operations()
+    assert desk.holder() is None
+
+
+@pytest.mark.parametrize("release_from", ["web", "cat"])
+async def test_every_short_order_of_two_channels_and_a_release(
+    desk: SimpleNamespace, release_from: str
+) -> None:
+    """A press keys when dispatched, unless a release came after its receipt."""
+    channels = [desk.web("web-a"), desk.web("web-b")]
+    releaser, cat = desk.web("web-c"), desk.cat()
+    steps = ["press-0", "press-1", "dispatch-0", "dispatch-1", "release"]
+    for order in itertools.product(steps, repeat=4):
+        waiting: set[int] = set()
+        held = False
+        for step in order:
+            kind, _, index = step.partition("-")
+            if kind == "press":
+                await channels[int(index)].receive("ptt_on")
+                waiting.add(int(index))
+            elif kind == "dispatch":
+                await channels[int(index)].dispatch()
+                held = held or int(index) in waiting
+                waiting.discard(int(index))
+            else:
+                if release_from == "cat":
+                    await cat.send("T 0")
+                else:
+                    await releaser.receive("ptt_off")
+                held = False
+                waiting.clear()
+            assert (desk.holder() == _OWNER) is held, (order, step)
+        await (await desk.authority.submit_force_off()).wait_settlement()
+        for channel in channels:
+            await channel.dispatch()
+        assert desk.holder() is None, order
 
 
 @pytest.fixture
