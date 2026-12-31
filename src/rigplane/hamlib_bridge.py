@@ -332,8 +332,7 @@ class HamlibBridge:
                             )
                             continue
                         logger.warning(
-                            "hamlib-bridge: receive-only frame refused; "
-                            "answering NAK"
+                            "hamlib-bridge: receive-only frame refused; answering NAK"
                         )
                         self._record("rx", nak)
                         try:
