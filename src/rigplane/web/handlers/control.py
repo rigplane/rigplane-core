@@ -77,6 +77,7 @@ from ...runtime.tx_interlock import (
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
     evaluate_tx_interlock,
+    is_exact_raw_stop_frame,
     is_exact_raw_transmission_end_frame,
     resolve_rf_state,
     send_civ_frame,
@@ -739,37 +740,48 @@ def _consume_normalized_level_unit(name: str, params: dict[str, Any]) -> dict[st
 _PROGRAMMER_ERRORS: tuple[type[Exception], ...] = (AttributeError, TypeError, NameError)
 
 
-def _send_civ_params_end_transmission(params: Mapping[str, Any]) -> bool:
-    """True when ``send_civ`` params build a frame that ends a transmission.
+def _send_civ_params_frame(params: Mapping[str, Any]) -> bytes | None:
+    """The frame ``send_civ`` params build, or None when they build none.
 
     Re-runs, raise-free, the param checks ``_enqueue_rc_frequency``
-    applies before it builds the ``SendCiv``: anything malformed, out of
-    range, or requesting ``wait_response`` does not end a transmission
-    here, so the controller gate captures exactly as before and the
-    ``send_civ`` path answers with its own error.  Pinned by
-    tests/test_web_send_civ_dekey_capture.py.
+    applies before it builds the ``SendCiv``: None for anything malformed,
+    out of range, or requesting ``wait_response``.
     """
     if params.get("wait_response", False):
-        return False
+        return None
     try:
         command = _int_param(params["command"], "command")
         if not 0 <= command <= 0xFF:
-            return False
+            return None
         raw_sub = params.get("sub")
         sub = None if raw_sub is None else _int_param(raw_sub, "sub")
         if sub is not None and not 0 <= sub <= 0xFF:
-            return False
+            return None
         raw_data = params.get("data", "")
         if (
             not isinstance(raw_data, str)
             or len(raw_data) % 2 != 0
             or any(ch not in "0123456789abcdefABCDEF" for ch in raw_data)
         ):
-            return False
+            return None
         data = bytes.fromhex(raw_data)
     except (KeyError, TypeError, ValueError, OverflowError):
-        return False
-    frame = send_civ_frame(command, sub, data)
+        return None
+    # Annotated local: under the web-scoped mypy run the runtime import
+    # resolves to Any (follow_imports = "skip").
+    frame: bytes | None = send_civ_frame(command, sub, data)
+    return frame
+
+
+def _send_civ_params_end_transmission(params: Mapping[str, Any]) -> bool:
+    """True when ``send_civ`` params build a frame that ends a transmission.
+
+    Params that build no frame do not end a transmission here, so the
+    controller gate captures exactly as before and the ``send_civ`` path
+    answers with its own error.  Pinned by
+    tests/test_web_send_civ_dekey_capture.py.
+    """
+    frame = _send_civ_params_frame(params)
     # Annotated local: under the web-scoped mypy run the runtime import
     # resolves to Any (follow_imports = "skip"), and a bare return would
     # trip no-any-return while the value is a real bool.
@@ -895,6 +907,9 @@ def runs_late(name: object, params: object) -> bool:
     """
     if not isinstance(name, str) or not isinstance(params, dict):
         return True  # malformed: answered as today
+    if name == "send_civ":
+        frame = _send_civ_params_frame(params)
+        return frame is not None and bool(is_exact_raw_stop_frame(frame))
     return (
         name.startswith("get_")
         or name == "stop_cw_text"

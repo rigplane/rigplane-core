@@ -342,6 +342,34 @@ async def test_control_refuses_stale_commands_in_their_turn(
     assert desk.operations() == [ActuationOperation.PTT_ON]
 
 
+@pytest.mark.parametrize(
+    ("command", "data", "late"),
+    [
+        (0x17, "FF", True),
+        (0x29, "0017FF", True),
+        (0x17, "4351", False),
+        (0x29, "001743", False),
+    ],
+)
+async def test_a_stale_raw_cw_stop_goes_on_from_the_control_channel(
+    desk: SimpleNamespace,  # noqa: F811
+    command: int,
+    data: str,
+    late: bool,
+) -> None:
+    web = desk.web("web")
+    web.ws.arrival = _STALE
+    await web.receive("send_civ", command=command, data=data)
+    await web.dispatch()
+    (reply,) = web.replies
+    assert reply["ok"] is late, reply
+    assert late or reply["message"] == "controller_not_ready"
+    assert [
+        (entry.command.command, entry.command.data)
+        for entry in desk.rig.drained_entries
+    ] == ([(command, bytes.fromhex(data))] if late else [])
+
+
 async def test_a_stale_press_leaves_the_waiting_one_alone(
     desk: SimpleNamespace,  # noqa: F811
 ) -> None:
@@ -399,14 +427,15 @@ async def test_cat_refuses_stale_writes_and_still_releases(
 async def test_a_stale_raw_cw_stop_goes_on_to_the_radio(
     desk: SimpleNamespace,  # noqa: F811
 ) -> None:
+    desk.rig.radio._send_civ_raw = send = AsyncMock(return_value=None)
     cat = desk.cat()
     cat.ws.arrival = _STALE
     await cat.send("w FE FE 94 E0 17 43 51 FD")
     assert cat.ws.sent == ["RPRT -9\n"]
-    assert desk.rig.drained_entries == []
+    send.assert_not_awaited()
     await cat.send("w FE FE 94 E0 17 FF FD")
-    (entry,) = desk.rig.drained_entries
-    assert entry.command.params["frame_bytes"] == bytes.fromhex("FEFE94E017FFFD")
+    assert send.await_args is not None
+    assert send.await_args.args[0] == bytes.fromhex("FEFE94E017FFFD")
 
 
 @pytest.mark.parametrize(
