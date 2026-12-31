@@ -2326,6 +2326,17 @@ async def test_subscribe_unsubscribe_and_subscribed_streams_property() -> None:
     await handler._handle_unsubscribe({"streams": "not-a-list"})
 
 
+async def test_subscribing_to_events_alone_sends_no_second_full_state() -> None:
+    handler = _control_handler()
+    handler._send_state_snapshot = AsyncMock()  # type: ignore[method-assign]
+    await handler._handle_subscribe({"streams": ["events"]})
+    assert handler.subscribed_streams == frozenset({"events"})
+    handler._send_state_snapshot.assert_not_awaited()
+
+    await handler._handle_subscribe({"streams": ["state", "events"]})
+    handler._send_state_snapshot.assert_awaited_once()
+
+
 async def test_send_state_snapshot_uses_canonical_envelope() -> None:
     # With a server attached (production), the initial WS full state is the
     # canonical snapshot-based envelope from build_state_update_envelope.

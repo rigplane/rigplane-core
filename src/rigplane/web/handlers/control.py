@@ -1644,6 +1644,10 @@ class ControlHandler:
         streams = msg.get("streams", [])
         if isinstance(streams, list):
             self._subscribed_streams.update(str(s) for s in streams)
+        if streams == ["events"]:
+            # Every client got the full state when it connected. Tens of kB more
+            # would only make the sound of a new remote session wait (MOR-6805).
+            return
         await self._send_state_snapshot(enqueue=enqueue)
         # Yield once so the sole sender loop can begin the queued baseline
         # before an immediately-following receive/EOF tears the session down.

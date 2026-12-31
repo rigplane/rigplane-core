@@ -387,6 +387,8 @@ ID produces no event;
 offer response keeps its existing fields.
 
 On `/api/v1/ws`, subscribe with `{"type":"subscribe","streams":["events"]}`.
+This subscription sends no state: the full state goes out once when the socket
+opens. Name `"state"` in `streams` to get a full state again.
 After completed peer teardown, a correlated offer emits one event:
 
 ```json
