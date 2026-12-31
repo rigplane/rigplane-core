@@ -138,8 +138,9 @@ async def test_a_failed_release_says_whether_it_was_sent(
 ) -> None:
     actuator = FakeActuator()
     actuator.actions[ActuationOperation.FORCE_RECEIVE] = error
-    settled = await settle(
-        ManagedTxEffectLane(actuator), effect(ActuationOperation.FORCE_RECEIVE)
+    lane = ManagedTxEffectLane(actuator, clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=1.0
     )
     assert settled.result is ActuationResult.UNCERTAIN
     assert settled.delivered is delivered
