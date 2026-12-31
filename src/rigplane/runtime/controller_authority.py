@@ -707,10 +707,19 @@ class ControllerAuthority:
 
     async def _watch(self, generation: int) -> None:
         while generation == self.generation:
-            await asyncio.sleep(self.HEARTBEAT_MS / 1000)
+            await self._sleep_until(self._deadline)
             self._expire()
 
     async def _watch_sessions(self) -> None:
         while self._sessions:
-            await asyncio.sleep(self.HEARTBEAT_MS / 1000)
+            await self._sleep_until(min(s.deadline for s in self._sessions.values()))
             self._expire()
+
+    async def _sleep_until(self, deadline: float) -> None:
+        """Wait for the next check: at the deadline, or sooner on the usual beat.
+
+        A fixed beat alone ended a vanished client up to 2 s late, and the key it
+        held stayed on the air until then (MOR-6997).
+        """
+        left = max(0.0, deadline - self._clock())
+        await asyncio.sleep(min(left, self.HEARTBEAT_MS / 1000))
