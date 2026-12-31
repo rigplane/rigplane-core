@@ -401,3 +401,32 @@ class TestModelsMarksExperimental:
         rigs = discover_rigs(RIGS_DIR)
         assert set(by_model) == set(rigs.keys())
         assert sum(1 for e in by_model.values() if e["experimental"]) == 1
+
+
+def test_no_discovery_result_leads_to_an_experimental_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mark holds for any radio: a scan that names the model, or a Xiegu
+    model id read from the radio, does not select a marked profile."""
+    import rigplane.profiles as profiles_module
+    from rigplane.cli._probe import _config_for_result
+
+    rigs = discover_rigs(RIGS_DIR)
+    plain = next(config for config in rigs.values() if config.model == "G7250")
+    found = SimpleNamespace(model="G7250", profile_id=plain.id)
+    assert _config_for_result(rigs, found) is plain
+    model_id = plain.to_profile().xiegu_model_id.to_bytes(2, "big")
+
+    marked = replace(plain, experimental=True)
+    rigs = {
+        name: marked if config is plain else config for name, config in rigs.items()
+    }
+    assert _config_for_result(rigs, found) is None
+
+    for config, expected in ((plain, "G7250"), (marked, None)):
+        profile = config.to_profile()
+        monkeypatch.setattr(
+            profiles_module, "_ensure_loaded", lambda p=profile: {p.id: p}
+        )
+        match = profiles_module.profile_by_xiegu_model_id(model_id)
+        assert (match.model if match else None) == expected

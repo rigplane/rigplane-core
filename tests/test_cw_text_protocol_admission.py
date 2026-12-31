@@ -216,6 +216,7 @@ async def _backend_sends(rig: RigConfig) -> bool:
         assert not sent()
         return False
     except TxInterlockRefusal as exc:
+        assert rig.receive_only is not None
         assert exc.reason_code == "receive_only"
         assert not sent()
         return False
