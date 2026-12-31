@@ -145,13 +145,18 @@ class _Submissions:
 def _observe_disconnect(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Event:
     started = asyncio.Event()
     authority = stack.composition.authority
-    owner_disconnect = authority.owner_disconnect
 
-    def capture(owner: str) -> Any:
-        started.set()
-        return owner_disconnect(owner)
+    def observe(name: str) -> None:
+        end = getattr(authority, name)
 
-    patch.setattr(authority, "owner_disconnect", capture)
+        def capture(target: Any) -> Any:
+            started.set()
+            return end(target)
+
+        patch.setattr(authority, name, capture)
+
+    observe("close_channel")
+    observe("start_owner_disconnect")
     return started
 
 

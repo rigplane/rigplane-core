@@ -702,6 +702,9 @@ def test_every_managed_enqueue_stamps_the_consumer_connection_generation() -> No
         "web PTT": _function_source(
             _ROOT / "src/rigplane/web/handlers/control.py", "_enqueue_managed_ptt"
         ),
+        "web PTT receipt": _function_source(
+            _ROOT / "src/rigplane/web/handlers/control.py", "_register_ptt_key"
+        ),
         "HTTP TRANSMIT_ON": _function_source(
             _ROOT / "src/rigplane/web/server.py", "_handle_http_managed_tx"
         ),
@@ -720,7 +723,7 @@ def test_every_managed_enqueue_stamps_the_consumer_connection_generation() -> No
         assert "connection_generation" in source, ingress
     for ingress in (
         "web descriptor",
-        "web PTT",
+        "web PTT receipt",
         "HTTP TRANSMIT_ON",
         "rigctld PTT producer",
         "rigctld tuner",

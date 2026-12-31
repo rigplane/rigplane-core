@@ -37,7 +37,7 @@ from rigplane.web.server import WebConfig, WebServer
 from rigplane.ws import WS_OP_TEXT, WebSocketConnection, make_frame
 
 Failure = Literal["write_error", "drain_error", "transport_abort", "sender_only_error"]
-Phase = Literal["before_admission", "after_admission"]
+Phase = Literal["authority_busy", "authority_idle"]
 
 
 class _PttRadio(SerialMockRadio):
@@ -275,14 +275,14 @@ def _exercise_key_up_outbound_failure(
             assert authority.tx_holder_nowait() == auxiliary.tx_owner
             assert actuator.operations == [ActuationOperation.PTT_ON]
 
-            if phase == "before_admission":
+            if phase == "authority_busy":
                 async with authority._lock:
                     command("unkey", name, params)
                     await clock.elapse(0)
                     assert release_started.is_set()
-                    assert not release_admitted.is_set()
+                    assert release_admitted.is_set()
                     assert not tasks[1].done()
-                    assert authority.tx_holder_nowait() == auxiliary.tx_owner
+                    assert authority.tx_holder_nowait() is None
                     await fail_outbound()
             else:
                 command("unkey", name, params)
@@ -354,7 +354,7 @@ def _exercise_key_up_outbound_failure(
 @pytest.mark.parametrize(
     "failure", ["write_error", "drain_error", "transport_abort", "sender_only_error"]
 )
-@pytest.mark.parametrize("phase", ["before_admission", "after_admission"])
+@pytest.mark.parametrize("phase", ["authority_busy", "authority_idle"])
 @pytest.mark.parametrize(
     ("name", "params"), [("ptt_off", {}), ("ptt", {"state": False})]
 )
@@ -387,7 +387,7 @@ def test_auxiliary_sender_only_failure_handler_terminates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     handler_terminated = _exercise_key_up_outbound_failure(
-        monkeypatch, tmp_path, "sender_only_error", "before_admission", "ptt_off", {}
+        monkeypatch, tmp_path, "sender_only_error", "authority_busy", "ptt_off", {}
     )
     try:
         assert handler_terminated, "outbound failure left auxiliary handler running"

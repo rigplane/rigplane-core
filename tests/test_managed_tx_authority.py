@@ -17,7 +17,6 @@ from rigplane.runtime.managed_tx_authority import (
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
 from rigplane.runtime.managed_tx_effect_lane import (
-    ATTEMPT_EXPIRED_ERROR,
     ManagedTxEffectLane,
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
@@ -123,6 +122,8 @@ class FakeLane:
         self.log: FenceOrderLog = log if log is not None else []
         #: The settlement error of the next attempts, when not the result's.
         self.error: str | None = None
+        #: Whether the next attempts are sent at all.
+        self.delivered = True
 
     def block_next(self) -> asyncio.Event:
         gate = asyncio.Event()
@@ -155,6 +156,7 @@ class FakeLane:
             effect.operation,
             result,
             None if result is ActuationResult.ACCEPTED else self.error or result.value,
+            delivered=self.delivered,
         )
 
     async def settle_abort(
@@ -250,13 +252,12 @@ def _force_receives(lane: FakeLane) -> int:
 
 
 async def _owed_release(
-    probe: _Answering,
-    error: str | None = None,
+    probe: _Answering, *, delivered: bool = True
 ) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
     """A key and its release, no attempt of which is ever confirmed."""
     managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
     probe.clock = clock
-    lane.error = error
+    lane.delivered = delivered
     lane.results.append(ActuationResult.ACCEPTED)
     lane.results.extend([ActuationResult.UNCERTAIN] * 60)
     # Silent until the over has ended: a radio reporting TX before the key
@@ -333,16 +334,48 @@ async def test_giving_up_does_not_admit_a_key_over_a_reported_transmission() -> 
 
 @pytest.mark.asyncio
 async def test_the_bound_starts_only_once_a_release_reached_the_radio() -> None:
-    """An attempt that expired in the lane may never have been written."""
     managed, clock, wakeup, lane = await _owed_release(
-        _Answering(True), error=ATTEMPT_EXPIRED_ERROR
+        _Answering(True), delivered=False
     )
     await _retry_ticks(clock, wakeup, 10)
     assert (await managed.snapshot()).state.release_required
-    lane.error = None
+    lane.delivered = True
     await _retry_ticks(clock, wakeup, 2)
     assert (await managed.snapshot()).state.release_required
     await _retry_ticks(clock, wakeup, 4)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_repeats_do_not_end_on_releases_that_were_not_sent() -> None:
+    """One release was sent; the link then takes none of the next ones."""
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 1)
+    lane.delivered = False
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.delivered = True
+    await _retry_ticks(clock, wakeup, 6)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_key_does_not_start_the_release_bound() -> None:
+    """No release was attempted yet, and none of the attempts gets through."""
+    probe = _Answering(False)
+    managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    probe.clock = clock
+    lane.results.append(ActuationResult.REJECTED)
+    lane.results.extend([ActuationResult.UNCERTAIN] * 60)
+    await managed.ptt_down("owner")
+    assert (await managed.snapshot()).state.release_required
+    probe.answers, lane.delivered = True, False
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.delivered = True
+    await _retry_ticks(clock, wakeup, 6)
     assert not (await managed.snapshot()).state.release_required
     await managed.close()
 
@@ -413,13 +446,19 @@ async def test_ptt_owner_idempotency_and_disconnect_force_off() -> None:
     assert await managed.ptt_down("owner-b") is ManagedTxOutcome.REJECTED
     assert await managed.ptt_up("owner-b") is ManagedTxOutcome.REJECTED
     assert (await managed.snapshot()).state == first.state
-    since = len(fence.log)
-    assert await managed.owner_disconnect("owner-a") is ManagedTxOutcome.ACCEPTED
-    _assert_force_off_precedes_provider_io(fence.log, since)
+    # One owner's end stops the unowned CW work and keeps another owner's key.
+    cw, waiting = fence.issue(), fence.issue()
+    fence.register(cw, lambda: None)
+    fence.register(waiting, lambda: None, scope="owner-b")
+    disconnect = managed.start_owner_disconnect("owner-a")
+    assert not fence.is_registered(cw) and fence.is_registered(waiting)
+    assert len(lane.effects) == 1
+    assert await disconnect is ManagedTxOutcome.ACCEPTED
+    fence.remove(waiting)
     released = await managed.snapshot()
     assert released.state.intent.kind is ManagedTxIntentKind.RX
     assert not released.state.release_required
-    assert fence.calls == 1
+    assert fence.calls == 0
     assert [item.operation for item in lane.effects] == [
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,
@@ -2052,16 +2091,6 @@ async def test_holders_unkey_is_admitted_after_ingress_closes_for_shutdown() -> 
     try:
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         managed.close_ingress_for_shutdown()
-        before = await managed.snapshot()
-        written = list(lane.effects)
-        stale = await managed.start_ptt_submission(
-            False, "owner", _if_held=lambda: False
-        )
-        assert stale.outcome is ManagedTxOutcome.ACCEPTED
-        assert await stale.wait_settlement() is None
-        assert await managed.snapshot() == before
-        assert lane.effects == written
-
         release = await managed.submit_ptt(False, "owner")
         assert release.outcome is ManagedTxOutcome.ACCEPTED
         await release.wait_settlement()
