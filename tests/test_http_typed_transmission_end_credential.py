@@ -409,7 +409,10 @@ async def test_keyed_stalled_body_fails_with_todays_status_without_second_wait(
         elapsed = virtual_clock.now - started
         assert writer.response_status == 500
         assert writer.response_body["error"] == "internal server error"
-        assert elapsed <= 6.0
+        # The clock starts at the loop's real monotonic value, so
+        # ``start + 6.0 - start`` is not exactly 6.0 for every start
+        # (MOR-5212: 6.000000000000114 in CI). The bound is still 6 s.
+        assert elapsed <= 6.0 + 1e-6
     finally:
         await _release(srv)
 

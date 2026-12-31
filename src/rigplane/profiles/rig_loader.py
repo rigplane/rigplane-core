@@ -41,6 +41,7 @@ from rigplane.core.state_acquisition_policy import (
     UnavailableReason,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.tx_interlock_contract import civ_body_starts_or_arms_transmission
 from rigplane.core.types import (
     ScopeFixedEdgeRange,
     MEMORY_WRITE_CLEAR_FORMS,
@@ -56,7 +57,7 @@ from rigplane.profiles.control_domain import (
     _public_decimal,
     validate_control_raw_value,
 )
-from rigplane.profiles.probe_checks import RadioFacts, parse_probe_checks
+from rigplane.profiles.probe_checks import RadioFacts, parse_probe_section
 
 __all__ = [
     "RigConfig",
@@ -101,6 +102,7 @@ from rigplane.profiles import (
     PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
+    ReceiveOnlySpec,
     RuleSpec,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
@@ -887,7 +889,6 @@ class RigConfig:
     filters: tuple[str, ...]
     vfo_scheme: str
     vfo_readback: str
-    vfo_front_panel_exchange: bool | None = field(default=None, kw_only=True)
     vfo_main_select: tuple[int, ...] | None
     vfo_sub_select: tuple[int, ...] | None
     vfo_swap_ab: tuple[int, ...] | None
@@ -970,6 +971,12 @@ class RigConfig:
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
+    # Value of the ``[data_mode].inputs`` entry with ``role = "network"``.
+    # ``None`` when the profile declares no such role; the legacy "LAN"
+    # label fallback lives in ``audio.route.network_mod_input_source``.
+    # Keyword-only so no positional argument shifts (it sits between
+    # ``data_mode_inputs`` and ``data_mode_modes``).
+    network_mod_input_source: int | None = field(default=None, kw_only=True)
     # MOR-4036: ``[data_mode].modes`` — names from ``[modes].list`` of the
     # modes that can carry the DATA flag. ``None`` = undeclared (the runtime
     # keeps the current DATA flag on a mode change, the unchanged default).
@@ -1059,6 +1066,7 @@ class RigConfig:
     # Typed ``[[probe.checks]]`` write checks (MOR-4464 B1), from the
     # optional top-level ``[probe]`` section. Empty when not declared.
     # Keyword-only so no positional argument shifts.
+    probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
@@ -1067,6 +1075,9 @@ class RigConfig:
     transport_capability_gaps: TransportCapabilityGaps = field(
         default_factory=TransportCapabilityGaps, kw_only=True
     )
+    # MOR-7002: the optional top-level ``[receive_only]`` table (``None``
+    # when absent). Keyword-only so no positional argument shifts.
+    receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
     radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
         default=(), kw_only=True
     )
@@ -1201,7 +1212,6 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
-            vfo_front_panel_exchange=self.vfo_front_panel_exchange,
             vfo_readback_by_transport=self.vfo_readback_by_transport,
             front_panel_vfo_change_by_transport=(
                 self.front_panel_vfo_change_by_transport
@@ -1278,6 +1288,7 @@ class RigConfig:
             data_mode_count=self.data_mode_count,
             data_mode_labels=self.data_mode_labels,
             data_mode_inputs=self.data_mode_inputs,
+            network_mod_input_source=self.network_mod_input_source,
             data_mode_modes=self.data_mode_modes,
             # isinstance, not membership: a declared-absent entry
             # (AbsentCommandSpec, MOR-2005 step 4a) is a dict key too, but
@@ -1335,6 +1346,7 @@ class RigConfig:
             xiegu_model_id=self.xiegu_model_id,
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
+            receive_only=self.receive_only,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3804,6 +3816,139 @@ def _tx_readback_declared(
     return False
 
 
+#: The only release-command declarations a receive-only profile admits
+#: (MOR-7002): ``ptt_off`` is required; ``stop_cw`` and ``set_tuner_status``
+#: only when the rig declares them. Each maps to its exact CI-V body with no
+#: value variants — a variant on ``ptt_off`` once loaded and then raised when
+#: PTT off was built, so any other declaration of these three is a load error.
+_RECEIVE_ONLY_RELEASE_DECLARATIONS: dict[str, bytes] = {
+    "ptt_off": b"\x1c\x00\x00",
+    "stop_cw": b"\x17",
+    "set_tuner_status": b"\x1c\x01",
+}
+
+
+def _parse_receive_only(
+    filename: str,
+    raw: Any | None,
+    *,
+    protocol_type: str,
+    features: list[str],
+    commands: dict[str, CommandSpec],
+    has_cmd29: bool,
+) -> ReceiveOnlySpec | None:
+    """Parse the optional top-level ``[receive_only]`` table (MOR-7002).
+
+    Its presence makes the profile receive only: Core admits only the exact
+    CI-V bodies in ``allowed`` — reads and writes alike, nothing derived
+    from ``get_*`` names — plus the four stops. Validation mirrors the
+    neighbouring table loaders: unknown keys, a missing or mistyped
+    ``allowed``, empty bodies, bytes outside 0x00-0xFF, and frame markers
+    (FE/FD/FC) inside a body are load errors. A profile with this table
+    that also lists the ``tx`` capability is a load error, as is the table
+    on a non-CI-V protocol.
+
+    A wrong profile must not key the radio: an ``allowed`` entry whose bare
+    body starts or arms a transmission, or that begins with ``0x29``, is a
+    load error. Release must always work: the table above is the only
+    accepted declaration of the three release commands.
+
+    A profile must not contradict itself: Core polls what a profile
+    declares, and a read refused at every turn would stall the connection
+    or its poll group. So every declared ``get_*`` command must be listed,
+    and ``[cmd29]`` routes, whose wrapped reads can never leave, must be
+    absent.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{filename}: [receive_only] must be a table")
+    unknown = sorted(set(raw) - {"allowed"})
+    if unknown:
+        raise RigLoadError(f"{filename}: [receive_only] unknown key(s): {unknown!r}")
+    if "allowed" not in raw:
+        raise RigLoadError(f"{filename}: [receive_only].allowed is required")
+    if protocol_type != "civ":
+        raise RigLoadError(
+            f"{filename}: [receive_only] is CI-V protocol only, "
+            f"got protocol {protocol_type!r}"
+        )
+    if "tx" in features:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with the tx capability: "
+            "a receive-only profile must not list tx in [capabilities].features"
+        )
+    entries = raw["allowed"]
+    if not isinstance(entries, list):
+        raise RigLoadError(
+            f"{filename}: [receive_only].allowed must be a list of exact command bodies"
+        )
+    bodies: list[bytes] = []
+    for index, entry in enumerate(entries):
+        where = f"{filename}: [receive_only].allowed[{index}]"
+        if not isinstance(entry, list) or not entry:
+            raise RigLoadError(f"{where} must be a non-empty byte array")
+        if any(isinstance(byte, bool) or not isinstance(byte, int) for byte in entry):
+            raise RigLoadError(f"{where} must contain only integers")
+        if any(not 0x00 <= byte <= 0xFF for byte in entry):
+            raise RigLoadError(f"{where} bytes must be 0x00–0xFF, got {entry!r}")
+        if any(byte in (0xFE, 0xFD, 0xFC) for byte in entry):
+            raise RigLoadError(
+                f"{where} must not contain frame markers FE/FD/FC, got {entry!r}"
+            )
+        bodies.append(bytes(entry))
+    for index, body in enumerate(bodies):
+        if body[0] == 0x29:
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed[{index}] "
+                f"{body.hex(' ')} begins with 0x29: list the bare body instead"
+            )
+        if civ_body_starts_or_arms_transmission(body):
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed[{index}] "
+                f"{body.hex(' ')} starts or arms a transmission: a receive-only "
+                "profile must not admit it"
+            )
+    for name, exact in _RECEIVE_ONLY_RELEASE_DECLARATIONS.items():
+        spec = commands.get(name)
+        if spec is None or isinstance(spec, AbsentCommandSpec):
+            if name == "ptt_off":
+                raise RigLoadError(
+                    f"{filename}: [receive_only] requires ptt_off = [0x1C, 0x00, 0x00] "
+                    "with no value_variants so release always works"
+                )
+            continue
+        if (
+            not isinstance(spec, CivCommandSpec)
+            or bytes(spec.bytes) != exact
+            or spec.value_variants
+        ):
+            raise RigLoadError(
+                f"{filename}: [receive_only] admits only {name} = "
+                f"[{', '.join(f'0x{byte:02X}' for byte in exact)}] "
+                "with no value_variants"
+            )
+    if has_cmd29:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with [cmd29] routes: a wrapped read "
+            "can never leave a receive-only profile"
+        )
+    for name, spec in commands.items():
+        if not name.startswith("get_") or isinstance(spec, AbsentCommandSpec):
+            continue
+        if not isinstance(spec, CivCommandSpec) or bytes(spec.bytes) not in bodies:
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed does not list the declared "
+                f"command {name}: list its body or remove the command"
+            )
+        if spec.value_variants:
+            raise RigLoadError(
+                f"{filename}: [receive_only] does not accept value_variants on the "
+                f"read {name}: a variant is a body the list does not name"
+            )
+    return ReceiveOnlySpec(allowed=frozenset(bodies))
+
+
 def load_rig(path: Path) -> RigConfig:
     """Load and validate a rig TOML file.
 
@@ -3978,9 +4123,6 @@ def load_rig(path: Path) -> RigConfig:
     front_panel_vfo_change_by_transport = _parse_front_panel_vfo_change_by_transport(
         filename, vfo, has_lan=bool(radio["has_lan"])
     )
-    front_panel_exchange = vfo.get("front_panel_exchange")
-    if front_panel_exchange is not None and not isinstance(front_panel_exchange, bool):
-        raise RigLoadError(f"{filename}: [vfo].front_panel_exchange must be a boolean")
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
     if tx_receiver_rule not in VALID_TX_RECEIVER_RULES:
         raise RigLoadError(
@@ -4164,6 +4306,14 @@ def load_rig(path: Path) -> RigConfig:
             commands[key] = _parse_command_value(filename, key, value)
     transport_capability_gaps = _parse_transport_capability_gaps(
         filename, data["capabilities"], features, commands
+    )
+    receive_only = _parse_receive_only(
+        filename,
+        data.get("receive_only"),
+        protocol_type=protocol_type,
+        features=features,
+        commands=commands,
+        has_cmd29=bool(data.get("cmd29", {}).get("routes")),
     )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
@@ -4686,10 +4836,15 @@ def load_rig(path: Path) -> RigConfig:
                     f"{filename}: [data_mode].inputs must be a non-empty array"
                 )
             parsed_inputs: list[tuple[int, str]] = []
+            network_mod_input_source: int | None = None
             for index, item in enumerate(raw_inputs):
-                if not isinstance(item, dict) or set(item) != {"value", "name"}:
+                if not isinstance(item, dict) or not {"value", "name"} <= set(item) <= {
+                    "value",
+                    "name",
+                    "role",
+                }:
                     raise RigLoadError(
-                        f"{filename}: [data_mode].inputs[{index}] must contain value and name"
+                        f"{filename}: [data_mode].inputs[{index}] must contain value and name (optional role)"
                     )
                 value, name = item["value"], item["name"]
                 if (
@@ -4704,6 +4859,17 @@ def load_rig(path: Path) -> RigConfig:
                     raise RigLoadError(
                         f"{filename}: [data_mode].inputs[{index}].name must be non-empty"
                     )
+                role = item.get("role")
+                if role is not None:
+                    if role != "network":
+                        raise RigLoadError(
+                            f'{filename}: [data_mode].inputs[{index}].role must be "network"'
+                        )
+                    if network_mod_input_source is not None:
+                        raise RigLoadError(
+                            f'{filename}: [data_mode].inputs has more than one input with role "network"'
+                        )
+                    network_mod_input_source = value
                 parsed_inputs.append((value, name))
             if len({value for value, _ in parsed_inputs}) != len(parsed_inputs):
                 raise RigLoadError(
@@ -4712,15 +4878,18 @@ def load_rig(path: Path) -> RigConfig:
             data_mode_inputs = tuple(parsed_inputs)
         else:
             data_mode_inputs = None
+            network_mod_input_source = None
     elif has_data_mode_feature:
         data_mode_count = 1
         data_mode_labels = {"0": "OFF", "1": "DATA"}
         data_mode_inputs = None
+        network_mod_input_source = None
         data_mode_modes = None
     else:
         data_mode_count = 0
         data_mode_labels = None
         data_mode_inputs = None
+        network_mod_input_source = None
         data_mode_modes = None
 
     # Parse [controls] (optional)
@@ -5073,6 +5242,23 @@ def load_rig(path: Path) -> RigConfig:
         filter_config,
     )
 
+    probe_section = parse_probe_section(
+        filename,
+        data.get("probe"),
+        facts=RadioFacts(
+            protocol=protocol_type,
+            commands=commands,
+            modes=tuple(modes),
+            mode_codes=None if mode_codes is None else tuple(mode_codes),
+            cmd29_routes=frozenset(cmd29_routes),
+            swap_ab=vfo_swap_ab,
+            swap_main_sub=vfo_swap_main_sub,
+            unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
+            data_modes=data_mode_count,
+            freq_ranges=tuple((r["start_hz"], r["end_hz"]) for r in freq_ranges_data),
+        ),
+    )
+
     return RigConfig(
         id=radio["id"],
         radio_owned_modes=parse_radio_owned_modes(data.get("radio_owned_modes", [])),
@@ -5107,7 +5293,6 @@ def load_rig(path: Path) -> RigConfig:
         vfo_readback=vfo_readback,
         vfo_readback_by_transport=vfo_readback_by_transport,
         front_panel_vfo_change_by_transport=front_panel_vfo_change_by_transport,
-        vfo_front_panel_exchange=front_panel_exchange,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,
@@ -5152,6 +5337,7 @@ def load_rig(path: Path) -> RigConfig:
         data_mode_count=data_mode_count,
         data_mode_labels=data_mode_labels,
         data_mode_inputs=data_mode_inputs,
+        network_mod_input_source=network_mod_input_source,
         data_mode_modes=data_mode_modes,
         protocol_type=protocol_type,
         protocol_address=protocol_address,
@@ -5193,25 +5379,10 @@ def load_rig(path: Path) -> RigConfig:
         cw_text=cw_text,
         usb_identity=usb_identity,
         iq_lan=iq_lan,
-        probe_checks=parse_probe_checks(
-            filename,
-            data.get("probe"),
-            facts=RadioFacts(
-                protocol=protocol_type,
-                commands=commands,
-                modes=tuple(modes),
-                mode_codes=None if mode_codes is None else tuple(mode_codes),
-                cmd29_routes=frozenset(cmd29_routes),
-                swap_ab=vfo_swap_ab,
-                swap_main_sub=vfo_swap_main_sub,
-                unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
-                data_modes=data_mode_count,
-                freq_ranges=tuple(
-                    (r["start_hz"], r["end_hz"]) for r in freq_ranges_data
-                ),
-            ),
-        ),
+        probe_checks=probe_section.checks,
+        probe_declared_only=probe_section.declared_only,
         transport_capability_gaps=transport_capability_gaps,
+        receive_only=receive_only,
     )
 
 

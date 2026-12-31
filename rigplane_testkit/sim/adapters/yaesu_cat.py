@@ -53,6 +53,7 @@ from rigplane_testkit.sim.model.yaesu_cat import (
     seed_from_recording,
 )
 from rigplane_testkit.sim.profiles import SimProfile, load_sim_profile
+from rigplane_testkit.usb_audio import UsbPresenceListeners
 from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
 
 if TYPE_CHECKING:
@@ -250,7 +251,7 @@ def _finite_delay(value: float, field: str, *, clamp_negative: bool = False) -> 
     return max(0.0, value)
 
 
-class YaesuCatSerialFake:
+class YaesuCatSerialFake(UsbPresenceListeners):
     """A stateful Yaesu CAT radio on the far end of an in-memory serial duplex.
 
     Owns a :class:`YaesuCatModel` on a :class:`SimEngine`; state changes
@@ -401,9 +402,11 @@ class YaesuCatSerialFake:
         error = OSError(_VANISH_ERRNO, "Yaesu CAT fake: USB device disappeared")
         for connection in tuple(self._connections):
             connection.fail(error)
+        self._notify_usb_presence(False)
 
     def _reappear_now(self) -> None:
         self._vanished = False
+        self._notify_usb_presence(True)
 
     # ------------------------------------------------------------------
     # Mounting seam

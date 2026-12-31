@@ -112,6 +112,10 @@ _BORROW_READ_SAFE_COMMANDS = frozenset(
 #: Memory contents read, forbidden by its (command, sub) pair.
 _MEMORY_CONTENTS_SUB = 0x00
 
+# Only these exact bodies are independently safe for a declared-only
+# CI-V profile. No parameters, borrowed commands or receiver selectors.
+_DECLARED_READS = frozenset((b"\x03", b"\x04", b"\x19\x00"))
+
 #: Deliberately unknown requests for NAK-vs-silence classification.
 _UNKNOWN_BODIES = (
     bytes((0x1A, 0x05, 0x09, 0x99)),
@@ -388,7 +392,8 @@ def _plan_civ_list(
 ) -> ReadPlan:
     asked: list[ReadRequest] = []
     skipped: list[SkippedRead] = []
-    routes = set(profile.cmd29_routes)
+    declared_only = config.probe_declared_only
+    routes = set() if declared_only else set(profile.cmd29_routes)
     command_map = profile.command_map
     if command_map is not None:
         names = sorted(
@@ -402,6 +407,16 @@ def _plan_civ_list(
             if isinstance(spec, CivCommandSpec):
                 body = bytes(spec.bytes)
                 reason = _skip_reason_for_body(body, include_private=include_private)
+                if declared_only and body not in _DECLARED_READS and reason is None:
+                    skipped.append(
+                        SkippedRead(
+                            name,
+                            body.hex(),
+                            "unsafe_family",
+                            "Outside the declared-only CI-V read policy",
+                        )
+                    )
+                    continue
                 if reason is not None:
                     skipped.append(
                         SkippedRead(
@@ -414,7 +429,10 @@ def _plan_civ_list(
                 note = ""
             else:
                 borrowed = _borrowed_read(
-                    name, config, siblings, include_private=include_private
+                    name,
+                    config,
+                    () if declared_only else siblings,
+                    include_private=include_private,
                 )
                 if isinstance(borrowed, SkippedRead):
                     skipped.append(borrowed)
@@ -444,7 +462,7 @@ def _plan_civ_list(
                         )
                     )
 
-        if command_map.has("get_freq"):
+        if not declared_only and command_map.has("get_freq"):
             freq_body = bytes(command_map.get("get_freq"))
             _command, sub, _prefix = decode_wire_tuple(command_map.get("get_freq"))
             if (_command, sub) not in routes and config.receiver_count >= 2:
@@ -457,7 +475,7 @@ def _plan_civ_list(
                         )
                     )
 
-    for body in _UNKNOWN_BODIES:
+    for body in () if declared_only else _UNKNOWN_BODIES:
         asked.append(
             ReadRequest(f"unknown:{body.hex()}", body, "unknown", "", "absent")
         )
@@ -580,6 +598,8 @@ def identity_requests(config: RigConfig) -> list[ReadRequest]:
                     "identity",
                 )
             )
+        if config.probe_declared_only:
+            return [item for item in requests if item.body in _DECLARED_READS]
         return requests
     raise ValueError(
         f"probe supports 'civ' and 'yaesu_cat', not {config.protocol_type!r}"

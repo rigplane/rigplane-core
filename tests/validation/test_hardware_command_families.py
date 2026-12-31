@@ -236,6 +236,35 @@ async def test_split_set_rmvr_roundtrip():
     assert True in store["writes"]
 
 
+async def test_vfo_slot_set_skips_without_writing_when_slot_is_unknown():
+    radio, store = _stateful_value_radio(
+        capability="",
+        get_op="get_vfo_slot",
+        set_op="set_vfo_slot",
+        start=None,
+    )
+    result = await _run(radio, "vfo_slot.set")
+    assert result.status is CheckStatus.SKIP
+    assert result.evidence["original"] is None
+    assert "cannot restore" in result.evidence["reason"]
+    assert store["writes"] == []
+
+
+async def test_vfo_slot_set_restores_known_original_if_readback_is_lost():
+    radio, store = _stateful_value_radio(
+        capability="",
+        get_op="get_vfo_slot",
+        set_op="set_vfo_slot",
+        start="B",
+    )
+    radio.get_vfo_slot.side_effect = ["B", None, "B"]
+    result = await _run(radio, "vfo_slot.set")
+    assert result.status is CheckStatus.FAIL
+    assert result.evidence["readback"] is None
+    assert result.evidence["restored"] is True
+    assert store["writes"] == ["A", "B"]
+
+
 async def test_vfo_slot_set_flips_a_b_and_restores():
     radio, store = _stateful_value_radio(
         capability="",
@@ -246,7 +275,7 @@ async def test_vfo_slot_set_flips_a_b_and_restores():
     result = await _run(radio, "vfo_slot.set")
     assert result.status is CheckStatus.PASS
     assert store["value"] == "A"  # restored
-    assert "B" in store["writes"]
+    assert store["writes"] == ["B", "A"]
 
 
 async def test_vfo_slot_set_flips_b_to_a():
@@ -259,7 +288,7 @@ async def test_vfo_slot_set_flips_b_to_a():
     result = await _run(radio, "vfo_slot.set")
     assert result.status is CheckStatus.PASS
     assert store["value"] == "B"
-    assert "A" in store["writes"]
+    assert store["writes"] == ["A", "B"]
 
 
 async def test_dual_watch_set_rmvr_roundtrip():

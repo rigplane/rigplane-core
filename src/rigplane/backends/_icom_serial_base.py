@@ -6,7 +6,6 @@ serial-backed radios (IC-705, IC-7300, IC-9700, IC-7610).
 """
 
 from __future__ import annotations
-from ..runtime.managed_tx_composition import release_managed_tx_before_retirement
 
 import asyncio
 import fnmatch
@@ -15,7 +14,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Coroutine
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from .._connection_state import RadioConnectionState
@@ -37,6 +36,7 @@ from ..exceptions import (
     TimeoutError as RigplaneTimeoutError,
 )
 from ..radio import CoreRadio
+from ..runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
 from ..runtime.startup_steps import startup_step
 from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
 
@@ -410,6 +410,12 @@ class _IcomSerialRadioBase(CoreRadio):
         # connect or soft_reconnect that returned into the hold); the
         # hold's completion (``_serial_identity_reread_loop``) consumes it.
         self._serial_deferred_audio: tuple[_AudioSnapshot, int, int] | None = None
+        # MOR-6836: one port operation, including the final close. Disconnect
+        # callers share the close even while it still lets TX recover the link.
+        self._serial_attempt: asyncio.Task[None] | None = None
+        self._serial_close: tuple[asyncio.Task[None], asyncio.Future[None]] | None = (
+            None
+        )
 
     # ------------------------------------------------------------------
     # Backend identity
@@ -600,7 +606,64 @@ class _IcomSerialRadioBase(CoreRadio):
     # Connect / disconnect / reconnect
     # ------------------------------------------------------------------
 
+    def wake_recovery(self) -> bool:
+        """Report a serial open to Connect even before its task runs."""
+        if self._serial_attempt is not None and self._serial_close is None:
+            return True
+        return super().wake_recovery()
+
+    async def _run_serial_attempt(
+        self, operation: Callable[[], Coroutine[object, object, None]]
+    ) -> None:
+        """Own the port without making the SDK caller a cancellation target."""
+        if self._serial_attempt is not None:
+            raise ConnectionError(
+                f"Failed to reconnect serial session on {self._serial_device}: "
+                "another reconnect is already in progress"
+            )
+        # Keep the factory lazy: a refused caller must not create a coroutine.
+        attempt = asyncio.create_task(operation())
+        self._serial_attempt = attempt
+
+        def finished(task: asyncio.Task[None]) -> None:
+            if self._serial_attempt is task:
+                self._serial_attempt = None
+            if not task.cancelled():
+                task.exception()
+
+        attempt.add_done_callback(finished)
+        try:
+            await asyncio.wait({attempt})
+        except asyncio.CancelledError:
+            # The caller can leave an owed OFF to finish under the radio's
+            # ownership. Otherwise unwind its attempt before returning.
+            tx = self._managed_tx_composition
+            if not attempt.cancelling() and not (
+                self._serial_attempt is attempt and tx and tx.release_required
+            ):
+                attempt.cancel()
+                await asyncio.wait({attempt})
+            raise
+        if not attempt.cancelled():
+            attempt.result()
+        if attempt.cancelled() or attempt.cancelling():
+            raise ConnectionError("Serial operation stopped by disconnect")
+
+    async def _serial_scope_ready(self, generation: tuple[int, int]) -> None:
+        # The provider is bound. A second USB loss must be recoverable
+        # even if scope setup or audio startup on this link stalls.
+        if self._serial_attempt is asyncio.current_task():
+            self._serial_attempt = None
+            if self.rx_repair_connection_generation() == generation:
+                await self._scope_session_ready()
+
     async def connect(self) -> None:
+        if self._serial_close is not None:
+            raise ConnectionError("Serial session is closing")
+        resident = asyncio.current_task() is getattr(self, "_reconnect_task", None)
+        await self._run_serial_attempt(lambda: self._serial_connect(resident))
+
+    async def _serial_connect(self, resident: bool) -> None:
         if self.connected or (
             self._conn_state == RadioConnectionState.CONNECTED
             and self._serial_identity_answered_for_current_link()
@@ -722,9 +785,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # Capture demand before CONNECTED lets the first subscriber start audio.
         # The resident reconnect loop owns its own audio recovery.
         audio_snapshot = None
-        if self._auto_recover_audio and asyncio.current_task() is not getattr(
-            self, "_reconnect_task", None
-        ):
+        if self._auto_recover_audio and not resident:
             audio_snapshot = self._audio_runtime.capture_snapshot()
         if identity_answered:
             self._latch_serial_connected()
@@ -734,7 +795,7 @@ class _IcomSerialRadioBase(CoreRadio):
                 and self._civ_transport is not None
             ):
                 await self._arm_managed_tx()
-            await self._scope_session_ready()
+            await self._serial_scope_ready((attempt_epoch, owner_stop_epoch))
         await self._recover_serial_audio_after_connect(
             audio_snapshot, owner_stop_epoch, attempt_epoch
         )
@@ -743,35 +804,124 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
-        async with release_managed_tx_before_retirement(
-            self, self._civ_transport, eligible=self._serial_io_available()
+        """All waiters stay until physical close, even on repeated cancellation."""
+        if self._serial_close is None:
+            interrupt: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            close = asyncio.create_task(self._close_serial_port(interrupt))
+            self._serial_close = close, interrupt
+        close, interrupt = self._serial_close
+        cancelled = None
+        while not close.done():
+            try:
+                await asyncio.wait({close})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                if not interrupt.done():
+                    interrupt.set_result(None)
+        if self._serial_close is not None and self._serial_close[0] is close:
+            self._serial_close = None
+            if self._serial_attempt is close:
+                self._serial_attempt = None
+        if cancelled is not None:
+            if not close.cancelled():
+                close.exception()
+            raise cancelled
+        if close.cancelled():
+            raise ConnectionError("Serial close interrupted")
+        close.result()
+
+    async def _release_serial_tx(self) -> None:
+        tx = self._managed_tx_composition
+        if tx is None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _MANAGED_TX_TEARDOWN_TIMEOUT_S
+
+        async def retire() -> None:
+            transport = self._civ_transport
+            await tx.release_command_path(
+                transport if transport is not None else tx.command_path_identity,
+                max(0.0, deadline - loop.time()),
+                eligible=self._serial_io_available(),
+            )
+
+        # Use a writable path immediately, even if the radio is silent.
+        # It can disappear during retirement, leaving OFF to the next bind.
+        if (
+            self._serial_io_available()
+            and tx.command_path_identity is self._civ_transport
         ):
-            self._invalidate_serial_audio_tree()
-            if self._conn_state != RadioConnectionState.CONNECTED:
-                self._advance_civ_generation("serial-disconnect")
-            self.serial_open_error = None
-            self.serial_open_os_error = None
-            # MOR-3436: move the owner-stop counter on EVERY teardown branch.
-            # The two early returns below never reach ``CoreRadio.disconnect``
-            # (which increments it itself), and the connect/soft_reconnect
-            # audio tails read it to skip recovery against a torn-down radio.
+            await retire()
+            if (
+                not tx.release_required
+                or loop.time() >= deadline
+                or (self._serial_attempt is None and self._serial_session.ready)
+            ):
+                return
+
+        # With a missing provider, retirement alone returns immediately.
+        # Keep the watchdog and any pending rebind alive for the same budget.
+        if tx.release_required and any(
+            task is not None and not task.done()
+            for task in (
+                self._serial_attempt,
+                self._serial_identity_reread_task,
+                self._civ_data_watchdog_task,
+            )
+        ):
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await tx.authority.wait_for_pending_release()
+            except TimeoutError:
+                pass
+        await retire()  # Re-read the transport after recovery.
+
+    async def _close_serial_port(self, interrupt: asyncio.Future[None]) -> None:
+        try:
+            await self._release_serial_tx()
+        finally:
+            # Claim the slot before the first stop await. Even a command
+            # holding the old control shim cannot start a second opener.
+            previous = self._serial_attempt
+            self._serial_attempt = asyncio.current_task()
             self._owner_stop_epoch += 1
-            self.serial_baud_notice = None
-            # Always stop watchdog first to avoid orphan retry loops on failed reconnects.
-            self._cancel_serial_identity_reread()
-            self._connection_identity = None
-            self._serial_identity_gate_running = False
-            self._serial_identity_answer_epoch = None
-            self._serial_identity_hold_reconnect_origin = False
-            self._serial_deferred_audio = None
-            self._civ_runtime._notify_change("connection_facts_changed", {})
-            await self._stop_civ_data_watchdog()
-            await self._stop_serial_audio_driver()
-            if self._conn_state != RadioConnectionState.CONNECTED:
+            try:
+                self._invalidate_serial_audio_tree()
+                if self._conn_state != RadioConnectionState.CONNECTED:
+                    self._advance_civ_generation("serial-disconnect")
+                if previous is not None and not previous.done():
+                    previous.cancel()
+                    await asyncio.wait({previous})
+                reader = self._serial_identity_reread_task
+                self._cancel_serial_identity_reread()
+                if reader is not None and not reader.done():
+                    await asyncio.wait({reader})
+                self.serial_open_error = None
+                self.serial_open_os_error = None
+                self.serial_baud_notice = None
+                self._connection_identity = None
+                self._serial_identity_gate_running = False
+                self._serial_identity_answer_epoch = None
+                self._serial_identity_hold_reconnect_origin = False
+                self._serial_deferred_audio = None
+                self._civ_runtime._notify_change("connection_facts_changed", {})
+                await self._stop_civ_data_watchdog()
+                await self._stop_serial_audio_driver()
+                if self._managed_tx_runtime is not None:
+                    # CoreRadio normally drains legacy TX before the pump stops.
+                    await self._shutdown_managed_tx()
                 await self._stop_civ_worker()
-                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
-                    self._stop_civ_rx_pump()
-                )
+                # Both close paths join the pump here. If it swallowed its
+                # first cancel, forward a waiter's interrupt to that pump
+                # alone, one loop turn after stop_pump requests its stop.
+                pump = self._civ_rx_task
+                if pump is not None:
+                    loop = asyncio.get_running_loop()
+                    interrupt.add_done_callback(lambda _: loop.call_soon(pump.cancel))
+                await self._stop_civ_rx_pump()
+                if self._conn_state == RadioConnectionState.CONNECTED:
+                    await super().disconnect()
+            finally:
                 await self._serial_session.disconnect()
                 self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
                 self._civ_transport = None
@@ -779,43 +929,34 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_stream_ready = False
                 self._civ_recovering = False
                 self._serial_link_health.end_session()
-                if pump_cancelled:
-                    raise asyncio.CancelledError
-                return
-            pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
-                super().disconnect()
-            )
-            await self._serial_session.disconnect()
-            self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
-            self._serial_link_health.end_session()
-            if pump_cancelled:
-                raise asyncio.CancelledError
+
+    async def _offer_open_command_path(self) -> None:
+        """Hand the open port to managed TX before the identity gate.
+
+        A shutdown drain that owes a release writes it now; at any other time
+        this changes nothing. The port takes writes as soon as it is open; its
+        health turns "alive" only on a reply, which is exactly what is not
+        waited for.
+        """
+        composition = self._managed_tx_composition
+        transport = self._civ_transport
+        if composition is not None and transport is not None:
+            if self._serial_io_available():
+                await composition.command_path_open(transport)
 
     async def soft_reconnect(self) -> None:
+        """Reject competing callers even while the identity gate is checking."""
+        tx = self._managed_tx_composition
+        if self._serial_close is not None and not (tx and tx.release_required):
+            raise ConnectionError("Serial session is closing")
+        await self._run_serial_attempt(self._soft_reconnect_attempt)
+
+    async def _soft_reconnect_attempt(self) -> None:
         if (
             self._serial_session.ready
             and self._civ_transport is not None
             and self._serial_identity_answered_for_current_link()
-        ):
-            # MOR-3071 round 4: a ready link counts as recovered only
-            # when the identity gate answered on THIS CI-V generation. A
-            # ready session without an answer (an abandoned hold, a
-            # crashed gate) must fall through and re-gate.
-            return
-        if self._identity_phase_owns_open_link():
-            # MOR-3064: single-flight ownership — the identity read (or
-            # its re-read) already owns this open, ready link; this is
-            # the same state ``connect()`` returns early from. A
-            # duplicate recovery here (the CI-V recovery kick in
-            # ``_civ_rx._wait_for_civ_transport_recovery``, the web
-            # ``/api/v1/radio/connect`` route) would retire the in-flight gate's
-            # CI-V generation and reopen the port: its pending read dies
-            # as silence, the epoch fence discards the reply, and the
-            # retired gate's tail leaves a hold nobody drives (the
-            # MOR-3078 Linux quick failure). The in-flight owner keeps
-            # the link; a real replacement — a link that stopped being
-            # ready, ``disconnect`` — does not own it and reopens as
-            # before.
+        ) or self._identity_phase_owns_open_link():
             return
 
         # MOR-3436: per-attempt owner-stop epoch, captured before the
@@ -823,6 +964,8 @@ class _IcomSerialRadioBase(CoreRadio):
         owner_stop_epoch = self._owner_stop_epoch
         if self._managed_tx_composition is not None:
             await self._park_managed_tx()
+        if self._owner_stop_epoch != owner_stop_epoch:
+            return
         self._count_serial_link_episode()
         self.serial_baud_notice = None
         self._conn_state = RadioConnectionState.RECONNECTING
@@ -846,6 +989,8 @@ class _IcomSerialRadioBase(CoreRadio):
         await self._stop_civ_rx_pump()
         await self._serial_session.disconnect()
         await self._maybe_rediscover_serial_device()
+        if self._owner_stop_epoch != owner_stop_epoch:
+            return
 
         try:
             await self._serial_session.connect()
@@ -881,6 +1026,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._last_civ_data_received = time.monotonic()
         self._start_civ_rx_pump()
         self._start_civ_worker()
+        await self._offer_open_command_path()
 
         # MOR-3071: same identity gate as connect() — a replugged radio must
         # answer before CONNECTED latches again. On silence the re-read task
@@ -944,15 +1090,11 @@ class _IcomSerialRadioBase(CoreRadio):
             and self._civ_transport is not None
         ):
             await self.rearm_managed_tx()
-        await self._scope_session_ready()
-        if self._on_reconnect is not None:
-            try:
-                self._on_reconnect()
-            except Exception:
-                logger.debug(
-                    "serial soft_reconnect: _on_reconnect callback failed",
-                    exc_info=True,
-                )
+        generation = (attempt_epoch, owner_stop_epoch)
+        await self._serial_scope_ready(generation)
+        if self.rx_repair_connection_generation() != generation:
+            return
+        self._run_reconnect_callback()
         # MOR-3436: the backend's own reconnect path re-establishes the
         # session audio demand that survived the link-down teardown (the
         # watchdog's ``_declare_serial_link_down`` stopped the driver).
@@ -969,6 +1111,8 @@ class _IcomSerialRadioBase(CoreRadio):
         ``connect`` never starts this itself; the web/station session in
         ``cli: _ManagedTxRadioSession`` does (MOR-2876).
         """
+        if self._serial_close is not None:
+            return
         self._conn_state = RadioConnectionState.RECONNECTING
         self._civ_stream_ready = False
         self._civ_recovering = True
@@ -1400,13 +1544,23 @@ class _IcomSerialRadioBase(CoreRadio):
             return False
         if self._record_serial_identity_payload(payload):
             return True
+        # MOR-6836: three facts beside the warning, for reading a silent
+        # hold: the CI-V generation the gate read on, the one the RX pump
+        # was started on (-1: no pump was started), and whether the port's
+        # own I/O failed.
+        pump_generation = self._civ_runtime._pump_source_generation
+        if pump_generation is None:
+            pump_generation = -1
         logger.warning(
             "rigplane (%s): identity not accepted on %s "
             "(%d baud); holding the connect — the re-read task keeps "
-            "asking on the open link",
+            "asking on the open link (civ_gen=%d pump_gen=%d io_failed=%s)",
             self.model,
             self._serial_device,
             self._serial_baudrate,
+            self._civ_epoch,
+            pump_generation,
+            self._serial_link_health.io_failed,
         )
         self._start_serial_identity_reread()
         return False
@@ -1451,9 +1605,11 @@ class _IcomSerialRadioBase(CoreRadio):
 
     def _cancel_serial_identity_reread(self) -> None:
         task = self._serial_identity_reread_task
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-        self._serial_identity_reread_task = None
+        # A reader that just latched CONNECTED can still owe a provider bind.
+        if task is not None and task is not asyncio.current_task():
+            if not task.done():
+                task.cancel()
+            self._serial_identity_reread_task = None
         # MOR-4964: every retirement of the hold's live poll — a latch, a
         # disconnect, a fresh attempt, the wake restart — also retires the
         # pending wake beside it.
@@ -1611,6 +1767,9 @@ class _IcomSerialRadioBase(CoreRadio):
             self._abandon_serial_identity_hold(
                 f"the identity re-read failed: {exc}", exc=exc
             )
+        finally:
+            if self._serial_identity_reread_task is asyncio.current_task():
+                self._serial_identity_reread_task = None
 
     # ------------------------------------------------------------------
     # Audio tail of a completed (re)connect (MOR-3436)
@@ -1634,12 +1793,8 @@ class _IcomSerialRadioBase(CoreRadio):
         (a new CI-V generation owns the link) or the owner stopped the
         radio mid-attempt (the owner-stop counter moved).
         """
-        if snapshot is None:
-            return
-        if (
-            self._civ_epoch != attempt_epoch
-            or self._owner_stop_epoch != owner_stop_epoch
-        ):
+        generation = (attempt_epoch, owner_stop_epoch)
+        if snapshot is None or self.rx_repair_connection_generation() != generation:
             return
         if self._identity_phase_owns_open_link():
             self._serial_deferred_audio = (
@@ -1648,7 +1803,10 @@ class _IcomSerialRadioBase(CoreRadio):
                 owner_stop_epoch,
             )
             return
-        await self._audio_runtime.recover(snapshot)
+        await self._audio_runtime.recover(
+            snapshot,
+            is_current=lambda: self.rx_repair_connection_generation() == generation,
+        )
 
     async def _run_serial_deferred_audio(self) -> None:
         """Recover audio a connect/soft_reconnect deferred, exactly once.
@@ -1666,10 +1824,10 @@ class _IcomSerialRadioBase(CoreRadio):
             return
         self._serial_deferred_audio = None
         snapshot, tail_epoch, owner_stop_epoch = tail
-        if tail_epoch != self._civ_epoch or self._owner_stop_epoch != owner_stop_epoch:
-            return
         try:
-            await self._audio_runtime.recover(snapshot)
+            await self._recover_serial_audio_after_connect(
+                snapshot, owner_stop_epoch, tail_epoch
+            )
         except Exception:
             logger.warning("serial deferred audio recovery failed", exc_info=True)
 
@@ -1952,6 +2110,7 @@ class _IcomSerialRadioBase(CoreRadio):
 
     async def start_tx(self) -> None:
         """Arm the USB CODEC TX path (``AudioTransport.start_tx``)."""
+        self.refuse_tx_if_receive_only("start_tx")
         self._check_connected()
         await self._serial_audio_driver.start_tx(
             sample_rate=self.audio_sample_rate,
@@ -2077,6 +2236,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # Signature mirrors the base ``AudioRuntimeMixin`` contract (``int |
         # None``) so subclassing does not violate the Liskov substitution
         # principle; ``None`` resolves to the serial-path defaults.
+        self.refuse_tx_if_receive_only("start_audio_tx_pcm")
         if sample_rate is None:
             sample_rate = 48000
         if channels is None:
@@ -2222,11 +2382,19 @@ class _IcomSerialRadioBase(CoreRadio):
                     # ready-branch must not latch CONNECTED without an
                     # identity answer.
                     continue
+                tx = self._managed_tx_composition
                 if (
                     self._conn_state == RadioConnectionState.CONNECTED
+                    and self._serial_attempt is None
+                    and (self._serial_close is None or (tx and tx.release_required))
                     and self._serial_civ_timeout_evidence_crossed_threshold()
                 ):
-                    await self._declare_serial_link_down()
+                    try:
+                        await self._run_serial_attempt(self._declare_serial_link_down)
+                    except ConnectionError:
+                        if self._serial_close is not None:
+                            return
+                        raise
                     continue
                 if (
                     self._serial_session.ready

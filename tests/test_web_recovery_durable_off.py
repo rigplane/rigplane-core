@@ -758,14 +758,18 @@ async def test_reconnect_selects_a_after_refetch_once_per_real_epoch(
         assert poller._initial_fetch_done.is_set()
         assert len(radio.wire.sent_frames) == (0 if read_only else 6)
         if not read_only:
-            assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+            fields = store.snapshot().as_dict()
+            assert str(FieldPath.active_slot("0")) not in fields
+            assert "receiver.0.active.freq_mode.freq_hz" in fields
         # A same-epoch re-notification refetches nothing and re-selects nothing.
         server._on_radio_reconnect()
         await asyncio.gather(*list(server._bg_tasks))
         assert radio.refetches == iteration
         assert len(radio.wire.sent_frames) == (0 if read_only else 6)
         if not read_only:
-            assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+            fields = store.snapshot().as_dict()
+            assert str(FieldPath.active_slot("0")) not in fields
+            assert "receiver.0.active.freq_mode.freq_hz" in fields
 
 
 async def test_explicit_disconnect_connect_uses_the_same_new_epoch_policy() -> None:
@@ -888,7 +892,9 @@ async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a() 
     await radio._fetch_initial_state()
     server._on_radio_reconnect()
     await asyncio.gather(*list(server._bg_tasks))
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert "receiver.0.active.freq_mode.freq_hz" in fields
     assert radio.wire.sent_frames == [
         bytes.fromhex(frame)
         for frame in (

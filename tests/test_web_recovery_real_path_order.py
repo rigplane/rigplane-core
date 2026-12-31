@@ -243,7 +243,9 @@ async def test_soft_recovery_real_path_orders_off_before_fetch_before_reacquire(
     assert rebinds == [True]
     assert len(vfo_radio.wire.sent_frames) == 6
     assert vfo_radio.selected == "A"
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert "receiver.0.active.freq_mode.freq_hz" in fields
     assert poller._initial_fetch_done.is_set()
     assert runtime.tx_snapshot.phase is TxPhase.IDLE
 
@@ -330,7 +332,9 @@ async def test_full_reconnect_real_path_arms_clean_fetch_once_select_once(
     assert order.index("fetch") < order.index("wire")
     assert len(vfo_radio.wire.sent_frames) == 6
     assert vfo_radio.selected == "A"
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert "receiver.0.active.freq_mode.freq_hz" in fields
     assert poller._initial_fetch_done.is_set()
     snapshot = radio.tx_snapshot
     assert snapshot is not None and snapshot.phase is TxPhase.IDLE

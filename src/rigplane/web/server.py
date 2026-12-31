@@ -27,6 +27,7 @@ import functools
 import gzip as _gzip
 import ipaddress
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -44,6 +45,7 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
+    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -114,11 +116,13 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
+from ..runtime.local_tx_work import received_work_is_current
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
+    ManagedTxOutcome,
     ManagedTxRefusalReason,
     submission_refusal_reason,
 )
@@ -1625,6 +1629,15 @@ class _ClientTasks(dict[asyncio.Task[None], str | None]):
         return self.keys() - other
 
 
+def _is_accepted(submission: asyncio.Task[Any]) -> bool:
+    return (
+        submission.done()
+        and not submission.cancelled()
+        and submission.exception() is None
+        and submission.result().outcome is ManagedTxOutcome.ACCEPTED
+    )
+
+
 class WebServer:
     """Asyncio HTTP + WebSocket server for the rigplane Web UI.
 
@@ -2554,11 +2567,16 @@ class WebServer:
             positive_tx_submission=submission,
         )
         try:
-            await asyncio.wait_for(
-                completion,
-                timeout=max(0.0, expires_at_monotonic - loop.time()),
+            await asyncio.wait(
+                (completion,), timeout=max(0.0, expires_at_monotonic - loop.time())
             )
+            if not (completion.done() or _is_accepted(submission)):
+                raise TimeoutError
+            # The deadline is for admission. An admitted key answers with what
+            # the radio did, which the authority's attempt timeout bounds.
+            await completion
         except BaseException:
+            completion.cancel()
             if not submission.done():
                 submission.cancel()
             await asyncio.gather(submission, return_exceptions=True)
@@ -3377,29 +3395,38 @@ class WebServer:
                     default=getattr(default_receiver, attr),
                     legacy_key=f"{receiver_key}.{attr}",
                 )
-            for slot_name, slot, default_slot in (
-                ("A", receiver.vfo_a, default_receiver.vfo_a),
-                ("B", receiver.vfo_b, default_receiver.vfo_b),
-            ):
-                slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+            if receiver.active_slot is None:
                 for attr, name in _LEGACY_VFO_SLOT_FIELDS:
                     append_if_changed(
-                        path=FieldPath.vfo_slot(
-                            receiver_id,
-                            slot_name,
-                            "freq_mode",
-                            name,
-                        ),
-                        value=getattr(slot, attr),
-                        default=getattr(default_slot, attr),
-                        legacy_key=f"{slot_key}.{attr}",
+                        path=FieldPath.unselected(receiver_id, "freq_mode", name),
+                        value=getattr(receiver.unselected_vfo, attr),
+                        default=getattr(default_receiver.unselected_vfo, attr),
+                        legacy_key=f"{receiver_key}.unselected_vfo.{attr}",
                     )
-            append_if_changed(
-                path=FieldPath.active_slot(receiver_id),
-                value=receiver.active_slot,
-                default=default_receiver.active_slot,
-                legacy_key=f"{receiver_key}.active_slot",
-            )
+            else:
+                for slot_name, slot, default_slot in (
+                    ("A", receiver.vfo_a, default_receiver.vfo_a),
+                    ("B", receiver.vfo_b, default_receiver.vfo_b),
+                ):
+                    slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+                    for attr, name in _LEGACY_VFO_SLOT_FIELDS:
+                        append_if_changed(
+                            path=FieldPath.vfo_slot(
+                                receiver_id,
+                                slot_name,
+                                "freq_mode",
+                                name,
+                            ),
+                            value=getattr(slot, attr),
+                            default=getattr(default_slot, attr),
+                            legacy_key=f"{slot_key}.{attr}",
+                        )
+                append_if_changed(
+                    path=FieldPath.active_slot(receiver_id),
+                    value=receiver.active_slot,
+                    default=default_receiver.active_slot,
+                    legacy_key=f"{receiver_key}.active_slot",
+                )
             for attr, name, max_age in _LEGACY_RECEIVER_METER_FIELDS:
                 append_if_changed(
                     path=FieldPath.receiver(receiver_id, "meters", name),
@@ -3916,6 +3943,10 @@ class WebServer:
             and isinstance(self._radio_poller, RadioPoller)
         ):
             self._radio_poller.reset_vfo_session()
+        elif name == "state_store_changed" and isinstance(
+            self._radio_poller, RadioPoller
+        ):
+            self._radio_poller.refresh_relative_tx_target(data.get("paths", []))
         self.broadcast_event(name, data)
         self._broadcast_state_update()
         if name == "connection_state":
@@ -4404,9 +4435,8 @@ class WebServer:
                     # back to a hard abort() (never blocks) so one stuck
                     # peer can never wedge the reaper.
                     try:
-                        await asyncio.wait_for(
-                            ws.close(1001, "reaped: stale connection"), timeout=1.0
-                        )
+                        async with asyncio.timeout(1.0):
+                            await ws.close(1001, "reaped: stale connection")
                     except Exception:
                         ws.abort()
                         logger.warning("zombie-reaper: forced abort on stale ws")
@@ -7141,6 +7171,20 @@ class WebServer:
             managed_tx_authority=self._managed_tx_authority(),
         )
 
+    @contextlib.contextmanager
+    def received_http_work(self) -> Iterator[None]:
+        """A forced release from here on stops CW or a tune this request asks for."""
+        authority = self._managed_tx_authority()
+        received = received_work_is_current.set(
+            authority.receive_work()
+            if isinstance(authority, ManagedTxAuthority)
+            else None
+        )
+        try:
+            yield
+        finally:
+            received_work_is_current.reset(received)
+
     async def _handle_http_commands(
         self,
         path: str,
@@ -8449,6 +8493,11 @@ class WebServer:
                     server=self,
                     read_only=self._config.read_only,
                     managed_tx_authority=self._managed_tx_authority(),
+                    cw_send_ingress=(
+                        "api"
+                        if writer.get_extra_info("rigplane_api_channel") is True
+                        else "http"
+                    ),
                 )
                 resp = await handler._enqueue_command(  # noqa: SLF001
                     "send_cw_text",

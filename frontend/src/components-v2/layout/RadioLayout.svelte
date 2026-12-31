@@ -914,6 +914,11 @@
           instruments.managedScope,
           toolbarHostsScopeStatus ? instruments.scopeDisplay : undefined,
         )}
+        <!-- Keep notices out of every panel's scroll range, including when TX is last. -->
+        <div class="desktop-tx-notices">
+          {@render instruments.txFaultRecovery()}
+          {@render instruments.modInputTxWarning()}
+        </div>
       </div>
 
       <div
@@ -923,13 +928,9 @@
         class:cross-drop-target={standardRightDrag?.isDropTarget}
       >
         {#if skinId === 'desktop-v2' && standardRightDrag}
-          {@render instruments.txFaultRecovery()}
-          {@render instruments.modInputTxWarning()}
           {@render standardServicePanels(standardRightDrag)}
         {:else}
           {@render instruments.rxTx()}
-          {@render instruments.txFaultRecovery()}
-          {@render instruments.modInputTxWarning()}
           {@render instruments.rxAudio()}
           {@render instruments.dsp()}
           {@render instruments.cwKeyer()}
@@ -1207,11 +1208,27 @@
   .desktop-control-face :global(.desktop-controls-left) { grid-area: 4 / 1 / 5 / 2; }
   .desktop-control-face :global(.desktop-controls-center) {
     grid-area: 4 / 2 / 5 / 3;
+    position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 320px;
   }
+  .desktop-tx-notices {
+    position: absolute;
+    inset: auto 8px 8px;
+    z-index: 31;
+    max-width: 480px;
+    margin-inline: auto;
+    max-height: calc(100% - 16px);
+    overflow: auto;
+    display: grid;
+    gap: 8px;
+    background: var(--v2-bg-card);
+    color: var(--v2-text-primary);
+    border-radius: 4px;
+  }
+  .desktop-tx-notices :global(.tx-fault-recovery) { padding: 8px; }
   .desktop-control-face :global(.desktop-controls-right) { grid-area: 4 / 3 / 5 / 4; }
   .desktop-control-face :global(.desktop-controls-left),
   .desktop-control-face :global(.desktop-controls-right) {
@@ -1242,7 +1259,7 @@
   .standard-bottom-dock { min-height: 48px; }
   .standard-panel-owner.cross-drop-target,
   .standard-bottom-dock.cross-drop-target {
-    outline: 2px solid var(--v2-accent, #4af);
+    outline: 2px solid #4af;
     outline-offset: -2px;
   }
   .standard-panel-owner :global(.semantic-control-panel),
@@ -1258,7 +1275,12 @@
   .standard-bottom-dock > .content-right { display: contents; }
   .tx-aux-finite-grid { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .standard-tx-controls {
-    display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 8px 8px;
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #e7eef7);
   }
   .standard-tx-button-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
@@ -1272,7 +1294,7 @@
     min-width: 0; min-height: 30px;
     border: 1px solid var(--v2-border-subtle, rgba(255,255,255,.18));
     border-radius: 3px; color: var(--v2-text-primary, #e7eef7);
-    background: var(--v2-bg-raised, #202932); font: inherit; font-weight: 700;
+    background: var(--v2-bg-panel); font: inherit; font-weight: 700;
     cursor: pointer;
   }
   .standard-tx-settings-trigger {
@@ -1283,13 +1305,14 @@
   .standard-tx-disclosure:hover,
   .standard-tx-settings-trigger[aria-expanded='true'],
   .standard-tx-disclosure[aria-expanded='true'] {
-    border-color: var(--v2-accent, #4af); color: var(--v2-accent, #4af);
+    /* #4af text is 2:1 on a light panel: light themes keep the rest colour. */
+    border-color: #4af; color: light-dark(var(--v2-text-primary), #4af);
   }
   .standard-tx-settings-popover {
     position: fixed; z-index: 1200; box-sizing: border-box;
     display: flex; flex-direction: column; gap: 8px;
     width: min(360px, calc(100vw - 16px)); padding: 10px; overflow: auto;
-    border: 1px solid var(--v2-accent, #4af); border-radius: 4px;
+    border: 1px solid #4af; border-radius: 4px;
     background: var(--v2-bg-panel, #111820); box-shadow: 0 10px 28px rgba(0,0,0,.55);
   }
   .standard-tx-scalar-seat { min-width: 0; }
@@ -1552,7 +1575,7 @@
     width: 90%;
     max-width: 700px;
     max-height: 85vh;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     border: 1px solid var(--v2-border-panel, #333);
     border-radius: 8px;
     overflow: hidden;

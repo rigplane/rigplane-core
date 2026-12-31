@@ -34,6 +34,7 @@ from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.scope import ScopeFrame
 from rigplane.types import AudioCodec
+from support.key_registry import KeyRegistry
 from rigplane.web import server as server_module
 from rigplane.web.handlers import (
     AudioBroadcaster,
@@ -2212,12 +2213,9 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
         def __init__(self) -> None:
             self.disconnects: list[str] = []
 
-        def cancel_pending_ptt(self, session_id: str) -> None:
-            pass
-
-        def owner_disconnect(self, session_id: str):
+        def start_owner_disconnect(self, session_id: str) -> asyncio.Task[None]:
             self.disconnects.append(session_id)
-            return self._release()
+            return asyncio.create_task(self._release())
 
         async def _release(self) -> None:
             return None
@@ -2866,22 +2864,10 @@ async def test_audio_handler_reader_control_tx_and_sender_paths(
     await handler._sender_loop()
     assert ws.send_binary.await_count == 1
 
-    # Force timeout then exit with EOFError to hit sender exception path.
-    calls = {"count": 0}
-
-    async def _fake_wait_for(coro: object, timeout: float) -> bytes:
-        del timeout
-        calls["count"] += 1
-        if calls["count"] == 1:
-            if hasattr(coro, "close"):
-                coro.close()
-            raise TimeoutError
-        return await coro  # type: ignore[misc]
-
+    # Exit with EOFError to hit the sender exception path.
     ws.send_binary = AsyncMock(side_effect=EOFError("closed"))
     handler._done.clear()
     await handler._frame_queue.put(b"x")
-    monkeypatch.setattr("rigplane.web.handlers.audio.asyncio.wait_for", _fake_wait_for)
     await handler._sender_loop()
 
 
@@ -3885,6 +3871,7 @@ def _degraded_server() -> SimpleNamespace:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: object,
     ) -> asyncio.Task[object]:
         async def complete() -> object:
             await ready
@@ -3894,6 +3881,9 @@ def _degraded_server() -> SimpleNamespace:
         return asyncio.create_task(complete())
 
     authority.start_ptt_submission = start_ptt_submission
+    keys = KeyRegistry()
+    authority.receive_key = keys.receive_key
+    authority.key_is_registered = keys.key_is_registered
     queue = _QueueRecorder()
 
     async def enqueue_managed_positive_tx(

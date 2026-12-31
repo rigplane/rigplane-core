@@ -228,6 +228,10 @@ async def test_tracker_forwards_before_on_only_when_set() -> None:
             "ready",
             "expires_at_monotonic",
             "before_on",
+            # Passed only by an ingress whose channels share one owner, so
+            # this TCP-client path still makes the old call.
+            "channel",
+            "key",
         ]
         forwarded: list[bool] = []
 

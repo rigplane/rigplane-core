@@ -15,14 +15,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..commands import build_civ_frame
-from ..core.acquisition_scheduler import AcquisitionStatus, EnsureFreshResult
+from ..core.acquisition_scheduler import (
+    AcquisitionStatus,
+    EnsureFreshResult,
+    resolve_available_when,
+)
 from ..core.command_service import (
     CommandExecutionInvalidatedError,
     CommandExecutionResult,
@@ -40,9 +45,11 @@ from ..core.exceptions import (
 from ..runtime.controller_authority import ControllerAuthority, ControllerError
 from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
+    CivCommandCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
+    TransmitStateReadable,
 )
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
 from ..core.radio_transport import control_transport_of
@@ -91,6 +98,7 @@ from .contract import (  # noqa: TID251
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
+    can_hold_for_link,
     is_ptt_off,
     data_mode_withheld,
     profile_mode_table,
@@ -138,6 +146,31 @@ _RIGCTLD_PTT_SUBMISSION: ContextVar[asyncio.Task[Any] | None] = ContextVar(
 _RIGCTLD_PTT_READY: ContextVar[asyncio.Future[None] | None] = ContextVar(
     "rigctld_ptt_ready", default=None
 )
+_LINK_GAP_READ_AFTER: ContextVar[float | None] = ContextVar(
+    "rigctld_link_gap_read_after", default=None
+)
+# Set when a command failed by raising a timeout or an I/O error, as opposed
+# to a handler answering one itself for a value it does not have.
+_LINK_READ_FAILED: ContextVar[bool] = ContextVar(
+    "rigctld_link_read_failed", default=False
+)
+_LINK_GAP_HELD_WRITE: ContextVar[bool] = ContextVar("rigctld_held_write", default=False)
+LINK_GAP_BUDGET_S = 10.0
+# A held set, and the read that shows whether its target moved meanwhile.
+_HELD_SET_READBACK = {"set_freq": "get_freq", "set_mode": "get_mode"}
+_LINK_GAP_RECHECK_S = 0.05
+# A read that fails after this much radio silence opens a gap before the link
+# is declared stale or down.
+_LINK_GAP_SILENCE_S = 1.0
+
+
+@dataclass(slots=True)
+class _LinkGap:
+    after: float  # a held read needs an observation newer than this
+    heard: float  # the radio's last answer when the gap was seen
+    deadline: float
+    holding_since: float | None = None
+    recovered: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +314,7 @@ _FUNC_SET: dict[str, str] = {
     "MON": "set_monitor",
     "APF": "set_audio_peak_filter",
 }
+_RECEIVER_FUNCS = frozenset({"NB", "NR", "ANF", "APF", "TONE", "TSQL"})
 
 # Filter number → approximate passband in Hz (IC-7610 USB defaults)
 _FILTER_TO_PASSBAND: dict[int, int] = {1: 3000, 2: 2400, 3: 1800}
@@ -861,9 +895,10 @@ class _RigctldProjection:
         return all(self.value(path) is not None for path in paths)
 
     def value(self, *paths: FieldPath) -> _ProjectedField | None:
+        after = _LINK_GAP_READ_AFTER.get()
         for path in paths:
             key = str(path)
-            if key in self.overlays:
+            if after is None and key in self.overlays:
                 return _ProjectedField(path=key, value=self.overlays[key])
         for path in paths:
             newest = None
@@ -873,6 +908,14 @@ class _RigctldProjection:
                 except KeyError:
                     continue
                 if field.freshness is not FreshnessState.FRESH:
+                    continue
+                if after is not None and (
+                    field.last_observed_monotonic <= after
+                    or field.provider_generation != self.snapshot.provider_generation
+                    or "confirmed" not in field.quality
+                    # CAT getters can stamp backend cache fallbacks as now.
+                    or field.source.source == "hamlib_response"
+                ):
                     continue
                 if (
                     newest is None
@@ -1038,6 +1081,8 @@ class RigctldHandler:
         # MOR-4157: the link-loss reason currently latched for the one-episode
         # transition log (None = link considered up; see _link_loss_refusal).
         self._link_loss_reason_logged: str | None = None
+        self._last_link_answer = self._link_answer()
+        self._link_gap: _LinkGap | None = None
         if state_store is None and isinstance(radio, StateStoreCapable):
             state_store = radio.state_store
         self._has_canonical_state_store = isinstance(state_store, StateStore)
@@ -1133,6 +1178,8 @@ class RigctldHandler:
         if rf_state is tx_interlock.RfState.RX:
             return None
         if rf_state is tx_interlock.RfState.UNKNOWN:
+            return _err(HamlibError.ERJCTED)
+        if _LINK_GAP_HELD_WRITE.get():
             return _err(HamlibError.ERJCTED)
         # A client that polls and re-issues a write while transmitting (e.g.
         # every fast-poll tick) can hit this repeatedly; bounding that is not
@@ -1286,6 +1333,8 @@ class RigctldHandler:
         return True
 
     def _radio_state(self, *, require_ready: bool = True) -> RadioState | None:
+        if _LINK_GAP_READ_AFTER.get() is not None:
+            return None  # The legacy mirror has no per-field observation times.
         if require_ready and getattr(self._radio, "radio_ready", None) is False:
             raise RigplaneTimeoutError("Radio is not ready for mirror reads")
         state = getattr(self._radio, "radio_state", None)
@@ -1308,8 +1357,8 @@ class RigctldHandler:
         radio = self._radio
         if getattr(radio, "connected", None) is False:
             return "link_down"
-        stamp = getattr(radio, "last_valid_frame_monotonic", None)
-        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+        stamp = self._link_answer()
+        if stamp is not None:
             stale_after_ms = getattr(radio, "liveness_stale_after_ms", None)
             if (
                 not isinstance(stale_after_ms, (int, float))
@@ -1317,11 +1366,13 @@ class RigctldHandler:
                 or stale_after_ms <= 0
             ):
                 stale_after_ms = _LINK_LOSS_DEFAULT_STALE_AFTER_MS
-            if (time.monotonic() - float(stamp)) * 1000.0 > float(stale_after_ms):
+            if (time.monotonic() - stamp) * 1000.0 > float(stale_after_ms):
                 return "state_stale"
         return None
 
-    def _link_loss_refusal(self, cmd: RigctldCommand) -> RigctldResponse | None:
+    def _link_loss_refusal(
+        self, cmd: RigctldCommand, *, log: bool = True
+    ) -> RigctldResponse | None:
         """MOR-4157 gate: a lost radio link must not answer ``RPRT 0``.
 
         One mechanism for every radio, with the two reasons refusing
@@ -1354,7 +1405,7 @@ class RigctldHandler:
             return None
         reason = self._link_loss_reason()
         if reason is None:
-            if self._link_loss_reason_logged is not None:
+            if log and self._link_loss_reason_logged is not None:
                 logger.info("rigctld link_lost cleared: radio answers again")
                 self._link_loss_reason_logged = None
             return None
@@ -1371,7 +1422,7 @@ class RigctldHandler:
                 and callable(getattr(self._radio, definition.live_read_method, None))
             ):
                 return None
-        if self._link_loss_reason_logged != reason:
+        if log and self._link_loss_reason_logged != reason:
             if reason == "link_down":
                 logger.warning(
                     "rigctld link_lost: refusing '%s' and further radio "
@@ -1388,6 +1439,220 @@ class RigctldHandler:
                 )
             self._link_loss_reason_logged = reason
         return _err(HamlibError.ETIMEOUT)
+
+    def _link_answer(self) -> float | None:
+        stamp = getattr(self._radio, "last_valid_frame_monotonic", None)
+        if (
+            isinstance(stamp, (int, float))
+            and not isinstance(stamp, bool)
+            and math.isfinite(stamp)
+            and stamp <= time.monotonic()
+        ):
+            return float(stamp)
+        return None
+
+    def _cat_link_gap(self, *, read_failed: bool = False) -> _LinkGap | None:
+        now = time.monotonic()
+        stamp = self._link_answer()
+        gap = self._link_gap
+        stopped = getattr(self._radio, "_intentional_disconnect", False) is True
+        healthy = self._link_loss_reason() is None
+        if stopped:
+            self._last_link_answer = None
+            self._link_gap = None
+        elif (
+            stamp is not None
+            and (gap is None or stamp > gap.heard)
+            and getattr(self._radio, "connected", None) is not False
+            and getattr(self._radio, "radio_ready", None) is not False
+        ):
+            self._last_link_answer = stamp
+            self._link_gap = None
+            if gap is not None:
+                gap.recovered = True
+        silent = read_failed and stamp is not None and now - stamp > _LINK_GAP_SILENCE_S
+        if (
+            not stopped
+            and (not healthy or silent)
+            and self._link_gap is None
+            and (stamp is not None or self._last_link_answer is not None)
+        ):
+            last = now if stamp is None else stamp
+            self._link_gap = _LinkGap(now, last, last + LINK_GAP_BUDGET_S)
+        if gap is not None and gap.holding_since is not None:
+            if gap.recovered and now < gap.deadline:
+                logger.info(
+                    "rigctld link gap: radio answered after %.2f s",
+                    now - gap.holding_since,
+                )
+                gap.holding_since = None
+            elif stopped or now >= gap.deadline:
+                logger.info(
+                    "rigctld link gap: gave up after %.2f s", now - gap.holding_since
+                )
+                gap.holding_since = None
+        return self._link_gap
+
+    def _value_before_held_set(self, cmd: RigctldCommand) -> list[str] | None:
+        """What a held set would overwrite, as last mirrored from the radio."""
+        state = getattr(self._radio, "radio_state", None)
+        if cmd.long_cmd not in _HELD_SET_READBACK or not isinstance(state, RadioState):
+            return None
+        try:
+            receiver = self._receiver_index_for(self._resolve_target_vfo(cmd.vfo_arg))
+        except ValueError:
+            return None
+        mirror = state.sub if receiver == 1 else state.main
+        if mirror.freq <= 0:
+            return None
+        if cmd.long_cmd == "set_freq":
+            return [str(mirror.freq)]
+        name = self._profile_mode_name(mirror.mode)
+        return [
+            self._mode_response_name(name, mirror.data_mode, receiver),
+            str(_filter_to_passband(mirror.filter)),
+        ]
+
+    async def _value_after_gap(
+        self, cmd: RigctldCommand, after: float
+    ) -> list[str] | None:
+        """The same value, observed since *after*; ``None`` until it is."""
+        name = _HELD_SET_READBACK[cmd.long_cmd]
+        token = _LINK_GAP_READ_AFTER.set(after)
+        try:
+            async with asyncio.timeout(self._config.command_timeout):
+                response = await self._DISPATCH[name](
+                    self, replace(cmd, long_cmd=name, args=(), is_set=False)
+                )
+        except Exception:
+            return None
+        finally:
+            _LINK_GAP_READ_AFTER.reset(token)
+        return response.values if response.ok else None
+
+    async def execute_with_link_gap(
+        self,
+        cmd: RigctldCommand,
+        dispatch: Callable[[], Awaitable[RigctldResponse]],
+        abort: asyncio.Future[None],
+    ) -> RigctldResponse:
+        """Run CAT commands with a separate deadline for link recovery."""
+        holdable = can_hold_for_link(cmd)
+
+        async def attempt() -> RigctldResponse:
+            async with asyncio.timeout(self._config.command_timeout):
+                return await dispatch()
+
+        gap = self._cat_link_gap()
+        _LINK_READ_FAILED.set(False)
+        refusal = self._link_loss_refusal(cmd, log=False) if holdable else None
+        if holdable and gap is not None and self._link_loss_reason() is None:
+            # The transport can reopen before this generation answers.
+            refusal = _err(HamlibError.ETIMEOUT)
+            if abort.done() or time.monotonic() >= gap.deadline:
+                return refusal
+        if (
+            gap is None
+            or abort.done()
+            or time.monotonic() >= gap.deadline
+            or refusal is None
+        ):
+            try:
+                response = await attempt()
+            except TimeoutError:
+                current = self._cat_link_gap(read_failed=holdable and not cmd.is_set)
+                if not holdable or cmd.is_set or current is None:
+                    raise
+                response = _err(HamlibError.ETIMEOUT)
+            else:
+                current = self._cat_link_gap()
+            if (
+                holdable
+                and not cmd.is_set
+                and _LINK_READ_FAILED.get()
+                and response.error
+                in (
+                    HamlibError.ETIMEOUT,
+                    HamlibError.EIO,
+                )
+            ):
+                current = self._cat_link_gap(read_failed=True)
+            # An in-flight write may already have reached the radio.
+            # Only a refusal before dispatch can safely defer a write.
+            if (
+                not holdable
+                or cmd.is_set
+                or response.error not in (HamlibError.ETIMEOUT, HamlibError.EIO)
+            ):
+                return response
+            if current is not None or gap is None or not gap.recovered:
+                gap = current
+            if gap is None or abort.done() or time.monotonic() >= gap.deadline:
+                return response
+        else:
+            response = refusal
+
+        if not gap.recovered and gap.holding_since is None:
+            gap.holding_since = time.monotonic()
+            logger.info("rigctld link gap: holding CAT commands")
+        before = self._value_before_held_set(cmd)
+        token = _LINK_GAP_READ_AFTER.set(None if cmd.is_set else gap.after)
+        write_token = _LINK_GAP_HELD_WRITE.set(cmd.is_set)
+        deadline = asyncio.timeout(max(0, gap.deadline - time.monotonic()))
+        waiting = True
+
+        def end_hold(_done: asyncio.Future[None]) -> None:
+            if waiting and not deadline.expired():
+                deadline.reschedule(asyncio.get_running_loop().time())
+
+        abort.add_done_callback(end_hold)
+        try:
+            async with deadline:
+                while not abort.done() and time.monotonic() < gap.deadline:
+                    current = self._cat_link_gap()
+                    if current is not gap and (
+                        current is not None or not gap.recovered
+                    ):
+                        break
+                    if gap.recovered and current is None:
+                        there = (
+                            None
+                            if before is None
+                            else await self._value_after_gap(cmd, gap.after)
+                        )
+                        if before is None or there == before:
+                            try:
+                                result = await attempt()
+                            except TimeoutError:
+                                result = _err(HamlibError.ETIMEOUT)
+                            if abort.done() or time.monotonic() >= gap.deadline:
+                                break
+                            if cmd.is_set or result.ok:
+                                return result
+                            if result.error not in (
+                                HamlibError.EIO,
+                                HamlibError.ETIMEOUT,
+                                HamlibError.ENAVAIL,
+                            ):
+                                break
+                        elif there is not None:
+                            # The operator's change wins over the older CAT value.
+                            logger.info(
+                                "rigctld link gap: dropped %s, changed meanwhile",
+                                cmd.long_cmd,
+                            )
+                            response = _err(HamlibError.ERJCTED)
+                            break
+                    await asyncio.sleep(_LINK_GAP_RECHECK_S)
+        except TimeoutError:
+            pass
+        finally:
+            waiting = False
+            abort.remove_done_callback(end_hold)
+            _LINK_GAP_HELD_WRITE.reset(write_token)
+            _LINK_GAP_READ_AFTER.reset(token)
+            self._cat_link_gap()
+        return response
 
     def _main_receiver_state(self) -> ReceiverState | None:
         state = self._radio_state(require_ready=False)
@@ -1514,11 +1779,11 @@ class RigctldHandler:
         )
 
     def _external_level_refused(self, command: str) -> RigctldResponse | None:
-        """ENIMPL when the external daemon never listed ``command``'s level.
+        """ENIMPL when the external backend does not support the level.
 
         MOR-6177: without this the backend refusal maps to EINTERNAL
         instead of the truthful ENIMPL. ``None`` for other radios and
-        listed levels (the caller proceeds).
+        supported levels (the caller proceeds).
         """
         if not _is_external_rigctld_radio(self._radio):
             return None
@@ -1570,7 +1835,11 @@ class RigctldHandler:
             return None
         result = service.ensure_fresh(
             tuple(sorted(paths, key=str)),
-            max_age=self._config.cache_ttl,
+            max_age=(
+                self._config.cache_ttl
+                if (after := _LINK_GAP_READ_AFTER.get()) is None
+                else min(self._config.cache_ttl, max(0.001, time.monotonic() - after))
+            ),
             priority="user",
             reason=reason,
         )
@@ -1810,12 +2079,19 @@ class RigctldHandler:
                         error=int(response.error),
                     )
                 return response
-            except ConnectionError:
-                logger.warning("I/O error executing %s", cmd.long_cmd)
-                return _err(HamlibError.EIO)
             except (RigplaneTimeoutError, TimeoutError, asyncio.TimeoutError):
-                logger.warning("Timeout executing %s", cmd.long_cmd)
+                _LINK_READ_FAILED.set(True)
+                if _LINK_GAP_READ_AFTER.get() is None:
+                    logger.warning("Timeout executing %s", cmd.long_cmd)
                 return _err(HamlibError.ETIMEOUT)
+            except (ConnectionError, OSError) as exc:
+                if not isinstance(exc, ConnectionError) and not can_hold_for_link(cmd):
+                    logger.exception("Internal error executing %s", cmd.long_cmd)
+                    return _err(HamlibError.EINTERNAL)
+                _LINK_READ_FAILED.set(True)
+                if _LINK_GAP_READ_AFTER.get() is None:
+                    logger.warning("I/O error executing %s", cmd.long_cmd)
+                return _err(HamlibError.EIO)
             except _RigctldCommandFailure as exc:
                 logger.debug(
                     "rigctld command %s failed with %s",
@@ -1907,6 +2183,13 @@ class RigctldHandler:
         projected = projection.value(path)
         if projected is not None:
             return RigctldResponse(values=[str(int(projected.value))])
+        if _LINK_GAP_READ_AFTER.get() is not None:
+            # The CI-V frequency getter can succeed with a cached value.
+            if isinstance(self._radio, CivCommandCapable):
+                return _err(HamlibError.ETIMEOUT)
+            return RigctldResponse(
+                values=[str(await self._radio.get_freq(receiver=receiver))]
+            )
 
         # Per-VFO routing for VFOB on dual-RX: read SUB receiver state directly.
         # StateStore projections are canonical when present; RadioState remains
@@ -1931,6 +2214,10 @@ class RigctldHandler:
         if main_state is not None:
             return RigctldResponse(values=[str(main_state.freq)])
         freq = await self._radio.get_freq()
+        # Relative CI-V readback already updates the canonical numeric path.
+        # A second "main" sample could outlive the next selection.
+        if self._vfo_letter_unclaimed():
+            return RigctldResponse(values=[str(freq)])
         self._record_state_sample(
             path,
             freq,
@@ -2059,6 +2346,24 @@ class RigctldHandler:
                 values=[
                     self._mode_response_name(mode_str, data_mode, receiver),
                     str(passband),
+                ]
+            )
+
+        if _LINK_GAP_READ_AFTER.get() is not None:
+            # CI-V mode readback can fall back to the cache on timeout.
+            if isinstance(self._radio, CivCommandCapable):
+                return _err(HamlibError.ETIMEOUT)
+            mode, filt = await self._radio.get_mode(receiver=receiver)
+            mode_name = self._profile_mode_name(mode)
+            data_mode = (
+                await self._radio.get_data_mode()
+                if mode_name in self._packet_mode_names and not self._packet_as_plain
+                else 0
+            )
+            return RigctldResponse(
+                values=[
+                    self._mode_response_name(mode_name, data_mode, receiver),
+                    str(_filter_to_passband(filt)),
                 ]
             )
 
@@ -2306,8 +2611,17 @@ class RigctldHandler:
         ptt_path = FieldPath.global_("tx_state", "ptt")
         projection = self._project_with_freshness((ptt_path,), reason="rigctld.get_ptt")
         projected = projection.value(ptt_path)
-        if projected is not None:
+        if projected is not None and (
+            _LINK_GAP_READ_AFTER.get() is None or type(projected.value) is bool
+        ):
             return RigctldResponse(values=[str(int(bool(projected.value)))])
+
+        if _LINK_GAP_READ_AFTER.get() is not None:
+            if isinstance(self._radio, TransmitStateReadable):
+                reading = await self._radio.read_transmit_state()
+                if reading.verified_readback and reading.value is not None:
+                    return RigctldResponse(values=[str(int(reading.value))])
+            return _err(HamlibError.ETIMEOUT)
 
         state = self._radio_state()
         if state is not None:
@@ -2346,49 +2660,9 @@ class RigctldHandler:
         """
         token = self._void_key_down_backstop()
         self._key_down_backstop_session = session_id
-        # The arm instant is the causal reference the RX veto is measured
-        # against, not just the base of the deadline. See
-        # :meth:`_ptt_observed_after`.
         self._key_down_backstop_task = asyncio.get_running_loop().create_task(
             self._run_key_down_backstop(token, time.monotonic())
         )
-
-    def _ptt_observed_after(self, armed_at: float) -> bool:
-        """Was the PTT truth behind an ``RX`` read observed *after* ``armed_at``?
-
-        The veto has to be causal, not merely fresh. Our own key does not make
-        the last PTT observation stale — it makes it **wrong**: the observation
-        predates the command, still carries the pre-key ``ptt=False``, and stays
-        FRESH for its whole TTL (MOR-1892, ``core/command_service.py``, and the
-        confirmation it added is fire-and-queue, so it cannot land inside the
-        first tick). A veto that asked only "is RF RX?" would therefore void
-        every bound within a tick of arming on exactly the rigs whose PTT *is*
-        observable — the serial IC-7300 this exists for among them — and leave
-        the bound alive only where there is no RF truth at all. That is the
-        inverse of the intent, so ``RX`` may veto only once it rests on an
-        observation this seat's key could have caused.
-
-        :meth:`_resolve_rigctld_rf_state` discards the observation time, so the
-        causal half is read here from the same field it has already validated —
-        a sibling read of one snapshot, not a new consumer of RF state.
-        Both sides must share a clock domain. Every path that stamps this
-        field in production reads ``time.monotonic()`` — ``observation_adapter``
-        is the common one, not the only one — which is the clock the arm reads.
-        A source stamping *behind* that clock reads as "not after the arm" and
-        never vetoes, leaving the bound alive: the safe direction. A source
-        stamping *ahead* of it would restore the defect this method exists to
-        prevent, so a new observation source for this field must stamp on
-        ``time.monotonic()``. ``clock_domain`` cannot police that here — it is
-        ``None`` on the CI-V and Yaesu paths, so a check against it would be
-        vacuous.
-        """
-        try:
-            field = self._state_store.snapshot().field(
-                FieldPath.global_("tx_state", "ptt")
-            )
-        except KeyError:
-            return False
-        return field.last_observed_monotonic > armed_at
 
     def _void_key_down_backstop(self) -> int:
         """Invalidate any outstanding bound and return the fresh token.
@@ -2460,10 +2734,15 @@ class RigctldHandler:
         while True:
             if self._key_down_backstop_token != token:
                 return
-            rf_state = self._resolve_rigctld_rf_state()
-            if rf_state is tx_interlock.RfState.RX and self._ptt_observed_after(
-                armed_at
-            ):
+            # A pre-key RX can still be fresh. The veto needs a radio reading
+            # taken after arming, with both stamps on the same time.monotonic()
+            # clock (clock_domain is unset on the CI-V and Yaesu paths).
+            rf_state = tx_interlock.resolve_rf_state(
+                self._state_store.snapshot(),
+                readback_only=True,
+                observed_after=armed_at,
+            )
+            if rf_state is tx_interlock.RfState.RX:
                 logger.debug(
                     "rigctld: observed RX voided the key-down bound (session %s)",
                     self._key_down_backstop_session,
@@ -2616,7 +2895,7 @@ class RigctldHandler:
         return None
 
     def _active_vfo_name(self) -> str:
-        """Return ``"VFOA"`` or ``"VFOB"`` reflecting current radio state.
+        """Return the current letter, or currVFO for a role-only receiver.
 
         Dual-RX: maps ``global.slow_state.active`` (``MAIN``/``SUB``) → VFOA/VFOB.
         1-Rx: maps ``radio_state.main.active_slot`` (``A``/``B``) → VFOA/VFOB.
@@ -2633,11 +2912,15 @@ class RigctldHandler:
             if state is None:
                 return "VFOA"
             return "VFOB" if state.active == "SUB" else "VFOA"
+        if self._vfo_letter_unclaimed():
+            return "currVFO"
         projection = self._project_fields((self._active_slot_path(),))
         active_slot = projection.value(self._active_slot_path())
         if active_slot is not None:
             return "VFOB" if str(active_slot.value).upper() == "B" else "VFOA"
         state = self._radio_state(require_ready=False)
+        if state is not None and state.main.active_slot is None:
+            return "currVFO"
         if info is None or state is None:
             return "VFOA"
         return "VFOB" if state.main.active_slot == "B" else "VFOA"
@@ -2650,17 +2933,23 @@ class RigctldHandler:
             path = self._active_receiver_path()
             projection = self._project_with_freshness((path,), reason="rigctld.get_vfo")
             active = projection.value(path)
-            if active is None:
+            if active is None or (
+                _LINK_GAP_READ_AFTER.get() is not None
+                and active.value not in {"MAIN", "SUB"}
+            ):
                 return None
             return "VFOB" if str(active.value).upper() == "SUB" else "VFOA"
         path = self._active_slot_path()
         projection = self._project_with_freshness((path,), reason="rigctld.get_vfo")
         active_slot = projection.value(path)
-        if active_slot is None:
+        if active_slot is None or (
+            _LINK_GAP_READ_AFTER.get() is not None
+            and active_slot.value not in {"A", "B"}
+        ):
             return None
         return "VFOB" if str(active_slot.value).upper() == "B" else "VFOA"
 
-    def _receiver_index_for(self, target: Literal["VFOA", "VFOB"]) -> int:
+    def _receiver_index_for(self, target: Literal["VFOA", "VFOB", "currVFO"]) -> int:
         """Map a resolved VFO target to a backend receiver index.
 
         Dual-RX profiles (``receiver_count >= 2``) honour the per-VFO
@@ -2700,7 +2989,9 @@ class RigctldHandler:
         except CommandError as exc:
             raise ValueError(str(exc)) from exc
 
-    def _resolve_target_vfo(self, vfo_arg: str | None) -> Literal["VFOA", "VFOB"]:
+    def _resolve_target_vfo(
+        self, vfo_arg: str | None
+    ) -> Literal["VFOA", "VFOB", "currVFO"]:
         """Map a Hamlib VFO arg to the canonical VFO name for routing.
 
         Used by handlers that need per-VFO routing (freq, mode, PTT) when
@@ -2717,7 +3008,17 @@ class RigctldHandler:
                 Callers map this to ``HamlibError.EVFO``.
         """
         if vfo_arg is None or vfo_arg == "currVFO":
-            return cast(Literal["VFOA", "VFOB"], self._active_vfo_name())
+            info = self._profile_vfo_info()
+            if (
+                _LINK_GAP_READ_AFTER.get() is not None
+                and info is not None
+                and info[0] >= 2
+            ):
+                active = self._project_active_vfo_name()
+                if active is None:
+                    raise RigplaneTimeoutError("Waiting for active receiver readback")
+                return cast(Literal["VFOA", "VFOB"], active)
+            return cast(Literal["VFOA", "VFOB", "currVFO"], self._active_vfo_name())
         if vfo_arg == "VFOA":
             return "VFOA"
         if vfo_arg == "VFOB":
@@ -2733,18 +3034,30 @@ class RigctldHandler:
             return
         raise ValueError(f"Unknown VFO arg: {vfo_arg!r}")
 
-    def _vfo_registers_unlabeled(self) -> bool:
+    def _vfo_letter_unclaimed(self) -> bool:
+        """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565).
+
+        True on a relative link (``selected_unselected``: the readings are
+        the selected and the unselected VFO, never A/B) and on an unlabeled
+        one (``unlabeled``: the G7250 over LAN publishes no A/B letter or
+        frequency at all). Both ride the same profile readback value, so one
+        predicate covers them; there is no second helper.
+        """
         profile = getattr(self._radio, "profile", None)
-        return isinstance(profile, RadioProfile) and profile.vfo_registers_unlabeled(
-            control_transport_of(self._radio)
+        return (
+            isinstance(profile, RadioProfile)
+            and profile.vfo_readback_for_transport(control_transport_of(self._radio))
+            in ("selected_unselected", "unlabeled")
         )
 
     async def _cmd_get_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
-        if self._vfo_registers_unlabeled():
+        if self._vfo_letter_unclaimed():
             self._radio_state()
             return RigctldResponse(values=["currVFO"])
         active_vfo = self._project_active_vfo_name()
         if active_vfo is None:
+            if _LINK_GAP_READ_AFTER.get() is not None:
+                return _err(HamlibError.ETIMEOUT)
             # The active-VFO projection is not fresh yet (or absent). On a CAT
             # client's FIRST connect this fires before the first state poll has
             # landed. Returning ``RPRT -6`` (EIO) here makes WSJT-X surface
@@ -2776,8 +3089,8 @@ class RigctldHandler:
             params,
             source="rigctld",
             command_id=f"rigctld-set-vfo-{time.monotonic_ns()}",
+            publish_vfo_slot=not self._vfo_letter_unclaimed(),
             session_id=self._session_id(),
-            publish_vfo_slot=not self._vfo_registers_unlabeled(),
         )
         if self._managed_tx_authority is None:
             dropped = self._defer_write_gate(intent)
@@ -2854,6 +3167,20 @@ class RigctldHandler:
         # via set_vfo_slot, not receiver= (issue #1354).
         receiver = self._receiver_index_for(target)
 
+        level_path = self._level_path(level, receiver=receiver)
+        if (
+            level == "RF"
+            and level_path is not None
+            and self._resolved_profile is not None
+        ):
+            acquisition = self._resolved_profile.state_acquisition
+            if acquisition is not None:
+                availability = resolve_available_when(
+                    acquisition, self._state_store.snapshot()
+                )
+                if availability.get(level_path) is False:
+                    return _err(HamlibError.ENAVAIL)
+
         if self._routing is not None:
             routed_projection = self._project_routed_level(level, receiver=receiver)
             if routed_projection is not None:
@@ -2882,7 +3209,10 @@ class RigctldHandler:
         )
         if level not in all_levels:
             return _err(HamlibError.EINVAL)
-        level_path = self._level_path(level, receiver=receiver)
+        if level == "RFPOWER":
+            refused = self._external_level_refused("get_rf_power")
+            if refused is not None:
+                return refused
         if level_path is not None:
             projection = self._project_with_freshness(
                 (level_path,),
@@ -2942,6 +3272,12 @@ class RigctldHandler:
                         return _err(HamlibError.ENAVAIL)
                     return RigctldResponse(values=[str(db)])
                 return RigctldResponse(values=[str(projected.value)])
+        if (
+            _LINK_GAP_READ_AFTER.get() is not None
+            and isinstance(self._radio, CivCommandCapable)
+            and level in {"RFPOWER", "PREAMP", "ATT"}
+        ):
+            return _err(HamlibError.ETIMEOUT)
         # STRENGTH — per-receiver on dual-RX. VFOB reads SUB s_meter
         # directly from RadioState until runtime observations own SUB meters.
         # Mirror answers go to this client only — an untimestamped mirror
@@ -3014,11 +3350,10 @@ class RigctldHandler:
             ):
                 raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
-            if _is_external_rigctld_radio(self._radio):
-                refused = self._external_level_refused("get_rf_power")
-                if refused is not None:
-                    return refused
-            elif CAP_METERS not in self._radio.capabilities:
+            if (
+                not _is_external_rigctld_radio(self._radio)
+                and CAP_METERS not in self._radio.capabilities
+            ):
                 return _err(HamlibError.ENIMPL)
             raw = await self._radio.get_rf_power()
             self._record_state_sample(
@@ -3117,7 +3452,10 @@ class RigctldHandler:
             return RigctldResponse(values=[str(db)])
 
         if level == "ATT":
-            db = await self._radio.get_attenuator_level()
+            if receiver == 1:
+                db = await self._radio.get_attenuator_level(receiver=receiver)
+            else:
+                db = await self._radio.get_attenuator_level()
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
                 db,
@@ -3281,7 +3619,10 @@ class RigctldHandler:
                     # Only "off" is named: snapping would answer success.
                     return HamlibError.EINVAL
                 db = min(steps, key=lambda step: (abs(step - db), -step))
-            await self._radio.set_attenuator_level(db)
+            if receiver == 1:
+                await self._radio.set_attenuator_level(db, receiver=receiver)
+            else:
+                await self._radio.set_attenuator_level(db)
             return HamlibError.OK
 
         return HamlibError.EINVAL
@@ -3330,9 +3671,7 @@ class RigctldHandler:
                 return _err(HamlibError.ENAVAIL)
             return RigctldResponse(values=[str(int(bool(projected.value)))])
         method = getattr(self._radio, _FUNC_GET[func])
-        # NB / NR are per-receiver on dual-RX Icoms.  Other funcs are
-        # radio-global — VFO arg is validated above but ignored.
-        if func in ("NB", "NR") and receiver == 1:
+        if func in _RECEIVER_FUNCS and receiver == 1:
             result = await method(receiver=receiver)
         else:
             result = await method()
@@ -3399,14 +3738,12 @@ class RigctldHandler:
 
         if func not in _FUNC_SET:
             return HamlibError.EINVAL
-        if func == "APF":
-            # APF takes an int mode: 0=off, 1=soft
-            await self._radio.set_audio_peak_filter(1 if on else 0)
-        elif func in ("NB", "NR") and receiver == 1:
-            # Per-receiver NB / NR on dual-RX.
-            await getattr(self._radio, _FUNC_SET[func])(on, receiver=receiver)
+        method = getattr(self._radio, _FUNC_SET[func])
+        value = int(on) if func == "APF" else on
+        if func in _RECEIVER_FUNCS and receiver == 1:
+            await method(value, receiver=receiver)
         else:
-            await getattr(self._radio, _FUNC_SET[func])(on)
+            await method(value)
         return HamlibError.OK
 
     # ------------------------------------------------------------------
@@ -3440,6 +3777,8 @@ class RigctldHandler:
         projected = projection.value(split_path)
         if projected is not None:
             split = bool(projected.value)
+        elif _LINK_GAP_READ_AFTER.get() is not None:
+            return _err(HamlibError.ETIMEOUT)
         else:
             # Mirror answers go to this client only — an untimestamped
             # mirror value is never written into the canonical store.
@@ -3703,20 +4042,20 @@ class RigctldHandler:
     # RIT
     # ------------------------------------------------------------------
 
-    async def _read_rit_frequency_into_store(self, path: FieldPath) -> bool:
+    async def _read_rit_frequency_into_store(self, path: FieldPath) -> int | None:
         read = getattr(self._radio, "get_rit_frequency", None)
         if not callable(read):
-            return False
+            return None
         value = await read()
         if not isinstance(value, int) or isinstance(value, bool):
-            return False
+            return None
         self._record_state_sample(
             path,
             value,
             source="hamlib_response",
             max_age=self._config.cache_ttl,
         )
-        return True
+        return value
 
     async def _project_rit_frequency_response(self, *, reason: str) -> RigctldResponse:
         path = self._rit_freq_path()
@@ -3727,11 +4066,17 @@ class RigctldHandler:
         projected = projection.value(path)
         if projected is None:
             if callable(getattr(self._radio, "get_rit_frequency", None)):
-                if not await self._read_rit_frequency_into_store(path):
+                value = await self._read_rit_frequency_into_store(path)
+                if value is None:
                     return _err(HamlibError.EIO)
+                if _LINK_GAP_READ_AFTER.get() is not None:
+                    return RigctldResponse(values=[str(value)])
                 projection = self._project_fields((path,))
                 projected = projection.value(path)
-            elif self._freshness_result_allows_compat_default(freshness_result):
+            elif (
+                _LINK_GAP_READ_AFTER.get() is None
+                and self._freshness_result_allows_compat_default(freshness_result)
+            ):
                 return RigctldResponse(values=["0"])
             else:
                 return _err(HamlibError.EIO)
@@ -3823,6 +4168,10 @@ class RigctldHandler:
                 ),
             )
         )
+        if self._routing is None:
+            for index, command in ((21, "get_rf_power"), (22, "set_rf_power")):
+                if self._external_level_refused(command) is not None:
+                    values[index] = f"0x{int(values[index], 16) & ~(1 << 12):08X}"
         if self._mode_profiled:
             mask = 0
             for mode in self._mode_table.values():

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
@@ -21,9 +22,12 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerTicket
+from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
     ActuationResult,
     ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
 )
 
 __all__ = [
@@ -175,12 +179,12 @@ class SetFreq:
 
 @dataclass(frozen=True, slots=True)
 class SetVfoFreq:
-    """Fixed slot write, guarded by the identity captured when editing began."""
+    """Write by role or by a fixed slot with an observed active letter."""
 
     freq: int
     receiver: int
-    slot: str
-    expected_active_slot: str
+    slot: Literal["A", "B", "selected", "unselected"]
+    expected_active_slot: Literal["A", "B", "selected"]
     provider_generation: int
 
     def __post_init__(self) -> None:
@@ -189,6 +193,10 @@ class SetVfoFreq:
                 raise ValueError(f"{name} must be an integer")
         if not 0 <= self.freq <= 9_999_999_999 or self.provider_generation < 0:
             raise ValueError("frequency or provider generation out of range")
+        if self.receiver == 0 and self.expected_active_slot == "selected":
+            if self.slot not in ("selected", "unselected"):
+                raise ValueError("direct frequency requires a selected/unselected role")
+            return
         if self.receiver != 0 or self.slot not in ("A", "B"):
             raise ValueError("direct frequency requires receiver 0 and slot A/B")
         if self.expected_active_slot not in ("A", "B"):
@@ -1134,6 +1142,11 @@ LEGACY_COMMAND_NAMES: dict[type, str] = {
 # CommandQueue
 # ------------------------------------------------------------------
 
+# Queue entries capture the issuing channel's lifetime alongside the session.
+_rigctl_channel_closed: ContextVar[asyncio.Event | None] = ContextVar(
+    "rigctl_channel_closed", default=None
+)
+
 
 @dataclass(frozen=True, slots=True)
 class CommandQueueEntry:
@@ -1149,6 +1162,8 @@ class CommandQueueEntry:
     positive_tx_ready: asyncio.Future[None] | None = None
     positive_tx_submission: asyncio.Task[Any] | None = None
     controller_ticket: ControllerTicket | None = None
+    _channel_closed: asyncio.Event | None = None
+    _work_is_current: Callable[[], bool] | None = None
 
 
 def validate_command_queue_entry_currency(
@@ -1165,6 +1180,10 @@ def validate_command_queue_entry_currency(
         raise CommandError("queued command expired before dispatch")
     if entry.session_id is not None and not session_is_live(entry.session_id):
         raise CommandError("queued command session is no longer active")
+    if entry._channel_closed is not None and entry._channel_closed.is_set():
+        raise CommandError("queued command rigctl channel is no longer active")
+    if entry._work_is_current is not None and not entry._work_is_current():
+        raise CommandError("queued command was cancelled by a forced release")
     if (
         entry.provider_generation is not None
         and entry.provider_generation != provider_generation
@@ -1205,8 +1224,20 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     if getattr(outcome, "value", outcome) != "accepted":
         raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     settlement = await receipt.wait_settlement()
+    if settlement is None and any(
+        effect.operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON)
+        for effect in receipt.transition.effects
+    ):
+        # A release displaced this key before its write: nothing was keyed.
+        raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
+    if (
+        settlement is not None
+        and settlement.result is ActuationResult.UNCERTAIN
+        and not settlement.superseded
+    ):
+        raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
 
 
 async def execute_command_queue_entry(
@@ -1231,6 +1262,7 @@ async def execute_command_queue_entry(
             else ModeWriteCorrelation(entry.command_id, entry.source, entry.session_id)
         )
         token = mode_write_correlation.set(correlation)
+        received_work_is_current.set(entry._work_is_current)
         try:
             return await execute(entry)
         finally:
@@ -1323,6 +1355,18 @@ class _CommandQueueSegment:
         return entries
 
 
+def is_tuner_stop(name: object, value: object) -> bool:
+    return name == "set_tuner_status" and type(value) is int and value == 0
+
+
+@dataclass(slots=True)
+class ControlReleases:
+    """Latest CW and tune stops, shared by one TX owner's live channels."""
+
+    owner: str
+    stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
+
+
 class CommandQueue:
     def __init__(self) -> None:
         self._segments: list[_CommandQueueSegment] = []
@@ -1335,7 +1379,7 @@ class CommandQueue:
         # registered on knows nothing and must not answer "gone" for ids it was
         # never told about. Once any session registers the set is authoritative
         # even when empty — that is the every-session-gone case, not ignorance.
-        self._live_sessions: set[str] | None = None
+        self._live_sessions: dict[str, ControlReleases | None] | None = None
         self._capture_connection_generation: Callable[[], object | None] | None = None
         self._controller: ControllerAuthority | None = None
 
@@ -1344,13 +1388,14 @@ class CommandQueue:
             raise RuntimeError("command queue controller is already bound")
         self._controller = controller
 
-    def _controller_ticket(self, cmd: Command | None) -> ControllerTicket | None:
+    def _controller_ticket(
+        self, cmd: Command | None, session_id: str | None = None
+    ) -> ControllerTicket | None:
         # Negative safety work never grants a controlling seat.  A raw
         # frame that ends a transmission over send_civ — PTT off
         # (``1C 00 00``) or the voice TX memory stop (``28 00 00``) —
         # is the same negative work as the typed PttOff (MOR-3384);
-        # the raw tuner off stays captured, like the typed
-        # set_tuner_status 0.  The import stays local: tx_interlock
+        # the raw tuner off stays captured. The import stays local: tx_interlock
         # imports this module's command dataclasses at load time.
         from rigplane.runtime.tx_interlock import (
             is_exact_raw_transmission_end_frame,
@@ -1359,6 +1404,20 @@ class CommandQueue:
 
         if self._controller is None or isinstance(cmd, PttOff):
             return None
+        # A control stream can finish an accepted typed stop after detach.
+        # Keep the session, provider, connection and deadline checks.
+        if (
+            session_id is not None
+            and self._live_sessions
+            and self._live_sessions.get(session_id) is not None
+        ):
+            if isinstance(cmd, CommandIntent) and cmd.source == "websocket":
+                if is_tuner_stop(cmd.name, cmd.params.get("value")):
+                    return None
+            if isinstance(cmd, SetTunerStatus) and is_tuner_stop(
+                "set_tuner_status", cmd.value
+            ):
+                return None
         if isinstance(cmd, SendCiv):
             frame = send_civ_frame(cmd.command, cmd.sub, cmd.data)
             if frame is not None and is_exact_raw_transmission_end_frame(frame):
@@ -1391,16 +1450,29 @@ class CommandQueue:
             raise RuntimeError("command queue connection generation is unavailable")
         return generation
 
-    def register_session(self, session_id: str) -> None:
+    def register_session(
+        self, session_id: str, *, tx_owner: str | None = None
+    ) -> ControlReleases | None:
         """Mark a control session live for as long as it stays connected."""
         if self._live_sessions is None:
-            self._live_sessions = set()
-        self._live_sessions.add(session_id)
+            self._live_sessions = {}
+        releases = None
+        if tx_owner is not None:
+            releases = next(
+                (
+                    live
+                    for live in self._live_sessions.values()
+                    if live is not None and live.owner == tx_owner
+                ),
+                ControlReleases(tx_owner),
+            )
+        self._live_sessions[session_id] = releases
+        return releases
 
     def unregister_session(self, session_id: str) -> None:
         """Mark a control session gone; must run on every teardown path."""
         if self._live_sessions is not None:
-            self._live_sessions.discard(session_id)
+            self._live_sessions.pop(session_id, None)
 
     def session_is_live(self, session_id: str) -> bool:
         """Whether ``session_id`` still has a connected control session."""
@@ -1436,6 +1508,8 @@ class CommandQueue:
             provider_generation=provider_generation,
             connection_generation=connection_generation,
             controller_ticket=controller_ticket,
+            _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=self._received_work(cmd),
         )
         if isinstance(cmd, SetFreq):
             # A tuning segment ends at a command that can change the target.
@@ -1494,7 +1568,7 @@ class CommandQueue:
         positive_tx_ready: asyncio.Future[None] | None = None,
         positive_tx_submission: asyncio.Task[Any] | None = None,
     ) -> CommandQueueEntry:
-        controller_ticket = self._controller_ticket(cmd)
+        controller_ticket = self._controller_ticket(cmd, session_id)
         entry = CommandQueueEntry(
             cmd,
             future=future,
@@ -1508,11 +1582,22 @@ class CommandQueue:
             positive_tx_ready=positive_tx_ready,
             positive_tx_submission=positive_tx_submission,
             controller_ticket=controller_ticket,
+            _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=self._received_work(cmd),
         )
         self._segments.append(_CommandQueueSegment.ordered_entry(entry))
         self._notify.set()
         self._watch_pending_reply(entry)
         return entry
+
+    @staticmethod
+    def _received_work(cmd: Command | None) -> Callable[[], bool] | None:
+        """A forced release cancels a waiting tune, never an ordinary command."""
+        if isinstance(cmd, CommandIntent):  # the form a managed radio gets
+            tunes = cmd.name == "set_tuner_status" and cmd.params.get("value") == 2
+        else:
+            tunes = isinstance(cmd, SetTunerStatus) and cmd.value == 2
+        return received_work_is_current.get() if tunes else None
 
     def _watch_pending_reply(self, entry: CommandQueueEntry) -> None:
         future = entry.future
@@ -1593,6 +1678,7 @@ class CommandQueue:
 
     async def wait(self, timeout: float | None = None) -> None:
         try:
-            await asyncio.wait_for(self._notify.wait(), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self._notify.wait()
         except (TimeoutError, asyncio.TimeoutError):
             pass

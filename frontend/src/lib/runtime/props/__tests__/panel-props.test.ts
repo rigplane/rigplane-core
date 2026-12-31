@@ -1339,6 +1339,34 @@ describe('A12 — batch-B projections do not fabricate defaults (MOR-1409)', () 
       );
       expect(props.afLevel).toBe(0.3);
     });
+
+    it('keeps the stored panel value for an unobserved radio zero but marks it unobserved (MOR-6872)', () => {
+      const props = toRxAudioProps(
+        makeState({
+          main: { ...makeState().main, afLevel: 0 },
+          fieldStatus: { 'main.afLevel': fieldStatus('missing', false) },
+        }),
+        { capabilities: ['audio'] } as any,
+        { muted: false, rxEnabled: false, volume: 50 },
+        true,
+      );
+      expect(props.afLevel).toBe(0);
+      expect(props.afLevelObserved).toBe(false);
+    });
+
+    it('marks an observed radio zero observed (MOR-6872)', () => {
+      const props = toRxAudioProps(
+        makeState({
+          main: { ...makeState().main, afLevel: 0 },
+          fieldStatus: { 'main.afLevel': fieldStatus('available') },
+        }),
+        { capabilities: ['audio'] } as any,
+        { muted: false, rxEnabled: false, volume: 50 },
+        true,
+      );
+      expect(props.afLevel).toBe(0);
+      expect(props.afLevelObserved).toBe(true);
+    });
   });
 
   describe('toScanProps', () => {
@@ -1401,18 +1429,12 @@ describe('A12 — batch-B projections do not fabricate defaults (MOR-1409)', () 
       expect(props.activeMode).toBe('USB');
     });
 
-    it('MOR-2425/R40: a stale (not just fresh) observed activeSlot still resolves relative VFO identity', () => {
-      // Single-RX A/B radio declaring the provider readback contract
-      // explicitly (`vfoReadback: 'selected_unselected'`) — `activeSlot`
-      // being OBSERVED at all is what settles literal A/B identity, per
-      // `relativeVfoIdentityUnknown`'s own doc comment; `fieldObserved`
-      // (`panel-props.ts`) now admits a held-stale reading the same as a
-      // fresh one (R40), so a stale `activeSlot` must resolve identity too.
+    it('keeps relative readback anonymous even with a legacy stale activeSlot', () => {
       const state = makeState({
         fieldStatus: { 'main.activeSlot': fieldStatus('stale', true) },
       });
       const caps = { capabilities: [], receivers: 1, vfoScheme: 'ab', vfoReadback: 'selected_unselected' } as any;
-      expect(toMemoryPanelProps(state, caps).vfoIdentityKnown).toBe(true);
+      expect(toMemoryPanelProps(state, caps).vfoIdentityKnown).toBe(false);
     });
   });
 

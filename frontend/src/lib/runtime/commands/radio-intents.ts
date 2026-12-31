@@ -1,4 +1,4 @@
-import { acknowledgeCommand, applyCommandLifecycleProjection, beginCommand, cancelPendingCommands, failCommand, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
+import { acknowledgeCommand, applyCommandLifecycleProjection, beginCommand, cancelPendingCommands, failCommand, isDirectVfoSlot, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
@@ -79,7 +79,7 @@ const intentSpecs = [
 
 type Spec = (typeof intentSpecs)[number];
 type KindValue<K extends FieldKind> = K extends 'boolean' ? boolean : K extends 'normalized-unit' ? 'normalized' : K extends 'receiver' ? 0 | 1
-  : K extends 'string' ? string : K extends 'tuning-source' ? 'vfo' | 'memory' : K extends 'vfo-slot' ? 'A' | 'B'
+  : K extends 'string' ? string : K extends 'tuning-source' ? 'vfo' | 'memory' : K extends 'vfo-slot' ? 'A' | 'B' | 'selected' | 'unselected'
     : K extends 'vfo' ? 'A' | 'B' | 'MAIN' | 'SUB' : number;
 type RequiredKeys<S extends Readonly<Record<string, FieldSpec>>> = {
   [K in keyof S]-?: S[K] extends `${FieldKind}?` ? never : K
@@ -116,7 +116,7 @@ function matchesValue(kind: FieldKind, value: unknown): boolean {
   if (kind === 'number') return typeof value === 'number' && Number.isFinite(value);
   if (kind === 'boolean') return typeof value === 'boolean';
   if (kind === 'receiver') return value === 0 || value === 1;
-  if (kind === 'vfo-slot') return value === 'A' || value === 'B';
+  if (kind === 'vfo-slot') return value === 'A' || value === 'B' || value === 'selected' || value === 'unselected';
   if (kind === 'vfo') return value === 'A' || value === 'B' || value === 'MAIN' || value === 'SUB';
   if (kind === 'tuning-source') return value === 'vfo' || value === 'memory';
   return typeof value === 'string' && value.length > 0;
@@ -191,6 +191,8 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   const paramsRecord = params as Record<PropertyKey, unknown>;
   if (typeof params !== 'object' || params === null || Array.isArray(params)
     || !matchesParams(specsByName.get(name)!, paramsRecord)
+    || (name === 'set_vfo_freq'
+      && !isDirectVfoSlot(paramsRecord.slot, paramsRecord.expected_active_slot, paramsRecord.receiver))
     || (name === 'set_memory_mode' && (Object.hasOwn(paramsRecord, 'source')
       ? Reflect.ownKeys(paramsRecord).length !== 1
       : !Object.hasOwn(paramsRecord, 'channel')))

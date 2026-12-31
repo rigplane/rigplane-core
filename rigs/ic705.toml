@@ -711,7 +711,7 @@ inputs = [
     { value = 0, name = "MIC" },
     { value = 1, name = "USB" },
     { value = 2, name = "M/U" },
-    { value = 3, name = "WLAN" },
+    { value = 3, name = "WLAN", role = "network" },
 ]
 
 [filters]
@@ -827,8 +827,6 @@ defaults = [7000, 7000, 7000]
 [vfo]
 scheme = "ab"
 readback = "selected_unselected"
-# IC-705 Basic Manual 9, section 3 "Using the VFO mode": A/B selects or copies.
-front_panel_exchange = false
 main_select = [0x00]
 sub_select = [0x01]
 swap_ab = [0xB0]

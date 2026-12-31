@@ -114,7 +114,6 @@ from ..core.state_store import FreshnessState, StateSnapshot, StateStore
 from ..core.tx_target import (
     KnownTxTarget,
     TxReceiver,
-    TxSlot,
     TxTarget,
     UnknownTxTarget,
 )
@@ -592,12 +591,14 @@ class RadioPoller:
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
         if self._vfo_readback() == "selected_unselected":
+            if self._radio_state is not None:
+                self._radio_state.main.active_slot = None
+            self._state_store.discard(self._vfo_identity_paths(0))
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
                 max_age=retention_age,
                 coherence_window=coherence_window,
-                front_panel_exchange=self._profile.vfo_front_panel_exchange,
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -643,7 +644,7 @@ class RadioPoller:
         self._initial_fetch_done = asyncio.Event()
         self._initial_fetch_done.set()
         self._vfo_command_lock = asyncio.Lock()
-        self._vfo_binding_generation = 0
+        self._vfo_command_generation = 0
         self._vfo_connect_attempt: tuple[int, object] | None = None
         self._vfo_connect_unanswered = False
         self._vfo_recovery_generation: tuple[int, object] | None = None
@@ -1326,7 +1327,8 @@ class RadioPoller:
         caller decides whether to retry or move on.
         """
         try:
-            await asyncio.wait_for(getter(), timeout=self._SCOPE_GETTER_TIMEOUT)
+            async with asyncio.timeout(self._SCOPE_GETTER_TIMEOUT):
+                await getter()
             return True
         except asyncio.TimeoutError:
             logger.debug(
@@ -1357,7 +1359,8 @@ class RadioPoller:
         own call site.
         """
         try:
-            await asyncio.wait_for(getter(), timeout=self._SCOPE_GETTER_TIMEOUT)
+            async with asyncio.timeout(self._SCOPE_GETTER_TIMEOUT):
+                await getter()
         except asyncio.TimeoutError:
             logger.debug(
                 "radio-poller: %s reconfirm timed out after %.0f ms (response dropped)",
@@ -2191,34 +2194,35 @@ class RadioPoller:
                     r.start <= cmd.freq <= r.end for r in self._profile.freq_ranges
                 ):
                     raise CommandError("VFO frequency outside profile receive ranges")
-                try:
-                    field = self._state_store.snapshot().field(
-                        FieldPath.active_slot("0")
-                    )
-                except KeyError as exc:
-                    raise CommandError("VFO target identity is unknown") from exc
-                if (
-                    field.freshness is not FreshnessState.FRESH
-                    or (
-                        field.max_age is not None
-                        and self._clock() - field.last_observed_monotonic
-                        > field.max_age
-                    )
-                    or field.provider_generation != provider_generation
-                    or field.value != cmd.expected_active_slot
-                ):
-                    raise CommandError(
-                        "VFO target identity is unknown, stale, or changed"
-                    )
+                if cmd.expected_active_slot != "selected":
+                    try:
+                        field = self._state_store.snapshot().field(
+                            FieldPath.active_slot("0")
+                        )
+                    except KeyError as exc:
+                        raise CommandError("VFO target identity is unknown") from exc
+                    if (
+                        field.freshness is not FreshnessState.FRESH
+                        or (
+                            field.max_age is not None
+                            and self._clock() - field.last_observed_monotonic
+                            > field.max_age
+                        )
+                        or field.provider_generation != provider_generation
+                        or field.value != cmd.expected_active_slot
+                    ):
+                        raise CommandError(
+                            "VFO target identity is unknown, stale, or changed"
+                        )
                 assert isinstance(radio, RelativeVfoFrequencyWritable)
-                selected = cmd.slot == field.value
-                generation = self._vfo_binding_generation
+                selected = cmd.slot == cmd.expected_active_slot
+                generation = self._vfo_command_generation
 
                 def after_ack() -> None:
                     if validate_currency is not None:
                         validate_currency()
                     if (
-                        generation != self._vfo_binding_generation
+                        generation != self._vfo_command_generation
                         or provider_generation != self._provider_generation()
                     ):
                         raise CommandError("VFO target changed during write")
@@ -2227,7 +2231,7 @@ class RadioPoller:
                     if validate_currency is not None:
                         validate_currency()
                     if (
-                        generation != self._vfo_binding_generation
+                        generation != self._vfo_command_generation
                         or provider_generation != self._provider_generation()
                     ):
                         raise CommandError("VFO target changed during readback")
@@ -2635,6 +2639,9 @@ class RadioPoller:
                     self._on_state_event("rit_freq_changed", {"hz": freq})
             case SetSplit(on=on):
                 await _r.set_split(on)
+                # MOR-7029: the write drops the old reading, so queue its
+                # fresh 0F read at once (USER lane, below PTT priority).
+                self._request_post_write_readback(cmd)
                 if self._on_state_event:
                     self._on_state_event("split_changed", {"on": on})
             case SetBand(band=band, receiver=rx):
@@ -2756,10 +2763,9 @@ class RadioPoller:
                         receiver, operation="select_vfo_slot"
                     )
                     if self._vfo_readback() == "selected_unselected":
-                        await self._select_and_bind_vfo_slot(
+                        await self._select_and_read_vfos(
                             slot,
                             receiver=receiver,
-                            active_name=active_name,
                             command_id=command_id,
                             source=source,
                             session_id=session_id,
@@ -3860,7 +3866,7 @@ class RadioPoller:
             self._vfo_connect_attempt = None
 
     def reset_vfo_session(self, *, connection_recovery: bool = False) -> None:
-        """Invalidate connection-epoch A/B proof without touching TX facts."""
+        """Drop session readings and derived targeting, preserving native TX facts."""
 
         if connection_recovery:
             generation = self._vfo_connection_generation()
@@ -3870,10 +3876,14 @@ class RadioPoller:
             self._vfo_connection_started_at = (
                 self._state_store.snapshot().generated_at_monotonic
             )
-        self._vfo_binding_generation += 1
-        relative_reset = self._state_store.reset_relative_vfo_retention(
-            generation=self._provider_generation()
-        )
+        self._vfo_command_generation += 1
+        relative_changed = False
+        if self._vfo_readback() == "selected_unselected":
+            relative_changed = bool(
+                self._state_store.reset_relative_vfo_retention(
+                    generation=self._provider_generation()
+                ).changes
+            )
         try:
             setattr(self._radio, "_relative_vfo_observations_suspended", False)
         except Exception:
@@ -3886,17 +3896,9 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._vfo_readback() == "selected_unselected":
-                paths.extend(
-                    FieldPath.active(receiver_id, "freq_mode", name)
-                    for name in self._relative_vfo_fields()
-                )
         changeset = self._state_store.discard(paths)
-        if (relative_reset.changes or changeset.changes) and self._on_state_event:
+        if (relative_changed or changeset.changes) and self._on_state_event:
             self._on_state_event("vfo_identity_reset", {})
-
-    def _discard_vfo_identity(self, receiver: int) -> None:
-        self._state_store.discard(self._vfo_identity_paths(receiver))
 
     def _tx_target_receiver(self) -> tuple[int, TxReceiver]:
         """Resolve the receiver index + MAIN/SUB label carrying TX."""
@@ -3926,8 +3928,7 @@ class RadioPoller:
         Unlike Yaesu CAT's native ``get_tx_func`` (see
         ``backends/yaesu_cat/observations.py``), Icom CI-V never reports a TX
         target directly. The facts that determine it are already tracked
-        independently in the state store: active-VFO identity
-        (``receiver.<rx>.vfo.active_slot``), split
+        independently in the state store: split
         (``global.tx_state.split``, cmd 0x0F), and the selected/unselected
         frequencies (``receiver.<rx>.[active|unselected].freq_mode.freq_hz``,
         cmd 0x25).
@@ -3966,27 +3967,47 @@ class RadioPoller:
         receiver_id = str(receiver)
         snapshot = self._state_store.snapshot()
 
-        slot, unknown = self._tx_target_input(
-            snapshot, FieldPath.active_slot(receiver_id)
-        )
-        if unknown is not None:
-            return unknown
-        if slot not in ("A", "B"):
-            return UnknownTxTarget(reason="contradiction")
-
         split_value, unknown = self._tx_target_input(
             snapshot, FieldPath.global_("tx_state", "split")
         )
         if unknown is not None:
             return unknown
-        split_on = bool(split_value)
-
-        if split_on:
-            freq_path = FieldPath.unselected(receiver_id, "freq_mode", "freq_hz")
-            target_slot: TxSlot = "B" if slot == "A" else "A"
-        else:
-            freq_path = FieldPath.active(receiver_id, "freq_mode", "freq_hz")
-            target_slot = cast(TxSlot, slot)
+        if type(split_value) is not bool:
+            return UnknownTxTarget(reason="contradiction")
+        # MOR-7029: DUP- / DUP+ share the 0F reply with split. A profile
+        # with the shift read publishes RX as TX only under a fresh simplex
+        # reading; a missing or stale shift fails closed, duplex contradicts.
+        command_map = self._profile.command_map
+        if command_map is not None and command_map.has("get_repeater_shift"):
+            shift_path = FieldPath.receiver(
+                receiver_id, "operator_controls", "repeater_shift"
+            )
+            shift_value, shift_unknown = self._tx_target_input(snapshot, shift_path)
+            shift_alias = shift_path.receiver_alias
+            if shift_alias is not None:
+                alias_value, alias_unknown = self._tx_target_input(
+                    snapshot, shift_alias
+                )
+                if shift_unknown is not None and alias_unknown is None:
+                    shift_value, shift_unknown = alias_value, None
+                elif (
+                    shift_unknown is not None
+                    and shift_unknown.reason == "not-observed"
+                    and alias_unknown is not None
+                ):
+                    shift_unknown = alias_unknown
+            if shift_unknown is not None:
+                return shift_unknown
+            if isinstance(shift_value, bool):
+                duplex = shift_value
+            elif isinstance(shift_value, int):
+                duplex = shift_value != 0
+            else:
+                return UnknownTxTarget(reason="contradiction")
+            if duplex:
+                return UnknownTxTarget(reason="contradiction")
+        role = FieldPath.unselected if split_value else FieldPath.active
+        freq_path = role(receiver_id, "freq_mode", "freq_hz")
 
         frequency, unknown = self._tx_target_input(snapshot, freq_path)
         if unknown is not None:
@@ -3996,7 +4017,7 @@ class RadioPoller:
 
         return KnownTxTarget(
             receiver=receiver_label,
-            slot=target_slot,
+            slot=None,
             frequency_hz=frequency,
         )
 
@@ -4017,15 +4038,31 @@ class RadioPoller:
         # return-type explicit rather than suppressing the check.
         return float(tx_target_max_age(self._profile))
 
+    _RELATIVE_TX_INPUTS = frozenset(
+        {
+            str(FieldPath.global_("tx_state", "split")),
+            str(FieldPath.active("0", "freq_mode", "freq_hz")),
+            str(FieldPath.unselected("0", "freq_mode", "freq_hz")),
+            # MOR-7029: a shift change re-derives the target at once.
+            str(FieldPath.receiver("0", "operator_controls", "repeater_shift")),
+            str(FieldPath.receiver("main", "operator_controls", "repeater_shift")),
+        }
+    )
+
+    def refresh_relative_tx_target(self, paths: list[str]) -> None:
+        """Publish the matching frequency before a changed dial or split is served."""
+        if (
+            not self._RELATIVE_TX_INPUTS.isdisjoint(paths)
+            and self._vfo_readback() == "selected_unselected"
+        ):
+            self._publish_tx_target()
+
     def _publish_tx_target(self) -> None:
         """Recompute and, if changed or stale, republish tx_target (MOR-1496).
 
-        Reached only on poll-loop iterations that fall through to step 4 —
-        NOT "every tick": the external-CAT pause and the connection-backoff/
-        dead-link branches above all ``continue`` past this point, so the
-        weakest-input-tracking claim below depends on :meth:`_tx_target_max_age`
-        giving the field its own TTL (F1), not on this being called on a fixed
-        cadence.
+        The poll loop renews the target and the web event path refreshes it
+        when an input changes. During a link gap neither need run, so the
+        derived field still needs its own TTL.
 
         Skips the store write when the recomputed value is unchanged AND the
         currently stored entry is still comfortably FRESH — under HALF its
@@ -4094,23 +4131,21 @@ class RadioPoller:
         )
         self._state_store.apply_current(observation)
 
-    async def _select_and_bind_vfo_slot(
+    async def _select_and_read_vfos(
         self,
         slot: str,
         *,
         receiver: int,
-        active_name: str,
         command_id: str | None,
         source: CommandSource,
         session_id: str | None,
         command_service: CommandService | None,
         provider_generation: int,
     ) -> None:
-        """Select once, then bind only transaction-scoped passive readback."""
+        """An ACK confirms the command. Publish only the two relative readings."""
 
-        self._vfo_binding_generation += 1
-        generation = self._vfo_binding_generation
-        selection_confirmed = False
+        self._vfo_command_generation += 1
+        generation = self._vfo_command_generation
         setattr(self._radio, "_relative_vfo_observations_suspended", True)
 
         def apply(path: FieldPath, value: Any) -> None:
@@ -4119,7 +4154,7 @@ class RadioPoller:
                 value=value,
                 source=SourceMetadata(
                     source="command_response",
-                    provider="vfo_binding",
+                    provider="icom_civ",
                     command_source=source,
                     session_id=session_id,
                     native_id="explicit_slot_ack_readback",
@@ -4143,24 +4178,15 @@ class RadioPoller:
                 )
             await confirmed_select(slot, receiver=receiver)
             if (
-                generation != self._vfo_binding_generation
+                generation != self._vfo_command_generation
                 or provider_generation != self._provider_generation()
             ):
                 return
 
-            # MOR-5463: the ACK makes every pre-selection tuning reading
-            # describe the other VFO; drop them so a lost readback leaves
-            # them unread (and re-polled), never served as the new VFO's.
+            # A pre-selection reading may now refer to the other register.
             self._state_store.reset_relative_vfo_retention(
                 generation=provider_generation
             )
-            self._state_store.reset_relative_vfo_poll(identity_stale=False)
-            self._discard_vfo_identity(receiver)
-            selection_confirmed = True
-            apply(FieldPath.active_slot(str(receiver)), slot)
-            if self._radio_state is not None:
-                self._radio_state.receiver(active_name).active_slot = slot
-
             if not isinstance(self._radio, RelativeVfoReadbackCapable):
                 raise CommandError("provider lacks relative VFO readback")
             receiver_id = str(receiver)
@@ -4169,7 +4195,7 @@ class RadioPoller:
             for selected in (True, False):
                 state = await self._radio.read_relative_vfo(selected=selected)
                 if (
-                    generation != self._vfo_binding_generation
+                    generation != self._vfo_command_generation
                     or provider_generation != self._provider_generation()
                 ):
                     return
@@ -4180,29 +4206,20 @@ class RadioPoller:
                         else FieldPath.unselected(receiver_id, "freq_mode", name),
                         getattr(state, name),
                     )
-            self._state_store.seed_relative_vfo_poll()
+            self._publish_tx_target()
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )
             logger.info(
-                "radio-poller: confirmed VFO slot=%s receiver=%d generation=%d",
+                "radio-poller: sent VFO selection=%s receiver=%d generation=%d",
                 slot,
                 receiver,
                 generation,
             )
             if self._on_state_event:
-                self._on_state_event("vfo_changed", {"vfo": slot, "receiver": receiver})
-        except BaseException:
-            # After ACK the target remains known even if passive readback fails.
-            if (
-                generation == self._vfo_binding_generation
-                and provider_generation == self._provider_generation()
-                and not selection_confirmed
-            ):
-                self._discard_vfo_identity(receiver)
-            raise
+                self._on_state_event("vfo_changed", {"receiver": receiver})
         finally:
-            if generation == self._vfo_binding_generation:
+            if generation == self._vfo_command_generation:
                 setattr(self._radio, "_relative_vfo_observations_suspended", False)
 
     def _emit(self, name: str, data: dict[str, Any]) -> None:

@@ -350,7 +350,7 @@
     max-width: calc(100% - 24px);
     padding: 8px 12px;
     border-radius: 0 0 6px 6px;
-    background: var(--v2-bg, #171717);
+    background: #171717;
     color: var(--warning, #f59e0b);
     font-size: 14px;
     text-align: center;
@@ -483,7 +483,9 @@
        touches the screen edge. The desktop single line is unaffected. */
     padding-left: max(12px, env(safe-area-inset-left, 0px));
     padding-right: max(12px, env(safe-area-inset-right, 0px));
-    color: var(--v2-text-dim, #888);
+    /* MOR-6393: the backdrop below is always dark, so words and the icon
+       stay light in every theme (unchanged in dark themes). */
+    color: light-dark(#fff, var(--v2-text-dim, #888));
   }
 
   .power-off-label {
@@ -492,7 +494,8 @@
     font-weight: 700;
     letter-spacing: 0.1em;
     text-align: center;
-    color: var(--v2-text-primary, #fff);
+    /* MOR-6393: the backdrop below is always dark (unchanged in dark themes). */
+    color: light-dark(#fff, var(--v2-text-primary, #fff));
   }
 
   .power-on-btn,
@@ -526,6 +529,7 @@
     max-width: 32ch;
     font-size: 13px;
     text-align: center;
-    color: var(--v2-text-dim, #888);
+    /* MOR-6393: the backdrop is always dark (unchanged in dark themes). */
+    color: light-dark(#ccc, var(--v2-text-dim, #888));
   }
 </style>

@@ -70,6 +70,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, cast
 from rigplane.audio.bus import AudioBus, AudioSubscription, DeadAudioCaptureClosable
 from rigplane.audio.rx_repair import RxRepairRadio, RxSilenceRepair
 from rigplane.audio.usb_driver import AudioAlreadyStartedError
+from rigplane.core.radio_protocol import ReceiveOnlyCapable
 
 if TYPE_CHECKING:
     from rigplane.audio import AudioPacket
@@ -559,6 +560,12 @@ class AudioSession:
         A TX start failure unwinds the lease and re-raises. A press beside
         a repair round never waits for it: it registers and returns.
         """
+        radio = self._radio
+        if isinstance(radio, ReceiveOnlyCapable):
+            # A receive-only radio refuses transmit audio at once and holds
+            # no lease; receive audio is unaffected. A radio without the
+            # protocol behaves as today.
+            radio.refuse_tx_if_receive_only("acquire_tx")
         lease = TxLease(self, owner)
         if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)
@@ -1136,7 +1143,9 @@ class AudioSession:
 
     # ── Reconnect re-establishment (MOR-586, ADR §3.4 rule 4) ────────────
 
-    async def reestablish(self) -> None:
+    async def reestablish(
+        self, *, is_current: Callable[[], bool] | None = None
+    ) -> None:
         """Re-arm the radio RX/TX legs from LIVE demand after a reconnect.
 
         The radio-side reconnect (``runtime/_audio_recovery.py``) rebuilds
@@ -1146,7 +1155,8 @@ class AudioSession:
         CURRENT demand counters — never from a pre-disconnect snapshot —
         so demand dropped during the outage stays dropped, and the re-arm
         runs in the transport-declared order under the session lock.
-        Idempotent: already-live legs are benign typed no-ops.
+        Idempotent: already-live legs are benign typed no-ops. A reconnect
+        can supply an ownership check to skip work queued on a retired link.
 
         Raises:
             RuntimeError: when demanded RX fails to come back live, so the
@@ -1154,7 +1164,8 @@ class AudioSession:
                 the next reconnect or demand edge retries.
         """
         async with self._exclusive():
-            await self._reestablish_locked()
+            if is_current is None or is_current():
+                await self._reestablish_locked()
 
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None

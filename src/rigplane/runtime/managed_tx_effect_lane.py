@@ -8,8 +8,10 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
     AbortOperation,
@@ -50,6 +52,50 @@ attempt_cancellation: contextvars.ContextVar[AttemptCancellation | None] = (
 )
 
 
+@dataclass(slots=True)
+class WriteCheck:
+    """The ``is_current`` of one attempt, told when its command was written.
+
+    ``ready`` answers before the write and before each re-send. ``holds``
+    answers afterwards: a key's own limit bounds its write, not the answer.
+    """
+
+    ready: Callable[[], bool]
+    holds: Callable[[], bool]
+    #: The check this one was built on, told of the write as well.
+    origin: Callable[[], bool] | None = None
+    written: bool = False
+
+    def __call__(self) -> bool:
+        return self.ready()
+
+
+def note_written(is_current: Callable[[], bool] | None, written: bool = True) -> None:
+    """A backend's report that the attempt's command left for the radio.
+
+    ``written=False`` takes it back: a daemon in between said that the radio
+    may never have got the command.
+    """
+    while isinstance(is_current, WriteCheck):
+        is_current.written = written
+        is_current = is_current.origin
+
+
+def written_notice(
+    is_current: Callable[[], bool] | None,
+) -> Callable[[], None] | None:
+    """:func:`note_written` as a hook for the moment of the write, if wanted."""
+    if not isinstance(is_current, WriteCheck):
+        return None
+    return partial(note_written, is_current)
+
+
+def holds_after_write(
+    is_current: Callable[[], bool] | None,
+) -> Callable[[], bool] | None:
+    return is_current.holds if isinstance(is_current, WriteCheck) else is_current
+
+
 @runtime_checkable
 class ManagedTxActuator(Protocol):
     """Execute one runtime-tokened semantic operation."""
@@ -78,6 +124,10 @@ class ReleaseLinkReopenable(Protocol):
     MOR-6465: only the managed-TX shutdown calls it, never the backend. A try
     joins the backend's own reconnect, leaves an operator's disconnect alone,
     may be cancelled, and hands a returned link to ``transport_ready``.
+
+    The backend itself hands an opened command path to the composition's
+    ``command_path_open`` before any read on it, so a release the drain owes
+    is written at once and no identity answer or poll pass stands first.
     """
 
     @property
@@ -113,6 +163,10 @@ class _Outcome:
     error: str | None
     timed_out: bool = False
     refusal_reason: ManagedTxRefusalReason | None = None
+    superseded: bool = False
+    #: The backend sent it: it came back with a result, or reported the write.
+    #: ``False`` when it was never sent, or nobody can say that it was.
+    delivered: bool = False
 
 
 @dataclass(slots=True)
@@ -156,6 +210,11 @@ class ManagedTxEffectLane:
         self._release_token: EffectToken | None = None
         self._isolation: tuple[int, asyncio.Task[None], bool] | None = None
         self._displaced: dict[asyncio.Task[None], _Claim] = {}
+        # Keys of this provider generation and older lost their link.
+        self._link_gone_up_to = -1
+
+    def note_link_gone(self, provider_generation: int) -> None:
+        self._link_gone_up_to = max(self._link_gone_up_to, provider_generation)
 
     async def settle(
         self,
@@ -175,6 +234,8 @@ class ManagedTxEffectLane:
             outcome.result,
             outcome.error,
             outcome.refusal_reason,
+            superseded=outcome.superseded,
+            delivered=outcome.delivered,
         )
 
     async def settle_abort(
@@ -257,7 +318,7 @@ class ManagedTxEffectLane:
                         active_scope < scope
                         and active.operation is not ActuationOperation.FORCE_RECEIVE
                     ):
-                        self._displace_locked(active)
+                        self._displace_locked(active, by=token)
             slot = _slot(operation)
             if not stale_release:
                 if slot in self._slots or not self._bind_family_locked(
@@ -276,7 +337,7 @@ class ManagedTxEffectLane:
                 )
                 claim.isolation = tuple(self._displaced)
                 for active in active_ons:
-                    if barrier := self._displace_locked(active):
+                    if barrier := self._displace_locked(active, by=token):
                         claim.isolation += (barrier,)
                 if self._isolation is not None:
                     _, task, _ = self._isolation
@@ -317,7 +378,7 @@ class ManagedTxEffectLane:
         if claim.deadline <= self._clock():
             await self._finish(
                 claim,
-                _Outcome(ActuationResult.REJECTED, "deadline expired before dispatch"),
+                _Outcome(ActuationResult.REJECTED, ATTEMPT_EXPIRED_ERROR),
             )
             return
         repeat = any(not task.done() for task in claim.isolation)
@@ -338,7 +399,9 @@ class ManagedTxEffectLane:
             if repeat:
                 outcome = await self._actuate(claim)
             if error is not None:
-                outcome = _Outcome(ActuationResult.UNCERTAIN, error)
+                outcome = _Outcome(
+                    ActuationResult.UNCERTAIN, error, delivered=outcome.delivered
+                )
         await self._finish(
             claim,
             outcome,
@@ -351,13 +414,18 @@ class ManagedTxEffectLane:
                 return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
             cancellation = AttemptCancellation()
+            check = WriteCheck(
+                ready=lambda: self._is_current(claim),
+                holds=lambda: self._is_current(claim, written=True),
+                origin=claim.is_current,
+            )
             context_token = attempt_cancellation.set(cancellation)
             try:
                 claim.provider = asyncio.create_task(
                     self._actuator.actuate(
                         claim.token,
                         claim.operation,
-                        is_current=lambda: self._is_current(claim),
+                        is_current=check,
                     )
                 )
             finally:
@@ -382,7 +450,12 @@ class ManagedTxEffectLane:
                     type(self._actuator).__name__,
                     self._clock() - dispatched_at,
                 )
-            return _Outcome(ActuationResult.UNCERTAIN, ATTEMPT_EXPIRED_ERROR, True)
+            return _Outcome(
+                ActuationResult.UNCERTAIN,
+                ATTEMPT_EXPIRED_ERROR,
+                True,
+                delivered=check.written,
+            )
         try:
             result = provider.result()
             if not isinstance(result, ActuationResult):
@@ -392,15 +465,24 @@ class ManagedTxEffectLane:
                 ActuationResult.REJECTED,
                 _error_text(error),
                 refusal_reason=error.reason,
+                delivered=True,
             )
         except BaseException as error:
-            return _Outcome(ActuationResult.UNCERTAIN, _error_text(error))
+            return _Outcome(
+                ActuationResult.UNCERTAIN,
+                _error_text(error),
+                delivered=check.written or isinstance(error, CommandRejectedError),
+            )
         return _Outcome(
             result,
             None if result is ActuationResult.ACCEPTED else result.value,
+            delivered=True,
         )
 
-    def _is_current(self, claim: _Claim) -> bool:
+    def _is_current(self, claim: _Claim, *, written: bool = False) -> bool:
+        is_current = claim.is_current
+        if written:
+            is_current = holds_after_write(is_current)
         # MOR-5576: a newer key being claimed never makes an older
         # release stale — the release keeps its wire turn (the transport
         # queue orders FORCE_RECEIVE before the key), and its late
@@ -411,12 +493,12 @@ class ManagedTxEffectLane:
         if claim.operation is ActuationOperation.FORCE_RECEIVE:
             if claim.token.effect_epoch < self._settled_on_epoch:
                 return False
-            return claim.is_current is None or claim.is_current()
+            return is_current is None or is_current()
         return (
             self._claims.get((claim.token, claim.operation)) is claim
             and not claim.result.done()
             and self._clock() < claim.deadline
-            and (claim.is_current is None or claim.is_current())
+            and (is_current is None or is_current())
         )
 
     async def _finish(
@@ -443,20 +525,13 @@ class ManagedTxEffectLane:
     async def _cancel_waiter(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not claim.result.done():
-                self._displace_locked(
-                    claim,
-                    before="attempt cancelled before dispatch",
-                    after="attempt cancelled after dispatch",
-                )
+                self._displace_locked(claim, by=None)
             return claim.result.result()
 
     def _displace_locked(
-        self,
-        claim: _Claim,
-        *,
-        before: str = "superseded before dispatch",
-        after: str = "superseded after dispatch",
+        self, claim: _Claim, *, by: EffectToken | None
     ) -> asyncio.Task[None] | None:
+        """Settle *claim* early: *by* a newer request, or ``None`` to cancel it."""
         if claim.result.done():
             return None
         self._claims.pop((claim.token, claim.operation), None)
@@ -468,7 +543,19 @@ class ManagedTxEffectLane:
         result = (
             ActuationResult.UNCERTAIN if claim.started else ActuationResult.REJECTED
         )
-        claim.result.set_result(_Outcome(result, after if claim.started else before))
+        reason = "attempt cancelled" if by is None else "superseded"
+        # A replaced or lost connection displaces a key too, and that key's
+        # result stays unknown: it must not answer as success (MOR-6617).
+        generation = claim.token.provider_generation
+        superseded = (
+            by is not None
+            and by.provider_generation <= generation
+            and generation > self._link_gone_up_to
+        )
+        phase = "after dispatch" if claim.started else "before dispatch"
+        claim.result.set_result(
+            _Outcome(result, f"{reason} {phase}", superseded=superseded)
+        )
         if claim.started and claim.operation in _ON_OPERATIONS:
             return self._isolate_locked(claim, poison=False)
         return None

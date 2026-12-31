@@ -25,7 +25,7 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import resolve_radio_profile
 from rigplane.web.handlers import ControlHandler
-from rigplane.web.monitor_mute import MonitorMuteState
+from rigplane.web.monitor_mute import MonitorMuteState, apply_monitor_mute
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.state_schema import ServerStatePublic
 from rigplane.web.radio_poller import (
@@ -785,5 +785,77 @@ async def test_monitor_unmute_writes_the_native_integer_the_radio_had() -> None:
 
     radio.set_af_level.assert_has_awaits(
         [((38,), {"receiver": 0}), ((1,), {"receiver": 1})],
+        any_order=False,
+    )
+
+
+def _profile_admitted_radio(model: str) -> SimpleNamespace:
+    """Fake radio whose AF write admission follows the profile's own routes.
+
+    Mirrors the static part of the real ``supports_command`` admission for
+    ``set_af_level``: a declared cmd29 route addresses either receiver,
+    otherwise the plain command reaches only the selected receiver (MAIN
+    here, the normal state — Core never switches the selection to reach
+    the other one). Derived from profile data, not from the model name.
+    """
+    profile = resolve_radio_profile(model=model)
+    cmd29 = profile.supports_cmd29(0x14, 0x01)
+
+    def _supports(command: str, *, receiver: int | None = None) -> bool:
+        if receiver is None:
+            return command == "set_af_level"
+        if command != "set_af_level":
+            return False
+        if isinstance(receiver, bool) or not isinstance(receiver, int):
+            return False
+        if not profile.supports_receiver(receiver):
+            return False
+        if cmd29:
+            return True
+        return receiver == 0
+
+    return SimpleNamespace(
+        profile=profile,
+        set_af_level=AsyncMock(),
+        supports_command=_supports,
+    )
+
+
+@pytest.mark.asyncio
+async def test_monitor_mute_on_ic9700_mutes_the_addressable_receiver() -> None:
+    """MOR-2974: IC-9700 never acquires SUB AF (no cmd29 route for it, so
+    the poller cannot read it), so MUTE must not demand it — it mutes the
+    receiver the radio can address and restores it on unmute."""
+    radio = _profile_admitted_radio("IC-9700")
+    assert radio.profile.receiver_count == 2
+    state = MonitorMuteState()
+
+    await apply_monitor_mute(state, radio, _af_store((0, 0.31)), on=True)
+
+    assert state.on is True
+    assert state.saved_af == {"main": 0.31}
+    radio.set_af_level.assert_awaited_once_with(0, receiver=0)
+
+    radio.set_af_level.reset_mock()
+    await apply_monitor_mute(state, radio, _af_store((0, 0.0)), on=False)
+
+    radio.set_af_level.assert_awaited_once_with(round(0.31 * 255), receiver=0)
+    assert state.on is False
+    assert state.saved_af == {}
+
+
+@pytest.mark.asyncio
+async def test_monitor_mute_on_ic7610_still_mutes_both_receivers() -> None:
+    """MOR-2974: a cmd29 two-receiver radio keeps muting both receivers."""
+    radio = _profile_admitted_radio("IC-7610")
+    assert radio.profile.receiver_count == 2
+    state = MonitorMuteState()
+
+    await apply_monitor_mute(state, radio, _af_store((0, 0.31), (1, 0.77)), on=True)
+
+    assert state.on is True
+    assert state.saved_af == {"main": 0.31, "sub": 0.77}
+    radio.set_af_level.assert_has_awaits(
+        [((0,), {"receiver": 0}), ((0,), {"receiver": 1})],
         any_order=False,
     )

@@ -1561,6 +1561,8 @@ async def test_ptt_does_not_wait_for_blocked_audio_ensure(
                 await radio._write_managed_ptt(7, False)
             elif ingress == "websocket":
                 await handler._enqueue_managed_ptt("ptt_off", {}, source="websocket")
+                # The reply reports the release, not its write to the radio.
+                await clock.elapse(0)
             else:
                 await authority.force_off()
             assert [on for on, _ in wire] == [False]

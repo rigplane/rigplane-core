@@ -64,6 +64,7 @@ __all__ = [
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
+    "ReceiveOnlySpec",
     "CwTextUnsupportedError",
     "MemoryWriteUnverifiedError",
     "await_fenced_cw_text",
@@ -400,6 +401,24 @@ class TxPolicy:
         value.
         """
         return self.tx_state_map.get(raw_value)
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiveOnlySpec:
+    """Exact CI-V body allowlist for a receive-only profile (MOR-7002).
+
+    Loaded from the optional top-level ``[receive_only]`` TOML table; its
+    presence makes the profile receive only. ``allowed`` holds every exact
+    command body (command + sub + data bytes, e.g. ``b"\\x27\\x10\\x01"``),
+    reads and writes alike, that may leave the radio — nothing is derived
+    from ``get_*`` names. Matching is byte-for-byte on the frame body, bare
+    only: a ``0x29`` receiver wrapper changes the body and is not admitted
+    by these entries. Empty (the default) admits nothing beyond the four
+    stops (PTT off, tuner off, voice-memory stop, CW stop), which the
+    admission check carries itself.
+    """
+
+    allowed: frozenset[bytes] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,7 +819,6 @@ class RadioProfile:
     front_panel_vfo_change_by_transport: FrontPanelVfoChangeByTransport = field(
         default_factory=FrontPanelVfoChangeByTransport, kw_only=True
     )
-    vfo_front_panel_exchange: bool | None = field(default=None, kw_only=True)
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
         default=None, kw_only=True
@@ -857,6 +875,13 @@ class RadioProfile:
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
+    # The value of the ``[data_mode].inputs`` entry carrying
+    # ``role = "network"`` (the input fed by network sound, labelled "LAN"
+    # or "WLAN" depending on the radio). ``None`` when the profile declares
+    # no network role; consumers that mean "the network input" read
+    # ``audio.route.network_mod_input_source``, which adds the legacy "LAN"
+    # label fallback for profiles declared before the role.
+    network_mod_input_source: int | None = field(default=None, kw_only=True)
     # MOR-4036: ``[data_mode].modes`` — names as written in the rig TOML
     # ``[modes].list`` of the modes that can carry the DATA flag. The 0x26
     # selected-mode set drops the preserved DATA flag when the target mode
@@ -1037,6 +1062,23 @@ class RadioProfile:
     #: Keyword-only and appended so no positional argument shifts
     #: (tests/test_mode_families.py).
     rtty_tones: tuple[int, int, str] | None = field(default=None, kw_only=True)
+    #: Exact CI-V body allowlist from the optional ``[receive_only]`` TOML
+    #: table (MOR-7002). ``None`` (every profile without the table) keeps
+    #: today's behaviour: no admission check. Keyword-only and appended so
+    #: no positional argument shifts.
+    receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
+
+    @property
+    def receive_only_bodies(self) -> frozenset[bytes] | None:
+        """The exact bare bodies this profile may send (MOR-7002).
+
+        ``None`` (every profile without the table) keeps today's behaviour:
+        no admission check. Otherwise the spec's ``allowed`` set itself —
+        the four stops live in the admission check, not here.
+        """
+        if self.receive_only is None:
+            return None
+        return self.receive_only.allowed
 
     @property
     def vfo_swap_code(self) -> int | None:

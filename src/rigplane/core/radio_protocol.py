@@ -87,6 +87,7 @@ __all__ = [
     "RxAudioCapable",
     "AudioRetryCapable",
     "AudioTransport",
+    "ReceiveOnlyCapable",
     "CivCommandCapable",
     "CivTransactionCapable",
     "ModeInfoCapable",
@@ -955,7 +956,10 @@ class ObservationPollable(Protocol):
         callback: Callable[[Sequence["Observation"]], None],
         command_queue: "CommandQueue | None" = None,
     ) -> ObservationPoller:
-        """Construct an observation poller bound to this radio."""
+        """Construct an observation poller bound to this radio.
+
+        An empty batch can signal changed link evidence without a field read.
+        """
         ...
 
 
@@ -1272,6 +1276,25 @@ class AudioRetryCapable(Protocol):
         have arrived. False means the backend cannot retry in its current
         state. Observe audio recovery events and RX frames for the outcome.
         With ``wait=False``, return acceptance without awaiting repair.
+        """
+        ...
+
+
+@runtime_checkable
+class ReceiveOnlyCapable(Protocol):
+    """A radio whose profile forbids transmit audio (receive-only, MOR-7010).
+
+    The :class:`~rigplane.audio.session.AudioSession` asks the radio through
+    this protocol so ``rigplane.audio`` never imports ``rigplane.profiles``
+    or ``rigplane.runtime`` (mid-tier siblings stay independent). A radio
+    without this protocol behaves as today.
+    """
+
+    def refuse_tx_if_receive_only(self, operation: str) -> None:
+        """Raise the receive-only refusal when this radio refuses TX audio.
+
+        No-op on any other radio. Stopping (``stop_tx``/``stop_audio_tx_*``),
+        releasing a lease, and disconnecting never raise.
         """
         ...
 
@@ -1910,12 +1933,12 @@ class VfoSlotCapable(Protocol):
     etc.).  Operations take an explicit ``receiver`` index matching the
     existing ``receiver: int = 0`` convention.
 
-    The slot parameter is always a single-character string (``"A"`` or
-    ``"B"``), case-insensitive on input and upper-case on output.
+    Selection accepts either letter case. Readback returns the upper-case
+    letter only when the provider can identify it, otherwise ``None``.
     """
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
-        """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``."""
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
+        """Return A or B, or None for selected/unselected readback."""
         ...
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:

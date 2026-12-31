@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import TypeVar
 
 from .managed_tx_fence import TxAbortFence
 
-__all__ = ["LocalTxWorkRunner"]
+__all__ = ["LocalTxWorkRunner", "received_work_is_current"]
 
 
 _T = TypeVar("_T")
 CurrencyCheck = Callable[[], bool]
 LocalTxWork = Callable[[CurrencyCheck], Awaitable[_T]]
+
+
+#: Whether no forced release came since the frame being executed was received
+#: (``ManagedTxAuthority.receive_work``); ``None`` when nobody asked.
+received_work_is_current: ContextVar[CurrencyCheck | None] = ContextVar(
+    "received_work_is_current", default=None
+)
 
 
 async def _drain(task: asyncio.Task[object]) -> None:
@@ -31,21 +39,34 @@ class LocalTxWorkRunner:
     live currency check.
     """
 
-    def __init__(self, abort_fence: TxAbortFence) -> None:
+    def __init__(
+        self,
+        abort_fence: TxAbortFence,
+        *,
+        on_key_start: Callable[[], None] | None = None,
+    ) -> None:
         self._abort_fence = abort_fence
+        self._on_key_start = on_key_start
 
     async def run(self, work: LocalTxWork[_T], *, keys_radio: bool = True) -> _T:
         """Run *work* under the fence.
 
         *keys_radio* is false only for a command known not to put the radio
         on the air: it leaves no transmission of ours behind (MOR-6200).
+
+        Work whose frame was received before a forced release never starts.
         """
+        received = received_work_is_current.get()
+        if received is not None and not received():
+            raise asyncio.CancelledError
         token = self._abort_fence.issue()
         if keys_radio:
             self._abort_fence.unrecorded_tx = True
 
         async def invoke() -> _T:
-            return await work(lambda: self._abort_fence.is_current(token))
+            if keys_radio and self._on_key_start is not None:
+                self._on_key_start()
+            return await work(lambda: self._abort_fence.is_work_current(token))
 
         task = asyncio.create_task(invoke())
 
@@ -58,7 +79,7 @@ class LocalTxWorkRunner:
 
         try:
             result = await task
-            if not self._abort_fence.is_current(token):
+            if not self._abort_fence.is_work_current(token):
                 raise asyncio.CancelledError
             return result
         except asyncio.CancelledError:

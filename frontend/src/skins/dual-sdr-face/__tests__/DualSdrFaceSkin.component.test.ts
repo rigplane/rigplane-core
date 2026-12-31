@@ -92,7 +92,9 @@ describe('DualSdrFaceSkin production entrypoint', () => {
   });
 
   it('keeps the picker options synchronized with the canonical layout vocabulary', () => {
-    expect(new Set(pickerModes)).toEqual(CANONICAL_LAYOUT_MODES);
+    // MOR-6667: one Standard entry — 'auto' stays accepted (validator,
+    // store, extension setLayout) but is displayed as Standard, never listed.
+    expect(new Set(pickerModes)).toEqual(new Set([...CANONICAL_LAYOUT_MODES].filter(mode => mode !== 'auto')));
   });
 
   it.each(pickerModes)(

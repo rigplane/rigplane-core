@@ -1033,28 +1033,6 @@ describe('uncertainty is rendered explicitly, never defaulted', () => {
 // ── Selection intents: payload correctness + disabled/absent gating ────────
 
 describe('VFO selection intent', () => {
-  it.each([true, false])('keeps both Standard A/B keys usable for relative readback=%s', (relativeVfoReadback) => {
-    const onSelectVfo = vi.fn();
-    const base = withReceiverIndicators('1/ab');
-    const { frequencyHz, mode, filter, display } = base.vfos[0];
-    const viewModel = {
-      ...base,
-      vfos: base.vfos.map((vfo) => ({ ...vfo, frequencyHz, mode, filter, display })),
-    };
-    const root = mountSurface({
-      viewModel, appearance: 'standard', relativeVfoReadback, onSelectVfo,
-    });
-    const a = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="A"]')!;
-    const b = root.querySelector<HTMLButtonElement>('[data-standard-select-vfo="B"]')!;
-    expect(a.getAttribute('data-active')).toBe('true');
-    expect(a.disabled).toBe(!relativeVfoReadback);
-    expect(b.disabled).toBe(false);
-    a.click();
-    b.click();
-    expect(onSelectVfo.mock.calls.map(([target]) => target.slot.id))
-      .toEqual(relativeVfoReadback ? ['A', 'B'] : ['B']);
-  });
-
   it('relative bootstrap shows honest values and explicit A/B selectors with duplicate protection', () => {
     vi.useFakeTimers();
     const onSelectVfo = vi.fn();
@@ -1086,7 +1064,7 @@ describe('VFO selection intent', () => {
     const b = target.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
     expect(a.textContent).toBe('Select VFO A');
     expect(b.textContent).toBe('Select VFO B');
-    expect(a.title).toBe('Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.');
+    expect(a.title).toBe('The radio does not report the A/B letter of the selected VFO.');
     b.click();
     flushSync();
     a.click();
@@ -1636,7 +1614,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     }
     expect(onEqualizeVfos).toHaveBeenCalledOnce();
     expect(onSwapVfos).toHaveBeenCalledOnce();
-    const expected = 'The radio has not confirmed which VFO is A and which is B yet — press Select VFO A or Select VFO B first.';
+    const expected = 'The radio does not report the A/B letter of the selected VFO.';
     expect(target.querySelector('[data-testid="vfo-ops"]')!.getAttribute('title')).toBe(expected);
   });
 
@@ -1664,7 +1642,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     setLocale('ru-RU');
     try {
       const target = mountSurface({ viewModel: model });
-      const expected = 'Радио ещё не подтвердило, какой VFO — A, а какой — B. Сначала нажмите Select VFO A или Select VFO B.';
+      const expected = 'Радио не сообщает букву A или B выбранного VFO.';
       expect(target.querySelector('[data-testid="vfo-ops"]')!.getAttribute('title')).toBe(expected);
     } finally {
       _resetLocale();
@@ -1772,7 +1750,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
       const a = target.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="A"]')!;
       expect(a.disabled).toBe(false);
       expect(a.title).toBe(
-        'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.',
+        'The radio does not report the A/B letter of the selected VFO.',
       );
       expect(a.hasAttribute('aria-describedby')).toBe(false);
     });
@@ -2966,7 +2944,7 @@ describe('MOR-2342 historical instrument presentations', () => {
     for (const key of keys) {
       expect(key.getAttribute('data-active')).toBe('false');
       expect(key.title).toBe(
-        'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.',
+        'The radio does not report the A/B letter of the selected VFO.',
       );
     }
     keys[1].click();
@@ -3001,11 +2979,6 @@ describe('MOR-2342 historical instrument presentations', () => {
     // characters (6ch + 6 * 0.1em), never a font measurement.
     const unknownIdentity = mountSurface({ viewModel, appearance: 'standard' });
     expect(unknownIdentity.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
-      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
-    const readback = mountSurface(
-      { viewModel, appearance: 'standard', relativeVfoReadback: true },
-    );
-    expect(readback.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
       .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
     expect(unknownIdentity.querySelector('.vfo-label-measure')).toBeNull();
     for (const label of unknownIdentity.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {

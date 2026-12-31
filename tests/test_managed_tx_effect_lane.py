@@ -5,9 +5,17 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
+from rigplane.core.exceptions import (
+    CommandError,
+    CommandRejectedError,
+    ConnectionError,
+    StaleBeforeWireError,
+)
 from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
     ManagedTxActuator,
     ManagedTxEffectLane,
+    note_written,
 )
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
@@ -112,7 +120,57 @@ async def test_preserves_explicit_normalized_result(result: ActuationResult) -> 
         requested.operation,
         result,
         None if result is ActuationResult.ACCEPTED else result.value,
+        delivered=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "delivered"),
+    [
+        (CommandRejectedError("the radio refused"), True),
+        (StaleBeforeWireError("no transport"), False),
+        (ConnectionError("link lost"), False),
+        (CommandError("no longer current"), False),
+    ],
+)
+async def test_a_failed_release_says_whether_it_was_sent(
+    error: Exception, delivered: bool
+) -> None:
+    actuator = FakeActuator()
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = error
+    lane = ManagedTxEffectLane(actuator, clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=1.0
+    )
+    assert settled.result is ActuationResult.UNCERTAIN
+    assert settled.delivered is delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True])
+async def test_a_release_that_got_no_answer_in_time_says_whether_it_was_sent(
+    written: bool,
+) -> None:
+    class Unanswered:
+        async def actuate(
+            self,
+            token: EffectToken,
+            operation: ActuationOperation | AbortOperation,
+            *,
+            is_current: Callable[[], bool],
+        ) -> ActuationResult:
+            if written:
+                note_written(is_current)
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    lane = ManagedTxEffectLane(Unanswered(), clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=0.01
+    )
+    assert settled.result is ActuationResult.UNCERTAIN
+    assert settled.delivered is written
 
 
 @pytest.mark.asyncio
@@ -162,7 +220,8 @@ async def test_expired_before_entry_is_rejected_without_provider_call() -> None:
     lane = ManagedTxEffectLane(actuator, clock=lambda: 20.0)
     settled = await lane.settle(effect(), deadline_monotonic=20.0)
     assert settled.result is ActuationResult.REJECTED
-    assert settled.error == "deadline expired before dispatch"
+    assert settled.error == ATTEMPT_EXPIRED_ERROR
+    assert not settled.delivered
     assert actuator.calls == []
 
 
@@ -178,6 +237,7 @@ async def test_started_timeout_is_uncertain_and_poisons_generation_once() -> Non
     settled = await settle(lane, effect(), 0.01)
     assert started.is_set() and settled.result is ActuationResult.UNCERTAIN
     assert settled.error == "attempt deadline expired"
+    assert not settled.superseded
     await asyncio.wait_for(ignored_cancel.wait(), 0.2)
     await asyncio.sleep(0)
     assert poisoned == [7]
@@ -231,6 +291,7 @@ async def test_provider_failure_is_uncertain(
     settled = await settle(lane, effect())
     await asyncio.sleep(0)
     assert settled.result is ActuationResult.UNCERTAIN
+    assert not settled.superseded
     assert poisoned == []
 
 
@@ -263,6 +324,7 @@ async def test_force_receive_cancels_and_joins_inflight_on_without_poison() -> N
     assert forced.result is ActuationResult.ACCEPTED
     assert displaced.result is ActuationResult.UNCERTAIN
     assert displaced.error == "superseded after dispatch"
+    assert displaced.superseded
     assert actuator.calls[-2:] == [(force.token, force.operation)] * 2
     await asyncio.sleep(0)
     assert poisoned == []
@@ -313,10 +375,13 @@ async def test_force_receive_does_not_repeat_for_drained_provider(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(20)
 @pytest.mark.parametrize(
     "mode", ["success", "failure", "already_isolated", "deadline", "cancel"]
 )
-async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> None:
+async def test_force_receive_awaits_isolation_and_maps_failure(
+    virtual_clock: VirtualClock, mode: str
+) -> None:
     actuator = FakeActuator()
     on_started, on_release = asyncio.Event(), asyncio.Event()
     isolation_started, isolated = asyncio.Event(), asyncio.Event()
@@ -338,32 +403,41 @@ async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> Non
         on_started, on_release, resist_cancellation=True
     )
     actuator.actions[ActuationOperation.FORCE_RECEIVE] = force_receive
-    lane = ManagedTxEffectLane(actuator, poison_generation=isolate)
-    on = asyncio.create_task(settle(lane, effect(attempt="on"), 0.01))
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock, poison_generation=isolate)
+    # Virtual deadlines (MOR-6973): on the real clock a loop late by more than
+    # the key's 10 ms expired it before dispatch, so it never started.
+    on = asyncio.create_task(
+        lane.settle(effect(attempt="on"), deadline_monotonic=virtual_clock() + 0.01)
+    )
     force = None
     try:
-        await asyncio.wait_for(on_started.wait(), 0.2)
+        await virtual_clock.elapse(0)
+        assert on_started.is_set()
+        await virtual_clock.elapse(0.01)
         assert (await on).result is ActuationResult.UNCERTAIN
-        await asyncio.wait_for(isolation_started.wait(), 0.2)
+        assert isolation_started.is_set()
         if mode == "already_isolated":
             on_release.set()
             isolated.set()
             assert lane._isolation is not None
-            await asyncio.wait_for(asyncio.shield(lane._isolation[1]), 0.2)
+            await virtual_clock.elapse(0)
+            assert lane._isolation[1].done()
+        budget = 0.01 if mode == "deadline" else 1
         force = asyncio.create_task(
-            settle(
-                lane,
+            lane.settle(
                 effect(ActuationOperation.FORCE_RECEIVE, attempt="off"),
-                0.01 if mode == "deadline" else 1,
+                deadline_monotonic=virtual_clock() + budget,
             )
         )
-        await asyncio.wait_for(isolation_started.wait(), 0.2)
+        await virtual_clock.elapse(0)
         if mode == "success":
-            await asyncio.wait_for(off_started.wait(), 0.2)
+            assert off_started.is_set()
             assert not force.done()
             on_release.set()
             isolated.set()
-        forced = await asyncio.wait_for(force, 0.2)
+        await virtual_clock.elapse(budget if mode == "deadline" else 0)
+        assert force.done()
+        forced = force.result()
         assert forced.result is (
             ActuationResult.ACCEPTED
             if mode in ("success", "already_isolated")
@@ -380,13 +454,62 @@ async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> Non
         isolated.set()
         if mode in ("success", "already_isolated"):
             retry = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="retry")
-            assert (await settle(lane, retry)).result is ActuationResult.ACCEPTED
+            settled = await lane.settle(retry, deadline_monotonic=virtual_clock() + 1)
+            assert settled.result is ActuationResult.ACCEPTED
     finally:
         isolated.set()
         on_release.set()
-        await asyncio.wait_for(
-            asyncio.gather(on, *(() if force is None else (force,))), 1
+        await asyncio.gather(on, *(() if force is None else (force,)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.FORCE_RECEIVE]
+)
+@pytest.mark.parametrize(
+    "key_generation,next_generation,gone,superseded",
+    [
+        (7, 7, (), True),  # the operator's own newer request, live link
+        (7, 8, (), False),  # the connection was replaced
+        (7, 7, (7,), False),  # the link is gone
+        (7, 7, (7, 6), False),  # an older report does not take that back
+        (8, 8, (7,), True),  # a key after the reconnect
+    ],
+)
+async def test_only_a_newer_request_on_a_live_link_supersedes_a_key(
+    virtual_clock: VirtualClock,
+    operation: ActuationOperation,
+    key_generation: int,
+    next_generation: int,
+    gone: tuple[int, ...],
+    superseded: bool,
+) -> None:
+    actuator = FakeActuator()
+    started, release = asyncio.Event(), asyncio.Event()
+    actuator.actions[ActuationOperation.PTT_ON] = blocking_action(started, release)
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    deadline = virtual_clock() + 1
+    key = effect(generation=key_generation)
+    held = asyncio.create_task(lane.settle(key, deadline_monotonic=deadline))
+    newer = None
+    try:
+        await virtual_clock.elapse(0)
+        assert started.is_set()
+        for generation in gone:
+            lane.note_link_gone(generation)
+        next_request = effect(operation, next_generation, epoch=4, attempt="next")
+        newer = asyncio.create_task(
+            lane.settle(next_request, deadline_monotonic=deadline)
         )
+        await virtual_clock.elapse(0)
+        settled = await held
+        assert settled.result is ActuationResult.UNCERTAIN
+        assert settled.superseded is superseded
+    finally:
+        release.set()
+        await virtual_clock.elapse(1)
+        tasks = (held,) if newer is None else (held, newer)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -403,6 +526,7 @@ async def test_force_receive_rejects_queued_on_without_dispatch_or_poison() -> N
     queued_result = await queued
     assert queued_result.result is ActuationResult.REJECTED
     assert queued_result.error == "superseded before dispatch"
+    assert queued_result.superseded
     assert queued_effect.token not in [token for token, _ in actuator.calls]
     await asyncio.sleep(0)
     assert poisoned == []
@@ -557,7 +681,10 @@ async def test_live_claim_currency_blocks_resistant_write(edge: str) -> None:
             now[0] = 103
         else:
             task.cancel()
-            await asyncio.wait_for(task, 1)
+            cancelled_settlement = await asyncio.wait_for(task, 1)
+            assert cancelled_settlement is not None
+            assert cancelled_settlement.result is ActuationResult.UNCERTAIN
+            assert not cancelled_settlement.superseded
             await asyncio.wait_for(cancelled.wait(), 1)
         assert not guard(), f"{edge} left the old pre-write callback current"
         release.set()

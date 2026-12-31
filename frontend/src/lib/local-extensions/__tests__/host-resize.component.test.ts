@@ -145,10 +145,11 @@ describe('floating local extension panels can be resized (MOR-5354)', () => {
     setViewport(600, 800);
     await start();
     expect(panel('alpha').classList.contains('local-extension-panel--sized')).toBe(false);
-    expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('');
+    // The placement function lays the sheet out: full width minus the 8px margins.
+    expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('584px');
     await resize('alpha', 'se', [100, 100], [300, 300]);
     expect(stored()).toBeNull();
-    expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('');
+    expect(panel('alpha').style.getPropertyValue('--lx-w')).toBe('584px');
   });
 
   it('drops an unfinished resize without saving on lost capture', async () => {

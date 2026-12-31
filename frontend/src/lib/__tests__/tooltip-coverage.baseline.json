@@ -645,10 +645,6 @@
     "button onclick={() => onSelectSlot?.(choice.key)}": {
       "count": 1,
       "reason": "VFO selector without tooltip"
-    },
-    "span aria-label={frequencyEntryButton ? `Set frequency — ${receiverLabel}` : undefined}": {
-      "count": 1,
-      "reason": "Frequency entry readout without tooltip"
     }
   },
   "../../components/shared/Toast.svelte": {

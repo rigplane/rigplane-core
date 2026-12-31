@@ -86,6 +86,10 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
+from rigplane.runtime.tx_interlock import (
+    check_receive_only_frame,
+    receive_only_refusal,
+)
 
 # Import split modules
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -564,6 +568,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
+        # Session-owned until the first successful RX/TX adoption.
+        self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
@@ -726,6 +732,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             model=model,
             radio_addr=radio_addr,
         )
+        if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
+            "selected_unselected"
+        ):
+            self._radio_state.main.active_slot = None
         # Bound once, at construction (MOR-2003 Step 3,
         # docs/plans/2026-08-29-profile-driven-command-bytes.md §3.1/§4). A
         # hand-built profile with no ``command_map`` (e.g. a test fixture
@@ -1894,6 +1904,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1924,7 +1937,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
@@ -2289,8 +2302,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         receiver (MOR-3591).
         """
         admission = RECEIVER_ADMISSION.get()
+        # Consume the admission even when the frame refuses: a refused
+        # selection leaves no stale admission for a later send.
+        RECEIVER_ADMISSION.set(None)
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ_frame
+        )
         if admission is not None:
-            RECEIVER_ADMISSION.set(None)
             frame = parse_civ_frame(civ_frame)
             if frame.receiver is not None or not admission.matches(
                 frame.command, frame.sub
@@ -2513,7 +2531,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._external_cat_session_owner = "external"
                 return
             raise RuntimeError(f"CI-V stream is already owned by {current}")
-        self._state_store.reset_relative_vfo_poll(identity_stale=True)
         self._external_cat_session = True
         self._external_cat_session_owner = "external"
 
@@ -2540,7 +2557,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._external_cat_session:
             current = self._external_cat_session_owner or "external"
             raise RuntimeError(f"CI-V stream is already owned by {current}")
-        self._state_store.reset_relative_vfo_poll(identity_stale=True)
         self._external_cat_session = True
         self._external_cat_session_owner = owner
 
@@ -4322,6 +4338,23 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(civ, label="get_alc_meter")
         return parse_meter_response(resp)
 
+    def refuse_tx_if_receive_only(self, operation: str) -> None:
+        """Refuse transmit audio on a receive-only profile (MOR-7010).
+
+        ``ReceiveOnlyCapable`` surface: the one helper that reads the fact
+        (``receive_only_bodies is not None``) from the radio's profile. Every
+        transmit-audio start seat calls it before any stream, device or
+        transcoder is touched. No second flag, no copy of the rule per
+        backend. Stopping, releasing a lease and disconnecting never call it.
+        """
+        if self._profile.receive_only_bodies is not None:
+            logger.warning(
+                "event=receive_only_tx_refused operation=%s "
+                "the radio profile is receive-only: no transmit audio",
+                operation,
+            )
+            raise receive_only_refusal(operation)
+
     async def set_ptt(self, on: bool) -> None:
         """Toggle PTT (Push-To-Talk).
 
@@ -4332,6 +4365,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             on: True for TX, False for RX.
         """
         self._check_connected()
+        if on and self._profile.receive_only_bodies is not None:
+            # Refused here, so the answer is the same for a profile that
+            # declares no ptt_on command.
+            raise receive_only_refusal("PTT on")
         civ = (
             self._commands.ptt_on(to_addr=self._radio_addr)
             if on
@@ -4447,6 +4484,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             return ActuationResult.ACCEPTED
         started = time.monotonic()
+        unsent: StaleBeforeWireError | None = None
         try:
             reply = await self._send_civ_raw(
                 civ,
@@ -4454,8 +4492,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except (TimeoutError, StaleBeforeWireError):
+        except TimeoutError:
             reply = None
+        except StaleBeforeWireError as exc:
+            reply, unsent = None, exc
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
         if acknowledged is None or (
@@ -4474,6 +4514,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
+            if unsent is not None:
+                raise unsent
             return ActuationResult.UNCERTAIN
         return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 
@@ -4707,6 +4749,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Fire-and-forget SET command.
         """
         self._check_connected()
+        if value != 0 and self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused tune must leave no transmission of ours behind.
+            raise receive_only_refusal("Tuner")
         civ = self._commands.set_tuner_status(value, to_addr=self._radio_addr)
         if value == 0 or self._local_tx_work is None:
             await self._send_civ_raw(civ, wait_response=False)
@@ -4813,6 +4859,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"profile {self._profile.model} declares no VFO select code for {name}"
             )
         civ = self._commands.set_vfo(code, to_addr=self._radio_addr)
+        # A refused selection changes no state: admit before the in-flight
+        # count, the cached selection, or the selection epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         # Fail closed (MOR-3591): while the select is in flight, and after
         # it fails, times out or is cancelled (it may still have switched),
         # the selection is unknown and receiver-scoped plain commands are
@@ -4836,7 +4887,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._forget_commanded_tuning_state()
 
     async def set_split(self, on: bool) -> None:
-        """Enable or disable split mode (CI-V ``0x0F``)."""
+        """Enable or disable split mode (CI-V ``0x0F``).
+
+        MOR-7029: an accepted write makes the last split reading old, so it
+        is dropped and announced at once; the target stays unknown until the
+        next ordinary 0F poll. No extra read holds the command slot.
+        """
         self._check_connected()
         civ = self._commands.set_split(on, to_addr=self._radio_addr)
         resp = await self._send_civ_expect(civ, label="set_split")
@@ -4844,6 +4900,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if ack is False:
             raise CommandError(f"Radio rejected split {'on' if on else 'off'}")
         self._last_split = on
+        changeset = self._state_store.discard([FieldPath.global_("tx_state", "split")])
+        self._civ_runtime._notify_state_store_changed(changeset)
 
     async def read_split(self) -> bool:
         """Read current split truth without falling back to cached ACK state."""
@@ -6130,6 +6188,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             CwTextSendCancelledError: A transmit abort ended the send
                 part-way; no later frame is sent (MOR-3700).
         """
+        if self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused text must leave no transmission of ours behind.
+            raise receive_only_refusal("CW text")
         admit_cw_text(self.profile, text)
         self._check_connected()
         frames = self._commands.send_cw(text, to_addr=self._radio_addr)
@@ -6277,7 +6339,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._last_memory_recall = None
         if ack is None:
-            self._state_store.reset_relative_vfo_poll(identity_stale=True)
             self._forget_commanded_tuning_state()
         elif self.supports_command("select_tuning_source"):
             self._publish_commanded_tuning_state(TuningSourceState.VFO.value, ack)
@@ -6328,7 +6389,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         (``tests/test_memory_recall.py::test_commanded_tuning_state_reaches_listeners_as_one_change``).
         """
         if source == TuningSourceState.MEMORY.value:
-            self._state_store.reset_relative_vfo_poll(identity_stale=True)
             self._commanded_memory.start()
             memory = self._profile.memory
             if memory is not None and not memory.other_vfo_readable:
@@ -6396,6 +6456,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         so a radio in VFO mode enters Memory on the requested channel.
         Each frame must be answered with an ACK: a NAK raises
         :class:`CommandRejectedError`, any other answer :class:`CommandError`.
+        A timeout withdraws the previous recall claim because a select may
+        have reached the radio.
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
         operating frequency and mode become the stored channel's.
@@ -6428,12 +6490,23 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         async with memory_slot_operation(self):
             generation = self._state_store.provider_generation
             operation = f"memory recall {group}/{channel}"
-            for civ in frames:
-                await self._expect_memory_ack(civ, operation)
-            ack = await self._expect_memory_ack(
-                self._commands.build_memory_mode_select(to_addr=self._radio_addr),
-                operation,
-            )
+            try:
+                for civ in frames:
+                    await self._expect_memory_ack(civ, operation)
+                    if generation != self._state_store.provider_generation:
+                        raise ConnectionError(f"Connection changed during {operation}")
+                ack = await self._expect_memory_ack(
+                    self._commands.build_memory_mode_select(to_addr=self._radio_addr),
+                    operation,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                if generation == self._state_store.provider_generation:
+                    self._last_memory_recall = None
+                    self._forget_commanded_tuning_state()
+                raise TimeoutError(
+                    f"{operation} was not confirmed. "
+                    "The radio may have changed channels."
+                ) from exc
             if generation == self._state_store.provider_generation:
                 self._last_memory_recall = (generation, group, channel)
                 self._publish_commanded_tuning_state(
@@ -6621,6 +6694,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             for frame in frames:
                 await self._expect_memory_ack(frame, operation)
+                if generation != self._state_store.provider_generation:
+                    raise ConnectionError(f"Connection changed during {operation}")
             try:
                 await self._expect_memory_ack(write, operation)
             except CommandRejectedError as exc:

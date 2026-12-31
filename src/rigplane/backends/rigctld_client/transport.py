@@ -277,8 +277,18 @@ def _dump_state_preamp_index(lines: list[str]) -> int | None:
     return index + _DUMP_STATE_SCALARS_AFTER_FILTERS
 
 
+#: Hamlib results that refuse a command for good: invalid, not implemented,
+#: rejected by the rig, not available, not possible on this VFO. The others
+#: (I/O, time-out, bus) say that the rig may never have got it.
+_REFUSALS = frozenset({-1, -4, -9, -11, -12})
+
+
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
+
+    @property
+    def refused(self) -> bool:
+        return self.code in _REFUSALS
 
     def __init__(self, command: str, code: int) -> None:
         self.command = command
@@ -421,9 +431,10 @@ class RigctldTransport:
 
     @asynccontextmanager
     async def _exchange(
-        self, *, urgent: bool = False
+        self, *, urgent: bool = False, tier: ExchangeTier | None = None
     ) -> AsyncIterator[tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]]:
-        tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
+        if tier is None:
+            tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
         async with self._exchange_gate.exchange(tier=tier):
             reader, writer = self._reader, self._writer
             try:
@@ -705,10 +716,15 @@ class RigctldTransport:
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
+        tier: ExchangeTier | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
-        """Send a write command and require ``RPRT 0`` success."""
+        """Send a write command and require ``RPRT 0`` success.
+
+        ``on_written`` runs as soon as the daemon's socket took the command.
+        """
         entry_reader, entry_writer = self._reader, self._writer
-        async with self._exchange(urgent=urgent) as (reader, writer):
+        async with self._exchange(urgent=urgent, tier=tier) as (reader, writer):
 
             def write_is_current() -> bool:
                 return (
@@ -723,7 +739,9 @@ class RigctldTransport:
             guard = write_is_current if is_current is not None else None
             self._require_write_currency(guard)
             await self._drain_stale(command, reader, writer)
-            await self._write_line(command, reader, writer, is_current=guard)
+            await self._write_line(
+                command, reader, writer, is_current=guard, on_written=on_written
+            )
             # Re-sync: do ONE blocking read for the server's response.
             # If it is not RPRT-shaped (stray value line that arrived in the
             # same transaction window), attempt non-blocking reads to find the
@@ -774,6 +792,7 @@ class RigctldTransport:
         writer: asyncio.StreamWriter | None,
         *,
         is_current: Callable[[], bool] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         if reader is None or writer is None or writer.is_closing():
             raise RadioConnectionError(
@@ -785,6 +804,8 @@ class RigctldTransport:
         self._require_write_currency(is_current)
         try:
             writer.write(f"{line}\n".encode("ascii"))
+            if on_written is not None:
+                on_written()
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
         except TimeoutError as exc:
             await self._close_connection(reader, writer)

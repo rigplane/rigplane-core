@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call, create_autospec
 
 import pytest
 
@@ -47,20 +47,22 @@ _EVENT_TIMEOUT = 1.0
 
 
 def _path(monkeypatch, backend="yaesu", config="ftx1"):
-    write = AsyncMock()
     if backend == "icom":
         radio = CoreRadio("127.0.0.1", model="IC-7300")
         radio._connected, radio._civ_transport = True, object()
+        write = AsyncMock()
         monkeypatch.setattr(radio, "_send_civ_raw", write)
         module = icom_poller
     elif backend == "rigctld":
         radio = rigctld_radio.RigctldClientRadio(host="127.0.0.1")
+        write = create_autospec(radio._transport.command)
         monkeypatch.setattr(radio._transport, "command", write)
         module = rigctld_radio
     else:
         radio = YaesuCatRadio("/dev/null", profile=config, audio_driver=MagicMock())
         radio._transport._connected = True
         radio.radio_state.active = "SUB"
+        write = AsyncMock()
         monkeypatch.setattr(radio._transport, "write", write)
         module = yaesu_poller
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -453,8 +455,7 @@ async def test_control_run_admits_next_off_while_level_write_is_unsettled(path):
         start_ptt_submission=MagicMock(
             side_effect=lambda _on, _owner: asyncio.create_task(accept_release())
         ),
-        cancel_pending_ptt=MagicMock(),
-        owner_disconnect=AsyncMock(return_value=ManagedTxOutcome.REJECTED),
+        start_owner_disconnect=lambda _owner: asyncio.create_task(accept_release()),
     )
     path.server._production_managed_tx_port = SimpleNamespace(authority=authority)
     path.handler._managed_tx_authority = path.server._managed_tx_authority()

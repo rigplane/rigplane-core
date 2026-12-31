@@ -14,9 +14,8 @@ after the session attaches, once more after another fact-free
 generation -- and each time the requester gets a refusal (409, a raised
 ``_ManagedPttRefused``, ``ERJCTED``), never silence, while the wire
 stays clean. The press is still held when the radio returns; the idle
-release then is accepted by the unconditional seats and refused, again
-explicitly, by the momentary WebSocket seat. Only a new press made
-after the return keys, and its release unkeys.
+release then is accepted by every seat as a no-op (MOR-6828). Only a new
+press made after the return keys, and its release unkeys.
 
 Red proof: with ``ManagedTxComposition._provider_generation_changed``
 no longer poisoning the provider, every press below is admitted and the
@@ -160,17 +159,18 @@ async def _press_refused(ingress: str, ctx: _IngressContext) -> None:
 
 
 async def _release_idle(ingress: str, ctx: _IngressContext) -> None:
-    """Release while nothing is held: the wire stays clean on every ingress.
+    """Release while nothing is held: taken on every ingress, the wire stays clean.
 
-    The unconditional seats (latched HTTP, rigctld) accept an idle release;
-    the momentary WebSocket seat refuses it -- there is no held PTT to end --
-    with an explicit admission refusal, not silence.
+    MOR-6828: the momentary WebSocket seat takes an idle release as a no-op,
+    as the unconditional seats (latched HTTP, rigctld) always did, instead of
+    refusing it with an admission rejection.
     """
     if ingress == "http":
         await _http_tx_command(ctx.server, "force_off")
     elif ingress == "ws":
-        with pytest.raises(_ManagedPttRefused, match="managed PTT admission rejected"):
-            await ctx.ws._enqueue_command("ptt_off", {})  # noqa: SLF001
+        before = list(ctx.actuator.wire)
+        assert await ctx.ws._enqueue_command("ptt_off", {}) == {}  # noqa: SLF001
+        assert ctx.actuator.wire == before
     else:
         assert ingress == "rigctld"
         assert (await _rigctld_unkey(ctx)).error == HamlibError.OK
