@@ -44,12 +44,15 @@ class PeerLink:
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._received = 0
+        #: When the peer was last heard, up to one sample early: no silence is
+        #: measured too short.
         self._heard_at = clock()
         #: Since when, and when last, there was a media frame for the peer.
         self._media_since = self._media_at = float("-inf")
         self._in_break = False
         self._break_ended_at: float | None = None
         self._sampled_at: float | None = None
+        self._stamped_at: float | None = None
         #: ``(arrival, arrival - stamp)``, offsets rising: the first is the smallest.
         self._offsets: deque[tuple[float, float]] = deque()
 
@@ -61,15 +64,24 @@ class PeerLink:
         self._media_at = now
 
     def sample(self, received: int) -> None:
-        """Take the count of the peer's packets; called about ten times a second."""
-        now = self._sampled_at = self._clock()
+        """Take the count of the peer's packets; called about 50 times a second."""
+        now = self._clock()
+        last_sample = self._sampled_at
+        if last_sample is None or self._samples_lost(now):
+            last_sample = self._heard_at = now  # what came meanwhile is not known
+        self._sampled_at = now
+        self._watch(now)
         if received != self._received:
             if self._in_break:
                 self._in_break = False
                 self._break_ended_at = now
             self._received = received
-            self._heard_at = now
-            return
+            self._heard_at = last_sample
+
+    def _samples_lost(self, now: float) -> bool:
+        return self._sampled_at is None or now - self._sampled_at > _SAMPLE_LOST_S
+
+    def _watch(self, now: float) -> None:
         if now - self._heard_at >= _QUIET_BREAK_S or (
             now - self._media_at <= _MEDIA_GAP_S
             and now - max(self._heard_at, self._media_since) >= _MEDIA_BREAK_S
@@ -79,20 +91,26 @@ class PeerLink:
     def judge(self, stamp_ms: int) -> Arrival | None:
         """Judge the message with this stamp, which arrives now.
 
-        ``None`` when the counters are not being read: the message then counts
-        as one without a stamp.
+        ``None`` when nothing can be told: the counters are not being read, or
+        no earlier stamp shows the offset. The message then counts as one
+        without a stamp.
         """
         now = self._clock()
+        known = (
+            self._stamped_at is not None and now - self._stamped_at <= _OFFSET_WINDOW_S
+        )
+        self._stamped_at = now
         offset = now - stamp_ms / 1000
         while self._offsets and self._offsets[-1][1] >= offset:
             self._offsets.pop()
         self._offsets.append((now, offset))
         while now - self._offsets[0][0] > _OFFSET_WINDOW_S:
             self._offsets.popleft()
-        if self._sampled_at is None or now - self._sampled_at > _SAMPLE_LOST_S:
+        if not known or self._samples_lost(now):
             return None
         age = offset - self._offsets[0][1]
         # The first messages after a break come before the next sample.
+        self._watch(now)
         ended_at = now if self._in_break else self._break_ended_at
         crossed = ended_at is not None and now - age < ended_at
         return Arrival(round(age * 1000), crossed and age >= _STALE_AGE_S)

@@ -2690,8 +2690,11 @@ class WebServer:
         for q in list(self._control_event_queues):
             if q.full():
                 # The notice would push out the oldest entry, a state delta
-                # nobody would miss. One full state in place of the queued
-                # updates makes the room (MOR-6805).
+                # nobody would miss. One full state goes in place of the queued
+                # updates; the two oldest entries make room for both (MOR-6805).
+                for _ in range(2):
+                    q.get_nowait()
+                    q.task_done()
                 with contextlib.suppress(RuntimeError):
                     self.enqueue_control_state_baseline(q)
             q.replace_matching_with_front(event, _is_managed_tx_invalidation)

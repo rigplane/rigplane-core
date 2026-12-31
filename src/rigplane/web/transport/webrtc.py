@@ -374,7 +374,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if any(amount > audio_frame for amount in audio):
                 return False
             if audio:
-                room -= audio_frame
+                room -= 2 * audio_frame  # the next one may be stereo
         own = self.buffered_bytes()
         if own + size > MEDIA_BACKLOG_FRAMES * size:
             return False

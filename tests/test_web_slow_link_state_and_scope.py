@@ -277,17 +277,21 @@ async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
         await sender
 
 
-async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queue() -> (
-    None
-):
+@pytest.mark.parametrize("notices", [0, 99], ids=["changes", "one-among-notices"])
+async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queue(
+    notices: int,
+) -> None:
     server = WebServer(None, WebConfig(radio_model="IC-7610"))
     handler = _control(server, _connection(_Channel()))
     queue = handler._event_queue
     server.register_control_event_queue(queue, leaf_deltas=True)
     hz = 14_070_000
-    while not queue.full():
+    while queue.qsize() < 100 - notices:
         hz += 1
         _observe(server, hz)
+    for _ in range(notices):
+        queue.put_nowait({"type": "notification", "message": "n"})
+    assert queue.full()
 
     server._managed_tx_document_seq += 1
     await server._publish_managed_tx_document(server._managed_tx_document_seq)
@@ -298,6 +302,8 @@ async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queu
     assert first["type"] == "full"
     state = first["data"]
     for event in events[2:]:
+        if event["type"] != "state_update":
+            continue
         state = apply_delta(state, event["data"])
     assert state["main"]["freqHz"] == hz
 

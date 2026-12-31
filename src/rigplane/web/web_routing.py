@@ -22,7 +22,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
-from rigplane.runtime._poller_types import is_tuner_stop
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
 from rigplane.runtime.local_tx_work import ReceivedWork, running_received_work
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -444,12 +443,11 @@ def api_runs_late(method: str, path: str, payload: object) -> bool:
     ends_transmission = _transmission_end_classifier(path)
     if ends_transmission is not None and ends_transmission(payload):
         return True
-    return (
-        path == "/api/v1/commands"
-        and isinstance(payload, dict)
-        and isinstance(payload.get("params"), dict)
-        and is_tuner_stop(payload.get("name"), payload["params"].get("value"))
-    )
+    if path != "/api/v1/commands" or not isinstance(payload, dict):
+        return False
+    from .handlers.control import runs_late  # noqa: TID251
+
+    return runs_late(payload.get("name"), payload.get("params", {}))
 
 
 # ---------------------------------------------------------------------------

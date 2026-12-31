@@ -52,9 +52,9 @@ _FRESH = Arrival(age_ms=20, stale=False)
 
 
 class _Peer:
-    """A peer whose clock runs ``skew`` s apart; packets are sampled at 10 Hz.
+    """A peer whose clock runs ``skew`` s apart; packets are sampled at 50 Hz.
 
-    A busy one gets sound and is heard 30 times a second, else once.
+    A busy one gets sound and is heard 50 times a second, else once.
     """
 
     def __init__(self, *, busy: bool = True, skew: float = -900.0) -> None:
@@ -63,14 +63,15 @@ class _Peer:
         self.skew = skew
         self.link = PeerLink(clock=lambda: self.now)
         self.received = 0
+        self.link.judge(self.stamp(age=0))  # the first stamp only shows the offset
 
     def run(self, seconds: float, *, heard: bool = True) -> None:
-        for tick in range(round(seconds * 10)):
-            self.now += 0.1
+        for tick in range(round(seconds * 50)):
+            self.now += 0.02
             if self.busy:
                 self.link.offer_media()
             if heard:
-                self.received += 3 if self.busy else tick % 10 == 0
+                self.received += self.busy or tick % 50 == 0
             self.link.sample(self.received)
 
     def stamp(self, *, age: float) -> int:
@@ -108,6 +109,54 @@ def test_a_short_cut_of_a_busy_link_is_seen() -> None:
     assert peer.arrives(age=1).stale
 
 
+def _silent_from(peer: _Peer, phase: int, seconds: float) -> None:
+    """Heard once more ``phase`` hundredths after a sample, then silent."""
+    for tick in range(phase + round(seconds * 100)):
+        if tick == phase:
+            peer.received += 1
+        peer.now += 0.01
+        if peer.busy:
+            peer.link.offer_media()
+        if tick % 2:
+            peer.link.sample(peer.received)
+
+
+@pytest.mark.parametrize("phase", [0, 1])
+@pytest.mark.parametrize(
+    ("busy", "seconds", "stale"),
+    [(True, 0.51, True), (True, 0.4, False), (False, 2.01, True), (False, 1.8, False)],
+    ids=["busy-cut", "busy-pause", "quiet-cut", "quiet-pause"],
+)
+def test_a_break_is_seen_wherever_the_samples_fall(
+    busy: bool, seconds: float, stale: bool, phase: int
+) -> None:
+    peer = _Peer(busy=busy)
+    peer.run(1.1)
+    peer.arrives(age=0)
+    _silent_from(peer, phase, seconds)
+    # Arrives with the first packet after the silence, before the next sample.
+    assert peer.arrives(age=0.4).stale is stale
+
+
+def test_a_stamp_without_an_earlier_one_is_not_judged() -> None:
+    link = PeerLink(clock=lambda: now)
+    now = 1000.0
+    link.sample(1)
+    for _ in range(30):
+        now += 0.1
+        link.sample(1)
+    assert link.judge(5_000) is None
+
+
+def test_a_station_that_stalls_does_not_make_a_break() -> None:
+    peer = _Peer(busy=False)
+    peer.run(2)
+    peer.now += 2.5
+    peer.received += 1
+    peer.link.sample(peer.received)
+    assert not peer.arrives(age=1).stale
+
+
 def test_a_second_cut_soon_after_the_first_is_seen() -> None:
     peer = _after_a_cut(1)
     peer.run(0.3)
@@ -132,7 +181,7 @@ def test_a_last_write_lost_on_a_healthy_link_runs_when_it_is_sent_again(
 
 
 def test_sound_that_starts_in_a_silence_does_not_make_it_a_break() -> None:
-    peer = _after_a_cut(0.8, busy=False)
+    peer = _after_a_cut(0.6, busy=False)
     peer.busy = True
     peer.run(0.2, heard=False)
     assert not peer.arrives(age=0.9).stale
@@ -308,6 +357,7 @@ async def test_cat_refuses_stale_writes_and_still_releases(
         (RigctldCommand("T", "set_ptt", ("0",), is_set=True), True),
         (RigctldCommand("U", "set_func", ("TUNER", "1"), is_set=True), False),
         (RigctldCommand("U", "set_func", ("TUNER", "0"), is_set=True), True),
+        (RigctldCommand("U", "set_func", ("tuner", "00"), is_set=True), True),
         (RigctldCommand("U", "set_func", ("NB", "0"), is_set=True), False),
         # ``w`` is not marked as a write, yet it can key the radio.
         (
@@ -358,6 +408,10 @@ _TRANSMIT = "/api/v1/managed-transmit/command"
             {"name": "set_tuner_status", "params": {"value": 2}},
             False,
         ),
+        ("POST", "/api/v1/commands", {"name": "stop_cw_text", "params": {}}, True),
+        ("POST", "/api/v1/commands", {"name": "stop_cw_text"}, True),
+        ("POST", "/api/v1/commands", {"name": "get_tuner_status"}, True),
+        ("POST", "/api/v1/commands", {"name": "send_cw_text", "params": {}}, False),
         ("POST", "/api/v1/commands", ["junk"], False),
     ],
 )
@@ -473,7 +527,6 @@ async def test_an_api_request_is_judged_when_its_end_arrives(
         await handler._handle_message(WS_OP_BINARY, ApiFrame(kind, 1, data).encode())
 
     await receive(ApiMessageType.REQ_HEAD, head.encode())
-    peer.arrives(age=0)
     peer.run(cut, heard=False)
     task = handler._requests[1].task
     await receive(ApiMessageType.REQ_BODY, b'{"text":"CQ"}')

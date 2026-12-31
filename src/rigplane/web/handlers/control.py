@@ -883,7 +883,11 @@ class _PendingControlCommand:
     refused: bool = False
 
 
-def _runs_late(name: object, params: object) -> bool:
+class _StaleCommandRefused(ControllerError):
+    """The command crossed a break of the link; logged when it arrived."""
+
+
+def runs_late(name: object, params: object) -> bool:
     """Whether a command may run however old it is (MOR-6982).
 
     Reads, and what ends or stops a transmission.
@@ -1406,7 +1410,7 @@ class ControlHandler:
                 await self._send_command_failure(
                     msg.get("id", ""),
                     str(name),
-                    ControllerError("controller_not_ready", 503),
+                    _StaleCommandRefused("controller_not_ready", 503),
                 )
                 continue
             if _starts_local_tx_work(msg):
@@ -1678,7 +1682,7 @@ class ControlHandler:
                 arrival is not None
                 and arrival.stale
                 and kind == "cmd"
-                and not _runs_late(msg.get("name"), msg.get("params") or {})
+                and not runs_late(msg.get("name"), msg.get("params") or {})
             ):
                 logger.warning(
                     "control: %s refused, %d ms old: it crossed a break of the link",
@@ -2313,7 +2317,7 @@ class ControlHandler:
             logger.warning(
                 "control: command %r failed: %s code=%s", name, exc, exc.reason.value
             )
-        else:
+        elif not isinstance(exc, _StaleCommandRefused):
             logger.warning("control: command %r failed: %s", name, exc)
         message = str(exc)
         if isinstance(exc, CwTextSendCancelledError):

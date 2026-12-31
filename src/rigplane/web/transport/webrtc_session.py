@@ -104,7 +104,7 @@ _AUDIO_SUPERSESSION_TIMEOUT_S: Final = 5.0
 _EARLY_ATTACH_RECHECK_S: Final = 0.05
 
 #: How often a peer's packet counters are read (``PeerLink.sample``).
-_LINK_SAMPLE_INTERVAL_S: Final = 0.1
+_LINK_SAMPLE_INTERVAL_S: Final = 0.02
 
 
 class WebRtcSessionError(RuntimeError):

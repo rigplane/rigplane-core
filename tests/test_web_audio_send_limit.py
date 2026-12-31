@@ -119,7 +119,8 @@ def test_spectrum_waits_until_the_audio_backlog_is_gone() -> None:
     assert scope.admits_media(3000, after_audio=True)
 
 
-def test_spectrum_leaves_room_for_the_next_audio_frame() -> None:
+@pytest.mark.parametrize("frame", [1928, 3848], ids=["mono", "stereo"])
+def test_spectrum_leaves_room_for_the_next_audio_frame(frame: int) -> None:
     media: list[_Channel] = []
     audio, audio_channel, _ = _connection("audio", media)
     scope, scope_channel, _ = _connection("scope", media)
@@ -129,7 +130,7 @@ def test_spectrum_leaves_room_for_the_next_audio_frame() -> None:
         scope_channel.bufferedAmount += 3000
 
     assert scope_channel.bufferedAmount >= 8 * 3000
-    assert audio.admits_media(1928)
+    assert audio.admits_media(frame)
 
 
 def test_reliable_messages_do_not_use_the_budget_and_are_never_refused() -> None:
