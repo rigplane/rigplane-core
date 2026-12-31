@@ -11,7 +11,8 @@ timer's ``usb_reappear`` record appears only if the timer fires).
 Five radio kinds: the Icom LAN personalities ``ic7610`` (recorded,
 MOR-3593), ``ic9700`` and ``ic7300mk2`` (declared from their capability
 profiles, MOR-3907/MOR-3910 — one generic profile-driven backend), the
-serial ``ic7300`` CI-V fake (MOR-3594) and ``ftx1`` (Yaesu CAT serial,
+serial ``ic7300`` CI-V fake (MOR-3594), the synthetic serial ``ic7110``
+CI-V fake (tier C, MOR-7004) and ``ftx1`` (Yaesu CAT serial,
 MOR-3602) — each on real endpoints; :class:`RadioBackend` is the seam
 between them.
 """
@@ -44,6 +45,7 @@ from rigplane_testkit.icom.simulator import MockIcomRadio
 from rigplane_testkit.icom.simulator_audio import TxAudioFormat
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.endpoints import PtyEndpoint, TcpEndpoint, pty_supported
+from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
 from rigplane_testkit.sim.adapters.yaesu_cat import (
     YaesuCatSerialFake,
     fidelity_for_banner,
@@ -388,10 +390,9 @@ _LAN_RADIO_MODELS: dict[str, str] = {
 }
 
 
-#: The ``19 00`` answer of a personality whose profile declares no identity token. A
-#: declared placeholder, deliberately not a model identity (it is not the CI-V address
-#: and no profile lists it), so nothing downstream can mistake it for a verified one.
-UNVERIFIED_IDENTITY_TOKEN = b"\x00"
+#: Re-exported from :mod:`rigplane_testkit.sim.identity` (shared with the
+#: serial fake's tier-C ``from_profile`` path) so ``serve.UNVERIFIED_IDENTITY_TOKEN``
+#: keeps working.
 
 
 def build_lan_personality(profile: RadioProfile, **kwargs: Any) -> MockIcomRadio:
@@ -532,9 +533,11 @@ def _lan_radio_backend(args: argparse.Namespace) -> RadioBackend:
     )
 
 
-def _ic7300_backend(args: argparse.Namespace, trace: TraceLog) -> RadioBackend:
-    """The IC-7300 simulation profile (MOR-3597) on a TCP and (where supported) PTY."""
-    fake = CivSerialFake.from_profile(_REPO_ROOT)
+def _serial_profile_backend(
+    args: argparse.Namespace, trace: TraceLog, *, radio: str, profile: str
+) -> RadioBackend:
+    """A serial simulation profile on a TCP and (where supported) PTY."""
+    fake = CivSerialFake.from_profile(_REPO_ROOT, _REPO_ROOT / profile)
     sim = fake.sim_profile
     assert sim is not None  # from_profile always keeps the profile it loaded
     tcp = TcpEndpoint(fake, host=args.bind)
@@ -563,7 +566,7 @@ def _ic7300_backend(args: argparse.Namespace, trace: TraceLog) -> RadioBackend:
 
     def _startup_fields() -> dict:
         return {
-            "radio": "IC-7300",
+            "radio": radio,
             # The profile's tier: tests/testkit/test_ic7300_conformance.py fails
             # on a divergence outside the (empty) ledger, so A is kept honest.
             "fidelity": sim.sim.fidelity,
@@ -590,6 +593,26 @@ def _ic7300_backend(args: argparse.Namespace, trace: TraceLog) -> RadioBackend:
         "silence": _ev_serial_silence,
     }
     return RadioBackend(fake, _start, _stop, _startup_fields, _state, events, vanish)
+
+
+def _ic7300_backend(args: argparse.Namespace, trace: TraceLog) -> RadioBackend:
+    """The IC-7300 simulation profile (MOR-3597) on a TCP and (where supported) PTY."""
+    return _serial_profile_backend(
+        args,
+        trace,
+        radio="IC-7300",
+        profile="rigplane_testkit/sim/profiles/ic7300.toml",
+    )
+
+
+def _ic7110_backend(args: argparse.Namespace, trace: TraceLog) -> RadioBackend:
+    """The synthetic IC-7110 profile (MOR-7004): tier C, no recording."""
+    return _serial_profile_backend(
+        args,
+        trace,
+        radio="IC-7110",
+        profile="rigplane_testkit/sim/profiles/ic7110.toml",
+    )
 
 
 # The FTX-1 sim profile, rigs/ftx1.toml and the fixtures live under the repo
@@ -688,6 +711,8 @@ def build_stack(args: argparse.Namespace) -> ServeStack:
             backend = _lan_radio_backend(args)
         elif args.radio == "ic7300":
             backend = _ic7300_backend(args, trace)
+        elif args.radio == "ic7110":
+            backend = _ic7110_backend(args, trace)
         else:
             backend = _ftx1_backend(args, trace)
     except (OSError, ValueError, RigLoadError) as exc:
