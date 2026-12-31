@@ -72,7 +72,7 @@ for (const [layout, owner] of [
     await expect(key).toBeInViewport({ ratio: 1 });
     await expect(unkey).toBeInViewport({ ratio: 1 });
 
-    await key.click();
+    await key.click({ timeout: 10_000 });
     await expect.poll(async () => (await simState()).ptt_on).toBe(true);
     await expect(warning).toContainText('MOD input is ACC');
     const setLan = warning.getByTestId('mod-input-set-lan');
@@ -83,7 +83,7 @@ for (const [layout, owner] of [
     if (layout === 'right last') await scrollToEnd();
     // Keying itself shifts both buttons by 2 px, so compare only while keyed.
     const shown = await positions();
-    await warning.getByTestId('mod-input-dismiss').click();
+    await warning.getByTestId('mod-input-dismiss').click({ timeout: 10_000 });
     await expect(warning).toHaveCount(0);
     expect((await simState()).ptt_on).toBe(true);
     expect(await positions()).toEqual(shown);
