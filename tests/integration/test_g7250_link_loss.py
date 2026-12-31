@@ -29,7 +29,8 @@ Rows:
 5. the echo of our own OFF arrives but the radio stays keyed (MOR-7035,
    pin: ``test_civ_write_echo_lan.py`` echo-stays-keyed): 5a pins the echo
    moment itself (strict xfail); 5 the rest once a real read arrived (no
-   clean receive while keyed); 5b the next OFF lands; 5c the TOT sends OFF.
+   clean receive while keyed); 5b the next OFF lands; 5c the TOT sends OFF
+   (5b and 5c strict xfail, MOR-7023 parked).
 6. USB serial: the device stops answering and then disappears while
    keyed, then returns — same assertions as row 1.
 
@@ -902,6 +903,13 @@ async def test_lan_echoed_off_without_unkey_never_publishes_receive(
 # ---------------------------------------------------------------------------
 
 
+_MOR_7023_PARKED = (
+    "MOR-7023, parked 2026-12-31; comes back only if a radio is caught "
+    "staying keyed after an accepted OFF"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_MOR_7023_PARKED)
 @pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
@@ -945,8 +953,8 @@ async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
 
 @pytest.mark.xfail(
     strict=True,
-    reason="MOR-7023, adviser ruling of 2026-12-31: Core sends nothing by itself; "
-    "waits for MOR-6462 to be reopened",
+    raises=AssertionError,
+    reason=_MOR_7023_PARKED,
 )
 @pytest.mark.realtime(reason="real UDP simulator, real time limit")
 async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) -> None:
