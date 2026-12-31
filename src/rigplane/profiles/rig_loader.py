@@ -3965,8 +3965,7 @@ def load_rig(path: Path) -> RigConfig:
     experimental = radio.get("experimental", False)
     if not isinstance(experimental, bool):
         raise RigLoadError(
-            f"{filename}: [radio].experimental must be a boolean, "
-            f"got {experimental!r}"
+            f"{filename}: [radio].experimental must be a boolean, got {experimental!r}"
         )
 
     # [radio].xiegu_model_id (MOR-4352): optional integer whose big-endian
