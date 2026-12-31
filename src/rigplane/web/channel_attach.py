@@ -21,6 +21,7 @@ control attach lands or the 5 s attach bound closes the channel.
 from __future__ import annotations
 
 import json
+import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Self, cast, get_args
@@ -34,6 +35,7 @@ __all__ = [
     "DATA_CHANNELS",
     "RIGCTL_MAX_FRAME_BYTES",
     "RIGCTL_VERSIONS",
+    "TEXT_DEFLATE_MAX_BYTES",
     "ChannelAttachedAck",
     "ChannelKind",
     "ClientChannelParams",
@@ -47,7 +49,9 @@ __all__ = [
     "TransportKind",
     "data_channel_spec",
     "data_channels_for",
+    "decode_deflated_text",
     "decode_rigctl_attach_result",
+    "encode_deflated_text",
 ]
 
 #: Client channel kinds shared by the transport adapters.
@@ -221,6 +225,36 @@ def decode_rigctl_attach_result(
     return RigctlAttachErrorV1(code, version, channel)
 
 
+#: The longest text :func:`decode_deflated_text` unpacks. A full state is about
+#: 56 kB; the limit only keeps a broken message from filling the memory.
+TEXT_DEFLATE_MAX_BYTES: Final = 4 * 1024 * 1024
+
+
+def encode_deflated_text(text: str) -> bytes:
+    """The binary form of a control text for a client that attached with
+    ``text_deflate``: its UTF-8 bytes, zlib-compressed."""
+    return zlib.compress(text.encode("utf-8"), 1)
+
+
+def decode_deflated_text(payload: bytes) -> str:
+    """The text in a binary message on a ``control`` channel attached with
+    ``text_deflate`` (the offerer side of :func:`encode_deflated_text`).
+
+    Raises :class:`ValueError` for anything else, a text over
+    :data:`TEXT_DEFLATE_MAX_BYTES` included.
+    """
+    unpacker = zlib.decompressobj()
+    try:
+        text = unpacker.decompress(payload, TEXT_DEFLATE_MAX_BYTES)
+    except zlib.error as exc:
+        raise ValueError(f"invalid compressed text: {exc}") from exc
+    if not unpacker.eof or unpacker.unused_data:
+        raise ValueError(
+            "invalid compressed text: incomplete, too long or trailing data"
+        )
+    return text.decode("utf-8")
+
+
 #: Per-transport tag carried explicitly from the adapter into the shared
 #: attach path. The shared serve never branches on the connection's
 #: concrete type; the adapter states which transport it is.
@@ -331,9 +365,9 @@ class ClientChannelParams:
     (``"primary"`` default); the shared resolve forces ``"auxiliary"``
     for non-control channels exactly as the WebSocket path always did.
     ``state_delta`` is ``2`` for MOR-4206 leaf deltas, else ``1``.
-    ``text_deflate`` (data-channel lane only, attach field of the same name):
-    the client also takes a text message as a binary one holding its UTF-8
-    bytes zlib-compressed. A WebSocket has permessage-deflate for this.
+    ``text_deflate`` (``control`` data channel only, attach field of the same
+    name): the client also takes a text as a binary message and reads it with
+    :func:`decode_deflated_text`. A WebSocket has permessage-deflate for this.
     """
 
     controller_key: str | None

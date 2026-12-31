@@ -78,6 +78,7 @@ from rigplane.web.channel_attach import (
     ClientChannelParams,
     RigctlAttachErrorV1,
     data_channels_for,
+    decode_deflated_text,
     decode_rigctl_attach_result,
 )
 from rigplane.web.handlers import rigctl
@@ -517,6 +518,7 @@ class _DcControlClient:
         *,
         state_delta: int = 2,
         role: str = "primary",
+        **fields: Any,
     ) -> dict[str, Any]:
         """Send the attach frame; return the hello that follows it."""
         assert self._channel is not None
@@ -527,6 +529,7 @@ class _DcControlClient:
                     "controller_key": key,
                     "state_delta": state_delta,
                     "role": role,
+                    **fields,
                 }
             )
         )
@@ -1067,6 +1070,50 @@ async def test_data_channel_leaf_deltas_match_websocket_size(
     for frame in dc_deltas:
         size = len(json.dumps(frame))
         assert size <= full_size // 2, (frame.get("revision"), size, full_size)
+
+
+@_webrtc
+@pytest.mark.parametrize("fields", [{}, {"text_deflate": True}], ids=["old", "asks"])
+async def test_only_a_control_client_that_asks_gets_compressed_texts(
+    tmp_path: Path, fields: dict[str, Any]
+) -> None:
+    """MOR-6805: the full state is ~56 kB; on a slow link everything waits behind it."""
+    stack = await _stand_up_stack(tmp_path)
+    dc = _DcControlClient()
+    messages: list[Any] = []
+    try:
+        await dc.connect(stack.web)
+        dc._channel.on("message", messages.append)
+        await dc.attach(await _acquire_session(stack.web.port), **fields)
+
+        def full_state() -> Any:
+            for message in messages:
+                text = (
+                    decode_deflated_text(message)
+                    if isinstance(message, bytes)
+                    else message
+                )
+                frame = json.loads(text)
+                if (
+                    frame["type"] == "state_update"
+                    and frame["data"].get("type") == "full"
+                ):
+                    return message, text
+            return None
+
+        message, text = await await_until(
+            full_state, timeout=20.0, description="the full state"
+        )
+        if fields:
+            assert isinstance(message, bytes)
+            assert len(message) < len(text) // 4
+            # Short messages stay readable text.
+            assert any(isinstance(m, str) and '"hello"' in m for m in messages)
+        else:
+            assert all(isinstance(m, str) for m in messages)
+    finally:
+        await dc.close()
+        await _tear_down_stack(stack)
 
 
 @_webrtc

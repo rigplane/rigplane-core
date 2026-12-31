@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import zlib
 from collections.abc import Sequence
 from contextlib import suppress
 from functools import cache
@@ -44,6 +43,7 @@ from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
     data_channels_for,
+    encode_deflated_text,
 )
 
 if TYPE_CHECKING:
@@ -251,7 +251,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if not self.is_alive():
                 raise EOFError("rigctl data channel closed")
         if self.text_deflate and len(text) >= TEXT_DEFLATE_MIN_CHARS:
-            self._text_channel.send(zlib.compress(text.encode("utf-8"), 1))
+            self._text_channel.send(encode_deflated_text(text))
             return
         self._text_channel.send(text)
         self._rigctl_attach_pending = False

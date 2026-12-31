@@ -135,7 +135,10 @@ if TYPE_CHECKING:
         DataChannelSpec,
         RigctlAttachErrorCode,
         RigctlAttachErrorV1,
+        TEXT_DEFLATE_MAX_BYTES,
+        decode_deflated_text,
         decode_rigctl_attach_result,
+        encode_deflated_text,
     )
     from .web.memory_api import (  # noqa: F401, TID251
         MEMORIES_QUERY_KEYS,
@@ -194,6 +197,9 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
     "RIGCTL_VERSIONS": ("rigplane.web.channel_attach", "RIGCTL_VERSIONS"),
     "RigctlAttachErrorCode": ("rigplane.web.channel_attach", "RigctlAttachErrorCode"),
     "RigctlAttachErrorV1": ("rigplane.web.channel_attach", "RigctlAttachErrorV1"),
+    "TEXT_DEFLATE_MAX_BYTES": ("rigplane.web.channel_attach", "TEXT_DEFLATE_MAX_BYTES"),
+    "decode_deflated_text": ("rigplane.web.channel_attach", "decode_deflated_text"),
+    "encode_deflated_text": ("rigplane.web.channel_attach", "encode_deflated_text"),
     "decode_rigctl_attach_result": (
         "rigplane.web.channel_attach",
         "decode_rigctl_attach_result",
@@ -534,7 +540,10 @@ __all__ = [
     "RIGCTL_VERSIONS",
     "RigctlAttachErrorCode",
     "RigctlAttachErrorV1",
+    "TEXT_DEFLATE_MAX_BYTES",
+    "decode_deflated_text",
     "decode_rigctl_attach_result",
+    "encode_deflated_text",
     "IceServer",
     "IceGatheringPolicy",
     "GATHER_TIMEOUT_S",
