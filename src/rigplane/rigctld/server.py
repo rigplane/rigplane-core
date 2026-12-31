@@ -300,12 +300,11 @@ class RigctldServer:
         )
 
     async def _release_session_tx(
-        self, session_id: str, *, channel: TxChannel | None = None
+        self, session_id: str, *, handback: asyncio.Task[Any] | None = None
     ) -> None:
         """Give a departing client's managed TX lease back at teardown.
 
-        With ``channel`` only what that channel keyed ends: the session it
-        joined lives on in its other channels.
+        ``handback`` is a release already in effect; then this only waits.
 
         The connection id is the owner identity the handler keys under
         (MOR-1014), and this is the teardown hook that makes it releasable: a
@@ -340,15 +339,13 @@ class RigctldServer:
         # ``SESSION_TX_HANDBACK_TIMEOUT_S`` is read at call time so tests
         # pinning the bound keep patching this module.
         release = getattr(self._rig_handler, "release_session_tx", None)
-        if channel is not None:
-            authority = self._managed_tx_authority
-            assert authority is not None
-            close_channel = authority.close_channel
+        if handback is not None:
+            running = handback
 
-            def close(_session_id: str) -> Awaitable[Any]:
-                return close_channel(channel)
+            def join(_session_id: str) -> Awaitable[Any]:
+                return running
 
-            release = close
+            release = join
 
         await release_managed_session_tx(
             release,
@@ -1276,6 +1273,7 @@ class RigctldServer:
         abort_link_hold: asyncio.Future[None] = loop.create_future()
         authority = self._managed_tx_authority
         tx_channel = TxChannel(session_id, cat=True, closed=channel_closed)
+        tx_handback: asyncio.Task[Any] | None = None
         graceful_quit = False
         # A TCP client always hands back its own owner. A managed channel
         # hands back only what it keyed itself.
@@ -1288,6 +1286,23 @@ class RigctldServer:
                 channel_closed is not None
                 and channel_closed.is_set()
                 and not graceful_quit
+            )
+
+        def end_tx() -> None:
+            """Cancel this connection's keys and end what it keyed, at once."""
+            nonlocal tx_handback
+            if tx_handback is None and authority is not None:
+                tx_handback = authority.close_channel(tx_channel)
+
+        # The transport reports its close before the reader below gets to it.
+        close_watch = (
+            loop.create_task(channel_closed.wait())
+            if channel_closed is not None
+            else None
+        )
+        if close_watch is not None:
+            close_watch.add_done_callback(
+                lambda watch: None if watch.cancelled() else end_tx()
             )
 
         def response_task_done(task: asyncio.Task[None]) -> None:
@@ -1528,7 +1543,7 @@ class RigctldServer:
                                 if ptt_on
                                 else None
                             ),
-                            channel=tx_channel if owner is not None else None,
+                            channel=tx_channel,
                         )
 
                 schedule_response(
@@ -1551,6 +1566,12 @@ class RigctldServer:
             closing = peer_closed()
             if channel_closed is not None:
                 channel_closed.set()
+            if close_watch is not None:
+                close_watch.cancel()
+            try:
+                end_tx()
+            except Exception:
+                logger.exception("client #%d: managed TX release failed", client_id)
             self._rate_windows.pop(client_id, None)
             if owner is None and self._command_queue is not None:
                 self._command_queue.unregister_session(session_id)
@@ -1573,11 +1594,7 @@ class RigctldServer:
                 self._retire_client_connection(
                     session_id=session_id,
                     release_tx=release_on_close,
-                    tx_channel=(
-                        tx_channel
-                        if owner is not None and authority is not None
-                        else None
-                    ),
+                    tx_handback=tx_handback,
                     unkeys=tuple(closing_unkeys.values()),
                     client_id=client_id,
                     tasks=tasks,
@@ -1595,7 +1612,7 @@ class RigctldServer:
         *,
         session_id: str,
         release_tx: bool,
-        tx_channel: TxChannel | None,
+        tx_handback: asyncio.Task[Any] | None,
         unkeys: tuple[asyncio.Future[Any], ...],
         client_id: int,
         tasks: tuple[asyncio.Task[Any], ...],
@@ -1608,10 +1625,8 @@ class RigctldServer:
         the peer.
         """
         try:
-            # First: an explicit unkey already took effect when it was read,
-            # so nothing here has to wait for one or for queued writes.
-            if tx_channel is not None:
-                await self._release_session_tx(session_id, channel=tx_channel)
+            if tx_handback is not None:
+                await self._release_session_tx(session_id, handback=tx_handback)
             if unkeys:
                 await asyncio.gather(*unkeys, return_exceptions=True)
             if tasks:

@@ -82,12 +82,12 @@ class TxAbortFence:
         self._cancellations[token] = (cancellation, self._cancellations[token][1])
         return True
 
-    def registered(self, *scopes: str | None) -> tuple[TxAbortToken, ...]:
-        """The registered tokens of ``scopes``."""
+    def registered(self, scope: str | None) -> tuple[TxAbortToken, ...]:
+        """The registered tokens of ``scope``."""
         return tuple(
             token
-            for token, (_cancellation, scope) in self._cancellations.items()
-            if scope in scopes
+            for token, (_cancellation, registered) in self._cancellations.items()
+            if registered == scope
         )
 
     def force_off(self) -> Coroutine[Any, Any, TxAbortResult]:

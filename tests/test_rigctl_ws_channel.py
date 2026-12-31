@@ -502,7 +502,10 @@ async def test_pending_key_reserves_the_session_until_it_is_released_or_closed(
 
         release.set()
         await virtual_clock.elapse(0)
-        assert sibling.sent[:2] == ["RPRT 0\n", "RPRT -9\n"]
+        answered = ["RPRT 0\n", "RPRT -9\n"]
+        if ending == "sibling-unkey":
+            answered.append("RPRT 0\n")
+        assert sibling.sent == answered
         if ending == "none":
             assert keyer.sent == ["RPRT 0\n"]
         else:

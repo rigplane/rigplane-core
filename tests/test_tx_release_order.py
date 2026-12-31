@@ -24,7 +24,7 @@ import pytest
 from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.tci.server import TciServer, TciSession
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
 from rigplane.web.transport import Connection
@@ -295,6 +295,64 @@ async def test_closing_an_auxiliary_channel_keeps_the_siblings_newer_key(
     await second.key()
     assert desk.holder() == _OWNER
     await first.close()
+    assert desk.holder() == _OWNER
+
+
+async def test_closing_the_keyer_keeps_a_siblings_waiting_press(
+    desk: SimpleNamespace,
+) -> None:
+    first, second = desk.web("web-a"), desk.web("web-b")
+    await first.key()
+    await second.receive("ptt_on")
+    await first.close()
+    assert desk.holder() is None
+    await second.dispatch()
+    assert desk.holder() == _OWNER
+    assert desk.operations() == [_ON, _OFF, _ON]
+
+
+async def test_a_tcp_client_that_quits_never_keys_afterwards(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    entered, free = blocked_tuner
+    rig = desk.rig
+    try:
+        rig.writer.write(b"U TUNER 0\nT 1\n")
+        await await_until(
+            lambda: entered.is_set() and rig.queue.pending_count == 1,
+            timeout=5.0,
+            description="the key waits behind the tuner write",
+        )
+        rig.writer.write(b"q\n")
+        await await_until(
+            lambda: not rig.fence._cancellations,  # noqa: SLF001
+            timeout=5.0,
+            description="the quit cancels the waiting key",
+        )
+    finally:
+        free.set()
+    replies = asyncio.ensure_future(rig.reader.read())
+    await await_until(replies.done, timeout=5.0, description="the connection closes")
+    assert replies.result() == b"RPRT 0\nRPRT -9\n"
+    assert _ON not in desk.operations()
+
+
+async def test_a_key_admitted_before_its_deadline_reports_what_the_radio_did(
+    desk: SimpleNamespace,
+) -> None:
+    web = desk.web("web-a")
+    write = desk.rig.lane.block_next()
+    await web.receive("ptt_on")
+    await desk.clock.elapse(9.5)
+    worker = web.start_worker()
+    await desk.clock.elapse(1.0)
+    assert desk.operations() == [_ON]
+    assert web.replies == []
+    write.set()
+    await desk.clock.elapse(0)
+    await worker
+    assert [reply["ok"] for reply in web.replies] == [True]
     assert desk.holder() == _OWNER
 
 

@@ -119,6 +119,7 @@ from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
+    ManagedTxOutcome,
     ManagedTxRefusalReason,
     submission_refusal_reason,
 )
@@ -1599,6 +1600,15 @@ class _ClientTasks(dict[asyncio.Task[None], str | None]):
         return self.keys() - other
 
 
+def _is_accepted(submission: asyncio.Task[Any]) -> bool:
+    return (
+        submission.done()
+        and not submission.cancelled()
+        and submission.exception() is None
+        and submission.result().outcome is ManagedTxOutcome.ACCEPTED
+    )
+
+
 class WebServer:
     """Asyncio HTTP + WebSocket server for the rigplane Web UI.
 
@@ -2528,11 +2538,16 @@ class WebServer:
             positive_tx_submission=submission,
         )
         try:
-            await asyncio.wait_for(
-                completion,
-                timeout=max(0.0, expires_at_monotonic - loop.time()),
+            await asyncio.wait(
+                (completion,), timeout=max(0.0, expires_at_monotonic - loop.time())
             )
+            if not (completion.done() or _is_accepted(submission)):
+                raise TimeoutError
+            # The deadline is for admission. An admitted key answers with what
+            # the radio did, which the authority's attempt timeout bounds.
+            await completion
         except BaseException:
+            completion.cancel()
             if not submission.done():
                 submission.cancel()
             await asyncio.gather(submission, return_exceptions=True)

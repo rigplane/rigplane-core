@@ -1025,8 +1025,9 @@ class ManagedTxAuthority:
     ) -> asyncio.Task[ManagedTxOutcome]:
         """Force off for one owner's end, unless shutdown already owns that.
 
-        Unlike the forced release of everything it leaves other owners' keys
-        registered. CW and tune work has no owner and is cancelled as well.
+        The caller has cancelled the keys that end with it; unlike a forced
+        release of everything this leaves the others registered. CW and tune
+        work has no owner and is cancelled as well.
         """
         release: _SubmissionCompletion | None = None
         if ends and not (
@@ -1036,7 +1037,7 @@ class ManagedTxAuthority:
             or self._closed
             or self._terminated
         ):
-            transition = self._force_off_locked(owner)
+            transition = self._force_off_locked(everyone=False)
             self._wakeup.wake()
             release = self._start_release_effects(transition, full_force=True)
 
@@ -1689,12 +1690,12 @@ class ManagedTxAuthority:
                 self._transmit_owner = owner
         return self._reduce_locked(event), False
 
-    def _force_off_locked(self, owner: str | None = None) -> ManagedTxTransition:
+    def _force_off_locked(self, *, everyone: bool = True) -> ManagedTxTransition:
         self._retry_due = None
         self._pending_abort_cleanup.append(
             self._abort_fence.force_off()
-            if owner is None
-            else self._abort_fence.cancel(self._abort_fence.registered(owner, None))
+            if everyone
+            else self._abort_fence.cancel(self._abort_fence.registered(None))
         )
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())
