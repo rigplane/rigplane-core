@@ -80,6 +80,22 @@ def get_usb_mod_level(
     )
 
 
+@expose_command_key(lambda cmd_map: "get_usb_audio_output")
+@require_cmd_map
+def get_usb_audio_output(
+    to_addr: int, from_addr: int = CONTROLLER_ADDR, *, cmd_map: CommandMap
+) -> bytes:
+    """Read the USB AF/IF sound-output selector (``1A 05`` family, MOR-7005).
+
+    The menu address varies by radio and lives in the profile; the reply
+    is that address plus one byte (00 AF, 01 IF). The matching setter
+    stays undeclared: Core never moves the operator's selector.
+    """
+    return _build_from_map(
+        cmd_map, "get_usb_audio_output", to_addr=to_addr, from_addr=from_addr
+    )
+
+
 @expose_command_key(lambda cmd_map: "set_usb_mod_level")
 @require_cmd_map
 def set_usb_mod_level(

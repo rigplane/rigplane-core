@@ -80,6 +80,7 @@ READ_FRAMES = {
     "get_dual_watch": _req("1659"),
     "get_s_meter_sql_status": _req("1501"),
     "get_s_meter": _req("1502"),
+    "get_usb_audio_output": _req("1A050111"),
     "get_transceiver_status": _req("1C00"),
     "scope_on": _req("2710"),
     "scope_data_output": _req("2711"),
@@ -191,6 +192,17 @@ class TestProfileLoads:
                 "271601",
             )
         }
+
+    def test_usb_audio_output_read_is_hand_written_and_admitted(self) -> None:
+        """The USB AF/IF read (G p.10) is a hand-written frame, admitted by
+        the receive-only list and built from the profile's own bytes."""
+        profile = get_radio_profile("IC-7110")
+        assert profile.receive_only_bodies is not None
+        assert READ_FRAMES["get_usb_audio_output"] == _req("1A050111")
+        assert bytes(profile.command_map.get("get_usb_audio_output")) == bytes.fromhex(
+            "1A050111"
+        )
+        assert READ_FRAMES["get_usb_audio_output"][4:-1] in profile.receive_only_bodies
 
     def test_every_declared_get_command_is_listed(self) -> None:
         profile = get_radio_profile("IC-7110")
