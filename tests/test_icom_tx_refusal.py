@@ -420,7 +420,7 @@ class _LostKeyAckTransport(MockTransport):
 
 
 @asynccontextmanager
-async def _lost_key_ack_radio(clock, monkeypatch):
+async def _lost_key_ack_radio(clock, monkeypatch, profile=None):
     for module in (
         _civ_rx,
         radio_module,
@@ -431,7 +431,7 @@ async def _lost_key_ack_radio(clock, monkeypatch):
         clock.scope_to(monkeypatch, module)
         # Keep sleeps timer-driven on this loop; only monotonic reads need a view.
         monkeypatch.setattr(module, "asyncio", asyncio)
-    radio = IcomRadio("", model="IC-7610")
+    radio = IcomRadio("", model="IC-7610" if profile is None else None, profile=profile)
     transport = _LostKeyAckTransport(clock)
     transport.connected = True
     radio._civ_transport = transport

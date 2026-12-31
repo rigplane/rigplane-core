@@ -46,6 +46,7 @@ from ..runtime.controller_authority import ControllerAuthority, ControllerError
 from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
     CivCommandCapable,
+    ReceiveOnlyCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
@@ -2108,6 +2109,18 @@ class RigctldHandler:
                 # BackgroundSendDropped, a local cap) stay on EINTERNAL.
                 logger.warning("rigctld: %s refused by the radio", cmd.long_cmd)
                 return _err(HamlibError.ERJCTED)
+            except tx_interlock.TxInterlockRefusal as exc:
+                # A receive-only profile refuses TX before the wire on every
+                # seat (managed, unmanaged, deferred): a refusal, not an
+                # internal error. Other interlock reasons keep today's
+                # answer. PTT off never raises, so polling goes on.
+                if getattr(exc, "reason_code", None) == "receive_only":
+                    logger.warning(
+                        "rigctld: %s refused: radio profile is receive-only",
+                        cmd.long_cmd,
+                    )
+                    return _err(HamlibError.ERJCTED)
+                raise
             except ReceiverNotSelectedError:
                 # MOR-3591: the target receiver is not the selected one and
                 # has no per-receiver address, so Core refused it before the
@@ -2812,6 +2825,10 @@ class RigctldHandler:
         is bounded by that owner's own teardown and by the max key-down
         watchdog, which is exactly where MOR-1175 put it.
         """
+        if on and isinstance(self._radio, ReceiveOnlyCapable):
+            # A receive-only profile refuses the key before any owner or
+            # supervisor question (MOR-7010): PTT off keeps its present way.
+            self._radio.refuse_tx_if_receive_only("PTT on")
         managed = bind_managed_tx(self._radio, "rigctld", session_id)
         if managed is None:
             if on and refuse_key_without_owner(self._radio, "rigctld", session_id):
