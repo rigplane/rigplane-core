@@ -81,12 +81,15 @@ class _Web:
         )
         await self._clock.elapse(0)
 
-    async def dispatch(self) -> None:
-        """Let the channel's worker reach everything received so far."""
+    def start_worker(self) -> asyncio.Task[None]:
         self._commands.put_nowait(None)
-        worker = asyncio.create_task(
+        return asyncio.create_task(
             self.handler._run_commands(self._commands)  # noqa: SLF001
         )
+
+    async def dispatch(self) -> None:
+        """Let the channel's worker reach everything received so far."""
+        worker = self.start_worker()
         await self._clock.elapse(0)
         await worker
 
@@ -323,17 +326,16 @@ async def test_a_press_after_a_release_is_not_lost_to_it(
     web, other = desk.web("web-a"), desk.web("web-b")
     cat = desk.cat()
     await web.key()
-    await desk.clock.elapse(0)
     async with desk.authority._lock:  # noqa: SLF001
         if release_from == "web":
             await other.receive("ptt_off")
         else:
             await cat.send("T 0")
         await web.receive("ptt_on")
-        dispatch = asyncio.create_task(web.dispatch())
+        worker = web.start_worker()
         await desk.clock.elapse(0)
     await desk.clock.elapse(0)
-    await dispatch
+    await worker
     assert desk.operations() == [_ON, _OFF, _ON]
     assert desk.holder() == _OWNER
 
