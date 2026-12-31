@@ -545,11 +545,11 @@ async def test_rigctld_split_write_publishes_fresh_tx_target(
             fix.store,
         )
         radio.set_state_change_callback(
-            lambda name, data: poller.refresh_relative_tx_target(
-                data.get("paths", [])
+            lambda name, data: (
+                poller.refresh_relative_tx_target(data.get("paths", []))
+                if name == "state_store_changed"
+                else None
             )
-            if name == "state_store_changed"
-            else None
         )
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000
@@ -627,11 +627,11 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
             fix.store,
         )
         radio.set_state_change_callback(
-            lambda name, data: poller.refresh_relative_tx_target(
-                data.get("paths", [])
+            lambda name, data: (
+                poller.refresh_relative_tx_target(data.get("paths", []))
+                if name == "state_store_changed"
+                else None
             )
-            if name == "state_store_changed"
-            else None
         )
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000

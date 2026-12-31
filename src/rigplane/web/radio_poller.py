@@ -3985,7 +3985,9 @@ class RadioPoller:
             shift_value, shift_unknown = self._tx_target_input(snapshot, shift_path)
             shift_alias = shift_path.receiver_alias
             if shift_alias is not None:
-                alias_value, alias_unknown = self._tx_target_input(snapshot, shift_alias)
+                alias_value, alias_unknown = self._tx_target_input(
+                    snapshot, shift_alias
+                )
                 if shift_unknown is not None and alias_unknown is None:
                     shift_value, shift_unknown = alias_value, None
                 elif (
