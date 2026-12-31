@@ -87,6 +87,18 @@ class TxKey:
     worker: asyncio.Task[Any] | None = None
 
 
+@dataclass(eq=False, slots=True)
+class _KeptKey:
+    """A key of ours after its release, until the radio reads receive.
+
+    A radio may accept PTT-off and keep transmitting (MOR-7023).
+    """
+
+    released_at: float
+    #: The radio read transmit after it had accepted the release.
+    on_air: bool = False
+
+
 class RadioTxProbe(Protocol):
     """The radio's PTT readback, as the composition observes it (MOR-3537)."""
 
@@ -351,6 +363,8 @@ class ManagedTxAuthority:
         # MOR-6459: pending release diagnostic, settlement time and provider.
         self._release_check: tuple[ActuationDiagnostic, float, int | None] | None = None
         self._last_release: ReleaseRecord | None = None
+        self._kept_key: _KeptKey | None = None
+        self._repeated_offs: dict[EffectToken, _KeptKey] = {}
         self._release_readback_is_current = release_readback_is_current
         self._release_drained = asyncio.Event()
         self._release_drained.set()
@@ -1209,8 +1223,16 @@ class ManagedTxAuthority:
     def _write_check(self, effect: ManagedTxEffect, limit: float | None) -> WriteCheck:
         """``limit`` ends the time in which a key may be written."""
         holds = partial(self.is_effect_current, effect.token, effect.operation)
+        # A repeated OFF is for its key alone. Once the radio has read receive,
+        # or something else began, a transmission is not that key any more.
+        repeated = self._repeated_offs.pop(effect.token, None)
         check = WriteCheck(
-            ready=lambda: not self._is_past(limit) and holds(), holds=holds
+            ready=lambda: (
+                not self._is_past(limit)
+                and (repeated is None or repeated is self._kept_key)
+                and holds()
+            ),
+            holds=holds,
         )
         if effect.operation is not ActuationOperation.FORCE_RECEIVE:
             self._on_write = (effect.token, check)
@@ -1394,6 +1416,7 @@ class ManagedTxAuthority:
             self._reduce_locked(ForceOff(None, self._attempt_id_locked()))
         else:
             self._notify_changed_locked()
+        self._kept_key = None
         self._wakeup.wake()
         self._start_abort_cleanup()
 
@@ -1668,6 +1691,15 @@ class ManagedTxAuthority:
             return self._release_ours_locked(), True
         if (
             action == "ptt_up"
+            and (kept := self._kept_key) is not None
+            and kept.on_air
+            and self._state_is_clean_locked()
+        ):
+            # Its holder has asked for the end already: whoever asks again
+            # cuts nobody.
+            return self._repeat_off_locked(kept), False
+        if (
+            action == "ptt_up"
             and owner is not None
             and self._state.intent.kind is ManagedTxIntentKind.RX
             and not self._abort_fence.unrecorded_tx
@@ -1747,6 +1779,76 @@ class ManagedTxAuthority:
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
         return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
 
+    def _repeat_off_locked(self, kept: _KeptKey) -> ManagedTxTransition:
+        """One more OFF for a kept key; the state stays clean, nothing is owed.
+
+        The effect gets an epoch of its own, or the lane would take it for the
+        release it has already carried out.
+        """
+        assert self._provider_generation is not None
+        self._state = replace(self._state, effect_epoch=self._state.effect_epoch + 1)
+        token = EffectToken(
+            self._provider_generation,
+            self._state.effect_epoch,
+            self._attempt_id_locked(),
+        )
+        self._repeated_offs[token] = kept
+        return ManagedTxTransition(
+            self._state,
+            ManagedTxOutcome.ACCEPTED,
+            (ManagedTxEffect(ActuationOperation.FORCE_RECEIVE, token),),
+        )
+
+    def note_radio_reading(self) -> None:
+        """The radio just reported its PTT; receive ends the kept key.
+
+        It has to be noted at once: the probe only ever shows the latest
+        reading, and the next one may be the operator's microphone.
+        """
+        kept = self._kept_key
+        if (
+            kept is not None
+            and self._radio_tx_reading_since(kept.released_at) is RadioTxReading.RECEIVE
+        ):
+            self._end_kept_key()
+
+    def _end_kept_key(self) -> None:
+        kept, self._kept_key = self._kept_key, None
+        if (
+            kept is not None
+            and kept.on_air
+            and self._state.notice == RELEASE_UNCONFIRMED_NOTICE
+        ):
+            self._state = replace(self._state, notice=None)
+            self._notify_changed_locked()
+
+    def _track_kept_key_locked(
+        self, event: ManagedTxEvent, before: ManagedTxState, *, was_sent: bool
+    ) -> None:
+        was_tx = before.intent.kind is not ManagedTxIntentKind.RX
+        is_tx = self._state.intent.kind is not ManagedTxIntentKind.RX
+        refused = (
+            isinstance(event, ActuationSettled)
+            and event.result is ActuationResult.REJECTED
+        )
+        if was_tx and not is_tx:
+            self._kept_key = (
+                _KeptKey(self._clock()) if was_sent and not refused else None
+            )
+        elif (is_tx and not was_tx) or isinstance(event, ReleaseGivenUp):
+            self._kept_key = None
+
+    def _note_still_transmitting_locked(self) -> None:
+        """The radio accepted our release and still reads transmit."""
+        kept = self._kept_key
+        if kept is None or kept.on_air or not self._state_is_clean_locked():
+            return
+        kept.on_air = True
+        self._state = replace(
+            self._state, last_error=None, notice=RELEASE_UNCONFIRMED_NOTICE
+        )
+        self._notify_changed_locked()
+
     def _note_tot_cut_locked(self) -> None:
         """Name the TOT cut about to fire: one WARNING line (MOR-4978).
 
@@ -1825,6 +1927,7 @@ class ManagedTxAuthority:
     def note_local_tx_start(self) -> None:
         """Close the pending readback window synchronously as local keying starts."""
         self._note_release(None)
+        self._kept_key = None
 
     def _note_release(self, reading: RadioTxReading | None) -> None:
         """Record how the pending release ended; report only, never act."""
@@ -1898,11 +2001,13 @@ class ManagedTxAuthority:
         self._notify_changed_locked()
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:
-        transition = reduce_managed_tx(self._state, event)
-        changed = transition.state != self._state
+        before, was_sent = self._state, not self._on_waits()
+        transition = reduce_managed_tx(before, event)
+        changed = transition.state != before
         was_clean = self._state_is_clean_locked()
         release_was_owed = self._release_is_owed_locked()
         self._state = transition.state
+        self._track_kept_key_locked(event, before, was_sent=was_sent)
         if not release_was_owed and self._release_is_owed_locked():
             # This release is for what began before it; what begins while it
             # finishes is ours again (MOR-6200).
@@ -1987,11 +2092,13 @@ class ManagedTxAuthority:
                         )
                         for operation in (AbortOperation.STOP_CW,)
                     ]
+                check = self._write_check(effect, expires_at_monotonic)
+                kept = self._kept_key
                 settled = await self._lane.settle(
-                    effect,
-                    deadline_monotonic=deadline,
-                    is_current=self._write_check(effect, expires_at_monotonic),
+                    effect, deadline_monotonic=deadline, is_current=check
                 )
+                if check.received and kept is self._kept_key:
+                    self._end_kept_key()
                 if (
                     settled is None
                     and effect.operation is not ActuationOperation.FORCE_RECEIVE
@@ -2112,6 +2219,8 @@ class ManagedTxAuthority:
                     ):
                         reading = self._radio_tx_reading_since(since)
                     self._note_release(reading)
+                    if reading is RadioTxReading.TRANSMIT:
+                        self._note_still_transmitting_locked()
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
         if tot_cut:

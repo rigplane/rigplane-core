@@ -65,6 +65,8 @@ class WriteCheck:
     #: The check this one was built on, told of the write as well.
     origin: Callable[[], bool] | None = None
     written: bool = False
+    #: The backend confirmed this PTT-off by reading the radio in receive.
+    received: bool = False
 
     def __call__(self) -> bool:
         return self.ready()
@@ -78,6 +80,13 @@ def note_written(is_current: Callable[[], bool] | None, written: bool = True) ->
     """
     while isinstance(is_current, WriteCheck):
         is_current.written = written
+        is_current = is_current.origin
+
+
+def note_received(is_current: Callable[[], bool] | None) -> None:
+    """A backend's report that it confirmed this PTT-off by reading receive."""
+    while isinstance(is_current, WriteCheck):
+        is_current.received = True
         is_current = is_current.origin
 
 
