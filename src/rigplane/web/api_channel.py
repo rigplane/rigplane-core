@@ -391,6 +391,8 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
                 'null or absent only on the keyless "api" channel',
                 "role": '"primary" when absent',
                 "state_delta": "1 | 2; 2 (leaf deltas) when absent",
+                "text_deflate": "control only: long texts may come as binary "
+                "messages, zlib over UTF-8; false when absent",
             },
         ),
         "attach_ack": _payload_contract(
