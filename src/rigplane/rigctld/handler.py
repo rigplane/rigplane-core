@@ -81,7 +81,7 @@ from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime.callable_support import split_tx_routes_unselected_selector
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_ingress import bind_managed_tx, refuse_key_without_owner
-from ..runtime.managed_tx_state import ManagedTxRefusalReason
+from ..runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
 from ..runtime.managed_tx_submission import (
     ManagedKeyRefused,
     ManagedKeySetupError,
@@ -544,11 +544,10 @@ class _RigctldCommandExecutor:
             raise _RigctldCommandFailure(HamlibError.EIO) from exc
         if (
             not on
-            and receipt.transition.reason is ManagedTxRefusalReason.TX_HELD_BY_OTHER
+            and receipt.outcome is ManagedTxOutcome.REJECTED
+            and receipt.transition.state.intent.kind is not ManagedTxIntentKind.RX
         ):
-            # Another program keyed the radio and keeps it (MOR-6926): success
-            # would say that the radio receives, and so would the next ``t``.
-            raise _RigctldCommandFailure(HamlibError.ERJCTED)
+            raise self.handler._refuse_foreign_unkey()
         return CommandExecutionResult()
 
     async def _execute_managed_tuner(
@@ -2791,6 +2790,24 @@ class RigctldHandler:
                 "rigctld: forced unkey failed for session %s", session_id, exc_info=True
             )
 
+    def _refuse_foreign_unkey(self) -> _RigctldCommandFailure:
+        """The answer to an unkey under a transmission it does not end (MOR-6926).
+
+        Success would say that the radio receives. So would the next ``t``,
+        for as long as an earlier unkey of this session is still assumed.
+        """
+        session_id = self._session_id()
+        for assumed in self._command_service.pending_overlays(
+            source="rigctld",
+            session_id=session_id,
+            path=FieldPath.global_("tx_state", "ptt"),
+        ):
+            if assumed.value is False:
+                self._command_service.expire_command(
+                    assumed.command_id, source="rigctld", session_id=session_id
+                )
+        return _RigctldCommandFailure(HamlibError.ERJCTED)
+
     async def _route_ptt(self, on: bool, *, session_id: str | None) -> None:
         """Key or unkey the rig, through the supervisor when the rig has one.
 
@@ -2820,15 +2837,15 @@ class RigctldHandler:
         happened tells WSJT-X it is transmitting when it is not.
 
         **Facade bound, unkey declined.** ``STALE``: nothing is keyed, or the
-        lease belongs to somebody else. This answers ``RPRT 0`` and writes
-        nothing, and both halves are the decision, not an oversight. Nothing is
-        written because rigctld holds no privileged surface (MOR-1175): a raw
+        lease belongs to somebody else. Nothing is written in either case,
+        because rigctld holds no privileged surface (MOR-1175): a raw
         ``set_ptt(False)`` here would be precisely the unsupervised bypass the
         facade exists to close, taking another owner's transmission down behind
         the supervisor's back and leaving that owner's lease — and its
-        watchdog — believing the rig is still keyed. ``RPRT 0`` because the
-        command *was* processed and the supervisor declined it by policy, while
-        WSJT-X reads a nonzero RPRT mid-sequence as a hard rig-control failure.
+        watchdog — believing the rig is still keyed. With nothing keyed the
+        answer is ``RPRT 0``: WSJT-X reads a nonzero RPRT mid-sequence as a
+        hard rig-control failure. Under somebody else's lease it is a refusal
+        (MOR-6926): the rig transmits, and success would deny it.
         The corner this leaves — a rig keyed by an owner rigctld cannot reach —
         is bounded by that owner's own teardown and by the max key-down
         watchdog, which is exactly where MOR-1175 put it.
@@ -2864,9 +2881,11 @@ class RigctldHandler:
             raise _RigctldCommandFailure(HamlibError.ERJCTED)
         logger.warning(
             "rigctld: managed TX declined the unkey (%s) — the lease is not "
-            "this session's and rigctld does not force; reporting RPRT 0",
+            "this session's and rigctld does not force",
             transition.outcome,
         )
+        if transition.snapshot.owner is not None:
+            raise self._refuse_foreign_unkey()
 
     async def _cmd_set_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:

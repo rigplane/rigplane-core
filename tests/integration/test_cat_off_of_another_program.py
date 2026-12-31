@@ -81,5 +81,8 @@ async def test_off_from_another_program_is_refused_and_tells_the_truth(
 
     await _unkey(holder)
     await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    # Read before the off: its own success would answer the ``t`` after it.
+    async with asyncio.timeout(_GATE_TIMEOUT_S):
+        while await second.ask("t") != "0":
+            await asyncio.sleep(0.05)
     assert await second.ask("T 0") == "RPRT 0"
-    assert await second.ask("t") == "0"

@@ -213,7 +213,7 @@ async def test_sibling_cat_release_revokes_a_key_waiting_in_the_queue(
     assert desk.holder() is None
     assert keyer.ws.sent == ["RPRT -9\n"]
     # MOR-6926: nothing was on the air, so the sibling's success is true.
-    assert "RPRT 0\n" in sibling.ws.sent and "RPRT -9\n" not in sibling.ws.sent
+    assert sibling.ws.sent == ["RPRT 0\n", "RPRT 0\n"]  # the tuner, the off
 
 
 async def test_cat_release_revokes_a_received_web_press(desk: SimpleNamespace) -> None:
