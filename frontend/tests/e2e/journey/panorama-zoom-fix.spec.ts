@@ -323,6 +323,54 @@ test('IC-7610: passband overlay survives CTR↔FIX at ±250k, LSB 3 kHz, after a
   }
 });
 
+test('Horizontal scroll and axis scroll send no set_freq, a vertical notch sends one per plot (MOR-6998)', async ({ page }, info) => {
+  const port = journeyPort(18945);
+  const server = await startJourneyServer(port, 14_250_000,
+    ['--model', 'IC-705', '--evidence', info.outputPath('radio.jsonl')], 'tests/e2e/panorama_web_server.py');
+  const watch = watchPanoramaErrors(page);
+  const commands: WsCommand[] = [];
+  page.on('websocket', socket => {
+    if (new URL(socket.url()).pathname !== '/api/v1/ws') return;
+    socket.on('framesent', ({ payload }) => {
+      if (typeof payload !== 'string') return;
+      const message = JSON.parse(payload) as WsCommand;
+      if (message.type === 'cmd' && message.name === 'set_freq') commands.push(message);
+    });
+  });
+  try {
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
+    await expect(page.locator('.waterfall-content .tune-line')).toBeVisible({ timeout: 30_000 });
+    const start = commands.length;
+    let steps = 0;
+    for (const selector of ['.spectrum-area', '.waterfall-content', '.freq-axis']) {
+      const surface = page.locator(selector);
+      await expect(surface).toBeVisible();
+      const box = await surface.boundingBox();
+      if (!box) throw new Error(`Missing bounds for ${selector}`);
+      await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.6);
+      const wheel = async (x: number, y: number, tunes: boolean) => {
+        const hit = await surface.evaluateHandle(element => {
+          const receipt = { seen: false };
+          element.addEventListener('wheel', () => { receipt.seen = true; }, { capture: true, once: true, passive: true });
+          return receipt;
+        });
+        await page.mouse.wheel(x, y);
+        await expect.poll(() => hit.evaluate(receipt => receipt.seen)).toBe(true);
+        await hit.dispose();
+        if (tunes) {
+          steps++;
+          await expect.poll(() => commands.length - start).toBe(steps);
+        }
+        await observePanorama(page, 300);
+        expect(commands.slice(start)).toHaveLength(steps);
+      };
+      if (selector !== '.freq-axis') await wheel(50, 0, false);
+      await wheel(0, -100, selector !== '.freq-axis');
+    }
+    expectPanoramaClean(watch);
+  } finally { await server.kill(); }
+});
+
 interface FixCrop {
   port: number;
   radioState: () => Promise<{ main: { freqHz: number } }>;

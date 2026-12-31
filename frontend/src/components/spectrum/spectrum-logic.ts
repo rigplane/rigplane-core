@@ -9,6 +9,61 @@ export function freqTickDecimals(tickSpacingHz: number): number {
   return Math.min(6, 3 + Math.ceil(Math.log10(1000 / Math.max(tickSpacingHz, 1))));
 }
 
+// --- Wheel tuning ---
+type WheelState = Readonly<{
+  phase: 'idle' | 'probe' | 'x' | 'y' | 'drop';
+  time: number;
+  sumX: number;
+  sumY: number;
+  residue: number;
+  step: number;
+}>;
+
+export const idleWheel: WheelState = {
+  phase: 'idle', time: -Infinity, sumX: 0, sumY: 0, residue: 0, step: 0,
+};
+
+export function startsWheelSequence(state: WheelState, time: number): boolean {
+  return time - state.time >= 250;
+}
+
+export function wheelPacket(event: Pick<WheelEvent,
+  'timeStamp' | 'deltaMode' | 'deltaX' | 'deltaY' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'altKey' | 'defaultPrevented'
+>) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return null;
+  const { deltaMode, timeStamp: time, shiftKey } = event;
+  const scale = deltaMode === 0 ? 1 : deltaMode === 1 ? 40 : deltaMode === 2 ? 800 : NaN;
+  const x = event.deltaX * scale;
+  const y = event.deltaY * scale;
+  if (!Number.isFinite(time) || !Number.isFinite(x) || !Number.isFinite(y) || (!x && !y)) return null;
+  if (shiftKey) return { time, x: x || y, y: 0, shiftKey, notch: false };
+  const notch = x === 0 && (deltaMode !== 0 || Math.abs(y) >= 32
+    || (Math.abs(y) >= 4 && !Number.isInteger(y)));
+  return { time, x, y, shiftKey, notch };
+}
+
+export function advanceWheel(previous: WheelState, packet: NonNullable<ReturnType<typeof wheelPacket>>): WheelState {
+  const { time, x, y, shiftKey, notch } = packet;
+  const state = startsWheelSequence(previous, time) ? idleWheel : previous;
+  const next = { ...state, time, step: 0 };
+  if (state.phase === 'drop' || state.phase === 'x') return next;
+  if (shiftKey) return { ...next, phase: 'x' };
+  const step = y > 0 ? -1 : 1;
+  if (state.phase === 'y') {
+    if (Math.abs(x) > Math.abs(y)) return next;
+    if (notch) return { ...next, step };
+    const residue = state.residue * y < 0 ? y : state.residue + y;
+    return Math.abs(residue) >= 32 ? { ...next, residue: 0, step } : { ...next, residue };
+  }
+  const sumX = state.sumX + Math.abs(x);
+  const sumY = state.sumY + Math.abs(y);
+  if (sumX >= 6 && sumX > 1.5 * sumY) return { ...next, phase: 'x' };
+  if ((notch && sumX === 0) || (sumY >= 32 && sumY >= 2.5 * sumX)) {
+    return { ...next, phase: 'y', residue: 0, step };
+  }
+  return { ...next, phase: 'probe', sumX, sumY };
+}
+
 // --- Drag helpers ---
 export function getDragInterval(speed: number): number {
   if (speed > 600) return 700;

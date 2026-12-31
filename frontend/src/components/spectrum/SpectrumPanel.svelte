@@ -74,10 +74,14 @@
   } from '$lib/radio/passband';
   import { getPassbandGeometry } from './passband-geometry';
   import {
+    advanceWheel,
     freqTickDecimals,
+    idleWheel,
     isRadioOwnedWindowScope as isRadioOwnedWindowScopeFn,
     isSpanDisabledScope,
     nativeWidthFromSpanChoice,
+    startsWheelSequence,
+    wheelPacket,
   } from './spectrum-logic';
   import { PanoramaViewportCenter } from './panorama-motion';
   import { hasCommandModifier } from '../../components-v2/layout/keyboard-map';
@@ -1800,18 +1804,84 @@
   }
 
   // --- Scroll-to-tune (mouse wheel on spectrum/waterfall) ---
+  let wheel = idleWheel;
+  let wheelOrigin: HTMLElement | null = null;
+  let wheelIdentity = '';
+
+  function wheelKey(current: SpectrumAuthority | null): string {
+    return JSON.stringify([selectedScopeId, current?.providerGeneration, current?.receiver,
+      runtime.controlSession.epoch, current?.mode, scopeMode]);
+  }
+
+  function dropWheel(time = wheel.time): void {
+    wheel = { ...idleWheel, phase: 'drop', time };
+  }
+
+  $effect(() => {
+    const key = wheelKey(spectrumAuthority);
+    if (wheelOrigin && key !== wheelIdentity) dropWheel();
+  });
+
+  function wheelPlot(target: EventTarget | null): HTMLElement | null {
+    if (!(target instanceof Element) || target.closest('button, select, input, a, [role="dialog"]')) return null;
+    if (spectrumArea?.contains(target)) return spectrumArea;
+    if (waterfallContent?.contains(target)) return waterfallContent;
+    return null;
+  }
+
+  function captureWheel(event: WheelEvent): void {
+    const packet = wheelPacket(event);
+    if (!packet) return;
+    const plot = wheelPlot(event.target);
+    if (startsWheelSequence(wheel, packet.time)) {
+      wheel = idleWheel;
+      wheelOrigin = plot;
+      wheelIdentity = plot ? wheelKey(spectrumAuthority) : '';
+    }
+    if (!plot || plot !== wheelOrigin || wheel.phase === 'drop'
+      || event.buttons !== 0 || dragCapture || resizeCapture || splitCapture) {
+      dropWheel(packet.time);
+    }
+  }
+
   function handleWheel(event: WheelEvent): void {
-    event.preventDefault();
-    if (scopeGestureBlocked) return;
+    const packet = wheelPacket(event);
+    if (!packet || !wheelOrigin || event.currentTarget !== wheelOrigin || wheel.phase === 'drop') return;
+    const rect = wheelOrigin.getBoundingClientRect();
     const current = readAuthority();
+    if (wheelKey(current) !== wheelIdentity || (rect.width > 0 && rect.height > 0
+      && (event.clientX < rect.left || event.clientX >= rect.right
+        || event.clientY < rect.top || event.clientY >= rect.bottom))) {
+      dropWheel(packet.time);
+      return;
+    }
+    if (event.cancelable) event.preventDefault();
+    wheel = advanceWheel(wheel, packet);
+    if (!wheel.step || scopeGestureBlocked) return;
     const step = getTuningStep();
     if (current?.frequencyHz === null || current?.frequencyHz === undefined
       || !Number.isSafeInteger(step) || step <= 0) return;
-    const frequency = snapFrequency(current.frequencyHz + (event.deltaY > 0 ? -step : step));
+    const frequency = snapFrequency(current.frequencyHz + wheel.step * step);
     // MOR-1425 review B1: a fixed one-step relative gesture (like digit-tuning
     // wheel ticks), not an absolute target — keep the accumulate path.
     if (frequency !== null) vfoHandlers.onFreqChange(frequency, current.receiver, 'step');
   }
+
+  $effect(() => {
+    const plots = [spectrumArea, waterfallContent];
+    const onBlur = () => dropWheel();
+    const onVisibility = () => { if (document.hidden) dropWheel(); };
+    window.addEventListener('wheel', captureWheel, { capture: true, passive: true });
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    for (const plot of plots) plot?.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      window.removeEventListener('wheel', captureWheel, true);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      for (const plot of plots) plot?.removeEventListener('wheel', handleWheel);
+    };
+  });
 
   // --- Drag-to-pan (grab and slide the spectrum window) ---
   function handleDragStart(event: PointerEvent): void {
@@ -2174,7 +2244,6 @@
   data-passband-gates={passbandGatesJson}
   data-filter-rule={spectrumAuthority?.rule?.kind ?? 'none'}
   tabindex="-1"
-  onwheel={handleWheel}
   style:--scope-tune-line={resolvedColorRoles.tuneLine}
   style:--scope-passband-fill={resolvedColorRoles.passbandFill}
   style:--scope-passband-edge={resolvedColorRoles.passbandEdge}
