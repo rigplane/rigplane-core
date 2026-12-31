@@ -114,6 +114,7 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
+from ..runtime.local_tx_work import received_work_is_current
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
@@ -7150,6 +7151,24 @@ class WebServer:
             )
             return
 
+        authority = self._managed_tx_authority()
+        received = received_work_is_current.set(
+            authority.receive_work()
+            if isinstance(authority, ManagedTxAuthority)
+            else None
+        )
+        try:
+            await self._run_http_commands(path, writer, headers, reader)
+        finally:
+            received_work_is_current.reset(received)
+
+    async def _run_http_commands(
+        self,
+        path: str,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
         payload = await self._read_json_object(writer, headers, reader)
         if payload is None:
             return

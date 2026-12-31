@@ -523,10 +523,11 @@ class ManagedTxAuthority:
     def receive_work(self) -> Callable[[], bool]:
         """Mark the receipt of a CW or tune frame.
 
-        The returned check turns false with the next forced release. Such work
-        has no owner, so one owner's release does not touch it.
+        The returned check turns false with the next forced release, and with
+        the close of a connection that transmits, which also stops such work
+        already running. Work has no owner: a plain release does not touch it.
         """
-        return partial(self._abort_fence.is_current, self._abort_fence.issue())
+        return partial(self._abort_fence.is_work_current, self._abort_fence.issue())
 
     def _is_past(self, limit: float | None) -> bool:
         return limit is not None and self._clock() >= limit

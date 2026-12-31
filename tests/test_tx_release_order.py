@@ -23,6 +23,7 @@ import pytest
 
 from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.controller_authority import ControllerError
+from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority, TxChannel
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_fence import TxAbortFence
@@ -243,6 +244,46 @@ async def test_forced_release_revokes_received_cw_text(desk: SimpleNamespace) ->
     await desk.authority.submit_force_off()
     await web.dispatch()
     assert ran == []
+
+
+async def test_a_transmitting_channel_that_closes_revokes_received_cw_text(
+    desk: SimpleNamespace,
+) -> None:
+    """Its forced release stops CW already running; text still waiting is no different."""
+    keyer, other = desk.web("web-a"), desk.web("web-b")
+    ran: list[Any] = []
+
+    async def record(msg: dict[str, Any], **_: Any) -> None:
+        ran.append(msg["name"])
+
+    await keyer.key()
+    other.handler._handle_message = record
+    await other.receive("send_cw_text", text="CQ")
+    await keyer.close()
+    await other.dispatch()
+    assert ran == []
+
+
+async def test_forced_release_revokes_a_tune_received_over_http(
+    desk: SimpleNamespace,
+) -> None:
+    received: list[Any] = []
+
+    async def run(*_: Any) -> None:
+        received.append(received_work_is_current.get())
+
+    server = SimpleNamespace(
+        _radio=desk.rig.radio,
+        _managed_tx_authority=lambda: desk.authority,
+        _run_http_commands=run,
+    )
+    await WebServer._handle_http_commands(  # noqa: SLF001
+        cast(WebServer, server), "/api/v1/commands", cast(Any, None)
+    )
+    (is_current,) = received
+    assert is_current()
+    await desk.authority.submit_force_off()
+    assert not is_current()
 
 
 async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission(

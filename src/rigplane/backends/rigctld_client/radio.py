@@ -1850,7 +1850,9 @@ class RigctldClientRadio:
         try:
             await self._set_ptt(False, is_current=is_current)
         except RigctldCommandError as exc:
-            raise CommandRejectedError(str(exc)) from exc
+            if exc.refused:
+                raise CommandRejectedError(str(exc)) from exc
+            raise
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:

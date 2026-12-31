@@ -653,8 +653,8 @@ async def test_tokened_write_cannot_cross_replacement_during_drain(
 @pytest.mark.parametrize("operation", list(ActuationOperation), ids=lambda op: op.value)
 @pytest.mark.parametrize(
     "reply",
-    [b"RPRT 0\n", b"RPRT -6\n", b"malformed\n"],
-    ids=["accepted", "rprt_error", "malformed"],
+    [b"RPRT 0\n", b"RPRT -6\n", b"RPRT -9\n", b"malformed\n"],
+    ids=["accepted", "io_error", "refused", "malformed"],
 )
 async def test_managed_actuator_uses_canonical_rigctld_outcomes(
     operation: ActuationOperation, reply: bytes
@@ -680,7 +680,8 @@ async def test_managed_actuator_uses_canonical_rigctld_outcomes(
             )
             assert result.result is expected
             if operation is ActuationOperation.FORCE_RECEIVE:
-                assert result.delivered is (reply != b"malformed\n")
+                # An I/O error on the daemon's side may mean the rig never got it.
+                assert result.delivered is (reply in (b"RPRT 0\n", b"RPRT -9\n"))
             # MOR-2862: a confirmed FORCE_RECEIVE also reads ``t`` back.
             expected_commands = (
                 ["T 0", "t"]

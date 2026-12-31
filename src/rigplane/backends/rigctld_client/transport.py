@@ -277,8 +277,18 @@ def _dump_state_preamp_index(lines: list[str]) -> int | None:
     return index + _DUMP_STATE_SCALARS_AFTER_FILTERS
 
 
+#: Hamlib results that refuse a command for good: invalid, not implemented,
+#: rejected by the rig, not available, not possible on this VFO. The others
+#: (I/O, time-out, bus) say that the rig may never have got it.
+_REFUSALS = frozenset({-1, -4, -9, -11, -12})
+
+
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
+
+    @property
+    def refused(self) -> bool:
+        return self.code in _REFUSALS
 
     def __init__(self, command: str, code: int) -> None:
         self.command = command
