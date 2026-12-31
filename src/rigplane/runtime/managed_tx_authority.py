@@ -530,14 +530,14 @@ class ManagedTxAuthority:
         """
         return partial(self._abort_fence.is_current, self._abort_fence.issue())
 
+    def _is_past(self, limit: float | None) -> bool:
+        return limit is not None and self._clock() >= limit
+
     def _key_is_live(self, key: TxKey) -> bool:
         closed, worker = key.channel.closed, key.worker
         return (
             self._abort_fence.is_registered(key.token)
-            and (
-                key.expires_at_monotonic is None
-                or self._clock() < key.expires_at_monotonic
-            )
+            and not self._is_past(key.expires_at_monotonic)
             and (closed is None or not closed.is_set())
             and (worker is None or not (worker.done() or worker.cancelling()))
         )
@@ -777,10 +777,7 @@ class ManagedTxAuthority:
                             return ManagedTxTransition(
                                 self._state, ManagedTxOutcome.REJECTED
                             ), None
-                        if (
-                            expires_at_monotonic is not None
-                            and self._clock() >= expires_at_monotonic
-                        ):
+                        if self._is_past(expires_at_monotonic):
                             return ManagedTxTransition(
                                 self._state, ManagedTxOutcome.REJECTED
                             ), None
@@ -839,7 +836,11 @@ class ManagedTxAuthority:
                                 if controller_effects:
                                     self._controller_effects = controller_effects
                             execution = asyncio.create_task(
-                                self._execute(transition.effects, full_force=full_force)
+                                self._execute(
+                                    transition.effects,
+                                    full_force=full_force,
+                                    expires_at_monotonic=expires_at_monotonic,
+                                )
                             )
                         if not admitted.done():
                             admitted.set_result(transition)
@@ -1155,8 +1156,17 @@ class ManagedTxAuthority:
             return True
 
     def is_effect_current(
-        self, token: EffectToken, operation: ActuationOperation | AbortOperation
+        self,
+        token: EffectToken,
+        operation: ActuationOperation | AbortOperation,
+        *,
+        expires_at_monotonic: float | None = None,
     ) -> bool:
+        """Whether the effect may still be written; read again at the write.
+
+        ``expires_at_monotonic`` is the limit of the key behind an ON. A
+        release has none.
+        """
         if operation is ActuationOperation.FORCE_RECEIVE:
             return not (self._closing or self._closed or self._terminated) and not (
                 self._shutdown_termination is not None
@@ -1167,6 +1177,8 @@ class ManagedTxAuthority:
             operation = ActuationOperation.FORCE_RECEIVE
         if operation is not ActuationOperation.FORCE_RECEIVE:
             if self._shutdown_requested or self._provider_retiring:
+                return False
+            if self._is_past(expires_at_monotonic):
                 return False
             if self._started_by is not None:
                 key, epoch = self._started_by
@@ -1921,7 +1933,11 @@ class ManagedTxAuthority:
         return transition
 
     async def _execute(
-        self, effects: tuple[ManagedTxEffect, ...], *, full_force: bool
+        self,
+        effects: tuple[ManagedTxEffect, ...],
+        *,
+        full_force: bool,
+        expires_at_monotonic: float | None = None,
     ) -> ActuationSettled | None:
         original_effects = effects
         original_settlement = None
@@ -1946,13 +1962,31 @@ class ManagedTxAuthority:
                         )
                         for operation in (AbortOperation.STOP_CW,)
                     ]
-                if settled := await self._lane.settle(
+                settled = await self._lane.settle(
                     effect,
                     deadline_monotonic=deadline,
                     is_current=partial(
-                        self.is_effect_current, effect.token, effect.operation
+                        self.is_effect_current,
+                        effect.token,
+                        effect.operation,
+                        expires_at_monotonic=expires_at_monotonic,
                     ),
+                )
+                if (
+                    settled is None
+                    and effect.operation is not ActuationOperation.FORCE_RECEIVE
+                    and self._is_past(expires_at_monotonic)
                 ):
+                    # The lane drops a stale effect in silence, because what
+                    # made it stale releases it. Nothing follows a passed
+                    # limit, so settle it here: back to receive, and refused.
+                    settled = ActuationSettled(
+                        effect.token,
+                        effect.operation,
+                        ActuationResult.REJECTED,
+                        "the key expired before its write",
+                    )
+                if settled is not None:
                     events.append(settled)
                     if settled.operation is ActuationOperation.FORCE_RECEIVE:
                         _log_release_attempt(settled)

@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import itertools
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,14 +23,26 @@ import pytest
 
 from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.controller_authority import ControllerError
-from rigplane.runtime.managed_tx_authority import TxChannel
-from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
+from rigplane.runtime.managed_tx_authority import ManagedTxAuthority, TxChannel
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.runtime.managed_tx_state import (
+    AbortOperation,
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+    ManagedTxActuationRefused,
+    ManagedTxIntentKind,
+    ManagedTxOutcome,
+    ManagedTxRefusalReason,
+)
 from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
 from rigplane.web.transport import Connection
 from rigplane.ws import WS_OP_TEXT
+from test_managed_tx_authority import FakeConfigStore
 from test_rigctl_ws_channel import (
     _OWNER,
     _channel,
@@ -484,6 +496,131 @@ async def test_a_closed_channel_does_not_write_its_admitted_key(
     assert not lane.guards[-1]()
     write.set()
     await desk.authority.close_channel(channel)
+    assert desk.holder() is None
+
+
+class _Wire:
+    """A radio link that can be busy; it asks once more right before it writes."""
+
+    def __init__(self) -> None:
+        self.free = asyncio.Event()
+        self.free.set()
+        self.written: list[ActuationOperation] = []
+
+    def abort_applicable(self, operation: AbortOperation) -> bool:
+        return False
+
+    async def actuate(
+        self,
+        token: EffectToken,
+        operation: ActuationOperation | AbortOperation,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ActuationResult:
+        await self.free.wait()
+        if not is_current():
+            raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
+        assert isinstance(operation, ActuationOperation)
+        self.written.append(operation)
+        return ActuationResult.ACCEPTED
+
+
+@pytest.fixture
+async def link(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
+    """The real authority and lane over a link that can be busy."""
+    now, wire = asyncio.get_running_loop().time, _Wire()
+    authority = ManagedTxAuthority(
+        ManagedTxEffectLane(wire, clock=now),
+        FakeConfigStore(None),
+        TxAbortFence(),
+        provider_generation=7,
+        clock=now,
+    )
+
+    def key(operation: ActuationOperation, limit: float, **hook: Any) -> Any:
+        if operation is _ON:
+            return authority.start_ptt_submission(
+                True, _OWNER, expires_at_monotonic=now() + limit, **hook
+            )
+        return authority.start_transmit_on_submission(
+            expires_at_monotonic=now() + limit
+        )
+
+    yield SimpleNamespace(
+        authority=authority,
+        wire=wire,
+        clock=virtual_clock,
+        now=now,
+        key=key,
+        intent=lambda: authority._state.intent.kind,  # noqa: SLF001
+    )
+    wire.free.set()
+    await (await authority.submit_force_off()).wait_settlement()
+    await authority.close()
+
+
+@pytest.mark.parametrize("operation", [_ON, ActuationOperation.TRANSMIT_ON])
+async def test_an_admitted_key_is_not_written_after_its_limit(
+    link: SimpleNamespace, operation: ActuationOperation
+) -> None:
+    link.wire.free.clear()
+    receipt = await link.key(operation, 0.5)
+    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+    await link.clock.elapse(0.6)
+    link.wire.free.set()
+    await link.clock.elapse(0)
+    settled = await receipt.wait_settlement()
+    assert settled.result is ActuationResult.REJECTED
+    assert link.intent() is ManagedTxIntentKind.RX
+    await link.clock.elapse(10)
+    assert link.wire.written == [_OFF]
+
+
+async def test_a_limit_that_passes_before_the_lane_takes_the_key_refuses_it(
+    link: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stall() -> bool:
+        monkeypatch.setattr(link.authority, "_clock", lambda: link.now() + 1.0)
+        return True
+
+    receipt = await link.key(_ON, 0.5, before_on=stall)
+    settled = await receipt.wait_settlement()
+    assert settled.result is ActuationResult.REJECTED
+    assert link.intent() is ManagedTxIntentKind.RX
+    await link.clock.elapse(10)
+    assert link.wire.written == [_OFF]
+
+
+@pytest.mark.parametrize("operation", [_ON, ActuationOperation.TRANSMIT_ON])
+async def test_a_key_written_in_time_outlives_its_limit(
+    link: SimpleNamespace, operation: ActuationOperation
+) -> None:
+    receipt = await link.key(operation, 0.5)
+    settled = await receipt.wait_settlement()
+    assert settled.result is ActuationResult.ACCEPTED
+    await link.clock.elapse(10)
+    assert link.intent() is not ManagedTxIntentKind.RX
+    assert link.wire.written == [operation]
+
+
+async def test_a_press_that_expires_at_the_write_is_answered_as_refused(
+    desk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, wire = asyncio.get_running_loop().time, _Wire()
+    monkeypatch.setattr(desk.authority, "_clock", now)
+    monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    web = desk.web("web-a")
+    await web.receive("ptt_on")
+    await desk.clock.elapse(9.5)
+    wire.free.clear()
+    worker = web.start_worker()
+    await desk.clock.elapse(0.6)
+    assert web.replies == []
+    wire.free.set()
+    await desk.clock.elapse(0)
+    await worker
+    assert _ON not in wire.written
+    assert [reply["ok"] for reply in web.replies] == [False]
     assert desk.holder() is None
 
 
