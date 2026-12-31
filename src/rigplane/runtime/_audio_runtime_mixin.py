@@ -880,13 +880,13 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     raise ConnectionError(
                         "Audio transport rebuild superseded during standby"
                     )
-                self._audio_standby = None
 
             transport = standby or IcomTransport()
             audio_sock = getattr(self, "_audio_sock_pending", None)
             try:
                 if standby is not None:
                     task.result()
+                    self._audio_standby = None
                 else:
                     await transport.connect(
                         self._host,
@@ -896,24 +896,18 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                         sock=audio_sock,
                     )
             except BaseException as exc:
-                if (
-                    standby is not None
-                    or getattr(transport, "_udp_transport", None) is not None
-                ):
-                    # Release the advertised port without saving an unused send_seq.
-                    # Standby owns its socket even before connection_made.
-                    with _suppress(Exception):
-                        await transport.disconnect()
-                    self._audio_sock_pending = None
-                elif audio_sock is not None:
-                    audio_sock.close()
-                    self._audio_sock_pending = None
+                if standby is None:
+                    if getattr(transport, "_udp_transport", None) is not None:
+                        with _suppress(Exception):
+                            await transport.disconnect()
+                    elif audio_sock is not None:
+                        audio_sock.close()
                 if isinstance(exc, OSError):
                     raise ConnectionError(
                         f"Failed to connect audio port {self._audio_port}: {exc}"
                     ) from exc
                 raise
-            else:
+            finally:
                 if audio_sock is not None:
                     self._audio_sock_pending = None
 

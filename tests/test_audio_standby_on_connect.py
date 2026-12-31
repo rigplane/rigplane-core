@@ -458,8 +458,13 @@ async def test_start_rx_rediscovers_silent_port_on_standby_socket(monkeypatch) -
             await radio.start_rx(lambda _packet: None)
         types = [struct.unpack_from("<H", pkt, 4)[0] for pkt in tapped]
         assert types.count(PacketType.ARE_YOU_THERE) == 1
-        assert udp is not None and udp.is_closing()
+        assert radio._audio_standby is standby
         assert radio._audio_transport is radio._audio_stream is None
+        sim._begin_audio_silence(0)
+        await radio.start_rx(lambda _packet: None)
+        assert radio._audio_transport is standby
+        assert udp is not None and standby._udp_transport is udp
+        await radio.stop_rx()
 
 
 @pytest.mark.timeout(120)
@@ -551,6 +556,8 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
         assert radio._audio_transport is radio._audio_stream is None
         assert caplog.text.count("LAN audio channel unavailable") == 1
 
+        with pytest.raises(DiscoveryTimeout):
+            await radio.start_rx(lambda _packet: None)
         tapped = _tap_raw_send(standby)
         ping = _replayed_radio_ping(standby)
         assert sim._audio_proto is not None
@@ -562,12 +569,10 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
             description="late PING answered on the advertised audio port",
         )
         assert standby._packet_queue.empty()
-        with pytest.raises(DiscoveryTimeout):
-            await radio.start_rx(lambda _packet: None)
-        assert standby._udp_transport is None
     finally:
         await radio.disconnect()
         await sim.stop()
+    assert standby._udp_transport is None
 
 
 @pytest.mark.timeout(60)
