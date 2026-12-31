@@ -733,6 +733,7 @@ async def test_an_unkey_under_a_latched_transmission_is_refused(
 
     assert await rig.reader.readline() == b"RPRT -9\n"
     assert rig.lane.effects == before
+    await (await rig.authority.submit_force_off()).wait_settlement()
 
 
 @pytest.mark.timeout(30)
