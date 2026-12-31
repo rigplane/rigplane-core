@@ -154,8 +154,7 @@ async def test_lan_late_wakeup_leaves_a_gap(clock: VirtualClock) -> None:
         await fake.stream.stop_rx()
     assert fake.stream.get_audio_stats()["late_playout_packets_dropped"]
     _assert_ordered(fake.output)
-    offsets = set(_content_offsets(fake.output))
-    assert len(offsets) == 1
+    assert set(_content_offsets(fake.output)) == {0}
 
 
 @virtual_clock
@@ -185,12 +184,61 @@ async def test_lan_opus_positions_come_from_the_toc(clock: VirtualClock) -> None
         await clock.elapse(0.122)
     finally:
         await fake.stream.stop_rx()
-    assert [(_span(p).start, _span(p).samples) for _, p in fake.output] == [
+    spans = [_span(p) for _, p in fake.output]
+    assert [(span.start, span.samples) for span in spans] == [
         (0, 960),
         (960, 1920),
         (2880, 1920),  # codec concealment
-        (4800, 960),
+        (0, 960),  # nobody knows how long the lost packet was
     ]
+    assert spans[2].generation < spans[3].generation
+
+
+@pytest.mark.parametrize("lost", [{50}, {51}, {50, 51}, {51, 60, 71, 83, 95}])
+@virtual_clock
+async def test_lan_loss_in_unflagged_blocks_keeps_the_positions(
+    clock: VirtualClock, lost: set[int]
+) -> None:
+    """The G7250 sends 1364 + 556 bytes per block and does not flag the first."""
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(
+        fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT, rx_sample_rate=48_000
+    )
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in range(200):
+            await clock.elapse(index // 2 / 50 - clock.now)
+            if index not in lost:
+                fake.send_unflagged(index, 556 if index % 2 else 1364)
+        await clock.elapse(0.5)
+    finally:
+        await fake.stream.stop_rx()
+    received = [(media_index(p), _span(p)) for _, p in fake.output if not p.concealed]
+    assert len(received) == 200 - len(lost)
+    assert {
+        span.start - (index // 2 * 960 + index % 2 * 682) for index, span in received
+    } == {0}
+    assert len({span.generation for _, span in received}) == 1
+
+
+@virtual_clock
+async def test_lan_loss_before_the_block_layout_is_known_starts_a_new_generation(
+    clock: VirtualClock,
+) -> None:
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(
+        fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT, rx_sample_rate=48_000
+    )
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in (0, 2, 3, 4, 5):
+            fake.send_unflagged(index, 556 if index % 2 else 1364)
+        await clock.elapse(0.5)
+    finally:
+        await fake.stream.stop_rx()
+    spans = [_span(p) for _, p in fake.output if not p.concealed]
+    assert spans[0].generation < spans[1].generation
+    assert [span.start for span in spans[1:]] == [0, 682, 960, 1642]
 
 
 @virtual_clock

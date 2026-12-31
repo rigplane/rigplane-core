@@ -361,6 +361,7 @@ _RX_HEADROOM = 0.040
 _RX_LATE_GRACE = 0.040
 # The radio sends 20 ms blocks: a later fragment is early by its place in one.
 _RX_BLOCK = 0.020
+_RX_MAX_FRAGMENTS = 4
 _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
@@ -460,6 +461,12 @@ class _RxPlayoutBuffer:
         self._block_durations: list[float] = []
         self._fragment_pattern: tuple[float, ...] = ()
         self._fragment_phase = 0
+        # Durations of the last consecutive datagrams of a stream whose idents
+        # do not flag the first fragment of a block (G7250).
+        self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
+        self._run_next = 0
+        # A lost datagram's duration was only a guess.
+        self._gap_unknown = False
         self._buffer: dict[int, _RxDatagram] = {}
         self._payload_bytes = 0
         self._next_seq: int | None = None
@@ -678,6 +685,25 @@ class _RxPlayoutBuffer:
             < _RX_MAX_DATAGRAMS
         ):
             self._block_durations.append(duration)
+        if self._block_start is None:
+            self._learn_repetition(seq, duration)
+
+    def _learn_repetition(self, seq: int, duration: float) -> None:
+        """Take whole blocks whose fragment sizes came twice in a row."""
+        if seq != self._run_next:
+            self._run.clear()
+        self._run.append(duration)
+        self._run_next = seq + 1
+        run = list(self._run)
+        for count in range(1, len(run) // 2 + 1):
+            blocks = sum(run[-count:]) / _RX_BLOCK
+            if (
+                run[-count:] == run[-2 * count : -count]
+                and abs(blocks - round(blocks)) < 1e-6
+            ):
+                self._fragment_pattern = tuple(run[-count:])
+                self._fragment_phase = seq + 1
+                return
 
     def push(self, packet: AudioPacket, now: float) -> None:
         size = len(packet.data)
@@ -911,8 +937,7 @@ class _RxPlayoutBuffer:
             self._last_duration = duration
             self._last_ident = datagram.packet.ident
             self._opus_plc = datagram.opus_plc
-            if self._frame_bytes:
-                self._learn_fragments(seq, datagram.packet.ident, duration)
+            self._learn_fragments(seq, datagram.packet.ident, duration)
             self._silence_elapsed = 0.0
             if not expired:
                 self._resuming = False
@@ -929,6 +954,7 @@ class _RxPlayoutBuffer:
         if datagram is not None:
             self.stale_count += 1
         else:
+            self._gap_unknown |= not self._fragment_pattern
             self._missed[seq] = missed_at
             if len(self._missed) > _RX_MAX_DATAGRAMS:
                 self._missed.pop(next(iter(self._missed)))
@@ -959,6 +985,10 @@ class _RxPlayoutBuffer:
         if not self._frame_bytes:
             duration = _opus_timing(packet.data)[0]  # a PLC packet may differ
         samples = round(duration * self._sample_rate)
+        if self._gap_unknown and not packet.concealed:
+            self._gap_unknown = False
+            self._covered = starts_at
+            self._positions.restart()
         passed = round((starts_at - self._covered) * self._sample_rate)
         if passed > 0:
             self._positions.skip(passed)
@@ -992,6 +1022,7 @@ class _RxPlayoutBuffer:
         """Re-anchor after a pause of unknown length."""
         self._media_at = self._covered = at
         self._lag = self._moved = 0.0
+        self._gap_unknown = False
         self._positions.restart()
 
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
