@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -22,12 +21,13 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
+from rigplane.core.tx_target import KnownTxTarget, TxTarget, UnknownTxTarget
 from rigplane.core.types import CivFrame
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.runtime.radio import IcomRadio
 from rigplane.tci_adapter.notifier import project_state
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.server import WebServer
@@ -677,23 +677,32 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shift_code", [0x11, 0x12], ids=["DUP-", "DUP+"])
 async def test_repeater_shift_dup_gives_unknown_tx_target(
-    shift_code: int, monkeypatch: pytest.MonkeyPatch
+    shift_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
     """MOR-7029: RX publishes as TX only under a fresh simplex reading.
 
     A missing or stale shift fails closed like any other input, and a
     fresh DUP- / DUP+ contradicts instead of publishing RX. Every row
-    publishes through the live refresh path, never by hand.
+    publishes through the live refresh path, never by hand. Each DUP
+    transition records every target the refresh recomputes and asserts
+    none of them is a known frequency: without the one-batch 0F apply,
+    the split half notifies first and the stale simplex combination
+    publishes RX as the transmit frequency before the shift half
+    corrects it.
     """
     async with _unknown_letter_usb_session("IC-705", monkeypatch) as fix:
         radio, sim, poller, store = fix.radio, fix.sim, fix.poller, fix.store
-        radio.set_state_change_callback(
-            lambda name, data: poller.refresh_relative_tx_target(
-                data.get("paths", [])
-            )
-            if name == "state_store_changed"
-            else None
-        )
+        recomputed: list[TxTarget] = []
+
+        def _on_change(name: str, data: dict[str, Any]) -> None:
+            if name != "state_store_changed":
+                return
+            poller.refresh_relative_tx_target(data.get("paths", []))
+            recomputed.append(poller._compute_tx_target())
+
+        radio.set_state_change_callback(_on_change)
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000
         await fix.poll_pair()
@@ -731,12 +740,12 @@ async def test_repeater_shift_dup_gives_unknown_tx_target(
                 path=shift_path,
                 value=0,
                 source=SourceMetadata(source="test", provider="test"),
-                timestamp_monotonic=time.monotonic() - 60.0,
+                timestamp_monotonic=virtual_clock.now - 60.0,
                 max_age=1.0,
                 provider_generation=store.provider_generation,
             )
         )
-        store.mark_stale_due()
+        store.mark_stale_due(now=virtual_clock.now)
         poller.refresh_relative_tx_target([str(shift_path)])
         assert poller._compute_tx_target() == UnknownTxTarget(reason="stale")
         payload = build_public_state_payload_from_snapshot(
@@ -750,7 +759,31 @@ async def test_repeater_shift_dup_gives_unknown_tx_target(
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._frequency
         )
+        # Simplex -> DUP-: one 0F reply notifies once, so the only target
+        # the transition recomputes is the contradiction, never RX as TX.
+        del recomputed[:]
         await inject_0f(shift_code)
+        assert len(recomputed) == 1
+        assert not any(isinstance(t, KnownTxTarget) for t in recomputed)
+        assert poller._compute_tx_target() == UnknownTxTarget(reason="contradiction")
+        payload = build_public_state_payload_from_snapshot(
+            store.snapshot(), radio=radio, receiver_count=1
+        )
+        assert payload["txTarget"] == {
+            "status": "unknown",
+            "reason": "contradiction",
+        }
+        # Split ON -> DUP-: the split half must not combine with the old
+        # simplex reading and publish RX as the transmit frequency first.
+        sim._split_on = True
+        await radio.send_civ(0x0F)
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._unselected_frequency
+        )
+        del recomputed[:]
+        await inject_0f(shift_code)
+        assert len(recomputed) == 1
+        assert not any(isinstance(t, KnownTxTarget) for t in recomputed)
         assert poller._compute_tx_target() == UnknownTxTarget(reason="contradiction")
         payload = build_public_state_payload_from_snapshot(
             store.snapshot(), radio=radio, receiver_count=1

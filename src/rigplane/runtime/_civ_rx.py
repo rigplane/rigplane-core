@@ -2857,6 +2857,45 @@ class CivRuntime:
                     ),
                 )
 
+        if frame.command == 0x0F and len(observations) > 1:
+            # MOR-7029: one 0F reply carries the split and repeater-shift
+            # halves of a single reading (plus an occasional power-on
+            # re-stamp). Applying them one by one notifies between the
+            # two: with split ON and a fresh simplex reading, a DUP-
+            # reply first publishes split OFF, combines it with the old
+            # simplex reading and publishes RX as the known transmit
+            # frequency, and only the shift half corrects it afterwards.
+            # One batch, one notification.
+            pending: list[Observation] = []
+            for observation in observations:
+                try:
+                    self.flush_due_meter_observations(
+                        now=observation.timestamp_monotonic
+                    )
+                    if self._record_coalesced_meter_observation(observation):
+                        continue
+                    pending.append(observation)
+                except Exception:
+                    logger.warning(
+                        "civ-rx: state-store apply failed for %s",
+                        observation.path,
+                        exc_info=True,
+                    )
+            try:
+                changeset = self._host._state_store.apply_batch(tuple(pending))
+                for observation in pending:
+                    self._record_scheduler_result_for_observation(
+                        observation,
+                        changeset,
+                    )
+                self._notify_state_store_changed(changeset)
+            except Exception:
+                logger.warning(
+                    "civ-rx: state-store batch apply failed for 0x0F",
+                    exc_info=True,
+                )
+            return
+
         for observation in observations:
             try:
                 self.flush_due_meter_observations(now=observation.timestamp_monotonic)
