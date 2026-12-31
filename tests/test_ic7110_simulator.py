@@ -654,6 +654,13 @@ async def test_unasked_selected_frames_do_not_reach_main(
             )
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
+            # Such a frame is still a sign of life.
+            heard = radio.last_valid_frame_monotonic
+            await clock.elapse(1.0)
+            fake.emit(_literal("FEFEE0BA00" + "0040070700" + "FD"))
+            await clock.elapse(0.5)
+            assert heard is not None
+            assert radio.last_valid_frame_monotonic > heard
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -683,6 +690,14 @@ async def test_main_read_timeout_uses_fresh_cache(
             with pytest.raises(TimeoutError):
                 await _read(clock, radio.get_mode())
             assert await _read(clock, radio.get_mode()) == ("USB", 1)
+            fake.lose_next_answer(0x26)
+            assert await _read(clock, radio.get_mode()) == ("USB", 1)
+            # An answer to the poll fills the same value: no direct read of
+            # the new frequency came before the lost one.
+            fake.frequency_hz = _FREQ_2M
+            await _read(clock, radio.send_civ(0x25, data=b"\x00", wait_response=True))
+            fake.lose_next_answer(0x25)
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_2M
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -987,8 +1002,14 @@ async def test_older_dual_rx_models_read_main_direct(
             await clock.elapse(0.5)
             fake.lose_next_answer(0x25)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            # SUB's IF width (1A 03) is not MAIN's filter number either.
+            fake.emit(_literal(f"FEFEE0{addr:02X}1A03" + "20" + "FD"))
+            await clock.elapse(0.5)
+            assert radio._state_cache.filter_width not in (None, 1)
             fake.lose_next_answer(0x26)
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            fake.lose_next_answer(0x26)
+            assert await _read(clock, radio.get_filter(0)) == 1
 
             _assert_only_profile_reads(radio._profile, fake)
             await _assert_ptt_keys_as_before(clock, radio, fake)
@@ -1066,6 +1087,29 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}
             assert bytes.fromhex("2500") in bodies
             assert bytes.fromhex("03") not in bodies
+
+            # The operator presses SUB and Core has not heard of it: the plain
+            # answer is SUB's, the check after it says so, and MAIN's last
+            # value answers; without one the read times out.
+            fake.select_main()
+            await _read(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
+            fake.select_sub()
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert bytes.fromhex("03") in {
+                raw[4:-1] for raw in fake.wire_frames[before:]
+            }
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            fake.select_main()
+            await _read(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
+            fake.select_sub()
+            radio._state_cache.invalidate_mode()
+            before = len(fake.wire_frames)
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_mode(0))
+            assert bytes.fromhex("04") in {
+                raw[4:-1] for raw in fake.wire_frames[before:]
+            }
 
             _assert_only_profile_reads(radio._profile, fake)
         finally:

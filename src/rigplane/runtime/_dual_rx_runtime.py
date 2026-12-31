@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from rigplane.audio.route import profile_data_mode_count
 
@@ -45,6 +45,7 @@ from rigplane.commands import (
 from rigplane.commands import (
     parse_selected_mode_response as _parse_selected_mode_response,
 )
+from rigplane.core.acquisition_scheduler import AcquisitionQuery
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
@@ -72,11 +73,29 @@ from rigplane.runtime.tx_interlock import check_receive_only_frame
 _CMD_VFO = 0x07
 # Bound on the connect-time / on-demand 0x07 0xD2 selection read (MOR-3591).
 _SELECTION_READ_TIMEOUT_S = 1.0
-# The poll paths a direct MAIN read compares against the fallback record
-# (the scheduler's own spelling; the receiver-alias spelling is checked
-# too, as in ``SelectedReadFallback._observed_since``).
-_MAIN_FREQ_PATH = FieldPath.active("main", "freq_mode", "freq_hz")
-_MAIN_MODE_PATH = FieldPath.active("main", "freq_mode", "mode")
+
+
+class _MainRead(NamedTuple):
+    """One value ``get_freq(0)`` / ``get_mode_info(0)`` reads for MAIN."""
+
+    operation: str
+    path: FieldPath
+    own_command: str
+    plain_command: str
+
+
+_MAIN_FREQ_READ = _MainRead(
+    "get_freq",
+    FieldPath.active("main", "freq_mode", "freq_hz"),
+    "get_selected_freq",
+    "get_freq",
+)
+_MAIN_MODE_READ = _MainRead(
+    "get_mode_info",
+    FieldPath.active("main", "freq_mode", "mode"),
+    "get_selected_mode",
+    "get_mode",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -417,120 +436,127 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             and all(cmd_map.has(name) for name in command_names)
         )
 
-    def _plain_read_stands_in(
-        self,
-        path: FieldPath,
-        selected_command: str,
-        *,
-        operation: str,
-        after_timeout: bool,
-    ) -> bool:
+    def _plain_read_stands_in(self, read: _MainRead, *, after_timeout: bool) -> bool:
         """Whether MAIN's direct read goes out as the plain read now.
 
         ``SelectedReadFallback`` decides whether a plain answer can stand in
         at all. Before any timeout the poll must also have fallen back for
-        *path* already (its last read was the plain read, and one was
-        answered); after a timed-out own-address read that is not needed.
-        The poll's record is never touched. A plain read answers for the
-        selected receiver, so it is admitted for MAIN here and re-checked at
-        wire dispatch like every other plain read.
+        this path already (its last read was the plain read, and one was
+        answered). The poll's record is never touched.
         """
         fallback = self._selected_read_fallback
-        cmd_map = self._profile.command_map
-        if cmd_map is None or not cmd_map.has(selected_command):
-            return False
-        primary = acquisition_query_from_wire_tuple(cmd_map.get(selected_command))
+        primary = self._own_read_query(read)
         plain = fallback.fallback_for(primary)
         if plain is None or not fallback.plain_read_may_stand_in(primary):
             return False
-        if not after_timeout and not any(
+        return after_timeout or any(
             candidate is not None
             and fallback.refusal_query(candidate) == plain
             and fallback.answered_by(candidate) == query_wire_text(plain)
-            for candidate in (path, path.receiver_alias())
-        ):
-            return False
-        self._require_cmd29_route(
-            plain.command, None, receiver=RECEIVER_MAIN, operation=operation
+            for candidate in (read.path, read.path.receiver_alias())
         )
-        return True
+
+    def _own_read_query(self, read: _MainRead) -> AcquisitionQuery | None:
+        cmd_map = self._profile.command_map
+        if cmd_map is None or not cmd_map.has(read.own_command):
+            return None
+        return acquisition_query_from_wire_tuple(cmd_map.get(read.own_command))
+
+    async def _plain_answer_was_mains(self, read: _MainRead) -> bool:
+        """Ask the radio, after a stand-in plain answer, whose answer it was.
+
+        The selection and split known before the read may be older than the
+        operator's last press, so both are read again; silence or a changed
+        selection means the answer is not used.
+        """
+        try:
+            for civ in (
+                self._commands.get_main_sub_band(to_addr=self._radio_addr),
+                self._commands.get_split(to_addr=self._radio_addr),
+            ):
+                await self._send_civ_expect(
+                    civ, label="confirm MAIN", timeout=_SELECTION_READ_TIMEOUT_S
+                )
+        except (CommandError, TimeoutError):
+            return False
+        return self._selected_read_fallback.plain_read_may_stand_in(
+            self._own_read_query(read)
+        )
+
+    async def _request_main(
+        self,
+        read: _MainRead,
+        own_civ: Callable[[], bytes],
+        plain_civ: Callable[[], bytes],
+        *,
+        dedupe: bool = False,
+    ) -> tuple[CivFrame, bool]:
+        """MAIN's answer, and whether it came from MAIN's own address.
+
+        Where MAIN has its own read (``main_has_own_read``) that read goes
+        out whatever the panel selection is; elsewhere the plain read does.
+        Firmware that never answers the own read may be read plain instead,
+        at once when the poll already does so, else after the timeout, and
+        only while the answer is MAIN's (:meth:`_plain_answer_was_mains`).
+        """
+
+        async def send(civ: bytes, key: str) -> CivFrame:
+            # One key per command: a 25 00 caller must not join a 03.
+            return await self._send_civ_expect(civ, key=key, dedupe=dedupe, label=key)
+
+        if not main_has_own_read(self._profile, control_transport_of(self)):
+            return await send(plain_civ(), read.plain_command), False
+        if not self._plain_read_stands_in(read, after_timeout=False):
+            try:
+                return await send(own_civ(), read.own_command), True
+            except TimeoutError:
+                if not self._plain_read_stands_in(read, after_timeout=True):
+                    if self._never_answered_since_connect():
+                        raise radio_not_ready(read.operation, self._profile.model)
+                    raise
+        resp = await send(plain_civ(), read.plain_command)
+        if not await self._plain_answer_was_mains(read):
+            raise TimeoutError(
+                f"{read.operation}: {self._profile.model} did not answer for MAIN"
+            )
+        return resp, False
 
     async def _get_frequency_main(
         self, *, bypass_cache: bool = False, update_cache: bool = True
     ) -> int:
         """Read MAIN receiver frequency with optional cache updates.
 
-        On a MAIN-readable profile (``main_has_own_read``) the read goes
-        out as the own-address 25 00 whatever the panel selection is, and
-        the reply's selector must be MAIN's; everywhere else it is the
-        plain 03 answered for the selected receiver. The two share the
-        cache update and the timeout tail below.
-
-        An own-address read that times out while the plain read may stand
-        in (old firmware that never answers 25 00, MAIN selected, split
-        off) falls back to the plain 03 instead; when the poll already
-        fell back for this path the plain read goes out at once, without
-        waiting out another timeout. A timed-out own-address read with no
-        fresh cache raises :class:`RadioNotReadyError` while the radio has
-        never answered since connect, ``TimeoutError`` otherwise. A plain
-        answer is never returned unless it can only be MAIN's.
+        Which command goes out: :meth:`_request_main`. On timeout the last
+        value read for MAIN answers while it is fresh.
         """
-        own = main_has_own_read(self._profile, control_transport_of(self))
-        if own and self._plain_read_stands_in(
-            _MAIN_FREQ_PATH,
-            "get_selected_freq",
-            operation="get_freq",
-            after_timeout=False,
-        ):
-            # The poll already reads this path plain: no doomed 25 00 wait.
-            own = False
-        while True:
-            if own:
-                civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-                label = "get_selected_freq"
-            else:
-                civ = self._commands.get_freq(to_addr=self._radio_addr)
-                label = "get_frequency"
-            try:
-                resp = await self._send_civ_expect(
-                    civ,
-                    # One key per command: a 25 00 caller must not join a 03.
-                    key=label,
-                    dedupe=not bypass_cache,
-                    label=label,
-                )
-            except TimeoutError:
-                if own and self._plain_read_stands_in(
-                    _MAIN_FREQ_PATH,
-                    "get_selected_freq",
-                    operation="get_freq",
-                    after_timeout=True,
-                ):
-                    own = False
-                    continue
-                if update_cache and self._state_cache.is_fresh(
-                    "freq", self._cache_ttl_freq
-                ):
-                    logger.debug(
-                        "get_frequency: timeout, returning cached %d Hz",
-                        self._state_cache.freq,
-                    )
-                    return self._state_cache.freq  # type: ignore[no-any-return]
-                if own and self._never_answered_since_connect():
-                    raise radio_not_ready("get_freq", self._profile.model)
-                raise
-            if own:
-                receiver, freq = _parse_selected_freq_response(resp)
-                if receiver != 0:
-                    raise CommandError("selected frequency readback selector mismatch")
-            else:
-                freq = parse_frequency_response(resp)
-            if (
-                update_cache
-                and self._civ_runtime._operating_frequency_path(resp) is not None
+        try:
+            resp, own = await self._request_main(
+                _MAIN_FREQ_READ,
+                lambda: self._commands.get_selected_freq(to_addr=self._radio_addr),
+                lambda: self._commands.get_freq(to_addr=self._radio_addr),
+                dedupe=not bypass_cache,
+            )
+        except TimeoutError:
+            if update_cache and self._state_cache.is_fresh(
+                "freq", self._cache_ttl_freq
             ):
-                self._state_cache.update_freq(freq)
-            return freq
+                logger.debug(
+                    "get_frequency: timeout, returning cached %d Hz",
+                    self._state_cache.freq,
+                )
+                return self._state_cache.freq  # type: ignore[no-any-return]
+            raise
+        if own:
+            receiver, freq = _parse_selected_freq_response(resp)
+            if receiver != 0:
+                raise CommandError("selected frequency readback selector mismatch")
+        else:
+            freq = parse_frequency_response(resp)
+        if update_cache and (
+            own or self._civ_runtime._operating_frequency_path(resp) is not None
+        ):
+            self._state_cache.update_freq(freq)
+        return freq
 
     async def _set_frequency_main(
         self, freq_hz: int, *, update_cache: bool = True
@@ -782,70 +808,35 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     ) -> tuple[Mode, int | None]:
         """Read MAIN receiver mode/filter with optional cache updates.
 
-        On a MAIN-readable profile (``main_has_own_read``) the read goes
-        out as the own-address 26 00 whatever the panel selection is, and
-        the reply's selector must be MAIN's; everywhere else it is the
-        plain 04 answered for the selected receiver. The two share the
-        cache update and the timeout tail below.
-
-        An own-address read that times out while the plain read may stand
-        in (old firmware that never answers 26 00, MAIN selected, split
-        off) falls back to the plain 04 instead; when the poll already
-        fell back for this path the plain read goes out at once, without
-        waiting out another timeout. A timed-out own-address read with no
-        fresh cache raises :class:`RadioNotReadyError` while the radio has
-        never answered since connect, ``TimeoutError`` otherwise. A plain
-        answer is never returned unless it can only be MAIN's.
+        Commands and timeout as in :meth:`_get_frequency_main`.
         """
-        own = main_has_own_read(self._profile, control_transport_of(self))
-        if own and self._plain_read_stands_in(
-            _MAIN_MODE_PATH,
-            "get_selected_mode",
-            operation="get_mode_info",
-            after_timeout=False,
-        ):
-            # The poll already reads this path plain: no doomed 26 00 wait.
-            own = False
-        while True:
-            if own:
-                civ = self._commands.get_selected_mode(to_addr=self._radio_addr)
-                label = "get_selected_mode"
-            else:
-                civ = self._commands.get_mode(to_addr=self._radio_addr)
-                label = "get_mode_info_main"
-            try:
-                resp = await self._send_civ_expect(civ, label=label)
-            except TimeoutError:
-                if own and self._plain_read_stands_in(
-                    _MAIN_MODE_PATH,
-                    "get_selected_mode",
-                    operation="get_mode_info",
-                    after_timeout=True,
-                ):
-                    own = False
-                    continue
-                if update_cache and self._state_cache.is_fresh(
-                    "mode", self._cache_ttl_mode
-                ):
-                    logger.debug(
-                        "get_mode_info: timeout, returning cached %s",
-                        self._state_cache.mode,
-                    )
-                    return Mode[self._state_cache.mode], self._state_cache.filter_width
-                if own and self._never_answered_since_connect():
-                    raise radio_not_ready("get_mode_info", self._profile.model)
-                raise
-            if own:
-                receiver, mode, _data_mode, filt = _parse_selected_mode_response(resp)
-                if receiver != 0:
-                    raise CommandError("selected mode readback selector mismatch")
-            else:
-                mode, filt = parse_mode_response(resp)
-            if update_cache:
-                if filt is not None:
-                    self._filter_width = filt
-                self._state_cache.update_mode(mode.name, filt)
-            return mode, filt
+        try:
+            resp, own = await self._request_main(
+                _MAIN_MODE_READ,
+                lambda: self._commands.get_selected_mode(to_addr=self._radio_addr),
+                lambda: self._commands.get_mode(to_addr=self._radio_addr),
+            )
+        except TimeoutError:
+            if update_cache and self._state_cache.is_fresh(
+                "mode", self._cache_ttl_mode
+            ):
+                logger.debug(
+                    "get_mode_info: timeout, returning cached %s",
+                    self._state_cache.mode,
+                )
+                return Mode[self._state_cache.mode], self._state_cache.filter_num
+            raise
+        if own:
+            receiver, mode, _data_mode, filt = _parse_selected_mode_response(resp)
+            if receiver != 0:
+                raise CommandError("selected mode readback selector mismatch")
+        else:
+            mode, filt = parse_mode_response(resp)
+        if update_cache:
+            if filt is not None:
+                self._filter_width = filt
+            self._state_cache.update_mode(mode.name, filt)
+        return mode, filt
 
     def _data_mode_for_mode(self, mode: Mode, current: int) -> int:
         """The DATA flag to send for ``mode`` given the receiver's ``current``.

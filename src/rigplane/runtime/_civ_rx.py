@@ -47,6 +47,7 @@ from rigplane.commands import (
     parse_tone_freq_response,
     parse_tsql_freq_response,
     parse_scope_center_type_response,
+    parse_selected_freq_response,
     parse_scope_during_tx_response,
     parse_scope_edge_response,
     parse_scope_enabled_response,
@@ -113,6 +114,7 @@ from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
     is_main_addressed,
+    main_has_own_read,
 )
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -2569,19 +2571,33 @@ class CivRuntime:
                         len(frame.data),
                     )
                 else:
-                    # The cache stands in for a timed-out MAIN read: SUB's
-                    # own frames never enter it.
-                    if self._operating_frequency_path(frame) == self._freq_mode_path(
-                        receiver_id="0", name="freq_hz"
-                    ) and not self._plain_frame_files_main(frame):
+                    receiver_id, _ = self._receiver_context(frame)
+                    if (
+                        self._operating_frequency_path(frame)
+                        == self._freq_mode_path(receiver_id=receiver_id, name="freq_hz")
+                        and not self._main_has_own_read()
+                    ):
                         freq = parse_frequency_response(frame)
                         host._state_cache.update_freq(freq)
             elif (
-                frame.command in (0x04, 0x01)
-                and self._receiver_context(frame)[0] == "0"
-                and not self._plain_frame_files_main(frame)
+                frame.command == 0x25
+                and frame.data[:1] == b"\x00"
+                and len(frame.data) >= 1 + _FREQ_BCD_LEN
+                and self._main_has_own_read()
             ):
-                mode_name, filt = self._mode_status(frame)
+                _, freq = parse_selected_freq_response(frame)
+                host._state_cache.update_freq(freq)
+            elif (frame.command in (0x04, 0x01) and not self._main_has_own_read()) or (
+                frame.command == 0x26
+                and frame.data[:1] == b"\x00"
+                and len(frame.data) >= 2
+                and self._main_has_own_read()
+            ):
+                if frame.command == 0x26:
+                    mode_name = self._observed_mode(frame.data[1])
+                    filt = frame.data[3] if len(frame.data) >= 4 else None
+                else:
+                    mode_name, filt = self._mode_status(frame)
                 host._state_cache.update_mode(mode_name, filt)
                 if mode_name == UNKNOWN_STATUS:
                     # The legacy typed Mode getter can only replay known modes.
@@ -3180,6 +3196,12 @@ class CivRuntime:
                 and not isinstance(observation.value, UnknownTxTarget)
                 for observation in observations
             )
+
+        if self._plain_frame_files_main(frame):
+            # Says nothing about MAIN, but the radio did speak.
+            if frame.command in (0x00, 0x03):
+                return observations, len(frame.data) == _FREQ_BCD_LEN
+            return observations, self._mode_status(frame)[0] != UNKNOWN_STATUS
 
         from rigplane.commands._frame import decode_wire_tuple
 
@@ -3931,6 +3953,18 @@ class CivRuntime:
             receiver_id = "1" if receiver_name == "SUB" else "0"
 
         return receiver_id, receiver_name
+
+    def _main_has_own_read(self) -> bool:
+        """Whether the state cache holds only what MAIN's own reads answered.
+
+        The cache stands in for a timed-out ``get_freq(0)`` /
+        ``get_mode(0)``. Where MAIN has its own 25 00 / 26 00, a plain
+        00/01/03/04 frame (the panel-selected receiver's) never enters it.
+        """
+        profile = getattr(self._host, "_profile", None)
+        return profile is not None and main_has_own_read(
+            profile, control_transport_of(self._host)
+        )
 
     def _plain_frame_files_main(self, frame: CivFrame) -> bool:
         """Whether a selection-named 00/01/03/04 frame resolves to MAIN here.
