@@ -117,11 +117,15 @@ async def test_a_start_sent_in_a_cut_is_refused_and_never_runs_later(
         # Received in doubt stays refused when the worker reaches it later.
         await send("read", "get_system_time", {})
     await virtual_clock.elapse(5)
+    await send("stop-in-gap", "stop_cw_text", {})
     await send("in-gap", name, params)
     await beat()
     await send("in-doubt", name, params)
-    await send("stop", "stop_cw_text", {})
-    radio.stop_cw_text.assert_awaited_once()
+    if worker == "free":  # else it would supersede the starts that still wait
+        await send("stop-in-doubt", "stop_cw_text", {})
+        assert radio.stop_cw_text.await_count == 2
+    else:
+        radio.stop_cw_text.assert_awaited_once()
     await virtual_clock.elapse(2)
     await beat()
     read.set()
@@ -129,8 +133,7 @@ async def test_a_start_sent_in_a_cut_is_refused_and_never_runs_later(
     replies = {m["id"]: m for _, m in channel.sent if m["type"] == "response"}
     for cmd_id in ("in-gap", "in-doubt"):
         assert replies[cmd_id]["ok"] is False
-        assert replies[cmd_id]["error"] == "controller_not_ready"
-    assert replies["stop"]["ok"] is True
+        assert replies[cmd_id]["message"] == "controller_not_ready"
     assert runs() == 0
 
     await send("live", name, params)
@@ -160,6 +163,7 @@ async def test_an_http_start_received_in_doubt_is_refused(
     radio._controller_authority = controller
     radio.capabilities = {CAP_CW, CAP_TUNER}
     monkeypatch.setattr(server, "_radio", radio)
+    server.command_queue.bind_connection_generation(lambda: 1)
     key, ticket = open_session(controller, "a")
     controller.heartbeat(ticket)
     for moment in ("gap", "doubt"):
