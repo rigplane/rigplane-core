@@ -963,7 +963,10 @@ def runs_late(cmd: RigctldCommand) -> bool:
     Reads, and what ends or stops a transmission.
     """
     if cmd.long_cmd == "send_raw":
-        return _is_raw_transmission_end_args(cmd.args)
+        try:
+            return tx_interlock.is_exact_raw_stop_frame(_parse_raw_hex(cmd.args))
+        except (ValueError, IndexError):
+            return False
     return (
         not cmd.is_set
         or is_ptt_off(cmd)

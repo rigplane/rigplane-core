@@ -396,6 +396,19 @@ async def test_cat_refuses_stale_writes_and_still_releases(
     assert desk.holder() is None
 
 
+async def test_a_stale_raw_cw_stop_goes_on_to_the_radio(
+    desk: SimpleNamespace,  # noqa: F811
+) -> None:
+    cat = desk.cat()
+    cat.ws.arrival = _STALE
+    await cat.send("w FE FE 94 E0 17 43 51 FD")
+    assert cat.ws.sent == ["RPRT -9\n"]
+    assert desk.rig.drained_entries == []
+    await cat.send("w FE FE 94 E0 17 FF FD")
+    (entry,) = desk.rig.drained_entries
+    assert entry.command.params["frame_bytes"] == bytes.fromhex("FEFE94E017FFFD")
+
+
 @pytest.mark.parametrize(
     ("command", "late"),
     [
@@ -415,6 +428,19 @@ async def test_cat_refuses_stale_writes_and_still_releases(
         (
             RigctldCommand("w", "send_raw", tuple("FE FE 94 E0 1C 00 00 FD".split())),
             True,
+        ),
+        *(
+            (RigctldCommand("w", "send_raw", tuple(frame.split())), late)
+            for frame, late in (
+                ("FE FE 94 E0 1C 01 00 FD", True),
+                ("FE FE 94 E0 28 00 00 FD", True),
+                ("FE FE 94 E0 17 FF FD", True),
+                ("FE FE 98 E0 29 00 17 FF FD", True),
+                ("FE FE 94 E0 17 43 51 FD", False),
+                ("FE FE 94 E0 17 FF 43 FD", False),
+                ("FE FE 98 E0 29 00 17 43 FD", False),
+                ("FE FE 94 E0 1C 01 02 FD", False),
+            )
         ),
         (RigctldCommand("w", "send_raw", ("junk",)), False),
     ],
@@ -542,6 +568,8 @@ async def test_an_api_command_is_judged_by_its_stamp(
         (True, "none", True),
         (True, "before-the-end", False),
         (False, "none", True),
+        (True, "heartbeats-only", True),
+        (False, "heartbeats-only", False),
         (False, "before-the-head", False),
         (True, "before-the-head", False),
         (False, "long-before-the-end", False),
@@ -554,7 +582,10 @@ async def test_an_api_request_is_judged_with_its_head_and_its_end(
     cut: str,
     admitted: bool,
 ) -> None:
-    """A break can part them; and a late head must not vouch for its own end."""
+    """A break can part them; and a late head must not vouch for its own end.
+
+    Nor does the first stamp of a peer: the gap in its heartbeats still counts.
+    """
     server, _ = station
     radio = make_mock_radio()
     radio._controller_authority = server._controller
@@ -562,7 +593,12 @@ async def test_an_api_request_is_judged_with_its_head_and_its_end(
     radio.send_cw_text = AsyncMock()
     monkeypatch.setattr(server, "_radio", radio)
     server.command_queue.bind_connection_generation(lambda: 1)
-    key, _ = open_session(server._controller, "a")
+    now = [100.0]
+    monkeypatch.setattr(server._controller, "_clock", lambda: now[0])
+    key, ticket = open_session(server._controller, "a")
+    server._controller.heartbeat(ticket)
+    now[0] += 5 if cut == "heartbeats-only" else 1
+    server._controller.heartbeat(ticket)
     peer = _Peer(stamps=stamps)
     peer.run(1)
     sent: list[bytes] = []

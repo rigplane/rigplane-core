@@ -1096,9 +1096,12 @@ class ApiChannelHandler:
         )
         # A break can part head and end. A stale head stays so, and its stamp is
         # not shown to the link again: it would vouch for later requests.
+        judged = state.arrival is not None
         if state.arrival is None or not state.arrival.stale:
             state.arrival = self._judge(state.head)
-        if state.arrival is not None:  # knows better than the heartbeats
+        # A stamp knows better than the heartbeats, but not the first one of a
+        # peer: the end would only be compared with its own head.
+        if judged:
             state.received = state.received._replace(in_doubt=False)
         state.end_event.set()
 
