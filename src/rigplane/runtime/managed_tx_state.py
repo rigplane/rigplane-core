@@ -422,7 +422,15 @@ def reduce_managed_tx(
 
     if isinstance(event, PttUp):
         if state.intent != ManagedTxIntent.ptt(event.owner_token):
-            return ManagedTxTransition(state, ManagedTxOutcome.REJECTED)
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=(
+                    None
+                    if state.intent.kind is ManagedTxIntentKind.RX
+                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                ),
+            )
         effect = ManagedTxEffect(
             ActuationOperation.FORCE_RECEIVE,
             _token(state, event.provider_generation, event.attempt_id),

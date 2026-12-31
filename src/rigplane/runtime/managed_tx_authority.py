@@ -622,7 +622,11 @@ class ManagedTxAuthority:
         self.cancel_received(channel.owner)
         self._require_ingress_open_locked(release=True)
         if spares:
-            transition = ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
+            transition = ManagedTxTransition(
+                self._state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
+            )
         else:
             if (current := self._transmitting_key(channel.owner)) is not None:
                 current.superseded = True

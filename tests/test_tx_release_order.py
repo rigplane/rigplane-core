@@ -489,6 +489,8 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     await desk.clock.elapse(0)
     assert desk.holder() == (_OWNER if sent else None)
     assert wire.written == ([_ON] if sent else [_OFF])
+    # MOR-6926: success is answered only where the off ended something.
+    assert sibling.ws.sent == ["RPRT -9\n" if sent else "RPRT 0\n"]
     if sent:
         assert keyer.ws.sent == ["RPRT 0\n"]
         await (await desk.authority.submit_force_off()).wait_settlement()

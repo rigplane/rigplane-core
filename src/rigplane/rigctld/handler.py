@@ -81,6 +81,7 @@ from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime.callable_support import split_tx_routes_unselected_selector
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_ingress import bind_managed_tx, refuse_key_without_owner
+from ..runtime.managed_tx_state import ManagedTxRefusalReason
 from ..runtime.managed_tx_submission import (
     ManagedKeyRefused,
     ManagedKeySetupError,
@@ -521,7 +522,7 @@ class _RigctldCommandExecutor:
         queue = self.handler._command_queue
         assert queue is not None
         try:
-            await execute_managed_ptt(
+            receipt = await execute_managed_ptt(
                 authority=authority,
                 queue=queue,
                 owner=owner,
@@ -541,6 +542,13 @@ class _RigctldCommandExecutor:
             raise _RigctldCommandFailure(HamlibError.ERJCTED) from exc
         except Exception as exc:
             raise _RigctldCommandFailure(HamlibError.EIO) from exc
+        if (
+            not on
+            and receipt.transition.reason is ManagedTxRefusalReason.TX_HELD_BY_OTHER
+        ):
+            # Another program keyed the radio and keeps it (MOR-6926): success
+            # would say that the radio receives, and so would the next ``t``.
+            raise _RigctldCommandFailure(HamlibError.ERJCTED)
         return CommandExecutionResult()
 
     async def _execute_managed_tuner(
