@@ -695,7 +695,7 @@ class TestReceiveOnlyLoader:
             "ptt_off = [0x1C, 0x00, 0x00]", "ptt_off = [0x1C, 0x00, 0x01]"
         )
         path = _write_loader_variant(tmp_path, base, "", "rx-bad-ptt-off.toml")
-        with pytest.raises(RigLoadError, match="requires ptt_off"):
+        with pytest.raises(RigLoadError, match="admits only ptt_off"):
             load_rig(path)
 
     def test_wrong_stop_cw_is_load_error(self, tmp_path: pathlib.Path) -> None:
