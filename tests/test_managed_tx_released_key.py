@@ -21,20 +21,23 @@ from rigplane.runtime.managed_tx_authority import (
     ShutdownResult,
     TxChannel,
 )
-from rigplane.runtime.managed_tx_effect_lane import note_received, note_written
+from rigplane.runtime.managed_tx_effect_lane import (
+    ManagedTxEffectLane,
+    note_received,
+    note_written,
+)
 from rigplane.runtime.managed_tx_state import (
     RELEASE_UNCONFIRMED_NOTICE,
+    AbortOperation,
     ActuationOperation,
     ActuationResult,
-    ActuationSettled,
-    ManagedTxEffect,
+    EffectToken,
     ManagedTxOutcome,
     ReleaseGivenUp,
 )
 from test_managed_tx_not_transmitting import (
     FakeClock,
     FakeConfigStore,
-    FakeLane,
     FakeProbe,
     LegacyProbe,
     _authority,
@@ -48,8 +51,55 @@ CHECK_AT = RELEASED_AT + RELEASE_CHECK_DELAY_S
 LIMIT_AT = KEYED_AT + 10.0
 
 
-def _offs(lane: FakeLane) -> int:
-    return sum(e.operation is ActuationOperation.FORCE_RECEIVE for e in lane.effects)
+_OFF = ActuationOperation.FORCE_RECEIVE
+
+
+class _Radio:
+    """A radio behind the real effect radio; it asks right before each write.
+
+    ``before`` runs while a PTT-off waits for its write, ``after`` between the
+    write and the answer.
+    """
+
+    def __init__(self) -> None:
+        self.written: list[ActuationOperation] = []
+        self.before: Callable[[], None] = lambda: None
+        self.after: Callable[[Callable[[], bool]], None] = lambda _check: None
+        self.off_result = ActuationResult.ACCEPTED
+        self.on_result = ActuationResult.ACCEPTED
+
+    def abort_applicable(self, operation: AbortOperation) -> bool:
+        return False
+
+    async def actuate(
+        self,
+        token: EffectToken,
+        operation: ActuationOperation | AbortOperation,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ActuationResult:
+        assert isinstance(operation, ActuationOperation)
+        if operation is _OFF:
+            self.before()
+        if not is_current():
+            return ActuationResult.REJECTED
+        note_written(is_current)
+        self.written.append(operation)
+        if operation is not _OFF:
+            return self.on_result
+        self.after(is_current)
+        return self.off_result
+
+
+def _station(probe: object) -> tuple[ManagedTxAuthority, FakeClock, _Radio]:
+    clock, radio = FakeClock(), _Radio()
+    radio = ManagedTxEffectLane(radio, clock=clock)
+    managed, _, _ = _authority(probe, radio, clock)  # type: ignore[arg-type]
+    return managed, clock, radio
+
+
+def _offs(radio: _Radio) -> int:
+    return radio.written.count(_OFF)
 
 
 async def _at(managed: ManagedTxAuthority, clock: FakeClock, now: float) -> None:
@@ -66,40 +116,40 @@ def _read(managed: ManagedTxAuthority, probe: FakeProbe, at: float, tx: bool) ->
 
 async def _released(
     probe: object, *, limit: float | None = 10.0
-) -> tuple[ManagedTxAuthority, FakeClock, FakeLane]:
-    managed, clock, lane = _authority(probe)
+) -> tuple[ManagedTxAuthority, FakeClock, _Radio]:
+    managed, clock, radio = _station(probe)
     managed._config_store = FakeConfigStore(limit)  # type: ignore[assignment]
     clock.now = KEYED_AT
     assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
     clock.now = RELEASED_AT
     assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
-    assert _offs(lane) == 1
-    return managed, clock, lane
+    assert _offs(radio) == 1
+    return managed, clock, radio
 
 
-async def _still_keyed() -> tuple[ManagedTxAuthority, FakeClock, FakeLane, FakeProbe]:
+async def _still_keyed() -> tuple[ManagedTxAuthority, FakeClock, _Radio, FakeProbe]:
     """The radio accepted the OFF and still reads transmit a second later."""
     probe = FakeProbe()
-    managed, clock, lane = await _released(probe)
+    managed, clock, radio = await _released(probe)
     _read(managed, probe, RELEASED_AT + 0.3, True)
     await _at(managed, clock, CHECK_AT)
-    return managed, clock, lane, probe
+    return managed, clock, radio, probe
 
 
 @pytest.mark.parametrize("asks", ["owner", "a-new-client"])
 async def test_the_next_off_reaches_a_radio_that_still_transmits(asks: str) -> None:
-    managed, clock, lane, probe = await _still_keyed()
+    managed, clock, radio, probe = await _still_keyed()
     try:
         assert (await managed.snapshot()).state.notice == RELEASE_UNCONFIRMED_NOTICE
-        assert _offs(lane) == 1, "nothing is sent until somebody asks"
+        assert _offs(radio) == 1, "nothing is sent until somebody asks"
         assert await managed.ptt_up(asks) is ManagedTxOutcome.ACCEPTED
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
         # It obeys now: the key is over, and a further off writes nothing.
         _read(managed, probe, CHECK_AT + 0.3, False)
         await _at(managed, clock, CHECK_AT + RELEASE_CHECK_DELAY_S)
         assert (await managed.snapshot()).state.notice is None
         assert await managed.ptt_up(asks) is ManagedTxOutcome.ACCEPTED
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
     finally:
         await managed.close()
 
@@ -108,10 +158,10 @@ async def test_the_next_off_reaches_a_radio_that_still_transmits(asks: str) -> N
 async def test_only_the_end_of_its_own_session_releases_it(
     owner: str, sent: int
 ) -> None:
-    managed, _, lane, _ = await _still_keyed()
+    managed, _, radio, _ = await _still_keyed()
     try:
         await managed.owner_disconnect(owner)
-        assert _offs(lane) == 1 + sent
+        assert _offs(radio) == 1 + sent
     finally:
         await managed.close()
 
@@ -119,7 +169,7 @@ async def test_only_the_end_of_its_own_session_releases_it(
 async def test_a_receive_reading_ends_the_key_whatever_is_read_later() -> None:
     """The operator takes the microphone right after our transmission."""
     probe = FakeProbe()
-    managed, clock, lane = await _released(probe)
+    managed, clock, radio = await _released(probe)
     try:
         _read(managed, probe, RELEASED_AT + 0.2, False)
         _read(managed, probe, RELEASED_AT + 0.5, True)
@@ -129,21 +179,21 @@ async def test_a_receive_reading_ends_the_key_whatever_is_read_later() -> None:
         await managed.ptt_up("owner")
         await managed.owner_disconnect("owner")
         assert await managed.release_ours() is ManagedTxOutcome.ACCEPTED
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
 async def test_a_receive_reading_after_the_notice_ends_the_key_too() -> None:
     """A slow radio: the release is confirmed after all, and the notice goes."""
-    managed, clock, lane, probe = await _still_keyed()
+    managed, clock, radio, probe = await _still_keyed()
     try:
         _read(managed, probe, CHECK_AT + 0.5, False)
         assert (await managed.snapshot()).state.notice is None
         _read(managed, probe, CHECK_AT + 1.0, True)
         await _at(managed, clock, LIMIT_AT)
         await managed.release_ours()
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
@@ -160,7 +210,7 @@ async def test_the_time_limit_sends_one_off_at_its_original_deadline(
     reads_transmit: bool, notice: str | None
 ) -> None:
     probe = FakeProbe()
-    managed, clock, lane = await _released(probe)
+    managed, clock, radio = await _released(probe)
     try:
         if reads_transmit:
             _read(managed, probe, RELEASED_AT + 0.3, True)
@@ -168,22 +218,22 @@ async def test_the_time_limit_sends_one_off_at_its_original_deadline(
         assert (await managed.snapshot()).state.notice == notice
         assert managed._next_due_locked() == pytest.approx(LIMIT_AT)
         await _at(managed, clock, LIMIT_AT - 0.01)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         await _at(managed, clock, LIMIT_AT)
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
         for now in (LIMIT_AT + 2, LIMIT_AT + 20, LIMIT_AT + 200):
             await _at(managed, clock, now)
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
     finally:
         await managed.close()
 
 
 async def test_another_off_does_not_move_the_deadline() -> None:
-    managed, clock, lane, _ = await _still_keyed()
+    managed, clock, radio, _ = await _still_keyed()
     try:
         clock.now = CHECK_AT + 1
         assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
         await _at(managed, clock, CHECK_AT + 1 + RELEASE_CHECK_DELAY_S)
         assert managed._next_due_locked() == pytest.approx(LIMIT_AT)
     finally:
@@ -192,45 +242,45 @@ async def test_another_off_does_not_move_the_deadline() -> None:
 
 @pytest.mark.parametrize("probe", [_NoReadbackProbe(), LegacyProbe(), None])
 async def test_without_a_readback_the_accepted_off_ends_the_key(probe: object) -> None:
-    managed, clock, lane = await _released(probe)
+    managed, clock, radio = await _released(probe)
     try:
         await _at(managed, clock, CHECK_AT)
         assert managed._next_due_locked() is None
         await _at(managed, clock, LIMIT_AT)
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
         await managed.owner_disconnect("owner")
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         assert (await managed.snapshot()).state.notice is None
     finally:
         await managed.close()
 
 
 async def test_no_time_limit_stays_no_time_limit() -> None:
-    managed, clock, lane = await _released(FakeProbe(), limit=None)
+    managed, clock, radio = await _released(FakeProbe(), limit=None)
     try:
         await _at(managed, clock, CHECK_AT)
         assert managed._next_due_locked() is None
         await _at(managed, clock, LIMIT_AT + 1000)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
 async def test_an_off_of_the_limit_itself_is_not_repeated() -> None:
     probe = FakeProbe()
-    managed, clock, lane = _authority(probe)
+    managed, clock, radio = _station(probe)
     try:
         clock.now = KEYED_AT
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         await _at(managed, clock, LIMIT_AT)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         _read(managed, probe, LIMIT_AT + 0.3, True)
         for now in (LIMIT_AT + RELEASE_CHECK_DELAY_S, LIMIT_AT + 30, LIMIT_AT + 300):
             await _at(managed, clock, now)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         assert (await managed.snapshot()).state.notice == RELEASE_UNCONFIRMED_NOTICE
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
     finally:
         await managed.close()
 
@@ -259,13 +309,13 @@ async def _new_connection(managed: ManagedTxAuthority) -> None:
 async def test_what_comes_next_is_not_cut_at_the_old_deadline(
     starts: Callable[[ManagedTxAuthority], Awaitable[None]],
 ) -> None:
-    managed, clock, lane = await _released(FakeProbe())
+    managed, clock, radio = await _released(FakeProbe())
     try:
         clock.now = RELEASED_AT + 0.5
         await starts(managed)
-        sent = _offs(lane)
+        sent = _offs(radio)
         await _at(managed, clock, LIMIT_AT)
-        assert _offs(lane) == sent
+        assert _offs(radio) == sent
         if starts is _new_key:
             assert managed.tx_holder_nowait() == "next"
             await managed.ptt_up("next")
@@ -273,89 +323,38 @@ async def test_what_comes_next_is_not_cut_at_the_old_deadline(
         await managed.close()
 
 
-class _RefusingLane(FakeLane):
-    """A radio that answers the key with a refusal."""
-
-    async def settle(
-        self, effect: ManagedTxEffect, **kwargs: object
-    ) -> ActuationSettled:  # type: ignore[override]
-        self.effects.append(effect)
-        refused = effect.operation is ActuationOperation.PTT_ON
-        return ActuationSettled(
-            effect.token,
-            effect.operation,
-            ActuationResult.REJECTED if refused else ActuationResult.ACCEPTED,
-            "refused" if refused else None,
-        )
-
-
 async def test_a_key_the_radio_refused_was_never_ours() -> None:
     """It may refuse because the operator transmits: that stays theirs."""
     probe = FakeProbe()
-    managed, clock, lane = _authority(probe, _RefusingLane())
+    managed, clock, radio = _station(probe)
+    radio.on_result = ActuationResult.REJECTED
     try:
         clock.now = KEYED_AT
         await managed.ptt_down("owner")
         await _at(managed, clock, KEYED_AT + 2)  # the owed release goes out
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         _read(managed, probe, KEYED_AT + 2.3, True)
         for now in (KEYED_AT + 3, LIMIT_AT, LIMIT_AT + 60):
             await _at(managed, clock, now)
         assert (await managed.snapshot()).state.notice is None
         await managed.owner_disconnect("owner")
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
-class _WireLane(FakeLane):
-    """A lane that asks before the write, as the real one does.
-
-    ``before`` runs while a PTT-off waits for its write, ``after`` between the
-    write and the answer.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.before: Callable[[], None] = lambda: None
-        self.after: Callable[[object], None] = lambda _check: None
-        self.off_result = ActuationResult.ACCEPTED
-
-    async def settle(  # type: ignore[override]
-        self,
-        effect: ManagedTxEffect,
-        *,
-        deadline_monotonic: float,
-        is_current: Callable[[], bool] | None = None,
-    ) -> ActuationSettled | None:
-        off = effect.operation is ActuationOperation.FORCE_RECEIVE
-        if off:
-            self.before()
-        if is_current is not None and not is_current():
-            return None
-        note_written(is_current)
-        self.effects.append(effect)
-        if off:
-            self.after(is_current)
-        return ActuationSettled(
-            effect.token,
-            effect.operation,
-            self.off_result if off else ActuationResult.ACCEPTED,
-        )
-
-
-async def _keyed() -> tuple[ManagedTxAuthority, FakeClock, _WireLane, FakeProbe]:
-    probe, lane = FakeProbe(), _WireLane()
-    managed, clock, _ = _authority(probe, lane)
+async def _keyed() -> tuple[ManagedTxAuthority, FakeClock, _Radio, FakeProbe]:
+    probe = FakeProbe()
+    managed, clock, radio = _station(probe)
     clock.now = KEYED_AT
     assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
     clock.now = RELEASED_AT
-    return managed, clock, lane, probe
+    return managed, clock, radio, probe
 
 
 async def test_a_key_released_before_its_write_was_never_on_the_air() -> None:
     probe = FakeProbe()
-    managed, clock, lane = _authority(probe)
+    managed, clock, radio = _station(probe)
     preparing, go_on = asyncio.Event(), asyncio.Event()
 
     async def route_is_ready() -> bool:
@@ -370,14 +369,14 @@ async def test_a_key_released_before_its_write_was_never_on_the_air() -> None:
         await managed.ptt_up("owner")
         go_on.set()
         await (await key).wait_settlement()
-        assert [e.operation for e in lane.effects] == [ActuationOperation.FORCE_RECEIVE]
+        assert radio.written == [_OFF]
         # The operator's own transmission.
         _read(managed, probe, KEYED_AT + 0.3, True)
         for now in (KEYED_AT + RELEASE_CHECK_DELAY_S, LIMIT_AT, LIMIT_AT + 60):
             await _at(managed, clock, now)
         await managed.owner_disconnect("owner")
         assert (await managed.snapshot()).state.notice is None
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
@@ -387,31 +386,34 @@ async def test_receive_read_before_the_answer_to_the_off_counts(
     confirmed_by: str,
 ) -> None:
     """The operator takes the microphone as soon as our OFF has worked."""
-    managed, clock, lane, probe = await _keyed()
+    managed, clock, radio, probe = await _keyed()
 
-    def receives(check: object) -> None:
+    def receives(check: Callable[[], bool]) -> None:
         if confirmed_by == "backend":
-            note_received(check)  # type: ignore[arg-type]
+            note_received(check)
         else:
             _read(managed, probe, RELEASED_AT + 0.05, False)
 
-    lane.after = receives
+    radio.after = receives
     try:
         await managed.ptt_up("owner")
         _read(managed, probe, RELEASED_AT + 0.3, True)
         for now in (CHECK_AT, LIMIT_AT, LIMIT_AT + 60):
             await _at(managed, clock, now)
         await managed.release_ours()
-        assert (await managed.snapshot()).state.notice is None
-        assert _offs(lane) == 1
+        after = await managed.snapshot()
+        assert after.state.notice is None
+        assert after.last_release is not None
+        assert after.last_release.verdict is ReleaseVerdict.CONFIRMED
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
 async def test_receive_read_before_the_off_was_written_does_not_count() -> None:
     """A late answer from before the key: the radio has not got the OFF yet."""
-    managed, clock, lane, probe = await _keyed()
-    lane.before = lambda: _read(managed, probe, RELEASED_AT + 0.01, False)
+    managed, clock, radio, probe = await _keyed()
+    radio.before = lambda: _read(managed, probe, RELEASED_AT + 0.01, False)
     try:
         await managed.ptt_up("owner")
         _read(managed, probe, RELEASED_AT + 0.3, True)
@@ -422,101 +424,168 @@ async def test_receive_read_before_the_off_was_written_does_not_count() -> None:
 
 
 async def test_a_second_ignored_off_does_not_give_the_key_away() -> None:
-    managed, _, lane, _ = await _still_keyed()
+    managed, _, radio, _ = await _still_keyed()
     try:
         await managed.ptt_up("owner")
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
         await managed.owner_disconnect("owner")  # before anything new is read
-        assert _offs(lane) == 3
+        assert _offs(radio) == 3
     finally:
         await managed.close()
 
 
 async def test_a_limit_that_passes_while_the_off_is_on_its_way_is_kept() -> None:
-    managed, clock, lane, _ = await _keyed()
+    managed, clock, radio, _ = await _keyed()
 
     def slow(_check: object) -> None:
         clock.now = LIMIT_AT + 0.2
+        radio.after = lambda _check: None
 
     clock.now = LIMIT_AT - 0.2
-    lane.after = slow
+    radio.after = slow
     try:
         await managed.ptt_up("owner")
-        lane.after = lambda _check: None
-        assert _offs(lane) == 1
         for now in (LIMIT_AT + 0.2, LIMIT_AT + 5, LIMIT_AT + 60):
             await _at(managed, clock, now)
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
     finally:
         await managed.close()
 
 
 async def test_a_limit_that_has_fired_is_not_armed_by_a_longer_one() -> None:
-    managed, clock, lane, _ = await _keyed()
+    managed, clock, radio, _ = await _keyed()
     try:
         await _at(managed, clock, LIMIT_AT)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         managed._config_store = FakeConfigStore(30.0)  # type: ignore[assignment]
         await _at(managed, clock, KEYED_AT + 30)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
+async def _limit(managed: ManagedTxAuthority, clock: FakeClock) -> None:
+    await _at(managed, clock, LIMIT_AT)
+
+
+async def _another_off(managed: ManagedTxAuthority, _clock: FakeClock) -> None:
+    await managed.ptt_up("a-new-client")
+
+
+async def _session_end(managed: ManagedTxAuthority, _clock: FakeClock) -> None:
+    await managed.owner_disconnect("owner")
+
+
 @pytest.mark.parametrize("instead", ["cw-or-tune", "receive"])
-async def test_a_limit_off_that_still_waits_is_dropped(instead: str) -> None:
-    managed, clock, lane, probe = await _keyed()
+@pytest.mark.parametrize("again", [_limit, _another_off, _session_end])
+async def test_a_repeated_off_that_still_waits_is_dropped(
+    again: Callable[[ManagedTxAuthority, FakeClock], Awaitable[None]], instead: str
+) -> None:
+    """What follows in that moment is the operator's, or our own CW."""
+    managed, clock, radio, probe = await _still_keyed()
 
     def meanwhile() -> None:
         if instead == "receive":
-            _read(managed, probe, LIMIT_AT, False)
+            _read(managed, probe, clock.now + 0.01, False)
         else:
             managed.note_local_tx_start()
 
+    radio.before = meanwhile
+    try:
+        await again(managed, clock)
+        assert _offs(radio) == 1
+        assert not (await managed.snapshot()).state.release_required
+        assert managed._retry_due is None
+    finally:
+        await managed.close()
+
+
+async def test_a_repeated_off_without_an_answer_leaves_no_debt() -> None:
+    managed, clock, radio, _ = await _still_keyed()
+    radio.off_result = ActuationResult.UNCERTAIN
     try:
         await managed.ptt_up("owner")
-        lane.before = meanwhile
-        await _at(managed, clock, LIMIT_AT)
-        assert _offs(lane) == 1
+        await _at(managed, clock, CHECK_AT + 3)
+        assert _offs(radio) == 2
         assert not (await managed.snapshot()).state.release_required
-        assert managed._next_due_locked() is None or instead == "cw-or-tune"
+        await managed.ptt_up("owner")
+        assert _offs(radio) == 3, "it is still ours"
+    finally:
+        await managed.close()
+
+
+@pytest.mark.parametrize("reads_on", [False, True])
+async def test_a_disconnect_that_released_it_leaves_nothing_for_the_next_link(
+    reads_on: bool,
+) -> None:
+    managed, clock, radio, probe = await _still_keyed()
+    await managed.release_ours()
+    assert _offs(radio) == 2
+    if reads_on:  # not even that OFF has ended it
+        _read(managed, probe, CHECK_AT + 0.5, True)
+    await managed.provider_unavailable()
+    assert (await managed.snapshot()).state.release_required is reads_on
+    await managed.provider_available(8)
+    assert _offs(radio) == 2 + reads_on
+    await managed.close()
+
+
+@pytest.mark.parametrize("confirmed_by", ["poll", "backend"])
+async def test_receive_before_the_give_up_ends_the_key(confirmed_by: str) -> None:
+    """The answers to our OFF stay unclear, but the radio did obey one."""
+    managed, clock, radio, probe = await _keyed()
+    radio.off_result = ActuationResult.UNCERTAIN
+    if confirmed_by == "backend":
+        radio.after = note_received
+    try:
+        await managed.ptt_up("owner")
+        if confirmed_by == "poll":
+            _read(managed, probe, RELEASED_AT + 0.2, False)
+        assert (await managed.snapshot()).state.release_required
+        async with managed._lock:
+            managed._reduce_locked(ReleaseGivenUp())
+        _read(managed, probe, RELEASED_AT + 6, True)  # the operator
+        await _at(managed, clock, LIMIT_AT)
+        await managed.owner_disconnect("owner")
+        await managed.release_ours()
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
 async def test_receive_after_a_release_given_up_ends_the_key() -> None:
-    managed, clock, lane, probe = await _keyed()
-    lane.off_result = ActuationResult.UNCERTAIN
+    managed, clock, radio, probe = await _keyed()
+    radio.off_result = ActuationResult.UNCERTAIN
     try:
         await managed.ptt_up("owner")
         async with managed._lock:
             given_up = managed._reduce_locked(ReleaseGivenUp())
         assert given_up.outcome is ManagedTxOutcome.APPLIED
-        lane.off_result = ActuationResult.ACCEPTED
+        radio.off_result = ActuationResult.ACCEPTED
         _read(managed, probe, RELEASED_AT + 3, False)
         assert (await managed.snapshot()).state.notice is None
         _read(managed, probe, RELEASED_AT + 4, True)
         await _at(managed, clock, LIMIT_AT)
         await managed.release_ours()
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
     finally:
         await managed.close()
 
 
 async def test_the_limit_leaves_a_shutdown_alone() -> None:
-    managed, clock, lane = await _released(FakeProbe())
+    managed, clock, radio = await _released(FakeProbe())
 
     async def retire(_generation: int) -> None:
         await _at(managed, clock, LIMIT_AT)
 
     result = await managed.shutdown(retire_provider=retire, termination=asyncio.Event())
     assert result is ShutdownResult.DRAINED
-    assert _offs(lane) == 1
+    assert _offs(radio) == 1
 
 
 async def test_only_the_channel_that_keyed_releases_it_when_it_closes() -> None:
     probe = FakeProbe()
-    managed, clock, lane = _authority(probe)
+    managed, clock, radio = _station(probe)
     keyer, sibling = TxChannel("session", cat=True), TxChannel("session", cat=True)
     try:
         clock.now = KEYED_AT
@@ -528,9 +597,11 @@ async def test_only_the_channel_that_keyed_releases_it_when_it_closes() -> None:
         _read(managed, probe, RELEASED_AT + 0.3, True)
         await _at(managed, clock, CHECK_AT)
         await managed.close_channel(sibling)
-        assert _offs(lane) == 1
+        assert _offs(radio) == 1
         await managed.close_channel(keyer)
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
+        await managed.owner_disconnect("session")  # a TCP client ends with both
+        assert _offs(radio) == 2
     finally:
         await managed.close()
 
@@ -550,13 +621,13 @@ async def test_a_microphone_after_receive_is_not_reported_as_our_release() -> No
 
 async def test_a_late_transmit_reading_is_noticed_after_the_check() -> None:
     probe = FakeProbe()
-    managed, clock, lane = await _released(probe)
+    managed, clock, radio = await _released(probe)
     try:
         await _at(managed, clock, CHECK_AT)
         assert (await managed.snapshot()).state.notice is None
         _read(managed, probe, CHECK_AT + 0.5, True)
         assert (await managed.snapshot()).state.notice == RELEASE_UNCONFIRMED_NOTICE
         await managed.ptt_up("owner")
-        assert _offs(lane) == 2
+        assert _offs(radio) == 2
     finally:
         await managed.close()

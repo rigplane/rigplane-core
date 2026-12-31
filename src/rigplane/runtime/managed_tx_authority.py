@@ -92,22 +92,33 @@ class _ReleasedKey:
     """A key of ours that no receive reading has shown to be over (MOR-7023).
 
     An accepted OFF alone does not end it: the radio may keep transmitting.
+    The release itself, its repeats and its give-up are the reducer's; this
+    record is what is left of the key afterwards.
     """
 
-    #: Who held it, as :meth:`ManagedTxAuthority.tx_holder_nowait` names it.
+    #: Who held it, as :meth:`ManagedTxAuthority.tx_holder_nowait` names it;
+    #: ``None`` for both once that owner or channel has gone.
     owner: str | None
     channel: TxChannel | None
     released_at: float
     #: When it was keyed; ``None`` once its time limit has nothing left to do.
     limit_from: float | None
-    #: The last OFF tried for it, and whether one of them was written.
-    off: WriteCheck | None = None
-    off_written: bool = False
+    #: Every OFF tried for it. Whichever the radio obeyed ends the key, also
+    #: when a later one has displaced it.
+    offs: dict[EffectToken, WriteCheck] = field(default_factory=dict)
+    #: A poll read receive after one of them was written.
+    polled_receive: bool = False
     #: The radio read transmit after the release, or the release was given up.
     still_ours: bool = False
+    #: An OFF was accepted and nothing has been read since.
+    answered: bool = False
     #: The user was told that this release is unconfirmed; a receive reading
     #: then confirms it after all.
     noticed: bool = False
+
+    @property
+    def ended(self) -> bool:
+        return self.polled_receive or any(off.received for off in self.offs.values())
 
 
 class RadioTxProbe(Protocol):
@@ -375,6 +386,7 @@ class ManagedTxAuthority:
         self._release_check: tuple[ActuationDiagnostic, float, int | None] | None = None
         self._last_release: ReleaseRecord | None = None
         self._released_key: _ReleasedKey | None = None
+        self._repeated_offs: dict[EffectToken, _ReleasedKey] = {}
         self._release_readback_is_current = release_readback_is_current
         self._release_drained = asyncio.Event()
         self._release_drained.set()
@@ -1047,9 +1059,8 @@ class ManagedTxAuthority:
         current = self._transmitting_key(channel.owner)
         ends = current is not None and current.channel is channel
         key = self._released_key
-        if key is not None and key.still_ours and key.channel is channel:
-            ends = True
-        return self._start_owner_end(channel.owner, ends=ends)
+        kept = key if key is not None and key.channel is channel else None
+        return self._start_owner_end(channel.owner, ends=ends, kept=kept)
 
     def start_owner_disconnect(self, owner: str) -> asyncio.Task[ManagedTxOutcome]:
         """End everything ``owner`` keyed or is about to key.
@@ -1058,31 +1069,39 @@ class ManagedTxAuthority:
         """
         self.cancel_received(owner)
         key = self._released_key
-        still_keyed = key is not None and key.still_ours and key.owner == owner
         return self._start_owner_end(
-            owner, ends=still_keyed or self.tx_holder_nowait() == owner
+            owner,
+            ends=self.tx_holder_nowait() == owner,
+            kept=key if key is not None and key.owner == owner else None,
         )
 
     def _start_owner_end(
-        self, owner: str, *, ends: bool
+        self, owner: str, *, ends: bool, kept: _ReleasedKey | None
     ) -> asyncio.Task[ManagedTxOutcome]:
         """Force off for one owner's end, unless shutdown already owns that.
 
         The caller has cancelled the keys that end with it; unlike a forced
         release of everything this leaves the others registered. CW and tune
-        work has no owner and is cancelled as well.
+        work has no owner and is cancelled as well. ``kept`` is a key it has
+        released already; if that is still on the air, OFF goes out again.
         """
         release: _SubmissionCompletion | None = None
-        if ends and not (
+        if not (
             self._shutdown_requested
             or self._shutting_down
             or self._closing
             or self._closed
             or self._terminated
         ):
-            transition = self._force_off_locked(everyone=False)
-            self._wakeup.wake()
-            release = self._start_release_effects(transition, full_force=True)
+            if ends:
+                transition = self._force_off_locked(everyone=False)
+                self._wakeup.wake()
+                release = self._start_release_effects(transition, full_force=True)
+            elif kept is not None and self._released_key_is_on_air_locked():
+                kept.owner = kept.channel = None
+                release = self._start_release_effects(
+                    self._repeat_off_locked(kept), full_force=False
+                )
 
         async def report() -> ManagedTxOutcome:
             if release is None:
@@ -1240,14 +1259,24 @@ class ManagedTxAuthority:
     def _write_check(self, effect: ManagedTxEffect, limit: float | None) -> WriteCheck:
         """``limit`` ends the time in which a key may be written."""
         holds = partial(self.is_effect_current, effect.token, effect.operation)
+        # A repeated OFF is for its key alone: once that has ended, or something
+        # else began, it must not reach the radio.
+        repeated = self._repeated_offs.pop(effect.token, None)
         check = WriteCheck(
-            ready=lambda: not self._is_past(limit) and holds(), holds=holds
+            ready=lambda: (
+                not self._is_past(limit)
+                and (
+                    repeated is None
+                    or (repeated is self._released_key and not repeated.ended)
+                )
+                and holds()
+            ),
+            holds=holds,
         )
         if effect.operation is not ActuationOperation.FORCE_RECEIVE:
             self._on_write = (effect.token, check)
-        elif (key := self._released_key) is not None:
-            key.off_written |= key.off is not None and key.off.written
-            key.off = check
+        elif self._released_key is not None:
+            self._released_key.offs[effect.token] = check
         return check
 
     def _on_waits(self) -> bool:
@@ -1299,7 +1328,7 @@ class ManagedTxAuthority:
             if deadline is not None and deadline <= self._clock():
                 self._note_tot_cut_locked()
                 transition = self._force_off_locked()
-                self._spend_released_limit_locked()
+                self._spend_released_limit()
                 tot_cut = True
             self._wakeup.wake()
         if transition is not None:
@@ -1425,7 +1454,14 @@ class ManagedTxAuthority:
         self._provider_generation = None
         self._retry_due = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
-        if self._ours_or_unknown_locked():
+        key = self._released_key
+        if self._ours_or_unknown_locked() and not (
+            # The last word of this connection was an accepted OFF.
+            key is not None
+            and key.answered
+            and self._state_is_clean_locked()
+            and not self._abort_fence.unrecorded_tx
+        ):
             self._reduce_locked(ForceOff(None, self._attempt_id_locked()))
         else:
             self._notify_changed_locked()
@@ -1706,7 +1742,8 @@ class ManagedTxAuthority:
         if action == "ptt_up" and self._released_key_is_on_air_locked():
             # Its holder has asked for the end already, so whoever asks again
             # cuts nobody.
-            return self._release_again_locked(), False
+            assert self._released_key is not None
+            return self._repeat_off_locked(self._released_key), False
         if (
             action == "ptt_up"
             and owner is not None
@@ -1788,42 +1825,69 @@ class ManagedTxAuthority:
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
         return ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
 
-    def _release_again_locked(self) -> ManagedTxTransition:
-        """Send OFF once more for a released key; cancel nothing that waits."""
-        return self._reduce_locked(
-            ForceOff(self._provider_generation, self._attempt_id_locked())
+    def _repeat_off_locked(self, key: _ReleasedKey) -> ManagedTxTransition:
+        """One more OFF for a released key, with no debt and no repeats after it.
+
+        The state stays clean. The effect gets an epoch of its own, or the lane
+        takes it for the release it has already carried out.
+        """
+        assert self._provider_generation is not None
+        self._state = replace(self._state, effect_epoch=self._state.effect_epoch + 1)
+        token = EffectToken(
+            self._provider_generation,
+            self._state.effect_epoch,
+            self._attempt_id_locked(),
+        )
+        self._repeated_offs[token] = key
+        return ManagedTxTransition(
+            self._state,
+            ManagedTxOutcome.ACCEPTED,
+            (ManagedTxEffect(ActuationOperation.FORCE_RECEIVE, token),),
         )
 
     def _released_key_is_on_air_locked(self) -> bool:
         key = self._released_key
-        return key is not None and key.still_ours and self._state_is_clean_locked()
+        return (
+            key is not None
+            and key.still_ours
+            and not key.ended
+            and self._provider_generation is not None
+            and self._state_is_clean_locked()
+        )
 
     def note_radio_reading(self) -> None:
         """The radio just reported its PTT, whatever it said before.
 
-        Receive after our OFF was written ends the released key: from then on
-        a transmission is somebody else's. The key has to be dropped now, for
-        the probe only ever shows the latest reading.
+        Receive after an OFF of ours was written ends the released key: from
+        then on a transmission is somebody else's. That has to be noted now,
+        for the probe only ever shows the latest reading.
         """
         key = self._released_key
         if key is None:
             return
         reading = self._radio_tx_reading_since(key.released_at)
         if reading is RadioTxReading.RECEIVE:
-            if key.off_written or (key.off is not None and key.off.written):
-                self._released_key_ended()
-        elif reading is RadioTxReading.TRANSMIT and self._release_check is None:
-            # The first answer may come only after the check has passed.
-            self._note_still_transmitting_locked()
+            if any(off.written for off in key.offs.values()):
+                key.polled_receive = True
+                self._drop_ended_key_locked()
+        elif reading is RadioTxReading.TRANSMIT and not key.ended:
+            key.answered = False
+            if self._release_check is None:
+                # The first answer may come only after the check has passed.
+                self._note_still_transmitting_locked()
 
-    def _released_key_ended(self) -> None:
-        key, self._released_key = self._released_key, None
+    def _drop_ended_key_locked(self) -> None:
+        """Forget an ended key once the reducer has finished its release too.
+
+        Until then the record is kept, or a give-up would count the ended key
+        as an unrecorded transmission.
+        """
+        key = self._released_key
+        if key is None or not key.ended or not self._state_is_clean_locked():
+            return
+        self._released_key = None
         self._note_release(RadioTxReading.RECEIVE)
-        if (
-            key is not None
-            and key.noticed
-            and self._state.notice == RELEASE_UNCONFIRMED_NOTICE
-        ):
+        if key.noticed and self._state.notice == RELEASE_UNCONFIRMED_NOTICE:
             self._state = replace(self._state, notice=None)
             self._notify_changed_locked()
         self._wakeup.wake()
@@ -1855,7 +1919,18 @@ class ManagedTxAuthority:
         released: _ReleasedKey | None,
         was_active: bool,
     ) -> None:
-        """Keep a key of ours in mind until the radio reads receive (MOR-7023)."""
+        """Follow our key past its accepted or given-up release (MOR-7023)."""
+        settled = (
+            event
+            if isinstance(event, ActuationSettled)
+            and event.operation is ActuationOperation.FORCE_RECEIVE
+            and event.result is ActuationResult.ACCEPTED
+            else None
+        )
+        key = self._released_key
+        if settled is not None and key is not None and settled.token in key.offs:
+            # Also of a repeated OFF, which the reducer does not know.
+            key.answered = key.offs[settled.token].written = True
         if transition.outcome not in (
             ManagedTxOutcome.ACCEPTED,
             ManagedTxOutcome.APPLIED,
@@ -1867,24 +1942,14 @@ class ManagedTxAuthority:
         elif was_active:
             self._released_key = released
         key = self._released_key
-        if key is None:
-            return
-        if isinstance(event, ReleaseGivenUp):
-            key.off_written = key.still_ours = key.noticed = True
-        elif (
-            isinstance(event, ActuationSettled)
-            and event.operation is ActuationOperation.FORCE_RECEIVE
-            and event.result is ActuationResult.ACCEPTED
-        ):
-            key.off_written = True
-            if key.off is not None and key.off.received:
-                self._released_key_ended()
-                return
-        else:
+        given_up = isinstance(event, ReleaseGivenUp)
+        if key is None or not (given_up or settled is not None):
             return
         if self._radio_tx_reading_since(self._clock()) is RadioTxReading.UNAVAILABLE:
             # Receive is never read back: the accepted command has to do.
             self._released_key = None
+        elif given_up and not key.ended:
+            key.still_ours = key.noticed = True
 
     def _released_key_limit_locked(self) -> float | None:
         """When the time limit of a released key is due (MOR-7023).
@@ -1895,6 +1960,7 @@ class ManagedTxAuthority:
         key, seconds = self._released_key, self._config_store.config.timeout_seconds
         if (
             key is None
+            or key.ended
             or key.limit_from is None
             or seconds is None
             or self._provider_generation is None
@@ -1905,32 +1971,20 @@ class ManagedTxAuthority:
             return None
         return key.limit_from + seconds
 
-    async def _send_limit_off(self, key: _ReleasedKey, token: EffectToken) -> None:
-        """One OFF for a key the radio may still hold, and no debt after it.
-
-        It is dropped before the write when the key has ended meanwhile, or
-        when something else started: a new key, CW or a tune.
-        """
-        holds = partial(self.is_effect_current, token, ActuationOperation.FORCE_RECEIVE)
-        settled = await self._lane.settle(
-            ManagedTxEffect(ActuationOperation.FORCE_RECEIVE, token),
-            deadline_monotonic=self._clock() + self._attempt_timeout,
-            is_current=WriteCheck(
-                ready=lambda: self._released_key is key and holds(), holds=holds
-            ),
-        )
-        if settled is not None:
-            _log_release_attempt(settled)
-
-    def _spend_released_limit_locked(self) -> None:
-        """The time limit itself sent this release: it has nothing left to do."""
+    def _spend_released_limit(self) -> None:
+        """The time limit has sent its OFF: it has nothing left to do."""
         if self._released_key is not None:
             self._released_key.limit_from = None
 
     def _note_still_transmitting_locked(self) -> None:
         """The radio reads transmit after our accepted release: it stays ours."""
         key = self._released_key
-        if key is None or key.still_ours or not self._state_is_clean_locked():
+        if (
+            key is None
+            or key.ended
+            or key.still_ours
+            or not self._state_is_clean_locked()
+        ):
             return
         key.still_ours = key.noticed = True
         self._state = replace(
@@ -2154,6 +2208,7 @@ class ManagedTxAuthority:
             self._release_drained.set()
         else:
             self._release_drained.clear()
+        self._drop_ended_key_locked()
         if changed:
             self._notify_changed_locked()
         return transition
@@ -2267,7 +2322,6 @@ class ManagedTxAuthority:
         transition = None
         full_force = False
         tot_cut = False
-        limit_off: tuple[_ReleasedKey, EffectToken] | None = None
         async with self._lock:
             if self._closing or self._closed or self._terminated:
                 return
@@ -2276,27 +2330,19 @@ class ManagedTxAuthority:
             if tot_due is not None and tot_due <= now:
                 self._note_tot_cut_locked()
                 transition = self._force_off_locked()
-                self._spend_released_limit_locked()
+                self._spend_released_limit()
                 full_force = True
                 tot_cut = True
             elif (
                 released_due := self._released_key_limit_locked()
             ) is not None and released_due <= now:
                 assert self._released_key is not None
-                assert self._provider_generation is not None
                 logger.warning(
                     "managed TX: no receive reading since the release was "
                     "accepted; the time limit of the key sends PTT-off once more"
                 )
-                limit_off = (
-                    self._released_key,
-                    EffectToken(
-                        provider_generation=self._provider_generation,
-                        effect_epoch=self._state.effect_epoch,
-                        attempt_id=self._attempt_id_locked(),
-                    ),
-                )
-                self._spend_released_limit_locked()
+                self._spend_released_limit()
+                transition = self._repeat_off_locked(self._released_key)
             elif self._retry_due is not None and self._retry_due <= now:
                 generation = self._provider_generation
                 self._retry_due = None
@@ -2337,8 +2383,6 @@ class ManagedTxAuthority:
                         self._note_still_transmitting_locked()
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
-        if limit_off is not None:
-            await self._send_limit_off(*limit_off)
         if tot_cut:
             await self._stamp_tot_cut()
 

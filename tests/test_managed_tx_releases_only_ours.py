@@ -455,6 +455,7 @@ async def test_key_still_on_after_an_accepted_release_is_released(
     before = rig.offs()
     await act(rig)
     _assert_released(rig, before)
+    assert not rig.composition.release_required
 
 
 @_AUTOMATIC
