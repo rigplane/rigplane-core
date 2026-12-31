@@ -3971,6 +3971,37 @@ class RadioPoller:
             return unknown
         if type(split_value) is not bool:
             return UnknownTxTarget(reason="contradiction")
+        # MOR-7029: DUP- / DUP+ arrive in the same 0F reply and decode as
+        # split off, so without this the receive frequency would be
+        # published as the transmit frequency. While a fresh duplex
+        # observation stands the offset-corrected frequency is not
+        # derived here — fail closed instead. Profiles without a shift
+        # read never publish the shift observation and stay on the
+        # split rule.
+        command_map = self._profile.command_map
+        if command_map is not None and command_map.has("get_repeater_shift"):
+            shift_path = FieldPath.receiver(
+                receiver_id, "operator_controls", "repeater_shift"
+            )
+            shift_candidates = (shift_path, shift_path.receiver_alias)
+            for candidate in shift_candidates:
+                if candidate is None:
+                    continue
+                try:
+                    shift_field = snapshot.field(candidate)
+                except KeyError:
+                    continue
+                if shift_field.freshness is not FreshnessState.FRESH:
+                    continue
+                shift_value = shift_field.value
+                if isinstance(shift_value, bool):
+                    duplex = shift_value
+                elif isinstance(shift_value, int):
+                    duplex = shift_value != 0
+                else:
+                    return UnknownTxTarget(reason="contradiction")
+                if duplex:
+                    return UnknownTxTarget(reason="contradiction")
         role = FieldPath.unselected if split_value else FieldPath.active
         freq_path = role(receiver_id, "freq_mode", "freq_hz")
 

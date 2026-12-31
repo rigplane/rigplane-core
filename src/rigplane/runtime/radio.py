@@ -4887,7 +4887,18 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._forget_commanded_tuning_state()
 
     async def set_split(self, on: bool) -> None:
-        """Enable or disable split mode (CI-V ``0x0F``)."""
+        """Enable or disable split mode (CI-V ``0x0F``).
+
+        MOR-7029: after an accepted write the split observation is one
+        read after the write — a client that sends ``S 1`` and keys at
+        once must not transmit on the other VFO while the published
+        target still uses the pre-write poll. The read rides the
+        existing ``get_split(strict=True)`` path where the profile
+        declares it (the G7250 declares no split read and is unchanged).
+        A failed or unanswered read never fails the write; the split
+        observation is then discarded so the published target goes
+        unknown until the next good 0F reply, never the old value.
+        """
         self._check_connected()
         civ = self._commands.set_split(on, to_addr=self._radio_addr)
         resp = await self._send_civ_expect(civ, label="set_split")
@@ -4895,6 +4906,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if ack is False:
             raise CommandError(f"Radio rejected split {'on' if on else 'off'}")
         self._last_split = on
+        command_map = self._profile.command_map
+        if command_map is None or not command_map.has("get_split"):
+            return
+        try:
+            await self.get_split(strict=True)
+        except Exception:
+            logger.debug(
+                "set_split: split readback unanswered, target unknown until next 0F",
+                exc_info=True,
+            )
+            self._state_store.discard([FieldPath.global_("tx_state", "split")])
 
     async def read_split(self) -> bool:
         """Read current split truth without falling back to cached ACK state."""

@@ -13,7 +13,7 @@ import pytest
 
 from rigplane.backends.ic705.serial import Ic705SerialRadio, XieguSerialRadio
 from rigplane.backends.ic7300.serial import Ic7300SerialRadio
-from rigplane.commands import parse_civ_frame
+from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.radio_state import RadioState, VfoSlotState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
@@ -514,3 +514,166 @@ async def test_published_transmit_frequency_matches_key_down(
         assert keyed.receiver == ("MAIN_UNSELECTED" if split else "MAIN")
         assert keyed.frequency_hz == expected_tx_hz
         assert sim._selected_vfo_letter == selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7300", "IC-705"])
+@pytest.mark.parametrize("selected", ["A", "B"])
+async def test_rigctld_split_write_publishes_fresh_tx_target(
+    model: str, selected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-7029: after rigctld ``S`` the published target is never stale.
+
+    A rigctld client that sends ``S 1`` and keys at once transmits on the
+    unselected VFO while the page must already name it — the write's own
+    0F readback is the observation, with no further poll in between. The
+    same holds for ``S 0`` and the selected frequency, and each published
+    frequency equals the next key-down's frequency.
+    """
+    async with _unknown_letter_usb_session(model, monkeypatch) as fix:
+        radio, sim, poller, handler, store = (
+            fix.radio,
+            fix.sim,
+            fix.poller,
+            fix.handler,
+            fix.store,
+        )
+        sim._frequency = 14_200_000
+        sim._unselected_frequency = 7_100_000
+        if selected == "B":
+            sim._swap_selected_unselected()
+            sim._selected_vfo_letter = "B"
+        assert sim._selected_vfo_letter == selected
+        await fix.poll_pair()
+        await radio.send_civ(0x0F)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._frequency
+        )
+        for on in (True, False):
+            await radio.send_civ(0x1C, sub=0x00)
+            args = ("1", "VFOB") if on else ("0", "VFOA")
+            set_split = await handler.execute(
+                _rigctld("S", "set_split_vfo", args, is_set=True)
+            )
+            assert set_split.ok
+            assert sim.split_on is on
+            # No poll_pair and no send_civ(0x0F) here: the split write's
+            # own readback is the observation the target derives from.
+            poller._publish_tx_target()
+            expected_hz = sim._unselected_frequency if on else sim._frequency
+            assert poller._compute_tx_target() == KnownTxTarget(
+                "MAIN", None, expected_hz
+            )
+            payload = build_public_state_payload_from_snapshot(
+                store.snapshot(), radio=radio, receiver_count=1
+            )
+            assert payload["txTarget"] == {
+                "status": "known",
+                "receiver": "MAIN",
+                "slot": None,
+                "frequencyHz": expected_hz,
+            }
+            keys_before = len(sim.key_downs)
+            await radio.set_ptt(True)
+            await radio.set_ptt(False)
+            assert len(sim.key_downs) == keys_before + 1
+            assert sim.key_downs[-1].frequency_hz == expected_hz
+            assert sim._selected_vfo_letter == selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7300", "IC-705"])
+async def test_split_write_with_unanswered_readback_gives_unknown(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-7029: an unanswered 0F after the write gives unknown, not old."""
+    async with _unknown_letter_usb_session(model, monkeypatch) as fix:
+        radio, sim, poller, handler, store = (
+            fix.radio,
+            fix.sim,
+            fix.poller,
+            fix.handler,
+            fix.store,
+        )
+        sim._frequency = 14_200_000
+        sim._unselected_frequency = 7_100_000
+        await fix.poll_pair()
+        await radio.send_civ(0x0F)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._frequency
+        )
+        orig_dispatch = sim._dispatch_civ
+
+        def _drop_split_get(cmd: int, payload: bytes, frm: int) -> bytes | None:
+            if cmd == 0x0F and payload == b"":
+                return None
+            return orig_dispatch(cmd, payload, frm)
+
+        sim._dispatch_civ = _drop_split_get  # type: ignore[method-assign]
+        try:
+            await radio.send_civ(0x1C, sub=0x00)
+            set_split = await handler.execute(
+                _rigctld("S", "set_split_vfo", ("1", "VFOB"), is_set=True)
+            )
+            assert set_split.ok
+            assert sim.split_on is True
+            poller._publish_tx_target()
+            assert poller._compute_tx_target() == UnknownTxTarget(reason="not-observed")
+            payload = build_public_state_payload_from_snapshot(
+                store.snapshot(), radio=radio, receiver_count=1
+            )
+            assert payload["txTarget"] == {
+                "status": "unknown",
+                "reason": "not-observed",
+            }
+        finally:
+            sim._dispatch_civ = orig_dispatch  # type: ignore[method-assign]
+        await radio.send_civ(0x0F)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._unselected_frequency
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shift_code", [0x11, 0x12], ids=["DUP-", "DUP+"])
+async def test_repeater_shift_dup_gives_unknown_tx_target(
+    shift_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-7029: while DUP- / DUP+ stands the target is unknown, not RX."""
+    async with _unknown_letter_usb_session("IC-705", monkeypatch) as fix:
+        radio, sim, poller, store = fix.radio, fix.sim, fix.poller, fix.store
+        sim._frequency = 14_200_000
+        sim._unselected_frequency = 7_100_000
+        await fix.poll_pair()
+        await radio.send_civ(0x0F)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._frequency
+        )
+
+        async def inject_0f(data_byte: int) -> None:
+            raw = build_civ_frame(
+                0xE0, radio.profile.civ_addr, 0x0F, data=bytes([data_byte])
+            )
+            await radio._civ_runtime._route_civ_frame(
+                parse_civ_frame(raw), generation=radio._civ_epoch
+            )
+
+        await inject_0f(shift_code)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == UnknownTxTarget(reason="contradiction")
+        payload = build_public_state_payload_from_snapshot(
+            store.snapshot(), radio=radio, receiver_count=1
+        )
+        assert payload["txTarget"] == {
+            "status": "unknown",
+            "reason": "contradiction",
+        }
+        await inject_0f(0x00)
+        poller._publish_tx_target()
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._frequency
+        )
