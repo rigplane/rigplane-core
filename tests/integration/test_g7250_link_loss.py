@@ -837,8 +837,10 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         before = _drain()
         sent_floor = sim.audio_rx_frames_sent
         await await_until(
-            lambda: sim.audio_rx_frames_sent > sent_floor + _POST_SILENCE_FRAMES
-            and _drain() > before + _POST_SILENCE_FRAMES,
+            lambda: (
+                sim.audio_rx_frames_sent > sent_floor + _POST_SILENCE_FRAMES
+                and _drain() > before + _POST_SILENCE_FRAMES
+            ),
             timeout=10.0,
             description="RX audio produced after the silence ended",
         )
