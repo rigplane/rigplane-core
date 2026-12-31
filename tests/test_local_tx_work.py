@@ -151,7 +151,7 @@ async def test_a_forced_release_stops_work_received_before_it() -> None:
     token = fence.issue()
     scope = received_work_is_current.set(lambda: fence.is_current(token))
     try:
-        queue.put_ordered(PttOff())
+        queue.put_ordered(SetTunerStatus(2))
     finally:
         received_work_is_current.reset(scope)
     entry = queue.take_entry()
