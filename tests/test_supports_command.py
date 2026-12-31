@@ -69,6 +69,12 @@ _EXPECTED_COUNTS = {
     # MOR-3678: send_cw_text is unsupported while [cw_text].supported = false.
     "FTX-1": (13, 23),
     "IC-705": (29, 7),
+    # IC-7110 (MOR-7003): the receive-only profile declares 13 reads and no
+    # writes, audio, scope, or antenna surface. Only get_mode_info (via the
+    # declared get_mode) and send_civ (CI-V protocol) resolve; the two
+    # relative-VFO writes need the undeclared set_unselected_* commands and
+    # every other relation needs a command the map omits.
+    "IC-7110": (2, 34),
     "IC-7300": (26, 10),
     # MK2 = the IC-7300's 26 plus the four shared ANT1/RX-ANT relations:
     # get/set_antenna [0x12] is declared, and get_antenna_1/set_antenna_1/
@@ -251,7 +257,7 @@ class TestProfileDerivedSupport:
 
     def test_core_instances_delegate_for_all_civ_profiles(self, profiles):
         civ_profiles = [p for p in profiles.values() if p.protocol_type == "civ"]
-        assert len(civ_profiles) == 10
+        assert len(civ_profiles) == 11
         for profile in civ_profiles:
             radio = CoreRadio("127.0.0.1", profile=profile)
             assert all(

@@ -49,6 +49,9 @@ features = [
 # CI-V mode codes (G p.21, G p.32): LSB 00, USB 01, AM 02, CW 03, RTTY 04,
 # FM 05, WFM 06, CW-R 07, RTTY-R 08, DV 17.
 list = ["LSB", "USB", "AM", "CW", "RTTY", "FM", "WFM", "CW-R", "RTTY-R", "DV"]
+# MOR-3679: the CW modes, named once here for every client.
+families = { cw = ["CW", "CW-R"] }
+entries = { "CW-R" = { hamlib = "CWR" }, "RTTY-R" = { hamlib = "RTTYR" } }
 
 [filters]
 list = ["FIL1", "FIL2", "FIL3"]
@@ -61,15 +64,117 @@ readback = "selected_unselected"
 split_tx_target = "main_unselected"
 
 # Receive coverage; the maker guarantees only parts of that span (B p.88).
+# Every band row below is rx_only with no bsr_code: this profile never
+# transmits and declares no band stacking command. Edges and defaults
+# follow rigs/ic705.toml (4m follows rigs/ic7300.toml); 2200m and 630m
+# have no row.
 [[freq_ranges.ranges]]
 label = "HF-VHF"
 start_hz = 30_000
 end_hz = 199_999_999
 
+[[freq_ranges.ranges.bands]]
+name = "160m"
+start_hz = 1_800_000
+end_hz = 2_000_000
+default_hz = 1_825_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "80m"
+start_hz = 3_500_000
+end_hz = 4_000_000
+default_hz = 3_700_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "60m"
+start_hz = 5_250_000
+end_hz = 5_450_000
+default_hz = 5_357_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "40m"
+start_hz = 7_000_000
+end_hz = 7_300_000
+default_hz = 7_100_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "30m"
+start_hz = 10_100_000
+end_hz = 10_150_000
+default_hz = 10_130_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "20m"
+start_hz = 14_000_000
+end_hz = 14_350_000
+default_hz = 14_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "17m"
+start_hz = 18_068_000
+end_hz = 18_168_000
+default_hz = 18_120_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "15m"
+start_hz = 21_000_000
+end_hz = 21_450_000
+default_hz = 21_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "12m"
+start_hz = 24_890_000
+end_hz = 24_990_000
+default_hz = 24_940_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "10m"
+start_hz = 28_000_000
+end_hz = 29_700_000
+default_hz = 28_500_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "6m"
+start_hz = 50_000_000
+end_hz = 54_000_000
+default_hz = 50_125_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "4m"
+start_hz = 70_000_000
+end_hz = 70_500_000
+default_hz = 70_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "2m"
+start_hz = 144_000_000
+end_hz = 148_000_000
+default_hz = 146_520_000
+rx_only = true
+
 [[freq_ranges.ranges]]
 label = "UHF"
 start_hz = 400_000_000
 end_hz = 470_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "70cm"
+start_hz = 430_000_000
+end_hz = 450_000_000
+default_hz = 446_000_000
+rx_only = true
 
 [power]
 # Power commands (guide 18 01, 18 00) are not part of this stage: no

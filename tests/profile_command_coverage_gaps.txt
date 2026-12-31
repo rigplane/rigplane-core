@@ -7,7 +7,7 @@
 # Fails on an unlisted pair or a stale row; membership changes
 # require review. Not manual completeness or execution evidence.
 # Regenerate, do not hand-edit.
-census	civ_profiles	9
+census	civ_profiles	10
 census	distinct_gap_keys	157
 census	profile_key_gaps	504
 census	public_builders	248
