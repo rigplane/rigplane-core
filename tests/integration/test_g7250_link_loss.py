@@ -740,6 +740,11 @@ async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
         await _tear_down_stack(stack)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="MOR-7023, adviser ruling of 2026-12-31: Core sends nothing by itself; "
+    "waits for MOR-6462 to be reopened",
+)
 @pytest.mark.realtime(reason="real UDP simulator, real time limit")
 async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) -> None:
     """Row 5c: nobody presses anything after an echoed OFF left the radio keyed.
