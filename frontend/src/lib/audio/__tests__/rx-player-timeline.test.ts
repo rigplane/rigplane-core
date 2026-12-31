@@ -432,7 +432,8 @@ describe('RxPlayer timed frames (MOR-6858)', () => {
 
   it('does not take a pause between two late frames for a slower path', () => {
     const arrivals = steadyTimed(250);
-    arrivals.push({ at: 8, index: 300 }, { at: 11, index: 301 });
+    // The first frame after the pause is a repeated one.
+    arrivals.push({ at: 8, index: 300 }, { at: 11, index: 200 }, { at: 11.02, index: 301 });
     replayTimed(arrivals);
     expect(scheduled).toHaveLength(250);
   });
