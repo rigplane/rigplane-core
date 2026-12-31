@@ -112,6 +112,7 @@ from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    main_has_own_read,
 )
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -3175,6 +3176,17 @@ class CivRuntime:
                 for observation in observations
             )
 
+        if self._plain_frame_files_main(frame):
+            # Says nothing about MAIN, but the radio did speak: the same
+            # decoders tell a whole frame from a damaged one (ValueError).
+            if frame.command in (0x01, 0x04):
+                self._mode_status(frame)
+                return observations, True
+            if len(frame.data) != _FREQ_BCD_LEN:
+                return observations, False
+            parse_frequency_response(frame)
+            return observations, True
+
         from rigplane.commands._frame import decode_wire_tuple
 
         command_map = self._host._profile.command_map
@@ -3219,6 +3231,9 @@ class CivRuntime:
             and frame.data[:1] == b"\x01"
             and self._other_vfo_unreadable()
         ):
+            return ()
+
+        if self._plain_frame_files_main(frame):
             return ()
 
         if frame.command in (0x00, 0x03):
@@ -3922,6 +3937,24 @@ class CivRuntime:
 
         return receiver_id, receiver_name
 
+    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
+        """Whether a plain 00/01/03/04 frame would be filed under MAIN where
+        it says nothing about MAIN (``main_has_own_read``).
+
+        Such a frame names the panel-selected receiver without saying which.
+        One that resolves to SUB is still filed as SUB.
+        """
+        profile = getattr(self._host, "_profile", None)
+        if (
+            profile is None
+            or frame.receiver is not None
+            or frame.command not in (0x00, 0x01, 0x03, 0x04)
+            or not main_has_own_read(profile, control_transport_of(self._host))
+        ):
+            return False
+        receiver_id, _ = self._receiver_context(frame)
+        return receiver_id == "0"
+
     def _tx_receiver_for_transceiver_wide_reply(
         self, selected: TxReceiver
     ) -> tuple[TxReceiver, None] | tuple[None, TxTargetUnknownReason]:
@@ -4186,6 +4219,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x03 (GET freq response) and 0x00 (unsolicited freq).
+        if self._plain_frame_files_main(frame):
+            return
         if len(frame.data) != _FREQ_BCD_LEN:
             # Truncated/partial freq frame (flaky serial — MOR-237). Skip quietly
             # before the 5-byte BCD decoder rather than raising/logging per poll.
@@ -4223,6 +4258,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x04 (GET mode response) and 0x01 (unsolicited mode).
+        if self._plain_frame_files_main(frame):
+            return
         rx.mode, filt = self._mode_status(frame)
         if filt is not None:
             rx.filter = filt
