@@ -726,6 +726,10 @@ class YaesuCatPoller:
             ):
                 self._reopened_provider = (transport, writer, reconnect_generation)
                 if not waiting_for_port:
+                    # While the shutdown drain owes a release, the open path
+                    # carries it now, before any read on it; at any other time
+                    # this changes nothing.
+                    await composition.command_path_open(writer)
                     # Let an owed release use this link before the next poll pass.
                     try:
                         with serial_poll_timeout_evidence(counts_for_link=False):

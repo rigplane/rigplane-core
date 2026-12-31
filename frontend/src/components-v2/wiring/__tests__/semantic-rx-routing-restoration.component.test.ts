@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { t } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+import {
+  AUDIO_HEADER_SIZE, CODEC_PCM16, FRAME_DURATION_MS, MSG_TYPE_RX, SAMPLE_RATE,
+} from '$lib/audio/constants';
+import { LINK_LOST_TEXT } from '../../../semantic/rx-audio-instruments';
 
 const h = vi.hoisted(() => ({ tx: null as ManagedAppTxController | null }));
 vi.mock('$lib/transport/http-client', async (importOriginal) => ({
@@ -28,12 +33,24 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   readyState = FakeWebSocket.CONNECTING;
   onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: (() => void) | null = null;
   send = vi.fn();
   constructor(readonly url: string) { FakeWebSocket.instances.push(this); }
   close() { this.readyState = 3; }
   open() { this.readyState = FakeWebSocket.OPEN; this.onopen?.(); }
+}
+
+/** One silent mono PCM16 RX frame: the smallest packet the RX parser accepts. */
+function rxFrame(): ArrayBuffer {
+  const buf = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+  const v = new DataView(buf);
+  v.setUint8(0, MSG_TYPE_RX);
+  v.setUint8(1, CODEC_PCM16);
+  v.setUint16(4, SAMPLE_RATE / 100, true);
+  v.setUint8(6, 1);
+  v.setUint8(7, FRAME_DURATION_MS);
+  return buf;
 }
 
 const dualCaps = {
@@ -284,5 +301,117 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     expect(rnn.title).toBe(
       `${about}\nThis radio sends compressed (Opus) audio. Noise reduction cannot be applied.`,
     );
+  });
+
+  /* MOR-1822 — the first press of LIVE, through the real stack: the manager's
+   * own fact (`rxAudioStreaming`) reaches the semantic link readout and the
+   * RNN key's hint through `runtime`. Until the first frame of THIS request
+   * arrives nothing was live, so both say the channel is connecting; after
+   * the frame a dropped link is a loss. On the old code the first "connecting"
+   * assertions fail: they read "live audio link lost" and "Turn on LIVE". */
+  it('says connecting, not lost and not "Turn on LIVE", until the first frame of a LIVE request (MOR-1822)', async () => {
+    const { setRadioState } = await import('$lib/stores/radio.svelte');
+    vi.stubGlobal('AudioContext', undefined);
+    cleanup = await runtime.bootstrap();
+    setCapabilities({
+      ...dualCaps, modes: ['USB', 'FM', 'CW'],
+      modeFamilies: { voice: ['USB', 'FM'], cw: ['CW'] },
+      capabilities: [...dualCaps.capabilities, 'rx_noise_suppression'],
+    });
+    const fixture = stateWireGoldens['IC-7610'].allObserved.data as unknown as ServerState;
+    const revision = fixture.revision + 1;
+    expect(setRadioState({
+      ...fixture, providerGeneration: 1, revision, stateRevision: revision,
+      observationSeq: revision, sub: { ...fixture.sub, mode: 'FM', dataMode: 0 },
+    })).toBe(true);
+    renderSemantic();
+
+    const about = t('listening.noise.hint');
+    const connecting = t('core.statusbar.audio.connecting');
+    const rnn = () => target.querySelector<HTMLButtonElement>(
+      '[data-testid="dsp-surface"] button[title^="Neural-network noise reduction"]',
+    )!;
+    const link = () => el('link');
+
+    // LIVE off: the RNN key asks for LIVE; no link is requested or claimed.
+    expect(rnn().title).toBe(`${about}\n${t('listening.noise.inactive')}`);
+    expect(link()).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    // First press: the request is new and its socket is not open yet.
+    audioManager.startRx();
+    svelte.flushSync();
+    const ws = FakeWebSocket.instances[0];
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+    expect(el('monitor-live').dataset.liveLink).toBe('false');
+    expect(link().textContent?.trim()).toBe(connecting);
+    expect(rnn().title).toBe(`${about}\n${connecting}`);
+
+    // The socket opens; no frame yet — still nothing that was live.
+    ws.open();
+    svelte.flushSync();
+    expect(el('monitor-live').dataset.liveLink).toBe('true');
+    expect(link().textContent?.trim()).toBe(connecting);
+    expect(rnn().title).toBe(`${about}\n${connecting}`);
+
+    // The first frame: the stream is live, the readout has nothing to say.
+    ws.onmessage?.({ data: rxFrame() });
+    svelte.flushSync();
+    expect(link()).toBeNull();
+    expect(rnn().title).not.toContain(connecting);
+    expect(rnn().title).not.toContain(t('listening.noise.inactive'));
+
+    // The link drops AFTER the stream was live: that is a loss, and no
+    // longer "connecting".
+    ws.onclose?.();
+    svelte.flushSync();
+    expect(link().textContent?.trim()).toBe(LINK_LOST_TEXT);
+    expect(rnn().title).not.toContain(connecting);
+  });
+
+  /* MOR-1822 — a binary packet the RX parser rejects is not a stream: the
+   * LIVE request keeps waiting for its first frame. */
+  it('an invalid packet leaves the LIVE request connecting until a valid frame arrives (MOR-1822)', async () => {
+    const { setRadioState } = await import('$lib/stores/radio.svelte');
+    vi.stubGlobal('AudioContext', undefined);
+    cleanup = await runtime.bootstrap();
+    setCapabilities({
+      ...dualCaps, modes: ['USB', 'FM', 'CW'],
+      modeFamilies: { voice: ['USB', 'FM'], cw: ['CW'] },
+      capabilities: [...dualCaps.capabilities, 'rx_noise_suppression'],
+    });
+    const fixture = stateWireGoldens['IC-7610'].allObserved.data as unknown as ServerState;
+    const revision = fixture.revision + 1;
+    expect(setRadioState({
+      ...fixture, providerGeneration: 1, revision, stateRevision: revision,
+      observationSeq: revision, sub: { ...fixture.sub, mode: 'FM', dataMode: 0 },
+    })).toBe(true);
+    renderSemantic();
+
+    const about = t('listening.noise.hint');
+    const connecting = t('core.statusbar.audio.connecting');
+    const rnn = () => target.querySelector<HTMLButtonElement>(
+      '[data-testid="dsp-surface"] button[title^="Neural-network noise reduction"]',
+    )!;
+    const link = () => el('link');
+
+    audioManager.startRx();
+    svelte.flushSync();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    svelte.flushSync();
+    expect(link().textContent?.trim()).toBe(connecting);
+
+    // Zero bytes are not an RX frame: the parser rejects them, the wait stays.
+    ws.onmessage?.({ data: new ArrayBuffer(8) });
+    svelte.flushSync();
+    expect(link().textContent?.trim()).toBe(connecting);
+    expect(rnn().title).toBe(`${about}\n${connecting}`);
+
+    // A valid frame ends the wait.
+    ws.onmessage?.({ data: rxFrame() });
+    svelte.flushSync();
+    expect(link()).toBeNull();
+    expect(rnn().title).not.toContain(connecting);
   });
 });

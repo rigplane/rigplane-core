@@ -261,6 +261,21 @@ describe('RxPlayer', () => {
     new RxPlayer().feed(pcm16(480));
     expect(ctx.createBuffer).not.toHaveBeenCalled();
   });
+  // MOR-1822: a packet with a valid RX header but an unsupported codec
+  // reaches no playback branch, so `feed` refuses it — the manager must not
+  // end the LIVE request's first-frame wait on it.
+  it('refuses a valid header with an unsupported codec, accepts a playable frame', () => {
+    const p = new RxPlayer(); p.start();
+    const unknown = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+    const v = new DataView(unknown);
+    v.setUint8(0, MSG_TYPE_RX); v.setUint8(1, 0x7f); // no codec by this id
+    v.setUint16(4, SAMPLE_RATE / 100, true); v.setUint8(6, 1); v.setUint8(7, FRAME_DURATION_MS);
+    expect(p.feed(unknown)).toBe(false);
+    expect(ctx.createBuffer).not.toHaveBeenCalled();
+    expect(p.feed(pcm16(480))).toBe(true);
+    expect(ctx.createBuffer).toHaveBeenCalled();
+    p.stop();
+  });
   it('cleans up on stop', () => {
     const p = new RxPlayer(); p.start(); p.stop();
     expect(ctx.close).toHaveBeenCalled();
@@ -603,6 +618,24 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
     // After stop the listener must be gone — no further resume calls.
     ctx.resume.mockClear();
     window.dispatchEvent(new Event('focus'));
+    expect(ctx.resume).not.toHaveBeenCalled();
+  });
+
+  it('re-attempts resume on pointerup and touchend gestures (MOR-6872)', () => {
+    ctx.state = 'suspended';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('pointerup'));
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('touchend'));
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    p.stop();
+    // After stop the gesture listeners must be gone — no further resume calls.
+    ctx.resume.mockClear();
+    window.dispatchEvent(new Event('pointerup'));
+    window.dispatchEvent(new Event('touchend'));
     expect(ctx.resume).not.toHaveBeenCalled();
   });
 });

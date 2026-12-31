@@ -50,6 +50,26 @@ def _native_af(level: float) -> int:
     return int(_af_level_from_param(level))
 
 
+def _addressable_receivers(radio: "Radio", receiver_count: int) -> list[int]:
+    """Receivers monitor MUTE saves and writes on this radio.
+
+    Every receiver below the profile count with an executable
+    ``set_af_level`` write route (``Radio.supports_command`` target
+    admission). A receiver the radio cannot address — the IC-9700 SUB
+    while MAIN is selected has no cmd29 route, and Core never switches
+    the selection to reach it — is neither saved nor written, the same
+    rule the module already applies to a receiver the radio does not have.
+    """
+    receivers = []
+    for _name, index in _RECEIVERS:
+        if index >= receiver_count:
+            continue
+        if not radio.supports_command("set_af_level", receiver=index):
+            continue
+        receivers.append(index)
+    return receivers
+
+
 def _fresh_af(store: StateStore, receiver: int) -> float | None:
     """The receiver's current AF, only while the store still holds a fresh one."""
     try:
@@ -76,22 +96,23 @@ async def apply_monitor_mute(
     *,
     on: bool,
 ) -> None:
-    """Mute or restore every receiver the radio has, through the Radio protocol.
+    """Mute or restore every receiver the radio can address, through the Radio protocol.
 
-    Mute saves each receiver's current AF, and commits those saved levels
-    before the first write. A later write that fails must not lose a level
-    already taken off the radio. A receiver whose level is already saved is
-    not overwritten, so a retry after that failure does not save the 0 the
-    failed write left behind. Unmute restores every saved level and then
-    clears it, even when that receiver's AF has not been read again since a
-    reconnect. A receiver the radio does not have is never written and never
-    appears in the saved levels.
+    Mute saves each addressable receiver's current AF, and commits those
+    saved levels before the first write. A later write that fails must not
+    lose a level already taken off the radio. A receiver whose level is
+    already saved is not overwritten, so a retry after that failure does
+    not save the 0 the failed write left behind. Unmute restores every
+    saved level and then clears it, even when that receiver's AF has not
+    been read again since a reconnect. A receiver the radio cannot address
+    (or does not have) is never written and never appears in the saved
+    levels.
     """
     profile = getattr(radio, "profile", None)
     receiver_count = getattr(profile, "receiver_count", None)
     if not isinstance(receiver_count, int) or isinstance(receiver_count, bool):
         raise CommandError("monitor mute requires a radio with a known receiver count")
-    receivers = [index for _name, index in _RECEIVERS if index < receiver_count]
+    receivers = _addressable_receivers(radio, receiver_count)
     if on:
         saved = dict(state.saved_af)
         for index in receivers:

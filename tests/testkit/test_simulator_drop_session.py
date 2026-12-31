@@ -312,6 +312,44 @@ async def test_reboot_notice_then_discovery_grace_then_silence(server, client):
     assert server.reboot_count == 1
 
 
+async def test_reboot_notice_window_admits_discovery_only_until_dark(
+    server, client, monkeypatch
+):
+    """(f2) Until the radio is dark the grace window lets discovery through
+    and nothing else — even when the dark timer runs late.
+
+    The window ends with the ``_begin_dark`` timer, not with the recorded
+    0.02 s on the clock. Judged by the clock, a login that reached the radio
+    between the two was accepted, and the conninfo the client sent next died
+    in the dark phase unheard: a reconnect that never saw the busy reject
+    (MOR-6908). Here the recorded window is zero and the dark phase never
+    starts, so every packet falls in that span."""
+    await _login_and_claim(client, server)
+
+    monkeypatch.setattr(
+        "rigplane_testkit.icom.simulator._POWER_OFF_NOTICE_WINDOW_S", 0.0
+    )
+    monkeypatch.setattr(server, "_begin_dark", lambda down_for, busy_for: None)
+    server.reboot(at=0.2, down_for=5.0, busy_for=0.0, notice=True)
+
+    notice = await client.recv(timeout=2.0)
+    assert len(notice) == 0x90
+
+    # Discovery is still answered...
+    client.send(_ayt(), server.control_port)
+    reply = await client.recv(timeout=2.0)
+    assert struct.unpack_from("<H", reply, 4)[0] == _PT_I_AM_HERE
+    # ...a login is not: the radio is already going dark. The AYT sent after
+    # it on the same socket proves the simulator has read the login: an
+    # accepted one would have answered first.
+    client.send(_login(), server.control_port)
+    client.send(_ayt(), server.control_port)
+    reply = await client.recv(timeout=2.0)
+    assert struct.unpack_from("<H", reply, 4)[0] == _PT_I_AM_HERE, len(reply)
+    assert server.login_count == 1
+    assert server.reboot_count == 1
+
+
 async def test_reboot_fences_stale_openclose_until_fresh_login(server, client):
     """(g) After a reboot the same fence holds: a stale OpenClose(open) gets
     no stream; a fresh login + OpenClose(open) is served again."""

@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from rigplane.tci.handler import CommandOutcome, TciHandler
-from rigplane.tci.protocol import parse_line
+from rigplane.tci.protocol import TciCommand, parse_line
 from rigplane.ws import (
     WS_OP_BINARY,
     WS_OP_TEXT,
@@ -281,8 +281,11 @@ class TciSession:
         # Design 4.2: per-message deflate stays off for TCI (the upgrade
         # ignores the extension offer), so the connection never compresses.
         self._conn = WebSocketConnection(reader, writer, clock=clock)
+        self._closing_announced = False
+        self._conn.on_close(self._announce_closing)
         self._outbox: asyncio.Queue[bytes] = asyncio.Queue(maxsize=MAX_QUEUED_OUTBOUND)
-        self._inbox: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(
+        # A binary payload, or the commands of a text frame.
+        self._inbox: asyncio.Queue[bytes | list[TciCommand]] = asyncio.Queue(
             maxsize=MAX_PENDING_INBOUND
         )
         self._pending: list[str] = []
@@ -291,6 +294,16 @@ class TciSession:
         self._done = False
         self._finished = asyncio.Event()
         self._teardown_started = False
+
+    def _announce_closing(self) -> None:
+        """Tell the handler once, before anything here is awaited."""
+        if self._closing_announced:
+            return
+        self._closing_announced = True
+        try:
+            self._handler.on_closing()
+        except Exception:
+            logger.warning("tci %s: on_closing failed", self._id, exc_info=True)
 
     @property
     def session_id(self) -> str:
@@ -417,6 +430,7 @@ class TciSession:
             return
         self._done = True
         try:
+            self._announce_closing()
             if self._flush_handle is not None:
                 self._flush_handle.cancel()
                 self._flush_handle = None
@@ -470,20 +484,26 @@ class TciSession:
         self._teardown_started = True
         await _run_guarded_disconnect(self._handler, self._id, self._server._unsettled)
 
-    async def _handle_text(self, payload: bytes) -> None:
-        try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError:
-            logger.debug("tci %s: non-utf8 text frame; closing", self._id)
-            await self.finish()
+    def _receive(self, item: bytes | list[TciCommand]) -> None:
+        """Queue one message and announce its commands; raises ``QueueFull``."""
+        self._inbox.put_nowait(item)
+        if not isinstance(item, list):
             return
-        for command in parse_line(text):
+        for command in item:
+            try:
+                self._handler.on_received(command.name, command.args)
+            except Exception:
+                logger.warning("tci %s: on_received failed", self._id, exc_info=True)
+
+    async def _handle_commands(self, commands: list[TciCommand]) -> bool:
+        """Dispatch one text frame; ``False`` when the session must end."""
+        for command in commands:
             if self._done:
                 # Teardown won while the previous callback was parked:
                 # never dispatch the next compound command against a
                 # disconnected handler (also covers iterations reached
                 # through the ``except``/type guards below).
-                return
+                return False
             try:
                 outcome = await self._handler.on_command(command.name, command.args)
             except Exception:
@@ -503,18 +523,30 @@ class TciSession:
                 # teardown is already scheduled by ``_overflow``).
                 self._server._fanout(outcome.to_others, exclude=self)
             if not sender_ok:
-                return
+                return False
+        return True
 
     async def _reader_loop(self) -> None:
         try:
             while not self._done:
                 opcode, payload = await self._conn.recv()
+                if self._closing_announced:
+                    # The handler has released already: a frame that was still
+                    # buffered must not key after that.
+                    return
                 # Control frames (ping/pong/close) are consumed inside
                 # ``recv()`` and refresh liveness there: only data
                 # messages wait for the handler, on the dispatch queue.
                 if opcode == WS_OP_TEXT or opcode == WS_OP_BINARY:
+                    item: bytes | list[TciCommand] = bytes(payload)
+                    if opcode == WS_OP_TEXT:
+                        try:
+                            item = parse_line(payload.decode("utf-8"))
+                        except UnicodeDecodeError:
+                            logger.debug("tci %s: non-utf8 text; closing", self._id)
+                            return
                     try:
-                        self._inbox.put_nowait((opcode, payload))
+                        self._receive(item)
                     except asyncio.QueueFull:
                         logger.debug("tci %s: inbound queue full; aborting", self._id)
                         self._overflow()
@@ -538,12 +570,13 @@ class TciSession:
         """
         try:
             while not self._done:
-                opcode, payload = await self._inbox.get()
-                if opcode == WS_OP_TEXT:
-                    await self._handle_text(payload)
-                elif opcode == WS_OP_BINARY:
+                item = await self._inbox.get()
+                if isinstance(item, list):
+                    if not await self._handle_commands(item):
+                        return
+                else:
                     try:
-                        await self._handler.on_binary(bytes(payload))
+                        await self._handler.on_binary(item)
                     except Exception:
                         logger.debug(
                             "tci %s: on_binary failed; session continues", self._id

@@ -157,7 +157,7 @@ export class TxMic {
   private opusContext: AudioContext | null = null;
   private pcmSource: MediaStreamAudioSourceNode | null = null;
   private pcmProcessor: ScriptProcessorNode | null = null;
-  private pcmPending: number[] = [];
+  private resampler = new TxPcmResampler();
   private seq = 0;
   private _active = false;
   private sendFn: TxSendFn;
@@ -276,15 +276,20 @@ export class TxMic {
    * path that already exists below — same path, same MediaStream, no second
    * permission prompt, no new transport.
    *
-   * `'opus'` restores the default and never tears down a running capture:
-   * when the decoder is available the client keeps its own codec choice,
-   * exactly as before this negotiation existed.
+   * `'opus'` never tears down a running capture: when the decoder is
+   * available the client keeps its own codec choice, exactly as before this
+   * negotiation existed. The named rate is still remembered, because a
+   * browser without main-thread `MediaStreamTrackProcessor` (Firefox,
+   * Safari) captures through the PCM16 leg even on an `opus` answer, and
+   * that leg must emit at the radio's rate, not at the capture rate.
    *
    * `sampleRate` is the rate the ack says the radio will play the PCM16 at.
-   * It is remembered even when no capture is running, so the next PTT emits
-   * at it from the first frame. A rate the contract does not admit is refused
-   * here, before any frame leaves: silent wrong-rate delivery is the one
-   * outcome that must stay impossible (MOR-1794).
+   * It is remembered for both codec answers, even when no capture is
+   * running, so the next PTT emits at it from the first frame — and a
+   * running PCM16 leg picks it up on the next callback, since
+   * `queuePcmSamples` reads it live. A rate the contract does not admit is
+   * refused here, before any frame leaves: silent wrong-rate delivery is the
+   * one outcome that must stay impossible (MOR-1794).
    *
    * PCM16 is brought up BEFORE the Opus leg is torn down. A refusal must
    * never kill capture out from under a keyed transmitter, so on failure the
@@ -292,11 +297,6 @@ export class TxMic {
    * caller to act on — it is never swallowed.
    */
   applyServerCodec(codec: TxCodec, sampleRate: number = SAMPLE_RATE): TxCodecSwitch {
-    if (codec === 'opus') {
-      this.pcm16Pinned = false;
-      this.pcm16Rate = SAMPLE_RATE;
-      return { switched: false, error: null };
-    }
     if (!(TX_PCM_SAMPLE_RATES as readonly number[]).includes(sampleRate)) {
       const admitted = TX_PCM_SAMPLE_RATES.join(', ');
       return {
@@ -309,7 +309,13 @@ export class TxMic {
         },
       };
     }
+    // The radio's rate, whatever the codec answer: the Opus encoder path is
+    // untouched by it, but any use of the PCM16 leg resamples to it.
     this.pcm16Rate = sampleRate;
+    if (codec === 'opus') {
+      this.pcm16Pinned = false;
+      return { switched: false, error: null };
+    }
     this.pcm16Pinned = true;
     if (!this._active || this.encoder === null) return { switched: false, error: null };
 
@@ -456,7 +462,7 @@ export class TxMic {
     }
     if (onDefaultDevice) this.onInputDeviceFallback?.();
     this.seq = 0;
-    this.pcmPending = [];
+    this.resampler.reset();
 
     if (this.pcm16Pinned || !TxMic.supportsWebCodecs()) {
       return this.startPcmFallback();
@@ -544,7 +550,7 @@ export class TxMic {
       this.audioContext.close().catch(() => {});
       this.audioContext = null;
     }
-    this.pcmPending = [];
+    this.resampler.reset();
     this.stopOpusCapture();
     if (this.stream) {
       this.stream.getTracks().forEach(t => t.stop());
@@ -689,19 +695,13 @@ export class TxMic {
   }
 
   private queuePcmSamples(input: Float32Array): void {
-    for (const sample of input) {
-      this.pcmPending.push(sample);
-    }
-
     const outRate = this.pcm16Rate;
     const frameSamples = Math.floor(outRate * 0.02);
     // Capture arrives at SAMPLE_RATE; the radio plays whatever the ack named.
-    // Consume input in the ratio that yields exactly one output frame, so a
-    // constant tone keeps its pitch instead of being time-stretched.
-    const inSamples = Math.round(frameSamples * SAMPLE_RATE / outRate);
-    while (this.pcmPending.length >= inSamples) {
-      const input = this.pcmPending.splice(0, inSamples);
-      const frame = resampleLinear(input, frameSamples);
+    // The resampler carries its phase across capture callbacks, so a
+    // constant tone keeps its pitch and chunk boundaries do not step.
+    const frames = this.resampler.push(input, frameSamples, SAMPLE_RATE / outRate);
+    for (const frame of frames) {
       const payload = new Uint8Array(frameSamples * 2);
       const view = new DataView(payload.buffer);
       for (let i = 0; i < frameSamples; i += 1) {
@@ -753,29 +753,68 @@ export class TxMic {
 }
 
 /**
- * Linear resample of one PCM frame.
+ * Streaming linear resampler for the PCM16 leg (MOR-5849).
  *
- * Searched frontend/ for an existing resampler before adding this: the only
- * interpolation in the tree maps an S-meter scale, and the server-side
- * resample helpers operate on bytes after the frame has already left. Neither
- * can run on the capture callback, so the PCM16 leg does the minimum here.
- * Ratios are integer (48 kHz onto 8/16/24/48), so endpoints land on samples.
+ * Searched frontend/ for an existing resampler before adding the original
+ * per-frame version: the only interpolation in the tree maps an S-meter
+ * scale, and the server-side resample helpers operate on bytes after the
+ * frame has already left. Neither can run on the capture callback, so the
+ * PCM16 leg does the minimum here.
+ *
+ * The per-frame version mapped each chunk endpoint-to-endpoint, so when
+ * the capture rate differed from the target rate the time base jumped at
+ * every chunk. This one keeps the fractional read position across `push`
+ * calls: output sample `m` always reads input time `tNext + m * step`,
+ * whatever the chunking, so concatenated frames match one whole-signal
+ * resample. `step` is input samples per output sample; `reset` starts a
+ * new capture.
  */
-function resampleLinear(input: number[], outLength: number): Float32Array {
-  const out = new Float32Array(outLength);
-  if (outLength === input.length) {
-    out.set(input);
-    return out;
+export class TxPcmResampler {
+  private carried: number[] = [];
+  private tNext = 0;
+  private base = 0;
+
+  reset(): void {
+    this.carried = [];
+    this.tNext = 0;
+    this.base = 0;
   }
-  const last = input.length - 1;
-  const scale = last / (outLength - 1);
-  for (let i = 0; i < outLength; i += 1) {
-    const position = i * scale;
-    const index = Math.floor(position);
-    const fraction = position - index;
-    const left = input[index] ?? 0;
-    const right = input[Math.min(index + 1, last)] ?? left;
-    out[i] = left + (right - left) * fraction;
+
+  push(input: ArrayLike<number>, outLength: number, step: number): Float32Array[] {
+    for (let i = 0; i < input.length; i += 1) {
+      this.carried.push(input[i] ?? 0);
+    }
+    const frames: Float32Array[] = [];
+    let t = this.tNext;
+    for (;;) {
+      // A fractional read position needs both neighbours: emitting before
+      // the right one arrives clamps it to the left one, and whether it has
+      // arrived depends on how the input was split. An integer position
+      // needs only its own sample.
+      const lastNeed = Math.ceil(t + (outLength - 1) * step);
+      if (lastNeed >= this.base + this.carried.length) break;
+      const frame = new Float32Array(outLength);
+      for (let m = 0; m < outLength; m += 1) {
+        const position = t + m * step - this.base;
+        const index = Math.floor(position);
+        const fraction = position - index;
+        const left = this.carried[index] ?? 0;
+        const right = this.carried[index + 1] ?? left;
+        frame[m] = left + (right - left) * fraction;
+      }
+      frames.push(frame);
+      t += outLength * step;
+      const drop = Math.floor(t) - this.base;
+      if (drop > 0) {
+        // splice removes at most what is buffered; advance only by that, so
+        // a frame reaching past buffered input never moves `base` beyond the
+        // samples actually removed.
+        const removed = Math.min(drop, this.carried.length);
+        this.carried.splice(0, removed);
+        this.base += removed;
+      }
+    }
+    this.tNext = t;
+    return frames;
   }
-  return out;
 }

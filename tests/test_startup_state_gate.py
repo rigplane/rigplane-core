@@ -1352,7 +1352,9 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
     The solicited probe demotes the poll-cycle ``t`` read; a transport drop
     healed by the poller's own ``_reconnect_transport`` (not ``connect()``)
     keeps the latch, so the next medium cycle serves receive state without
-    asking ``t`` again — one silent ``t`` in total, three connections.
+    asking ``t`` again — one silent ``t`` in total, over a new connection.
+    Connections are compared, not counted exactly: the transport's 0.5 s read
+    timeout also closes on any other late reply and opens one more.
     """
     from rigplane.backends.rigctld_client.observations import (
         _FREQ as _RIG_FREQ,
@@ -1366,6 +1368,7 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
     radio = _real_rigctld_radio(fake)
     await radio.connect()
     try:
+        before_probe = fake.connections
         reading = await radio.read_transmit_state()
         assert reading.value is None
         assert radio._ptt_read_demoted  # noqa: SLF001
@@ -1373,10 +1376,11 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
         # The probe-timeout reopen is an async server-side accept: wait for
         # it instead of asserting the count on the same tick.
         await await_until(
-            lambda: fake.connections == 2,
+            lambda: fake.connections > before_probe,
             timeout=30.0,
             description="the probe-timeout reopen reaching the fake",
         )
+        before_drop = fake.connections
         await radio._transport.close()  # noqa: SLF001
         observed: list = []
         poller = RigctldClientObservationPoller(
@@ -1389,7 +1393,8 @@ async def test_rigctld_client_recovery_reconnect_keeps_ptt_demotions() -> None:
         assert radio._ptt_read_demoted  # noqa: SLF001
         await poller._poll_medium()  # noqa: SLF001
         assert fake.t_requests == 1
-        assert fake.connections == 3
+        assert fake.t_commands == 1
+        assert fake.connections > before_drop
         assert any(
             str(item.path) == str(_RIG_FREQ) and item.value == 14074000
             for item in observed
@@ -1891,8 +1896,10 @@ async def test_managed_release_refused_t0_keeps_release_owed(
     refusing ``T 0`` with ``RPRT 1``. The key is admitted and reaches the
     wire; the unkey write is refused, so the release stays owed
     (``UNCERTAIN`` settlement, ``release_required`` still set) — the
-    failure path as today. The refusal is an answer, not silence: no
-    reconnect, still one silent ``t`` and two connections in total.
+    failure path as today. The refusal is an answer, not silence: it does
+    not retire the link, and there is still only the one silent ``t``.
+    Connections in total are not counted exactly: the transport's 0.5 s read
+    timeout also closes on any other late reply and opens one more.
     """
     from rigplane.runtime.managed_tx_state import (
         ActuationResult,
@@ -1911,6 +1918,8 @@ async def test_managed_release_refused_t0_keeps_release_owed(
             assert pressed.outcome is ManagedTxOutcome.ACCEPTED
             await pressed.wait_settlement()
             assert "T 1" in fake.tx_commands
+            transport = radio._transport
+            link = transport._writer
             released = await composition.authority.submit_force_off()
             settlement = await released.wait_settlement()
             assert settlement is not None
@@ -1918,7 +1927,8 @@ async def test_managed_release_refused_t0_keeps_release_owed(
             projection = await composition.authority.snapshot()
             assert projection.state.release_required
             assert fake.t_requests == 1
-            assert fake.connections == 2
+            assert transport._writer is link and transport.connected
+            assert fake.connections >= 2  # the silent `t` retired the first link
             await server.stop()
         finally:
             # The release is still owed: wake the shutdown drain with the

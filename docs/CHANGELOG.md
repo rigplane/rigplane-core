@@ -13,9 +13,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+- Over LAN, the program now keeps the radio's audio channel alive from session start even when nobody is listening: it answers the radio's audio keep-alive pings and discards incoming audio until a listener starts, so the radio never sends to a port where nothing listens. The audio stream itself still opens on demand. (MOR-6892)
+- A PTT press that is still waiting for a slow radio or a lost link is cancelled by a release, Stop, a closed connection or its own time limit, whichever client or CAT program sent it; before, the radio could start transmitting after the release. A release takes effect as soon as it arrives, also from a TCI program that has commands waiting. CW text and tuning received before a Stop are not started. (MOR-6862)
+- RigPlane stops repeating an unconfirmed release only after one that was really sent to the radio. (MOR-6862)
+- While the radio is keyed, the web server's audio bridge writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; audio already queued for playback is discarded at the keying edge. To keep the receiver's echo off the air, the first 0.3 seconds of your program's audio after keying are not transmitted, whatever TX device is configured. If a program starts its audio right after PTT and loses the beginning (packet radio, for example), add 0.3 seconds to its transmit delay (TXDELAY). (MOR-4935)
 
-## [3.6.12rc1] - 2026-12-27
+## [3.6.13] - 2026-12-30
+
+### Added
+
+- Icom LAN: `probe_lan_radio` and `discover_lan_radios` accept `holds_no_session=True`, which says goodbye (DISCONNECT) to radios that answered, so that a radio serving only the computer it answered last is free for other computers again. The default is `False` and sends nothing, and the command-line discovery keeps it: the radio takes a goodbye as the end of the whole session its sender's computer holds with it, whatever program holds it, so a probe that always said goodbye ended a live connection from the same computer. Pass `True` only when nothing else on this computer is connected to the radio. That has to hold for the whole call, so do not connect while it runs. `probe_lan_radio` says goodbye only to a reply from the probed address. (MOR-6784)
+
+### Fixed
+
+- If you quit the program while a transmission RigPlane started is on and the radio link has just come back, RigPlane now tries to send the stop-transmit command as soon as the link is open again, without first waiting for the radio to answer a read. (MOR-6465)
+- In the light themes, bottom sheets, dialogs, collapsed panel buttons and the station list now follow the theme instead of staying dark. (MOR-6393)
+- On the first press of LIVE the window says it is connecting until the first sound arrives, instead of saying the audio link was lost. (MOR-1822)
+- Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
+- Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
+
+## [3.6.12] - 2026-12-27
 
 ### Changed
 
@@ -23,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client keeps control of the radio while the radio is slow to answer; before, control could be dropped after six seconds on a healthy connection. (MOR-6850)
 - A radio on a USB (serial) cable that drops and returns is now reopened by one reconnect at a time; before, several parts of the program could open the port at once. Disconnecting waits for a reconnect in progress and still leaves time to release a transmission RigPlane started. (MOR-6836)
 - Releasing PTT when nothing is keyed is accepted instead of refused, and a release is still taken after the program has stopped accepting new transmissions while shutting down. (MOR-6828)
 - Recall and Store stop when the connection changes in the middle of them, and a lost confirmation from the radio is reported instead of showing the old channel or "Stored". (MOR-6318, MOR-6558)
@@ -5722,8 +5740,8 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
 - Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
-[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12rc1...HEAD
-[3.6.12rc1]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12rc1
+[Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.6.12...HEAD
+[3.6.12]: https://github.com/rigplane/rigplane-core/compare/v3.6.11...v3.6.12
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0
 [3.3.0rc5]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc4...v3.3.0rc5
 [3.3.0rc4]: https://github.com/rigplane/rigplane-core/compare/v3.3.0rc3...v3.3.0rc4

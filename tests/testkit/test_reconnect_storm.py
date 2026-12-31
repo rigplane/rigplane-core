@@ -30,6 +30,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -323,6 +324,11 @@ async def test_two_session_drops_with_notices_recover_with_two_logins(
             "_ensure_audio_transport",
             parked_audio_transport,  # type: ignore[method-assign]
         )
+        # The recovery tail re-arms audio only when a listener is owed
+        # (MOR-6892): owe one, so the tail reaches the parked re-arm.
+        monkeypatch.setattr(radio._audio_runtime, "capture_snapshot", lambda: object())
+        monkeypatch.setattr(radio._audio_runtime, "recover", AsyncMock())
+        monkeypatch.setattr(radio, "_auto_recover_audio", True)
         poller = asyncio.create_task(_poll(radio))
         try:
             old_token = radio._token

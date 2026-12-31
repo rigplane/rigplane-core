@@ -726,6 +726,13 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
             await runs[index]
     else:
         port = rig.server._server.sockets[0].getsockname()[1]  # noqa: SLF001
+        # Client ids follow the server's accept order, so it must hold the
+        # first connection before the second one exists.
+        await await_until(
+            lambda: rig.server._client_count == 1,  # noqa: SLF001
+            timeout=10.0,
+            description="the first rigctld connection admitted",
+        )
         other_reader, other_writer = await asyncio.open_connection("127.0.0.1", port)
         readers = [rig.reader, other_reader]
         writers = [rig.writer, other_writer]

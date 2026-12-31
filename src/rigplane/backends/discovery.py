@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from rigplane.core.serial_open import open_serial_port, serial_open_diagnostic
+from rigplane.core.transport import build_control_packet
+from rigplane.core.types import PacketType
 from rigplane.core.usb_identity import UsbAudioIdentity
 from rigplane.profiles import get_radio_profile, preferred_serial_bauds
 from rigplane.usb_audio_resolve import AudioDeviceMapping, resolve_audio_for_serial_port
@@ -86,6 +88,11 @@ _LAN_RESEND_INTERVAL = 0.6
 #: Per-socket receive poll. Polling N sockets costs up to N × 50 ms per
 #: loop iteration, so a scan may overshoot its deadline by that much.
 _LAN_RECV_POLL_INTERVAL = 0.05
+#: Reads at most from each socket once a LAN probing call stops listening
+#: (under ``holds_no_session``), so a reply that was already queued then
+#: still gets its goodbye. Small and fixed: neither the scan nor the
+#: unicast probe lingers on a busy socket.
+_LAN_DRAIN_READS = 32
 
 #: OS errno values that mean "the probed host or network cannot be reached
 #: at all": no route, host/link down, or the ICMP port unreachable. Windows
@@ -123,6 +130,10 @@ async def _finish_close(close: Awaitable[Any]) -> None:
 
     A cancelled scan (or a sibling probe failing) must not abandon a half-closed serial
     port: the close runs to its end, then the cancellation is re-raised.
+
+    Also how a LAN probe under ``holds_no_session`` waits for its worker thread on
+    cancellation (MOR-6784): the worker's goodbye must be out before the cancellation
+    is.
     """
     closing = asyncio.ensure_future(close)
     cancelled = False
@@ -1025,13 +1036,74 @@ def _are_you_there_packet(sender_id: int) -> bytes:
     :func:`probe_lan_radio` unicast probe. *sender_id* must be non-zero:
     the IC-7610 ignores packets with sender_id=0.
     """
-    pkt = bytearray(0x10)
-    struct.pack_into("<I", pkt, 0, 0x10)  # size
-    struct.pack_into("<H", pkt, 4, 0x03)  # ARE_YOU_THERE
-    struct.pack_into("<H", pkt, 6, 0)  # seq=0
-    struct.pack_into("<I", pkt, 8, sender_id)  # sender_id (non-zero!)
-    struct.pack_into("<I", pkt, 0x0C, 0)  # remote_id=0 (unknown)
-    return bytes(pkt)
+    return build_control_packet(
+        ptype=PacketType.ARE_YOU_THERE, seq=0, sender_id=sender_id, remote_id=0
+    )
+
+
+def _disconnect_packet(sender_id: int, remote_id: int) -> bytes:
+    """Build the 16-byte Icom LAN DISCONNECT (ptype 0x05) packet of a probe.
+
+    Built the way :meth:`rigplane.core.transport.IcomTransport.disconnect`
+    builds a session's own goodbye, with the ids of the exchange it ends:
+    our *sender_id* — the one the radio saw in the "Are You There" it
+    answered — and the radio's *remote_id* from its "I Am Here". The ids
+    are what a session's goodbye carries, not what releases: the radio
+    takes a DISCONNECT from a host as the end of that host's session,
+    whatever sender id the packet carries (measured on the radio,
+    2026-12-27, MOR-6784). See :func:`_say_goodbye`.
+    """
+    return build_control_packet(
+        ptype=PacketType.DISCONNECT, seq=0, sender_id=sender_id, remote_id=remote_id
+    )
+
+
+def _say_goodbye(
+    sock: Any,
+    addr: tuple[str, int],
+    *,
+    sender_id: int,
+    remote_id: int,
+    caller: str,
+) -> None:
+    """Send DISCONNECT to a radio that answered our "Are You There" (MOR-6784).
+
+    Measured on the radio (2026-12-27):
+
+    - Some Icom-protocol LAN radios keep serving only the host whose "Are
+      You There" they answered last, until a DISCONNECT from that host
+      arrives. Ping and USB keep working there, so the radio only looks
+      deaf to every other computer: a probe that never says goodbye leaves
+      it bound to this one.
+    - The radio takes a DISCONNECT from a host as the end of that host's
+      session with it, whatever sender id the packet carries. A probe's
+      goodbye sent from this computer would therefore end a session this
+      computer holds with the radio in another process.
+
+    So only a caller that holds no session with the radio asks for the
+    goodbye (``holds_no_session=True``); by default the probes send none
+    and leave a radio they answered bound, because ending a live session
+    costs more.
+
+    The goodbye leaves from *sock*, the socket whose probe *addr* answered,
+    so it has the same source address as that probe.
+
+    Best effort: a failed send is logged and changes nothing else — not the
+    probe's result, not the goodbyes still due to other radios, not the
+    socket close that follows.
+    """
+    try:
+        sock.sendto(_disconnect_packet(sender_id, remote_id), addr)
+    except OSError as exc:
+        logger.warning(
+            "%s: goodbye (DISCONNECT) to %s:%d failed: %s",
+            caller,
+            addr[0],
+            addr[1],
+            exc,
+        )
+        return
+    logger.debug("%s: said goodbye (DISCONNECT) to %s:%d", caller, addr[0], addr[1])
 
 
 def _is_unreachable_error(exc: BaseException) -> bool:
@@ -1048,7 +1120,9 @@ def _is_unreachable_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and exc.errno in _PROBE_UNREACHABLE_ERRNOS
 
 
-async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
+async def discover_lan_radios(
+    timeout: float = 3.0, *, holds_no_session: bool = False
+) -> list[dict[str, object]]:
     """Discover Icom radios on LAN via UDP broadcast ("Are You There").
 
     The probe is sent from one unbound socket and from one socket bound to
@@ -1062,6 +1136,30 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
 
     Args:
         timeout: How long to listen for responses, in seconds.
+        holds_no_session: The caller states that it holds no session with
+            any radio on the network. ``True`` says goodbye to every radio
+            that answered, with a DISCONNECT sent from the socket that
+            heard it after the last probe of the window: some radios serve
+            only the host whose "Are You There" they answered last until it
+            says goodbye (:func:`_say_goodbye`, MOR-6784).
+
+            ``False`` (the default) sends no DISCONNECT at all. The radio
+            takes a goodbye as the end of this computer's whole session
+            with it, whatever sender id the packet carries, and a scan
+            cannot know whether a RigPlane server or another program on
+            this computer is connected: a radio left answering only this
+            computer costs less than a live session ended.
+
+            Residual with ``True``: the radio cannot tell programs apart,
+            so a session another program on this computer holds is ended
+            just the same. Pass ``True`` only when nothing else on this
+            computer is connected to any of these radios.
+
+            ``True`` has to hold for the whole call, not only when it
+            starts: do not connect to any of these radios while the scan
+            runs. The goodbyes leave during the call, and a cancelled scan
+            still sends them, waiting for them before the cancellation is
+            raised, so a session opened meanwhile is ended by them.
 
     Returns:
         List of dicts with keys ``host`` and ``remote_id``.
@@ -1069,8 +1167,17 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
     import socket
     import time
 
+    # Set from the cancelled or finished awaiting coroutine so the worker
+    # thread sends no further probe: it says its goodbyes and closes its
+    # sockets instead of listening out the window.
+    stop = threading.Event()
+
     def _scan() -> list[dict[str, object]]:
         import random
+
+        # Cancelled before the worker started: nothing is sent.
+        if stop.is_set():
+            return []
 
         # Build "Are You There" packet with random sender_id
         # IC-7610 ignores packets with sender_id=0
@@ -1097,10 +1204,52 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
             return sock
 
         found: dict[str, dict[str, object]] = {}
+        # Every radio that answered, by the (socket, address) pair it answered
+        # on, holding its id: the goodbye is sent from the socket whose probe
+        # the radio answered, so it has that probe's source address too
+        # (MOR-6784). Insertion order keeps the goodbyes in answer order.
+        # Read only under ``holds_no_session``; recorded always, so the two
+        # paths differ in nothing but the goodbye.
+        answered: dict[tuple[socket.socket, tuple[str, int]], int] = {}
         sockets: list[socket.socket] = []
         # Bound address per socket ("unbound" for the unbound socket), for
         # send-failure log lines.
         labels: dict[socket.socket, str] = {}
+
+        def _listen(sock: socket.socket) -> bool:
+            """Read one datagram of *sock* and record the reply in it.
+
+            Returns ``False`` when nothing is queued or the poll timed out.
+            A failed read returns ``True``: more may be queued behind it.
+            """
+            try:
+                data, addr = sock.recvfrom(256)
+            except (socket.timeout, BlockingIOError):
+                return False
+            except OSError as exc:
+                # Windows surfaces the ICMP port-unreachable for a
+                # previous broadcast as ConnectionResetError from
+                # recvfrom; any other per-socket error also just
+                # skips this poll. A socket in a permanent error
+                # state returns immediately, so pace the loop.
+                logger.debug("discover: recvfrom failed: %s", exc)
+                time.sleep(0.01)
+                return True
+            if len(data) >= 0x10:
+                ptype = struct.unpack_from("<H", data, 4)[0]
+                if ptype == 0x04:  # I_AM_HERE
+                    remote_id = struct.unpack_from("<I", data, 8)[0]
+                    answered[(sock, addr)] = remote_id
+                    if addr[0] not in found:
+                        logger.info(
+                            "discover_lan_radios: found %s id=0x%08X",
+                            addr[0],
+                            remote_id,
+                        )
+                    # Dedup by host: a radio answering multiple probes
+                    # is recorded once, whichever socket heard it.
+                    found[addr[0]] = {"host": addr[0], "remote_id": remote_id}
+            return True
 
         try:
             # One unbound socket as before, plus one per local address so
@@ -1161,45 +1310,71 @@ async def discover_lan_radios(timeout: float = 3.0) -> list[dict[str, object]]:
             deadline = start + timeout
             next_resend = start + _LAN_RESEND_INTERVAL
             while time.monotonic() < deadline:
+                if stop.is_set():
+                    break
                 # Spread retransmits across the window; keep within `timeout`.
                 now = time.monotonic()
                 if now >= next_resend:
                     _broadcast(first=False)
                     next_resend = now + _LAN_RESEND_INTERVAL
                 for sock in sockets:
-                    try:
-                        data, addr = sock.recvfrom(256)
-                    except socket.timeout:
-                        continue
-                    except OSError as exc:
-                        # Windows surfaces the ICMP port-unreachable for a
-                        # previous broadcast as ConnectionResetError from
-                        # recvfrom; any other per-socket error also just
-                        # skips this poll. A socket in a permanent error
-                        # state returns immediately, so pace the loop.
-                        logger.debug("discover: recvfrom failed: %s", exc)
-                        time.sleep(0.01)
-                        continue
-                    if len(data) >= 0x10:
-                        ptype = struct.unpack_from("<H", data, 4)[0]
-                        if ptype == 0x04:  # I_AM_HERE
-                            remote_id = struct.unpack_from("<I", data, 8)[0]
-                            if addr[0] not in found:
-                                logger.info(
-                                    "discover_lan_radios: found %s id=0x%08X",
-                                    addr[0],
-                                    remote_id,
-                                )
-                            # Dedup by host: a radio answering multiple probes
-                            # is recorded once, whichever socket heard it.
-                            found[addr[0]] = {"host": addr[0], "remote_id": remote_id}
+                    _listen(sock)
+
+            if holds_no_session:
+                # One datagram per socket per pass above, so a reply that
+                # was already queued when the window ended was never read.
+                # Read what is queued now, without waiting: those radios
+                # get their goodbye like the others.
+                for sock in sockets:
+                    sock.settimeout(0.0)
+                    for _ in range(_LAN_DRAIN_READS):
+                        if not _listen(sock):
+                            break
         finally:
-            for sock in sockets:
-                sock.close()
+            try:
+                # Goodbye only here, once the window is over: the scan
+                # re-sends its probe across the window, and no "Are You
+                # There" may follow a DISCONNECT — it would bind the radio
+                # to this host again. Runs on every exit, a failed scan
+                # included, for every radio that answered at any time —
+                # and only when the caller holds no session: the goodbye
+                # ends this computer's session with the radio.
+                if holds_no_session:
+                    for (sock, addr), remote_id in answered.items():
+                        _say_goodbye(
+                            sock,
+                            addr,
+                            sender_id=my_id,
+                            remote_id=remote_id,
+                            caller="discover_lan_radios",
+                        )
+            finally:
+                for sock in sockets:
+                    sock.close()
 
         return list(found.values())
 
-    return await asyncio.get_running_loop().run_in_executor(None, _scan)
+    future = asyncio.get_running_loop().run_in_executor(None, _scan)
+    if not holds_no_session:
+        try:
+            return await future
+        finally:
+            stop.set()
+
+    # Shielded: a cancelled caller leaves the worker running, to be waited
+    # for below.
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # A goodbye leaving after the caller has moved on and connected
+        # would end that new session. So stop the worker and wait for it,
+        # goodbye included, before the cancellation goes out; a further
+        # cancel while waiting is held back the same way.
+        stop.set()
+        await _finish_close(future)
+        raise
+    finally:
+        stop.set()
 
 
 async def probe_lan_radio(
@@ -1207,6 +1382,7 @@ async def probe_lan_radio(
     port: int = LAN_DISCOVERY_PORT,
     *,
     timeout: float = 3.0,
+    holds_no_session: bool = False,
 ) -> bool:
     """Unicast "Are You There" liveness probe for one Icom LAN radio.
 
@@ -1221,6 +1397,39 @@ async def probe_lan_radio(
         host: Hostname or IPv4 address of the radio.
         port: UDP control port of the radio.
         timeout: How long to keep probing, in seconds.
+        holds_no_session: The caller states that it holds no session with
+            the radio. ``True`` says goodbye to the radio at once when it
+            answers, with a DISCONNECT from the same socket: some radios
+            serve only the host whose "Are You There" they answered last
+            until it says goodbye, and this probe never logs in
+            (:func:`_say_goodbye`, MOR-6784). A probe that stops without
+            having read an answer says goodbye to one already queued on the
+            socket; that does not change its result. Only an answer from the
+            probed (host, port) gets it: a reply from anywhere else — another
+            address, or the target address on another port — is left alone, as
+            it may belong to a radio this computer is connected to. No
+            further "Are You There" follows the goodbye: the probe returns
+            on the target's answer, and its retransmits go to the target
+            only.
+
+            ``False`` (the default) sends no DISCONNECT at all. The radio
+            takes a goodbye as the end of this computer's whole session
+            with it, whatever sender id the packet carries, and a probe
+            cannot know whether a RigPlane server or another program on
+            this computer is connected: a radio left answering only this
+            computer costs less than a live session ended.
+
+            Residual with ``True``: the radio cannot tell programs apart,
+            so a session another program on this computer holds is ended
+            just the same. Pass ``True`` only when nothing else on this
+            computer is connected to the radio.
+
+            ``True`` has to hold for the whole call, not only when it
+            starts: do not connect to the radio while the probe runs. The
+            goodbye leaves during the call, and a cancelled probe still
+            sends it for an answer that has already arrived, waiting for
+            that before the cancellation is raised, so a session opened
+            meanwhile is ended by it.
 
     Returns:
         ``True`` on the first "I Am Here" from *host*; ``False`` when the
@@ -1237,17 +1446,49 @@ async def probe_lan_radio(
     # window ends.
     stop = threading.Event()
 
-    def _probe() -> bool:
-        # Resolve in the worker thread: a slow resolver must not block the
-        # event loop, and an unresolvable name is a plain False.
-        try:
-            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-        except OSError:  # includes socket.gaierror (unresolvable name)
-            return False
-        target = infos[0][4]
+    # Resolved before the worker starts, off the event loop: nothing is sent
+    # yet, so a cancel during a stalled lookup need not wait for it.
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+        )
+    except OSError:  # includes socket.gaierror (unresolvable name)
+        return False
+    target = infos[0][4]
 
-        pkt = _are_you_there_packet(random.randint(1, 0xFFFFFFFF))
+    def _probe() -> bool:
+        my_id = random.randint(1, 0xFFFFFFFF)
+        pkt = _are_you_there_packet(my_id)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        said_goodbye = False
+
+        def _answer_id(data: bytes, addr: tuple[str, int]) -> int | None:
+            """The radio's id when this is the target's "I Am Here"."""
+            if len(data) < 0x10 or struct.unpack_from("<H", data, 4)[0] != 0x04:
+                return None
+            # Only the target address counts (MOR-6784): a reply from any
+            # other address may belong to a radio this computer is connected
+            # to, and ending that session costs more than leaving it bound.
+            # The goodbye needs the port too (see ``_is_probe_target``).
+            if addr[0] != target[0]:
+                return None
+            return int(struct.unpack_from("<I", data, 8)[0])
+
+        def _is_probe_target(addr: tuple[str, int]) -> bool:
+            """True when *addr* is the probed target: same address and port."""
+            return addr[0] == target[0] and addr[1] == target[1]
+
+        def _goodbye(addr: tuple[str, int], remote_id: int) -> None:
+            nonlocal said_goodbye
+            said_goodbye = True
+            _say_goodbye(
+                sock,
+                addr,
+                sender_id=my_id,
+                remote_id=remote_id,
+                caller="probe_lan_radio",
+            )
+
         try:
             sock.settimeout(_LAN_RECV_POLL_INTERVAL)
 
@@ -1266,6 +1507,9 @@ async def probe_lan_radio(
                     logger.debug("probe_lan_radio: send failed: %s", exc)
                 return True
 
+            # Cancelled before the worker started: nothing is sent.
+            if stop.is_set():
+                return False
             if not _send():
                 return False
 
@@ -1302,28 +1546,68 @@ async def probe_lan_radio(
                     logger.debug("probe_lan_radio: recvfrom failed: %s", exc)
                     time.sleep(0.01)
                     continue
-                if (
-                    addr[0] == target[0]
-                    and len(data) >= 0x10
-                    and struct.unpack_from("<H", data, 4)[0] == 0x04  # I_AM_HERE
-                ):
-                    logger.info(
-                        "probe_lan_radio: %s answered (remote_id=0x%08X)",
-                        host,
-                        struct.unpack_from("<I", data, 8)[0],
-                    )
-                    return True
+                remote_id = _answer_id(data, addr)
+                if remote_id is None:
+                    continue
+                # The same address on another port still counts as alive,
+                # but only the probed (address, port) gets the goodbye.
+                if holds_no_session and _is_probe_target(addr):
+                    _goodbye(addr, remote_id)
+                logger.info(
+                    "probe_lan_radio: %s answered (remote_id=0x%08X)",
+                    host,
+                    remote_id,
+                )
+                return True
             return False
         finally:
-            sock.close()
+            try:
+                # Cancelled or out of time, an answer may still be queued,
+                # its radio bound to this host: read what is there, without
+                # waiting, and say goodbye to it.
+                if holds_no_session and not said_goodbye:
+                    sock.settimeout(0.0)
+                    for _ in range(_LAN_DRAIN_READS):
+                        try:
+                            data, addr = sock.recvfrom(256)
+                        except (socket.timeout, BlockingIOError):
+                            break
+                        except OSError as exc:
+                            # More may be queued behind a failed read.
+                            logger.debug("probe_lan_radio: recvfrom failed: %s", exc)
+                            continue
+                        remote_id = _answer_id(data, addr)
+                        if remote_id is None:
+                            continue
+                        if _is_probe_target(addr):
+                            _goodbye(addr, remote_id)
+                            break
+            finally:
+                sock.close()
 
     # Same executor approach as discover_lan_radios: this module's LAN
     # probing already runs its blocking-socket loop in the default
     # executor, so the event loop stays free; the stop event above adds
     # the prompt socket close on cancellation the one-shot probe needs.
     future = asyncio.get_running_loop().run_in_executor(None, _probe)
+    if not holds_no_session:
+        try:
+            return await future
+        finally:
+            stop.set()
+
+    # Shielded: a cancelled caller leaves the worker running, to be waited
+    # for below.
     try:
-        return await future
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # A goodbye leaving after the caller has moved on and connected
+        # would end that new session. So stop the worker and wait for it,
+        # goodbye included, before the cancellation goes out; a further
+        # cancel while waiting is held back the same way.
+        stop.set()
+        await _finish_close(future)
+        raise
     finally:
         stop.set()
 

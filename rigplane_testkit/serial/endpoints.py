@@ -6,7 +6,8 @@ public surface is used (``open_serial_connection()``, ``usb_vanish``/``usb_reapp
 ``silence``): a vanished fake raises ``OSError(ENODEV)`` from opens and fails live reads/writes.
 The TCP endpoint maps a vanish to the wire the way an unplugged device behaves: its listener
 closes, so a new open is refused by the kernel instead of being accepted and dropped, and the
-same port listens again on ``usb_reappear``; live clients still drop. The PTY drops only the fake
+same port listens again on ``usb_reappear`` (on Linux it stays bound meanwhile, see
+:func:`hold_port`); live clients still drop. The PTY drops only the fake
 connection, keeping the slave node for the process's lifetime (a node disappear would renumber
 the path, like a USB replug).
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import socket
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +34,30 @@ def pty_supported() -> bool:
     return sys.platform == "darwin" or sys.platform.startswith("linux")
 
 
+def hold_port(host: str, port: int) -> socket.socket | None:
+    """Keep a listener's port number while nothing listens on it.
+
+    A "vanished" device refuses new opens, yet its client keeps dialling the
+    same number. A number left free can be handed to any other listener on the
+    machine, and the client then connects to that stranger. A socket that is
+    bound but not listening refuses opens and keeps the number;
+    ``asyncio.start_server(sock=...)`` can listen on it again.
+
+    Linux only: macOS leaves an open of such a socket unanswered instead of
+    refusing it. Returns ``None`` there, and when the number is already taken.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    holder = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    try:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind((host, port))
+    except OSError:
+        holder.close()
+        return None
+    return holder
+
+
 class TcpEndpoint:
     """Serve a :class:`CivSerialFake` on a real TCP listener."""
 
@@ -44,6 +70,7 @@ class TcpEndpoint:
         self._stopping = False
         self._started = False
         self._bound_port: int | None = None
+        self._held: socket.socket | None = None
         self._usb_present = True
         self._presence_task: asyncio.Task[None] | None = None
         add_listener = getattr(fake, "add_usb_presence_listener", None)
@@ -91,9 +118,20 @@ class TcpEndpoint:
             server, self._server = self._server, None
             if server is not None:
                 server.close()
+                self._hold_port()
                 self._schedule_presence(self._await_closed(server))
             return
         self._schedule_presence(self._resume_listener())
+
+    def _hold_port(self) -> None:
+        """Keep the port number for the next ``usb_reappear``."""
+        if self._held is None and self._bound_port is not None:
+            self._held = hold_port(self._host, self._bound_port)
+
+    def _release_port(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
 
     def _schedule_presence(self, coro: Any) -> None:
         try:
@@ -119,6 +157,7 @@ class TcpEndpoint:
         if server is None:
             return
         server.close()
+        self._hold_port()
         await server.wait_closed()
 
     async def _resume_listener(self) -> None:
@@ -132,12 +171,17 @@ class TcpEndpoint:
                 or self._bound_port is None
             ):
                 return
-            bound_port = self._bound_port
+            held, self._held = self._held, None
             try:
-                server = await asyncio.start_server(
-                    self._handle_client, self._host, bound_port
-                )
+                if held is not None:
+                    server = await asyncio.start_server(self._handle_client, sock=held)
+                else:
+                    server = await asyncio.start_server(
+                        self._handle_client, self._host, self._bound_port
+                    )
             except OSError as exc:
+                if held is not None:
+                    held.close()
                 last_error = exc
                 await asyncio.sleep(
                     _RESUME_RETRY_DELAY_S
@@ -147,6 +191,8 @@ class TcpEndpoint:
             # the listener it just bound must not survive that state.
             if not self._usb_present or not self._started or self._stopping:
                 server.close()
+                if self._started and not self._stopping:
+                    self._hold_port()
                 await server.wait_closed()
                 return
             self._server = server
@@ -172,6 +218,7 @@ class TcpEndpoint:
         if presence is not None and presence is not asyncio.current_task():
             await asyncio.gather(presence, return_exceptions=True)
         server, self._server = self._server, None
+        self._release_port()
         clients, self._clients = self._clients, {}
         for writer in clients.values():
             writer.close()
