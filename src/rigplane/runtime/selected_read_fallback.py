@@ -115,8 +115,8 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
-        #: Selected-VFO commands a direct read waited for in vain.
-        self._direct_timeouts: set[int] = set()
+        #: Selected-VFO commands whose last direct read was answered plain.
+        self._direct_stand_ins: set[int] = set()
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -125,7 +125,7 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
-        self._direct_timeouts.clear()
+        self._direct_stand_ins.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -161,15 +161,18 @@ class SelectedReadFallback:
             and primary.command not in self._selected_answered
         )
 
-    def note_direct_timeout(self, primary: AcquisitionQuery) -> None:
-        """A direct selected-VFO read timed out: the next need not wait again."""
+    def note_direct_stand_in(self, primary: AcquisitionQuery, *, worked: bool) -> None:
+        """A plain read stood in for a direct *primary*, or could not."""
 
-        self._direct_timeouts.add(primary.command)
+        if worked:
+            self._direct_stand_ins.add(primary.command)
+        else:
+            self._direct_stand_ins.discard(primary.command)
 
-    def direct_read_timed_out(self, primary: AcquisitionQuery) -> bool:
-        """Whether a direct read of *primary* timed out in this generation."""
+    def direct_stand_in_works(self, primary: AcquisitionQuery) -> bool:
+        """Whether the last stand-in for a direct *primary* worked."""
 
-        return primary.command in self._direct_timeouts
+        return primary.command in self._direct_stand_ins
 
     def firmware_note(self, primary: AcquisitionQuery | None) -> str:
         """The profile's firmware hint when *primary* is a declared fallback read."""

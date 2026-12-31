@@ -195,6 +195,24 @@ class TestAnsweredButSelectionUnknown:
     rigctld maps to ``RPRT -9`` (the CI failure: ``int(b'RPRT -9')``)."""
 
     @pytest.mark.asyncio
+    async def test_silent_radio_is_not_ready_despite_an_older_value(self) -> None:
+        # MOR-7005: right after a reconnect the value of the connection before
+        # is still fresh, and no answer of this one.
+        radio = _unit_radio("IC-7610")
+        radio._state_cache.update_freq(14_074_000)
+        radio._state_cache.update_mode("USB", 1)
+        radio._civ_runtime.start_worker()
+        try:
+            assert radio.last_valid_frame_monotonic is None
+            with pytest.raises(RadioNotReadyError):
+                await asyncio.wait_for(radio.get_freq(), 10)
+            with pytest.raises(RadioNotReadyError):
+                await asyncio.wait_for(radio.get_mode_info(), 10)
+        finally:
+            await radio._civ_runtime.stop_worker()
+            radio._connected = False
+
+    @pytest.mark.asyncio
     async def test_get_freq_with_unknown_selection_reads_main_directly(self) -> None:
         # MOR-7005: MAIN has its own 25 00 read, so an unknown selection is
         # no longer a not-ready error for it -- on the silent transport the

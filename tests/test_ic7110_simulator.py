@@ -42,6 +42,7 @@ from rigplane.core.acquisition_scheduler import (
 from rigplane.core.exceptions import (
     CommandRejectedError,
     RadioNotReadyError,
+    ReceiverNotSelectedError,
     TimeoutError,
 )
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -1000,6 +1001,12 @@ async def test_older_dual_rx_models_read_main_direct(
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
 
+            # A filter change for MAIN would reach SUB now: refused, and no
+            # mode write leaves.
+            with pytest.raises(ReceiverNotSelectedError):
+                await _read(clock, radio.set_filter(2, receiver=0))
+            assert not any(frame.command == 0x06 for frame in fake.commands)
+
             # Core knows SUB is selected and hears SUB's dial; a lost answer
             # to MAIN's read is replaced by MAIN's last value, never SUB's.
             selected = await _read(
@@ -1097,15 +1104,15 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             assert bytes.fromhex("2500") in bodies
             assert bytes.fromhex("03") not in bodies
 
-            # The operator presses SUB and Core has not heard of it: the plain
-            # answer is SUB's, the check after it says so, and MAIN's last
-            # value answers; without one the read times out.
+            # The operator presses SUB and Core has not heard of it: the radio
+            # is asked first, no plain read goes out, and MAIN's last value
+            # answers; without one the read times out.
             fake.select_main()
             await _read(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
             fake.select_sub()
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
-            assert bytes.fromhex("03") in {
+            assert bytes.fromhex("03") not in {
                 raw[4:-1] for raw in fake.wire_frames[before:]
             }
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
@@ -1116,7 +1123,7 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             before = len(fake.wire_frames)
             with pytest.raises(TimeoutError):
                 await _read(clock, radio.get_mode(0))
-            assert bytes.fromhex("04") in {
+            assert bytes.fromhex("04") not in {
                 raw[4:-1] for raw in fake.wire_frames[before:]
             }
 
@@ -1151,11 +1158,33 @@ async def test_ic9700_old_firmware_first_read_after_connect(
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert [raw[4:-1] for raw in fake.wire_frames[before:]] == [
+                bytes.fromhex("07D2"),
+                bytes.fromhex("0F"),
                 bytes.fromhex("03"),
                 bytes.fromhex("07D2"),
                 bytes.fromhex("0F"),
             ]
-            # Split on: the plain answer is not used.
+            # SUB pressed right before the plain read, and a select of MAIN
+            # queued right behind it: the radio says MAIN before and after,
+            # and still the value is SUB's.
+            send = radio._send_civ_expect
+
+            async def pressed_meanwhile(civ: bytes, **kwargs: Any) -> Any:
+                if kwargs.get("label") != "get_freq":
+                    return await send(civ, **kwargs)
+                fake.select_sub()
+                answer = await send(civ, **kwargs)
+                with radio._vfo_selection_change():
+                    fake.select_main()
+                return answer
+
+            radio._state_cache.invalidate_freq()
+            with monkeypatch.context() as patched:
+                patched.setattr(radio, "_send_civ_expect", pressed_meanwhile)
+                with pytest.raises(TimeoutError):
+                    await _read(clock, radio.get_freq(0))
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            # Split on: no plain read stands in.
             fake.hold(b"\x0f", b"\x01")
             radio._state_cache.invalidate_freq()
             with pytest.raises(TimeoutError):
@@ -1167,6 +1196,35 @@ async def test_ic9700_old_firmware_first_read_after_connect(
             fake.hold(b"\x07\xd2", b"")
             with pytest.raises(TimeoutError):
                 await _read(clock, radio.get_freq(0))
+
+            _assert_only_profile_reads(radio._profile, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_ic9700_lost_first_answer_does_not_end_the_own_read(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(g3) A healthy radio loses its very first 25 00 answer while split is
+    on, so no plain read can stand in: the next read asks 25 00 again."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = CivSerialFake(
+            model="IC-9700",
+            model_id=bytes((0xA2,)),
+            echo=False,
+            synthesize_main_sub=True,
+        )
+        fake.hold(b"\x0f", b"\x01")
+        fake.lose_next_answer(0x25)
+        radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
+        try:
+            await _connect_serial(clock, radio, "IC-9700")
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_freq(0))
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert bytes.fromhex("03") not in {raw[4:-1] for raw in fake.wire_frames}
 
             _assert_only_profile_reads(radio._profile, fake)
         finally:
