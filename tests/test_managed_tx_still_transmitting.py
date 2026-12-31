@@ -301,10 +301,10 @@ async def test_a_key_the_radio_refused_is_not_kept() -> None:
 
 @pytest.mark.parametrize("probe", [_NoReadbackProbe(), LegacyProbe(), None])
 async def test_a_radio_without_a_readback_is_as_before(probe: object) -> None:
-    if isinstance(probe, FakeProbe):
-        probe.observe(RELEASED_AT + 0.3, tx=True)
     managed, clock, radio = await _released(probe)
     try:
+        if isinstance(probe, FakeProbe):
+            probe.observe(RELEASED_AT + 0.3, tx=True)
         managed.note_radio_reading()
         await _at(managed, clock, CHECK_AT)
         await _assert_nothing_kept(managed, radio)
