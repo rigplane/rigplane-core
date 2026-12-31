@@ -38,6 +38,12 @@ address = 0xBA
 # (G p.7), so the status stays UNVERIFIED until hardware answers.
 expected_ids = []
 
+[audio]
+# One channel to every listener: how many channels the radio's USB sound
+# device has, and what each carries with Dualwatch on, is unknown until a
+# radio is connected. The shared path mixes a two-channel device down.
+codec_preference = ["PCM_1CH_16BIT"]
+
 [scope]
 # The 27 15 span numbers are ±half-widths (G p.33): the same 2.5, 5, 10,
 # 25, 50, 100, 250, 500 kHz ladder the IC-9700 profile declares, and the

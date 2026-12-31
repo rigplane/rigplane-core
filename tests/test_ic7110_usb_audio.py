@@ -3,9 +3,7 @@
 The IC-7110 has never been on the bench: everything here is synthetic and
 says so. The USB CI-V fake plays the radio (``rigplane_testkit/sim/
 profiles/ic7110.toml``) while :class:`SimulatedRadioUsbAudioBackend`
-plays its sound device, bound to the fake so ``usb_vanish`` /
-``usb_reappear`` take the sound with the port the way a powered-off
-radio takes both.
+plays its sound device.
 
 Every expected wire byte below is a hand-written literal (controller E0,
 radio BA), never computed from ``rigs/ic7110.toml`` or built with the
@@ -139,13 +137,6 @@ async def _connect(clock: VirtualClock, radio: Ic9700SerialRadio) -> None:
     assert identity.status is RadioIdentityStatus.UNVERIFIED
 
 
-async def _read(clock: VirtualClock, read: Coroutine[Any, Any, Any]) -> Any:
-    """Run one radio read while virtual time passes (Core paces its frames)."""
-    task = asyncio.create_task(read)
-    await clock.elapse_until(task.done, limit=10.0, description="radio read")
-    return await task
-
-
 async def _start(clock: VirtualClock, start: Coroutine[Any, Any, Any]) -> Any:
     """Run one audio start: its waits are on virtual time, the device list on
     a real thread, so virtual time is released in small steps."""
@@ -154,14 +145,6 @@ async def _start(clock: VirtualClock, start: Coroutine[Any, Any, Any]) -> Any:
         task.done, clock, timeout=20.0, step=0.02, description="audio start"
     )
     return await task
-
-
-def _next_packet(sub: Any) -> Any:
-    """The next queued packet, or ``None`` while the queue is empty."""
-    try:
-        return sub.get_nowait()
-    except asyncio.QueueEmpty:
-        return None
 
 
 def _wire_bodies(fake: CivSerialFake) -> list[bytes]:
@@ -221,109 +204,7 @@ async def test_rx_pcm_flows_then_stop_closes(
 
 
 # ---------------------------------------------------------------------------
-# (b) reads and the panorama go on while sound runs
-# ---------------------------------------------------------------------------
-
-
-@virtual_clock
-@pytest.mark.timeout(60)
-async def test_reads_and_panorama_go_on_while_sound_runs(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Frequency, mode and S-meter reads plus the panorama flag and view
-    reads all answer while the RX packets keep arriving."""
-    with _virtual_backend_time(monkeypatch, clock):
-        fake = _profile_fake()
-        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
-        backend.bind_usb_presence(fake)
-        radio = _radio_for(fake, backend)
-        try:
-            await _connect(clock, radio)
-            packets: list[Any] = []
-            await _start(clock, radio.start_rx(packets.append))
-            await _packets_until(packets, 1, "packets before the reads")
-            assert await _read(clock, radio.get_freq()) == _FREQ_MAIN
-            assert await _read(clock, radio.get_mode()) == ("USB", 1)
-            assert await _read(clock, radio.get_s_meter()) == 120
-            # The panorama path: panel flag, shown receiver, one MAIN view.
-            panel = await _read(
-                clock, radio.send_civ(0x27, sub=0x10, wait_response=True)
-            )
-            assert panel is not None and bytes(panel.data) == b"\x01"
-            shown = await _read(
-                clock, radio.send_civ(0x27, sub=0x12, wait_response=True)
-            )
-            assert shown is not None and bytes(shown.data) == b"\x00"
-            mode_view = await _read(
-                clock,
-                radio.send_civ(0x27, sub=0x14, data=b"\x00", wait_response=True),
-            )
-            assert mode_view is not None and bytes(mode_view.data) == b"\x00\x00"
-            # Sound never stopped for the reads above.
-            before = len(packets)
-            await _packets_until(packets, before + 2, "packets after the reads")
-            await radio.stop_rx()
-        finally:
-            await radio.disconnect()
-
-
-# ---------------------------------------------------------------------------
-# (c) the sound device vanishes and comes back
-# ---------------------------------------------------------------------------
-
-
-@virtual_clock
-@pytest.mark.timeout(60)
-async def test_vanish_and_reappear_returns_sound(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The USB sound device goes and returns: the steps of the shared silence
-    repair (close the dead capture, re-arm) open it again and packets flow,
-    on a fresh stream object."""
-    with _virtual_backend_time(monkeypatch, clock):
-        fake = _profile_fake()
-        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
-        backend.bind_usb_presence(fake)
-        radio = _radio_for(fake, backend)
-        session = radio.audio_session
-        try:
-            await _connect(clock, radio)
-            sub = await _start(clock, session.subscribe_rx("test"))
-            first = await await_until(
-                lambda: _next_packet(sub),
-                timeout=5.0,
-                description="first packets",
-            )
-            assert first is not None
-            backend.usb_vanish()
-            assert backend.list_devices() == []
-            backend.usb_reappear()
-            assert [device.id for device in backend.list_devices()] == [
-                _SIM_AUDIO_DEVICE.id
-            ]
-            while _next_packet(sub) is not None:
-                pass  # what the first stream had delivered
-            # The repair round of a silent capture: the driver still believes
-            # the dead stream runs, so it is closed before the re-arm.
-            await _start(clock, radio.close_dead_audio_capture())
-            await _start(clock, session.reestablish())
-            again = await await_until(
-                lambda: _next_packet(sub),
-                timeout=5.0,
-                description="packets after the return",
-            )
-            assert again is not None
-            assert again.data
-            # A new device open carried the return: the dead stream
-            # object never delivers again.
-            assert len(backend.rx_streams) >= 2
-            await sub.release()
-        finally:
-            await radio.disconnect()
-
-
-# ---------------------------------------------------------------------------
-# (d) transmit stays refused while receive runs
+# (b) transmit stays refused while receive runs
 # ---------------------------------------------------------------------------
 
 

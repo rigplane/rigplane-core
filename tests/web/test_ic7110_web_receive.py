@@ -13,6 +13,7 @@ import asyncio
 import json
 import struct
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import aiohttp
@@ -76,16 +77,33 @@ async def _next_binary(ws: aiohttp.ClientWebSocketResponse) -> bytes:
 
 
 def _samples(frame: bytes) -> tuple[int, ...]:
-    assert frame[0] == MSG_TYPE_AUDIO_RX
-    assert frame[1] == AUDIO_CODEC_PCM16
+    """One sound frame as the browser plays it: by the header, not by guess."""
+    kind, codec, _, rate, channels, frame_ms = struct.unpack(
+        "<BBHHBB", frame[:AUDIO_HEADER_SIZE]
+    )
+    assert (kind, codec) == (MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16)
+    assert (rate, channels, frame_ms) == (480, 1, 20)
     pcm = frame[AUDIO_HEADER_SIZE:]
-    return struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert len(pcm) == 1920  # 20 ms at 48 kHz, one channel
+    return struct.unpack("<960h", pcm)
 
 
-async def test_one_browser_gets_state_meter_panorama_and_sound() -> None:
+def _tone_hz(samples: tuple[int, ...]) -> float:
+    """The pitch of a tone, from the distance between its rising edges."""
+    edges = [i for i in range(1, len(samples)) if samples[i - 1] < 0 <= samples[i]]
+    return 48_000 * (len(edges) - 1) / (edges[-1] - edges[0])
+
+
+@pytest.mark.parametrize("device_channels", [1, 2])
+async def test_one_browser_gets_state_meter_panorama_and_sound(
+    device_channels: int,
+) -> None:
     fake = _profile_fake()
     fake.s_meter = 120
-    backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
+    # Whether the radio's sound device has one channel or two is unknown.
+    backend = SimulatedRadioUsbAudioBackend(
+        replace(_SIM_AUDIO_DEVICE, input_channels=device_channels)
+    )
     backend.bind_usb_presence(fake)
     radio = _radio_for(fake, backend)
     await radio.connect()
@@ -109,7 +127,7 @@ async def test_one_browser_gets_state_meter_panorama_and_sound() -> None:
                 )
                 heard = _samples(await _next_binary(audio))
                 assert max(abs(sample) for sample in heard) > 1000
-                assert len(set(heard)) > 10
+                assert _tone_hz(heard) == pytest.approx(1000, rel=0.02)
 
                 seen = decode_scope_frame_v2(await _next_binary(scope))
                 assert seen.pixels
