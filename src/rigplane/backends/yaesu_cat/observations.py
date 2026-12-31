@@ -290,6 +290,20 @@ _MEMORY_CHANNEL_NAME = FieldPath.global_("vfo", "memory_channel_name")
 YAESU_PTT_PATH = _PTT
 
 
+def _known_frequency_or_unknown(value: int) -> int | None:
+    """A decoded CAT frequency the state layer may publish (MOR-6818).
+
+    A 0 Hz reply decodes fine — the radio answered — so the read stays a
+    successful answer (no defect, and the startup gate keeps its observed
+    path). But 0 Hz is not a frequency: it publishes as unknown so the
+    served leaf stays null instead of rendering ``.000.000``. The repo's
+    CAT evidence does not say what ``FB;``/``FA;`` answer with the
+    receiver on a memory channel, so nothing here guesses that shape —
+    any reply that decodes to 0 Hz publishes unknown the same way.
+    """
+    return None if value == 0 else value
+
+
 class YaesuObservationRadio(Protocol):
     @property
     def profile(self) -> RadioProfile: ...
@@ -435,7 +449,11 @@ class YaesuObservationAdapter:
             )
             if ok:
                 observations.append(
-                    adapter.observation(_MAIN_FREQ, value, native_id="read_freq")
+                    adapter.observation(
+                        _MAIN_FREQ,
+                        _known_frequency_or_unknown(value),
+                        native_id="read_freq",
+                    )
                 )
         # Capture the MAIN mode so filter_width (below) can resolve its
         # mode-specific width table from the freshly-read mode rather than
@@ -464,7 +482,11 @@ class YaesuObservationAdapter:
             )
             if ok:
                 observations.append(
-                    adapter.observation(_SUB_FREQ, value, native_id="read_freq")
+                    adapter.observation(
+                        _SUB_FREQ,
+                        _known_frequency_or_unknown(value),
+                        native_id="read_freq",
+                    )
                 )
         await self._follow_preamp_band_group(adapter, observations)
         sub_mode: str | None = None
@@ -2372,13 +2394,16 @@ class YaesuObservationAdapter:
         tuned = {item.path: item.value for item in observations}
         snapshot = store.snapshot()
         for receiver, path in ((0, _MAIN_FREQ), (1, _SUB_FREQ)):
-            if path not in tuned:
-                continue
+            tuned_value = tuned.get(path)
             try:
                 published = snapshot.field(path).value
             except KeyError:
                 continue
-            if resolve(published) != resolve(tuned[path]):
+            if tuned_value is None or published is None:
+                # MOR-6818: an unknown frequency selects no band group —
+                # the preamp keeps its last step instead of resolving None.
+                continue
+            if resolve(published) != resolve(tuned_value):
                 await self._poll_preamp(adapter, observations, receiver=receiver)
 
     def _can_poll(self, path: FieldPath) -> bool:
