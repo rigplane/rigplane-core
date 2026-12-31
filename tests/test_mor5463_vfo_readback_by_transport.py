@@ -231,6 +231,9 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
     lan_mode = lan(_ACTIVE_MODE)
     assert lan_mode is not None
     assert (lan_mode.command, lan_mode.data) == (0x04, b"")
+    serial_mode = serial(_ACTIVE_MODE)
+    assert serial_mode is not None
+    assert (serial_mode.command, serial_mode.data) == (0x26, b"\x00")
     # Serial: no slot reads; selected is 25 00, unselected is 25 01/26 01.
     assert serial(_SLOT_A) is None
     assert serial(_SLOT_B) is None

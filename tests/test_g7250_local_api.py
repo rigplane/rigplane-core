@@ -1278,11 +1278,13 @@ async def test_a_cancelled_restoration_still_restores_vfo_a(
         calls: list[tuple[str, int]] = []
         task: asyncio.Task[None]
 
-        async def cancel_at_the_restoration(slot: str, freq_hz: int) -> None:
+        async def cancel_at_the_restoration(
+            slot: str, freq_hz: int, **kwargs: Any
+        ) -> None:
             calls.append((slot, freq_hz))
             if len(calls) == 2:
                 task.cancel()
-            await write(slot, freq_hz)
+            await write(slot, freq_hz, **kwargs)
 
         monkeypatch.setattr(
             radio, "_write_absolute_slot_frequency", cancel_at_the_restoration

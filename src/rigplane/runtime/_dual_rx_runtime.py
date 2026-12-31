@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
@@ -499,10 +499,20 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
         return freq
 
-    async def _write_absolute_slot_frequency(self, slot: str, freq_hz: int) -> CivFrame:
+    async def _write_absolute_slot_frequency(
+        self,
+        slot: str,
+        freq_hz: int,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> CivFrame:
         opcode, sub, prefix = self._absolute_slot_command("set", slot)
         response = await self.send_civ(
-            opcode, sub, data=prefix + bcd_encode(freq_hz), wait_response=True
+            opcode,
+            sub,
+            data=prefix + bcd_encode(freq_hz),
+            wait_response=True,
+            is_current=is_current,
         )
         ack = None if response is None else parse_ack_nak(response)
         if ack is False:
@@ -665,13 +675,16 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     # The probe's own failure is the one reported; a failed
                     # restoration is logged by the helper.
                     with suppress(Exception):
-                        await self._restore_absolute_slot_frequency("A", slot_a)
+                        await self._restore_absolute_slot_frequency(
+                            "A", slot_a, civ_epoch=civ_epoch
+                        )
                     raise
-                await self._restore_absolute_slot_frequency("A", slot_a)
+                await self._restore_absolute_slot_frequency(
+                    "A", slot_a, civ_epoch=civ_epoch
+                )
                 slot = "B"
             previous_hz = slot_a if slot == "A" else slot_b
         require_selection()
-        ack = await self._write_absolute_slot_frequency(slot, freq_hz)
 
         def mismatch(observed: int) -> CommandError:
             return CommandError(
@@ -687,22 +700,35 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             return observed
 
         try:
+            ack = await self._write_absolute_slot_frequency(slot, freq_hz)
             observed = await FrequencyReadback.settle(freq_hz, read_selected)
             if observed != freq_hz:
                 raise mismatch(observed)
-        except (CommandError, TimeoutError):
+        except CommandRejectedError:
+            raise  # The radio refused the write: nothing to put back.
+        except BaseException:
             # The failed write must not leave the new frequency behind:
             # put the slot back to its old value and report the failure.
             if previous_hz is not None and previous_hz != freq_hz:
                 with suppress(Exception):
-                    await self._restore_absolute_slot_frequency(slot, previous_hz)
+                    await self._restore_absolute_slot_frequency(
+                        slot, previous_hz, civ_epoch=civ_epoch
+                    )
             raise
         return slot, ack
 
-    async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
-        """Put a probed slot back; a cancellation waits for it to finish."""
+    async def _restore_absolute_slot_frequency(
+        self, slot: str, freq_hz: int, *, civ_epoch: int
+    ) -> None:
+        """Put a slot back; a cancellation waits for it to finish.
+
+        Never sent on a later CI-V session: on an unlabeled link the register
+        may stand for the other VFO there.
+        """
         restore = asyncio.ensure_future(
-            self._write_absolute_slot_frequency(slot, freq_hz)
+            self._write_absolute_slot_frequency(
+                slot, freq_hz, is_current=lambda: self._civ_epoch == civ_epoch
+            )
         )
         try:
             await asyncio.shield(restore)
@@ -1526,8 +1552,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
-        civ_epoch = self._civ_epoch
-        with self._vfo_selection_change():
-            if absolute:
-                self._publish_absolute_slot(None)
-            await emit()
+        # On an unlabeled link the registers follow this session's selection, so
+        # a selection waits until a running frequency write (and its restore)
+        # is done with them.
+        async with self._absolute_frequency_lock if unlabeled else nullcontext():
+            civ_epoch = self._civ_epoch
+            with self._vfo_selection_change():
+                if absolute:
+                    self._publish_absolute_slot(None)
+                await emit()

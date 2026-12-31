@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -536,6 +537,59 @@ async def test_lan_equal_registers_failed_check_restores_the_written_slot(
             b"\x01" + bcd_encode(target),
             b"\x01" + bcd_encode(old),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["select", "cancel"])
+async def test_lan_failed_check_is_undone_before_anything_else_happens(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """A write that fails its 03 check is undone, whatever arrives meanwhile.
+
+    ``select``: another client selects VFO B during the final check. On this
+    link the registers follow the selection, so the select must wait until the
+    old value is back; otherwise the restore would retune VFO B.
+    ``cancel``: the request is cancelled during the final check.
+    """
+    old, target = 14_200_000, 7_280_000
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (old, old)
+    fake._selected = 0
+    fake.frequency_hz = old
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        _web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        _poller,
+    ):
+        selects: list[asyncio.Task[None]] = []
+
+        def during_the_final_check() -> None:
+            fake.frequency_hz = old
+            if b"\x01" + bcd_encode(target) not in _frequency_writes(fake):
+                return
+            if event == "cancel":
+                write.cancel()
+            elif not selects:
+                selects.append(asyncio.create_task(radio.set_vfo_slot("B")))
+
+        fake._after_frequency_read = during_the_final_check
+        write = asyncio.create_task(radio.set_freq(target))
+        expected = asyncio.CancelledError if event == "cancel" else CommandError
+        with pytest.raises(expected):
+            await write
+        await asyncio.gather(*selects)
+        assert fake._slot_hz == (old, old)
+        wire = [
+            (frame.command, bytes(frame.data))
+            for frame in fake.commands
+            if frame.command == 0x07 or (frame.command == 0x25 and len(frame.data) > 1)
+        ]
+        undone = (0x25, b"\x01" + bcd_encode(old))
+        assert wire[-1] == ((0x07, b"\x01") if event == "select" else undone)
+        assert undone in wire
 
 
 # ── The G7250 over USB serial: unchanged ──────────────────────────────
