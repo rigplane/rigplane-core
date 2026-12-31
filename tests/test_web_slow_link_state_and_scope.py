@@ -258,3 +258,26 @@ async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
     finally:
         sender.cancel()
         await sender
+
+
+@virtual_clock
+async def test_a_transmit_notice_goes_out_at_once_while_state_is_held_back(
+    clock: VirtualClock,
+) -> None:
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    channel = _Channel()
+    handler = _control(server, _connection(channel))
+    server.register_control_event_queue(handler._event_queue, leaf_deltas=True)
+    channel.bufferedAmount = _STATE_BACKLOG_BYTES
+    sender = asyncio.create_task(handler._event_sender_loop())
+    try:
+        _observe(server, 14_070_000)
+        await clock.elapse(0.01)
+        handler._event_queue.put_nowait(
+            {"type": "event", "name": "managed_transmit_changed", "data": {}}
+        )
+        await clock.elapse(0.0)
+        assert [json.loads(cast(str, m))["type"] for m in channel.sent] == ["event"]
+    finally:
+        sender.cancel()
+        await sender

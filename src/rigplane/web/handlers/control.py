@@ -1384,20 +1384,25 @@ class ControlHandler:
                 if source is not None and baseline_owed:
                     # Events already queued go first: a full state must neither
                     # delay a transmit notice nor push it out of a full queue.
-                    with contextlib.suppress(asyncio.QueueEmpty):
+                    try:
                         event = self._event_queue.get_nowait()
-                        if event.get("type") != "state_update":
-                            await self._forward_event(event)
-                        continue
-                    if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
-                        # Raises while the radio connection is being replaced.
-                        with contextlib.suppress(RuntimeError):
-                            self._server.enqueue_control_state_baseline(
-                                self._event_queue
-                            )
-                            baseline_owed = False
+                    except asyncio.QueueEmpty:
+                        if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
+                            # Raises while the radio connection is being replaced.
+                            with contextlib.suppress(RuntimeError):
+                                self._server.enqueue_control_state_baseline(
+                                    self._event_queue
+                                )
+                                baseline_owed = False
+                                continue
+                        # Wait on the queue, so that a new event goes out at once.
+                        try:
+                            async with asyncio.timeout(_STATE_DRAIN_POLL_S):
+                                event = await self._event_queue.get()
+                        except TimeoutError:
                             continue
-                    await asyncio.sleep(_STATE_DRAIN_POLL_S)
+                    if event.get("type") != "state_update":
+                        await self._forward_event(event)
                     continue
                 event = await self._event_queue.get()
                 if source is not None and event.get("type") == "state_update":
