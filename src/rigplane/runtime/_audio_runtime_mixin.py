@@ -132,7 +132,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
-        self._refuse_tx_if_receive_only("start_tx")
+        self.refuse_tx_if_receive_only("start_tx")
         if self.audio_tx_codec == AudioCodec.PCM_1CH_16BIT:
             await self.start_audio_tx_pcm()
         else:
@@ -192,7 +192,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             await self._start_tx_stream_locked()
 
     async def _start_tx_stream_locked(self) -> None:
-        self._refuse_tx_if_receive_only("start_tx")
+        self.refuse_tx_if_receive_only("start_tx")
         self._check_connected()
         previous_stream = self._audio_stream
         await self._ensure_audio_transport(reestablish=False)
@@ -475,7 +475,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             AudioCodecBackendError: If TX codec is Opus and backend is unavailable.
             AudioFormatError: If PCM format is unsupported.
         """
-        self._refuse_tx_if_receive_only("start_audio_tx_pcm")
+        self.refuse_tx_if_receive_only("start_audio_tx_pcm")
         contract = getattr(self, "_audio_stream_contract", None)
         if sample_rate is None:
             sample_rate = getattr(contract, "tx_sample_rate_hz", None) or getattr(

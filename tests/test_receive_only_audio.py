@@ -75,241 +75,238 @@ def _refusal_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord
     ]
 
 
-@pytest.mark.asyncio
-class TestReceiveOnlyNetworkRefusesTx:
-    """Each network TX start entry refuses before the stream is touched."""
-
-    async def test_start_tx_refuses_before_stream(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
-        with caplog.at_level(logging.WARNING, logger="rigplane.runtime.radio"):
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await radio.start_tx()
-        assert excinfo.value.reason_code == "receive_only"
-        assert stream.start_tx_count == 0
-        assert stream.tx_frames == []
-        refused = _refusal_records(caplog)
-        assert len(refused) == 1
-        assert refused[0].levelno == logging.WARNING
-        assert "start_tx" in refused[0].getMessage()
-
-    async def test_start_audio_tx_pcm_refuses_before_transcoder(
-        self, tmp_path: Path
-    ) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
+async def test_network_start_tx_refuses_before_stream(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    with caplog.at_level(logging.WARNING, logger="rigplane.runtime.radio"):
         with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.start_audio_tx_pcm()
-        assert excinfo.value.reason_code == "receive_only"
-        assert stream.start_tx_count == 0
-        assert stream.tx_frames == []
-        assert radio._pcm_tx_fmt is None  # noqa: SLF001
+            await radio.start_tx()
+    assert excinfo.value.reason_code == "receive_only"
+    assert stream.start_tx_count == 0
+    assert stream.tx_frames == []
+    refused = _refusal_records(caplog)
+    assert len(refused) == 1
+    assert refused[0].levelno == logging.WARNING
+    assert "start_tx" in refused[0].getMessage()
 
-    async def test_start_audio_tx_opus_refuses(self, tmp_path: Path) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.start_audio_tx_opus()
-        assert excinfo.value.reason_code == "receive_only"
-        assert stream.start_tx_count == 0
-        assert stream.tx_frames == []
-        assert radio._pcm_tx_fmt is None  # noqa: SLF001
 
-    @virtual_clock
-    async def test_acquire_tx_with_rx_demand_refuses_and_rx_flows(
-        self, tmp_path: Path, clock: VirtualClock
-    ) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
-        session = radio.audio_session
-        sub = await session.subscribe_rx("test")
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await session.acquire_tx("ptt")
-        assert excinfo.value.reason_code == "receive_only"
-        assert session.tx_demand == 0
-        stream.emit_rx(_RX_PACKET)
-        assert (
-            await await_until(
-                lambda: sub.get_nowait(),
-                timeout=5.0,
-                description="rx frame delivery",
-            )
-            == _RX_PACKET
+async def test_network_start_audio_tx_pcm_refuses_before_transcoder(
+    tmp_path: Path,
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    with pytest.raises(TxInterlockRefusal) as excinfo:
+        await radio.start_audio_tx_pcm()
+    assert excinfo.value.reason_code == "receive_only"
+    assert stream.start_tx_count == 0
+    assert stream.tx_frames == []
+    assert radio._pcm_tx_fmt is None  # noqa: SLF001
+
+
+async def test_network_start_audio_tx_opus_refuses(tmp_path: Path) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    with pytest.raises(TxInterlockRefusal) as excinfo:
+        await radio.start_audio_tx_opus()
+    assert excinfo.value.reason_code == "receive_only"
+    assert stream.start_tx_count == 0
+    assert stream.tx_frames == []
+    assert radio._pcm_tx_fmt is None  # noqa: SLF001
+
+
+@virtual_clock
+async def test_network_acquire_tx_with_rx_demand_refuses_and_rx_flows(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    sub = await session.subscribe_rx("test")
+    with pytest.raises(TxInterlockRefusal) as excinfo:
+        await session.acquire_tx("ptt")
+    assert excinfo.value.reason_code == "receive_only"
+    assert session.tx_demand == 0
+    stream.emit_rx(_RX_PACKET)
+    assert (
+        await await_until(
+            lambda: sub.get_nowait(),
+            timeout=5.0,
+            description="rx frame delivery",
         )
-        assert stream.start_tx_count == 0
-        await sub.release()
+        == _RX_PACKET
+    )
+    assert stream.start_tx_count == 0
+    await sub.release()
 
-    @virtual_clock
-    async def test_acquire_tx_without_rx_demand_refuses_and_rx_flows(
-        self, tmp_path: Path, clock: VirtualClock
-    ) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
-        session = radio.audio_session
+
+@virtual_clock
+async def test_network_acquire_tx_without_rx_demand_refuses_and_rx_flows(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    with pytest.raises(TxInterlockRefusal) as excinfo:
+        await session.acquire_tx("ptt")
+    assert excinfo.value.reason_code == "receive_only"
+    assert session.tx_demand == 0
+    sub = await session.subscribe_rx("test")
+    stream.emit_rx(_RX_PACKET)
+    assert (
+        await await_until(
+            lambda: sub.get_nowait(),
+            timeout=5.0,
+            description="rx frame delivery",
+        )
+        == _RX_PACKET
+    )
+    assert stream.start_tx_count == 0
+    await sub.release()
+
+
+@virtual_clock
+async def test_network_recovery_round_restores_rx_without_tx(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    sub = await session.subscribe_rx("test")
+    await session.reestablish()
+    assert session.state is AudioSessionState.RX_ONLY
+    stream.emit_rx(_RX_PACKET)
+    assert (
+        await await_until(
+            lambda: sub.get_nowait(),
+            timeout=5.0,
+            description="rx frame delivery",
+        )
+        == _RX_PACKET
+    )
+    assert stream.start_tx_count == 0
+    await sub.release()
+
+
+async def test_network_stop_and_release_do_not_raise(tmp_path: Path) -> None:
+    radio, _stream = _network_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    sub = await session.subscribe_rx("test")
+    await radio.stop_tx()
+    await radio.stop_audio_tx_opus()
+    await radio.stop_audio_tx_pcm()
+    await sub.release()
+
+
+async def test_usb_start_tx_refuses_before_device(tmp_path: Path) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    try:
+        driver = radio._serial_audio_driver  # noqa: SLF001
         with pytest.raises(TxInterlockRefusal) as excinfo:
-            await session.acquire_tx("ptt")
+            await radio.start_tx()
         assert excinfo.value.reason_code == "receive_only"
-        assert session.tx_demand == 0
-        sub = await session.subscribe_rx("test")
-        stream.emit_rx(_RX_PACKET)
-        assert (
-            await await_until(
-                lambda: sub.get_nowait(),
-                timeout=5.0,
-                description="rx frame delivery",
-            )
-            == _RX_PACKET
-        )
-        assert stream.start_tx_count == 0
-        await sub.release()
-
-    @virtual_clock
-    async def test_recovery_round_restores_rx_without_tx(
-        self, tmp_path: Path, clock: VirtualClock
-    ) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=True)
-        session = radio.audio_session
-        sub = await session.subscribe_rx("test")
-        await session.reestablish()
-        assert session.state is AudioSessionState.RX_ONLY
-        stream.emit_rx(_RX_PACKET)
-        assert (
-            await await_until(
-                lambda: sub.get_nowait(),
-                timeout=5.0,
-                description="rx frame delivery",
-            )
-            == _RX_PACKET
-        )
-        assert stream.start_tx_count == 0
-        await sub.release()
-
-    async def test_stop_and_release_do_not_raise(self, tmp_path: Path) -> None:
-        radio, _stream = _network_radio(tmp_path, receive_only=True)
-        session = radio.audio_session
-        sub = await session.subscribe_rx("test")
-        await radio.stop_tx()
-        await radio.stop_audio_tx_opus()
-        await radio.stop_audio_tx_pcm()
-        await sub.release()
-
-
-@pytest.mark.asyncio
-class TestReceiveOnlySerialRefusesTx:
-    """Each USB TX start entry refuses before the device is touched."""
-
-    async def test_start_tx_refuses_before_device(self, tmp_path: Path) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=True)
-        try:
-            driver = radio._serial_audio_driver  # noqa: SLF001
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await radio.start_tx()
-            assert excinfo.value.reason_code == "receive_only"
-            assert driver.tx_starts == 0
-            assert driver.tx_frames == []
-        finally:
-            await radio.disconnect()
-
-    async def test_start_audio_tx_pcm_refuses_before_device(
-        self, tmp_path: Path
-    ) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=True)
-        try:
-            driver = radio._serial_audio_driver  # noqa: SLF001
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await radio.start_audio_tx_pcm()
-            assert excinfo.value.reason_code == "receive_only"
-            assert driver.tx_starts == 0
-            assert driver.tx_frames == []
-            assert radio._pcm_tx_fmt is None  # noqa: SLF001
-        finally:
-            await radio.disconnect()
-
-    @virtual_clock
-    async def test_acquire_tx_refuses_and_rx_flows(
-        self, tmp_path: Path, clock: VirtualClock
-    ) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=True)
-        try:
-            session = radio.audio_session
-            sub = await session.subscribe_rx("test")
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await session.acquire_tx("ptt")
-            assert excinfo.value.reason_code == "receive_only"
-            assert session.tx_demand == 0
-            driver = radio._serial_audio_driver  # noqa: SLF001
-            driver.emit_rx_pcm(_RX_PCM_FRAME)
-            packet = await await_until(
-                lambda: sub.get_nowait(),
-                timeout=5.0,
-                description="rx frame delivery",
-            )
-            assert packet is not None
-            assert packet.data == _RX_PCM_FRAME
-            assert driver.tx_starts == 0
-            await sub.release()
-        finally:
-            await radio.disconnect()
-
-    @virtual_clock
-    async def test_recovery_round_restores_rx_without_tx(
-        self, tmp_path: Path, clock: VirtualClock
-    ) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=True)
-        try:
-            session = radio.audio_session
-            sub = await session.subscribe_rx("test")
-            # The drop: the capture leg is gone, the listener demand survives.
-            await radio.stop_rx()
-            await session.reestablish()
-            driver = radio._serial_audio_driver  # noqa: SLF001
-            driver.emit_rx_pcm(_RX_PCM_FRAME)
-            packet = await await_until(
-                lambda: sub.get_nowait(),
-                timeout=5.0,
-                description="rx frame delivery",
-            )
-            assert packet is not None
-            assert packet.data == _RX_PCM_FRAME
-            assert driver.tx_starts == 0
-            await sub.release()
-        finally:
-            await radio.disconnect()
-
-    async def test_stop_and_disconnect_do_not_raise(self, tmp_path: Path) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=True)
-        session = radio.audio_session
-        sub = await session.subscribe_rx("test")
-        await radio.stop_tx()
-        await radio.stop_audio_tx_pcm()
-        await sub.release()
+        assert driver.tx_starts == 0
+        assert driver.tx_frames == []
+    finally:
         await radio.disconnect()
 
 
-@pytest.mark.asyncio
-class TestSameRigWithoutReceiveOnlyStartsAsBefore:
-    """The same rig file without ``[receive_only]`` starts TX as before."""
-
-    async def test_network_entries_start_tx(self, tmp_path: Path) -> None:
-        radio, stream = _network_radio(tmp_path, receive_only=False)
-        await radio.start_tx()
-        assert stream.start_tx_count == 1
-        await radio.stop_tx()
-
-        session = radio.audio_session
-        lease = await session.acquire_tx("ptt")
-        assert session.tx_demand == 1
-        await lease.release()
-        assert session.tx_demand == 0
-
-    async def test_serial_entries_start_tx(self, tmp_path: Path) -> None:
-        radio = await _serial_radio(tmp_path, receive_only=False)
-        try:
-            driver = radio._serial_audio_driver  # noqa: SLF001
-            await radio.start_tx()
-            assert driver.tx_starts == 1
-            await radio.stop_tx()
+async def test_usb_start_audio_tx_pcm_refuses_before_device(tmp_path: Path) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    try:
+        driver = radio._serial_audio_driver  # noqa: SLF001
+        with pytest.raises(TxInterlockRefusal) as excinfo:
             await radio.start_audio_tx_pcm()
-            assert driver.tx_starts == 2
-            assert radio._pcm_tx_fmt is not None  # noqa: SLF001
-            await radio.stop_audio_tx_pcm()
-            assert radio._pcm_tx_fmt is None  # noqa: SLF001
-        finally:
-            await radio.disconnect()
+        assert excinfo.value.reason_code == "receive_only"
+        assert driver.tx_starts == 0
+        assert driver.tx_frames == []
+        assert radio._pcm_tx_fmt is None  # noqa: SLF001
+    finally:
+        await radio.disconnect()
+
+
+@virtual_clock
+async def test_usb_acquire_tx_refuses_and_rx_flows(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    try:
+        session = radio.audio_session
+        sub = await session.subscribe_rx("test")
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await session.acquire_tx("ptt")
+        assert excinfo.value.reason_code == "receive_only"
+        assert session.tx_demand == 0
+        driver = radio._serial_audio_driver  # noqa: SLF001
+        driver.emit_rx_pcm(_RX_PCM_FRAME)
+        packet = await await_until(
+            lambda: sub.get_nowait(),
+            timeout=5.0,
+            description="rx frame delivery",
+        )
+        assert packet is not None
+        assert packet.data == _RX_PCM_FRAME
+        assert driver.tx_starts == 0
+        await sub.release()
+    finally:
+        await radio.disconnect()
+
+
+@virtual_clock
+async def test_usb_recovery_round_restores_rx_without_tx(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    try:
+        session = radio.audio_session
+        sub = await session.subscribe_rx("test")
+        # The drop: the capture leg is gone, the listener demand survives.
+        await radio.stop_rx()
+        await session.reestablish()
+        driver = radio._serial_audio_driver  # noqa: SLF001
+        driver.emit_rx_pcm(_RX_PCM_FRAME)
+        packet = await await_until(
+            lambda: sub.get_nowait(),
+            timeout=5.0,
+            description="rx frame delivery",
+        )
+        assert packet is not None
+        assert packet.data == _RX_PCM_FRAME
+        assert driver.tx_starts == 0
+        await sub.release()
+    finally:
+        await radio.disconnect()
+
+
+async def test_usb_stop_and_disconnect_do_not_raise(tmp_path: Path) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    sub = await session.subscribe_rx("test")
+    await radio.stop_tx()
+    await radio.stop_audio_tx_pcm()
+    await sub.release()
+    await radio.disconnect()
+
+
+async def test_ordinary_network_entries_start_tx(tmp_path: Path) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=False)
+    await radio.start_tx()
+    assert stream.start_tx_count == 1
+    await radio.stop_tx()
+
+    session = radio.audio_session
+    lease = await session.acquire_tx("ptt")
+    assert session.tx_demand == 1
+    await lease.release()
+    assert session.tx_demand == 0
+
+
+async def test_ordinary_serial_entries_start_tx(tmp_path: Path) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=False)
+    try:
+        driver = radio._serial_audio_driver  # noqa: SLF001
+        await radio.start_tx()
+        assert driver.tx_starts == 1
+        await radio.stop_tx()
+        await radio.start_audio_tx_pcm()
+        assert driver.tx_starts == 2
+        assert radio._pcm_tx_fmt is not None  # noqa: SLF001
+        await radio.stop_audio_tx_pcm()
+        assert radio._pcm_tx_fmt is None  # noqa: SLF001
+    finally:
+        await radio.disconnect()

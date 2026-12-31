@@ -304,6 +304,8 @@ class AudioRuntimeHost(Protocol):
         jitter_depth: int,
     ) -> None: ...
 
+    def refuse_tx_if_receive_only(self, operation: str) -> None: ...
+
     async def start_audio_tx_pcm(
         self,
         *,
