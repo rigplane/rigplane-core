@@ -30,6 +30,7 @@ from test_receive_only_profile import (
 from rigplane.audio.lan_stream import AudioPacket
 from rigplane.audio.session import AudioSessionState
 from rigplane.backends.ic7300 import Ic7300SerialRadio
+from rigplane.core.transport import IcomTransport
 from rigplane.radio import IcomRadio
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
@@ -52,7 +53,7 @@ def _network_radio(
     else:
         radio = IcomRadio("192.168.1.100", model=_MODEL)
     fake_connected(radio)
-    radio._civ_transport = MagicMock()  # noqa: SLF001
+    radio._civ_transport = MagicMock(spec=IcomTransport)  # noqa: SLF001
     stream = FakeAudioStream()
     radio._audio_stream = stream  # type: ignore[assignment]
     return radio, stream
@@ -221,13 +222,17 @@ async def test_network_recovery_round_restores_rx_without_tx(
 
 
 async def test_network_stop_and_release_do_not_raise(tmp_path: Path) -> None:
-    radio, _stream = _network_radio(tmp_path, receive_only=True)
+    radio, stream = _network_radio(tmp_path, receive_only=True)
     session = radio.audio_session
     sub = await session.subscribe_rx("test")
     await radio.stop_tx()
     await radio.stop_audio_tx_opus()
     await radio.stop_audio_tx_pcm()
+    # The stops never opened transmit and left the listener running.
+    assert (stream.start_tx_count, stream.tx_frames) == (0, [])
+    assert session.state is AudioSessionState.RX_ONLY
     await sub.release()
+    assert session.state is AudioSessionState.IDLE
 
 
 async def test_usb_start_tx_refuses_before_device(tmp_path: Path) -> None:
@@ -329,10 +334,14 @@ async def test_usb_stop_and_disconnect_do_not_raise(tmp_path: Path) -> None:
     radio = await _serial_radio(tmp_path, receive_only=True)
     session = radio.audio_session
     sub = await session.subscribe_rx("test")
+    driver = radio._serial_audio_driver  # noqa: SLF001
     await radio.stop_tx()
     await radio.stop_audio_tx_pcm()
+    assert (driver.tx_starts, driver.tx_frames) == (0, [])
+    assert session.state is AudioSessionState.RX_ONLY
     await sub.release()
     await radio.disconnect()
+    assert not radio.connected
 
 
 async def test_ordinary_network_entries_start_tx(tmp_path: Path) -> None:
