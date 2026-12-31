@@ -62,6 +62,7 @@
   import {
     getVfoHandlers, getKeyboardHandlers,
   } from '$lib/runtime/adapters/panel-adapters';
+  import { deriveModInputTxGuardProps } from '$lib/runtime/adapters/mod-input-tx-guard.svelte';
   import MobileRadioLayout from './MobileRadioLayout.svelte';
   import LcdLayout from './LcdLayout.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
@@ -379,6 +380,16 @@
   onDestroy(() => stopWatchingTx());
   let meterTxActive = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on' || txState.txRisk === 'uncertain',
+  );
+
+  // MOR-6737: the same reactive source `ModInputTxWarning` reads for its own
+  // visibility, so the TX-follow wrapper below exists exactly while at least
+  // one follower would render (the fault line's gate is mirrored token-for-token
+  // from its snippet: `phase === 'failed' || notice`). No empty wrapper means
+  // no permanent gap shift in the drag column.
+  let modInputTxGuardProps = $derived(deriveModInputTxGuardProps());
+  let txFollowVisible = $derived(
+    txState.phase === 'failed' || txState.notice || modInputTxGuardProps.visible,
   );
 
   // MOR-1409 A13b (correction 5246842617): the scope-status bridge to
@@ -771,6 +782,11 @@
   </div>
 {/snippet}
 
+{#snippet txFollowAlerts()}
+  {@render instruments.txFaultRecovery()}
+  {@render instruments.modInputTxWarning()}
+{/snippet}
+
 {#snippet standardServicePanels(owner: PanelDragOwner, showReset = false, afterRxTx?: Snippet)}
   {#if owner.order.includes('semantic-rf-front-end')}
     {@render instruments.rfFrontEnd(
@@ -814,13 +830,18 @@
       undefined, panelChrome(owner, 'semantic-rx-tx', 'TX'), standardTxLayout,
     )}
   {/if}
-  {#if afterRxTx}
-    <!-- MOR-6737: the caller hands down what must stand directly below the
-         TX panel (the MOD-input banner on desktop-v2). It must never stand
-         above the transmit keys: appearing there mid-transmit pushes KEY and
-         UNKEY down under the operator's finger. Every other composition
-         already renders it after the transmit surface. -->
-    {@render afterRxTx()}
+  {#if afterRxTx && owner.order.includes('semantic-rx-tx') && txFollowVisible}
+    <!-- MOR-6737: the TX unit's followers (fault-recovery line, MOD-input
+         banner) travel WITH the TX panel: the wrapper carries the panel's own
+         drag style, so its flex `order` always equals the TX panel's and it
+         sorts immediately below it — whatever saved position the panel sits
+         at. Above the panel they would push KEY and UNKEY down under the
+         operator's finger the moment they appear mid-transmit. The wrapper
+         exists only while a follower renders, so a hidden pair leaves no
+         empty flex item behind. -->
+    <div class="tx-unit-follow" style={owner.dragStyle('semantic-rx-tx')}>
+      {@render afterRxTx()}
+    </div>
   {/if}
   {#if owner.order.includes('semantic-rx-audio')}
     {@render instruments.rxAudio(
@@ -931,8 +952,7 @@
         class:cross-drop-target={standardRightDrag?.isDropTarget}
       >
         {#if skinId === 'desktop-v2' && standardRightDrag}
-          {@render instruments.txFaultRecovery()}
-          {@render standardServicePanels(standardRightDrag, false, instruments.modInputTxWarning)}
+          {@render standardServicePanels(standardRightDrag, false, txFollowAlerts)}
         {:else}
           {@render instruments.rxTx()}
           {@render instruments.txFaultRecovery()}
@@ -1266,6 +1286,13 @@
   .tx-aux-finite-grid { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .standard-tx-controls {
     display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px;
+  }
+  /* MOR-6737: the drag column's TX followers ride one flex item so they sort
+     as a unit with the TX panel (same inline `order`); inner stack keeps the
+     column's own rhythm. Rendered only while a follower shows, so it never
+     holds a gap open on its own. */
+  .tx-unit-follow {
+    display: flex; flex-direction: column; gap: 8px; min-width: 0;
   }
   .standard-tx-button-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
