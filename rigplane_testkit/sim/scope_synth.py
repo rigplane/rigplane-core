@@ -80,7 +80,6 @@ def build_scope_sweep(
     noise_floor: int = _DEFAULT_NOISE_FLOOR,
     out_of_range: bool = False,
     window_hz: tuple[int, int] | None = None,
-    bins: int = SYNTHETIC_BINS,
 ) -> tuple[bytes, ...]:
     """Build one whole synthetic scope sweep as complete CI-V frames.
 
@@ -96,7 +95,6 @@ def build_scope_sweep(
         window_hz: The lower and upper edge in every mode but centre; the
             dial does not move them.
         out_of_range: When true only the flagged part 1 is returned.
-        bins: The point count (475 on every shipped Icom scope).
 
     Returns:
         Eleven frames, or one flagged frame when out of range.
@@ -140,11 +138,11 @@ def build_scope_sweep(
         return (first,)
 
     width_hz = end_hz - start_hz
-    pixels = bytearray([noise_floor]) * bins
+    pixels = bytearray([noise_floor]) * SYNTHETIC_BINS
     for frequency_hz, level in signals:
         if not start_hz <= frequency_hz < end_hz:
             continue
-        index = (frequency_hz - start_hz) * bins // width_hz
+        index = (frequency_hz - start_hz) * SYNTHETIC_BINS // width_hz
         if level > pixels[index]:
             pixels[index] = level
 
@@ -163,5 +161,5 @@ def build_scope_sweep(
             )
         )
         offset += count
-    assert offset == bins
+    assert offset == SYNTHETIC_BINS
     return tuple(frames)
