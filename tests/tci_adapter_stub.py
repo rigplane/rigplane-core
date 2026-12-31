@@ -411,6 +411,7 @@ class StubAuthority(KeyRegistry):
         return SimpleNamespace(
             state=SimpleNamespace(intent=self.owner),
             owner=self.owner,
+            last_release=None,
         )
 
     def snapshot_nowait(self) -> Any:
@@ -419,6 +420,7 @@ class StubAuthority(KeyRegistry):
         return SimpleNamespace(
             state=SimpleNamespace(intent=self.owner),
             owner=self.owner,
+            last_release=None,
         )
 
     async def submit_ptt(self, on: bool, owner: str, **kwargs: Any) -> Any:

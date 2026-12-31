@@ -2,17 +2,22 @@
 
 A radio that confirms a write with the write's own frame ends its transmission
 normally: "receive" comes from its own answer, soon, and the next key goes out.
-If it kept transmitting, the page says so and UNKEY sends the off again.
+If it kept transmitting, the page and the TCI programs are told so, and UNKEY
+sends the off again.
 """
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 from integration.test_tx_under_fault_matrix import (
     _http_json,
     _RigctldKeyClient,
+    _Stack,
     _stand_up_stack,
     _tear_down_stack,
     _wait_ptt,
@@ -22,6 +27,8 @@ from integration.test_tx_under_fault_matrix import (
 
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
 from rigplane.runtime.managed_tx_authority import ReleaseVerdict
+from rigplane.tci.handler import CommandOutcome
+from rigplane.tci_adapter.server import TciAdapterServer
 from rigplane.testing.timing import await_until
 
 pytestmark = pytest.mark.mock_integration
@@ -135,3 +142,111 @@ async def test_unkey_reaches_a_radio_that_kept_transmitting(
         sim.ignored_civ_commands.clear()
         await client.close()
         await _tear_down_stack(stack)
+
+
+class _TciPrograms:
+    """Two TCI programs on one server; ``told`` is what the second one receives."""
+
+    def __init__(self, stack: _Stack) -> None:
+        self.server = TciAdapterServer(
+            radio=stack.radio,
+            state_store=stack.web.command_state_store,
+            managed_tx_authority=stack.composition.authority,
+            command_queue=stack.web.command_queue,
+            command_service=stack.web.command_service,
+        )
+        self.sender = self.server._make_handler()  # noqa: SLF001
+        self.told: list[str] = []
+
+    def _tell(self, lines: object) -> None:
+        assert isinstance(lines, list | tuple)
+        self.told += [line for line in lines if line.startswith("trx:")]
+
+    async def send(self, value: str) -> CommandOutcome:
+        outcome = await self.sender.on_command("trx", ("0", value))
+        self._tell(outcome.to_others)
+        return outcome
+
+    async def wait_told(self, last: str, *, timeout: float) -> None:
+        """Run the server's own poll until the last line told is ``last``."""
+        async with asyncio.timeout(timeout):
+            while not self.told or self.told[-1] != last:
+                await self.poll()
+
+    async def poll(self) -> None:
+        self._tell(await self.server.notifier.refresh())
+        await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def _tci(
+    tmp_path: Path, confirmation: str
+) -> AsyncIterator[tuple[_Stack, _TciPrograms]]:
+    stack = await _stand_up_stack(
+        tmp_path,
+        loss="hold",
+        tot_seconds=60,
+        unsolicited=False,
+        sim_options={"write_confirmation": confirmation},
+    )
+    programs = _TciPrograms(stack)
+    try:
+        await _wait_ptt_observed(stack.web, 20)
+        await programs.sender.on_connect()
+        await programs.wait_told("trx:0,false;", timeout=5)
+        programs.told.clear()
+        assert (await programs.send("true")).to_sender == ("trx:0,true;",)
+        await _wait_ptt(stack.sim, True, 5)
+        for _ in range(10):  # the key is held over several polls
+            await programs.poll()
+        assert set(programs.told) == {"trx:0,true;"}
+        yield stack, programs
+    finally:
+        stack.sim.ignored_civ_commands.clear()
+        await programs.sender.on_disconnect()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
+@pytest.mark.parametrize("confirmation", ["echo", "ack"])
+async def test_tci_programs_are_told_that_the_radio_kept_transmitting(
+    confirmation: str, tmp_path: Path
+) -> None:
+    async with _tci(tmp_path, confirmation) as (stack, programs):
+        stack.sim.ignored_civ_commands.add((0x1C, 0x00))
+
+        assert (await programs.send("false")).to_sender == ("trx:0,false;",)
+
+        assert stack.composition.authority.snapshot_nowait().last_release is None
+        await programs.wait_told("trx:0,true;", timeout=10)
+        release = stack.composition.authority.snapshot_nowait().last_release
+        assert release is not None
+        assert release.verdict is ReleaseVerdict.STILL_TRANSMITTING
+        assert stack.sim.ptt_on
+        # Said once, not at every poll.
+        told = len(programs.told)
+        for _ in range(10):
+            await programs.poll()
+        assert len(programs.told) == told
+        # A second off has nothing left to release: no false receive either.
+        assert (await programs.send("false")).to_sender == ("trx:0,true;",)
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
+@pytest.mark.parametrize("confirmation", ["echo", "ack"])
+async def test_a_normal_release_tells_tci_programs_no_extra_transmit(
+    confirmation: str, tmp_path: Path
+) -> None:
+    async with _tci(tmp_path, confirmation) as (stack, programs):
+        programs.told.clear()
+
+        assert (await programs.send("false")).to_sender == ("trx:0,false;",)
+
+        await _wait_ptt(stack.sim, False, 5)
+        authority = stack.composition.authority
+        async with asyncio.timeout(10):
+            while authority.snapshot_nowait().last_release is None:
+                await programs.poll()
+        for _ in range(10):
+            await programs.poll()
+        assert set(programs.told) == {"trx:0,false;"}

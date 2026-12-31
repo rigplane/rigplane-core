@@ -64,6 +64,7 @@ from .notifier import (
     TciNotifier,
     announced_modulations,
     authority_keyed,
+    kept_transmitting,
     modulation_line,
     profile_cw_mode_target,
     project_state,
@@ -742,6 +743,10 @@ class TciAdapterHandler:
         except Exception:
             logger.debug("tci %s: managed unkey failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_trx())
+        if kept_transmitting(self._authority) is not None:
+            # Nothing was left to release, but the radio still transmits after
+            # the last one: say what it reports (MOR-7035).
+            return await self._read_trx()
         return self._reply("trx:0,false;")
 
     async def _check_tx_tuple(self) -> bool:

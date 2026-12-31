@@ -18,6 +18,11 @@ from ..core.radio_protocol import ReceiveOnlyCapable
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
+from ..runtime.managed_tx_authority import (
+    ManagedTxAuthority,
+    ReleaseRecord,
+    ReleaseVerdict,
+)
 from .commands import (
     CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
@@ -37,6 +42,7 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
+    "kept_transmitting",
     "modulation_line",
     "profile_cw_mode_target",
     "project_state",
@@ -628,6 +634,20 @@ def radio_is_receive_only(radio: Any) -> bool:
     return False
 
 
+def kept_transmitting(authority: ManagedTxAuthority | None) -> ReleaseRecord | None:
+    """The last release, if the radio's own later answer still said transmit.
+
+    The authority's check of a settled release (MOR-6459) is the one source:
+    ``None`` until it has run, and again from the next release on.
+    """
+    if authority is None:
+        return None
+    record = authority.snapshot_nowait().last_release
+    if record is None or record.verdict is not ReleaseVerdict.STILL_TRANSMITTING:
+        return None
+    return record
+
+
 def _cache_key(line: str) -> str:
     """Stable notification key: command plus selectors, never the value.
 
@@ -663,6 +683,8 @@ class TciNotifier:
         self._baseline = store.snapshot()
         self._modulation = "USB"
         self._last_sent: dict[str, str] = {}
+        #: The failed release the clients were already told about (MOR-7035).
+        self._told_kept: ReleaseRecord | None = None
 
     @property
     def managed_present(self) -> bool:
@@ -752,6 +774,10 @@ class TciNotifier:
 
         Lines already sent are suppressed: only changed state reaches the
         broadcast. A store that dropped its history re-emits the full state.
+
+        A release is answered ``trx:0,false;`` before the radio is read. If
+        the radio then still reads transmit, nothing changed in the store, so
+        ``trx:0,true;`` is sent again, once per release (spec 7.3, MOR-7035).
         """
         try:
             delta: SnapshotDelta = self._store.delta_since(self._baseline)
@@ -759,8 +785,12 @@ class TciNotifier:
             delta = self._store.delta_since(StateStore.empty())
         self._baseline = self._store.snapshot()
         watched = set(READ_PATHS)
-        if not delta.requires_full_snapshot and not any(
-            change.path in watched for change in delta.changes
+        kept = kept_transmitting(self._authority)
+        contradicted = kept is not None and kept is not self._told_kept
+        if (
+            not contradicted
+            and not delta.requires_full_snapshot
+            and not any(change.path in watched for change in delta.changes)
         ):
             return []
         state = await self._current_state()
@@ -771,6 +801,10 @@ class TciNotifier:
         if changed & set(_DDS_IF_KEYS):
             # The DDS/IF triple always travels together (spec 5.5).
             changed |= set(_DDS_IF_KEYS)
+        if contradicted:
+            self._told_kept = kept
+            if state.ptt:
+                changed.add(_cache_key("trx:0,true;"))
         emitted = [fresh[key] for key in fresh if key in changed]
         self._last_sent.update(fresh)
         return emitted
