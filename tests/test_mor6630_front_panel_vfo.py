@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -16,7 +17,11 @@ from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.radio_state import RadioState, VfoSlotState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
 from rigplane.core.types import CivFrame
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
@@ -522,13 +527,14 @@ async def test_published_transmit_frequency_matches_key_down(
 async def test_rigctld_split_write_publishes_fresh_tx_target(
     model: str, selected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MOR-7029: after rigctld ``S`` the published target is never stale.
+    """MOR-7029: after rigctld ``S`` the target is unknown until a 0F reply.
 
-    A rigctld client that sends ``S 1`` and keys at once transmits on the
-    unselected VFO while the page must already name it — the write's own
-    0F readback is the observation, with no further poll in between. The
-    same holds for ``S 0`` and the selected frequency, and each published
-    frequency equals the next key-down's frequency.
+    The write drops the old split reading and the discard event publishes
+    unknown at once through the live refresh path — the same callback the
+    server registers in production. The next ordinary 0F poll re-observes
+    the accepted value. ``s`` answers from its own live read throughout,
+    never from the dropped observation, and each key-down lands on the
+    published frequency once it is known again.
     """
     async with _unknown_letter_usb_session(model, monkeypatch) as fix:
         radio, sim, poller, handler, store = (
@@ -538,6 +544,13 @@ async def test_rigctld_split_write_publishes_fresh_tx_target(
             fix.handler,
             fix.store,
         )
+        radio.set_state_change_callback(
+            lambda name, data: poller.refresh_relative_tx_target(
+                data.get("paths", [])
+            )
+            if name == "state_store_changed"
+            else None
+        )
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000
         if selected == "B":
@@ -546,7 +559,6 @@ async def test_rigctld_split_write_publishes_fresh_tx_target(
         assert sim._selected_vfo_letter == selected
         await fix.poll_pair()
         await radio.send_civ(0x0F)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._frequency
         )
@@ -558,9 +570,22 @@ async def test_rigctld_split_write_publishes_fresh_tx_target(
             )
             assert set_split.ok
             assert sim.split_on is on
-            # No poll_pair and no send_civ(0x0F) here: the split write's
-            # own readback is the observation the target derives from.
-            poller._publish_tx_target()
+            # No poll_pair and no send_civ(0x0F) here: the discard event
+            # alone publishes unknown through the live refresh path.
+            assert poller._compute_tx_target() == UnknownTxTarget(reason="not-observed")
+            payload = build_public_state_payload_from_snapshot(
+                store.snapshot(), radio=radio, receiver_count=1
+            )
+            assert payload["txTarget"] == {
+                "status": "unknown",
+                "reason": "not-observed",
+            }
+            # WSJT-X asks at once: the live 0F read answers the accepted
+            # value even though the stored observation was dropped.
+            get_split = await handler.execute(_rigctld("s", "get_split_vfo"))
+            assert get_split.values == [str(int(on)), args[1]]
+            # The next ordinary 0F poll re-observes the new value.
+            await radio.send_civ(0x0F)
             expected_hz = sim._unselected_frequency if on else sim._frequency
             assert poller._compute_tx_target() == KnownTxTarget(
                 "MAIN", None, expected_hz
@@ -587,7 +612,12 @@ async def test_rigctld_split_write_publishes_fresh_tx_target(
 async def test_split_write_with_unanswered_readback_gives_unknown(
     model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MOR-7029: an unanswered 0F after the write gives unknown, not old."""
+    """MOR-7029: with 0F unanswered the write still lands, target unknown.
+
+    The write holds no read, so a dead 0F cannot fail it; the discard event
+    publishes unknown through the live refresh path, never the old value.
+    The unknown stands while 0F stays dead and heals on the next reply.
+    """
     async with _unknown_letter_usb_session(model, monkeypatch) as fix:
         radio, sim, poller, handler, store = (
             fix.radio,
@@ -596,11 +626,17 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
             fix.handler,
             fix.store,
         )
+        radio.set_state_change_callback(
+            lambda name, data: poller.refresh_relative_tx_target(
+                data.get("paths", [])
+            )
+            if name == "state_store_changed"
+            else None
+        )
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000
         await fix.poll_pair()
         await radio.send_civ(0x0F)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._frequency
         )
@@ -619,7 +655,6 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
             )
             assert set_split.ok
             assert sim.split_on is True
-            poller._publish_tx_target()
             assert poller._compute_tx_target() == UnknownTxTarget(reason="not-observed")
             payload = build_public_state_payload_from_snapshot(
                 store.snapshot(), radio=radio, receiver_count=1
@@ -628,10 +663,12 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
                 "status": "unknown",
                 "reason": "not-observed",
             }
+            # While 0F stays dead the target stays unknown, not stale-known.
+            await fix.poll_pair()
+            assert poller._compute_tx_target() == UnknownTxTarget(reason="not-observed")
         finally:
             sim._dispatch_civ = orig_dispatch  # type: ignore[method-assign]
         await radio.send_civ(0x0F)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._unselected_frequency
         )
@@ -642,17 +679,31 @@ async def test_split_write_with_unanswered_readback_gives_unknown(
 async def test_repeater_shift_dup_gives_unknown_tx_target(
     shift_code: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MOR-7029: while DUP- / DUP+ stands the target is unknown, not RX."""
+    """MOR-7029: RX publishes as TX only under a fresh simplex reading.
+
+    A missing or stale shift fails closed like any other input, and a
+    fresh DUP- / DUP+ contradicts instead of publishing RX. Every row
+    publishes through the live refresh path, never by hand.
+    """
     async with _unknown_letter_usb_session("IC-705", monkeypatch) as fix:
         radio, sim, poller, store = fix.radio, fix.sim, fix.poller, fix.store
+        radio.set_state_change_callback(
+            lambda name, data: poller.refresh_relative_tx_target(
+                data.get("paths", [])
+            )
+            if name == "state_store_changed"
+            else None
+        )
         sim._frequency = 14_200_000
         sim._unselected_frequency = 7_100_000
         await fix.poll_pair()
         await radio.send_civ(0x0F)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._frequency
         )
+        shift_path = FieldPath.receiver("0", "operator_controls", "repeater_shift")
+        shift_alias = shift_path.receiver_alias
+        assert shift_alias is not None
 
         async def inject_0f(data_byte: int) -> None:
             raw = build_civ_frame(
@@ -662,8 +713,44 @@ async def test_repeater_shift_dup_gives_unknown_tx_target(
                 parse_civ_frame(raw), generation=radio._civ_epoch
             )
 
+        # An absent shift fails closed, like any other missing input.
+        store.discard([shift_path, shift_alias])
+        poller.refresh_relative_tx_target([str(shift_path), str(shift_alias)])
+        assert poller._compute_tx_target() == UnknownTxTarget(reason="not-observed")
+        payload = build_public_state_payload_from_snapshot(
+            store.snapshot(), radio=radio, receiver_count=1
+        )
+        assert payload["txTarget"] == {
+            "status": "unknown",
+            "reason": "not-observed",
+        }
+        # A stale shift fails closed too, while split and TX stay fresh.
+        await radio.send_civ(0x0F)
+        store.apply(
+            Observation(
+                path=shift_path,
+                value=0,
+                source=SourceMetadata(source="test", provider="test"),
+                timestamp_monotonic=time.monotonic() - 60.0,
+                max_age=1.0,
+                provider_generation=store.provider_generation,
+            )
+        )
+        store.mark_stale_due()
+        poller.refresh_relative_tx_target([str(shift_path)])
+        assert poller._compute_tx_target() == UnknownTxTarget(reason="stale")
+        payload = build_public_state_payload_from_snapshot(
+            store.snapshot(), radio=radio, receiver_count=1
+        )
+        assert payload["txTarget"] == {
+            "status": "unknown",
+            "reason": "stale",
+        }
+        await radio.send_civ(0x0F)
+        assert poller._compute_tx_target() == KnownTxTarget(
+            "MAIN", None, sim._frequency
+        )
         await inject_0f(shift_code)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == UnknownTxTarget(reason="contradiction")
         payload = build_public_state_payload_from_snapshot(
             store.snapshot(), radio=radio, receiver_count=1
@@ -673,7 +760,6 @@ async def test_repeater_shift_dup_gives_unknown_tx_target(
             "reason": "contradiction",
         }
         await inject_0f(0x00)
-        poller._publish_tx_target()
         assert poller._compute_tx_target() == KnownTxTarget(
             "MAIN", None, sim._frequency
         )

@@ -195,12 +195,6 @@ class TestSplitMode:
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
         mock_transport.queue_response(_ack_response())
-        # MOR-7029: set_split reads 0F back once after the ACK.
-        mock_transport.queue_response(
-            _wrap_civ_in_udp(
-                build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x0F, data=b"\x01")
-            )
-        )
         await radio.set_split(True)
 
     @pytest.mark.asyncio
@@ -208,12 +202,6 @@ class TestSplitMode:
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
         mock_transport.queue_response(_ack_response())
-        # MOR-7029: set_split reads 0F back once after the ACK.
-        mock_transport.queue_response(
-            _wrap_civ_in_udp(
-                build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x0F, data=b"\x00")
-            )
-        )
         await radio.set_split(False)
 
     @pytest.mark.asyncio
@@ -235,12 +223,11 @@ class TestSplitMode:
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
         """``set_split(True)`` followed by ``get_split()`` returns True."""
-        # Set: ACK, then the MOR-7029 read-after-write 0F answering 0x01.
+        # Set: ACK
         mock_transport.queue_response(_ack_response())
-        civ = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x0F, data=b"\x01")
-        mock_transport.queue_response(_wrap_civ_in_udp(civ))
         await radio.set_split(True)
         # Get: radio responds with cmd 0x0F + data byte 0x01
+        civ = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x0F, data=b"\x01")
         mock_transport.queue_response(_wrap_civ_in_udp(civ))
         assert await radio.get_split() is True
 
