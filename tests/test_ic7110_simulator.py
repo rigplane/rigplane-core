@@ -727,7 +727,7 @@ async def test_sub_selected_start_stays_ready_without_main_meters(
                 assert query is not None
                 routed = civ_route_for_query(query, radio._profile.supports_cmd29)
                 assert routed is not None
-                await server._send_one_state_query(routed)
+                await _read(clock, server._send_one_state_query(routed))
             await clock.elapse(2.0)
             assert radio.radio_ready
             store = radio._state_store.snapshot()
