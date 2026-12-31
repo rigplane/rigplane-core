@@ -1718,6 +1718,24 @@ async def _check_freq_reverse_sync(
 # ---------------------------------------------------------------------------
 
 
+async def _confirm_main(radio: Radio, operation: str) -> None:
+    """MAIN is read by its own address where it has one, but written through
+    the selected receiver: the check must not move SUB instead."""
+    confirm = getattr(radio, "confirm_main_selected", None)
+    if confirm is not None:
+        await confirm(operation)
+
+
+async def _set_main_freq(radio: Radio, freq_hz: int) -> None:
+    await _confirm_main(radio, "freq.write")
+    await radio.set_freq(freq_hz, 0)
+
+
+async def _set_main_mode(radio: Radio, mode: str, filter_num: int | None) -> None:
+    await _confirm_main(radio, "mode.set")
+    await radio.set_mode(mode, filter_num, 0)
+
+
 async def _check_freq_write(
     radio: Radio,
     entry: CapabilityDeclarationEntry,
@@ -1741,7 +1759,7 @@ async def _check_freq_write(
         radio,
         entry,
         read=lambda: radio.get_freq(0),
-        write=lambda value: radio.set_freq(value, 0),
+        write=lambda value: _set_main_freq(radio, value),
         make_changed=lambda f: f + 1000,
         per_check_timeout=per_check_timeout,
     )
@@ -1789,7 +1807,7 @@ async def _check_mode_set(
 
     try:
         _, w_fail = await _guard(
-            radio.set_mode(changed_mode, None, 0),
+            _set_main_mode(radio, changed_mode, None),
             entry,
             per_check_timeout=per_check_timeout,
         )
@@ -1829,7 +1847,7 @@ async def _check_mode_set(
     finally:
         try:
             _, restore_fail = await _guard(
-                radio.set_mode(orig_mode, orig_filter, 0),
+                _set_main_mode(radio, orig_mode, orig_filter),
                 entry,
                 per_check_timeout=per_check_timeout,
             )

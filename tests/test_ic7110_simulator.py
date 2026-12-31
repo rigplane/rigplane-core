@@ -48,6 +48,7 @@ from rigplane.core.exceptions import (
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.types import Mode
 from rigplane.profiles import RadioProfile, ReceiveOnlySpec
 from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.server import RigctldServer
@@ -1001,11 +1002,22 @@ async def test_older_dual_rx_models_read_main_direct(
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
 
-            # A filter change for MAIN would reach SUB now: refused, and no
-            # mode write leaves.
+            # A value of MAIN written back would reach SUB now. Core still
+            # remembers MAIN and the answer that says otherwise is lost: not
+            # ready, no write.
+            fake.lose_next_answer(0x07)
+            with pytest.raises(RadioNotReadyError):
+                await _read(clock, radio.set_filter(2, receiver=0))
+            # A restored snapshot leaves the receiver on the panel alone.
+            await _read(
+                clock,
+                radio.restore_state(
+                    {"frequency": _FREQ_MAIN, "mode": Mode.USB, "filter": 1}
+                ),
+            )
             with pytest.raises(ReceiverNotSelectedError):
                 await _read(clock, radio.set_filter(2, receiver=0))
-            assert not any(frame.command == 0x06 for frame in fake.commands)
+            assert not any(frame.command in (0x05, 0x06) for frame in fake.commands)
 
             # Core knows SUB is selected and hears SUB's dial; a lost answer
             # to MAIN's read is replaced by MAIN's last value, never SUB's.
@@ -1076,14 +1088,9 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             assert bytes.fromhex("2600") in bodies
             assert bytes.fromhex("03") not in bodies
             assert bytes.fromhex("04") not in bodies
-            # MAIN selected and split off: the plain reads stand in.
+            # MAIN selected again and split off: the plain reads stand in,
+            # though Core still remembers SUB.
             fake.select_main()
-            selected = await _read(
-                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
-            )
-            assert selected is not None and bytes(selected.data) == b"\xd2\x00"
-            split = await _read(clock, radio.send_civ(0x0F, wait_response=True))
-            assert split is not None and bytes(split.data) == b"\x00"
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
@@ -1164,6 +1171,14 @@ async def test_ic9700_old_firmware_first_read_after_connect(
                 bytes.fromhex("07D2"),
                 bytes.fromhex("0F"),
             ]
+            # A lost plain answer ends the shortcut: MAIN's own address first.
+            radio._state_cache.invalidate_freq()
+            fake.lose_next_answer(0x03)
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_freq(0))
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert fake.wire_frames[before][4:-1] == bytes.fromhex("2500")
             # SUB pressed right before the plain read, and a select of MAIN
             # queued right behind it: the radio says MAIN before and after,
             # and still the value is SUB's.

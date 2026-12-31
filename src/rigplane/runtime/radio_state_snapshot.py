@@ -117,6 +117,8 @@ async def restore_state(radio: IcomRadio, state: dict[str, object]) -> None:
     filt = state.get("filter")
     if isinstance(mode, Mode):
         try:
+            # Recorded from MAIN, written to the selected receiver.
+            await radio.confirm_main_selected("restore_state")
             await radio.set_mode(
                 mode, filter_width=int(filt) if isinstance(filt, int) else None
             )
@@ -125,6 +127,7 @@ async def restore_state(radio: IcomRadio, state: dict[str, object]) -> None:
 
     if "frequency" in state:
         try:
+            await radio.confirm_main_selected("restore_state")
             await radio.set_freq(int(cast(int, state["frequency"])))
         except Exception:
             logger.debug("restore_state: set_frequency failed", exc_info=True)

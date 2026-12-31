@@ -398,6 +398,33 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 return int(data[1])
         return None
 
+    async def confirm_main_selected(self, operation: str) -> None:
+        """Refuse *operation* unless the radio says now that MAIN is selected.
+
+        For callers that read a value of MAIN and write one back: with
+        ``main_has_own_read`` the read names MAIN, but a plain write reaches
+        the receiver selected on the panel, and what is known of that may be
+        older than the operator's last press. Elsewhere nothing is asked.
+
+        Raises:
+            ReceiverNotSelectedError: Another receiver is selected.
+            RadioNotReadyError: The radio did not say; try again.
+        """
+        cmd_map = self._profile.command_map
+        if (
+            not main_has_own_read(self._profile, control_transport_of(self))
+            or cmd_map is None
+            or not cmd_map.has("get_main_sub_band")
+        ):
+            return
+        selected = await self._ask_selected_receiver()
+        if selected is None:
+            raise selection_unknown_not_ready(operation, self._profile.model)
+        if selected != RECEIVER_MAIN:
+            raise receiver_not_selected(
+                operation, RECEIVER_MAIN, self._profile.model, ""
+            )
+
     def _forget_selection(self) -> None:
         """A new CI-V generation: selection and its ownership window reset."""
         self._last_vfo = None
@@ -423,17 +450,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """MAIN's own read, if this firmware may leave it unanswered.
 
         ``None`` when a plain read must not stand in for it: the profile
-        declares none, the radio has answered the own read, or MAIN is not
-        the receiver the radio last said is selected.
+        declares none, or the radio has answered the own read. What is
+        remembered of the selection does not matter here: the stand-in asks.
         """
         cmd_map = self._profile.command_map
         if cmd_map is None or not cmd_map.has(own_command):
             return None
         query = acquisition_query_from_wire_tuple(cmd_map.get(own_command))
-        if (
-            not self._selected_read_fallback.plain_read_may_stand_in(query)
-            or self._selected_receiver() != RECEIVER_MAIN
-        ):
+        if not self._selected_read_fallback.plain_read_may_stand_in(query):
             return None
         return query
 
@@ -501,19 +525,26 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             return await send(plain_civ(), operation), False
         fallback = self._selected_read_fallback
         silent = self._own_read_query(own_command)
-        if silent is None or not fallback.direct_stand_in_works(silent):
+        if (
+            silent is None
+            or not fallback.direct_stand_in_works(silent)
+            or self._selected_receiver() != RECEIVER_MAIN
+        ):
             try:
                 return await send(own_civ(), own_command), True
             except TimeoutError:
+                if self._never_answered_since_connect():
+                    raise radio_not_ready(operation, self._profile.model)
                 silent = self._own_read_query(own_command)
                 if silent is None:
-                    if self._never_answered_since_connect():
-                        raise radio_not_ready(operation, self._profile.model)
                     raise
-        resp = await self._read_main_plain(lambda: send(plain_civ(), operation))
-        # A healthy radio may have lost one answer: after a stand-in that did
-        # not work the next read asks for MAIN's own address again.
-        fallback.note_direct_stand_in(silent, worked=resp is not None)
+        resp = None
+        try:
+            resp = await self._read_main_plain(lambda: send(plain_civ(), operation))
+        finally:
+            # A healthy radio may have lost one answer: after a stand-in that
+            # did not work the next read asks for MAIN's own address again.
+            fallback.note_direct_stand_in(silent, worked=resp is not None)
         if resp is None:
             raise TimeoutError(
                 f"{operation}: {self._profile.model} did not answer for MAIN"

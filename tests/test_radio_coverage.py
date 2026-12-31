@@ -1124,6 +1124,7 @@ async def test_restore_state_calls_set_methods(
         set_data1_called = True
 
     with (
+        patch.object(radio, "confirm_main_selected", new=AsyncMock()),
         patch.object(radio, "set_freq", side_effect=mock_set_freq),
         patch.object(radio, "set_mode", side_effect=mock_set_mode),
         patch.object(radio, "set_rf_power", side_effect=mock_set_power),
@@ -1168,6 +1169,7 @@ async def test_restore_state_ignores_set_failure(
         raise ConnectionError("radio dead")
 
     with (
+        patch.object(radio, "confirm_main_selected", new=AsyncMock()),
         patch.object(radio, "set_freq", side_effect=failing),
         patch.object(radio, "set_mode", side_effect=failing),
         patch.object(radio, "set_rf_power", side_effect=failing),
@@ -2249,6 +2251,13 @@ async def test_set_filter_reads_mode_then_sets(
         data=bytes([0x00, Mode.USB.value, 0x00, 1]),
     )
     mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
+
+    # The radio says that MAIN is selected: the write below reaches it.
+    mock_transport.queue_response(
+        _wrap_civ_in_udp(
+            build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
+        )
+    )
 
     with patch.object(radio, "set_mode", new=AsyncMock()) as mock_set:
         await radio.set_filter(2)

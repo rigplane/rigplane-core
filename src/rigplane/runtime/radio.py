@@ -2828,12 +2828,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def set_filter(self, filter_width: int, receiver: int = 0) -> None:
         """Set filter number (1-3) while keeping current mode unchanged."""
         mode_name, _ = await self.get_mode(receiver=receiver)
-        if receiver == RECEIVER_MAIN and main_has_own_read(
-            self._profile, control_transport_of(self)
-        ):
-            # That was MAIN's own mode, but the write below reaches the
-            # selected receiver: with SUB selected since, set_mode refuses.
-            await self._ask_selected_receiver()
+        if receiver == RECEIVER_MAIN:
+            await self.confirm_main_selected("set_filter")
         await self.set_mode(mode_name, filter_width=filter_width, receiver=receiver)
 
     async def set_filter_width(self, width_hz: int, receiver: int = 0) -> None:
