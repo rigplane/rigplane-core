@@ -717,12 +717,8 @@ class RigctldTransport:
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
         tier: ExchangeTier | None = None,
-        on_written: Callable[[], None] | None = None,
     ) -> None:
-        """Send a write command and require ``RPRT 0`` success.
-
-        ``on_written`` runs as soon as the daemon's socket took the command.
-        """
+        """Send a write command and require ``RPRT 0`` success."""
         entry_reader, entry_writer = self._reader, self._writer
         async with self._exchange(urgent=urgent, tier=tier) as (reader, writer):
 
@@ -739,9 +735,7 @@ class RigctldTransport:
             guard = write_is_current if is_current is not None else None
             self._require_write_currency(guard)
             await self._drain_stale(command, reader, writer)
-            await self._write_line(
-                command, reader, writer, is_current=guard, on_written=on_written
-            )
+            await self._write_line(command, reader, writer, is_current=guard)
             # Re-sync: do ONE blocking read for the server's response.
             # If it is not RPRT-shaped (stray value line that arrived in the
             # same transaction window), attempt non-blocking reads to find the
@@ -792,7 +786,6 @@ class RigctldTransport:
         writer: asyncio.StreamWriter | None,
         *,
         is_current: Callable[[], bool] | None = None,
-        on_written: Callable[[], None] | None = None,
     ) -> None:
         if reader is None or writer is None or writer.is_closing():
             raise RadioConnectionError(
@@ -804,8 +797,6 @@ class RigctldTransport:
         self._require_write_currency(is_current)
         try:
             writer.write(f"{line}\n".encode("ascii"))
-            if on_written is not None:
-                on_written()
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
         except TimeoutError as exc:
             await self._close_connection(reader, writer)

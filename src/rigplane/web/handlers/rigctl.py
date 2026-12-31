@@ -183,11 +183,6 @@ class RigctlChannelHandler:
             finally:
                 await self._ws.close(1013, "rigctl channel unavailable")
             return
-        on_close = getattr(self._ws, "on_close", None)
-        if not self._datachannel and callable(on_close):
-            # A stalled reply also holds up the answer to the peer's close;
-            # the release must not wait for it.
-            on_close(reader.feed_eof)
         pump: asyncio.Task[None] | None = None
         try:
             if self._datachannel:

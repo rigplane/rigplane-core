@@ -2259,12 +2259,9 @@ class ControlHandler:
         authority = self._managed_tx_authority
         if authority is None:
             return None
-        release: asyncio.Task[ManagedTxOutcome] = (
-            authority.close_channel(self._tx_channel)
-            if self._session_attached
-            else authority.start_owner_disconnect(self._tx_owner)
-        )
-        return release
+        if self._session_attached:
+            return authority.close_channel(self._tx_channel)
+        return authority.start_owner_disconnect(self._tx_owner)
 
     def _publish_session_liveness(self, *, live: bool) -> None:
         """Publish this session's liveness on the queue the poller drains.

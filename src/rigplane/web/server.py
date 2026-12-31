@@ -27,7 +27,6 @@ import functools
 import gzip as _gzip
 import ipaddress
 import binascii
-import contextlib
 import hashlib
 import json
 import logging
@@ -45,7 +44,6 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
-    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -7136,20 +7134,6 @@ class WebServer:
             managed_tx_authority=self._managed_tx_authority(),
         )
 
-    @contextlib.contextmanager
-    def received_http_work(self) -> Iterator[None]:
-        """A forced release from here on stops CW or a tune this request asks for."""
-        authority = self._managed_tx_authority()
-        received = received_work_is_current.set(
-            authority.receive_work()
-            if isinstance(authority, ManagedTxAuthority)
-            else None
-        )
-        try:
-            yield
-        finally:
-            received_work_is_current.reset(received)
-
     async def _handle_http_commands(
         self,
         path: str,
@@ -7167,6 +7151,24 @@ class WebServer:
             )
             return
 
+        authority = self._managed_tx_authority()
+        received = received_work_is_current.set(
+            authority.receive_work()
+            if isinstance(authority, ManagedTxAuthority)
+            else None
+        )
+        try:
+            await self._run_http_commands(path, writer, headers, reader)
+        finally:
+            received_work_is_current.reset(received)
+
+    async def _run_http_commands(
+        self,
+        path: str,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
         payload = await self._read_json_object(writer, headers, reader)
         if payload is None:
             return

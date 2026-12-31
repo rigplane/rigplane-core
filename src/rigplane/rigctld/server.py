@@ -63,7 +63,6 @@ from ..runtime.managed_tx_authority import (
     RETRY_DELAY_S,
     TxChannel,
 )
-from ..runtime.managed_tx_state import ActuationResult, ManagedTxOutcome
 from ..runtime.managed_tx_submission import (
     ManagedPttTracker,
     release_managed_session_tx,
@@ -291,30 +290,6 @@ class RigctldServer:
                 kwargs["ptt_ready"] = ptt_ready
             return cast(Coroutine[Any, Any, Any], execute(cmd, **kwargs))
         return cast(Coroutine[Any, Any, Any], execute(cmd))
-
-    async def _late_key_accepted(
-        self, cmd: Any, submission: asyncio.Task[Any] | None
-    ) -> bool:
-        """Whether a key that ran out of its time here is on the air.
-
-        It may have been written just in time and answered just after it. The
-        program must hear of it, or it never sends ``T 0``. The authority ends
-        each attempt, so this wait is bounded.
-        """
-        if (
-            cmd is None
-            or self._is_managed_off(cmd)
-            or submission is None
-            or not submission.done()
-            or submission.cancelled()
-            or submission.exception() is not None
-        ):
-            return False
-        receipt = submission.result()
-        if receipt.outcome is not ManagedTxOutcome.ACCEPTED:
-            return False
-        settled = await receipt.wait_settlement()
-        return settled is not None and settled.result is ActuationResult.ACCEPTED
 
     def _is_managed_off(self, cmd: Any) -> bool:
         return self._managed_tx_authority is not None and is_ptt_off(cmd)
@@ -1761,10 +1736,7 @@ class RigctldServer:
                             client_id,
                             cmd.short_cmd,
                         )
-                        if await self._late_key_accepted(cmd, ptt_submission):
-                            resp = RigctldResponse(error=HamlibError.OK)
-                        else:
-                            out = proto.format_error(HamlibError.ETIMEOUT)
+                        out = proto.format_error(HamlibError.ETIMEOUT)
                     except Exception as exc:
                         logger.error("client #%d handler error: %s", client_id, exc)
                         out = proto.format_error(HamlibError.EIO)
