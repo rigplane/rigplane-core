@@ -1078,6 +1078,147 @@ describe('TxMic', () => {
     });
   });
 
+  describe('PCM16 leg follows the server-named rate on an opus answer (MOR-1794)', () => {
+    // A browser without main-thread MediaStreamTrackProcessor (Firefox,
+    // Safari) captures through the PCM16 leg even when the ack says `opus`.
+    // The ack's rate is the rate the radio plays PCM16 at, so the emitted
+    // frames must be at that rate — not the 48 kHz they were captured at.
+    function installPcmContext() {
+      let processor: any = null;
+      const source = { connect: vi.fn(), disconnect: vi.fn() };
+      const context = {
+        sampleRate: SAMPLE_RATE,
+        destination: {},
+        createMediaStreamSource: vi.fn(() => source),
+        createScriptProcessor: vi.fn(() => {
+          processor = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null };
+          return processor;
+        }),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      (globalThis as any).AudioContext = vi.fn(function () { return context; });
+      return { getProcessor: () => processor };
+    }
+
+    function withoutWebCodecs() {
+      delete (globalThis as any).AudioEncoder;
+      delete (globalThis as any).MediaStreamTrackProcessor;
+    }
+
+    /** A continuous sine at `freq` Hz, as the 48 kHz capture would deliver it. */
+    function toneChunk(freq: number, sampleCount: number, fromSample: number): Float32Array {
+      const chunk = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i += 1) {
+        chunk[i] = 0.5 * Math.sin((2 * Math.PI * freq * (fromSample + i)) / SAMPLE_RATE);
+      }
+      return chunk;
+    }
+
+    function drive(processor: any, freq: number, chunks: number, cursor: { n: number }): void {
+      for (let c = 0; c < chunks; c += 1) {
+        processor.onaudioprocess({
+          inputBuffer: { getChannelData: () => toneChunk(freq, 1024, cursor.n) },
+        });
+        cursor.n += 1024;
+      }
+    }
+
+    function payloadSamples(packet: ArrayBuffer): Float32Array {
+      const view = new DataView(packet);
+      const count = (packet.byteLength - AUDIO_HEADER_SIZE) / 2;
+      const out = new Float32Array(count);
+      for (let i = 0; i < count; i += 1) {
+        out[i] = view.getInt16(AUDIO_HEADER_SIZE + i * 2, true) / 0x8000;
+      }
+      return out;
+    }
+
+    /** Rising zero crossings per second: the tone frequency at `sampleRate`. */
+    function toneHz(samples: ArrayLike<number>, sampleRate: number): number {
+      let rising = 0;
+      for (let i = 1; i < samples.length; i += 1) {
+        if ((samples[i - 1] ?? 0) < 0 && (samples[i] ?? 0) >= 0) rising += 1;
+      }
+      return (rising * sampleRate) / samples.length;
+    }
+
+    function checkFramesAt(sent: ReturnType<typeof vi.fn>, rate: number, freq: number): void {
+      expect(sent).toHaveBeenCalled();
+      const expected = Math.floor(rate * 0.02);
+      const out: number[] = [];
+      for (const [packet] of sent.mock.calls as [ArrayBuffer][]) {
+        const header = new DataView(packet);
+        expect(header.getUint8(1)).toBe(CODEC_PCM16);
+        expect(header.getUint16(4, true)).toBe(rate / 100);
+        expect(packet.byteLength).toBe(AUDIO_HEADER_SIZE + expected * 2);
+        out.push(...payloadSamples(packet));
+      }
+      // Over a second of tone, so the frequency read below means something.
+      expect(out.length).toBeGreaterThan(rate);
+      // Heard at the header rate the pitch must still be the input pitch: a
+      // 1000 Hz tone the radio plays slow would come out at 333 Hz (MOR-1794).
+      expect(Math.abs(toneHz(out, rate) - freq)).toBeLessThan(30);
+    }
+
+    it.each([8000, 16000, 24000])(
+      'an opus answer naming %i Hz puts the PCM16 frames at that rate from the first frame',
+      async (rate) => {
+        withoutWebCodecs();
+        const { getProcessor } = installPcmContext();
+        const sent = vi.fn();
+        const mic = new TxMic(sent);
+
+        expect(mic.applyServerCodec('opus', rate)).toEqual({ switched: false, error: null });
+        expect(await mic.start()).toBeNull();
+
+        drive(getProcessor(), 1000, 60, { n: 0 });
+        checkFramesAt(sent, rate, 1000);
+        mic.stop();
+      },
+    );
+
+    it.each([8000, 16000, 24000])(
+      'an opus answer naming %i Hz arriving after capture started moves the running PCM16 leg to it',
+      async (rate) => {
+        withoutWebCodecs();
+        const { getProcessor } = installPcmContext();
+        const sent = vi.fn();
+        const mic = new TxMic(sent);
+        expect(await mic.start()).toBeNull();
+        const processor = getProcessor();
+
+        // Before the ack the leg emits at the capture rate, as before.
+        const cursor = { n: 0 };
+        drive(processor, 1000, 5, cursor);
+        expect(sent).toHaveBeenCalled();
+        for (const [packet] of sent.mock.calls as [ArrayBuffer][]) {
+          expect(new DataView(packet).getUint16(4, true)).toBe(SAMPLE_RATE / 100);
+          expect(packet.byteLength).toBe(AUDIO_HEADER_SIZE + 960 * 2);
+        }
+
+        expect(mic.applyServerCodec('opus', rate)).toEqual({ switched: false, error: null });
+        sent.mockClear();
+        drive(processor, 1000, 60, cursor);
+        checkFramesAt(sent, rate, 1000);
+        mic.stop();
+      },
+    );
+
+    it('an opus answer naming 48000 leaves the frames unchanged (passes before and after this fix)', async () => {
+      withoutWebCodecs();
+      const { getProcessor } = installPcmContext();
+      const sent = vi.fn();
+      const mic = new TxMic(sent);
+
+      expect(mic.applyServerCodec('opus', SAMPLE_RATE)).toEqual({ switched: false, error: null });
+      expect(await mic.start()).toBeNull();
+
+      drive(getProcessor(), 1000, 60, { n: 0 });
+      checkFramesAt(sent, SAMPLE_RATE, 1000);
+      mic.stop();
+    });
+  });
+
   it('uses legacy WebKit getUserMedia for PCM16 fallback', async () => {
     delete (globalThis as any).AudioEncoder;
     delete (globalThis as any).MediaStreamTrackProcessor;

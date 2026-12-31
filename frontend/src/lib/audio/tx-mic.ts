@@ -276,15 +276,20 @@ export class TxMic {
    * path that already exists below — same path, same MediaStream, no second
    * permission prompt, no new transport.
    *
-   * `'opus'` restores the default and never tears down a running capture:
-   * when the decoder is available the client keeps its own codec choice,
-   * exactly as before this negotiation existed.
+   * `'opus'` never tears down a running capture: when the decoder is
+   * available the client keeps its own codec choice, exactly as before this
+   * negotiation existed. The named rate is still remembered, because a
+   * browser without main-thread `MediaStreamTrackProcessor` (Firefox,
+   * Safari) captures through the PCM16 leg even on an `opus` answer, and
+   * that leg must emit at the radio's rate, not at the capture rate.
    *
    * `sampleRate` is the rate the ack says the radio will play the PCM16 at.
-   * It is remembered even when no capture is running, so the next PTT emits
-   * at it from the first frame. A rate the contract does not admit is refused
-   * here, before any frame leaves: silent wrong-rate delivery is the one
-   * outcome that must stay impossible (MOR-1794).
+   * It is remembered for both codec answers, even when no capture is
+   * running, so the next PTT emits at it from the first frame — and a
+   * running PCM16 leg picks it up on the next callback, since
+   * `queuePcmSamples` reads it live. A rate the contract does not admit is
+   * refused here, before any frame leaves: silent wrong-rate delivery is the
+   * one outcome that must stay impossible (MOR-1794).
    *
    * PCM16 is brought up BEFORE the Opus leg is torn down. A refusal must
    * never kill capture out from under a keyed transmitter, so on failure the
@@ -292,11 +297,6 @@ export class TxMic {
    * caller to act on — it is never swallowed.
    */
   applyServerCodec(codec: TxCodec, sampleRate: number = SAMPLE_RATE): TxCodecSwitch {
-    if (codec === 'opus') {
-      this.pcm16Pinned = false;
-      this.pcm16Rate = SAMPLE_RATE;
-      return { switched: false, error: null };
-    }
     if (!(TX_PCM_SAMPLE_RATES as readonly number[]).includes(sampleRate)) {
       const admitted = TX_PCM_SAMPLE_RATES.join(', ');
       return {
@@ -309,7 +309,13 @@ export class TxMic {
         },
       };
     }
+    // The radio's rate, whatever the codec answer: the Opus encoder path is
+    // untouched by it, but any use of the PCM16 leg resamples to it.
     this.pcm16Rate = sampleRate;
+    if (codec === 'opus') {
+      this.pcm16Pinned = false;
+      return { switched: false, error: null };
+    }
     this.pcm16Pinned = true;
     if (!this._active || this.encoder === null) return { switched: false, error: null };
 
