@@ -27,7 +27,12 @@ from typing import Any
 from ..core.command_dispatch import prepare_command_intent
 from ..core.state_pipeline_contracts import CommandSource
 from ._poller_types import CommandQueue
-from .managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission, TxChannel
+from .managed_tx_authority import (
+    ManagedTxAuthority,
+    ManagedTxSubmission,
+    TxChannel,
+    TxKey,
+)
 from .managed_tx_state import ManagedTxOutcome
 
 logger = logging.getLogger(__name__)
@@ -142,6 +147,7 @@ class ManagedPttTracker:
         connection_generation: object | None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
         channel: TxChannel | None = None,
+        key: TxKey | None = None,
     ) -> tuple[asyncio.Task[ManagedTxSubmission], ManagedPttReady | None]:
         """Start one managed key/unkey submission with membership installed.
 
@@ -154,7 +160,8 @@ class ManagedPttTracker:
         closed at execution (``ManagedKeySetupError``), never here.
 
         ``channel`` names the connection when several key as one owner; a
-        release has taken effect when this returns.
+        release has taken effect when this returns. ``key`` is what the
+        ingress registered when the frame was read.
         """
         if not on:
             self._revocation.set()
@@ -172,6 +179,8 @@ class ManagedPttTracker:
             extra["before_on"] = before_on
         if channel is not None:
             extra["channel"] = channel
+        if key is not None:
+            extra["key"] = key
         submission = authority.start_ptt_submission(
             on,
             owner,

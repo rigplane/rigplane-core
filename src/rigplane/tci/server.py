@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from rigplane.tci.handler import CommandOutcome, TciHandler
-from rigplane.tci.protocol import parse_line
+from rigplane.tci.protocol import TciCommand, parse_line
 from rigplane.ws import (
     WS_OP_BINARY,
     WS_OP_TEXT,
@@ -282,7 +282,9 @@ class TciSession:
         # ignores the extension offer), so the connection never compresses.
         self._conn = WebSocketConnection(reader, writer, clock=clock)
         self._outbox: asyncio.Queue[bytes] = asyncio.Queue(maxsize=MAX_QUEUED_OUTBOUND)
-        self._inbox: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(
+        # A binary payload, the commands of a text frame, or ``None`` for a
+        # text frame that is not UTF-8.
+        self._inbox: asyncio.Queue[bytes | list[TciCommand] | None] = asyncio.Queue(
             maxsize=MAX_PENDING_INBOUND
         )
         self._pending: list[str] = []
@@ -417,6 +419,10 @@ class TciSession:
             return
         self._done = True
         try:
+            try:
+                self._handler.on_closing()
+            except Exception:
+                logger.warning("tci %s: on_closing failed", self._id, exc_info=True)
             if self._flush_handle is not None:
                 self._flush_handle.cancel()
                 self._flush_handle = None
@@ -470,14 +476,19 @@ class TciSession:
         self._teardown_started = True
         await _run_guarded_disconnect(self._handler, self._id, self._server._unsettled)
 
-    async def _handle_text(self, payload: bytes) -> None:
-        try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError:
-            logger.debug("tci %s: non-utf8 text frame; closing", self._id)
-            await self.finish()
+    def _receive(self, item: bytes | list[TciCommand] | None) -> None:
+        """Queue one message and announce its commands; raises ``QueueFull``."""
+        self._inbox.put_nowait(item)
+        if not isinstance(item, list):
             return
-        for command in parse_line(text):
+        for command in item:
+            try:
+                self._handler.on_received(command.name, command.args)
+            except Exception:
+                logger.warning("tci %s: on_received failed", self._id, exc_info=True)
+
+    async def _handle_commands(self, commands: list[TciCommand]) -> None:
+        for command in commands:
             if self._done:
                 # Teardown won while the previous callback was parked:
                 # never dispatch the next compound command against a
@@ -513,8 +524,14 @@ class TciSession:
                 # ``recv()`` and refresh liveness there: only data
                 # messages wait for the handler, on the dispatch queue.
                 if opcode == WS_OP_TEXT or opcode == WS_OP_BINARY:
+                    item: bytes | list[TciCommand] | None = bytes(payload)
+                    if opcode == WS_OP_TEXT:
+                        try:
+                            item = parse_line(payload.decode("utf-8"))
+                        except UnicodeDecodeError:
+                            item = None
                     try:
-                        self._inbox.put_nowait((opcode, payload))
+                        self._receive(item)
                     except asyncio.QueueFull:
                         logger.debug("tci %s: inbound queue full; aborting", self._id)
                         self._overflow()
@@ -538,12 +555,15 @@ class TciSession:
         """
         try:
             while not self._done:
-                opcode, payload = await self._inbox.get()
-                if opcode == WS_OP_TEXT:
-                    await self._handle_text(payload)
-                elif opcode == WS_OP_BINARY:
+                item = await self._inbox.get()
+                if item is None:
+                    logger.debug("tci %s: non-utf8 text frame; closing", self._id)
+                    return
+                if isinstance(item, list):
+                    await self._handle_commands(item)
+                else:
                     try:
-                        await self._handler.on_binary(bytes(payload))
+                        await self._handler.on_binary(item)
                     except Exception:
                         logger.debug(
                             "tci %s: on_binary failed; session continues", self._id

@@ -47,6 +47,13 @@ class TciHandler(Protocol):
         """
         ...
 
+    def on_received(self, name: str, args: tuple[str, ...]) -> None:
+        """One command was read; :meth:`on_command` follows in its turn.
+
+        Synchronous, from the reader: the place for what must not wait
+        behind a parked command.
+        """
+
     async def on_command(self, name: str, args: tuple[str, ...]) -> CommandOutcome:
         """Handle one parsed command; never raises into the server."""
         ...
@@ -54,6 +61,10 @@ class TciHandler(Protocol):
     async def on_binary(self, payload: bytes) -> None:
         """Handle one binary frame (TX audio in phase audio)."""
         ...
+
+    def on_closing(self) -> None:
+        """The session ends now; :meth:`on_disconnect` follows once its
+        tasks are joined. Synchronous, runs exactly once."""
 
     async def on_disconnect(self) -> None:
         """Release the session. Runs exactly once, survives one

@@ -1584,7 +1584,7 @@ class ControlHandler:
             return None
         try:
             generation = self._server.command_queue.capture_connection_generation()
-        except RuntimeError:  # no radio connection yet; dispatch answers that
+        except RuntimeError:  # no radio connection: refused in its turn
             generation = None
         return authority.receive_key(
             self._tx_channel,
@@ -2451,9 +2451,7 @@ class ControlHandler:
                     raise CommandError("positive TX admission was revoked")
                 connection_generation = ptt_key.connection_generation
                 if connection_generation is None:
-                    connection_generation = (
-                        self._server.command_queue.capture_connection_generation()
-                    )
+                    raise RuntimeError("no radio connection when the key arrived")
                 ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
                 expires_at = ptt_key.expires_at_monotonic
                 assert expires_at is not None

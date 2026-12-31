@@ -46,7 +46,7 @@ from rigplane.tci.frames import (
     pack_header,
     unpack_header,
 )
-from rigplane.tci.handler import CommandOutcome
+from rigplane.tci.handler import CommandOutcome, TciHandler
 from rigplane.testing.timing import await_until
 
 pytest.importorskip("eesdr_tci", reason="mini-only dev dependency")
@@ -102,7 +102,7 @@ EXPECTED_OBSERVED = [
 ]
 
 
-class FakeHandler:
+class FakeHandler(TciHandler):
     def __init__(self) -> None:
         self.burst = list(BURST)
         self.commands: list[tuple[str, tuple[str, ...]]] = []
