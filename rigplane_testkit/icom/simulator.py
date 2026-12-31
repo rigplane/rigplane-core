@@ -1324,6 +1324,8 @@ class MockIcomRadio(AudioPortMixin):
         """The simulator's own values for *receiver*, whichever is selected."""
         if receiver == "SUB" and not self._dual_receiver:
             raise ValueError("this simulated radio has no SUB receiver")
+        if receiver == "MAIN_UNSELECTED" and self._dual_receiver:
+            raise ValueError("MAIN_UNSELECTED is for a radio without SUB")
         if receiver == self.selected_receiver:
             frequency, mode = self._frequency, self._mode
         else:

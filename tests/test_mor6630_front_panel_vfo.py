@@ -280,11 +280,9 @@ _UNKNOWN_LETTER_USB_MODELS = ["IC-7300", "IC-705", "G7250"]
 # the first two can ever supply the split input of the TX-target derivation.
 _SPLIT_READBACK_BY_PROFILE = {"IC-7300": True, "IC-705": True, "G7250": False}
 
-# A single-receiver A/B radio has no SUB side, so the simulator's transmit rule
-# (rigplane_testkit/icom/simulator.py: MockIcomRadio.vfo, which raises for SUB
-# without dual_receiver) can only name the MAIN receiver: each key-down records
-# the selected VFO's frequency, whatever split says.
-_SINGLE_RX_TX_RULE = TransmitRule(split_off="MAIN", split_on="MAIN")
+# Stated setting for a single-receiver A/B radio, not measured on a radio here:
+# the selected VFO transmits with Split off, the other one with Split on.
+_SINGLE_RX_TX_RULE = TransmitRule(split_off="MAIN", split_on="MAIN_UNSELECTED")
 
 
 @asynccontextmanager
@@ -443,7 +441,9 @@ async def test_rigctld_keying_with_unknown_vfo_letter(
         keying = fix.sent[mark:]
         assert all(body[0] != 0x07 for body in keying)
         assert sim._selected_vfo_letter == selected
-        assert sim.key_downs[-1].receiver == "MAIN"
+        keyed = sim.key_downs[-1]
+        assert keyed.receiver == ("MAIN_UNSELECTED" if split else "MAIN")
+        assert keyed.frequency_hz == (tx_hz if split else sim._frequency)
 
 
 @pytest.mark.asyncio
@@ -511,14 +511,6 @@ async def test_published_transmit_frequency_matches_key_down(
         assert not sim.ptt_on
         assert len(sim.key_downs) == keys_before + 1
         keyed = sim.key_downs[-1]
-        assert keyed.receiver == "MAIN"
-        if split:
-            # Simulator vocabulary gap, not a product finding: TransmitSide has
-            # no unselected member (MockIcomRadio.vfo raises for SUB without
-            # dual_receiver), so a split-on key-down records the selected
-            # VFO's frequency while the radio — and the published target —
-            # transmit the unselected one, pinned above.
-            assert keyed.frequency_hz == sim._frequency
-        else:
-            assert keyed.frequency_hz == expected_tx_hz
+        assert keyed.receiver == ("MAIN_UNSELECTED" if split else "MAIN")
+        assert keyed.frequency_hz == expected_tx_hz
         assert sim._selected_vfo_letter == selected
