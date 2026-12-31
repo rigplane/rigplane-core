@@ -145,6 +145,7 @@ class _UdpProtocol(asyncio.DatagramProtocol):
         # inherit from asyncio.DatagramTransport (CPython quirk), but it
         # has sendto() — so we skip the isinstance check.
         self._owner._udp_transport = transport  # type: ignore[assignment]
+        self._owner._standby_sock = None
         peer = transport.get_extra_info("peername")
         if isinstance(peer, tuple) and len(peer) >= 2:
             self._owner._udp_peer_addr = (str(peer[0]), int(peer[1]))
@@ -239,15 +240,8 @@ class IcomTransport:
         self._ping_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._retransmit_task: asyncio.Task[None] | None = None
-        # Standby audio use (MOR-6892): the background discovery/ready
-        # handshake owned by this transport. Retired in ``disconnect()``
-        # with the other transport tasks. One-shot per transport: a
-        # standby is either adopted by ``_ensure_audio_transport`` or
-        # closed at session end, never re-attached.
         self._standby_task: asyncio.Task[None] | None = None
-        self._standby_ready: asyncio.Event = asyncio.Event()
-        self._standby_error: BaseException | None = None
-        self._standby_peer: tuple[str, int] | None = None
+        self._standby_sock: socket.socket | None = None
         self._packet_queue: BoundedQueue[bytes] = BoundedQueue(
             maxsize=PACKET_QUEUE_MAXSIZE
         )
@@ -401,15 +395,6 @@ class IcomTransport:
             DiscoveryTimeout: If the radio does not respond to discovery
                 (a TimeoutError subclass).
         """
-        self._reset_session_state()
-        self.state = ConnectionState.CONNECTING
-        await self._attach_endpoint(
-            host, port, local_host=local_host, local_port=local_port, sock=sock
-        )
-        await self._run_handshake()
-
-    def _reset_session_state(self) -> None:
-        """Reset numbering, buffers and gap tracking for a new session."""
         # Start the sequence numbers at 0 and drop the buffered packets and
         # gap tracking of any earlier use of this instance. After a teardown
         # that kept the radio session, ControlPhaseRuntime.soft_reconnect
@@ -436,27 +421,23 @@ class IcomTransport:
             except asyncio.QueueEmpty:
                 break
 
-    async def _attach_endpoint(
+        self.state = ConnectionState.CONNECTING
+        if sock is not None:
+            sock.connect((host, port))
+            sock.setblocking(False)
+        await self._open_channel(host, port, local_host, local_port, sock)
+
+    async def _open_channel(
         self,
         host: str,
         port: int,
-        *,
-        local_host: str | None = None,
-        local_port: int = 0,
-        sock: "socket.socket | None" = None,
+        local_host: str | None,
+        local_port: int,
+        sock: socket.socket | None,
     ) -> None:
-        """Bind the UDP endpoint without any radio handshake.
-
-        With a caller-reserved socket this only connects it and hands it to
-        asyncio — fast, no radio contact. Otherwise a fresh endpoint is
-        opened as before.
-        """
         loop = asyncio.get_running_loop()
         self._udp_close_event = asyncio.Event()
         if sock is not None:
-            # Caller reserved this socket earlier; connect + hand off.
-            sock.connect((host, port))
-            sock.setblocking(False)
             await loop.create_datagram_endpoint(
                 lambda: _UdpProtocol(self),
                 sock=sock,
@@ -478,8 +459,6 @@ class IcomTransport:
                 self.my_id = (lport & 0xFFFF) | 0x10000
         logger.info("UDP open to %s:%d, my_id=0x%08X", host, port, self.my_id)
 
-    async def _run_handshake(self) -> None:
-        """Run the discovery/ready handshake phases of ``connect``."""
         # Phase 1: Are You There → I Am Here
         await self._discover()
 
@@ -488,78 +467,41 @@ class IcomTransport:
 
         logger.info("Discovery complete, remote_id=0x%08X", self.remote_id)
 
-    async def attach_standby(
-        self,
-        host: str,
-        port: int,
-        *,
-        sock: "socket.socket",
-    ) -> None:
-        """Attach a reserved socket as a standby audio channel (MOR-6892).
-
-        Binds the already-reserved socket inline — fast, no radio contact —
-        then runs the existing discovery/ready handshake as a background
-        task owned by this transport (retired in :meth:`disconnect` with
-        the other transport tasks). Ping requests from the radio are
-        answered from the first packet by the normal ingress path; the
-        ping loop starts once the handshake completes. Incoming audio DATA
-        is discarded, never queued.
-
-        Raises whatever the local attach raises (never a radio error: no
-        handshake byte has been exchanged yet).
-        """
-        self._reset_session_state()
+    def attach_standby(self, host: str, port: int, *, sock: socket.socket) -> None:
+        """Claim a reserved audio socket on a fresh transport before yielding."""
+        sock.connect((host, port))
+        sock.setblocking(False)
         self._discard_data_packets = True
         self.state = ConnectionState.CONNECTING
-        self._standby_peer = (host, port)
-        self._standby_error = None
-        self._standby_ready = asyncio.Event()
-        await self._attach_endpoint(host, port, sock=sock)
+        self._standby_sock = sock
         self._standby_task = asyncio.create_task(
-            self._run_standby(), name="icom-audio-standby"
+            self._run_standby(host, port, sock), name="icom-audio-standby"
         )
 
-    async def _run_standby(self) -> None:
-        """Background body behind :meth:`attach_standby`."""
+    async def _run_standby(self, host: str, port: int, sock: socket.socket) -> None:
         try:
-            await self._run_handshake()
-        except asyncio.CancelledError:
-            # The owner is tearing the session down (or adopting the
-            # transport away): the closer releases the socket, so there
-            # is nothing to warn about and nothing to close here.
-            raise
-        except BaseException as exc:
-            self._standby_error = exc
-            peer = self._standby_peer
-            peer_label = f"{peer[0]}:{peer[1]}" if peer is not None else "?"
+            await self._open_channel(host, port, None, 0, sock)
+            # A ready reply may win a race with cancellation in wait_for.
+            if self._udp_transport is not None:
+                self.state = ConnectionState.CONNECTED
+                self.start_ping_loop()
+        except Exception as exc:
             logger.warning(
-                "LAN audio channel unavailable at %s (%s); CAT continues without audio",
-                peer_label,
+                "LAN audio channel unavailable at %s:%d (%s); CAT continues without audio",
+                host,
+                port,
                 exc,
             )
             try:
                 await self.disconnect()
             except Exception:
-                logger.debug(
-                    "audio standby: disconnect after failed handshake failed",
-                    exc_info=True,
-                )
-        else:
-            self.state = ConnectionState.CONNECTED
-            self.start_ping_loop()
-        finally:
-            self._standby_ready.set()
+                logger.debug("Audio standby cleanup failed", exc_info=True)
 
-    async def wait_standby(self) -> None:
-        """Wait for the background standby handshake to finish.
-
-        Returns once the handshake completed. Raises the handshake's
-        error when it failed — the same error a foreground ``connect``
-        would have raised.
-        """
-        await self._standby_ready.wait()
-        if self._standby_error is not None:
-            raise self._standby_error
+    async def wait_standby(self) -> bool:
+        """A cancelled waiter must leave the session's discovery running."""
+        assert self._standby_task is not None
+        await asyncio.wait((self._standby_task,))
+        return self.state == ConnectionState.CONNECTED
 
     async def reconnect(
         self,
@@ -807,6 +749,11 @@ class IcomTransport:
                         logger.debug(
                             "keepalive task raised during disconnect", exc_info=True
                         )
+            # Cancellation before the standby task starts leaves the
+            # reserved socket here instead of handing it to asyncio.
+            if self._standby_sock is not None:
+                self._standby_sock.close()
+                self._standby_sock = None
             if close_error is not None:
                 raise close_error
             logger.info("Disconnected")

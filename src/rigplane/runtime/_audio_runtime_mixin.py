@@ -791,16 +791,8 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         step is best-effort so a partially-dead transport still ends up fully
         cleared.
         """
-        # A LAN audio standby (MOR-6892) belongs to the same audio leg:
-        # close it with the teardown so no handshake or ping loop outlives
-        # the transport this clears.
-        standby = getattr(self, "_audio_standby", None)
-        if standby is not None:
-            self._audio_standby = None
-            try:
-                await standby.disconnect()
-            except Exception:
-                logger.debug("audio teardown: standby disconnect failed", exc_info=True)
+        if getattr(self, "_audio_standby", None) is not None:
+            await self._control_phase._close_audio_standby()
         audio_stream = self._audio_stream
         if audio_stream is not None:
             try:
@@ -842,13 +834,6 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         half-built transport, so no teardown can disconnect a rebuild
         mid-handshake or record its reset ``send_seq`` over the session's
         carried ``_audio_resume_seq``.
-
-        When the session holds a LAN audio standby (MOR-6892), it is
-        adopted instead — the same socket and transport the session has
-        served since connect, so one socket and one transport never grow
-        a second loop of the same kind. Adoption waits for the
-        transport-owned handshake; a failed handshake builds fresh below,
-        exactly as a session with no standby does.
 
         If a previous audio transport is still attached and either the stream
         was already torn down while the transport lingered, or the transport is
@@ -905,50 +890,75 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if self._audio_port == 0:
                 raise ConnectionError("Audio port not available")
 
-            # Adopt the LAN audio standby (MOR-6892) when there is one:
-            # the same socket and transport the session has served since
-            # connect, so there is never a second transport, socket or
-            # loop of the same kind. A standby whose handshake failed
-            # falls through to the fresh build below — exactly as a
-            # session with no standby behaves.
-            transport: IcomTransport | None = None
+            # The session owns discovery until adoption succeeds. A cancelled
+            # start leaves it running, and teardown can still find the socket.
             standby = getattr(self, "_audio_standby", None)
-            self._audio_standby = None
             if standby is not None:
-                standby_error: BaseException | None = None
-                try:
-                    await standby.wait_standby()
-                except BaseException as exc:
-                    standby_error = exc
-                if standby_error is not None:
-                    # The handshake already logged its warning and released
-                    # its socket; drop it and build fresh below. A
-                    # cancellation of this caller still propagates.
-                    with _suppress(Exception):
-                        await standby.disconnect()
-                    if not isinstance(standby_error, Exception):
-                        raise standby_error
-                elif (
-                    getattr(self, "_civ_epoch", None) != civ_epoch
+                ready = await standby.wait_standby()
+                if (
+                    self._audio_standby is not standby
+                    or getattr(self, "_civ_epoch", None) != civ_epoch
                     or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
                 ):
-                    # Ownership moved on while the standby handshake ran:
-                    # this session no longer owns the radio, so the
-                    # standby must not be adopted. Its numbering never
-                    # carried this session's, so close it without
-                    # recording ``send_seq``.
-                    with _suppress(Exception):
-                        await standby.disconnect()
                     raise ConnectionError(
-                        "Audio transport rebuild superseded: "
-                        "ownership moved on during standby handshake"
+                        "Audio transport rebuild superseded during standby"
                     )
-                else:
-                    transport = standby
+                self._audio_standby = None
+                if not ready:
+                    # The failed handshake released the port. Retry on demand.
+                    standby = None
 
-            if transport is None:
-                transport = await self._connect_fresh_audio_transport(
-                    civ_epoch, owner_stop_epoch
+            transport = standby or IcomTransport()
+            audio_sock = getattr(self, "_audio_sock_pending", None)
+            try:
+                if standby is None:
+                    await transport.connect(
+                        self._host,
+                        self._audio_port,
+                        local_host=getattr(self, "_local_bind_host", None),
+                        local_port=getattr(self, "_audio_local_port", 0),
+                        sock=audio_sock,
+                    )
+            except BaseException as exc:
+                if getattr(transport, "_udp_transport", None) is not None:
+                    # The endpoint exists only once ``_UdpProtocol.connection_made``
+                    # ran, so this failure happened past the bind: the transport
+                    # still holds the session's fixed ``_audio_local_port`` and
+                    # every later rebuild would fail with EADDRINUSE. Close it, and
+                    # drop it without recording its ``send_seq`` — a rebuild that
+                    # never carried this session's numbering must not overwrite
+                    # ``_audio_resume_seq``. The socket is asyncio's now; closing
+                    # ``audio_sock`` here would close its fd twice. CancelledError
+                    # is not suppressed, so a cancellation still propagates.
+                    with _suppress(Exception):
+                        await transport.disconnect()
+                    self._audio_sock_pending = None
+                elif audio_sock is not None:
+                    audio_sock.close()
+                    self._audio_sock_pending = None
+                if isinstance(exc, OSError):
+                    raise ConnectionError(
+                        f"Failed to connect audio port {self._audio_port}: {exc}"
+                    ) from exc
+                raise
+            else:
+                if audio_sock is not None:
+                    self._audio_sock_pending = None
+
+            if (
+                getattr(self, "_civ_epoch", None) != civ_epoch
+                or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
+            ):
+                # An owner stop or a new CI-V generation landed while
+                # ``connect`` ran: this session no longer owns the radio, so
+                # the rebuild is superseded. The local transport never
+                # carried this session's numbering, so close it without
+                # recording its reset ``send_seq``.
+                with _suppress(Exception):
+                    await transport.disconnect()
+                raise ConnectionError(
+                    "Audio transport rebuild superseded: "
+                    "ownership moved on during connect"
                 )
 
             resume_seq = getattr(self, "_audio_resume_seq", None)
@@ -981,69 +991,3 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         session = getattr(self, "_audio_session", None)
         if reestablish and session is not None and session.rx_demand > 0:
             await session.reestablish()
-
-    async def _connect_fresh_audio_transport(
-        self, civ_epoch: int | None, owner_stop_epoch: int | None
-    ) -> IcomTransport:
-        """Connect a new audio transport exactly as without a standby.
-
-        Builds a fresh :class:`IcomTransport` on the session's fixed local
-        port and runs the foreground discovery handshake, with the same
-        ownership checks a no-standby ``_ensure_audio_transport`` has. The
-        epochs are the entry-captured ones of the calling ensure: a caller
-        that waited on the lock or on the standby handshake while the
-        owner stopped fails before building anything, and a rebuild
-        superseded during ``connect()`` is closed without recording its
-        ``send_seq``.
-        """
-        transport = IcomTransport()
-        audio_sock = getattr(self, "_audio_sock_pending", None)
-        try:
-            await transport.connect(
-                self._host,
-                self._audio_port,
-                local_host=getattr(self, "_local_bind_host", None),
-                local_port=getattr(self, "_audio_local_port", 0),
-                sock=audio_sock,
-            )
-        except BaseException as exc:
-            if getattr(transport, "_udp_transport", None) is not None:
-                # The endpoint exists only once ``_UdpProtocol.connection_made``
-                # ran, so this failure happened past the bind: the transport
-                # still holds the session's fixed ``_audio_local_port`` and
-                # every later rebuild would fail with EADDRINUSE. Close it, and
-                # drop it without recording its ``send_seq`` — a rebuild that
-                # never carried this session's numbering must not overwrite
-                # ``_audio_resume_seq``. The socket is asyncio's now; closing
-                # ``audio_sock`` here would close its fd twice. CancelledError
-                # is not suppressed, so a cancellation still propagates.
-                with _suppress(Exception):
-                    await transport.disconnect()
-                self._audio_sock_pending = None
-            elif audio_sock is not None:
-                audio_sock.close()
-                self._audio_sock_pending = None
-            if isinstance(exc, OSError):
-                raise ConnectionError(
-                    f"Failed to connect audio port {self._audio_port}: {exc}"
-                ) from exc
-            raise
-        else:
-            if audio_sock is not None:
-                self._audio_sock_pending = None
-
-        if (
-            getattr(self, "_civ_epoch", None) != civ_epoch
-            or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
-        ):
-            # An owner stop or a new CI-V generation landed while
-            # ``connect`` ran: this session no longer owns the radio, so
-            # the rebuild is superseded. The local transport never
-            # carried this session's numbering, so close it without
-            # recording its reset ``send_seq``.
-            with _suppress(Exception):
-                await transport.disconnect()
-            raise ConnectionError(
-                "Audio transport rebuild superseded: ownership moved on during connect"
-            )
-        return transport

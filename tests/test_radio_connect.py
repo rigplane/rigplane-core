@@ -968,11 +968,6 @@ class TestConnectSessionRejection:
                 "rigplane.transport.IcomCivTransport",
                 side_effect=[timeout_civ_transport, success_civ_transport],
             ),
-            # The LAN audio standby (MOR-6892) is established once the
-            # successful attempt is up, through the real endpoint: it
-            # fails soft on these fakes (no setblocking()) and releases
-            # the reserved socket, so the ownership transfer stays
-            # hermetic with no stub.
             patch(
                 "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
                 new=AsyncMock(),
@@ -1005,10 +1000,7 @@ class TestConnectSessionRejection:
         # audio socket from the timed-out attempt IS closed exactly once.
         assert first_civ_sock.close_count == 0
         assert first_audio_sock.close_count == 1
-        # New ownership (MOR-6892): the standby consumed the successful
-        # attempt's reserved audio socket, then failed soft on the fake
-        # (no setblocking()) and released it: nothing lingers for a lazy
-        # start_rx/start_tx, and no transport or stream was published.
+        # The fake lacks setblocking(). Local audio attach fails soft.
         assert radio._audio_sock_pending is None
         assert second_audio_sock.close_count == 1
         assert radio._audio_standby is None
@@ -1707,109 +1699,30 @@ class TestConnectSessionRejection:
         assert radio.audio_stream_contract.rx_codec_source == AudioConfigSource.FALLBACK
 
 
-class TestConnectAudioStandbyEpoch:
-    @pytest.mark.asyncio
-    async def test_connect_paused_across_soft_disconnect_opens_no_audio(
-        self,
+class TestConnectAudioStandby:
+    @pytest.mark.parametrize("teardown", ["disconnect", "release"])
+    async def test_cancel_standby_close_still_retires_civ_and_token(
+        self, teardown: str
     ) -> None:
-        """A soft disconnect mid-connect must not be followed by audio.
-
-        The connect marks the link CONNECTED before the CI-V readiness
-        wait; a soft disconnect completing during that wait tears the
-        session down (advancing the CI-V generation) while the old
-        connect continues on the no-identity-reply path. The standby
-        establishment is bound to the connect's epochs, so nothing
-        opens: no standby, no audio transport, no stream. The reserved
-        audio socket stays pending for the session teardown.
-        """
-        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
-        mt = ConnectMockTransport()
-        radio._ctrl_transport = mt
-        # The control session is established and is retained by the soft
-        # disconnect below, so the resumed connect reads the no-answer
-        # (rather than the link-moved-on) identity path.
-        mt._udp_transport = object()
-        civ_sock = _FakeSocket(("192.168.2.194", 50002))
-        audio_sock = _FakeSocket(("192.168.2.194", 50003))
-        entered_wait = asyncio.Event()
-        release_wait = asyncio.Event()
-
-        class GatedCivTransport(ConnectMockTransport):
-            async def wait_for_ingress_ready(self, timeout: float = 5.0) -> bool:
-                entered_wait.set()
-                await release_wait.wait()
-                return True
-
-        civ_transport = GatedCivTransport()
-        civ_transport._udp_transport = object()
-
+        radio = IcomRadio("127.0.0.1", model="IC-7610")
+        radio._conn_state = RadioConnectionState.CONNECTED
+        radio._token = 42
+        ctrl = radio._ctrl_transport = ConnectMockTransport()
+        civ = radio._civ_transport = ConnectMockTransport()
+        standby = radio._audio_standby = ConnectMockTransport()
+        phase = radio._control_phase
         with (
-            patch.object(
-                radio._control_phase,
-                "_resolve_local_bind_host",
-                return_value="127.0.0.1",
-            ),
-            patch(
-                "rigplane._control_phase._socket.socket",
-                side_effect=[civ_sock, audio_sock],
-            ),
-            patch.object(
-                radio._control_phase,
-                "_wait_for_packet",
-                new=AsyncMock(return_value=_build_login_response()),
-            ),
-            patch.object(radio._control_phase, "_send_token_ack", new=AsyncMock()),
-            patch.object(
-                radio._control_phase,
-                "_receive_guid",
-                new=AsyncMock(return_value=b"\x00" * 16),
-            ),
-            patch.object(radio._control_phase, "_send_conninfo", new=AsyncMock()),
-            patch.object(
-                radio._control_phase,
-                "_receive_civ_port",
-                new=AsyncMock(return_value=50002),
-            ),
-            patch.object(
-                radio._control_phase, "_flush_queue", new=AsyncMock(return_value=0)
-            ),
-            patch.object(radio._control_phase, "_start_token_renewal"),
-            patch.object(radio._control_phase, "_start_watchdog"),
-            patch.object(radio._civ_runtime, "start_pump"),
-            patch.object(radio._civ_runtime, "start_data_watchdog"),
-            patch.object(radio._civ_runtime, "start_worker"),
-            patch(
-                "rigplane.transport.IcomCivTransport",
-                return_value=civ_transport,
-            ),
-            # The radio answers nothing on CI-V: the resumed connect takes
-            # the no-identity-reply path to the standby establishment gate.
-            patch.object(
-                radio,
-                "_read_lan_identity_payload",
-                new=AsyncMock(return_value=None),
-            ),
-            patch(
-                "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
-                new=AsyncMock(),
-            ),
-            patch("rigplane._control_phase.asyncio.sleep", new=AsyncMock()),
+            patch.object(standby, "disconnect", side_effect=asyncio.CancelledError),
+            patch.object(phase, "_send_token", new_callable=AsyncMock) as token,
+            patch.object(phase, "_send_open_close", new_callable=AsyncMock),
+            pytest.raises(asyncio.CancelledError),
         ):
-            connect_task = asyncio.create_task(radio._control_phase._connect_once())
-            await asyncio.wait_for(entered_wait.wait(), timeout=10.0)
-            await radio.soft_disconnect()
-            release_wait.set()
-            await asyncio.wait_for(connect_task, timeout=10.0)
+            await getattr(phase, teardown)()
 
-        # The establishment gate read the moved epochs and stood down:
-        # no standby was attached, and the reserved socket was never
-        # consumed. (A launch would have failed soft on the fake instead
-        # of tripping, so the untouched pending socket is the assertion.)
-        assert radio._audio_standby is None
-        assert radio._audio_transport is None
-        assert radio._audio_stream is None
-        assert radio._audio_sock_pending is audio_sock
-        await radio.disconnect()
+        token.assert_awaited_once_with(0x01)
+        assert civ.disconnect_count == ctrl.disconnect_count == 1
+        assert radio._civ_transport is radio._audio_standby is None
+        assert radio._conn_state == RadioConnectionState.DISCONNECTED
 
 
 class TestStartupBusyHoldBudget:

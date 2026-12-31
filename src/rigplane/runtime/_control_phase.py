@@ -521,14 +521,6 @@ class ControlPhaseRuntime:
             civ_rt.advance_generation("connect")
         else:
             h._advance_civ_generation("connect")
-        # MOR-6892 standby binds to THIS connect: capture the CI-V
-        # generation and owner-stop epoch just advanced to. A soft
-        # disconnect (or any owner stop) that lands during the readiness
-        # wait below advances the generation again; the establishment at
-        # the end of this function must then stand down instead of
-        # serving a transport that survives the teardown.
-        standby_civ_epoch = h._civ_epoch
-        standby_owner_stop_epoch = h._owner_stop_epoch
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
             civ_rt.retire_pump()
@@ -539,6 +531,7 @@ class ControlPhaseRuntime:
             h._start_civ_rx_pump()
             h._start_civ_data_watchdog()
             h._start_civ_worker()
+        self._establish_audio_standby()
         h._conn_state = RadioConnectionState.CONNECTED
         h._ctrl_transport.state = ConnectionState.CONNECTED
         # Control transport queue has no consumer after setup — discard
@@ -588,26 +581,6 @@ class ControlPhaseRuntime:
                 h._host,
             )
 
-        # Establish the LAN audio standby for the whole session (MOR-6892):
-        # control and CI-V are up, so attach the advertised local audio
-        # socket inline — fast, no radio contact — and let the
-        # transport-owned handshake, ping loop and discard serve the
-        # channel in the background: no audio open request, no idle loop,
-        # no AudioStream. Fail-soft: a silent audio port logs one warning
-        # and CAT is unaffected. The establishment is bound to this
-        # connect's epochs: a teardown that landed during the readiness
-        # wait above means the link this connect opened is gone, so no
-        # standby is opened against the retained control session.
-        if (
-            h._civ_epoch == standby_civ_epoch
-            and h._owner_stop_epoch == standby_owner_stop_epoch
-        ):
-            await self._establish_audio_standby()
-        else:
-            logger.debug(
-                "LAN audio standby not established: connect superseded "
-                "during CI-V readiness wait"
-            )
         h._has_connected_once = True
         logger.info(
             "Connected to %s (control=%d, civ=%d)",
@@ -616,108 +589,34 @@ class ControlPhaseRuntime:
             h._civ_port,
         )
 
-    async def _establish_audio_standby(self) -> None:
-        """Attach the advertised audio socket as the session's standby.
-
-        Consumes the reserved pending socket; when none is left (a
-        reconnect rotation) the session's fixed local audio port is
-        reserved anew. Fail-soft: without an advertised audio port or a
-        bindable local port there is nothing to serve; a local failure
-        logs one warning and releases the socket. CAT is never affected.
-        """
+    def _establish_audio_standby(self) -> None:
+        """Claim the advertised port before publishing CONNECTED, without yielding."""
         h = self._host
-        if getattr(h, "_audio_port", 0) == 0:
-            return
         sock = getattr(h, "_audio_sock_pending", None)
-        if sock is not None:
-            h._audio_sock_pending = None
-        else:
-            # Reconnect rotation: no reserved socket is left (the session
-            # established its standby on it at connect). Reserve the
-            # session's fixed local audio port anew — the radio keeps
-            # sending its audio there, so a standby on any other port
-            # would serve nothing. Without a fixed port there is nothing
-            # correct to bind, so stand down instead of guessing.
-            local_port = getattr(h, "_audio_local_port", 0) or 0
-            if not local_port:
-                return
-            try:
-                sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-                sock.bind(
-                    (getattr(h, "_local_bind_host", None) or "0.0.0.0", local_port)
-                )
-            except OSError as exc:
-                logger.warning(
-                    "LAN audio channel unavailable at %s:%d (%s); "
-                    "CAT continues without audio",
-                    h._host,
-                    h._audio_port,
-                    exc,
-                )
-                return
-        transport = IcomTransport()
-        try:
-            await transport.attach_standby(h._host, h._audio_port, sock=sock)
-        except asyncio.CancelledError:
-            # Cancelled mid-attach: the endpoint may never have existed
-            # (asyncio never took the socket), so close whichever side
-            # holds it — mirroring the failure path below — then let the
-            # cancellation propagate.
-            if getattr(transport, "_udp_transport", None) is not None:
-                with _suppress(Exception):
-                    await transport.disconnect()
-            else:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-            raise
-        except Exception as exc:
-            logger.warning(
-                "LAN audio channel unavailable at %s:%d (%s); "
-                "CAT continues without audio",
-                h._host,
-                h._audio_port,
-                exc,
-            )
-            if getattr(transport, "_udp_transport", None) is not None:
-                with _suppress(Exception):
-                    await transport.disconnect()
-            else:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+        local_port = getattr(h, "_audio_local_port", 0)
+        if not getattr(h, "_audio_port", 0) or (sock is None and not local_port):
             return
-        h._audio_standby = transport
+        h._audio_sock_pending = None
+        try:
+            if sock is None:
+                # The retained control session still targets the original port.
+                sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+                sock.bind((h._local_bind_host or "0.0.0.0", local_port))
+            standby = IcomTransport()
+            standby.attach_standby(h._host, h._audio_port, sock=sock)
+            h._audio_standby = standby
+        except Exception as exc:
+            if sock is not None:
+                sock.close()
+            logger.warning("LAN audio channel unavailable (%s); CAT continues", exc)
 
     async def _close_audio_standby(self) -> None:
-        """Close the LAN audio standby without touching CI-V/control/token.
-
-        Pops the slot first so a concurrent adoption finds nothing, then
-        disconnects — retiring the transport-owned handshake task and
-        releasing the socket. Best-effort like the audio transport close
-        beside it: a failure never skips the CI-V, control or token
-        cleanup that follows. Idempotent; safe when nothing is serving.
-        """
         h = self._host
         standby = getattr(h, "_audio_standby", None)
-        if standby is None:
-            return
-        h._audio_standby = None
-        with _suppress(Exception):
-            await standby.disconnect()
-
-    async def _rotate_audio_standby(self) -> None:
-        """Close the pre-reconnect standby and serve a fresh one (MOR-6892).
-
-        A reconnect re-creates the standby on the session's fixed local
-        audio port so the radio's audio channel stays served even with no
-        audio demand. Callers gate this on unchanged CI-V / owner-stop
-        epochs: when ownership moved on, no audio opens at all.
-        """
-        await self._close_audio_standby()
-        await self._establish_audio_standby()
+        if standby is not None:
+            h._audio_standby = None
+            with _suppress(Exception):
+                await standby.disconnect()
 
     async def _offer_open_command_path(self) -> None:
         """Hand the open CI-V path to managed TX before any read on it.
@@ -771,10 +670,6 @@ class ControlPhaseRuntime:
         """Cleanly disconnect from the radio."""
         h = self._host
         self._renewal_waiter = None
-        # A LAN audio standby (MOR-6892) still handshaking must not outlive
-        # the session; closed before the CONNECTED check so an in-flight
-        # connect's standby is stopped too.
-        await self._close_audio_standby()
         if h._conn_state != RadioConnectionState.CONNECTED:
             return
         h._conn_state = RadioConnectionState.DISCONNECTING
@@ -824,7 +719,7 @@ class ControlPhaseRuntime:
                 h._stop_civ_rx_pump,
             )
         stop_error: BaseException | None = None
-        for stop in stops:
+        for stop in (self._close_audio_standby, *stops):
             try:
                 await stop()
             except BaseException as exc:  # noqa: BLE001 - re-raised below
@@ -937,9 +832,6 @@ class ControlPhaseRuntime:
         self._renewal_waiter = None
         h._civ_resume_seq = None
         h._audio_resume_seq = None
-        # A LAN audio standby (MOR-6892) still handshaking must not outlive
-        # the release or publish to the slots cleared below.
-        await self._close_audio_standby()
         # Best-effort teardown of any data/audio transports first (mirrors
         # disconnect ordering), then the always-sent token-remove.
         self._stop_watchdog()
@@ -972,6 +864,9 @@ class ControlPhaseRuntime:
             with _suppress(Exception):
                 await audio_t.disconnect()
             h._audio_transport = None
+        standby_cancelled = await CivRuntime.defer_pump_cancellation(
+            self._close_audio_standby()
+        )
         civ_t = getattr(h, "_civ_transport", None)
         if civ_t is not None:
             with _suppress(Exception):
@@ -1023,7 +918,7 @@ class ControlPhaseRuntime:
         h._conn_state = RadioConnectionState.DISCONNECTED
         h._civ_stream_ready = False
         h._civ_recovering = False
-        if pump_cancelled:
+        if pump_cancelled or standby_cancelled:
             raise asyncio.CancelledError
 
     def _control_session_kept(self) -> bool:
@@ -1051,6 +946,10 @@ class ControlPhaseRuntime:
             return None
         last = getattr(self._host._ctrl_transport, "last_rx_monotonic", None)
         return last if isinstance(last, float) else None
+
+    def _audio_owner(self) -> tuple[int | None, int | None]:
+        h = self._host
+        return getattr(h, "_civ_epoch", None), getattr(h, "_owner_stop_epoch", None)
 
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using existing control session."""
@@ -1159,27 +1058,14 @@ class ControlPhaseRuntime:
                 )
             if outcome is not AttemptOutcome.CONNECTED:
                 raise ConnectionError("Radio session not ready during recovery")
-            # Epochs for the audio tail below: ``_connect_once`` just
-            # advanced this reconnect's own generation, so capture them
-            # here — a soft_disconnect completing while the tail runs
-            # (readiness wait, initial fetch) must read as moved on.
-            # The fresh standby ``_connect_once`` established needs no
-            # rotation in the tail.
-            reconnect_civ_epoch = h._civ_epoch
-            reconnect_owner_stop_epoch = h._owner_stop_epoch
             # A quiet login may have queued the normal connect tail. Take
             # ownership before yielding so only the recovery tail publishes.
             cancel_connect_tail = getattr(h, "_cancel_connect_tail", None)
             if cancel_connect_tail is not None:
                 cancel_connect_tail()
+            owner = self._audio_owner()
             await self._wait_for_reconnect_ready()
-            await self._after_reconnect_parts(
-                audio_runtime,
-                audio_snapshot,
-                reconnect_civ_epoch=reconnect_civ_epoch,
-                reconnect_owner_stop_epoch=reconnect_owner_stop_epoch,
-                fresh_audio_standby=True,
-            )
+            await self._after_reconnect_parts(audio_runtime, audio_snapshot, owner)
             return
 
         h._conn_state = RadioConnectionState.CONNECTING
@@ -1259,13 +1145,7 @@ class ControlPhaseRuntime:
             civ_rt.advance_generation("soft_reconnect")
         else:
             h._advance_civ_generation("soft_reconnect")
-        # Epochs for the audio tail below: captured right after this
-        # reconnect's own generation advance, so a soft_disconnect that
-        # completes while the tail runs (readiness wait, initial fetch)
-        # reads as moved on and no audio opens over the retained
-        # control session.
-        reconnect_civ_epoch = h._civ_epoch
-        reconnect_owner_stop_epoch = h._owner_stop_epoch
+        owner = self._audio_owner()
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
             await civ_rt.stop_pump()
@@ -1273,6 +1153,9 @@ class ControlPhaseRuntime:
         else:
             await h._stop_civ_rx_pump()
             h._start_civ_rx_pump()
+        if self._audio_owner() != owner:
+            return
+        self._establish_audio_standby()
         h._conn_state = RadioConnectionState.CONNECTED
         setattr(h._civ_transport, "_udp_error_count", 0)
         self._start_token_renewal()
@@ -1293,12 +1176,7 @@ class ControlPhaseRuntime:
             start_identity_read()
         await self._wait_for_reconnect_ready()
         logger.info("Soft reconnect to %s (civ=%d)", h._host, h._civ_port)
-        await self._after_reconnect_parts(
-            audio_runtime,
-            audio_snapshot,
-            reconnect_civ_epoch=reconnect_civ_epoch,
-            reconnect_owner_stop_epoch=reconnect_owner_stop_epoch,
-        )
+        await self._after_reconnect_parts(audio_runtime, audio_snapshot, owner)
 
     async def _wait_for_reconnect_ready(self) -> None:
         """Require real CI-V data before running the recovery tail."""
@@ -1334,25 +1212,12 @@ class ControlPhaseRuntime:
         self,
         audio_runtime: object,
         audio_snapshot: object,
-        *,
-        reconnect_civ_epoch: int | None = None,
-        reconnect_owner_stop_epoch: int | None = None,
-        fresh_audio_standby: bool = False,
+        owner: tuple[int | None, int | None] | None = None,
     ) -> None:
-        """Run fail-soft re-arm, callback and audio after a recovered link.
-
-        The audio tail is gated on the epochs the reconnect's own
-        generation advance left behind: when the caller passes them, a
-        soft_disconnect (or any owner stop / new generation) that
-        completed while the tail ran means this session no longer owns
-        the radio, and no audio rebuild or standby may open over the
-        retained control session. Callers that pass nothing keep the
-        previous behaviour (epochs read after the initial fetch).
-
-        ``fresh_audio_standby`` skips the standby rotation: the recovery
-        path through ``_connect_once`` already established one.
-        """
+        """Run fail-soft re-arm, callback and audio after a recovered link."""
         h = self._host
+        if owner is None:
+            owner = self._audio_owner()
         start_identity_read = getattr(h, "_start_identity_read", None)
         if start_identity_read is not None:
             start_identity_read()
@@ -1409,83 +1274,33 @@ class ControlPhaseRuntime:
                     "soft_reconnect: _on_reconnect callback failed", exc_info=True
                 )
 
-        # Re-arm the audio transport on a fresh FD and restore any live
-        # demand. Each failed attempt logs a WARNING with the cause.
-        # ``AudioRecoveryState.FAILED`` reaches ``on_audio_recovery`` at most
-        # once — only after the retrying ends with the transport still not
-        # rebuilt, only when recovery was owed (the reconnect snapshot
-        # holds audio demand and ``_auto_recover_audio`` is set, the same
-        # gate the hard path and the audio watchdog apply before running
-        # ``recover`` (radio_reconnect)), and only while ownership is
-        # unchanged: the hard path returns silently on an owner stop and
-        # a new CI-V generation runs its own recovery, so this tail
-        # stays silent too. With nothing owed, exactly one best-effort
-        # attempt runs and its failure stays a WARNING. On the
-        # identity-hold path this tail runs in a task ``disconnect()`` cannot
-        # cancel, so unchanged CI-V / owner-stop epochs are the only
-        # ownership guard: they are re-read after every backoff sleep,
-        # immediately before the attempt they authorize, and once more
-        # before the post-success ``recover`` and the FAILED report.
-        # ``_ensure_audio_transport`` captures the same epochs at entry
-        # and re-checks them after acquiring its lock and after
-        # ``connect()``. Bounded/safe:
-        # failures are never raised, so a CI-V soft reconnect still
-        # succeeds even if audio cannot be re-established.
+        # Standby already serves a CAT-only session. Only restoring live
+        # demand may wait for discovery or retry a failed audio handshake.
         ensure_audio = getattr(h, "_ensure_audio_transport", None)
-        if ensure_audio is not None:
-            owed = audio_snapshot is not None and getattr(
-                h, "_auto_recover_audio", False
-            )
-            if reconnect_civ_epoch is None:
-                reconnect_civ_epoch = getattr(h, "_civ_epoch", None)
-            if reconnect_owner_stop_epoch is None:
-                reconnect_owner_stop_epoch = getattr(h, "_owner_stop_epoch", None)
-            civ_epoch = reconnect_civ_epoch
-            owner_stop_epoch = reconnect_owner_stop_epoch
+        if (
+            ensure_audio is not None
+            and audio_snapshot is not None
+            and getattr(h, "_auto_recover_audio", False)
+        ):
 
             def _ownership_moved_on() -> bool:
                 return (
-                    getattr(h, "_civ_epoch", None) != civ_epoch
-                    or getattr(h, "_owner_stop_epoch", None) != owner_stop_epoch
+                    h._conn_state != RadioConnectionState.CONNECTED
+                    or self._audio_owner() != owner
                 )
-
-            if _ownership_moved_on():
-                # A soft_disconnect (or any owner stop / new CI-V
-                # generation) completed while the tail ran: this session
-                # no longer owns the radio, so no audio opens over the
-                # retained control session — neither a standby nor a
-                # rebuild.
-                logger.debug(
-                    "soft_reconnect: ownership moved on during reconnect "
-                    "tail; skipping audio rotation and re-arm"
-                )
-                return
-
-            if not fresh_audio_standby and getattr(h, "_audio_transport", None) is None:
-                # Close the pre-reconnect standby and serve a fresh one on
-                # the session's fixed local audio port, so the reconnected
-                # session keeps the radio's audio channel served even with
-                # no audio demand. The re-arm below adopts it. Skipped
-                # while the adopted transport lives: it already serves the
-                # channel, and a parallel standby would fork the radio's
-                # single audio destination onto itself.
-                await self._rotate_audio_standby()
 
             rearmed = False
             for attempt in range(1, self._SOFT_AUDIO_REBUILD_ATTEMPTS + 1):
                 if attempt > 1:
                     await asyncio.sleep(self._SOFT_AUDIO_REBUILD_BACKOFF_S)
-                    if _ownership_moved_on():
-                        # An owner stop or a new CI-V generation landed
-                        # inside the backoff sleep: this session no longer
-                        # owns the radio, so no further rebuild attempt.
-                        break
+                if _ownership_moved_on():
+                    return
                 try:
                     await ensure_audio()
                     rearmed = True
                     break
                 except Exception as exc:
-                    if not owed or attempt >= self._SOFT_AUDIO_REBUILD_ATTEMPTS:
+                    if attempt >= self._SOFT_AUDIO_REBUILD_ATTEMPTS:
                         logger.warning(
                             "soft_reconnect: audio re-arm failed on attempt %d/%d: %s",
                             attempt,
@@ -1500,11 +1315,11 @@ class ControlPhaseRuntime:
                         self._SOFT_AUDIO_REBUILD_ATTEMPTS,
                         exc,
                     )
-            if not rearmed and owed and not _ownership_moved_on():
+            if not rearmed and not _ownership_moved_on():
                 on_audio_recovery = getattr(h, "_on_audio_recovery", None)
                 if on_audio_recovery is not None:
                     on_audio_recovery(AudioRecoveryState.FAILED)
-            elif rearmed and owed and not _ownership_moved_on():
+            elif rearmed and not _ownership_moved_on():
                 # ``ensure_audio()`` is itself an await, so ownership may
                 # have moved on while the rebuild ran. Re-check before
                 # restoring demand, mirroring the hard path's post-connect

@@ -20,7 +20,7 @@ import pytest
 
 from rigplane.audio import AudioState
 from rigplane.core.exceptions import DiscoveryTimeout
-from rigplane.core.transport import IcomTransport
+from rigplane.core.transport import ConnectionState, IcomTransport
 from rigplane.core import transport as transport_module
 from rigplane.radio import IcomRadio
 from rigplane.testing.timing import await_until
@@ -53,17 +53,12 @@ async def _await_audio_standby(
 ) -> IcomTransport:
     """Wait for the background standby to finish its handshake."""
 
-    def _ready() -> IcomTransport | None:
-        standby = radio._audio_standby  # noqa: SLF001
-        if standby is None or not standby._standby_ready.is_set():  # noqa: SLF001
-            return None
-        return standby
-
-    standby = await await_until(
-        _ready, timeout=timeout, description="audio standby handshake"
-    )
+    standby = radio._audio_standby
     assert standby is not None
-    assert standby._standby_error is None  # noqa: SLF001
+    task = standby._standby_task
+    assert task is not None
+    await await_until(task.done, timeout=timeout, description="audio standby handshake")
+    assert standby.state == ConnectionState.CONNECTED
     return standby
 
 
@@ -253,56 +248,173 @@ async def test_start_tx_adopts_standby_same_socket() -> None:
 
 
 @pytest.mark.timeout(60)
-@pytest.mark.realtime(reason="real UDP simulator and radio handshake")
-async def test_start_rx_adopts_standby_while_handshake_running(
+@pytest.mark.realtime(reason="real UDP simulator and early RX start")
+async def test_first_connected_hook_can_adopt_on_login_and_reconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``start_rx`` during the handshake adopts the standby once it lands."""
-    entered = asyncio.Event()
-    gate = asyncio.Event()
-    original_run_handshake = IcomTransport._run_handshake
-
-    async def _gated_run_handshake(transport: IcomTransport) -> None:
-        # Control and CI-V handshakes have no standby peer and pass
-        # straight through; only the audio standby waits at the gate.
-        if transport._standby_peer is None:  # noqa: SLF001
-            await original_run_handshake(transport)
-            return
-        entered.set()
-        await gate.wait()
-        await original_run_handshake(transport)
-
-    monkeypatch.setattr(IcomTransport, "_run_handshake", _gated_run_handshake)
     sim = MockIcomRadio(enable_audio=True)
     await sim.start()
+    radio = IcomRadio(
+        _HOST,
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+    adopted: list[IcomTransport] = []
+
+    async def start_at_connected() -> None:
+        assert radio.connected
+        standby = radio._audio_standby
+        assert standby is not None and radio._audio_sock_pending is None
+        await radio.start_rx(lambda _packet: None)
+        assert radio._audio_transport is standby
+        adopted.append(standby)
+        await radio.stop_rx()
+
+    monkeypatch.setattr(
+        radio._control_phase, "_offer_open_command_path", start_at_connected
+    )
+    try:
+        with fast_connect():
+            await radio.connect()
+            await radio.soft_disconnect()
+            await radio.soft_reconnect()
+        assert len(adopted) == 2
+        assert adopted[0] is not adopted[1]
+        assert radio._audio_transport is adopted[1]
+        assert radio._audio_standby is None
+    finally:
+        await radio.disconnect()
+        await sim.stop()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP socket handoff to the event loop")
+async def test_soft_disconnect_during_audio_endpoint_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sim = MockIcomRadio(enable_audio=True)
+    await sim.start()
+    loop = asyncio.get_running_loop()
+    create_endpoint = loop.create_datagram_endpoint
+    pending: list[socket.socket] = []
+    gate = asyncio.Event()
+
+    async def register(*args, **kwargs):
+        sock = kwargs.get("sock")
+        if sock is not None and sock.getpeername() == (_HOST, sim.audio_port):
+            pending.append(sock)
+            await gate.wait()
+        return await create_endpoint(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "create_datagram_endpoint", register)
+    connect = asyncio.create_task(_connect(sim))
+    try:
+        await await_until(lambda: pending, description="audio socket handoff")
+        await await_until(connect.done, description="connect independent of audio")
+        radio = connect.result()
+        standby = radio._audio_standby
+        assert standby is not None
+        await radio.soft_disconnect()
+        gate.set()
+        assert radio._audio_standby is radio._audio_transport is None
+        assert standby._standby_task is not None and standby._standby_task.done()
+        assert standby._udp_transport is None
+        assert pending[0].fileno() == -1
+    finally:
+        gate.set()
+        try:
+            radio = await connect
+            await radio.disconnect()
+        finally:
+            await sim.stop()
+
+
+def _hold_audio_discovery(
+    monkeypatch: pytest.MonkeyPatch, sim: MockIcomRadio
+) -> asyncio.Event:
+    gate = asyncio.Event()
+    discover = IcomTransport._discover
+
+    async def gated(transport: IcomTransport) -> None:
+        if transport._udp_peer_addr == (_HOST, sim.audio_port):
+            await gate.wait()
+        await discover(transport)
+
+    monkeypatch.setattr(IcomTransport, "_discover", gated)
+    return gate
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator and radio handshake")
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_start_rx_during_standby_handshake(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    sim = MockIcomRadio(enable_audio=True)
+    await sim.start()
+    gate = _hold_audio_discovery(monkeypatch, sim)
     radio = await _connect(sim)
     try:
-        # The connect returned while the audio handshake is still gated:
-        # serving the channel never delays the session.
-        standby = radio._audio_standby  # noqa: SLF001
+        standby = radio._audio_standby
         assert standby is not None
-        await await_until(
-            lambda: entered.is_set(),
-            timeout=5.0,
-            description="standby handshake reaching the gate",
-        )
-        assert not standby._standby_ready.is_set()  # noqa: SLF001
-
         received: list = []
-        rx_task = asyncio.create_task(radio.start_rx(received.append))
-        assert not rx_task.done()
-        # Nothing is published while the handshake runs.
-        assert radio._audio_transport is None  # noqa: SLF001
-        gate.set()
-        await rx_task
-        # The in-flight standby was adopted: same socket, one transport.
-        assert radio._audio_transport is standby  # noqa: SLF001
+        rx = asyncio.create_task(radio.start_rx(received.append))
+        await await_until(radio._audio_ensure_lock.locked, description="RX adopting")
+        assert radio._audio_transport is None
+        if cancel:
+            rx.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rx
+            assert radio._audio_standby is standby
+            gate.set()
+            assert await _await_audio_standby(radio) is standby
+            await radio.start_rx(received.append)
+        else:
+            gate.set()
+            await rx
+        assert radio._audio_transport is standby
         await await_until(
             lambda: any(packet is not None for packet in received),
             timeout=10.0,
             description="live audio delivered",
         )
         await radio.stop_rx()
+    finally:
+        gate.set()
+        await radio.disconnect()
+        await sim.stop()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator with stalled audio discovery")
+async def test_cat_only_soft_reconnect_returns_during_audio_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sim = MockIcomRadio(enable_audio=True)
+    await sim.start()
+    radio = await _connect(sim)
+    try:
+        first = await _await_audio_standby(radio)
+        await radio.soft_disconnect()
+        gate = _hold_audio_discovery(monkeypatch, sim)
+        with fast_connect():
+            reconnect = asyncio.create_task(radio.soft_reconnect())
+            try:
+                await await_until(reconnect.done, description="CAT recovered")
+                reconnect.result()
+                standby = radio._audio_standby
+                assert standby is not None and standby is not first
+                assert standby._standby_task is not None
+                assert not standby._standby_task.done()
+                assert radio._audio_transport is None
+                assert await radio.get_freq() == 14_074_000
+            finally:
+                gate.set()
+                if not reconnect.done():
+                    await reconnect
+        assert await _await_audio_standby(radio) is standby
     finally:
         await radio.disconnect()
         await sim.stop()
@@ -374,17 +486,11 @@ async def test_reconnect_and_disconnect_close_and_recreate_standby() -> None:
 
         with fast_connect():
             await radio.soft_reconnect()
-        # The reconnect served a fresh standby and the re-arm adopted it
-        # (adoption pops the slot, so the re-armed transport is read from
-        # its own slot): same session numbering continues on the new
-        # socket.
-        second = radio._audio_transport  # noqa: SLF001
-        assert second is not None
+        second = await _await_audio_standby(radio)
         assert second is not first
-        # The adopted transport came through the rotated standby's own
-        # handshake — not a fresh foreground build.
-        assert second._standby_ready.is_set()  # noqa: SLF001
-        assert second._standby_error is None  # noqa: SLF001
+        assert radio._audio_transport is None
+        await radio.start_rx(received.append)
+        assert radio._audio_transport is second
         await await_until(
             lambda: sim._audio_client is not None,  # noqa: SLF001
             timeout=5.0,
@@ -467,16 +573,17 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
             # ...and the handshake is still in flight, not skipped.
             standby = radio._audio_standby  # noqa: SLF001
             assert standby is not None
-            assert not standby._standby_ready.is_set()  # noqa: SLF001
+            assert standby._standby_task is not None
+            assert not standby._standby_task.done()
             assert await radio.get_freq() == 14_074_000
 
             await await_until(
-                lambda: standby._standby_ready.is_set(),  # noqa: SLF001
+                standby._standby_task.done,
                 timeout=30.0,
                 description="standby handshake giving up",
             )
             # One warning, the socket released, nothing published.
-            assert standby._standby_error is not None  # noqa: SLF001
+            assert standby.state == ConnectionState.DISCONNECTED
             assert standby._udp_transport is None  # noqa: SLF001
             assert radio._audio_transport is None  # noqa: SLF001
             assert radio._audio_stream is None  # noqa: SLF001
@@ -504,7 +611,7 @@ async def test_establish_then_close_leaves_no_socket_or_task() -> None:
     sock.bind((_HOST, 0))
     radio._audio_port = 50003  # noqa: SLF001
     radio._audio_sock_pending = sock  # noqa: SLF001
-    await radio._control_phase._establish_audio_standby()  # noqa: SLF001
+    radio._control_phase._establish_audio_standby()
     try:
         established = radio._audio_standby  # noqa: SLF001
         assert established is not None

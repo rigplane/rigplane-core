@@ -564,12 +564,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
-        # Standby LAN audio channel (MOR-6892): a transport attached to
-        # the advertised audio socket at connect, serving the channel
-        # (discovery handshake, pings, discard) until ``start_rx`` /
-        # ``start_tx`` adopts it into ``_audio_transport``. Kept apart
-        # from ``_audio_transport`` / ``_audio_stream`` so no existing
-        # reader of those changes meaning. Every session end closes it.
+        # Session-owned until the first successful RX/TX adoption.
         self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
@@ -1861,10 +1856,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._cancel_identity_read()
         self._cancel_connect_tail()
-        # A LAN audio standby (MOR-6892) must not outlive the soft
-        # teardown, even one that returns early below: its handshake may
-        # still run while the session it serves is gone.
-        await self._control_phase._close_audio_standby()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._connection_identity = None
             self._civ_runtime._notify_change("connection_facts_changed", {})
@@ -1905,6 +1896,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1935,7 +1929,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
