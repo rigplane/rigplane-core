@@ -979,14 +979,19 @@ async def test_older_dual_rx_models_read_main_direct(
                 store.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
                 == _FREQ_SUB
             )
-            # MAIN's mode is changed on the panel (01 says so) and the next
-            # answer for it is lost: the mode read before is not MAIN's now.
-            fake.emit(_literal(f"FEFEE0{addr:02X}01" + "0301" + "FD"))
-            await clock.elapse(0.5)
+            # A mode is written back only as the radio says it now: with the
+            # answer lost, the one read a moment ago is not used.
             fake.lose_next_answer(0x26)
             with pytest.raises(TimeoutError):
                 await _read(clock, radio.set_filter(2, receiver=0))
             assert not any(frame.command == 0x06 for frame in fake.commands)
+            # The mode is changed on the panel (01 says so): with the next
+            # answer lost, the mode read before is not MAIN's any more.
+            fake.emit(_literal(f"FEFEE0{addr:02X}01" + "0301" + "FD"))
+            await clock.elapse(0.5)
+            fake.lose_next_answer(0x26)
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_mode(0))
             # The panel moves behind Core's back: Core still believes MAIN
             # is selected, the bench already listens on SUB.
             fake.select_sub()
@@ -1166,8 +1171,13 @@ async def test_ic9700_old_firmware_first_read_after_connect(
         radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
         try:
             await _connect_serial(clock, radio, "IC-9700")
-            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            # With the usual 2 s answer window the first read still leaves
+            # rigctld's 2 s command most of its time.
+            radio._civ_get_timeout = 2.0
+            started = clock.now()
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            assert clock.now() - started < 1.0
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN

@@ -47,6 +47,7 @@ from rigplane.core.radio_protocol import (
     AudioCapable,
     DspControlCapable,
     LevelsCapable,
+    MainSelectionConfirmCapable,
     ManagedTxApi,
     Radio,
     RepeaterControlCapable,
@@ -1721,9 +1722,8 @@ async def _check_freq_reverse_sync(
 async def _confirm_main(radio: Radio, operation: str) -> None:
     """MAIN is read by its own address where it has one, but written through
     the selected receiver: the check must not move SUB instead."""
-    confirm = getattr(radio, "confirm_main_selected", None)
-    if confirm is not None:
-        await confirm(operation)
+    if isinstance(radio, MainSelectionConfirmCapable):
+        await radio.confirm_main_selected(operation)
 
 
 async def _set_main_freq(radio: Radio, freq_hz: int) -> None:

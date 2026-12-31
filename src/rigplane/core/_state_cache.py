@@ -70,7 +70,6 @@ class StateCache:
     # Mode / filter
     mode: str = "USB"
     filter_width: int | None = None
-    filter_num: int | None = None
     mode_ts: float = 0.0
 
     # VFO
@@ -123,6 +122,9 @@ class StateCache:
 
     # Dual watch (IC-7610 0x07 0xC2)
     dual_watch: bool = False
+
+    # Filter number that came with ``mode``
+    filter_num: int | None = None
 
     # ------------------------------------------------------------------
     # Freshness check

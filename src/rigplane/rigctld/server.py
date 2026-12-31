@@ -47,6 +47,7 @@ from ..core.state_acquisition_policy import RadioAcquisitionProfile
 from ..core.state_store import StateStore
 from ..radio_protocol import (
     CivCommandCapable,
+    MainSelectionConfirmCapable,
     StateModelCapable,
     StateModelService,
     StateStoreCapable,
@@ -1218,6 +1219,10 @@ class RigctldServer:
             return
         try:
             mode_name, _ = await get_mode()
+            # That was MAIN's mode; DATA is read and written on the selected
+            # receiver.
+            if isinstance(self._radio, MainSelectionConfirmCapable):
+                await self._radio.confirm_main_selected("wsjtx_compat")
             data_on = await self._radio.get_data_mode()
             # A plain DATA flag does not tell us whether the rig is in DATA1,
             # DATA2, or DATA3.  When the embedded LAN bridge requests an

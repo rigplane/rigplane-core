@@ -2250,13 +2250,14 @@ async def test_set_filter_reads_mode_then_sets(
         0x26,
         data=bytes([0x00, Mode.USB.value, 0x00, 1]),
     )
-    mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
+    mock_transport.queue_response_on_send(1, _wrap_civ_in_udp(mode_civ))
 
     # The radio says that MAIN is selected: the write below reaches it.
-    mock_transport.queue_response(
+    mock_transport.queue_response_on_send(
+        2,
         _wrap_civ_in_udp(
             build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
-        )
+        ),
     )
 
     with patch.object(radio, "set_mode", new=AsyncMock()) as mock_set:

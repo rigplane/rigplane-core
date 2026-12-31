@@ -116,6 +116,7 @@ __all__ = [
     "SystemControlCapable",
     "RepeaterControlCapable",
     "LevelsCapable",
+    "MainSelectionConfirmCapable",
     "ManagedTxApi",
     "ManagedTxCapable",
     "ManagedTxSupervisor",
@@ -1885,6 +1886,16 @@ class ReceiverBankCapable(Protocol):
 
     async def get_active_receiver(self) -> int:
         """Return the index of the currently active receiver."""
+        ...
+
+
+@runtime_checkable
+class MainSelectionConfirmCapable(Protocol):
+    """MAIN can be read while SUB is selected, but is written as "the
+    selected receiver": a caller that writes back what it read asks first."""
+
+    async def confirm_main_selected(self, operation: str) -> None:
+        """Raise unless the radio says now that MAIN is selected."""
         ...
 
 

@@ -160,10 +160,10 @@ class SelectedReadFallback:
             and primary.command not in self._selected_answered
         )
 
-    def note_direct_timeout(self, primary: AcquisitionQuery) -> None:
-        """A direct read of *primary* went unanswered."""
+    def note_direct_timeouts(self, primary: AcquisitionQuery, count: int) -> None:
+        """*count* direct reads of *primary* went unanswered so far."""
 
-        self._direct_timeouts[primary.command] = self.direct_timeouts(primary) + 1
+        self._direct_timeouts[primary.command] = count
 
     def direct_timeouts(self, primary: AcquisitionQuery) -> int:
         """How many direct reads of *primary* went unanswered so far."""

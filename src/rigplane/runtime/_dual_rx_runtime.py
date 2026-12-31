@@ -72,6 +72,9 @@ from rigplane.runtime.tx_interlock import check_receive_only_frame
 _CMD_VFO = 0x07
 # Bound on the connect-time / on-demand 0x07 0xD2 selection read (MOR-3591).
 _SELECTION_READ_TIMEOUT_S = 1.0
+# How long MAIN's own read is waited for while the firmware may be one that
+# never answers it: the plain read must still fit into rigctld's 2 s command.
+_MAYBE_SILENT_READ_TIMEOUT_S = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -484,28 +487,35 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         lost answer, so the own read is skipped only after two.
         """
 
-        async def send(civ: bytes, key: str) -> CivFrame:
+        async def send(
+            civ: bytes, key: str, *, timeout: float | None = None
+        ) -> CivFrame:
             # One key per command: a 25 00 caller must not join a 03.
-            return await self._send_civ_expect(civ, key=key, dedupe=dedupe, label=key)
+            return await self._send_civ_expect(
+                civ, key=key, dedupe=dedupe, label=key, timeout=timeout
+            )
 
         if not main_has_own_read(self._profile, control_transport_of(self)):
             return await send(plain_civ(), operation), False
         fallback = self._selected_read_fallback
         silent = self._own_read_query(own_command)
+        timeouts = fallback.direct_timeouts(silent) if silent else 0
         if (
             silent is None
-            or fallback.direct_timeouts(silent) < 2
+            or timeouts < 2
             or await self._ask_selected_receiver() != RECEIVER_MAIN
         ):
             try:
-                return await send(own_civ(), own_command), True
+                wait = None if silent is None else _MAYBE_SILENT_READ_TIMEOUT_S
+                return await send(own_civ(), own_command, timeout=wait), True
             except TimeoutError:
                 if self._never_answered_since_connect():
                     raise radio_not_ready(operation, self._profile.model)
                 silent = self._own_read_query(own_command)
                 if silent is None:
                     raise
-                fallback.note_direct_timeout(silent)
+                # Callers that shared one request count it once.
+                fallback.note_direct_timeouts(silent, timeouts + 1)
                 if await self._ask_selected_receiver() != RECEIVER_MAIN:
                     raise
         return await send(plain_civ(), operation), False
