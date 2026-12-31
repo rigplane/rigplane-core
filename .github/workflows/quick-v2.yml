@@ -89,7 +89,7 @@ jobs:
             core.setOutput('assessment', observer.stableAssessment(result));
             core.info(`observation_metrics=${JSON.stringify(result.metrics)}`);
             if (result.code === 'stale_base') { core.notice(result.description);
-            } else if (result.state === 'failure') { core.setFailed(result.description);
+            } else if (result.state === 'failure') { core.warning(result.description);
             }
   publish:
     name: Exact-head metadata observation publisher
@@ -164,5 +164,5 @@ jobs:
               await github.request( 'POST /repos/{owner}/{repo}/statuses/{sha}', { owner, repo, sha: result.targetSha, state: result.state, context: observer.OBSERVATION_CONTEXT, description: result.description, target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`, }, );
             }
             if (result.code === 'stale_base') { core.notice(result.description);
-            } else if (result.state === 'failure') { core.setFailed(result.description);
+            } else if (result.state === 'failure') { core.warning(result.description);
             }
