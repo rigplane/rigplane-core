@@ -1361,6 +1361,19 @@ class RadioProfile:
         """Whether CI-V selector registers have no stable VFO identity on this link."""
         return self.vfo_readback_for_transport(transport) == "unlabeled"
 
+    def vfo_letter_unclaimed(self, transport: RadioTransport) -> bool:
+        """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565).
+
+        True on a relative link (``selected_unselected``) and on an
+        unlabeled one (``unlabeled``: the G7250 over LAN publishes no A/B
+        letter at all). Both ride the same profile readback value, so one
+        predicate covers them; there is no second helper.
+        """
+        return self.vfo_readback_for_transport(transport) in (
+            "selected_unselected",
+            "unlabeled",
+        )
+
     def front_panel_vfo_change_unreported(self, transport: RadioTransport) -> bool:
         """Whether *transport* does not report a VFO change made on the radio.
 

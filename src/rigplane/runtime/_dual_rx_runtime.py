@@ -1433,6 +1433,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def get_vfo_slot(self, receiver: int = 0) -> str | None:
         """Relative readback identifies the selected VFO only by its role."""
         self._check_vfo_slot_receiver(receiver, operation="get_vfo_slot")
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
+            return None
         return self._radio_state.receiver(_receiver_name(receiver)).active_slot
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:
@@ -1491,9 +1493,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await self._send_civ_raw(civ, wait_response=False)
             if civ_epoch != self._civ_epoch:
                 return
-            if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
-                "selected_unselected"
-            ):
+            if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
                 self._clear_relative_vfo_cache()
                 self._civ_runtime._notify_state_store_changed(
                     self._state_store.reset_relative_vfo_retention(

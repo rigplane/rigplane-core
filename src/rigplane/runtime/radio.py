@@ -733,9 +733,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             model=model,
             radio_addr=radio_addr,
         )
-        if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
-            "selected_unselected"
-        ):
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
             self._radio_state.main.active_slot = None
         # Bound once, at construction (MOR-2003 Step 3,
         # docs/plans/2026-08-29-profile-driven-command-bytes.md §3.1/§4). A

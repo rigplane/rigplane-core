@@ -336,10 +336,12 @@ async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
 ) -> None:
     """MOR-4565 fix: the session VFO follows an acknowledged select on LAN.
 
-    The unlabeled link upgrades ``set_vfo_slot`` to the confirmed path, so
-    after the ACK ``get_vfo_slot()`` answers ``"B"`` (the regression left
-    it at ``"A"``). The store still carries no slot letter and no A/B
-    frequency: nothing on this link builds those from the legacy field.
+    The unlabeled link upgrades ``set_vfo_slot`` to the confirmed path,
+    and takes the selected/unselected design for the letter (core#5577):
+    ``active_slot`` stays ``None``, so ``get_vfo_slot()`` answers
+    ``None`` before and after the ACK. The store still carries no slot
+    letter and no A/B frequency: nothing on this link builds those from
+    the legacy field.
     """
     async with _station(monkeypatch, lan=True) as (
         web,
@@ -351,10 +353,10 @@ async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
     ):
         host, port = _addr(web)
         assert control_transport_of(radio) is RadioTransport.LAN
-        assert await radio.get_vfo_slot() == "A"
+        assert await radio.get_vfo_slot() is None
         await radio.set_vfo_slot("B")
         assert (None, b"\x01") in _frames(fake, 0x07)
-        assert await radio.get_vfo_slot() == "B"
+        assert await radio.get_vfo_slot() is None
         _assert_no_vfo_identity(await _http_state(host, port))
         snapshot = poller._state_store.snapshot()  # noqa: SLF001
         for path in (
@@ -364,6 +366,42 @@ async def test_lan_acknowledged_select_is_answered_but_publishes_no_slot_letter(
         ):
             with pytest.raises(KeyError):
                 snapshot.field(path)
+
+
+@pytest.mark.asyncio
+async def test_lan_select_vfo_event_names_no_letter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4565 fix: the web select on LAN names no VFO letter.
+
+    The unlabeled link takes the selected/unselected design for the
+    letter (core#5577): the ``vfo_changed`` event carries the receiver
+    only, and the served state keeps no ``activeSlot``. On the present
+    code the event names ``"B"`` and the state serves it.
+    """
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        radio,
+        fake,
+        entries,
+        executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        assert control_transport_of(radio) is RadioTransport.LAN
+        seen: list[tuple[str, dict]] = []
+
+        def _collect(name: str, data: dict) -> None:
+            seen.append((name, data))
+
+        poller._on_state_event = _collect  # noqa: SLF001
+        await _run(web, entries, executed, "set_vfo", {"vfo": "B"})
+        assert (None, b"\x01") in _frames(fake, 0x07)
+        assert await radio.get_vfo_slot() is None
+        _assert_no_vfo_identity(await _http_state(host, port))
+        vfo_events = [data for name, data in seen if name == "vfo_changed"]
+        assert vfo_events, "expected a vfo_changed event"
+        assert all("vfo" not in data for data in vfo_events)
 
 
 # ── The G7250 over USB serial: unchanged ──────────────────────────────

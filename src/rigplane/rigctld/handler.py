@@ -3088,10 +3088,8 @@ class RigctldHandler:
         predicate covers them; there is no second helper.
         """
         profile = getattr(self._radio, "profile", None)
-        return (
-            isinstance(profile, RadioProfile)
-            and profile.vfo_readback_for_transport(control_transport_of(self._radio))
-            in ("selected_unselected", "unlabeled")
+        return isinstance(profile, RadioProfile) and profile.vfo_letter_unclaimed(
+            control_transport_of(self._radio)
         )
 
     async def _cmd_get_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
