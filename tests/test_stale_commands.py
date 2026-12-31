@@ -13,6 +13,7 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from test_controller_sessions import open_session
@@ -29,7 +30,7 @@ from test_webrtc_attach_path import (
 )
 from test_webrtc_datachannel_connection import _negotiate
 
-from rigplane.capabilities import CAP_CW, CAP_TUNER
+from rigplane.capabilities import CAP_CW
 from rigplane.rigctld.contract import RigctldCommand
 from rigplane.rigctld.handler import runs_late
 from rigplane.runtime.managed_tx_state import ActuationOperation
@@ -253,8 +254,14 @@ async def test_cat_refuses_stale_writes_and_still_releases(
         (RigctldCommand("U", "set_func", ("TUNER", "0"), is_set=True), True),
         (RigctldCommand("U", "set_func", ("NB", "0"), is_set=True), False),
         # ``w`` is not marked as a write, yet it can key the radio.
-        (RigctldCommand("w", "send_raw", ("FEFE94E01C0001FD",)), False),
-        (RigctldCommand("w", "send_raw", ("FEFE94E01C0000FD",)), True),
+        (
+            RigctldCommand("w", "send_raw", tuple("FE FE 94 E0 1C 00 01 FD".split())),
+            False,
+        ),
+        (
+            RigctldCommand("w", "send_raw", tuple("FE FE 94 E0 1C 00 00 FD".split())),
+            True,
+        ),
         (RigctldCommand("w", "send_raw", ("junk",)), False),
     ],
     ids=lambda value: (
@@ -328,7 +335,8 @@ async def test_an_api_command_is_judged_by_its_stamp(
     monkeypatch.setattr(controller, "_clock", lambda: now[0])
     radio = make_mock_radio()
     radio._controller_authority = controller
-    radio.capabilities = {CAP_CW, CAP_TUNER}
+    radio.capabilities = {CAP_CW}
+    radio.send_cw_text = AsyncMock()
     monkeypatch.setattr(server, "_radio", radio)
     server.command_queue.bind_connection_generation(lambda: 1)
     key, ticket = open_session(controller, "a")
@@ -349,15 +357,14 @@ async def test_an_api_command_is_judged_by_its_stamp(
     )
     head = ApiRequestHead(
         "POST",
-        "/api/v1/commands",
+        "/api/v1/radio/cw/send",
         {},
         {"x-rigplane-controller": key},
         sent_ms=None if arrival is None else 7,
     )
-    body = {"name": "set_tuner_status", "params": {"value": 2}}
     for kind, data in (
         (ApiMessageType.REQ_HEAD, head.encode()),
-        (ApiMessageType.REQ_BODY, json.dumps(body).encode()),
+        (ApiMessageType.REQ_BODY, b'{"text":"CQ"}'),
         (ApiMessageType.END, b""),
     ):
         await handler._handle_message(WS_OP_BINARY, ApiFrame(kind, 1, data).encode())
@@ -368,7 +375,7 @@ async def test_an_api_command_is_judged_by_its_stamp(
     if not admitted:
         assert status == 503
         assert json.loads(frames[1].payload)["error"] == "controller_not_ready"
-    assert bool(server.command_queue.drain()) is admitted
+    assert radio.send_cw_text.await_count == int(admitted)
 
 
 # ── the whole station ────────────────────────────────────────────────────
