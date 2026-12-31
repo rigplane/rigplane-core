@@ -1102,6 +1102,7 @@
     const sessionEpoch = runtime.controlSession.epoch;
     const fixed = isRadioOwnedWindow;
     const producerView = useProducerView;
+    const changingMode = authority !== null && hasPendingScopeModeChange(authority.providerGeneration, sessionEpoch);
     const manual = panAnchorHz !== null;
     const follow = followSpanHz;
     const settled = followSettled;
@@ -1861,11 +1862,9 @@
   }
 
   let wheelContext = $derived(wheelKey(spectrumAuthority));
-  let changingMode = $derived(spectrumAuthority !== null
-    && hasPendingScopeModeChange(spectrumAuthority.providerGeneration, runtime.controlSession.epoch));
   $effect.pre(() => {
     const key = wheelContext;
-    if ((changingMode && wheel.phase === 'x') || (wheelOrigin && key !== wheelIdentity)) dropWheel();
+    if (wheelOrigin && key !== wheelIdentity) dropWheel();
     untrack(releasePan);
   });
 
@@ -1876,7 +1875,7 @@
     const span = viewSpanHz(view);
     if (span <= 0 || span >= viewSpanHz(bounds)
       || view.startHz < bounds.startHz || view.endHz > bounds.endHz) return;
-    if (changingMode || (followRequestTracked && !followSettled)
+    if ((followRequestTracked && !followSettled)
       || getPendingFrequencyHz(receiver) !== null || getTuningBurstFrequencyHz(receiver) !== null
       || (panoramaActive && panoramaCenter.settling(performance.now()))) return;
     const next = panView(view, dx * span / width, bounds);
