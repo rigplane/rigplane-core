@@ -179,7 +179,8 @@ def test_all_profile_probe_census_returns_exact_viable_names() -> None:
 def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
     """Every strict-prefix pair must keep the shorter candidate viable.
 
-    The total is 27 since the G7250 profile landed (MOR-4352): it adds the
+    The total is 28 since the IC-7110 profile landed (MOR-7003): one more
+    than the 27 the G7250 profile landed with (MOR-4352), which adds the
     same two ``get_transceiver_status`` ``1C 00`` under ``ptt_on``/
     ``ptt_off`` overlaps the IC-7300MK2 carries. The total was 25 since
     the IC-905 profile landed: it adds the same three
@@ -194,7 +195,9 @@ def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
     six-CI-V-profile total of 20. Every other MK2 (command, sub) group
     declares equal-length prefixes only (the 0x1A 05 menu rows are all
     two-byte, and no other MK2 tuple carries data), so the 0x1C 0x00 shape
-    is the only MK2 contribution.
+    is the only MK2 contribution. The IC-7110 adds one more: its
+    ``get_transceiver_status`` ``1C 00`` is a strict prefix of its own
+    ``ptt_off`` ``1C 00 00``.
     """
     overlaps = 0
     for model, profile in _civ_profiles().items():
@@ -216,7 +219,7 @@ def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
                         f"shorter={shorter!r} longer={longer!r}"
                     )
                     assert frozenset(prefix_groups[shorter]) <= expected
-    assert overlaps == 27
+    assert overlaps == 28
 
 
 class TestKnownCollisionShapes:

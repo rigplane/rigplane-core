@@ -4,7 +4,7 @@ description: Record how your radio answers into one file you can send for suppor
 
 # Radio Probe
 
-**IC-7110 owners:** the [development-only USB check](#ic-7110) uses a separate profile. Skip the normal Pro and automatic scan instructions below.
+**IC-7110 owners:** the [development-only USB check](#ic-7110) uses the shipped experimental IC-7110 profile. Skip the normal Pro and automatic scan instructions below.
 
 ## Send us what your radio answers
 

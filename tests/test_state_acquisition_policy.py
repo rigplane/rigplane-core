@@ -906,6 +906,7 @@ def test_all_profiles_decay_ceiling_never_exceeds_freshness_limit() -> None:
     assert checked == {
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -955,6 +956,7 @@ def test_every_capability_path_of_every_profile_has_a_registry_class() -> None:
         "FTX-1",
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -1334,6 +1336,7 @@ def test_civ_observation_stamp_is_the_policy_ttl_on_every_pollable_path() -> Non
     assert checked == {
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
