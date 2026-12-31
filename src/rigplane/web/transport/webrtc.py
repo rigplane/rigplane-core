@@ -335,16 +335,23 @@ class WebRtcDataChannelConnection(CloseNotifier):
         ``media_channels`` (the station's session manager does); any other
         connection answers for its own channel.
 
-        With ``after_audio`` the frame also has to leave the audio channel at
-        most one PCM16 frame of backlog: on a link too narrow for both,
-        spectrum would take the room the audio needs (MOR-6805).
+        With ``after_audio`` the frame also needs an audio channel with at
+        most one PCM16 frame of backlog, and leaves room for the next one: on
+        a link too narrow for both, spectrum would take the room the audio
+        needs (MOR-6805).
         """
-        if after_audio and any(
-            _buffered_amount(source) > MEDIA_BACKLOG_BYTES // MEDIA_BACKLOG_FRAMES
-            for source in self._media_channels
-            if source.label == "audio"
-        ):
-            return False
+        room = MEDIA_BACKLOG_BYTES
+        if after_audio:
+            audio = [
+                _buffered_amount(source)
+                for source in self._media_channels
+                if source.label == "audio"
+            ]
+            audio_frame = MEDIA_BACKLOG_BYTES // MEDIA_BACKLOG_FRAMES
+            if any(amount > audio_frame for amount in audio):
+                return False
+            if audio:
+                room -= audio_frame
         own = self.buffered_bytes()
         if own + size > MEDIA_BACKLOG_FRAMES * size:
             return False
@@ -352,7 +359,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             _buffered_amount(source)
             for source in self._media_channels or (self._channel,)
         )
-        return waiting == 0 or waiting + size <= MEDIA_BACKLOG_BYTES
+        return waiting == 0 or waiting + size <= room
 
     def set_buffer_low_watermark(self, value: int) -> None:
         """Request the drain-resume mark (best effort, aiortc may ignore it)."""

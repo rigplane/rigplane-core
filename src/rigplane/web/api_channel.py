@@ -107,6 +107,7 @@ from ..ws import WS_OP_BINARY  # noqa: TID251
 from .transport import BackpressureSource  # noqa: TID251
 
 if TYPE_CHECKING:
+    from ..runtime.local_tx_work import ReceivedWork  # noqa: TID251
     from .channel_attach import DataChannelSpec  # noqa: TID251
     from .server import WebServer  # noqa: TID251
     from .transport.connection import Connection  # noqa: TID251
@@ -787,6 +788,7 @@ async def _serve_one_http(
     headers: dict[str, str],
     body: bytes,
     peer: tuple[str, int],
+    received: ReceivedWork | None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Run one request through the shared HTTP dispatch, in-process.
 
@@ -818,6 +820,7 @@ async def _serve_one_http(
             lowered,
             reader,
             query,
+            received,
         )
     except asyncio.CancelledError:
         raise
@@ -871,6 +874,7 @@ class _RequestState:
         "dispatched",
         "end_event",
         "head",
+        "received",
         "task",
     )
 
@@ -879,6 +883,7 @@ class _RequestState:
     end_event: asyncio.Event
     cancelled: bool
     dispatched: bool
+    received: ReceivedWork | None
     task: asyncio.Task[None] | None
 
     def __init__(self, head: ApiRequestHead) -> None:
@@ -887,6 +892,7 @@ class _RequestState:
         self.end_event = asyncio.Event()
         self.cancelled = False
         self.dispatched = False
+        self.received = None
         self.task: asyncio.Task[None] | None = None
 
 
@@ -1052,6 +1058,13 @@ class ApiChannelHandler:
         if state is None or state.dispatched:
             return
         state.dispatched = True
+        # Now, not in the request's own task: a heartbeat or a forced release
+        # on another channel may be handled before that task runs.
+        state.received = self._server.note_received_work(
+            {name.lower(): value for name, value in state.head.headers.items()}.get(
+                "x-rigplane-controller"
+            )
+        )
         state.end_event.set()
 
     def _on_cancel(self, request_id: int) -> None:
@@ -1092,7 +1105,9 @@ class ApiChannelHandler:
                 if state.cancelled:
                     return
                 body = bytes(state.buf)
-                status, headers, resp_body = await self._dispatch(state.head, body)
+                status, headers, resp_body = await self._dispatch(
+                    state.head, body, state.received
+                )
                 if state.cancelled:
                     return
                 await self._send_response(request_id, status, headers, resp_body)
@@ -1112,7 +1127,7 @@ class ApiChannelHandler:
             self._in_flight -= 1
 
     async def _dispatch(
-        self, head: ApiRequestHead, body: bytes
+        self, head: ApiRequestHead, body: bytes, received: ReceivedWork | None
     ) -> tuple[int, dict[str, str], bytes]:
         """Answer one assembled request: 404 off-list, else shared HTTP.
 
@@ -1143,6 +1158,7 @@ class ApiChannelHandler:
             head.headers,
             body,
             self._peer,
+            received,
         )
 
     async def _send_response(

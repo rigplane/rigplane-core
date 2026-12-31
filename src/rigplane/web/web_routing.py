@@ -22,7 +22,12 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
-from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.controller_authority import (
+    ControllerAuthority,
+    ControllerError,
+    received_in_doubt,
+)
+from rigplane.runtime.local_tx_work import ReceivedWork, received_work_is_current
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.tx_interlock import (
     is_exact_raw_transmission_end_frame,
@@ -526,11 +531,10 @@ async def _handle_route_radio_post(
     if path == "/api/v1/civ/transaction":
         await server._handle_http_civ_transaction(writer, headers, reader)
         return
-    with server.received_http_work():
-        if path.startswith("/api/v1/commands"):
-            await server._handle_http_commands(path, writer, headers, reader)
-        else:
-            await server._handle_radio_control(path, writer, headers, reader)
+    if path.startswith("/api/v1/commands"):
+        await server._handle_http_commands(path, writer, headers, reader)
+    else:
+        await server._handle_radio_control(path, writer, headers, reader)
 
 
 async def _handle_route_band_plan_config(
@@ -1012,6 +1016,7 @@ async def dispatch_http_with_controller_gate(
     headers: dict[str, str] | None = None,
     reader: asyncio.StreamReader | None = None,
     query: dict[str, list[str]] | None = None,
+    received: ReceivedWork | None = None,
 ) -> None:
     """Controller currency gate + route table, shared by HTTP and the api channel.
 
@@ -1024,6 +1029,33 @@ async def dispatch_http_with_controller_gate(
     controller rules per request; the Host/Origin gates stay HTTP-only
     (a data channel has neither header).
     """
+    if method != "POST":
+        await _dispatch_gated(server, writer, method, path, headers, reader, query)
+        return
+    if received is None:
+        # Before the body is read: a heartbeat handled meanwhile would make a
+        # request received in a cut look fresh (MOR-6805).
+        received = server.note_received_work(
+            (headers or {}).get("x-rigplane-controller")
+        )
+    current = received_work_is_current.set(received.is_current)
+    doubt = received_in_doubt.set(received.in_doubt)
+    try:
+        await _dispatch_gated(server, writer, method, path, headers, reader, query)
+    finally:
+        received_in_doubt.reset(doubt)
+        received_work_is_current.reset(current)
+
+
+async def _dispatch_gated(
+    server: WebServer,
+    writer: asyncio.StreamWriter,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None,
+    reader: asyncio.StreamReader | None,
+    query: dict[str, list[str]] | None,
+) -> None:
     route = api_route_for_path(path)
     if route is not None and route.handler is _handle_route_controller:
         await route.handler(server, writer, method, path, headers, reader, query)

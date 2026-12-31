@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from .managed_tx_fence import TxAbortFence
 
-__all__ = ["LocalTxWorkRunner", "received_work_is_current"]
+__all__ = ["LocalTxWorkRunner", "ReceivedWork", "received_work_is_current"]
 
 
 _T = TypeVar("_T")
@@ -22,6 +22,15 @@ LocalTxWork = Callable[[CurrencyCheck], Awaitable[_T]]
 received_work_is_current: ContextVar[CurrencyCheck | None] = ContextVar(
     "received_work_is_current", default=None
 )
+
+
+class ReceivedWork(NamedTuple):
+    """What is judged when a request arrives, not when it runs."""
+
+    #: For CW text and a tune: whether no forced release came since.
+    is_current: CurrencyCheck | None
+    #: Whether the link of the controller session that sent it was in doubt.
+    in_doubt: bool
 
 
 async def _drain(task: asyncio.Task[object]) -> None:

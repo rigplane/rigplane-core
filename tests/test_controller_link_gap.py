@@ -10,6 +10,7 @@ A held PTT, its release and every CAT line stay as they were.
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -19,13 +20,20 @@ from test_controller_sessions import ACCEPTED, close, open_session, stack
 from test_rigctl_ws_channel import managed_ingress  # noqa: F401
 from test_rigctld_handler import make_mock_radio
 from test_tx_release_order import desk  # noqa: F401
-from test_web_controller import request, station  # noqa: F401
+from test_web_controller import Writer, request, station  # noqa: F401
 from test_web_managed_tx_ingress import heartbeat_channel  # noqa: F401
 
 from rigplane.capabilities import CAP_CW, CAP_TUNER
 from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
+from rigplane.web.api_channel import (
+    ApiChannelHandler,
+    ApiFrame,
+    ApiMessageType,
+    ApiRequestHead,
+)
+from rigplane.ws import WS_OP_BINARY
 
 _TRANSMIT = "/api/v1/managed-transmit/command"
 _STARTS = [("send_cw_text", {"text": "CQ"}), ("set_tuner_status", {"value": 2})]
@@ -176,6 +184,75 @@ async def test_an_http_start_received_in_doubt_is_refused(
         assert response.payload["error"] == "controller_not_ready", moment
     radio.send_cw_text.assert_not_awaited()
     assert server.command_queue.drain() == []
+    assert managed.tx_holder_nowait() is None
+
+
+@pytest.mark.parametrize("route", ["transmit_on", "cw-over-api-channel"])
+async def test_a_heartbeat_handled_before_the_request_runs_does_not_admit_it(
+    station: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    server, managed = station
+    controller = server._controller
+    now = [100.0]
+    monkeypatch.setattr(controller, "_clock", lambda: now[0])
+    radio = make_mock_radio()
+    radio._controller_authority = controller
+    radio.capabilities = {CAP_CW}
+    monkeypatch.setattr(server, "_radio", radio)
+    server.command_queue.bind_connection_generation(lambda: 1)
+    key, ticket = open_session(controller, "a")
+    controller.heartbeat(ticket)
+    now[0] += 5
+    controller.heartbeat(ticket)
+    headers = {"x-rigplane-controller": key}
+    sent: list[bytes] = []
+
+    def prove_the_link() -> None:
+        now[0] += 2
+        controller.heartbeat(ticket)
+        assert not controller.link_in_doubt(ticket)
+
+    if route == "transmit_on":
+        body = b'{"operation":"transmit_on"}'
+        headers["content-length"] = str(len(body))
+        reader, writer = asyncio.StreamReader(), Writer()
+        running = asyncio.create_task(
+            server._handle_http(writer, "POST", _TRANSMIT, headers, reader)
+        )
+        await asyncio.sleep(0)
+        prove_the_link()
+        reader.feed_data(body)
+        reader.feed_eof()
+        await running
+        status, payload = writer.status, writer.payload
+    else:
+
+        async def send_binary(data: bytes) -> None:
+            sent.append(data)
+
+        handler = ApiChannelHandler(
+            SimpleNamespace(send_binary=send_binary), server, ("stub", 0)
+        )
+        head = ApiRequestHead("POST", "/api/v1/radio/cw/send", {}, headers).encode()
+        for kind, data in (
+            (ApiMessageType.REQ_HEAD, head),
+            (ApiMessageType.REQ_BODY, b'{"text":"CQ"}'),
+            (ApiMessageType.END, b""),
+        ):
+            await handler._handle_message(
+                WS_OP_BINARY, ApiFrame(kind, 1, data).encode()
+            )
+        running = handler._requests[1].task
+        prove_the_link()
+        await running
+        frames = [ApiFrame.parse(data) for data in sent]
+        status = json.loads(frames[0].payload)["status"]
+        payload = json.loads(frames[1].payload)
+    assert status == 503
+    assert payload["error"] == "controller_not_ready"
+    radio.send_cw_text.assert_not_awaited()
     assert managed.tx_holder_nowait() is None
 
 

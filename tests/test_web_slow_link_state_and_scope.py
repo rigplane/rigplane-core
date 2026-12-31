@@ -277,6 +277,31 @@ async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
         await sender
 
 
+async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queue() -> (
+    None
+):
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    handler = _control(server, _connection(_Channel()))
+    queue = handler._event_queue
+    server.register_control_event_queue(queue, leaf_deltas=True)
+    hz = 14_070_000
+    while not queue.full():
+        hz += 1
+        _observe(server, hz)
+
+    server._managed_tx_document_seq += 1
+    await server._publish_managed_tx_document(server._managed_tx_document_seq)
+
+    events = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert events[0]["name"] == "managed_transmit_changed"
+    first = events[1]["data"]
+    assert first["type"] == "full"
+    state = first["data"]
+    for event in events[2:]:
+        state = apply_delta(state, event["data"])
+    assert state["main"]["freqHz"] == hz
+
+
 @virtual_clock
 async def test_a_transmit_notice_goes_out_at_once_while_state_is_held_back(
     clock: VirtualClock,

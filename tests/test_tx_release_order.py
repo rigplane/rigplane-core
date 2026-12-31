@@ -48,7 +48,7 @@ from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport import Connection
-from rigplane.web.web_routing import _handle_route_radio_post
+from rigplane.web.web_routing import dispatch_http_with_controller_gate
 from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_authority import FakeConfigStore
 from test_managed_tx_http_route import _reader, _Writer
@@ -318,12 +318,16 @@ async def test_forced_release_revokes_transmit_work_received_over_http(
         _managed_tx_authority=lambda: desk.authority,
         _handle_http_commands=run,
         _handle_radio_control=run,
+        _controller=None,
     )
-    server.received_http_work = partial(
-        WebServer.received_http_work, cast(WebServer, server)
+    server.note_received_work = partial(
+        WebServer.note_received_work, cast(WebServer, server)
     )
-    await _handle_route_radio_post(
-        cast(WebServer, server), cast(Any, None), "POST", path, None, None, None
+    await dispatch_http_with_controller_gate(
+        cast(WebServer, server),
+        cast(Any, SimpleNamespace(get_extra_info=lambda _: None)),
+        "POST",
+        path,
     )
     (is_current,) = received
     assert is_current()
