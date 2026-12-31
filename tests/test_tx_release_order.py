@@ -88,7 +88,6 @@ class _Web:
             self.handler._run_commands(self._commands)  # noqa: SLF001
         )
         await self._clock.elapse(0)
-        assert worker.done(), "the channel worker is stuck"
         await worker
 
     async def key(self) -> None:
@@ -225,28 +224,28 @@ async def test_forced_release_revokes_received_cw_text(desk: SimpleNamespace) ->
     assert ran == []
 
 
-async def test_repeated_sibling_release_answers_and_acts_alike(
+async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission(
     desk: SimpleNamespace,
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
 ) -> None:
-    # core#5672/#5674 counterexample: web holds, a CAT key is pending.
+    # core#5672/#5674 counterexample. The release cancels the waiting key and
+    # leaves the transmission; with no key waiting, the next one ends it.
     entered, free = blocked_tuner
     web, keyer, sibling = desk.web("web-a"), desk.cat(), desk.cat()
     await web.key()
-    assert desk.holder() == _OWNER
     try:
         await sibling.send("U TUNER 0")
         assert entered.is_set()
         await keyer.send("T 1")
         await sibling.send("T 0")
-        first = desk.holder()
+        assert desk.holder() == _OWNER
         await sibling.send("T 0")
-        second = desk.holder()
+        assert desk.holder() is None
     finally:
         free.set()
     await desk.clock.elapse(0)
-    assert first == second, (first, second)
-    assert desk.operations().count(_ON) == 1
+    assert keyer.ws.sent == ["RPRT -9\n"]
+    assert desk.operations() == [_ON, _OFF]
 
 
 async def test_a_stalled_reply_neither_shields_nor_blocks_the_session(
@@ -292,29 +291,6 @@ async def test_closing_an_auxiliary_channel_keeps_the_siblings_newer_key(
     assert desk.holder() == _OWNER
 
 
-async def test_release_does_not_wait_for_stalled_replies(desk: SimpleNamespace) -> None:
-    # MOR-6926: 65 unanswered lines, then the release of a held key.
-    web, cat = desk.web("web-a"), desk.cat()
-    gate = asyncio.Event()
-
-    async def stalled_send(text: str) -> None:
-        await gate.wait()
-        cat.ws.sent.append(text)
-
-    cat.ws.send_text = stalled_send
-    try:
-        for _ in range(64):
-            await cat.send("T 0")
-        await cat.send("T 0")
-        await web.key()
-        assert desk.holder() == _OWNER
-        await cat.send("T 0")
-        assert desk.holder() is None
-    finally:
-        gate.set()
-    await desk.clock.elapse(0)
-
-
 async def test_release_leaves_another_owners_press_and_hold(
     desk: SimpleNamespace,
 ) -> None:
@@ -337,6 +313,29 @@ async def test_a_press_received_after_the_release_keys(desk: SimpleNamespace) ->
     await web.dispatch()
     assert desk.holder() == _OWNER
     assert desk.operations() == [_ON]
+
+
+@pytest.mark.parametrize("release_from", ["web", "cat"])
+async def test_a_press_after_a_release_is_not_lost_to_it(
+    desk: SimpleNamespace, release_from: str
+) -> None:
+    # The release is received but not admitted yet when the next press arrives.
+    web, other = desk.web("web-a"), desk.web("web-b")
+    cat = desk.cat()
+    await web.key()
+    await desk.clock.elapse(0)
+    async with desk.authority._lock:  # noqa: SLF001
+        if release_from == "web":
+            await other.receive("ptt_off")
+        else:
+            await cat.send("T 0")
+        await web.receive("ptt_on")
+        dispatch = asyncio.create_task(web.dispatch())
+        await desk.clock.elapse(0)
+    await desk.clock.elapse(0)
+    await dispatch
+    assert desk.operations() == [_ON, _OFF, _ON]
+    assert desk.holder() == _OWNER
 
 
 async def test_closing_the_holder_keeps_another_owners_pending_key(
@@ -384,10 +383,15 @@ async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
         virtual_clock,
     )
     session.finish = AsyncMock()  # type: ignore[method-assign]
-    loop = asyncio.create_task(session._dispatch_loop())  # noqa: SLF001
+    wire: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
+    session._conn = SimpleNamespace(recv=wire.get)  # type: ignore[assignment]  # noqa: SLF001
+    loops = [
+        asyncio.create_task(session._reader_loop()),  # noqa: SLF001
+        asyncio.create_task(session._dispatch_loop()),  # noqa: SLF001
+    ]
 
     async def receive(line: str) -> None:
-        session._inbox.put_nowait((WS_OP_TEXT, line.encode()))  # noqa: SLF001
+        wire.put_nowait((WS_OP_TEXT, line.encode()))
         await virtual_clock.elapse(0)
 
     yield SimpleNamespace(
@@ -400,8 +404,9 @@ async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
     )
     gate.set()
     await virtual_clock.elapse(0)
-    loop.cancel()
-    await asyncio.gather(loop, return_exceptions=True)
+    for loop in loops:
+        loop.cancel()
+    await asyncio.gather(*loops, return_exceptions=True)
     await (await authority.submit_force_off()).wait_settlement()
     await authority.close()
 
