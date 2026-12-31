@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from rigplane.backends.hamlib_models import resolve_hamlib_tool
+from rigplane.commands._frame import build_civ_frame
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,8 @@ DEFAULT_RIGCTLD_CONF = (
 
 _CIV_PREAMBLE = b"\xfe\xfe"
 _CIV_TERMINATOR = 0xFD
+#: CI-V NAK command byte: the refusal a radio answers a rejected frame with.
+_CIV_NAK = 0xFA
 
 
 @dataclass(slots=True)
@@ -310,8 +313,35 @@ class HamlibBridge:
                     self._record("tx", frame)
                     try:
                         await self._radio.send_civ_raw_fire_and_forget(frame)
-                    except Exception:  # noqa: BLE001
-                        logger.exception("hamlib-bridge: radio TX failed")
+                    except Exception as exc:  # noqa: BLE001
+                        # A receive-only profile refuses TX before the wire:
+                        # answer a CI-V NAK to the sender so Hamlib gets an
+                        # error, not a timeout. The reason is read off the
+                        # exception (this tier does not take the refusal
+                        # type). Anything else keeps today's log line only.
+                        if getattr(exc, "reason_code", None) != "receive_only":
+                            logger.exception("hamlib-bridge: radio TX failed")
+                            continue
+                        nak: bytes | None = None
+                        if len(frame) >= 5:
+                            nak = build_civ_frame(frame[3], frame[2], _CIV_NAK)
+                        if nak is None:
+                            logger.warning(
+                                "hamlib-bridge: receive-only refusal with no "
+                                "sender to NAK"
+                            )
+                            continue
+                        logger.warning(
+                            "hamlib-bridge: receive-only frame refused; "
+                            "answering NAK"
+                        )
+                        self._record("rx", nak)
+                        try:
+                            writer.write(nak)
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "hamlib-bridge: NAK write failed", exc_info=True
+                            )
         except (ConnectionError, OSError):
             pass
         finally:

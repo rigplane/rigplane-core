@@ -36,9 +36,6 @@ from test_receive_only_profile import (
     _declared_read_bodies,
     _load_receive_only_profile,
 )
-from test_receive_only_profile import (  # noqa: E402  (fixture module import)
-    _connected_radio as _unused_reexport_check,
-)
 from test_radio import MockTransport
 
 from rigplane.audio.bridge import AudioBridge
@@ -47,6 +44,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from rigplane.hamlib_bridge import HamlibBridge
 from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
@@ -65,8 +63,6 @@ from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
-
-assert _unused_reexport_check is _connected_radio
 
 _MODEL = "IC-7300"
 
@@ -668,3 +664,30 @@ async def test_audio_bridge_normal_rig_still_arms_tx(tmp_path: Path) -> None:
     assert bridge.tx_refused is False
     assert bridge.direction == "RX+TX"
     await bridge.stop()
+
+
+# ---------------------------------------------------------------------------
+# Hamlib bridge
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="Uses the bridge's own loopback socket")
+async def test_hamlib_bridge_answers_nak_for_receive_only_frame(
+    tmp_path: Path,
+) -> None:
+    """Hamlib gets the radio's refusal at once, not silence until its timeout."""
+    radio, transport = _connected_radio(_receive_only_profile(tmp_path))
+    sent_before = list(transport.sent_packets)
+    bridge = HamlibBridge(radio, model="3078")
+    await bridge.open_transport()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", bridge.back_port)
+        frame = FRAMES[_MODEL]["ptt_on"]
+        writer.write(frame)
+        await writer.drain()
+        nak = await asyncio.wait_for(reader.readexactly(6), timeout=5.0)
+        assert nak == bytes((0xFE, 0xFE, frame[3], frame[2], 0xFA, 0xFD))
+        assert transport.sent_packets == sent_before
+        writer.close()
+    finally:
+        await bridge.stop()
