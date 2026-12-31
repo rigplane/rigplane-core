@@ -17,6 +17,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import GrantedSubscription, View
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.handlers.control import _STATE_BACKLOG_BYTES, ControlHandler
 from rigplane.web.handlers.scope import ScopeHandler
@@ -105,7 +106,9 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
+@virtual_clock
 async def test_state_is_held_back_and_replaced_by_one_current_full_state(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server = WebServer(None, WebConfig(radio_model="IC-7610"))
@@ -127,9 +130,7 @@ async def test_state_is_held_back_and_replaced_by_one_current_full_state(
         handler._event_queue.put_nowait(
             {"type": "event", "name": "managed_transmit_changed", "data": {}}
         )
-        async with asyncio.timeout(5):
-            while not channel.sent:
-                await asyncio.sleep(0.01)
+        await clock.elapse(1.0)
         # The transmit notice passes; no state update does.
         assert [json.loads(cast(str, m))["type"] for m in channel.sent] == ["event"]
         channel.sent.clear()
@@ -147,9 +148,7 @@ async def test_state_is_held_back_and_replaced_by_one_current_full_state(
             baseline(queue)
 
         monkeypatch.setattr(server, "enqueue_control_state_baseline", replaced_once)
-        async with asyncio.timeout(5):
-            while not channel.sent:
-                await asyncio.sleep(0.01)
+        await clock.elapse(1.0)
         assert len(tries) == 2
         assert len(channel.sent) == 1
         full = json.loads(cast(str, channel.sent.pop()))["data"]
