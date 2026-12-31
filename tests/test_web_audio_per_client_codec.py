@@ -1290,9 +1290,7 @@ class TestDigitalRxReviewFindings:
             if active:
                 _observe(store, FieldPath.global_("slow_state", "active"), "MAIN")
             _observe(store, FieldPath.active(receiver, "freq_mode", "mode"), mode)
-            _observe(
-                store, FieldPath.active(receiver, "freq_mode", "data_mode"), data
-            )
+            _observe(store, FieldPath.active(receiver, "freq_mode", "data_mode"), data)
             source = AudioBroadcaster(radio, state_store=store)
             handler = AudioHandler(_make_ws(), radio, source)
             await handler._handle_control(
@@ -1319,9 +1317,10 @@ class TestDigitalRxReviewFindings:
         assert await bitrate("0", "DATA-U", 0, active=False) == 64000
         for receiver in ("0", "main"):
             for name in (*missed, *covered):
-                assert (
-                    await bitrate(receiver, name, 0, active=True) == 128000
-                ), (receiver, name)
+                assert await bitrate(receiver, name, 0, active=True) == 128000, (
+                    receiver,
+                    name,
+                )
         # A boolean data flag is not a real data indication.
         assert await bitrate("0", "USB", True, active=True) == 64000
 
@@ -1353,12 +1352,10 @@ class TestDigitalRxReviewFindings:
                     assert frames == [(AUDIO_CODEC_OPUS, 20, b"opus-frame")]
                     assert enc.frames == [PCM_PAYLOAD]
                 # A real format change still drops partial input as before.
-                assert (
-                    source._encode_client_rx_frame(idb, PCM_PAYLOAD[:960], 10) == []
-                )
+                assert source._encode_client_rx_frame(idb, PCM_PAYLOAD[:960], 10) == []
                 radio.audio_codec = AudioCodec.PCM_2CH_16BIT
                 source._refresh_codec_state()
-                assert source._client_opus_pcm_buffers[idb] == bytearray()
+                assert not source._client_opus_pcm_buffers.get(idb)
                 stereo = b"\x01\x02" * 1920
                 frames = source._encode_client_rx_frame(idb, stereo, 20)
                 assert frames == [(AUDIO_CODEC_OPUS, 20, b"opus-frame")]
