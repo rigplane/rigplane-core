@@ -19,6 +19,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
+from support.key_registry import KeyRegistry
 
 
 def _source() -> SourceMetadata:
@@ -386,10 +387,11 @@ class StubCommandService:
         self.intents.append(RecordedIntent(name=name, params=dict(params)))
 
 
-class StubAuthority:
+class StubAuthority(KeyRegistry):
     """A minimal managed-TX authority double with an inspectable lease."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.owner: str | None = None
         self.submit_calls: list[tuple[bool, str]] = []
         self.disconnect_calls: list[str] = []
