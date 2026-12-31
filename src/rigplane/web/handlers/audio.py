@@ -59,6 +59,7 @@ from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
+from ..api_channel import SEND_HIGH_WATER_BYTES  # noqa: TID251
 from ..api_contract import (  # noqa: TID251
     AudioBusyFactsRecord,
     AudioBusyHolderRecord,
@@ -84,7 +85,7 @@ from ..runtime_helpers import (  # noqa: TID251
     primary_receiver_snapshot_ids,
     runtime_capabilities,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import BackpressureSource, Connection  # noqa: TID251
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -2040,6 +2041,17 @@ class AudioBroadcaster:
             "omittedClients": min(max(reported - len(clients), 0), 0xFFFFFFFF),
             "clients": clients,
         }
+
+    def count_send_skip(self, queue: asyncio.Queue[bytes]) -> None:
+        """Count a frame its sender skipped because the link is congested.
+
+        The same congestion signal as an eviction from the client queue.
+        """
+        client_id = id(queue)
+        if client_id in self._clients:
+            self._client_queue_drops[client_id] = (
+                self._client_queue_drops.get(client_id, 0) + 1
+            )
 
     def _adaptive_evaluate(self, client_id: int) -> None:
         """Run one adaptive controller step for one client (MOR-588).
@@ -4042,11 +4054,30 @@ class AudioHandler:
     async def _sender_loop(self) -> None:
         """Send queued audio frames to the WebSocket client."""
         sent = 0
+        skipped = 0
+        source = self._ws if isinstance(self._ws, BackpressureSource) else None
         try:
             while not self._done.is_set():
                 try:
                     async with asyncio.timeout(0.5):
                         frame = await self._frame_queue.get()
+                    # A data channel takes every frame at once, so the bounded
+                    # client queue never fills and a slow link would queue audio
+                    # without limit in the SCTP association it shares with the
+                    # control channel (MOR-6858). Skip fresh audio instead.
+                    if (
+                        source is not None
+                        and source.buffered_bytes() > SEND_HIGH_WATER_BYTES
+                    ):
+                        skipped += 1
+                        self._broadcaster.count_send_skip(self._frame_queue)
+                        if skipped == 1 or skipped % 500 == 0:
+                            logger.warning(
+                                "audio: slow link, skipped frame #%d instead of "
+                                "queueing it",
+                                skipped,
+                            )
+                        continue
                     # Wrap send in timeout to detect dead WebSocket connections
                     # If send blocks >5s, connection is likely dead (half-open TCP)
                     try:
