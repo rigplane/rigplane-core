@@ -77,6 +77,7 @@ from rigplane.core.tx_observation import (  # noqa: E402
 )
 from rigplane.profiles import get_radio_profile  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
+from rigplane.runtime._control_phase import ControlPhaseRuntime  # noqa: E402
 from rigplane.runtime.managed_tx_authority import ReleaseVerdict  # noqa: E402
 from rigplane.runtime.managed_tx_config import (  # noqa: E402
     ManagedTxTotConfigStore,
@@ -133,6 +134,16 @@ _KEPT_KEY_TOT_S = 8.0
 # recorded ~85 s hold, so the row waits out the simulator's own session
 # drop instead of restoring the link early.
 _ROW3_SESSION_HOLD_S = 5.0
+
+# How long row 3 waits for the client to reclaim the dropped session
+# after the return: the simulator retires the token epoch at the drop,
+# but a client whose CI-V stream rebuilds against the owner-less
+# simulator stays CONNECTED on the stale token (MOR-5272) — only the
+# next periodic renewal meets the recorded reject and escalates to a
+# fresh login (MOR-3703) — plus one recovery round for that login.
+_ROW3_RECOVERY_BUDGET_S = (
+    ControlPhaseRuntime.TOKEN_RENEWAL_INTERVAL + _ONE_RECOVERY_ROUND_S
+)
 
 # Quiet window proving the row-4 outage is really observable: about 25
 # missed bursts at the recorded 20 ms RX cadence.
@@ -555,7 +566,12 @@ async def test_lan_cut_with_release_keys_nothing_after_return(
     The cut stays up until the simulator drops the held session itself
     and releases its own key with no OFF on the wire; after the return
     nothing keys again: no PTT ON is written and the simulator stays in
-    receive.
+    receive. The reclaim waits out the client's own renewal schedule:
+    the token epoch turned over at the drop, but a client whose CI-V
+    stream rebuilds against the owner-less simulator stays CONNECTED
+    on the stale token, so only the next periodic renewal meets the
+    reject and re-logs in — up to one ``TOKEN_RENEWAL_INTERVAL`` plus
+    one recovery round (``_ROW3_RECOVERY_BUDGET_S``).
     """
     cell_id = f"g7250-lan-release-{lane}"
     stack = await _stand_up_g7250_lan_stack(
@@ -594,12 +610,7 @@ async def test_lan_cut_with_release_keys_nothing_after_return(
         )
 
         sim.fault_plan = None
-        await _wait_recovered(
-            sim,
-            stack.radio,
-            old_token,
-            _RECONNECT_MAX_DELAY_S + _ONE_RECOVERY_ROUND_S,
-        )
+        await _wait_recovered(sim, stack.radio, old_token, _ROW3_RECOVERY_BUDGET_S)
         await _wait_released(stack.composition)
         await asyncio.sleep(_SETTLE_S)
         after = [on for _at, on in sim.ptt_set_writes[writes:]]
@@ -695,8 +706,7 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         before = _drain()
         sent_floor = sim.audio_rx_frames_sent
         await await_until(
-            lambda: sim.audio_rx_frames_sent > sent_floor
-            and _drain() > before,
+            lambda: sim.audio_rx_frames_sent > sent_floor and _drain() > before,
             timeout=10.0,
             description="RX audio produced after the silence ended",
         )
@@ -876,8 +886,7 @@ async def test_lan_echoed_off_momentarily_published_as_receive(
             ]
             if clean:
                 raise _PinnedDefect(
-                    f"{cell_id}: echo of our own OFF published as receive: "
-                    f"{clean[0]}"
+                    f"{cell_id}: echo of our own OFF published as receive: {clean[0]}"
                 )
             print(f"[{cell_id}] echo moment no longer published as receive")
         finally:
