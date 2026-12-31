@@ -356,6 +356,7 @@ async def test_managed_tx_invalidation_survives_a_full_queue() -> None:
 
 async def test_control_handler_forwards_managed_transmit_changed() -> None:
     handler = ControlHandler.__new__(ControlHandler)
+    handler._ws = SimpleNamespace()  # type: ignore[assignment]
     handler._event_queue = BoundedQueue(maxsize=10)
     handler._subscribed_streams = set()
     sent: list[dict] = []

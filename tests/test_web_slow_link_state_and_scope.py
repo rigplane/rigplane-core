@@ -32,6 +32,7 @@ class _Channel:
     """Takes every message at once, like aiortc; drains only when told to."""
 
     def __init__(self) -> None:
+        self.label = "test"
         self.readyState = "open"
         self.bufferedAmount = 0
         self.sent: list[bytes | str] = []
