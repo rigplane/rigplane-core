@@ -29,6 +29,13 @@ export interface LocalExtensionFloatingPosition {
   y: number;
 }
 
+/** Per app. Only the mounted phone layout publishes a sheet area. */
+export const EXTENSION_LAYOUT = Symbol('extension-layout');
+export interface ExtensionLayout {
+  phone: { headerBottom: number; bottom: number; height: number } | null;
+  panels: 'none' | 'collapsed' | 'open';
+}
+
 export interface LocalExtensionViewport {
   width: number;
   height: number;

@@ -226,7 +226,7 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     expect(rects.b).toEqual({ x: 648, y: 404, width: 340, height: 384 });
   });
 
-  it('lays open panels out as a full-width bottom sheet on a narrow viewport', () => {
+  it('stacks both open panels in the 700×800 desktop layout (MOR-6398)', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'floating' },
       { id: 'b', mode: 'dock-right' },
