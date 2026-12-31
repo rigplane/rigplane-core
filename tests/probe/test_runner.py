@@ -858,7 +858,8 @@ async def test_identity_mismatch_does_not_stop_the_run() -> None:
 
 
 def _canned_stub(config: RigConfig, seen: list[bytes]) -> runner.Exchange:
-    nak = _nak_frame(config.civ_addr)
+    # From the radio to us: a declared-only probe takes no other direction.
+    nak = build_civ_frame(CONTROLLER_ADDR, config.civ_addr, 0xFA)
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
         assert request is not None

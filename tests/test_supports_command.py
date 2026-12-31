@@ -257,7 +257,7 @@ class TestProfileDerivedSupport:
 
     def test_core_instances_delegate_for_all_civ_profiles(self, profiles):
         civ_profiles = [p for p in profiles.values() if p.protocol_type == "civ"]
-        assert len(civ_profiles) == 11
+        assert len(civ_profiles) == 10
         for profile in civ_profiles:
             radio = CoreRadio("127.0.0.1", profile=profile)
             assert all(
