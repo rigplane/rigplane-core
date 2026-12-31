@@ -237,7 +237,8 @@ test('700×800 keeps both desktop panels stacked, then switches live to one phon
   const panels = page.locator(openPanel);
   await page.setViewportSize({ width: 700, height: 800 });
   await page.goto('/');
-  await expect(page.locator('.desktop-control-face')).toBeVisible();
+  // The spectrum toolbar carries the same face class once it has mounted.
+  await expect(page.locator('.radio-layout.desktop-control-face')).toBeVisible();
   await expect(panels).toHaveCount(2);
   await expect.poll(() => panels.evaluateAll(([first, second]) => {
     const a = first.getBoundingClientRect();
