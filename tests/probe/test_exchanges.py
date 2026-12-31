@@ -13,6 +13,7 @@ import pytest
 
 from rigplane.cli._probe import _civ_exchange, _yaesu_exchange
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
+from rigplane.testing.timing import VirtualClock, virtual_clock
 
 ADDR = 0x94
 TIMEOUT = 1.0
@@ -130,3 +131,37 @@ async def test_yaesu_echo_stays_filtered_across_continuation_reads() -> None:
     assert await exchange(b"FA;", TIMEOUT) == b"ID0840;"
     assert await exchange(None, TIMEOUT) == b"FA07074000;"
     assert writer.written == [b"FA;"]
+
+
+@pytest.mark.parametrize("protocol", ["civ", "yaesu_cat"])
+@virtual_clock
+async def test_repeated_echoes_share_one_deadline(
+    clock: VirtualClock, protocol: str
+) -> None:
+    """A line that repeats our own request faster than the timeout (another
+    controller on a shared bus) ends at the deadline, not never (MOR-7013)."""
+    civ = protocol == "civ"
+    request = bytes((0x03,)) if civ else b"FA;"
+    writer = _RecWriter()
+
+    class _Echoing:
+        async def readuntil(self, separator: bytes) -> bytes:
+            await asyncio.sleep(0.4)
+            return writer.written[-1]
+
+    if civ:
+        exchange = await _civ_exchange(_Echoing(), writer, ADDR)
+    else:
+        exchange = await _yaesu_exchange(_Echoing(), writer)
+    if not civ:  # a CAT line answers the request itself; the wait after it filters
+        assert await _virtual(clock, exchange(request, TIMEOUT)) == request
+    wait = exchange(request if civ else None, TIMEOUT)
+    started = clock()
+    assert await _virtual(clock, wait) is None
+    assert clock() - started == pytest.approx(TIMEOUT)
+
+
+async def _virtual(clock: VirtualClock, call):  # type: ignore[no-untyped-def]
+    task = asyncio.ensure_future(call)
+    await clock.elapse_until(task.done, limit=5.0, description="the exchange")
+    return task.result()

@@ -68,7 +68,10 @@ SILENT_ABORT_MESSAGE = (
 _NAK = 0xFA
 _ACK = 0xFB
 
-#: How many stray pushes one answer wait absorbs before giving up.
+#: How many stray pushes one answer wait keeps for the report.
+#: The wait itself never gives up early: only the reply deadline ends
+#: it, so a chatty radio (scope output left on) still gets its answer.
+#: Keeping only the first few keeps a burst from filling the report.
 _MAX_STRAYS = 8
 
 
@@ -221,24 +224,30 @@ async def _ask(
     """Send once; return the attributed answer plus stray pushes.
 
     A well-formed chunk that does not attribute is a push seen in the
-    answer slot: it is kept as unsolicited and reading continues in the
-    remaining window. A garbled chunk ends the wait: it was the reply,
-    and the row is ``malformed``.
+    answer slot: reading continues in the remaining window, keeping at
+    most ``_MAX_STRAYS`` of them as unsolicited so a burst cannot fill
+    the report. A garbled chunk ends the wait: it was the reply, and
+    the row is ``malformed``.
     """
     started = time.monotonic()
     strays: list[_Stray] = []
     try:
         chunk = await exchange(body, timeout)
         while chunk is not None and not attribute(chunk) and not garbled(chunk):
-            strays.append(_Stray(chunk, time.monotonic()))
+            if len(strays) < _MAX_STRAYS:
+                strays.append(_Stray(chunk, time.monotonic()))
             remaining = timeout - (time.monotonic() - started)
-            if remaining <= 0 or len(strays) >= _MAX_STRAYS:
+            if remaining <= 0:
                 chunk = None
                 break
             chunk = await exchange(None, remaining)
     except (OSError, asyncio.IncompleteReadError) as error:
         kept = list(strays)
-        if isinstance(error, asyncio.IncompleteReadError) and error.partial:
+        if (
+            isinstance(error, asyncio.IncompleteReadError)
+            and error.partial
+            and len(kept) < _MAX_STRAYS
+        ):
             kept.append(_Stray(bytes(error.partial), time.monotonic()))
         return _Answer(None, tuple(kept), _elapsed_ms(started), error, False)
     if chunk is not None and garbled(chunk):
@@ -633,7 +642,11 @@ async def run_probe(
             if gate.stopped:
                 break
     if gate.stopped:
-        after = dict(before)
+        # The second snapshot was never read: every name stays not
+        # observed instead of repeating the first snapshot as the
+        # second, and nothing counts as changed.
+        after = {name: None for name in before}
+        changed: list[str] = []
     else:
         gate.begin_phase()
         after = await _read_snapshot(
@@ -644,6 +657,12 @@ async def run_probe(
             gate,
             strays,
         )
+        # A value missing from either snapshot was not compared: not a change.
+        changed = sorted(
+            name
+            for name, value in before.items()
+            if value is not None and after[name] not in (None, value)
+        )
     aborted = gate.stop_detail or None
     if gate.stopped:
         unattempted = [
@@ -653,7 +672,6 @@ async def run_probe(
     else:
         unattempted = []
 
-    changed = sorted(name for name in before if before[name] != after.get(name))
     file = ProbeFile(
         tool=ToolInfo(
             rigplane_version=_rigplane_version,
