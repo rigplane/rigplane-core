@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol
 
 from rigplane import __version__ as _rigplane_version
-from rigplane.commands import parse_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.commands.command_spec import CatCommandSpec
 from rigplane.core.types import bcd_decode
 from rigplane.profiles.rig_loader import RigConfig
@@ -295,8 +295,14 @@ def _is_garbled(protocol: str, chunk: bytes) -> bool:
     return _garbled_civ(chunk)
 
 
-def _matcher(protocol: str, item: ReadRequest) -> Callable[[bytes], bool]:
+def _matcher(
+    protocol: str, item: ReadRequest, *, directed_only: bool = False
+) -> Callable[[bytes], bool]:
+    """Whether a chunk answers *item*; ``directed_only`` drops broadcasts."""
+
     def attribute(chunk: bytes) -> bool:
+        if directed_only and chunk[2:3] != bytes((CONTROLLER_ADDR,)):
+            return False
         return _attribute(protocol, item, chunk)
 
     return attribute
@@ -409,7 +415,9 @@ async def _read_identity(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -470,7 +478,9 @@ async def _read_snapshot(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -708,7 +718,7 @@ async def _ask_once(
         exchange,
         item.body,
         window,
-        attribute=_matcher(protocol, item),
+        attribute=_matcher(protocol, item, directed_only=config.probe_declared_only),
         garbled=garbled,
     )
     if answer is None:

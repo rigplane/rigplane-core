@@ -120,14 +120,24 @@ class AbsentAnswer:
     reply_hex: str | None
 
 
-def probe_help(prog: str = DEFAULT_PROBE_PROG) -> str:
-    """The probe help text, naming the command the user actually ran."""
-    return f"""{prog} - record how your radio answers, into one file you can send to us.
+def probe_help(prog: str = DEFAULT_PROBE_PROG, *, core: bool = False) -> str:
+    """The probe help text, naming the command the user actually ran.
+
+    The Core entry point (``core=True``) names the experimental IC-7110
+    check and its USB keying precaution; the Pro sidecar entry point
+    keeps the generic text and never names the model.
+    """
+    promise = (
+        "It sends no command that\nchanges a setting, transmits, starts the tuner"
+        " or writes to radio memory."
+        if core
+        else "It does not\nchange any setting, does not transmit, does not start the"
+        " tuner and does not\nwrite to radio memory."
+    )
+    text = f"""{prog} - record how your radio answers, into one file you can send to us.
 
 By default this only READS. It asks the radio the questions its profile lists
-(frequency, mode, settings...) and writes the replies to a file. It does not
-change any setting, does not transmit, does not start the tuner and does not
-write to radio memory. Nothing is uploaded: you decide whether to send the file.
+(frequency, mode, settings...) and writes the replies to a file. {promise} Nothing is uploaded: you decide whether to send the file.
 
 With no arguments it scans USB serial ports for your radio and asks which
 one is yours. You can also name the model and port yourself:
@@ -138,6 +148,14 @@ one is yours. You can also name the model and port yourself:
 
   --include-private   also read stored memory contents (may hold callsigns/text)
 """
+    if core:
+        text += (
+            "The experimental IC-7110 check sends read commands only.\n"
+            "A USB driver may still pulse DTR or RTS when the port opens and key"
+            " the radio,\nso USB SEND and USB keying must be OFF on the IC-7110"
+            " first.\n"
+        )
+    return text
 
 
 def start_screen(

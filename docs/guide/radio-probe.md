@@ -107,7 +107,7 @@ rigplane probe IC-7110 --port COM5
 
 Only if the radio already uses another address, append `--address` with its displayed hexadecimal address, for example `--address 0xB8`. This profile accepts `0x01` through `0xDF`. Do not guess or scan addresses.
 
-Read the startup warning before confirming. Leave the dial alone until the probe finishes. Review the save prompt and keep the file local. Once the port closes, turn the dial by hand to a different frequency. Note the display again, repeat the same check and compare each result with the corresponding display. The before and after snapshots **within** a run should agree. After the test, close the connection, power down, disconnect USB and restore your settings with the cable disconnected.
+Read the startup warning before confirming. Leave the dial alone until the probe finishes. Review the save prompt and keep the file local. Once the port closes, turn the dial by hand to a different frequency. Note the display again, repeat the same check and compare each result with the corresponding display. Compare the before and after snapshots within a run only when the run finished. A snapshot holds the raw replies, so first check that each one is a frequency or a mode: it can also be a refusal, a damaged reply or empty. After the test, close the connection, power down, disconnect USB and restore your settings with the cable disconnected.
 
 ### Read the replies
 
