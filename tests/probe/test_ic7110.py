@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sys
 from dataclasses import replace
 from functools import partial
@@ -74,9 +75,10 @@ async def _declared(addr: int, chunks: list[bytes]) -> tuple[object, _RecWriter]
     return await _civ_exchange(reader, writer, addr, declared_only=True), writer
 
 
-async def test_truncated_frame_then_valid_reply_in_one_chunk() -> None:
+@pytest.mark.parametrize("fragment", [b"\xfe\xfe\xe0\xba\x03\x00", b"\xfe"])
+async def test_truncated_frame_then_valid_reply_in_one_chunk(fragment: bytes) -> None:
     valid = _reply(0x03, ADDR, bytes.fromhex("0040071400"))
-    exchange, _ = await _declared(ADDR, [b"\xfe\xfe\xe0\xba\x03\x00" + valid])
+    exchange, _ = await _declared(ADDR, [fragment + valid])
     assert await exchange(b"\x03", 1.0) == valid
 
 
@@ -165,17 +167,18 @@ async def test_broadcast_from_probed_radio_is_unsolicited() -> None:
     assert {item.hex for item in report.file.unsolicited} == {broadcast_nak.hex()}
 
 
-async def test_short_and_non_bcd_replies_are_malformed() -> None:
+@pytest.mark.parametrize("bad_freq", ["00400f1400", "00400714", "004007140000"])
+async def test_wrong_width_and_non_bcd_replies_are_malformed(bad_freq: str) -> None:
     config = load_rig(_rigs_dir() / "probe" / "ic7110.toml")
     short_freq = _reply(0x03, ADDR, bytes.fromhex("00400714"))
-    bad_bcd_freq = _reply(0x03, ADDR, bytes.fromhex("00400f1400"))
+    main_pass_freq = _reply(0x03, ADDR, bytes.fromhex(bad_freq))
     short_mode = _reply(0x04, ADDR, b"\x01")
     empty_ident = _reply(0x19, ADDR, sub=0)
     script = [
         empty_ident,
         short_freq,
         short_mode,
-        bad_bcd_freq,
+        main_pass_freq,
         short_mode,
         empty_ident,
         short_freq,
@@ -474,6 +477,23 @@ def test_declared_probe_closing_line(
         == {"get_freq": replies[3].hex(), "get_mode": replies[4].hex()}
     )
     assert [item.hex for item in report.unsolicited] == [scope.hex()]
+
+
+def test_warning_is_flushed_before_the_port_opens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    written = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(written, encoding="utf-8"))
+    seen: list[str] = []
+
+    async def opener(device: str, baudrate: int) -> tuple[object, object]:
+        seen.append(written.getvalue().decode())
+        raise OSError("no port in this test")
+
+    monkeypatch.setattr(_probe, "open_serial_port", opener)
+    assert _core(monkeypatch, "--port", "COM5", "--yes") != 0
+    assert len(seen) == 1
+    assert "USB SEND" in seen[0]
 
 
 def test_ordinary_probe_closing_line(
