@@ -628,8 +628,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         selection_epoch: int,
         slot: str | None,
     ) -> tuple[str, CivFrame] | None:
+        def same_session() -> bool:
+            return self._civ_epoch == civ_epoch
+
         def selection_current() -> bool:
-            return self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
+            return same_session() and not self._vfo_selection_epoch_moved(
                 selection_epoch
             )
 
@@ -660,7 +663,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             else:
                 require_selection()
                 try:
-                    probe_ack = await self._write_absolute_slot_frequency("A", freq_hz)
+                    probe_ack = await self._write_absolute_slot_frequency(
+                        "A", freq_hz, is_current=same_session
+                    )
                     probed = await FrequencyReadback.settle(
                         freq_hz, self._read_selected_frequency
                     )
@@ -700,12 +705,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             return observed
 
         try:
-            ack = await self._write_absolute_slot_frequency(slot, freq_hz)
+            ack = await self._write_absolute_slot_frequency(
+                slot, freq_hz, is_current=same_session
+            )
             observed = await FrequencyReadback.settle(freq_hz, read_selected)
             if observed != freq_hz:
                 raise mismatch(observed)
-        except CommandRejectedError:
-            raise  # The radio refused the write: nothing to put back.
         except BaseException:
             # The failed write must not leave the new frequency behind:
             # put the slot back to its old value and report the failure.

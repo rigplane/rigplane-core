@@ -6,9 +6,11 @@ import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
@@ -28,6 +30,7 @@ from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.sim.serve import build_lan_personality
 
 from test_g7250_local_api import (
+    _CIV_ADDR,
     _G7250OperatorFake,
     _addr,
     _frequency_writes,
@@ -540,7 +543,7 @@ async def test_lan_equal_registers_failed_check_restores_the_written_slot(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event", ["select", "cancel"])
+@pytest.mark.parametrize("event", ["select", "cancel", "refuse"])
 async def test_lan_failed_check_is_undone_before_anything_else_happens(
     monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
@@ -550,6 +553,7 @@ async def test_lan_failed_check_is_undone_before_anything_else_happens(
     link the registers follow the selection, so the select must wait until the
     old value is back; otherwise the restore would retune VFO B.
     ``cancel``: the request is cancelled during the final check.
+    ``refuse``: the radio refuses the final ``03`` itself.
     """
     old, target = 14_200_000, 7_280_000
     fake = _G7250OperatorFake()
@@ -572,10 +576,23 @@ async def test_lan_failed_check_is_undone_before_anything_else_happens(
                 return
             if event == "cancel":
                 write.cancel()
-            elif not selects:
+            elif event == "select" and not selects:
                 selects.append(asyncio.create_task(radio.set_vfo_slot("B")))
 
         fake._after_frequency_read = during_the_final_check
+        answer = fake._answer
+
+        def refuse_the_final_check(parsed: Any, *args: Any) -> bytes | None:
+            reply = answer(parsed, *args)
+            if (
+                event == "refuse"
+                and parsed.command == 0x03
+                and b"\x01" + bcd_encode(target) in _frequency_writes(fake)
+            ):
+                return build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, 0xFA)
+            return reply
+
+        monkeypatch.setattr(fake, "_answer", refuse_the_final_check)
         write = asyncio.create_task(radio.set_freq(target))
         expected = asyncio.CancelledError if event == "cancel" else CommandError
         with pytest.raises(expected):
