@@ -24,7 +24,7 @@ from ..protocol import (  # noqa: TID251
     encode_scope_enable_result,
     encode_scope_granted,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import Connection, MediaBudget  # noqa: TID251
 
 if TYPE_CHECKING:
     from ..server import WebServer  # noqa: TID251
@@ -237,6 +237,8 @@ class ScopeHandler:
     async def _sender(
         self, subscription: HubSubscription, sent: GrantedSubscription
     ) -> None:
+        budget = self._ws if isinstance(self._ws, MediaBudget) else None
+        skipped = 0
         try:
             while True:
                 grant, data = await subscription.receive_delivery()
@@ -257,6 +259,18 @@ class ScopeHandler:
                 ):
                     await self._ws.send_text(encode_scope_granted(grant))
                     sent = grant
+                # A data channel takes every frame at once. On a slow link skip
+                # this one: the next frame shows a newer spectrum, and a queued
+                # one delays control on the shared association (MOR-6805).
+                if budget is not None and not budget.admits_media(len(data)):
+                    skipped += 1
+                    if skipped == 1 or skipped % 500 == 0:
+                        logger.warning(
+                            "scope: slow link, skipped frame #%d instead of "
+                            "queueing it",
+                            skipped,
+                        )
+                    continue
                 await self._ws.send_binary(data)
         except StopAsyncIteration:
             pass

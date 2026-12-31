@@ -214,7 +214,7 @@ from ..runtime_helpers import (  # noqa: TID251
     radio_ready,
     runtime_capabilities,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import BackpressureSource, Connection  # noqa: TID251
 from ...ws import WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -253,6 +253,13 @@ logger = logging.getLogger(__name__)
 _TX_OWNER_PARAM = "_tx_owner"
 # Refusal wording when another owner holds the transmitter.
 _TX_HOLDER_CONFLICT = "another client is transmitting"
+
+#: Unsent bytes a data channel may hold before state updates are held back: a full
+#: state (about 51 kB on an FTX-1) and some small deltas behind it, so a link that
+#: keeps up gets every delta.
+_STATE_BACKLOG_BYTES = 64 * 1024
+#: How often a held-back channel is asked whether it has drained.
+_STATE_DRAIN_POLL_S = 0.05
 
 
 class _CwTxHeldByOther(ControllerError):  # type: ignore[misc, unused-ignore]
@@ -1357,30 +1364,59 @@ class ControlHandler:
             await self._handle_message(msg, ptt_release=ptt_release)
 
     async def _event_sender_loop(self) -> None:
-        """Drain event queue and forward events to WebSocket."""
+        """Drain event queue and forward events to WebSocket.
+
+        A data channel accepts every message at once, so on a slow link state
+        updates would pile up in front of heartbeat ACKs and replies. Past
+        ``_STATE_BACKLOG_BYTES`` they are dropped instead, and the client gets
+        one full state when the channel has drained (MOR-6805). Every other
+        event is always sent.
+        """
+        source = self._ws if isinstance(self._ws, BackpressureSource) else None
+        baseline_owed = False
         try:
             while True:
+                if source is not None and baseline_owed:
+                    if source.buffered_bytes() == 0:
+                        # Goes to the front of the queue and replaces the state
+                        # updates still in it, so it is the next event read.
+                        self._server.enqueue_control_state_baseline(self._event_queue)
+                        baseline_owed = False
+                    else:
+                        try:
+                            async with asyncio.timeout(_STATE_DRAIN_POLL_S):
+                                event = await self._event_queue.get()
+                        except TimeoutError:
+                            continue
+                        if event.get("type") != "state_update":
+                            await self._forward_event(event)
+                        continue
                 event = await self._event_queue.get()
-                msg_type = event.get("type")
-                if msg_type == "notification":
-                    await self._send_json(event)
-                elif msg_type == "state_update":
-                    # Always forward state updates (clients need fresh state)
-                    await self._send_json(event)
-                elif (
-                    msg_type == "event"
-                    and event.get("name") == "managed_transmit_changed"
-                ):
-                    # Always forward managed-transmit invalidation (clients
-                    # refresh canonical state); no stream subscription needed.
-                    await self._send_json(event)
-                elif (
-                    "state" in self._subscribed_streams
-                    or "events" in self._subscribed_streams
-                ):
-                    await self._send_json(event)
+                if source is not None and event.get("type") == "state_update":
+                    text = encode_json(event)
+                    waiting = source.buffered_bytes()
+                    if waiting and waiting + len(text) > _STATE_BACKLOG_BYTES:
+                        logger.info("control: slow link, state updates held back")
+                        baseline_owed = True
+                        continue
+                    await self._ws.send_text(text)
+                    continue
+                await self._forward_event(event)
         except asyncio.CancelledError:
             pass
+
+    async def _forward_event(self, event: dict[str, Any]) -> None:
+        """Send one queued event if this client gets events of its type."""
+        msg_type = event.get("type")
+        # State updates, notifications and managed-transmit invalidations (clients
+        # refresh canonical state) need no stream subscription.
+        if (
+            msg_type in ("notification", "state_update")
+            or (msg_type == "event" and event.get("name") == "managed_transmit_changed")
+            or "state" in self._subscribed_streams
+            or "events" in self._subscribed_streams
+        ):
+            await self._send_json(event)
 
     async def _send_hello(self) -> None:
         raw_connected = (

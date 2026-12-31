@@ -60,6 +60,19 @@ class Connection(Protocol):
 
 
 @runtime_checkable
+class BackpressureSource(Protocol):
+    """A connection that reports its unsent send buffer (aiortc exposes it)."""
+
+    def buffered_bytes(self) -> int:
+        """Unsent bytes currently buffered by the transport."""
+        ...
+
+    def set_buffer_low_watermark(self, value: int) -> None:
+        """Ask the transport to mark the drain-resume level (best effort)."""
+        ...
+
+
+@runtime_checkable
 class MediaBudget(Protocol):
     """A connection whose transport queues without limit, so the sender must ask.
 
