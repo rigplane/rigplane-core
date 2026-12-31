@@ -27,7 +27,7 @@ gaps = [
     "baud 115200 is the capability profile's default, unverified as a fixed rate; a link that reports no baud is never gated",
     "zero reply latency: no timing was ever measured, answers go out at once",
     "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
-    "receive side only: Core refuses every write before the wire (receive_only); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
+    "receive side only: Core refuses every write before the wire (receive_only) except the stop commands such as PTT off (1C 00 00); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
     "no scope frames, no receive audio, no Wi-Fi",
 ]
 

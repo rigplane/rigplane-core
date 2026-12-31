@@ -255,6 +255,7 @@ class CivSerialFake(UsbPresenceListeners):
         model_id: bytes | None = None,
         echo: bool | None = None,
         recorded_answers: RecordedAnswerTable | None = None,
+        synthesize_main_sub: bool = False,
         capture_replay: bool = False,
         frequency_hz: int = 14_074_000,
         mode: int = 0x01,  # USB (§19 mode table)
@@ -301,10 +302,12 @@ class CivSerialFake(UsbPresenceListeners):
         # A dual-receiver panel with MAIN/SUB banks (scheme "main_sub" with
         # 07 D2 selection): 03/04/15 01/15 02 read the panel-selected
         # receiver, 25 01/26 01 read MAIN's other VFO, and the 16 59 shape
-        # reads dualwatch. Single-receiver and A/B profiles keep their exact
-        # current answers: every branch below also needs this flag.
+        # reads dualwatch. Only a caller that asks for it gets these answers
+        # (``synthesize_main_sub``; ``from_profile`` asks for a simulation
+        # profile without a recording): every other fake keeps its own.
         self._dual_band = (
-            profile.receiver_count > 1
+            synthesize_main_sub
+            and profile.receiver_count > 1
             and profile.vfo_scheme == "main_sub"
             and command_map is not None
             and command_map.has("get_main_sub_band")
@@ -320,7 +323,8 @@ class CivSerialFake(UsbPresenceListeners):
             and profile.supports_command("get_s_meter_sql_status")
         )
         self._serves_dual_watch = (
-            command_map is not None
+            self._dual_band
+            and command_map is not None
             and command_map.has("get_dual_watch")
             and command_map.get("get_dual_watch") == (_CMD_DUAL_WATCH, _SUB_DUAL_WATCH)
         )
@@ -413,6 +417,7 @@ class CivSerialFake(UsbPresenceListeners):
         self._locks_to_first_baud = locks_to_first_baud
         self._locked_baud: int | None = None
         self._frame_bauds: list[int | None] = []
+        self._wire_frames: list[bytes] = []
         self._reply_latency_s = reply_latency_s
         # Per-class delays from [timing]; an unset key falls back to the
         # reply latency (ptt_set_ack to ack_set first), and an unset write
@@ -541,6 +546,7 @@ class CivSerialFake(UsbPresenceListeners):
             model_id=model_id,
             echo=profile.transport.echo if echo is None else echo,
             recorded_answers=table,
+            synthesize_main_sub=table is None,
             mode=mode,
             answers_at_baud=baud if baud is not None else profile.transport.baud,
             reply_latency_s=reply_latency_s,
@@ -744,6 +750,11 @@ class CivSerialFake(UsbPresenceListeners):
         """Every well-formed inbound frame, parsed, in order of arrival."""
         return tuple(self._commands)
 
+    @property
+    def wire_frames(self) -> tuple[bytes, ...]:
+        """Every frame that reached the port, silent or wrong-baud ones too."""
+        return tuple(self._wire_frames)
+
     # ------------------------------------------------------------------
     # Scriptable faults
     # ------------------------------------------------------------------
@@ -889,6 +900,7 @@ class CivSerialFake(UsbPresenceListeners):
 
     def _on_wire_frame(self, connection: "_Connection", frame: bytes) -> None:
         self._frame_bauds.append(connection.baud)
+        self._wire_frames.append(bytes(frame))
         if not self._hears(connection):
             return  # wrong baud: line noise to the radio, no answer, no echo
         if self._vanished or time.monotonic() < self._silent_until:

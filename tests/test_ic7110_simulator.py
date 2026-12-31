@@ -28,6 +28,7 @@ from rigplane.backends.factory import create_radio
 from rigplane.backends.ic9700.serial import Ic9700SerialRadio
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+from rigplane.commands import parse_civ_frame
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import CommandRejectedError, TimeoutError
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -35,7 +36,6 @@ from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime import _civ_rx
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock, virtual_clock
-
 from rigplane_testkit.serial import CivSerialFake, civ_serial
 from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
 
@@ -49,6 +49,7 @@ _DEVICE = "civ-serial-fake"  # synthetic node name; no real path is opened
 _FREQ_MAIN = 14_074_000
 _FREQ_2M = 145_500_000
 _FREQ_SUB = 7_074_000
+_FREQ_FOREIGN = 7_074_000  # what the injected foreign answers carry
 
 
 def _literal(hex: str) -> bytes:
@@ -93,6 +94,24 @@ def test_sim_profile_loads_without_identity_or_recordings() -> None:
     assert fake.frequency_hz == _FREQ_MAIN
     assert fake.mode == 0x01 and fake.filter_width == 1
     assert fake.selected_receiver == 0 and fake.dualwatch is False
+
+
+@pytest.mark.parametrize(
+    ("model", "addr", "reads"),
+    [
+        ("IC-9700", "A2", ("2501", "2601", "1501", "1659")),
+        ("IC-7610", "98", ("2501", "2601", "1501")),
+    ],
+)
+async def test_main_sub_answers_stay_off_for_other_fakes(
+    model: str, addr: str, reads: tuple[str, ...]
+) -> None:
+    """The synthesized MAIN/SUB answers belong to a profile without a
+    recording; a fake built directly refuses these reads as before."""
+    fake = CivSerialFake(model=model, model_id=bytes.fromhex(addr), echo=False)
+    for read in reads:
+        reply = await _ask(fake, f"FEFE{addr}E0{read}FD")
+        assert reply == _literal(f"FEFEE0{addr}FAFD"), read
 
 
 def test_factory_routes_ic7110_to_the_dual_receiver_serial_class() -> None:
@@ -251,16 +270,14 @@ assert len(_ALLOWED_READS) == 12  # the profile's whole admitted read set
 
 
 def _assert_only_reads(fake: CivSerialFake) -> None:
-    """Every frame Core sent to the radio is one of the 12 reads above.
-
-    Frames Core did not send (a fault test's injected foreign frame, on a
-    second connection) never match the radio's own address and stay out.
-    """
-    sent = {
-        (frame.command, frame.sub, bytes(frame.data))
-        for frame in fake.commands
-        if frame.to_addr == _ADDR and frame.from_addr == _FROM_CONTROLLER
-    }
+    """Every frame Core put on the wire is one of the 12 reads above, the
+    frames a silent radio never heard included. The session's own bytes are
+    parsed here, so a frame to any other address would show too."""
+    sent = set()
+    for raw in fake.wire_frames:
+        frame = parse_civ_frame(raw)
+        assert (frame.to_addr, frame.from_addr) == (_ADDR, _FROM_CONTROLLER), raw.hex()
+        sent.add((frame.command, frame.sub, bytes(frame.data)))
     assert sent, "the radio was never asked anything"
     assert sent <= _ALLOWED_READS, sent - _ALLOWED_READS
 
@@ -472,8 +489,19 @@ async def test_noise_between_question_and_answer(
         try:
             await _connect(clock, radio)
             task = asyncio.create_task(radio.read_relative_vfo(selected=True))
-            await clock.elapse(0.01)  # the question is out; the answer is pending
+            question = _literal("FEFEBAE02500FD")
+            asked = fake.wire_frames.count(question)
+            await clock.elapse_until(
+                lambda: fake.wire_frames.count(question) > asked,
+                limit=2.0,
+                description="the question is out",
+            )
             fake.emit(_literal(noise))
+            # The noise is read before the answer (due after 50 ms) is: a
+            # foreign frequency must not reach MAIN even for that moment.
+            await clock.elapse(0.02)
+            assert not task.done()
+            assert radio.radio_state.main.freq != _FREQ_FOREIGN
             await clock.elapse_until(task.done, limit=5.0, description="noisy read")
             # The read itself may fail on a damaged line; it may not be wrong.
             if task.exception() is None:
