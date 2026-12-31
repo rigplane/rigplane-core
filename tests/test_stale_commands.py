@@ -291,8 +291,12 @@ async def test_a_mark_judges_the_next_text_and_never_reaches_the_handler() -> No
         await server_pc.close()
 
 
-async def test_a_mark_in_one_burst_with_the_attach_frame_counts() -> None:
-    """The first command of a client can come in before its attach frame is read."""
+@pytest.mark.parametrize("at_station", [True, False])
+async def test_a_mark_in_one_burst_with_the_attach_frame_counts(
+    at_station: bool,
+) -> None:
+    """The first command can come in before the attach frame is read; and a client
+    keeps the compressed text that comes in one burst with the hello."""
     listeners: dict[str, Any] = {}
     channel = SimpleNamespace(
         label="control", readyState="open", on=listeners.__setitem__
@@ -300,11 +304,16 @@ async def test_a_mark_in_one_burst_with_the_attach_frame_counts() -> None:
     conn = WebRtcDataChannelConnection(
         channel,  # type: ignore[arg-type]
         SimpleNamespace(connectionState="connected"),  # type: ignore[arg-type]
-        peer_link=SimpleNamespace(judge=lambda _sent_ms: _STALE),  # type: ignore[arg-type]
+        peer_link=SimpleNamespace(judge=lambda _sent_ms: _STALE)  # type: ignore[arg-type]
+        if at_station
+        else None,
     )
     for message in ("attach", encode_sent_mark(7), "one", "two"):
         listeners["message"](message)
     got = [(await conn.recv(), conn.arrival) for _ in range(3)]
+    if not at_station:
+        assert got[1] == ((WS_OP_BINARY, encode_sent_mark(7)), None)
+        return
     assert got == [
         ((WS_OP_TEXT, b"attach"), None),
         ((WS_OP_TEXT, b"one"), _STALE),
@@ -589,6 +598,14 @@ async def test_an_api_request_is_judged_with_its_head_and_its_end(
     await receive(ApiMessageType.REQ_BODY, b'{"text":"CQ"}')
     await receive(ApiMessageType.END, b"")
     await task
+    if cut == "long-before-the-end":
+        # The late stamp vouches for nothing: a request that waited in the
+        # next cut has no earlier one to be fresh against.
+        late = peer.stamp(age=0.45)
+        peer.run(0.8, heard=False)
+        peer.link.heard()
+        verdict = peer.link.judge(late)
+        assert verdict is not None and verdict.stale
     status = json.loads(ApiFrame.parse(sent[0]).payload)["status"]
     assert status == (200 if admitted else 503)
     assert radio.send_cw_text.await_count == int(admitted)

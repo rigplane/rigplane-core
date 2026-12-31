@@ -1094,9 +1094,10 @@ class ApiChannelHandler:
                 "x-rigplane-controller"
             )
         )
-        arrival = self._judge(state.head)  # a break can part head and end
+        # A break can part head and end. A stale head stays so, and its stamp is
+        # not shown to the link again: it would vouch for later requests.
         if state.arrival is None or not state.arrival.stale:
-            state.arrival = arrival
+            state.arrival = self._judge(state.head)
         if state.arrival is not None:  # knows better than the heartbeats
             state.received = state.received._replace(in_doubt=False)
         state.end_event.set()

@@ -215,9 +215,13 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
         ``sent_clock`` is not known then. A client sends nothing binary on
         ``control`` but marks, so the mark of its first command still counts.
+        Only the station has a ``peer_link``; a client gets compressed texts.
         """
         return (
-            source.label == "control" and not self.serving and not self._queue.empty()
+            self.peer_link is not None
+            and source.label == "control"
+            and not self.serving
+            and not self._queue.empty()
         )
 
     def begin_rigctl_admission(self) -> bool:
