@@ -105,12 +105,14 @@ from typing import (
 
 from ..ws import WS_OP_BINARY  # noqa: TID251
 from .transport import BackpressureSource  # noqa: TID251
+from .transport.peer_link import PeerLink  # noqa: TID251
 
 if TYPE_CHECKING:
     from ..runtime.local_tx_work import ReceivedWork  # noqa: TID251
     from .channel_attach import DataChannelSpec  # noqa: TID251
     from .server import WebServer  # noqa: TID251
     from .transport.connection import Connection  # noqa: TID251
+    from .transport.peer_link import Arrival  # noqa: TID251
 
 __all__ = [
     "API_CHANNEL_VERSION",
@@ -364,8 +366,7 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
             notes={
                 "method": "non-empty HTTP method",
                 "path": "origin-form, no query",
-                "sent_ms": "client monotonic ms at send; "
-                "absent or null when unstamped",
+                "sent_ms": "client monotonic ms at send; absent or null when unstamped",
             },
         ),
         "response_head": _payload_contract(
@@ -883,21 +884,17 @@ class _RequestState:
 
     The retained body is one bytearray bounded by bytes: every chunk —
     empty or 1 byte — is accounted by its length, so no sequence of
-    chunks can retain more than ``MAX_REQUEST_BODY_BYTES``. ``stale`` is
-    judged when REQ_HEAD arrives (MOR-6982); ``stamped`` says the head
-    carried a send stamp at all.
+    chunks can retain more than ``MAX_REQUEST_BODY_BYTES``.
     """
 
     __slots__ = (
+        "arrival",
         "buf",
         "cancelled",
         "dispatched",
         "end_event",
         "head",
         "received",
-        "stale",
-        "stale_age_ms",
-        "stamped",
         "task",
     )
 
@@ -907,9 +904,7 @@ class _RequestState:
     cancelled: bool
     dispatched: bool
     received: ReceivedWork | None
-    stale: bool
-    stale_age_ms: float | None
-    stamped: bool
+    arrival: Arrival | None
     task: asyncio.Task[None] | None
 
     def __init__(self, head: ApiRequestHead) -> None:
@@ -919,9 +914,7 @@ class _RequestState:
         self.cancelled = False
         self.dispatched = False
         self.received = None
-        self.stale = False
-        self.stale_age_ms = None
-        self.stamped = False
+        self.arrival = None
         self.task: asyncio.Task[None] | None = None
 
 
@@ -1054,28 +1047,12 @@ class ApiChannelHandler:
             return
         self._highest_id = request_id
         state = _RequestState(head)
-        self._judge_arrival(state)
+        link = getattr(self._conn, "peer_link", None)
+        if head.sent_ms is not None and isinstance(link, PeerLink):
+            state.arrival = link.judge(head.sent_ms)
         self._requests[request_id] = state
         self._in_flight += 1
         state.task = asyncio.ensure_future(self._serve_request(request_id, state))
-
-    def _judge_arrival(self, state: _RequestState) -> None:
-        """Judge a request when its REQ_HEAD arrives (MOR-6982).
-
-        A head carrying ``sent_ms`` is judged against the peer's break
-        memory at once; the verdict rides the request to dispatch. A head
-        without a stamp is never judged by this rule.
-        """
-        sent_ms = state.head.sent_ms
-        if sent_ms is None:
-            return
-        link = getattr(self._conn, "peer_link", None)
-        if link is None:
-            return
-        state.stamped = True
-        link.note_stamp(sent_ms)
-        state.stale = link.is_stale(sent_ms)
-        state.stale_age_ms = link.age_ms(sent_ms)
 
     def _on_body(self, request_id: int, payload: bytes) -> None:
         """Append one body chunk; past 1 MB the request fails ``too_large``.
@@ -1108,17 +1085,13 @@ class ApiChannelHandler:
         state.dispatched = True
         # Now, not in the request's own task: a heartbeat or a forced release
         # on another channel may be handled before that task runs.
-        received = self._server.note_received_work(
+        state.received = self._server.note_received_work(
             {name.lower(): value for name, value in state.head.headers.items()}.get(
                 "x-rigplane-controller"
             )
         )
-        if state.stamped:
-            # Stamps replace the heartbeat gap rule for their message.
-            received = received._replace(
-                stale=state.stale, in_doubt=False, stamped=True
-            )
-        state.received = received
+        if state.arrival is not None:  # knows better than the heartbeats
+            state.received = state.received._replace(in_doubt=False)
         state.end_event.set()
 
     def _on_cancel(self, request_id: int) -> None:
@@ -1159,9 +1132,7 @@ class ApiChannelHandler:
                 if state.cancelled:
                     return
                 body = bytes(state.buf)
-                status, headers, resp_body = await self._dispatch(
-                    state.head, body, state.received
-                )
+                status, headers, resp_body = await self._dispatch(state, body)
                 if state.cancelled:
                     return
                 await self._send_response(request_id, status, headers, resp_body)
@@ -1181,45 +1152,39 @@ class ApiChannelHandler:
             self._in_flight -= 1
 
     async def _dispatch(
-        self, head: ApiRequestHead, body: bytes, received: ReceivedWork | None
+        self, state: _RequestState, body: bytes
     ) -> tuple[int, dict[str, str], bytes]:
         """Answer one assembled request: 404 off-list, else shared HTTP.
 
-        A request whose send stamp judged it stale is refused with 503
+        A command that crossed a break of the link is refused with 503
         ``controller_not_ready`` (MOR-6982). The TX classifier refuses
         bodies before shared dispatch with 403
         ``controller_tx_unsupported``. Dedicated CW send and transmission
         ends pass through to the shared dispatch.
         """
+        head, arrival = state.head, state.arrival
         if not api_path_allowed(head.method, head.path):
             return 404, {}, b"404 Not Found"
-        from .web_routing import api_channel_tx_refusal, api_stale_refusal  # noqa: TID251
+        from .web_routing import api_channel_tx_refusal, api_runs_late  # noqa: TID251
 
         try:
             payload = json.loads(body) if body else None
         except (ValueError, RecursionError):
             payload = None
         if (
-            received is not None
-            and received.stale
-            and api_stale_refusal(head.method, head.path, payload) is not None
+            arrival is not None
+            and arrival.stale
+            and not api_runs_late(head.method, head.path, payload)
         ):
-            link = getattr(self._conn, "peer_link", None)
-            age: float | None = None
-            if link is not None and head.sent_ms is not None:
-                age = link.age_ms(head.sent_ms)
             logger.warning(
-                "api: stale %s %s refused, age %s ms",
-                head.method,
+                "api: %s refused, %d ms old: it crossed a break of the link",
                 head.path,
-                "?" if age is None else f"{age:.0f}",
+                arrival.age_ms,
             )
             return (
                 503,
                 {"Content-Type": "application/json"},
-                json.dumps(
-                    {"error": "controller_not_ready"}, separators=(",", ":")
-                ).encode(),
+                b'{"error":"controller_not_ready"}',
             )
         refusal = api_channel_tx_refusal(head.method, head.path, payload)
         if refusal is not None:
@@ -1236,7 +1201,7 @@ class ApiChannelHandler:
             head.headers,
             body,
             self._peer,
-            received,
+            state.received,
         )
 
     async def _send_response(

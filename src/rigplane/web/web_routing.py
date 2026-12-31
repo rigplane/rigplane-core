@@ -22,6 +22,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
+from rigplane.runtime._poller_types import is_tuner_stop
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
 from rigplane.runtime.local_tx_work import ReceivedWork, running_received_work
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -47,6 +48,7 @@ __all__ = [
     "ApiRoute",
     "api_channel_tx_refusal",
     "api_route_for_path",
+    "api_runs_late",
     "dispatch_http_request",
     "dispatch_http_with_controller_gate",
 ]
@@ -430,6 +432,24 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
                 return "controller_tx_unsupported"
         return None
     return None
+
+
+def api_runs_late(method: str, path: str, payload: object) -> bool:
+    """Whether an ``api`` request may run however old it is (MOR-6982).
+
+    Reads, taking control, and what ends or stops a transmission.
+    """
+    if method != "POST" or path in ("/api/v1/controller", "/api/v1/radio/cw/stop"):
+        return True
+    ends_transmission = _transmission_end_classifier(path)
+    if ends_transmission is not None and ends_transmission(payload):
+        return True
+    return (
+        path == "/api/v1/commands"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("params"), dict)
+        and is_tuner_stop(payload.get("name"), payload["params"].get("value"))
+    )
 
 
 # ---------------------------------------------------------------------------

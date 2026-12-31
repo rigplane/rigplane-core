@@ -714,10 +714,7 @@ class ManagedTxAuthority:
                 raise received
             controller_ticket = received or self._controller.capture()
             self._controller.validate_positive(controller_ticket)
-            if action == "transmit_on" and (
-                received_in_doubt.get()
-                or self._controller.link_in_doubt(controller_ticket)
-            ):
+            if action == "transmit_on" and received_in_doubt.get():
                 # Nobody holds it, so its release would not follow (MOR-6805).
                 logger.warning("transmit_on refused: sent before or in a link gap")
                 raise ControllerError("controller_not_ready", 503)

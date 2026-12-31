@@ -43,8 +43,10 @@ from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
     data_channels_for,
+    decode_sent_mark,
     encode_deflated_text,
 )
+from .peer_link import Arrival, PeerLink  # noqa: TID251
 
 if TYPE_CHECKING:
     from aiortc import (  # type: ignore[import-not-found]
@@ -131,6 +133,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
         *,
         text_channel: RTCDataChannel | None = None,
         media_channels: Sequence[RTCDataChannel] = (),
+        peer_link: PeerLink | None = None,
     ) -> None:
         super().__init__()
         # The peer's live list of lossy channels, shared by its connections.
@@ -138,7 +141,15 @@ class WebRtcDataChannelConnection(CloseNotifier):
         self._channel = channel
         self._text_channel = channel if text_channel is None else text_channel
         self._pc = pc
-        self._queue: asyncio.Queue[tuple[int, bytes] | object] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, bytes, Arrival | None] | object] = (
+            asyncio.Queue()
+        )
+        self.peer_link = peer_link
+        #: The client marks each text with its send time (``sent_clock``).
+        self.sent_clock = False
+        self._sent_ms: int | None = None
+        #: What the mark said about the message ``recv()`` returned last.
+        self.arrival: Arrival | None = None
         self._rigctl_attach_pending = False
         self._rigctl_send_ready = asyncio.Event() if channel.label == "rigctl" else None
         if self._rigctl_send_ready is not None:
@@ -155,6 +166,12 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
         def _on_message(message: str | bytes) -> None:
             if self._closed:
+                return
+            if self.sent_clock and isinstance(message, bytes):
+                try:
+                    self._sent_ms = decode_sent_mark(message)
+                except ValueError as exc:
+                    logger.debug("WebRTC: %s on %r", exc, source.label)
                 return
             rigctl = self._rigctl_send_ready is not None
             if rigctl and (
@@ -177,7 +194,11 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if rigctl and len(payload) > RIGCTL_MAX_FRAME_BYTES:
                 self.abort()
                 return
-            self._queue.put_nowait((opcode, payload))
+            arrival = None
+            if self._sent_ms is not None and self.peer_link is not None:
+                arrival = self.peer_link.judge(self._sent_ms)
+            self._sent_ms = None
+            self._queue.put_nowait((opcode, payload, arrival))
 
         def _on_close() -> None:
             self._mark_closed()
@@ -233,7 +254,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             self._closed and self._rigctl_send_ready is not None
         ):
             raise EOFError("data channel closed")
-        opcode, payload = item  # type: ignore[misc]
+        opcode, payload, self.arrival = item  # type: ignore[misc]
         return opcode, payload
 
     async def send_text(self, text: str) -> None:

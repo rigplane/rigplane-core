@@ -223,6 +223,7 @@ from ..runtime_helpers import (  # noqa: TID251
     runtime_capabilities,
 )
 from ..transport import BackpressureSource, Connection  # noqa: TID251
+from ..transport.peer_link import Arrival  # noqa: TID251
 from ...ws import WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -878,6 +879,23 @@ class _PendingControlCommand:
     is_current: Callable[[], bool] | None = None
     #: Whether the controller link was in doubt when the frame was received.
     in_doubt: bool = False
+    #: It crossed a break of the link: only its refusal is sent, in its turn.
+    refused: bool = False
+
+
+def _runs_late(name: object, params: object) -> bool:
+    """Whether a command may run however old it is (MOR-6982).
+
+    Reads, and what ends or stops a transmission.
+    """
+    if not isinstance(name, str) or not isinstance(params, dict):
+        return True  # malformed: answered as today
+    return (
+        name.startswith("get_")
+        or name == "stop_cw_text"
+        or is_tuner_stop(name, params.get("value"))
+        or is_typed_transmission_end_command(name, params)
+    )
 
 
 def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
@@ -1384,6 +1402,13 @@ class ControlHandler:
                 return
             msg, ptt_key, stop = item.msg, item.ptt_key, item.stop
             name = msg.get("name")
+            if item.refused:
+                await self._send_command_failure(
+                    msg.get("id", ""),
+                    str(name),
+                    ControllerError("controller_not_ready", 503),
+                )
+                continue
             if _starts_local_tx_work(msg):
                 if stop is not None and not stop.done():
                     await asyncio.wait((stop,))
@@ -1644,6 +1669,24 @@ class ControlHandler:
         elif commands is None:
             await self._handle_message(msg)
         else:
+            # A plain socket has no stamps, a data channel only from a client
+            # that sends them.
+            arrival = getattr(self._ws, "arrival", None)
+            if not isinstance(arrival, Arrival):
+                arrival = None
+            if (
+                arrival is not None
+                and arrival.stale
+                and kind == "cmd"
+                and not _runs_late(msg.get("name"), msg.get("params") or {})
+            ):
+                logger.warning(
+                    "control: %s refused, %d ms old: it crossed a break of the link",
+                    msg.get("name"),
+                    arrival.age_ms,
+                )
+                commands.put_nowait(_PendingControlCommand(msg, refused=True))
+                return
             authority = self._managed_tx_authority
             commands.put_nowait(
                 _PendingControlCommand(
@@ -1653,7 +1696,8 @@ class ControlHandler:
                     authority.receive_work()
                     if authority is not None and _starts_local_tx_work(msg)
                     else None,
-                    self._ticket is not None
+                    arrival is None  # a stamp knows better than the heartbeats
+                    and self._ticket is not None
                     and self._ticket.authority.link_in_doubt(self._ticket),
                 )
             )

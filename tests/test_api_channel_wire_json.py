@@ -64,10 +64,7 @@ def _conform(payload: str, obj: Any) -> None:
             continue
         assert (
             (wire_type == "string | null" and (value is None or isinstance(value, str)))
-            or (
-                wire_type == "integer | null"
-                and (value is None or type(value) is int)
-            )
+            or (wire_type == "integer | null" and (value is None or type(value) is int))
             or (wire_type.startswith('"') and value == wire_type.strip('"'))
             or (wire_type == "integer" and type(value) is int)
             or (wire_type == "boolean" and isinstance(value, bool))
@@ -120,14 +117,14 @@ def test_payload_contracts_conform_to_real_parsers_and_encoders() -> None:
     stamped = ApiRequestHead.parse(b'{"method": "GET", "path": "/", "sent_ms": 12}')
     assert stamped.sent_ms == 12
     _conform("request_head", json.loads(stamped.encode()))
-    for bad in (b'{"method": "GET", "path": "/", "sent_ms": "12"}',
-                b'{"method": "GET", "path": "/", "sent_ms": true}',
-                b'{"method": "GET", "path": "/", "sent_ms": 1.5}'):
+    for bad in (
+        b'{"method": "GET", "path": "/", "sent_ms": "12"}',
+        b'{"method": "GET", "path": "/", "sent_ms": true}',
+        b'{"method": "GET", "path": "/", "sent_ms": 1.5}',
+    ):
         with pytest.raises(ValueError):
             ApiRequestHead.parse(bad)
-    assert "sent_ms" not in json.loads(
-        ApiRequestHead("GET", "/", {}, {}).encode()
-    )
+    assert "sent_ms" not in json.loads(ApiRequestHead("GET", "/", {}, {}).encode())
     # attach_frame: keyed channels demand a key; the keyless "api"
     # channel also accepts null or omitted — the row must say that.
     keyed = {

@@ -323,7 +323,8 @@ ever gets text.
 A client that adds `"sent_clock": true` to its `control` attach frame sends,
 before each of its text messages, one binary message of 8 bytes: its
 monotonic milliseconds, unsigned big-endian (see `rigplane.encode_sent_mark`
-— it marks the NEXT text message only). The station answers commands the
+— it marks the NEXT text message only). Start with the first text after the
+station's `hello`. The station answers commands the
 network cut delayed with `controller_not_ready` instead of running them; see
 [stale commands](#stale-commands) below. A station that does not know the
 field ignores it, and a client that does not send it keeps today's behaviour
@@ -418,9 +419,8 @@ except a body that only ends a transmission or stops one; `rigctl` v2
 writes (including `T 1`) answer `RPRT -9`. Releases and stops are never
 refused, delayed or dropped, and a held PTT that survives a break stays
 held. Each refusal is logged once as a warning with the command name and
-its age in ms. A message that carries a stamp replaces the heartbeat gap
-rule for itself; without a stamp nothing is judged by this rule, and HTTP
-over TCP keeps the heartbeat gap rule.
+its age in ms. For a stamped message this rule replaces the heartbeat gap rule;
+messages without a stamp and HTTP over TCP keep the heartbeat gap rule.
 
 #### Optional session-ended observation
 

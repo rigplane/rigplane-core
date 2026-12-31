@@ -205,9 +205,12 @@ def test_an_attach_with_the_field_asks_for_stamped_texts() -> None:
     assert "sent_clock" not in json.loads(frame)
     stamped = rigplane.ClientChannelParams("key-1", sent_clock=True)
     assert json.loads(stamped.to_attach_frame())["sent_clock"] is True
-    assert rigplane.ClientChannelParams.from_attach_frame(
-        stamped.to_attach_frame().encode()
-    ) == stamped
+    assert (
+        rigplane.ClientChannelParams.from_attach_frame(
+            stamped.to_attach_frame().encode()
+        )
+        == stamped
+    )
 
 
 def test_send_mark_round_trips() -> None:
