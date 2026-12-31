@@ -17,6 +17,7 @@ from rigplane.core.radio_protocol import (
 )
 from rigplane.core.state_pipeline_contracts import FieldPath, Observation
 from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import RADIO_READBACK_SOURCES
 from rigplane.core.tx_safety import (
     RadioTx,
     TxOutcome,
@@ -309,7 +310,10 @@ class ManagedTxComposition:
             await self._ensure_current_locked()
 
     def _on_observation(self, observation: Observation) -> None:
-        if observation.path == _PTT_PATH:
+        if (
+            observation.path == _PTT_PATH
+            and observation.source.source in RADIO_READBACK_SOURCES
+        ):
             self._authority.note_radio_reading()
 
     def radio_tx_since(self, since: float) -> bool:

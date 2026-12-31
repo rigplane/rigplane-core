@@ -76,7 +76,7 @@ from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
-from rigplane.runtime.managed_tx_effect_lane import ReleaseLinkTiming
+from rigplane.runtime.managed_tx_effect_lane import ReleaseLinkTiming, note_received
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -4516,6 +4516,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         and reading.value is False
                         and reading.failure is None
                     ):
+                        note_received(is_current)
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)

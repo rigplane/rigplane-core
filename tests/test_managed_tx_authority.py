@@ -685,7 +685,9 @@ async def test_ptt_up_after_unconfirmed_tot_release_is_sent(
         probe.answers = True
         lane.results.extend([ActuationResult.UNCERTAIN] * 20)
         await virtual_clock.elapse_until(
-            lambda: fence.unrecorded_tx, limit=20, description="unconfirmed TOT release"
+            lambda: managed.snapshot_nowait().state.notice is not None,
+            limit=20,
+            description="unconfirmed TOT release",
         )
         state = (await managed.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
