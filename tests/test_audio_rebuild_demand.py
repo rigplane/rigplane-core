@@ -981,6 +981,52 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
+async def test_tx_on_idle_served_stream_rearms_held_rx(
+    demanded_radio: IcomRadio,
+) -> None:
+    """TX on an already-served idle stream must re-arm held RX demand.
+
+    With ``auto_recover_audio=False`` a reconnect tears the audio leg
+    down without re-arming the held session subscription; the background
+    serve then publishes a fresh but IDLE stream. Opening TX on it used
+    to skip the re-arm (the "stream identity changed" check saw the same
+    stream) and incoming RX stayed discarded. The re-arm is decided from
+    the actual RX leg state, so TX brings the held leg back live.
+    """
+    radio = demanded_radio
+    session = radio.audio_session
+    sub = await session.subscribe_rx("held-across-reconnect")
+
+    # The reconnect teardown: the audio leg is gone while the session
+    # subscription survives, and nothing re-arms it (auto-recovery off).
+    await radio._teardown_audio_transport()
+    assert radio._audio_stream is None
+    assert session.rx_demand == 1
+
+    # The background serve finishes first: a fresh IDLE transport and
+    # stream with no RX reader, inbound audio discarded.
+    await radio._ensure_audio_transport(reestablish=False)
+    stream = radio._audio_stream
+    transport = radio._audio_transport
+    assert stream is not None and stream.state is AudioState.IDLE
+    assert transport is not None
+    assert transport._discard_data_packets is True
+
+    try:
+        await radio.start_tx()
+        assert stream.state is AudioState.TRANSMITTING
+        assert stream._rx_task is not None and not stream._rx_task.done()
+        assert stream._rx_callback == session.bus._on_opus_packet
+        transport._handle_packet(_make_audio_bytes(b"after-tx-rearm", send_seq=1))
+        packet = await sub.get(timeout=2.0)
+        assert packet is not None and packet.data == b"after-tx-rearm"
+    finally:
+        await radio.stop_tx()
+        await sub.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
 @pytest.mark.parametrize(
     "ingress", ["session", "direct", "direct_pcm", "direct_opus", "full_duplex"]
 )

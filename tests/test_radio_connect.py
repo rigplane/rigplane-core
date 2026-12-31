@@ -22,11 +22,12 @@ from rigplane.radio import (
     TOKEN_ACK_SIZE,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.audio import AudioState
 from rigplane.audio.route import AudioConfigSource
 from rigplane.profiles import RadioProfile
 from rigplane.runtime._control_phase import ControlPhaseRuntime, _session_reject_hint
 from rigplane.runtime import session_lifecycle as session_lifecycle_module
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
     AttemptResult,
@@ -845,6 +846,59 @@ class TestConnectReadiness:
         assert mt.disconnected is True
 
 
+class _StubAudioTransport:
+    """Audio endpoint stub: claims the pending socket without discovery.
+
+    The background LAN-audio serve (MOR-6892) opens the audio transport
+    through the production ``_ensure_audio_transport``; this stub stands
+    in for the discovery handshake (no radio, no real socket use) while
+    keeping the ownership transfer real: the pending socket is consumed
+    and a transport plus stream are published.
+    """
+
+    def __init__(self) -> None:
+        self.connect_calls: list[tuple[str, int, object]] = []
+        self.consumed_sock: object | None = None
+        self.disconnect_count = 0
+        self.send_seq = 0
+        self.my_id = 0x00010002
+        self.remote_id = 0xDEADBEEF
+        self._udp_transport: object | None = None
+        self._discard_data_packets = False
+
+    async def connect(
+        self,
+        host: str,
+        port: int,
+        *,
+        local_host: str | None = None,
+        local_port: int = 0,
+        sock: object | None = None,
+    ) -> None:
+        self.connect_calls.append((host, port, sock))
+        self.consumed_sock = sock
+        self._udp_transport = object()
+
+    async def send_tracked(self, data: bytes) -> None:
+        self.send_seq += 1
+
+    def discard_pending_audio(self) -> None:
+        return None
+
+    def start_ping_loop(self) -> None:
+        pass
+
+    def start_retransmit_loop(self) -> None:
+        pass
+
+    def start_idle_loop(self) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        self.disconnect_count += 1
+        self._udp_transport = None
+
+
 class TestConnectSessionRejection:
     @pytest.mark.asyncio
     async def test_persistent_busy_rejection_raises_never_ready(self) -> None:
@@ -923,6 +977,7 @@ class TestConnectSessionRejection:
         second_audio_sock = _FakeSocket(("192.168.2.194", 50005))
         timeout_civ_transport = TimeoutCivTransport()
         success_civ_transport = ConnectMockTransport()
+        audio_transport = _StubAudioTransport()
 
         with (
             patch.object(
@@ -968,6 +1023,16 @@ class TestConnectSessionRejection:
                 "rigplane.transport.IcomCivTransport",
                 side_effect=[timeout_civ_transport, success_civ_transport],
             ),
+            # The background serve (MOR-6892) opens the audio endpoint once
+            # the successful attempt is up; stub the handshake (no radio,
+            # no real socket use) so the ownership transfer stays hermetic.
+            # The real endpoint cannot run here: it calls setblocking()
+            # on the pending socket, which these fakes do not have.
+            patch(
+                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
+                return_value=audio_transport,
+            ),
+            patch.object(radio, "_start_audio_watchdog"),
             patch(
                 "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
                 new=AsyncMock(),
@@ -990,6 +1055,11 @@ class TestConnectSessionRejection:
             # RELEASES the partial attempt, then retries CONNECTING in-process.
             # The second attempt succeeds.
             await radio.connect()
+            await await_until(
+                lambda: radio._audio_serve_task is None,
+                timeout=10.0,
+                description="audio serve publishing the transport",
+            )
 
         # Two control connects (one per CONNECTING attempt).
         assert mt.connect_count == 2
@@ -1005,9 +1075,21 @@ class TestConnectSessionRejection:
         assert second_audio_sock.close_count == 0
         assert radio._civ_transport is success_civ_transport
         assert radio._civ_sock_pending is None
-        assert radio._audio_sock_pending is second_audio_sock
+        # New ownership (MOR-6892): the serve opened the audio endpoint on
+        # the successful attempt, so the pending audio socket was
+        # transferred to the audio transport instead of lingering for a
+        # lazy start_rx/start_tx.
+        assert len(audio_transport.connect_calls) == 1
+        assert audio_transport.connect_calls[0][0] == "192.168.1.100"
+        assert audio_transport.connect_calls[0][1] == radio._audio_port
+        assert audio_transport.consumed_sock is second_audio_sock
+        assert radio._audio_sock_pending is None
+        assert radio._audio_transport is audio_transport
+        assert radio._audio_stream is not None
+        assert radio._audio_stream.state == AudioState.IDLE
 
         await radio.disconnect()
+        assert audio_transport.disconnect_count == 1
 
     @pytest.mark.asyncio
     async def test_stereo_codec_fallback_succeeds(self) -> None:
@@ -1693,6 +1775,120 @@ class TestConnectSessionRejection:
         ]
         assert radio._audio_codec == AudioCodec.PCM_1CH_16BIT
         assert radio.audio_stream_contract.rx_codec_source == AudioConfigSource.FALLBACK
+
+
+class TestConnectAudioServeEpoch:
+    @pytest.mark.asyncio
+    async def test_connect_paused_across_soft_disconnect_serves_no_audio(
+        self,
+    ) -> None:
+        """A soft disconnect mid-connect must not be followed by audio.
+
+        The connect marks the link CONNECTED before the CI-V readiness
+        wait; a soft disconnect completing during that wait tears the
+        session down (advancing the CI-V generation) while the old
+        connect continues on the no-identity-reply path. The background
+        serve is bound to the connect's epochs, so nothing is published:
+        no audio transport, no stream, no serve task.
+        """
+        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        mt = ConnectMockTransport()
+        radio._ctrl_transport = mt
+        # The control session is established and is retained by the soft
+        # disconnect below, so the resumed connect reads the no-answer
+        # (rather than the link-moved-on) identity path.
+        mt._udp_transport = object()
+        civ_sock = _FakeSocket(("192.168.2.194", 50002))
+        audio_sock = _FakeSocket(("192.168.2.194", 50003))
+        entered_wait = asyncio.Event()
+        release_wait = asyncio.Event()
+
+        class GatedCivTransport(ConnectMockTransport):
+            async def wait_for_ingress_ready(self, timeout: float = 5.0) -> bool:
+                entered_wait.set()
+                await release_wait.wait()
+                return True
+
+        civ_transport = GatedCivTransport()
+        civ_transport._udp_transport = object()
+        audio_endpoint = _StubAudioTransport()
+
+        with (
+            patch.object(
+                radio._control_phase,
+                "_resolve_local_bind_host",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "rigplane._control_phase._socket.socket",
+                side_effect=[civ_sock, audio_sock],
+            ),
+            patch.object(
+                radio._control_phase,
+                "_wait_for_packet",
+                new=AsyncMock(return_value=_build_login_response()),
+            ),
+            patch.object(radio._control_phase, "_send_token_ack", new=AsyncMock()),
+            patch.object(
+                radio._control_phase,
+                "_receive_guid",
+                new=AsyncMock(return_value=b"\x00" * 16),
+            ),
+            patch.object(radio._control_phase, "_send_conninfo", new=AsyncMock()),
+            patch.object(
+                radio._control_phase,
+                "_receive_civ_port",
+                new=AsyncMock(return_value=50002),
+            ),
+            patch.object(
+                radio._control_phase, "_flush_queue", new=AsyncMock(return_value=0)
+            ),
+            patch.object(radio._control_phase, "_start_token_renewal"),
+            patch.object(radio._control_phase, "_start_watchdog"),
+            patch.object(radio._civ_runtime, "start_pump"),
+            patch.object(radio._civ_runtime, "start_data_watchdog"),
+            patch.object(radio._civ_runtime, "start_worker"),
+            patch(
+                "rigplane.transport.IcomCivTransport",
+                return_value=civ_transport,
+            ),
+            # The serve must never reach the audio endpoint here; stub it
+            # so a launch would publish (and the test would fail) instead
+            # of tripping on the fakes' missing setblocking().
+            patch(
+                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
+                return_value=audio_endpoint,
+            ),
+            patch.object(radio, "_start_audio_watchdog"),
+            # The radio answers nothing on CI-V: the resumed connect takes
+            # the no-identity-reply path to the serve launch.
+            patch.object(
+                radio,
+                "_read_lan_identity_payload",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
+                new=AsyncMock(),
+            ),
+            patch("rigplane._control_phase.asyncio.sleep", new=AsyncMock()),
+        ):
+            connect_task = asyncio.create_task(radio._control_phase._connect_once())
+            await asyncio.wait_for(entered_wait.wait(), timeout=10.0)
+            await radio.soft_disconnect()
+            release_wait.set()
+            await asyncio.wait_for(connect_task, timeout=10.0)
+            await await_until(
+                lambda: radio._audio_serve_task is None,
+                timeout=10.0,
+                description="audio serve task settling",
+            )
+
+        assert audio_endpoint.connect_calls == []
+        assert radio._audio_transport is None
+        assert radio._audio_stream is None
+        assert radio._audio_serve_task is None
+        await radio.disconnect()
 
 
 class TestStartupBusyHoldBudget:

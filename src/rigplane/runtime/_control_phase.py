@@ -521,6 +521,15 @@ class ControlPhaseRuntime:
             civ_rt.advance_generation("connect")
         else:
             h._advance_civ_generation("connect")
+        # MOR-6892 serve binds to THIS connect: capture the CI-V
+        # generation and owner-stop epoch just advanced to. A soft
+        # disconnect (or any owner stop) that lands during the readiness
+        # wait below advances the generation again; the launch at the end
+        # of this function -- and the serve task itself -- must then
+        # stand down instead of publishing a transport that survives the
+        # teardown.
+        serve_civ_epoch = h._civ_epoch
+        serve_owner_stop_epoch = h._owner_stop_epoch
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
             civ_rt.retire_pump()
@@ -585,10 +594,23 @@ class ControlPhaseRuntime:
         # the advertised local socket in the background — handshake,
         # ping/idle/retransmit loops and the audio open request, but no
         # audio device, decoder, RX reader or TX. Fail-soft: a radio that
-        # never answers on audio still keeps CAT.
+        # never answers on audio still keeps CAT. The launch is bound to
+        # this connect's epochs: a teardown that landed during the
+        # readiness wait above means the link this connect opened is
+        # gone, so no serve is launched against the retained control
+        # session.
         launch_audio_serve = getattr(h, "_launch_audio_serve", None)
         if launch_audio_serve is not None:
-            launch_audio_serve()
+            if (
+                h._civ_epoch == serve_civ_epoch
+                and h._owner_stop_epoch == serve_owner_stop_epoch
+            ):
+                launch_audio_serve(serve_civ_epoch, serve_owner_stop_epoch)
+            else:
+                logger.debug(
+                    "LAN audio serve not launched: connect superseded "
+                    "during CI-V readiness wait"
+                )
         h._has_connected_once = True
         logger.info(
             "Connected to %s (control=%d, civ=%d)",

@@ -192,15 +192,19 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
     async def _start_tx_stream_locked(self) -> None:
         self._check_connected()
-        previous_stream = self._audio_stream
         await self._ensure_audio_transport(reestablish=False)
         assert self._audio_stream is not None
         session = getattr(self, "_audio_session", None)
         if (
-            self._audio_stream is not previous_stream
-            and session is not None
+            session is not None
             and session.rx_demand > 0
+            and self._audio_stream.state == AudioState.IDLE
         ):
+            # The RX leg itself is down: an idle stream serves no reader,
+            # so a held RX subscription -- e.g. carried across a reconnect
+            # the background serve then re-opened for -- would stay
+            # discarded once TX claims the stream. A live RECEIVING leg
+            # needs no re-arm.
             await session._rearm_rx()
         await self._audio_stream.start_tx()
 
@@ -955,8 +959,11 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             # the queue would grow and overflow-warn, so incoming audio
             # DATA is discarded while pings and retransmits are still
             # answered. start_rx clears this; stop_rx sets it again; a
-            # TX-only start leaves it set.
+            # TX-only start leaves it set. Anything already queued --
+            # e.g. audio that arrived during discovery -- is drained at
+            # the switch so a CAT-only session keeps an empty queue.
             transport._discard_data_packets = True
+            transport.discard_pending_audio()
             transport.start_ping_loop()
             transport.start_retransmit_loop()
             transport.start_idle_loop()
@@ -985,7 +992,11 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # Serve the audio channel for the whole LAN session (MOR-6892)
     # ------------------------------------------------------------------
 
-    def _launch_audio_serve(self) -> None:
+    def _launch_audio_serve(
+        self,
+        civ_epoch: int | None = None,
+        owner_stop_epoch: int | None = None,
+    ) -> None:
         """Serve the LAN audio channel in the background for this session.
 
         Called once control and CI-V are up. The serve opens the single
@@ -997,18 +1008,51 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         launches never double-open; a failed serve only warns (the
         session's CAT is unaffected) and a later ``start_rx`` /
         ``start_tx`` retries as before.
+
+        The launch is bound to the CI-V generation / owner-stop epoch of
+        the connect that launches it: a serve that runs after its connect
+        was torn down (soft disconnect, owner stop) publishes nothing.
+        Callers that do not name a connect default to the current epochs.
         """
         task = getattr(self, "_audio_serve_task", None)
         if task is not None and not task.done():
             return
+        if civ_epoch is None:
+            civ_epoch = getattr(self, "_civ_epoch", None)
+        if owner_stop_epoch is None:
+            owner_stop_epoch = getattr(self, "_owner_stop_epoch", None)
         self._audio_serve_task = asyncio.create_task(
-            self._serve_audio_channel(), name="lan-audio-serve"
+            self._serve_audio_channel(civ_epoch, owner_stop_epoch),
+            name="lan-audio-serve",
         )
 
-    async def _serve_audio_channel(self) -> None:
+    async def _serve_audio_channel(
+        self,
+        civ_epoch: int | None = None,
+        owner_stop_epoch: int | None = None,
+    ) -> None:
         """Background body behind :meth:`_launch_audio_serve`."""
         try:
+            if (
+                getattr(self, "_civ_epoch", None) != civ_epoch
+                or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
+            ):
+                # Its connect was already torn down before this task ran.
+                return
             await self._ensure_audio_transport(reestablish=False)
+            if (
+                getattr(self, "_civ_epoch", None) != civ_epoch
+                or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
+            ):
+                # Ownership moved on while discovery ran: this session no
+                # longer owns the radio, so the just-published transport
+                # and stream must not survive the teardown that already
+                # ran -- take them down instead of serving them.
+                logger.debug(
+                    "LAN audio serve superseded during discovery; "
+                    "tearing down instead of serving"
+                )
+                await self._teardown_audio_transport()
         except Exception as exc:
             logger.warning(
                 "LAN audio channel unavailable at %s:%d (%s); "
@@ -1022,12 +1066,13 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 self._audio_serve_task = None
 
     async def _cancel_audio_serve(self) -> None:
-        """Cancel a pending audio serve; idempotent and exception-safe.
+        """Cancel a pending audio serve and join it.
 
         Every session end (disconnect, release, soft disconnect, audio
         teardown) runs this so a serve still discovering never outlives
         the session or publishes its transport to a torn-down radio.
-        Never cancels the calling task itself.
+        Never cancels the calling task itself; a cancellation of the
+        caller that lands while joining still propagates.
         """
         task = getattr(self, "_audio_serve_task", None)
         if task is None or task is asyncio.current_task():
@@ -1035,5 +1080,9 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._audio_serve_task = None
         if not task.done():
             task.cancel()
-            with _suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise

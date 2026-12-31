@@ -741,3 +741,110 @@ async def test_stopped_rx_discards_audio_and_restart_queues_again() -> None:
         queued.append(transport._packet_queue.get_nowait())
     assert [struct.unpack_from("<H", pkt, 6)[0] for pkt in queued] == [6, 7, 8]
     await host.stop_rx()
+
+
+@pytest.mark.asyncio
+async def test_serve_idle_switch_drains_audio_queued_during_discovery(
+    monkeypatch,
+) -> None:
+    """Audio queued during discovery must not linger for a CAT-only session.
+
+    A CAT-only session never starts an RX reader, so packets that arrive
+    during the handshake would sit in the queue. Switching the fresh
+    transport to idle discard (MOR-6892 serve) drains them instead.
+    """
+
+    async def queuing_connect(
+        transport: IcomTransport,
+        host: str,
+        port: int,
+        *,
+        local_host: str | None = None,
+        local_port: int = 0,
+        sock: socket.socket | None = None,
+    ) -> None:
+        await _connect_fd_only(
+            transport,
+            host,
+            port,
+            local_host=local_host,
+            local_port=local_port,
+            sock=sock,
+        )
+        for _ in range(3):
+            transport._packet_queue.put_nowait(b"\x00" * 64)
+
+    monkeypatch.setattr(IcomTransport, "connect", queuing_connect, raising=True)
+
+    srv = _StaleFdHost()
+    sock, port = _reserve_audio_socket()
+    srv._audio_sock_pending = sock
+    srv._audio_local_port = port
+    try:
+        await srv._ensure_audio_transport()
+        transport = srv._audio_transport
+        assert transport is not None
+        assert transport._discard_data_packets is True
+        assert transport._packet_queue.qsize() == 0
+    finally:
+        await srv._teardown_audio_transport()
+
+
+@pytest.mark.asyncio
+async def test_cancel_audio_serve_propagates_caller_cancellation(
+    monkeypatch,
+) -> None:
+    """Joining the serve must not swallow the caller's own cancel (MOR-6892).
+
+    ``_cancel_audio_serve`` joins the child serve task; only the child's
+    own cancellation is swallowed. A cancellation of the caller landing
+    during that join propagates to the caller.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_connect(
+        transport: IcomTransport,
+        host: str,
+        port: int,
+        *,
+        local_host: str | None = None,
+        local_port: int = 0,
+        sock: socket.socket | None = None,
+    ) -> None:
+        transport.send_seq = 0
+        entered.set()
+        await release.wait()
+        await _connect_fd_only(
+            transport,
+            host,
+            port,
+            local_host=local_host,
+            local_port=local_port,
+            sock=sock,
+        )
+
+    monkeypatch.setattr(IcomTransport, "connect", gated_connect, raising=True)
+
+    srv = _StaleFdHost()
+    sock, port = _reserve_audio_socket()
+    srv._audio_sock_pending = sock
+    srv._audio_local_port = port
+    srv._launch_audio_serve()
+    serve = srv._audio_serve_task
+    assert serve is not None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        cancel_task = asyncio.create_task(srv._cancel_audio_serve())
+        await await_until(
+            lambda: serve.cancelling() > 0 or serve.done(),
+            timeout=2.0,
+            description="serve cancellation delivered",
+        )
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+    finally:
+        release.set()
+        await asyncio.gather(serve, return_exceptions=True)
+        await srv._teardown_audio_transport()
