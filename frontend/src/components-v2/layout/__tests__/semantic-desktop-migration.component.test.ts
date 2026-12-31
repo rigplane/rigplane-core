@@ -40,9 +40,6 @@ const h = vi.hoisted(() => {
     ...box,
     audio,
     authoritySubscribers,
-    // MOR-6737: the MOD-input TX preflight the desktop drag column renders
-    // below the TX panel as its follower. Mutable so the new describe can
-    // show the banner.
     modInputGuard: { visible: false, sourceLabel: null as string | null },
     runtime: {
     onTxAudioDied: () => () => {},
@@ -91,8 +88,6 @@ vi.mock('$lib/stores/layout.svelte', () => ({
   cycleLayoutMode: vi.fn(),
   setLayoutMode: vi.fn(),
 }));
-// MOR-6737: the MOD-input preflight's own adapter — stubbed so the new
-// describe drives the banner's real trigger (`visible`) without a live guard.
 vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
   deriveModInputTxGuardProps: () => h.modInputGuard,
   getModInputTxGuardHandlers: () => ({ onSetLan: vi.fn(), onDismiss: vi.fn() }),
@@ -1443,11 +1438,11 @@ describe("the SDR face's zones are placed as five regions (MOR-2231, batch 5)", 
     expect(root.querySelector('.desktop-controls-center .content-row')).not.toBeNull();
   });
 
-  it.each(['sdr-test', 'desktop-v2'] as const)('%s keeps failed TX recovery beside a usable unkey', async (skinId) => {
+  it.each(['sdr-test', 'desktop-v2'] as const)('%s shows failed TX recovery and keeps unkey usable', async (skinId) => {
     txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
     const root = render(skinId);
     const right = root.querySelector('.desktop-controls-right')!;
-    expect(right.querySelectorAll('[data-testid="tx-fault-recovery"]')).toHaveLength(1);
+    expect(root.querySelectorAll('.desktop-controls-center [data-testid="tx-fault-recovery"]')).toHaveLength(1);
     const unkey = right.querySelector<HTMLButtonElement>('[data-testid="rx-tx-unkey"]')!;
     expect(unkey.disabled).toBe(false);
     unkey.focus();
@@ -3094,169 +3089,39 @@ describe('scopeControls is zone-owned on desktop-v2, retiring the toolbar fact-b
   });
 });
 
-/**
- * MOR-6737 — the desktop TX followers must never move a transmit key.
- *
- * The drag column once rendered the MOD-input banner (and the TX
- * fault-recovery line) ABOVE the TX panel, so when either appeared
- * mid-transmit the whole panel — KEY and UNKEY — shifted down about one
- * banner height under the operator's finger. Both now ride one follow
- * wrapper that carries the TX panel's own drag style, so the pair sorts
- * immediately below the panel whatever saved position the panel sits at.
- *
- * Layout model pinned here (jsdom has no flex layout): the right column is
- * `display: flex; flex-direction: column` and every panel sorts by its
- * inline `order` (the saved index), ties broken by DOM order. The tests
- * below replay exactly that: a stable sort of the column's direct children
- * by inline order, then DOM position.
- */
-describe('the TX followers never move the desktop transmit keys (MOR-6737)', () => {
-  // The column child that owns an element: the direct flex item whose inline
-  // `order` decides where the whole subtree sorts.
-  const topChildOf = (column: Element, el: Element): Element => {
-    let node: Element = el;
-    while (node.parentElement !== null && node.parentElement !== column) {
-      node = node.parentElement;
-    }
-    return node;
-  };
-  const flexOrderOf = (el: Element): number => {
-    const match = (el.getAttribute('style') ?? '').match(/order:\s*(-?\d+)/);
-    return match ? Number(match[1]) : 0;
-  };
-  // The column as the browser lays it out: by inline order, DOM order on ties.
-  const visualSequence = (column: Element): Element[] =>
-    [...column.children].sort((a, b) => flexOrderOf(a) - flexOrderOf(b));
-  const rightColumnOf = (root: Element): Element =>
-    root.querySelector('.desktop-controls-right')!;
-
-  beforeEach(() => {
-    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
-    // A radio that also emits RX AUDIO: the reorder tests need a real panel
-    // saved ahead of TX, and the bare `capsFor()` default self-gates the
-    // audio family away (same S9 pattern as the suppression suites above).
-    h.caps = {
-      ...(capsFor('2/main_sub') as object),
-      capabilities: [
-        ...((capsFor('2/main_sub') as Capabilities).capabilities as string[]),
-        'af_level',
-      ],
-    } as Capabilities;
-  });
-
+describe('desktop TX notice ownership (MOR-6737)', () => {
   afterEach(() => {
     h.modInputGuard = { visible: false, sourceLabel: null };
   });
 
-  it('renders the warning with its words on desktop-v2', () => {
-    const root = render('desktop-v2');
-    const warning = root.querySelector('[data-testid="mod-input-tx-warning"]');
-    expect(warning, 'the MOD-input warning is missing — the order test below proves nothing').not.toBeNull();
-    expect(warning!.textContent).toContain('MOD input is ACC');
-    expect(root.querySelector('[data-testid="mod-input-set-lan"]')).not.toBeNull();
-  });
-
-  it('places the warning after UNKEY in the right column', () => {
-    const root = render('desktop-v2');
-    const right = rightColumnOf(root);
-    const unkey = right.querySelector('[data-testid="rx-tx-unkey"]')!;
-    const warning = right.querySelector('[data-testid="mod-input-tx-warning"]')!;
-    expect(unkey, 'no UNKEY in the right column — the test proves nothing').not.toBeNull();
-    expect(warning, 'no warning in the right column — the test proves nothing').not.toBeNull();
-    // The banner must not precede the transmit keys in the same flow: while
-    // it stands above them, appearing mid-transmit pushes UNKEY down under
-    // the finger that is about to stop.
-    expect(unkey.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // ... and it rides the follow wrapper, the one flex item that sorts with
-    // the TX panel rather than in the page flow above it.
-    const follow = warning.closest('.tx-unit-follow');
-    expect(follow, 'the warning is not inside the TX follow wrapper').not.toBeNull();
-    expect(follow!.parentElement).toBe(right);
-  });
-
-  it('shows no warning and no follow wrapper while the preflight is satisfied', () => {
-    h.modInputGuard = { visible: false, sourceLabel: null };
-    const root = render('desktop-v2');
-    expect(root.querySelectorAll('[data-testid="mod-input-tx-warning"]')).toHaveLength(0);
-    // No empty wrapper either: it would hold a flex gap open and shift every
-    // panel below it for nothing.
-    expect(root.querySelectorAll('.desktop-controls-right .tx-unit-follow')).toHaveLength(0);
-    expect(root.querySelector('.desktop-controls-right [data-testid="rx-tx-unkey"]')).not.toBeNull();
-  });
-
-  it('keeps the warning below the TX panel when another panel is dragged ahead of it', () => {
-    // TX saved third: DSP and RX AUDIO stand above it in the saved order.
-    localStorage.setItem('rigplane:right-panel-order', JSON.stringify([
-      'semantic-dsp', 'semantic-rx-audio', 'semantic-rx-tx', 'semantic-memory',
-      'semantic-cw', 'semantic-tx-aux', 'audio-scope',
-    ]));
-    const root = render('desktop-v2');
-    const right = rightColumnOf(root);
-    const unkey = right.querySelector('[data-testid="rx-tx-unkey"]')!;
-    const warning = right.querySelector('[data-testid="mod-input-tx-warning"]')!;
-    expect(unkey, 'no UNKEY in the right column — the test proves nothing').not.toBeNull();
-    expect(warning, 'no warning in the right column — the test proves nothing').not.toBeNull();
-    const txTop = topChildOf(right, unkey);
-    const warnTop = topChildOf(right, warning);
-    const audioTop = topChildOf(right, right.querySelector('[data-testid="rx-audio-surface"]')!);
-    // Non-vacuity: the saved order really applied — TX sorts third, with a
-    // real panel (RX AUDIO) standing one row above it.
-    expect(flexOrderOf(txTop), 'TX panel order (saved index 2)').toBe(2);
-    expect(flexOrderOf(audioTop), 'RX AUDIO panel order (saved index 1)').toBe(1);
-    // The one-unit contract: the wrapper carries the TX panel's own order and
-    // lands on the very next visual row, below every panel saved above TX.
-    expect(warnTop.classList.contains('tx-unit-follow')).toBe(true);
-    expect(flexOrderOf(warnTop)).toBe(flexOrderOf(txTop));
-    const sequence = visualSequence(right);
-    expect(sequence.indexOf(warnTop)).toBe(sequence.indexOf(txTop) + 1);
-    expect(sequence.indexOf(audioTop)).toBeLessThan(sequence.indexOf(txTop));
-    // Words and fix survive the move.
-    expect(warning.textContent).toContain('MOD input is ACC');
-    expect(warnTop.querySelector('[data-testid="mod-input-set-lan"]')).not.toBeNull();
-  });
-
-  it('keeps the TX fault-recovery line below the TX panel in a reordered column', () => {
-    h.modInputGuard = { visible: false, sourceLabel: null };
-    localStorage.setItem('rigplane:right-panel-order', JSON.stringify([
-      'semantic-dsp', 'semantic-rx-audio', 'semantic-rx-tx', 'semantic-memory',
-      'semantic-cw', 'semantic-tx-aux', 'audio-scope',
-    ]));
+  it.each([
+    ['.desktop-controls-right', 'rigplane:right-panel-order', 'semantic-rx-audio'],
+    ['.desktop-controls-left', 'rigplane:panel-order', 'semantic-filter'],
+    ['.standard-bottom-dock', 'rigplane:bottom-panel-order', 'semantic-meters'],
+  ])('shows both notices once outside the panel order with TX in %s', (column, storageKey, first) => {
+    localStorage.setItem('rigplane:right-panel-order', JSON.stringify(['semantic-rx-audio']));
+    localStorage.setItem(storageKey, JSON.stringify([first, 'semantic-rx-tx']));
+    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
     txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+
     const root = render('desktop-v2');
-    const right = rightColumnOf(root);
-    const faults = right.querySelectorAll('[data-testid="tx-fault-recovery"]');
-    expect(faults, 'no fault-recovery line in the right column — the test proves nothing').toHaveLength(1);
-    const unkey = right.querySelector('[data-testid="rx-tx-unkey"]')!;
-    expect(unkey, 'no UNKEY in the right column — the test proves nothing').not.toBeNull();
-    const txTop = topChildOf(right, unkey);
-    const faultTop = topChildOf(right, faults[0]);
-    // A release owed mid-transmit must not push UNKEY either: same unit,
-    // same order, next visual row after the TX panel.
-    expect(faultTop.classList.contains('tx-unit-follow')).toBe(true);
-    expect(flexOrderOf(faultTop)).toBe(flexOrderOf(txTop));
-    expect(flexOrderOf(txTop), 'TX panel order (saved index 2)').toBe(2);
-    const sequence = visualSequence(right);
-    expect(sequence.indexOf(faultTop)).toBe(sequence.indexOf(txTop) + 1);
+    expect(root.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    expect(root.querySelector(`${column} [data-panel-id="semantic-rx-tx"] [data-testid="rx-tx-unkey"]`))
+      .not.toBeNull();
+    const center = root.querySelector('.desktop-controls-center')!;
+    for (const id of ['tx-fault-recovery', 'mod-input-tx-warning', 'mod-input-set-lan', 'mod-input-dismiss']) {
+      const nodes = root.querySelectorAll(`[data-testid="${id}"]`);
+      expect(nodes, id).toHaveLength(1);
+      expect(center.contains(nodes[0]), id).toBe(true);
+    }
+    expect(center.querySelector('[data-testid="mod-input-tx-warning"]')?.textContent).toContain('MOD input is ACC');
+    expect(center.querySelector('[data-testid="mod-input-set-lan"]')?.textContent).toContain('Set LAN');
   });
 
-  it('stacks both followers below the TX panel with the fault line first', () => {
-    localStorage.setItem('rigplane:right-panel-order', JSON.stringify([
-      'semantic-dsp', 'semantic-rx-audio', 'semantic-rx-tx', 'semantic-memory',
-      'semantic-cw', 'semantic-tx-aux', 'audio-scope',
-    ]));
-    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+  it('shows the warning independently of recovery in the default layout', () => {
+    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
     const root = render('desktop-v2');
-    const right = rightColumnOf(root);
-    const follows = right.querySelectorAll(':scope > .tx-unit-follow');
-    expect(follows, 'the two followers must ride one wrapper').toHaveLength(1);
-    const fault = follows[0].querySelector('[data-testid="tx-fault-recovery"]');
-    const warning = follows[0].querySelector('[data-testid="mod-input-tx-warning"]');
-    expect(fault, 'fault line missing from the follow wrapper').not.toBeNull();
-    expect(warning, 'warning missing from the follow wrapper').not.toBeNull();
-    // Same stacking as every other composition: recovery first, banner after.
-    expect(fault!.compareDocumentPosition(warning!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const txTop = topChildOf(right, right.querySelector('[data-testid="rx-tx-unkey"]')!);
-    const sequence = visualSequence(right);
-    expect(sequence.indexOf(follows[0])).toBe(sequence.indexOf(txTop) + 1);
+    expect(root.querySelectorAll('.desktop-controls-center [data-testid="mod-input-tx-warning"]')).toHaveLength(1);
+    expect(root.querySelector('[data-testid="tx-fault-recovery"]')).toBeNull();
   });
 });
