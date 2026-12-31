@@ -22,7 +22,7 @@ gh-102433).
 
 MOR-1175 is what makes the declined-unkey case a decision rather than a gap:
 rigctld gets no privileged force-unkey, so a ``STALE`` release stays a no-op at
-the supervisor and the rig-left-keyed corner is covered by the other owner's
+the supervisor, refused when somebody else holds the lease (MOR-6926), and the rig-left-keyed corner is covered by the other owner's
 teardown and the max key-down watchdog instead.
 """
 
@@ -38,6 +38,11 @@ from typing import Any
 
 import pytest
 
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.tx_safety import (
     TxOutcome,
     TxOwner,
@@ -51,7 +56,7 @@ from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
-from rigplane.runtime.managed_tx_state import ActuationOperation
+from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.testing.timing import await_until
 from test_rigctl_ws_channel import _FakeWs, _channel, _send
 from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
@@ -225,28 +230,37 @@ async def test_an_unkey_gives_this_session_lease_back_and_reaches_the_rig(
     assert rig.radio.legacy_writes == []
 
 
-async def test_a_declined_unkey_reports_ok_and_writes_nothing(
+async def test_an_unkey_under_a_foreign_lease_is_refused_and_writes_nothing(
     managed: _MakeManaged, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Someone else's lease is not rigctld's to break (MOR-1175).
 
-    Two claims in one, and both are the ratified policy rather than an
-    accident. No write of any kind: rigctld has no privileged force, so
-    escalating a ``STALE`` release into a raw ``set_ptt(False)`` would end
-    another owner's over behind the supervisor's back. And ``RPRT 0``: the
-    command was processed and declined by policy, while WSJT-X reads a nonzero
-    RPRT mid-sequence as a hard rig-control failure.
+    No write of any kind: rigctld has no privileged force, so escalating a
+    ``STALE`` release into a raw ``set_ptt(False)`` would end another owner's
+    over behind the supervisor's back. And a refusal (MOR-6926): the rig
+    transmits, and ``RPRT 0`` would deny it.
     """
     rig = await managed(keyed_by=_OTHER)
 
     with caplog.at_level(logging.WARNING):
         resp = await rig.handler.execute(_ptt("0"), session_id=_SESSION)
 
-    assert resp.error == HamlibError.OK
+    assert resp.error == HamlibError.ERJCTED
     assert rig.wire == []
     assert rig.radio.legacy_writes == []
     assert rig.owner == _OTHER  # the foreign lease is untouched
     assert _warned(caplog, "declined the unkey")
+
+
+async def test_an_unkey_with_nothing_keyed_reports_ok(managed: _MakeManaged) -> None:
+    """No lease at all: nothing to end and nothing to deny."""
+    rig = await managed()
+
+    resp = await rig.handler.execute(_ptt("0"), session_id=_SESSION)
+
+    assert resp.error == HamlibError.OK
+    assert rig.wire == []
+    assert rig.radio.legacy_writes == []
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +718,25 @@ async def test_teardown_shuts_the_door_before_it_starts_retiring_sessions(
 
 
 @pytest.mark.timeout(30)
+async def test_an_unkey_under_a_latched_transmission_is_refused(
+    managed_ingress: Any,  # noqa: F811
+) -> None:
+    """The Transmit button has no PTT holder, but the radio transmits (MOR-6926)."""
+    rig = managed_ingress
+    receipt = await rig.authority.submit_transmit_on()
+    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+    await receipt.wait_settlement()
+    before = list(rig.lane.effects)
+
+    rig.writer.write(b"T 0\n")
+    await rig.writer.drain()
+
+    assert await rig.reader.readline() == b"RPRT -9\n"
+    assert rig.lane.effects == before
+    await (await rig.authority.submit_force_off()).wait_settlement()
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("same_session", [False, True], ids=["tcp", "session-channels"])
 async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
     managed_ingress: Any,  # noqa: F811
@@ -746,6 +779,17 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
             writers[index].close()
             await writers[index].wait_closed()
 
+    def radio_reports(tx: bool) -> None:
+        rig.store.apply_current(
+            Observation(
+                path=FieldPath.global_("tx_state", "ptt"),
+                value=tx,
+                source=SourceMetadata(source="test", provider="tests"),
+                timestamp_monotonic=asyncio.get_running_loop().time(),
+                max_age=1e9,
+            )
+        )
+
     try:
         assert await exchange(0, "T 1") == "RPRT 0\n"
         assert await exchange(0, "T 0") == "RPRT 0\n"
@@ -754,7 +798,13 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
         before = list(rig.lane.effects)
         clients = rig.server._client_count  # noqa: SLF001
 
-        assert await exchange(0, "T 0") == "RPRT 0\n"
+        # MOR-6926: nothing of its own to end, and the radio transmits.
+        radio_reports(True)
+        assert await exchange(0, "T 0") == "RPRT -9\n"
+        # Neither its earlier off nor its earlier key answers for the radio.
+        assert await exchange(0, "t") == "1\n"
+        radio_reports(False)
+        assert await exchange(0, "t") == "0\n"
         await close(0)
         await await_until(
             lambda: rig.server._client_count == clients - 1,  # noqa: SLF001

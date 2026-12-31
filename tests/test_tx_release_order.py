@@ -212,6 +212,8 @@ async def test_sibling_cat_release_revokes_a_key_waiting_in_the_queue(
     assert _ON not in desk.operations()
     assert desk.holder() is None
     assert keyer.ws.sent == ["RPRT -9\n"]
+    # MOR-6926: nothing was on the air, so the sibling's success is true.
+    assert sibling.ws.sent == ["RPRT 0\n", "RPRT 0\n"]  # the tuner, the off
 
 
 async def test_cat_release_revokes_a_received_web_press(desk: SimpleNamespace) -> None:
@@ -417,6 +419,8 @@ async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission
         free.set()
     await desk.clock.elapse(0)
     assert keyer.ws.sent == ["RPRT -9\n"]
+    # MOR-6926: the tuner, the cancelled key, the ended transmission.
+    assert sibling.ws.sent == ["RPRT 0\n"] * 3
     assert desk.operations() == [_ON, _OFF]
 
 
@@ -493,6 +497,8 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     await desk.clock.elapse(0)
     assert desk.holder() == (_OWNER if sent else None)
     assert wire.written == ([_ON] if sent else [_OFF])
+    # MOR-6926: success is answered only where the off ended something.
+    assert sibling.ws.sent == ["RPRT -9\n" if sent else "RPRT 0\n"]
     if sent:
         assert keyer.ws.sent == ["RPRT 0\n"]
         await (await desk.authority.submit_force_off()).wait_settlement()
@@ -616,6 +622,8 @@ async def test_release_leaves_another_owners_press_and_hold(
     await stranger.send("T 0")
     assert desk.holder() == _OWNER
     assert desk.operations() == [_ON]
+    # MOR-6926: only the off under the running transmission is refused.
+    assert stranger.ws.sent == ["RPRT 0\n", "RPRT -9\n"]
 
 
 async def test_a_press_received_after_the_release_keys(desk: SimpleNamespace) -> None:
