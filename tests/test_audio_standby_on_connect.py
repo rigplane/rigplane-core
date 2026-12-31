@@ -591,13 +591,48 @@ async def test_stop_rx_drops_packet_queued_during_stop() -> None:
 
         async def stop_rx_with_late_packet() -> None:
             await orig_stop_rx()
-            # Exactly the window before stop_rx sets the discard flag:
-            # the stream is stopped, so this DATA datagram is queued.
+            # The discard flag is already set before the await, so this
+            # DATA datagram arriving while the stream stops is dropped.
             standby._handle_packet(standby._build_control(ptype=0, seq=0))  # noqa: SLF001
 
         stream.stop_rx = stop_rx_with_late_packet  # type: ignore[method-assign]
         await radio.stop_rx()
         assert standby._packet_queue.qsize() == 0  # noqa: SLF001
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator streams RX audio for seconds")
+async def test_stop_rx_during_restart_keeps_new_rx_live() -> None:
+    """A start_rx racing an in-flight stop_rx must stay live (MOR-7001)."""
+    sim = MockIcomRadio(enable_audio=True, substream_discovery="ping")
+    async with _session(sim) as radio:
+        standby = await _await_audio_standby(radio)
+        first: list = []
+        await radio.start_rx(first.append)
+        assert radio._audio_transport is standby  # noqa: SLF001
+        stream = radio._audio_stream  # noqa: SLF001
+        assert stream is not None
+        second: list = []
+        orig_stop_rx = stream.stop_rx
+
+        async def stop_rx_with_restart() -> None:
+            await orig_stop_rx()
+            # The stream is IDLE and the old stop has not resumed yet:
+            # a concurrent start_rx re-arms live RX in this window.
+            await radio.start_rx(second.append)
+
+        stream.stop_rx = stop_rx_with_restart  # type: ignore[method-assign]
+        try:
+            await radio.stop_rx()
+            assert standby._discard_data_packets is False  # noqa: SLF001
+            await await_until(
+                lambda: any(packet is not None for packet in second),
+                timeout=10.0,
+                description="restarted RX delivers live audio",
+            )
+        finally:
+            stream.stop_rx = orig_stop_rx  # type: ignore[method-assign]
+            await radio.stop_rx()
 
 
 @pytest.mark.timeout(60)
