@@ -26,12 +26,10 @@ Rows:
 4. only the audio port cut while keyed, control and CI-V alive: the
    user's OFF still reaches the radio within 1 s, and after the audio
    link returns no PTT ON is written;
-5. the echo of our own OFF write arrives but the radio stays keyed:
-   Core must not publish a confirmed receive (the radio-level pin is
-   ``test_civ_write_echo_lan.py`` ``echo-stays-keyed``; nothing covers
-   it at this page-document level, so the row lives here);
-   5b. after that, the same client's next OFF reaches the radio;
-   5c. if nobody presses anything, the key's time limit still sends OFF;
+5. the echo of our own OFF arrives but the radio stays keyed (MOR-7035,
+   pin: ``test_civ_write_echo_lan.py`` echo-stays-keyed): 5a pins the echo
+   moment itself (strict xfail); 5 the rest once a real read arrived (no
+   clean receive while keyed); 5b the next OFF lands; 5c the TOT sends OFF.
 6. USB serial: the device stops answering and then disappears while
    keyed, then returns — same assertions as row 1.
 
@@ -53,6 +51,7 @@ import contextlib
 import sys
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +68,10 @@ from rigplane.backends.ic705.serial import XieguSerialRadio  # noqa: E402
 from rigplane.backends.icom7610.drivers.serial_civ_link import (  # noqa: E402
     SerialCivLink,
 )
+from rigplane.core.tx_observation import (  # noqa: E402
+    OBSERVED_PTT_PATH,
+    project_observed_ptt,
+)
 from rigplane.profiles import get_radio_profile  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.runtime.managed_tx_authority import ReleaseVerdict  # noqa: E402
@@ -76,6 +79,7 @@ from rigplane.runtime.managed_tx_config import (  # noqa: E402
     ManagedTxTotConfigStore,
 )
 from rigplane.testing.timing import await_until  # noqa: E402
+from rigplane.web.managed_tx_view import build_managed_tx_view  # noqa: E402
 from rigplane_testkit.icom import (  # noqa: E402
     FaultPlan,
     FaultRule,
@@ -623,6 +627,190 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         await _tear_down_stack(stack)
 
 
+class _EchoMomentWatch:
+    """Catch the write-echo PTT moment as events, never timed samples.
+
+    ``StateStore.subscribe_observations`` fires synchronously for every
+    accepted observation before any broadcast throttling (the hook
+    ``TxMeterLog`` uses for the same reason), so the OFF echo and the
+    first real readback after the unkey cannot be missed the way a 0.1 s
+    sample can. The echo lands in the shared command store in the radio
+    frame task, strictly before the OFF write settles and the authority
+    clears the owed release — so the document is rebuilt on every
+    ``ManagedTxAuthority.subscribe_changes`` notification (also
+    synchronous, and safe to read from: ``snapshot_nowait`` plus the
+    store snapshot take no lock and run no ``await``) with
+    ``build_managed_tx_view``, the same producer the HTTP endpoint
+    serves (MOR-4279). Every rebuild while the newest PTT observation
+    still comes from ``write_echo`` is kept; the first one that claims
+    a clean receive is the MOR-7035 moment: the defect, pinned. A real
+    readback only counts once the echo came first, so a poll reply that
+    was already in flight at the unkey can never open the sampling
+    gate inside the echo window.
+    """
+
+    def __init__(self, stack: _Stack) -> None:
+        self._store = stack.web.command_state_store
+        self._authority = stack.composition.authority
+        self._tx_readback = (
+            "tx_readback" in stack.web._projected_runtime_capabilities()  # noqa: SLF001
+        )
+        self.echo_seen = asyncio.Event()
+        self.real_read_seen = asyncio.Event()
+        self.defect_seen = asyncio.Event()
+        self.echo_window_documents: list[dict[str, Any]] = []
+        self.armed_at = 0.0
+        self._unsubscribe_store = self._store.subscribe_observations(
+            self._note_observation
+        )
+        self._unsubscribe_authority = self._authority.subscribe_changes(
+            self._note_authority_change
+        )
+
+    def arm(self) -> None:
+        """Only observations from now on count (drops pre-unkey polls)."""
+        self.armed_at = time.monotonic()
+        self.echo_seen.clear()
+        self.real_read_seen.clear()
+        self.defect_seen.clear()
+        self.echo_window_documents.clear()
+
+    def _rebuild_document(self) -> tuple[dict[str, Any], str | None]:
+        snapshot = self._store.snapshot()
+        try:
+            source: str | None = snapshot.field(OBSERVED_PTT_PATH).source.source
+        except KeyError:
+            source = None
+        return (
+            build_managed_tx_view(
+                self._authority.snapshot_nowait(),
+                project_observed_ptt(snapshot),
+                sampled_at=datetime.now(UTC),
+                tx_readback_supported=self._tx_readback,
+            ),
+            source,
+        )
+
+    def _note_observation(self, observation: Any) -> None:
+        if observation.path != OBSERVED_PTT_PATH:
+            return
+        if observation.timestamp_monotonic < self.armed_at:
+            return
+        if observation.source.source == "write_echo":
+            self.echo_seen.set()
+        elif self.echo_seen.is_set():
+            self.real_read_seen.set()
+
+    def _note_authority_change(self) -> None:
+        if not self.echo_seen.is_set() or self.defect_seen.is_set():
+            return
+        document, source = self._rebuild_document()
+        if source != "write_echo":
+            return
+        self.echo_window_documents.append(document)
+        if _is_clean_receive(document):
+            self.defect_seen.set()
+
+    def close(self) -> None:
+        self._unsubscribe_store()
+        self._unsubscribe_authority()
+
+
+# ---------------------------------------------------------------------------
+# Row 5a: the document at the echo moment (MOR-7035, strict xfail)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="MOR-7035: the echo of our own OFF is shown as the radio's state",
+)
+@pytest.mark.realtime(reason="real UDP simulator, real poll and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_echoed_off_momentarily_published_as_receive(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 5a: at the echo moment the document claims a clean receive.
+
+    Right after the unkey, while the newest PTT observation in the state
+    store still comes from ``write_echo``, the page document says receive
+    (``_is_clean_receive``). The assertion is the MOR-7035 defect, so it
+    fails until the fix; a missing echo is a ``RuntimeError`` instead, so
+    a broken harness can never count as the expected failure.
+    """
+    cell_id = f"g7250-lan-echo-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        writes = len(sim.ptt_set_writes)
+
+        # From here the radio echoes every de-key write but stays keyed
+        # (the radio-level echo-stays-keyed shape).
+        sim.ignored_civ_commands.add((0x1C, 0x00))
+        watch = _EchoMomentWatch(stack)
+        try:
+            watch.arm()
+            await _unkey_lane(cell_id, client)
+            try:
+                await await_until(
+                    lambda: watch.defect_seen.is_set()
+                    or watch.real_read_seen.is_set(),
+                    timeout=10.0,
+                    description="the settled release while the echo is newest",
+                )
+            except AssertionError:
+                if not watch.echo_seen.is_set():
+                    raise RuntimeError(
+                        f"{cell_id}: no write-echo PTT observation arrived"
+                    ) from None
+                raise RuntimeError(
+                    f"{cell_id}: the release never settled after the unkey"
+                ) from None
+            if not watch.echo_window_documents:
+                if not watch.echo_seen.is_set():
+                    raise RuntimeError(
+                        f"{cell_id}: no write-echo PTT observation arrived"
+                    )
+                raise RuntimeError(
+                    f"{cell_id}: a real readback beat the release settle, "
+                    "so the echo window closed before the defect could show"
+                )
+            clean = [
+                document
+                for document in watch.echo_window_documents
+                if _is_clean_receive(document)
+            ]
+            if clean:
+                assert not _is_clean_receive(clean[0]), (
+                    f"{cell_id}: echo of our own OFF published as receive: "
+                    f"{clean[0]}"
+                )
+            print(f"[{cell_id}] echo moment no longer published as receive")
+        finally:
+            watch.close()
+            sim.ignored_civ_commands.discard((0x1C, 0x00))
+
+        # The radio honours de-keys again; force_off unkeys it for real.
+        status, reply = await _http_json(
+            stack.web.port,
+            "POST",
+            "/api/v1/managed-transmit/command",
+            {"operation": "force_off"},
+        )
+        assert status == 202, reply
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+        assert sim.ptt_set_writes[writes:][0][1] is False
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
 # ---------------------------------------------------------------------------
 # Row 5: the echo of our own OFF arrives but the radio stays keyed
 # ---------------------------------------------------------------------------
@@ -640,6 +828,8 @@ async def test_lan_echoed_off_without_unkey_never_publishes_receive(
     radio-level pin is ``test_civ_write_echo_lan.py``
     ``echo-stays-keyed`` (echo projects OFF, the readback corrects it
     to ON); this row covers the page document, which nothing else does.
+    Sampling starts only after a real (non-echo) PTT readback arrived,
+    so no sample can land on the echo of our own OFF (MOR-7035, row 5a).
     """
     cell_id = f"g7250-lan-kept-{lane}"
     stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
@@ -654,8 +844,20 @@ async def test_lan_echoed_off_without_unkey_never_publishes_receive(
         # From here the radio echoes every de-key write but stays keyed
         # (the radio-level echo-stays-keyed shape).
         sim.ignored_civ_commands.add((0x1C, 0x00))
+        watch = _EchoMomentWatch(stack)
         try:
+            watch.arm()
             await _unkey_lane(cell_id, client)
+            try:
+                await await_until(
+                    watch.real_read_seen.is_set,
+                    timeout=10.0,
+                    description="a real PTT readback after the unkey",
+                )
+            except AssertionError:
+                raise RuntimeError(
+                    f"{cell_id}: no real PTT readback arrived after the unkey"
+                ) from None
             keyed_samples = 0
             on_samples = 0
             end = time.monotonic() + 12.0
@@ -676,6 +878,7 @@ async def test_lan_echoed_off_without_unkey_never_publishes_receive(
             )
             print(f"[{cell_id}] kept TX never published as receive")
         finally:
+            watch.close()
             sim.ignored_civ_commands.discard((0x1C, 0x00))
 
         # The radio honours de-keys again; force_off unkeys it for real.
