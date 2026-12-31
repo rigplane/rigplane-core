@@ -22,12 +22,11 @@ from rigplane.radio import (
     TOKEN_ACK_SIZE,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
-from rigplane.audio import AudioState
 from rigplane.audio.route import AudioConfigSource
 from rigplane.profiles import RadioProfile
 from rigplane.runtime._control_phase import ControlPhaseRuntime, _session_reject_hint
 from rigplane.runtime import session_lifecycle as session_lifecycle_module
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
     AttemptResult,
@@ -846,59 +845,6 @@ class TestConnectReadiness:
         assert mt.disconnected is True
 
 
-class _StubAudioTransport:
-    """Audio endpoint stub: claims the pending socket without discovery.
-
-    The background LAN-audio serve (MOR-6892) opens the audio transport
-    through the production ``_ensure_audio_transport``; this stub stands
-    in for the discovery handshake (no radio, no real socket use) while
-    keeping the ownership transfer real: the pending socket is consumed
-    and a transport plus stream are published.
-    """
-
-    def __init__(self) -> None:
-        self.connect_calls: list[tuple[str, int, object]] = []
-        self.consumed_sock: object | None = None
-        self.disconnect_count = 0
-        self.send_seq = 0
-        self.my_id = 0x00010002
-        self.remote_id = 0xDEADBEEF
-        self._udp_transport: object | None = None
-        self._discard_data_packets = False
-
-    async def connect(
-        self,
-        host: str,
-        port: int,
-        *,
-        local_host: str | None = None,
-        local_port: int = 0,
-        sock: object | None = None,
-    ) -> None:
-        self.connect_calls.append((host, port, sock))
-        self.consumed_sock = sock
-        self._udp_transport = object()
-
-    async def send_tracked(self, data: bytes) -> None:
-        self.send_seq += 1
-
-    def discard_pending_audio(self) -> None:
-        return None
-
-    def start_ping_loop(self) -> None:
-        pass
-
-    def start_retransmit_loop(self) -> None:
-        pass
-
-    def start_idle_loop(self) -> None:
-        pass
-
-    async def disconnect(self) -> None:
-        self.disconnect_count += 1
-        self._udp_transport = None
-
-
 class TestConnectSessionRejection:
     @pytest.mark.asyncio
     async def test_persistent_busy_rejection_raises_never_ready(self) -> None:
@@ -977,7 +923,6 @@ class TestConnectSessionRejection:
         second_audio_sock = _FakeSocket(("192.168.2.194", 50005))
         timeout_civ_transport = TimeoutCivTransport()
         success_civ_transport = ConnectMockTransport()
-        audio_transport = _StubAudioTransport()
 
         with (
             patch.object(
@@ -1023,16 +968,11 @@ class TestConnectSessionRejection:
                 "rigplane.transport.IcomCivTransport",
                 side_effect=[timeout_civ_transport, success_civ_transport],
             ),
-            # The background serve (MOR-6892) opens the audio endpoint once
-            # the successful attempt is up; stub the handshake (no radio,
-            # no real socket use) so the ownership transfer stays hermetic.
-            # The real endpoint cannot run here: it calls setblocking()
-            # on the pending socket, which these fakes do not have.
-            patch(
-                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
-                return_value=audio_transport,
-            ),
-            patch.object(radio, "_start_audio_watchdog"),
+            # The LAN audio standby (MOR-6892) is established once the
+            # successful attempt is up, through the real endpoint: it
+            # fails soft on these fakes (no setblocking()) and releases
+            # the reserved socket, so the ownership transfer stays
+            # hermetic with no stub.
             patch(
                 "rigplane.runtime._control_phase.wait_for_radio_startup_ready",
                 new=AsyncMock(),
@@ -1055,11 +995,6 @@ class TestConnectSessionRejection:
             # RELEASES the partial attempt, then retries CONNECTING in-process.
             # The second attempt succeeds.
             await radio.connect()
-            await await_until(
-                lambda: radio._audio_serve_task is None,
-                timeout=10.0,
-                description="audio serve publishing the transport",
-            )
 
         # Two control connects (one per CONNECTING attempt).
         assert mt.connect_count == 2
@@ -1070,26 +1005,21 @@ class TestConnectSessionRejection:
         # audio socket from the timed-out attempt IS closed exactly once.
         assert first_civ_sock.close_count == 0
         assert first_audio_sock.close_count == 1
-        # The successful attempt's sockets are not closed (still in use).
+        # New ownership (MOR-6892): the standby consumed the successful
+        # attempt's reserved audio socket, then failed soft on the fake
+        # (no setblocking()) and released it: nothing lingers for a lazy
+        # start_rx/start_tx, and no transport or stream was published.
+        assert radio._audio_sock_pending is None
+        assert second_audio_sock.close_count == 1
+        assert radio._audio_standby is None
+        assert radio._audio_transport is None
+        assert radio._audio_stream is None
+        # The successful attempt's CI-V socket is not closed (still in use).
         assert second_civ_sock.close_count == 0
-        assert second_audio_sock.close_count == 0
         assert radio._civ_transport is success_civ_transport
         assert radio._civ_sock_pending is None
-        # New ownership (MOR-6892): the serve opened the audio endpoint on
-        # the successful attempt, so the pending audio socket was
-        # transferred to the audio transport instead of lingering for a
-        # lazy start_rx/start_tx.
-        assert len(audio_transport.connect_calls) == 1
-        assert audio_transport.connect_calls[0][0] == "192.168.1.100"
-        assert audio_transport.connect_calls[0][1] == radio._audio_port
-        assert audio_transport.consumed_sock is second_audio_sock
-        assert radio._audio_sock_pending is None
-        assert radio._audio_transport is audio_transport
-        assert radio._audio_stream is not None
-        assert radio._audio_stream.state == AudioState.IDLE
 
         await radio.disconnect()
-        assert audio_transport.disconnect_count == 1
 
     @pytest.mark.asyncio
     async def test_stereo_codec_fallback_succeeds(self) -> None:
@@ -1777,9 +1707,9 @@ class TestConnectSessionRejection:
         assert radio.audio_stream_contract.rx_codec_source == AudioConfigSource.FALLBACK
 
 
-class TestConnectAudioServeEpoch:
+class TestConnectAudioStandbyEpoch:
     @pytest.mark.asyncio
-    async def test_connect_paused_across_soft_disconnect_serves_no_audio(
+    async def test_connect_paused_across_soft_disconnect_opens_no_audio(
         self,
     ) -> None:
         """A soft disconnect mid-connect must not be followed by audio.
@@ -1787,9 +1717,10 @@ class TestConnectAudioServeEpoch:
         The connect marks the link CONNECTED before the CI-V readiness
         wait; a soft disconnect completing during that wait tears the
         session down (advancing the CI-V generation) while the old
-        connect continues on the no-identity-reply path. The background
-        serve is bound to the connect's epochs, so nothing is published:
-        no audio transport, no stream, no serve task.
+        connect continues on the no-identity-reply path. The standby
+        establishment is bound to the connect's epochs, so nothing
+        opens: no standby, no audio transport, no stream. The reserved
+        audio socket stays pending for the session teardown.
         """
         radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
@@ -1811,7 +1742,6 @@ class TestConnectAudioServeEpoch:
 
         civ_transport = GatedCivTransport()
         civ_transport._udp_transport = object()
-        audio_endpoint = _StubAudioTransport()
 
         with (
             patch.object(
@@ -1852,16 +1782,8 @@ class TestConnectAudioServeEpoch:
                 "rigplane.transport.IcomCivTransport",
                 return_value=civ_transport,
             ),
-            # The serve must never reach the audio endpoint here; stub it
-            # so a launch would publish (and the test would fail) instead
-            # of tripping on the fakes' missing setblocking().
-            patch(
-                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
-                return_value=audio_endpoint,
-            ),
-            patch.object(radio, "_start_audio_watchdog"),
             # The radio answers nothing on CI-V: the resumed connect takes
-            # the no-identity-reply path to the serve launch.
+            # the no-identity-reply path to the standby establishment gate.
             patch.object(
                 radio,
                 "_read_lan_identity_payload",
@@ -1878,16 +1800,15 @@ class TestConnectAudioServeEpoch:
             await radio.soft_disconnect()
             release_wait.set()
             await asyncio.wait_for(connect_task, timeout=10.0)
-            await await_until(
-                lambda: radio._audio_serve_task is None,
-                timeout=10.0,
-                description="audio serve task settling",
-            )
 
-        assert audio_endpoint.connect_calls == []
+        # The establishment gate read the moved epochs and stood down:
+        # no standby was attached, and the reserved socket was never
+        # consumed. (A launch would have failed soft on the fake instead
+        # of tripping, so the untouched pending socket is the assertion.)
+        assert radio._audio_standby is None
         assert radio._audio_transport is None
         assert radio._audio_stream is None
-        assert radio._audio_serve_task is None
+        assert radio._audio_sock_pending is audio_sock
         await radio.disconnect()
 
 

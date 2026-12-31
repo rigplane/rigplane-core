@@ -293,7 +293,7 @@ The central orchestrator. `IcomRadio` inherits from three mixins and manages:
 
 - Snapshot active audio state before disconnect
 - Resume audio streams after reconnect
-- Audio transport served for the whole session once control and CI-V are up
+- Audio channel kept alive (standby) for the whole session once control and CI-V are up; the stream still opens on demand
 
 ### `_connection_state.py` — Connection FSM
 

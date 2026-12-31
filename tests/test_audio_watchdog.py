@@ -72,7 +72,6 @@ class _FakeRadio:
         self._rebuild_resume_seqs: list[int | None] = []
         self._ensure_audio_calls: int = 0
         self._ensure_audio_exception: Exception | None = None
-        self._audio_tx_admission_lock = asyncio.Lock()
 
     async def _ensure_audio_transport(self) -> None:
         # The real rebuild restores ``_audio_resume_seq``; capture the
@@ -279,62 +278,6 @@ class TestAudioWatchdogRecovery:
 
         await _run_watchdog_n_ticks(radio, 2)
         # Should not raise
-
-    @pytest.mark.asyncio
-    async def test_teardown_holds_tx_admission_lock(self) -> None:
-        """The watchdog teardown must hold the TX admission lock (MOR-6892).
-
-        ``stop_rx`` makes the stream IDLE while the slot still names it;
-        a ``start_tx`` in that window would re-arm held RX demand on the
-        dying stream, which then waits forever. The whole teardown
-        (stream stops, transport disconnect, slot clears) must run under
-        ``_audio_tx_admission_lock``; the rebuild runs after the release.
-        """
-        radio = _FakeRadio()
-        radio._audio_transport = _FakeTransport(error_count=_THRESHOLD)
-        radio._audio_stream = _FakeAudioStream()
-        observed: dict[str, bool] = {}
-
-        stream = radio._audio_stream
-        original_stop_rx = stream.stop_rx
-        original_stop_tx = stream.stop_tx
-
-        async def stop_rx() -> None:
-            observed["stop_rx"] = radio._audio_tx_admission_lock.locked()
-            await original_stop_rx()
-
-        async def stop_tx() -> None:
-            observed["stop_tx"] = radio._audio_tx_admission_lock.locked()
-            await original_stop_tx()
-
-        stream.stop_rx = stop_rx  # type: ignore[method-assign]
-        stream.stop_tx = stop_tx  # type: ignore[method-assign]
-
-        transport = radio._audio_transport
-        original_disconnect = transport.disconnect
-
-        async def disconnect() -> None:
-            observed["disconnect"] = radio._audio_tx_admission_lock.locked()
-            await original_disconnect()
-
-        transport.disconnect = disconnect  # type: ignore[method-assign]
-
-        original_ensure = radio._ensure_audio_transport
-
-        async def ensure() -> None:
-            observed["ensure"] = radio._audio_tx_admission_lock.locked()
-            await original_ensure()
-
-        radio._ensure_audio_transport = ensure  # type: ignore[method-assign]
-
-        await _run_watchdog_n_ticks(radio, 1)
-
-        assert observed == {
-            "stop_rx": True,
-            "stop_tx": True,
-            "disconnect": True,
-            "ensure": False,
-        }
 
 
 class TestAudioWatchdogDisconnectDuringRecovery:

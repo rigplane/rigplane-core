@@ -82,7 +82,7 @@ This triggers the radio to send a **status packet** (0x50 bytes) containing:
 - **CI-V port** number (usually 50002)
 - **Audio port** number (usually 50003)
 
-Once control and CI-V are up, the library also opens the audio port in the background and serves it for the whole session (handshake, keep-alive, retransmits), even when nobody is listening — incoming audio is discarded until a listener starts. A radio that never answers on audio still keeps CAT.
+Once control and CI-V are up, the library also keeps the audio channel alive in the background for the whole session (discovery handshake, keep-alive pings), even when nobody is listening — the audio stream itself still opens on demand, and incoming audio is discarded until a listener starts. A radio that never answers on audio still keeps CAT.
 
 !!! important "GUID is Required"
     If the client doesn't echo the radio's GUID, the status packet will report CI-V port = 0, and commands won't work.
