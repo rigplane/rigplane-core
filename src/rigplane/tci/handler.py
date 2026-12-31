@@ -63,8 +63,8 @@ class TciHandler(Protocol):
         ...
 
     def on_closing(self) -> None:
-        """The session ends now; :meth:`on_disconnect` follows once its
-        tasks are joined. Synchronous, runs exactly once."""
+        """The connection closed; :meth:`on_disconnect` follows once the
+        session's tasks are joined. Synchronous, runs exactly once."""
 
     async def on_disconnect(self) -> None:
         """Release the session. Runs exactly once, survives one

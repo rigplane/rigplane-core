@@ -84,7 +84,8 @@ class TxKey:
     provider_generation: int | None
     expires_at_monotonic: float | None
     connection_generation: object | None
-    ticket: ControllerTicket | None
+    #: The refusal, when the controller did not admit the frame's sender.
+    ticket: ControllerTicket | ControllerError | None
     #: Its owner released after it was received.
     superseded: bool = False
     worker: asyncio.Task[Any] | None = None
@@ -497,10 +498,12 @@ class ManagedTxAuthority:
         the key is admitted or refused through :meth:`start_ptt_submission`,
         or given back with :meth:`drop_key`.
         """
-        ticket = None
+        ticket: ControllerTicket | ControllerError | None = None
         if self._controller is not None:
-            with contextlib.suppress(ControllerError):
+            try:
                 ticket = self._controller.capture()
+            except ControllerError as refusal:
+                ticket = refusal
         key = TxKey(
             channel,
             self._provider_generation,
@@ -702,9 +705,10 @@ class ManagedTxAuthority:
             raise ValueError("positive managed TX action is invalid")
         controller_ticket = None
         if self._controller is not None:
-            controller_ticket = (
-                key.ticket if key is not None else None
-            ) or self._controller.capture()
+            received = None if key is None else key.ticket
+            if isinstance(received, ControllerError):
+                raise received
+            controller_ticket = received or self._controller.capture()
             self._controller.validate_positive(controller_ticket)
             if controller_ticket.remote and (
                 action != "ptt_down" or controller_ticket.session_id != owner
@@ -1164,6 +1168,12 @@ class ManagedTxAuthority:
         if operation is not ActuationOperation.FORCE_RECEIVE:
             if self._shutdown_requested or self._provider_retiring:
                 return False
+            if self._started_by is not None:
+                key, epoch = self._started_by
+                closed = key.channel.closed
+                if epoch == token.effect_epoch and closed and closed.is_set():
+                    # The close reached the transport; its release follows.
+                    return False
             ticket = self._controller_effects.get(token)
             if ticket is None and self._controller is not None:
                 if self._controller.mode == "remote":

@@ -17,11 +17,13 @@ from collections.abc import AsyncIterator
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from rigplane.runtime import managed_tx_authority
+from rigplane.runtime.controller_authority import ControllerError
+from rigplane.runtime.managed_tx_authority import TxChannel
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock, await_until
@@ -469,6 +471,36 @@ async def test_a_release_between_admission_and_write_refuses_the_key(
     assert desk.holder() is None
 
 
+async def test_a_closed_channel_does_not_write_its_admitted_key(
+    desk: SimpleNamespace,
+) -> None:
+    lane, closed = desk.rig.lane, asyncio.Event()
+    channel = TxChannel(_OWNER, cat=True, closed=closed)
+    write = lane.block_next()
+    await desk.authority.start_ptt_submission(True, _OWNER, channel=channel)
+    await desk.clock.elapse(0)
+    assert lane.guards[-1]()
+    closed.set()
+    assert not lane.guards[-1]()
+    write.set()
+    await desk.authority.close_channel(channel)
+    assert desk.holder() is None
+
+
+async def test_a_key_refused_at_receipt_stays_refused(
+    desk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refuse = Mock(side_effect=ControllerError("controller_required"))
+    controller = SimpleNamespace(mode="local", capture=refuse)
+    monkeypatch.setattr(desk.authority, "_controller", controller)
+    key = desk.authority.receive_key(TxChannel(_OWNER))
+    controller.capture = Mock()
+    with pytest.raises(ControllerError, match="controller_required"):
+        desk.authority.start_ptt_submission(True, _OWNER, key=key)
+    controller.capture.assert_not_called()
+    desk.authority.drop_key(key)
+
+
 @pytest.mark.parametrize("release_from", ["web", "cat"])
 async def test_every_short_order_of_two_channels_and_a_release(
     desk: SimpleNamespace, release_from: str
@@ -528,6 +560,7 @@ async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
     )
     session.finish = AsyncMock()  # type: ignore[method-assign]
     wire: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
+    transport_closed = session._conn._mark_closed  # noqa: SLF001
     session._conn = SimpleNamespace(recv=wire.get)  # type: ignore[assignment]  # noqa: SLF001
     loops = [
         asyncio.create_task(session._reader_loop()),  # noqa: SLF001
@@ -544,6 +577,7 @@ async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
         gate=gate,
         clock=virtual_clock,
         receive=receive,
+        transport_closed=transport_closed,
         operations=lambda: [effect.operation for effect in lane.effects],
     )
     gate.set()
@@ -573,6 +607,18 @@ async def test_forced_release_revokes_a_received_tci_key(tci: SimpleNamespace) -
     tci.gate.set()
     await tci.clock.elapse(0)
     assert _ON not in tci.operations()
+
+
+async def test_a_tci_close_ends_the_transmission_before_its_tasks_are_joined(
+    tci: SimpleNamespace,
+) -> None:
+    await tci.receive("trx:0,true;")
+    await tci.receive("vfo:0,0,14074000;")
+    tci.transport_closed()
+    assert tci.authority.tx_holder_nowait() is None
+    await tci.clock.elapse(0)
+    assert not tci.gate.is_set()
+    assert tci.operations() == [_ON, _OFF]
 
 
 async def test_tci_release_revokes_the_key_received_before_it(
