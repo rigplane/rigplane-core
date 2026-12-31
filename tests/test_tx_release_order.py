@@ -37,11 +37,13 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxOutcome,
     ManagedTxRefusalReason,
 )
+from rigplane.runtime._poller_types import CommandQueue, SetFreq, SetTunerStatus
 from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
 from rigplane.web.transport import Connection
+from rigplane.web.web_routing import _handle_route_radio_post
 from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_authority import FakeConfigStore
 from test_rigctl_ws_channel import (
@@ -297,8 +299,9 @@ async def test_a_transmitting_channel_that_closes_revokes_received_cw_text(
     assert ran == []
 
 
-async def test_forced_release_revokes_a_tune_received_over_http(
-    desk: SimpleNamespace,
+@pytest.mark.parametrize("path", ["/api/v1/commands", "/api/v1/radio/cw/send"])
+async def test_forced_release_revokes_transmit_work_received_over_http(
+    desk: SimpleNamespace, path: str
 ) -> None:
     received: list[Any] = []
 
@@ -306,17 +309,32 @@ async def test_forced_release_revokes_a_tune_received_over_http(
         received.append(received_work_is_current.get())
 
     server = SimpleNamespace(
-        _radio=desk.rig.radio,
         _managed_tx_authority=lambda: desk.authority,
-        _run_http_commands=run,
+        _handle_http_commands=run,
+        _handle_radio_control=run,
     )
-    await WebServer._handle_http_commands(  # noqa: SLF001
-        cast(WebServer, server), "/api/v1/commands", cast(Any, None)
+    server.received_http_work = partial(
+        WebServer.received_http_work, cast(WebServer, server)
+    )
+    await _handle_route_radio_post(
+        cast(WebServer, server), cast(Any, None), "POST", path, None, None, None
     )
     (is_current,) = received
     assert is_current()
     await desk.authority.submit_force_off()
     assert not is_current()
+
+
+async def test_forced_release_cancels_no_ordinary_command() -> None:
+    queue = CommandQueue()
+    scope = received_work_is_current.set(lambda: False)
+    try:
+        tune = queue.put_ordered(SetTunerStatus(2))
+        frequency = queue.put_ordered(SetFreq(14_074_000))
+    finally:
+        received_work_is_current.reset(scope)
+    assert tune._work_is_current is not None  # noqa: SLF001
+    assert frequency._work_is_current is None  # noqa: SLF001
 
 
 async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission(
@@ -421,6 +439,50 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     assert keyer.ws.sent == (["RPRT 0\n"] if sent else ["RPRT -9\n"])
     if sent:
         await (await desk.authority.submit_force_off()).wait_settlement()
+
+
+async def test_sibling_cat_release_ends_a_web_key_that_was_not_sent_yet(
+    desk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, wire = asyncio.get_running_loop().time, _Wire()
+    monkeypatch.setattr(desk.authority, "_clock", now)
+    monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    web, keyer, sibling = desk.web("web-a"), desk.cat(), desk.cat()
+    wire.free.clear()
+    await web.receive("ptt_on")
+    worker = web.start_worker()
+    await desk.clock.elapse(0)
+    await keyer.send("T 1")
+    release = asyncio.create_task(sibling.send("T 0"))
+    await desk.clock.elapse(0)
+    wire.free.set()
+    await desk.clock.elapse(0)
+    await asyncio.gather(worker, release)
+    assert _ON not in wire.written
+    assert desk.holder() is None
+
+
+async def test_a_cat_program_hears_of_a_key_answered_just_after_its_time_limit(
+    desk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, wire = asyncio.get_running_loop().time, _Wire()
+    monkeypatch.setattr(desk.authority, "_clock", now)
+    monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    keyer = desk.cat()
+    wire.free.clear()
+    wire.answered.clear()
+    await keyer.send("T 1")
+    await desk.clock.elapse(1.95)
+    wire.free.set()
+    await desk.clock.elapse(0.1)
+    assert wire.written == [_ON]
+    assert keyer.ws.sent == []
+    wire.answered.set()
+    await desk.clock.elapse(0)
+    assert keyer.ws.sent == ["RPRT 0\n"]
+    assert desk.holder() == _OWNER
+    await keyer.send("T 0")
+    assert desk.holder() is None
 
 
 async def test_a_cat_close_releases_before_its_answer_gets_through(

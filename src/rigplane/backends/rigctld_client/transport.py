@@ -283,10 +283,6 @@ def _dump_state_preamp_index(lines: list[str]) -> int | None:
 _REFUSALS = frozenset({-1, -4, -9, -11, -12})
 
 
-class RigctldReplyError(CommandError):
-    """The daemon answered a write with something that is not a status."""
-
-
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
 
@@ -721,8 +717,12 @@ class RigctldTransport:
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
         tier: ExchangeTier | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
-        """Send a write command and require ``RPRT 0`` success."""
+        """Send a write command and require ``RPRT 0`` success.
+
+        ``on_written`` runs as soon as the daemon's socket took the command.
+        """
         entry_reader, entry_writer = self._reader, self._writer
         async with self._exchange(urgent=urgent, tier=tier) as (reader, writer):
 
@@ -739,7 +739,9 @@ class RigctldTransport:
             guard = write_is_current if is_current is not None else None
             self._require_write_currency(guard)
             await self._drain_stale(command, reader, writer)
-            await self._write_line(command, reader, writer, is_current=guard)
+            await self._write_line(
+                command, reader, writer, is_current=guard, on_written=on_written
+            )
             # Re-sync: do ONE blocking read for the server's response.
             # If it is not RPRT-shaped (stray value line that arrived in the
             # same transaction window), attempt non-blocking reads to find the
@@ -790,6 +792,7 @@ class RigctldTransport:
         writer: asyncio.StreamWriter | None,
         *,
         is_current: Callable[[], bool] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         if reader is None or writer is None or writer.is_closing():
             raise RadioConnectionError(
@@ -801,6 +804,8 @@ class RigctldTransport:
         self._require_write_currency(is_current)
         try:
             writer.write(f"{line}\n".encode("ascii"))
+            if on_written is not None:
+                on_written()
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
         except TimeoutError as exc:
             await self._close_connection(reader, writer)
@@ -866,7 +871,7 @@ class RigctldTransport:
         try:
             return raw.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError as exc:
-            raise RigctldReplyError(
+            raise CommandError(
                 f"External rigctld returned non-ASCII response to {command!r}."
             ) from exc
 
@@ -874,13 +879,13 @@ class RigctldTransport:
 def _parse_rprt(line: str, command: str) -> int:
     parts = line.split()
     if len(parts) != 2 or parts[0] != "RPRT":
-        raise RigctldReplyError(
+        raise CommandError(
             f"External rigctld returned malformed status for {command!r}: {line!r}."
         )
     try:
         return int(parts[1])
     except ValueError as exc:
-        raise RigctldReplyError(
+        raise CommandError(
             f"External rigctld returned malformed status for {command!r}: {line!r}."
         ) from exc
 

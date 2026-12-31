@@ -54,7 +54,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane, WriteCheck
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -692,6 +692,34 @@ async def test_managed_actuator_uses_canonical_rigctld_outcomes(
             )
             assert server.commands_seen == expected_commands
         finally:
+            await transport.close()
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_a_command_the_daemon_does_not_answer_counts_as_sent(on: bool) -> None:
+    behavior = FakeRigctldBehavior(silent_commands={"T 1" if on else "T 0"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        transport = RigctldTransport(host=server.host, port=server.port)
+        radio = RigctldClientRadio(host=server.host, transport=transport)
+        await transport.connect()
+        check = WriteCheck(ready=lambda: True, holds=lambda: True)
+        operation = (
+            ActuationOperation.PTT_ON if on else ActuationOperation.FORCE_RECEIVE
+        )
+        attempt = asyncio.create_task(
+            radio.actuate(EffectToken(7, 3, "attempt"), operation, is_current=check)
+        )
+        try:
+            await await_until(
+                lambda: bool(server.commands_seen),
+                timeout=5.0,
+                description="the daemon has the command",
+            )
+            assert check.written
+            assert not attempt.done()
+        finally:
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
             await transport.close()
 
 

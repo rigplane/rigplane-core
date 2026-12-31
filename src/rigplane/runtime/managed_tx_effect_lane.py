@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from rigplane.core.exceptions import CommandRejectedError
@@ -69,11 +70,24 @@ class WriteCheck:
         return self.ready()
 
 
-def note_written(is_current: Callable[[], bool] | None) -> None:
-    """A backend's report that the attempt's command left for the radio."""
+def note_written(is_current: Callable[[], bool] | None, written: bool = True) -> None:
+    """A backend's report that the attempt's command left for the radio.
+
+    ``written=False`` takes it back: a daemon in between said that the radio
+    may never have got the command.
+    """
     while isinstance(is_current, WriteCheck):
-        is_current.written = True
+        is_current.written = written
         is_current = is_current.origin
+
+
+def written_notice(
+    is_current: Callable[[], bool] | None,
+) -> Callable[[], None] | None:
+    """:func:`note_written` as a hook for the moment of the write, if wanted."""
+    if not isinstance(is_current, WriteCheck):
+        return None
+    return partial(note_written, is_current)
 
 
 def holds_after_write(

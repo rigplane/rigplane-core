@@ -43,6 +43,7 @@ from ...runtime.managed_tx_effect_lane import (
     ReleaseLinkTiming,
     attempt_cancellation,
     note_written,
+    written_notice,
 )
 from ...runtime.managed_tx_state import (
     AbortOperation,
@@ -53,7 +54,6 @@ from ...runtime.managed_tx_state import (
 from .transport import (
     _MODE_NAME,
     RigctldCommandError,
-    RigctldReplyError,
     RigctldControlSupport,
     RigctldLevelSupport,
     RigctldTransport,
@@ -1795,8 +1795,10 @@ class RigctldClientRadio:
         is_current: Callable[[], bool] | None = None,
     ) -> None:
         tier = ExchangeTier.URGENT if on else ExchangeTier.FORCE_RELEASE
+        on_written = written_notice(is_current)
+        notice = {} if on_written is None else {"on_written": on_written}
         await self._transport.command(
-            f"T {1 if on else 0}", is_current=is_current, tier=tier
+            f"T {1 if on else 0}", is_current=is_current, tier=tier, **notice
         )
 
     def abort_applicable(self, operation: AbortOperation) -> bool:
@@ -1857,11 +1859,8 @@ class RigctldClientRadio:
         except RigctldCommandError as exc:
             if exc.refused:
                 raise CommandRejectedError(str(exc)) from exc
+            note_written(is_current, False)  # e.g. an I/O error behind the daemon
             raise
-        except RigctldReplyError:
-            note_written(is_current)  # the daemon took it and answered nonsense
-            raise
-        note_written(is_current)
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:

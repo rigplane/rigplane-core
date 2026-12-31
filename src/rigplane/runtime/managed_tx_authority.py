@@ -570,15 +570,15 @@ class ManagedTxAuthority:
         """Whether a release from ``channel`` leaves the transmission alone.
 
         Only a CAT release can: it never ends what another CAT channel keyed,
-        and while a CAT key of the owner waits it cancels that key instead. An
-        admitted key still waits until its ON is written.
+        and while a CAT key of the owner waits it cancels that key instead. A
+        transmission begins with its written ON; until then it is a waiting key.
         """
         current = self._transmitting_key(channel.owner)
         if not channel.cat or current is None or current.channel is channel:
             return False
-        if current.channel.cat:
-            return not self._on_waits()
-        return bool(self._live_cat_keys(channel.owner))
+        if self._on_waits():
+            return False
+        return current.channel.cat or bool(self._live_cat_keys(channel.owner))
 
     def _start_release(self, channel: TxChannel) -> asyncio.Task[ManagedTxSubmission]:
         receipt: ManagedTxSubmission | None = None

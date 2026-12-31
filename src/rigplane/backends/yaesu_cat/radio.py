@@ -63,7 +63,7 @@ from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
-from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, note_written
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, written_notice
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -2623,7 +2623,7 @@ class YaesuCatRadio:
     ) -> ActuationResult:
         """Execute one profile-backed runtime-managed transmit operation."""
         del token
-        on_committed: Callable[[], None] | None = None
+        on_committed = written_notice(is_current)
         if operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON):
             command, params, tier = "set_ptt", {"state": "1"}, ExchangeTier.ORDINARY
         elif operation is ActuationOperation.FORCE_RECEIVE:
@@ -2673,7 +2673,6 @@ class YaesuCatRadio:
             return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
-        note_written(is_current)
         if operation is not ActuationOperation.FORCE_RECEIVE:
             return ActuationResult.ACCEPTED
         # MOR-2862: a Yaesu set is answered with silence, so ACCEPTED
