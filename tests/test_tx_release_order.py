@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from rigplane.core.exceptions import CommandError
 from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.local_tx_work import received_work_is_current
@@ -37,15 +38,16 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxOutcome,
     ManagedTxRefusalReason,
 )
-from rigplane.runtime._poller_types import CommandQueue, SetFreq, SetTunerStatus
+from rigplane.runtime._poller_types import validate_command_queue_entry_currency
 from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
-from rigplane.web.server import WebServer
+from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport import Connection
 from rigplane.web.web_routing import _handle_route_radio_post
 from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_authority import FakeConfigStore
+from test_managed_tx_http_route import _reader, _Writer
 from test_rigctl_ws_channel import (
     _OWNER,
     _channel,
@@ -325,16 +327,65 @@ async def test_forced_release_revokes_transmit_work_received_over_http(
     assert not is_current()
 
 
-async def test_forced_release_cancels_no_ordinary_command() -> None:
-    queue = CommandQueue()
-    scope = received_work_is_current.set(lambda: False)
+@pytest.mark.parametrize("route", ["page", "http"])
+@pytest.mark.parametrize(
+    ("name", "params", "cancelled"),
+    [
+        ("set_tuner_status", {"value": 2}, True),
+        ("set_tuner_status", {"value": 0}, False),
+        ("set_freq", {"freq": 14_074_000, "receiver": 0}, False),
+    ],
+    ids=["tune", "tuner-off", "frequency"],
+)
+async def test_forced_release_cancels_a_queued_tune_and_no_ordinary_command(
+    desk: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    name: str,
+    params: dict[str, Any],
+    cancelled: bool,
+) -> None:
+    server = WebServer(desk.rig.radio, WebConfig(host="127.0.0.1", port=0))
+    monkeypatch.setattr(server, "_managed_tx_authority", lambda: desk.authority)
+    queue = server.command_queue
+    queue.bind_connection_generation(lambda: "connection-1")
+    if route == "page":
+        web = desk.web("web-a")
+        web.handler._server = server  # noqa: SLF001
+        await web.receive(name, **params)
+        request = web.start_worker()
+    else:
+        reader, headers = _reader({"name": name, "params": params})
+        request = asyncio.create_task(
+            server._handle_http(  # noqa: SLF001
+                cast(Any, _Writer()),
+                "POST",
+                "/api/v1/commands",
+                headers=headers,
+                reader=reader,
+            )
+        )
     try:
-        tune = queue.put_ordered(SetTunerStatus(2))
-        frequency = queue.put_ordered(SetFreq(14_074_000))
+        await desk.clock.elapse(0)
+        entry = queue.take_entry()
+        assert entry is not None
+        await desk.authority.submit_force_off()
+        check = partial(
+            validate_command_queue_entry_currency,
+            entry,
+            now=asyncio.get_running_loop().time(),
+            provider_generation=entry.provider_generation,
+            connection_generation=entry.connection_generation,
+            session_is_live=lambda _session: True,
+        )
+        if cancelled:
+            with pytest.raises(CommandError, match="forced release"):
+                check()
+        else:
+            check()
     finally:
-        received_work_is_current.reset(scope)
-    assert tune._work_is_current is not None  # noqa: SLF001
-    assert frequency._work_is_current is None  # noqa: SLF001
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
 
 
 async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission(
@@ -429,11 +480,9 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     gate.clear()
     await keyer.send("T 1")
     assert wire.written == ([_ON] if sent else [])
-    release = asyncio.create_task(sibling.send("T 0"))
-    await desk.clock.elapse(0)
+    await sibling.send("T 0")
     gate.set()
     await desk.clock.elapse(0)
-    await release
     assert desk.holder() == (_OWNER if sent else None)
     assert wire.written == ([_ON] if sent else [_OFF])
     assert keyer.ws.sent == (["RPRT 0\n"] if sent else ["RPRT -9\n"])
@@ -453,11 +502,10 @@ async def test_sibling_cat_release_ends_a_web_key_that_was_not_sent_yet(
     worker = web.start_worker()
     await desk.clock.elapse(0)
     await keyer.send("T 1")
-    release = asyncio.create_task(sibling.send("T 0"))
-    await desk.clock.elapse(0)
+    await sibling.send("T 0")
     wire.free.set()
     await desk.clock.elapse(0)
-    await asyncio.gather(worker, release)
+    await worker
     assert _ON not in wire.written
     assert desk.holder() is None
 

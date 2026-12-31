@@ -1589,9 +1589,11 @@ class CommandQueue:
     @staticmethod
     def _received_work(cmd: Command | None) -> Callable[[], bool] | None:
         """A forced release cancels a waiting tune, never an ordinary command."""
-        if not isinstance(cmd, SetTunerStatus):
-            return None
-        return received_work_is_current.get()
+        if isinstance(cmd, CommandIntent):  # the form a managed radio gets
+            tunes = cmd.name == "set_tuner_status" and cmd.params.get("value") == 2
+        else:
+            tunes = isinstance(cmd, SetTunerStatus) and cmd.value == 2
+        return received_work_is_current.get() if tunes else None
 
     def _watch_pending_reply(self, entry: CommandQueueEntry) -> None:
         future = entry.future
