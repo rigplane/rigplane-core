@@ -322,7 +322,7 @@ async def test_a_tcp_client_that_quits_never_keys_afterwards(
     try:
         rig.writer.write(b"U TUNER 0\nT 1\n")
         await await_until(
-            lambda: entered.is_set() and rig.queue.pending_count == 1,
+            lambda: entered.is_set() and bool(rig.fence._cancellations),  # noqa: SLF001
             timeout=5.0,
             description="the key waits behind the tuner write",
         )
