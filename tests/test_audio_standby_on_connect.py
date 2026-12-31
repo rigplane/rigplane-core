@@ -152,7 +152,9 @@ async def test_idle_standby_discards_then_live_on_start_rx(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Idle standby accumulates nothing; start_rx delivers live audio."""
-    sim = MockIcomRadio(enable_audio=True)
+    # The radio that streams as soon as the channel is discovered, before
+    # any audio open request (recorded G7250 behaviour, MOR-4436).
+    sim = MockIcomRadio(enable_audio=True, substream_discovery="ping")
     await sim.start()
     radio = await _connect(sim)
     try:
