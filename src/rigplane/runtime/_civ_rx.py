@@ -9,7 +9,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from .managed_tx_composition import release_managed_tx_before_retirement
-from .managed_tx_effect_lane import holds_after_write, note_written
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -5286,12 +5285,7 @@ class CivRuntime:
         tracker = self._host._civ_request_tracker
         epoch = self._host._civ_epoch
 
-        # Once the frame is written, a limit on its write no longer counts.
-        still = is_current
-
-        def current_error(
-            check: Callable[[], bool] | None, *, pre_wire: bool = False
-        ) -> ConnectionError | None:
+        def current_error(*, pre_wire: bool = False) -> ConnectionError | None:
             if (
                 self._host._civ_transport is not transport
                 or self._host._civ_request_tracker is not tracker
@@ -5300,7 +5294,7 @@ class CivRuntime:
                 error_type = StaleBeforeWireError if pre_wire else ConnectionError
                 return error_type("CI-V execution belongs to a retired session")
             try:
-                current = check is None or check()
+                current = is_current is None or is_current()
             except Exception:
                 current = False
             if current:
@@ -5318,11 +5312,11 @@ class CivRuntime:
             return ConnectionError("managed TX attempt is stale")
 
         def check_current(*, pre_wire: bool = False) -> None:
-            if error := current_error(still, pre_wire=pre_wire):
+            if error := current_error(pre_wire=pre_wire):
                 raise error
 
         def write_is_current() -> bool:
-            return current_error(is_current) is None
+            return current_error() is None
 
         guard = {"is_current": write_is_current} if is_current is not None else {}
 
@@ -5473,8 +5467,6 @@ class CivRuntime:
                 # behind the call still provably pre-wire.
                 sent = False
                 raise
-            note_written(is_current)
-            still = holds_after_write(is_current)
             check_current()
             self._host._last_civ_send_monotonic = time.monotonic()
             assert pending is not None

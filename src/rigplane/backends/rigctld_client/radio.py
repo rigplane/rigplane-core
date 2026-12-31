@@ -39,11 +39,7 @@ from ...runtime._poller_types import (
     validate_command_queue_entry_currency,
 )
 from ...runtime.callable_support import supports_explicit_callable
-from ...runtime.managed_tx_effect_lane import (
-    ReleaseLinkTiming,
-    attempt_cancellation,
-    note_written,
-)
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, attempt_cancellation
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -53,7 +49,6 @@ from ...runtime.managed_tx_state import (
 from .transport import (
     _MODE_NAME,
     RigctldCommandError,
-    RigctldReplyError,
     RigctldControlSupport,
     RigctldLevelSupport,
     RigctldTransport,
@@ -1858,10 +1853,6 @@ class RigctldClientRadio:
             if exc.refused:
                 raise CommandRejectedError(str(exc)) from exc
             raise
-        except RigctldReplyError:
-            note_written(is_current)  # the daemon took it and answered nonsense
-            raise
-        note_written(is_current)
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:

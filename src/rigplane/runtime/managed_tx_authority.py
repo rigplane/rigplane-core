@@ -21,7 +21,7 @@ from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
     ManagedTxTotConfigStore,
 )
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane, WriteCheck
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_fence import (
     TxAbortFence,
     TxAbortResult,
@@ -369,7 +369,6 @@ class ManagedTxAuthority:
         # The key that started the current PTT transmission and the effect
         # epoch it was admitted with; stale once either moved on.
         self._started_by: tuple[TxKey, int] | None = None
-        self._on_write: tuple[EffectToken, WriteCheck] | None = None
         # MOR-3537: the radio's PTT readback, and the clock reading at which
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
@@ -570,15 +569,12 @@ class ManagedTxAuthority:
         """Whether a release from ``channel`` leaves the transmission alone.
 
         Only a CAT release can: it never ends what another CAT channel keyed,
-        and while a CAT key of the owner waits it cancels that key instead. An
-        admitted key still waits until its ON is written.
+        and while a CAT key of the owner waits it cancels that key instead.
         """
         current = self._transmitting_key(channel.owner)
         if not channel.cat or current is None or current.channel is channel:
             return False
-        if current.channel.cat:
-            return not self._on_waits()
-        return bool(self._live_cat_keys(channel.owner))
+        return current.channel.cat or bool(self._live_cat_keys(channel.owner))
 
     def _start_release(self, channel: TxChannel) -> asyncio.Task[ManagedTxSubmission]:
         receipt: ManagedTxSubmission | None = None
@@ -1162,8 +1158,14 @@ class ManagedTxAuthority:
         self,
         token: EffectToken,
         operation: ActuationOperation | AbortOperation,
+        *,
+        expires_at_monotonic: float | None = None,
     ) -> bool:
-        """Whether the effect still counts; read again at the write."""
+        """Whether the effect may still be written; read again at the write.
+
+        ``expires_at_monotonic`` is the limit of the key behind an ON. A
+        release has none.
+        """
         if operation is ActuationOperation.FORCE_RECEIVE:
             return not (self._closing or self._closed or self._terminated) and not (
                 self._shutdown_termination is not None
@@ -1174,6 +1176,8 @@ class ManagedTxAuthority:
             operation = ActuationOperation.FORCE_RECEIVE
         if operation is not ActuationOperation.FORCE_RECEIVE:
             if self._shutdown_requested or self._provider_retiring:
+                return False
+            if self._is_past(expires_at_monotonic):
                 return False
             if self._started_by is not None:
                 key, epoch = self._started_by
@@ -1201,24 +1205,6 @@ class ManagedTxAuthority:
             and pending.token == token
             and pending.operation is operation
         )
-
-    def _write_check(self, effect: ManagedTxEffect, limit: float | None) -> WriteCheck:
-        """``limit`` ends the time in which a key may be written."""
-        holds = partial(self.is_effect_current, effect.token, effect.operation)
-        check = WriteCheck(
-            ready=lambda: not self._is_past(limit) and holds(), holds=holds
-        )
-        if effect.operation is not ActuationOperation.FORCE_RECEIVE:
-            self._on_write = (effect.token, check)
-        return check
-
-    def _on_waits(self) -> bool:
-        """Whether the current ON has not left for the radio yet."""
-        pending = self._state.pending_effect
-        if pending is None or pending.operation is ActuationOperation.FORCE_RECEIVE:
-            return False
-        token, check = self._on_write or (None, None)
-        return check is None or token != pending.token or not check.written
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
         """:meth:`start_owner_disconnect`, drained."""
@@ -1985,7 +1971,12 @@ class ManagedTxAuthority:
                 settled = await self._lane.settle(
                     effect,
                     deadline_monotonic=deadline,
-                    is_current=self._write_check(effect, expires_at_monotonic),
+                    is_current=partial(
+                        self.is_effect_current,
+                        effect.token,
+                        effect.operation,
+                        expires_at_monotonic=expires_at_monotonic,
+                    ),
                 )
                 if (
                     settled is None
