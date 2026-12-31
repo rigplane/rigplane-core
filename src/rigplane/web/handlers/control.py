@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -44,6 +45,7 @@ from ...runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    received_in_doubt,
 )
 from ...core.state_store import FreshnessState, StateStore
 from ..monitor_mute import MonitorMuteState, apply_monitor_mute  # noqa: TID251
@@ -220,7 +222,8 @@ from ..runtime_helpers import (  # noqa: TID251
     radio_ready,
     runtime_capabilities,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import BackpressureSource, Connection  # noqa: TID251
+from ..transport.peer_link import Arrival  # noqa: TID251
 from ...ws import WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -259,6 +262,16 @@ logger = logging.getLogger(__name__)
 _TX_OWNER_PARAM = "_tx_owner"
 # Refusal wording when another owner holds the transmitter.
 _TX_HOLDER_CONFLICT = "another client is transmitting"
+
+#: Unsent bytes a data channel may hold before state updates are held back: a full
+#: state (about 51 kB on an FTX-1) and some small deltas behind it, so a link that
+#: keeps up gets every delta.
+_STATE_BACKLOG_BYTES = 64 * 1024
+#: At or below this many unsent bytes the channel counts as drained, and a state of
+#: any size is sent: small replies that keep passing must not keep the state away.
+_STATE_DRAINED_BYTES = 4 * 1024
+#: How often a held-back channel is asked whether it has drained.
+_STATE_DRAIN_POLL_S = 0.05
 
 
 class _CwTxHeldByOther(ControllerError):  # type: ignore[misc, unused-ignore]
@@ -864,6 +877,25 @@ class _PendingControlCommand:
     stop: _Stop | None = None
     #: For CW text and tune: whether no forced release came since.
     is_current: Callable[[], bool] | None = None
+    #: Whether the controller link was in doubt when the frame was received.
+    in_doubt: bool = False
+    #: It crossed a break of the link: only its refusal is sent, in its turn.
+    refused: bool = False
+
+
+def _runs_late(name: object, params: object) -> bool:
+    """Whether a command may run however old it is (MOR-6982).
+
+    Reads, and what ends or stops a transmission.
+    """
+    if not isinstance(name, str) or not isinstance(params, dict):
+        return True  # malformed: answered as today
+    return (
+        name.startswith("get_")
+        or name == "stop_cw_text"
+        or is_tuner_stop(name, params.get("value"))
+        or is_typed_transmission_end_command(name, params)
+    )
 
 
 def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
@@ -1370,6 +1402,13 @@ class ControlHandler:
                 return
             msg, ptt_key, stop = item.msg, item.ptt_key, item.stop
             name = msg.get("name")
+            if item.refused:
+                await self._send_command_failure(
+                    msg.get("id", ""),
+                    str(name),
+                    ControllerError("controller_not_ready", 503),
+                )
+                continue
             if _starts_local_tx_work(msg):
                 if stop is not None and not stop.done():
                     await asyncio.wait((stop,))
@@ -1381,38 +1420,86 @@ class ControlHandler:
                     await self._send_superseded(msg.get("id", ""))
                     continue
             scope = received_work_is_current.set(item.is_current)
+            doubt = received_in_doubt.set(item.in_doubt)
             try:
                 await self._handle_message(msg, ptt_key=ptt_key)
             finally:
+                received_in_doubt.reset(doubt)
                 received_work_is_current.reset(scope)
                 if ptt_key is not None and self._managed_tx_authority is not None:
                     self._managed_tx_authority.drop_key(ptt_key)
 
     async def _event_sender_loop(self) -> None:
-        """Drain event queue and forward events to WebSocket."""
+        """Drain event queue and forward events to WebSocket.
+
+        A data channel accepts every message at once, so on a slow link state
+        updates would pile up in front of heartbeat ACKs and replies. Past
+        ``_STATE_BACKLOG_BYTES`` they are dropped instead, and the client gets
+        one full state when the channel has drained (MOR-6805). Every other
+        event is always sent.
+        """
+        source = self._ws if isinstance(self._ws, BackpressureSource) else None
+        baseline_owed = False
+        holds = 0
         try:
             while True:
+                if source is not None and baseline_owed:
+                    # Events already queued go first: a full state must neither
+                    # delay a transmit notice nor push it out of a full queue.
+                    try:
+                        event = self._event_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
+                            # Raises while the radio connection is being replaced.
+                            with contextlib.suppress(RuntimeError):
+                                self._server.enqueue_control_state_baseline(
+                                    self._event_queue
+                                )
+                                baseline_owed = False
+                                continue
+                        # Wait on the queue, so that a new event goes out at once.
+                        try:
+                            async with asyncio.timeout(_STATE_DRAIN_POLL_S):
+                                event = await self._event_queue.get()
+                        except TimeoutError:
+                            continue
+                    if event.get("type") != "state_update":
+                        await self._forward_event(event)
+                    continue
                 event = await self._event_queue.get()
-                msg_type = event.get("type")
-                if msg_type == "notification":
-                    await self._send_json(event)
-                elif msg_type == "state_update":
-                    # Always forward state updates (clients need fresh state)
-                    await self._send_json(event)
-                elif (
-                    msg_type == "event"
-                    and event.get("name") == "managed_transmit_changed"
-                ):
-                    # Always forward managed-transmit invalidation (clients
-                    # refresh canonical state); no stream subscription needed.
-                    await self._send_json(event)
-                elif (
-                    "state" in self._subscribed_streams
-                    or "events" in self._subscribed_streams
-                ):
-                    await self._send_json(event)
+                if source is not None and event.get("type") == "state_update":
+                    text = encode_json(event)
+                    waiting = source.buffered_bytes()
+                    if (
+                        waiting > _STATE_DRAINED_BYTES
+                        and waiting + len(text) > _STATE_BACKLOG_BYTES
+                    ):
+                        holds += 1
+                        if holds == 1 or holds % 100 == 0:
+                            logger.warning(
+                                "control: slow link, state updates held back (#%d)",
+                                holds,
+                            )
+                        baseline_owed = True
+                        continue
+                    await self._ws.send_text(text)
+                    continue
+                await self._forward_event(event)
         except asyncio.CancelledError:
             pass
+
+    async def _forward_event(self, event: dict[str, Any]) -> None:
+        """Send one queued event if this client gets events of its type."""
+        msg_type = event.get("type")
+        # State updates, notifications and managed-transmit invalidations (clients
+        # refresh canonical state) need no stream subscription.
+        if (
+            msg_type in ("notification", "state_update")
+            or (msg_type == "event" and event.get("name") == "managed_transmit_changed")
+            or "state" in self._subscribed_streams
+            or "events" in self._subscribed_streams
+        ):
+            await self._send_json(event)
 
     async def _send_hello(self) -> None:
         raw_connected = (
@@ -1582,6 +1669,24 @@ class ControlHandler:
         elif commands is None:
             await self._handle_message(msg)
         else:
+            # A plain socket has no stamps, a data channel only from a client
+            # that sends them.
+            arrival = getattr(self._ws, "arrival", None)
+            if not isinstance(arrival, Arrival):
+                arrival = None
+            if (
+                arrival is not None
+                and arrival.stale
+                and kind == "cmd"
+                and not _runs_late(msg.get("name"), msg.get("params") or {})
+            ):
+                logger.warning(
+                    "control: %s refused, %d ms old: it crossed a break of the link",
+                    msg.get("name"),
+                    arrival.age_ms,
+                )
+                commands.put_nowait(_PendingControlCommand(msg, refused=True))
+                return
             authority = self._managed_tx_authority
             commands.put_nowait(
                 _PendingControlCommand(
@@ -1591,6 +1696,9 @@ class ControlHandler:
                     authority.receive_work()
                     if authority is not None and _starts_local_tx_work(msg)
                     else None,
+                    arrival is None  # a stamp knows better than the heartbeats
+                    and self._ticket is not None
+                    and self._ticket.authority.link_in_doubt(self._ticket),
                 )
             )
 
@@ -1660,6 +1768,10 @@ class ControlHandler:
         streams = msg.get("streams", [])
         if isinstance(streams, list):
             self._subscribed_streams.update(str(s) for s in streams)
+        if streams == ["events"]:
+            # Every client got the full state when it connected. Tens of kB more
+            # would only make the sound of a new remote session wait (MOR-6805).
+            return
         await self._send_state_snapshot(enqueue=enqueue)
         # Yield once so the sole sender loop can begin the queued baseline
         # before an immediately-following receive/EOF tears the session down.
@@ -2309,6 +2421,14 @@ class ControlHandler:
             # Reads, CW stop, and typed transmission ends bypass ticket capture.
             return None
         ticket = controller.capture()
+        if received_in_doubt.get() and (
+            name == "send_cw_text"
+            or (name == "set_tuner_status" and params.get("value") == 2)
+        ):
+            # Nobody holds these: the operator saw them fail in the cut, and
+            # they would go on the air seconds later (MOR-6805).
+            logger.warning("control: %s refused: sent before or in a link gap", name)
+            raise ControllerError("controller_not_ready", 503)
         # Break-in arms CW keying (MOR-3537), so enabling it is a TX start.
         # Raw CI-V and transmit_on have their own managed-TX checks.
         starts_tx = (

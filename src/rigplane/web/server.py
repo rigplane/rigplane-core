@@ -45,7 +45,6 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
-    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -116,7 +115,7 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
-from ..runtime.local_tx_work import received_work_is_current
+from ..runtime.local_tx_work import ReceivedWork, running_received_work
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
@@ -2689,6 +2688,12 @@ class WebServer:
             return
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
+            if q.full():
+                # The notice would push out the oldest entry, a state delta
+                # nobody would miss. One full state in place of the queued
+                # updates makes the room (MOR-6805).
+                with contextlib.suppress(RuntimeError):
+                    self.enqueue_control_state_baseline(q)
             q.replace_matching_with_front(event, _is_managed_tx_invalidation)
 
     def _broadcast_ws_client_state_update(
@@ -7136,19 +7141,21 @@ class WebServer:
             managed_tx_authority=self._managed_tx_authority(),
         )
 
-    @contextlib.contextmanager
-    def received_http_work(self) -> Iterator[None]:
-        """A forced release from here on stops CW or a tune this request asks for."""
+    def note_received_work(self, key: object) -> ReceivedWork:
+        """Judge a request that arrives now from the controller session ``key``."""
         authority = self._managed_tx_authority()
-        received = received_work_is_current.set(
+        controller = getattr(self, "_controller", None)
+        in_doubt = False
+        if key is not None and isinstance(controller, ControllerAuthority):
+            # A key that names no session is refused by the controller gate.
+            with contextlib.suppress(ControllerError):
+                in_doubt = controller.link_in_doubt(controller.credential(key))
+        return ReceivedWork(
             authority.receive_work()
             if isinstance(authority, ManagedTxAuthority)
-            else None
+            else None,
+            in_doubt,
         )
-        try:
-            yield
-        finally:
-            received_work_is_current.reset(received)
 
     async def _handle_http_commands(
         self,
@@ -8651,9 +8658,13 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            # The session outlives this request: negotiate without its
-            # ticket, so no session task ever starts with it.
-            with without_controller_ticket():
+            # The session outlives this request: negotiate without its ticket
+            # and what was judged on its arrival, so no session task ever
+            # starts with them.
+            with (
+                without_controller_ticket(),
+                running_received_work(ReceivedWork(None, False)),
+            ):
                 result = await self._webrtc_session_manager().negotiate(
                     offer.sdp,
                     offer.type,

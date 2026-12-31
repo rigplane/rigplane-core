@@ -22,7 +22,9 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
+from rigplane.runtime._poller_types import is_tuner_stop
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.local_tx_work import ReceivedWork, running_received_work
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.tx_interlock import (
     is_exact_raw_transmission_end_frame,
@@ -46,6 +48,7 @@ __all__ = [
     "ApiRoute",
     "api_channel_tx_refusal",
     "api_route_for_path",
+    "api_runs_late",
     "dispatch_http_request",
     "dispatch_http_with_controller_gate",
 ]
@@ -431,6 +434,24 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
     return None
 
 
+def api_runs_late(method: str, path: str, payload: object) -> bool:
+    """Whether an ``api`` request may run however old it is (MOR-6982).
+
+    Reads, taking control, and what ends or stops a transmission.
+    """
+    if method != "POST" or path in ("/api/v1/controller", "/api/v1/radio/cw/stop"):
+        return True
+    ends_transmission = _transmission_end_classifier(path)
+    if ends_transmission is not None and ends_transmission(payload):
+        return True
+    return (
+        path == "/api/v1/commands"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("params"), dict)
+        and is_tuner_stop(payload.get("name"), payload["params"].get("value"))
+    )
+
+
 # ---------------------------------------------------------------------------
 # The /api/v1/* route table: the single place a route is added.
 #
@@ -526,11 +547,10 @@ async def _handle_route_radio_post(
     if path == "/api/v1/civ/transaction":
         await server._handle_http_civ_transaction(writer, headers, reader)
         return
-    with server.received_http_work():
-        if path.startswith("/api/v1/commands"):
-            await server._handle_http_commands(path, writer, headers, reader)
-        else:
-            await server._handle_radio_control(path, writer, headers, reader)
+    if path.startswith("/api/v1/commands"):
+        await server._handle_http_commands(path, writer, headers, reader)
+    else:
+        await server._handle_radio_control(path, writer, headers, reader)
 
 
 async def _handle_route_band_plan_config(
@@ -1012,6 +1032,7 @@ async def dispatch_http_with_controller_gate(
     headers: dict[str, str] | None = None,
     reader: asyncio.StreamReader | None = None,
     query: dict[str, list[str]] | None = None,
+    received: ReceivedWork | None = None,
 ) -> None:
     """Controller currency gate + route table, shared by HTTP and the api channel.
 
@@ -1024,6 +1045,28 @@ async def dispatch_http_with_controller_gate(
     controller rules per request; the Host/Origin gates stay HTTP-only
     (a data channel has neither header).
     """
+    if method != "POST":
+        await _dispatch_gated(server, writer, method, path, headers, reader, query)
+        return
+    if received is None:
+        # Before the body is read: a heartbeat handled meanwhile would make a
+        # request received in a cut look fresh (MOR-6805).
+        received = server.note_received_work(
+            (headers or {}).get("x-rigplane-controller")
+        )
+    with running_received_work(received):
+        await _dispatch_gated(server, writer, method, path, headers, reader, query)
+
+
+async def _dispatch_gated(
+    server: WebServer,
+    writer: asyncio.StreamWriter,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None,
+    reader: asyncio.StreamReader | None,
+    query: dict[str, list[str]] | None,
+) -> None:
     route = api_route_for_path(path)
     if route is not None and route.handler is _handle_route_controller:
         await route.handler(server, writer, method, path, headers, reader, query)

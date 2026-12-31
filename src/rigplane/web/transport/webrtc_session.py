@@ -61,6 +61,7 @@ from ..channel_attach import (  # noqa: TID251
     RigctlAttachErrorV1,
     data_channel_spec,
 )
+from .peer_link import PeerLink  # noqa: TID251
 from .webrtc_contract import (  # noqa: TID251
     IceCandidateInit,
     WebRtcAnswer,
@@ -102,6 +103,9 @@ _AUDIO_SUPERSESSION_TIMEOUT_S: Final = 5.0
 # attaches or the attach bound passes).
 _EARLY_ATTACH_RECHECK_S: Final = 0.05
 
+#: How often a peer's packet counters are read (``PeerLink.sample``).
+_LINK_SAMPLE_INTERVAL_S: Final = 0.1
+
 
 class WebRtcSessionError(RuntimeError):
     """Raised when a session operation fails (bad SDP, unknown session)."""
@@ -141,6 +145,7 @@ class _Session:
         self._now = now
         self._close_reason: WebRtcSessionEndReason | None = None
         self._ended_emitted = False
+        self.peer_link = PeerLink()
         self.tasks: set[asyncio.Task[None]] = set()
         # The task currently running ``negotiate()`` for this peer, if any:
         # it drives ``setLocalDescription`` (and its ICE gather) and must be
@@ -162,6 +167,8 @@ class _Session:
         # The split-kind half (scope/audio) waiting for its partner, at most
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
+        # The peer's lossy channels (audio, scope): one send budget for all.
+        self.media_channels: list[RTCDataChannel] = []
 
     async def start_audio(
         self,
@@ -277,6 +284,24 @@ class _Session:
             )
 
 
+async def _sample_peer_link(session: _Session) -> None:
+    """Tell the session's :class:`PeerLink` how much its peer was heard."""
+    try:
+        while True:
+            await asyncio.sleep(_LINK_SAMPLE_INTERVAL_S)
+            sctp = session.pc.sctp
+            if sctp is None:
+                continue
+            # aiortc publishes this counter only through RTP senders and
+            # receivers, which a data-channel peer does not have.
+            for stats in sctp.transport._get_stats().values():  # noqa: SLF001
+                session.peer_link.sample(stats.packetsReceived)
+    except Exception:
+        logger.exception(
+            "WebRTC: packet counters are unreadable; send times are ignored"
+        )
+
+
 class WebRtcSessionManager:
     """Stateless-per-request SDP exchange that keeps live sessions.
 
@@ -365,6 +390,9 @@ class WebRtcSessionManager:
         # below cancels this task first (MOR-4671).
         session.negotiate_task = asyncio.current_task()
         self._sessions[session_id] = session
+        sampler = asyncio.create_task(_sample_peer_link(session))
+        session.tasks.add(sampler)
+        sampler.add_done_callback(session.tasks.discard)
 
         @pc.on("datachannel")  # type: ignore[misc, no-untyped-call, untyped-decorator]
         def _on_datachannel(channel: RTCDataChannel) -> None:
@@ -605,8 +633,16 @@ class WebRtcSessionManager:
         ):
             channel.close()
             return
+        if spec.max_retransmits == 0:
+            session.media_channels[:] = [
+                source
+                for source in session.media_channels
+                if source.readyState != "closed" or source.bufferedAmount
+            ] + [channel]
         if spec.carries == "all":
-            conn = WebRtcDataChannelConnection(channel, session.pc)
+            conn = WebRtcDataChannelConnection(
+                channel, session.pc, peer_link=session.peer_link
+            )
         else:
             partner_carriage = "text" if spec.carries == "binary" else "binary"
             own_key = (spec.kind, spec.carries)
@@ -620,7 +656,12 @@ class WebRtcSessionManager:
                     with contextlib.suppress(Exception):
                         channel.close()
                     return
-                first = WebRtcDataChannelConnection(channel, session.pc)
+                first = WebRtcDataChannelConnection(
+                    channel,
+                    session.pc,
+                    media_channels=session.media_channels,
+                    peer_link=session.peer_link,
+                )
                 session.unpaired[own_key] = first
                 asyncio.get_running_loop().call_later(
                     _ATTACH_TIMEOUT_S, self._close_unpaired, session, own_key, first
@@ -751,6 +792,11 @@ class WebRtcSessionManager:
                 return
         while True:
             conn.serving = True  # past the attach: the handler reads freely
+            # Control only: its channel carries no binary messages of its own.
+            conn.text_deflate = kind == "control" and params.text_deflate
+            conn.sent_clock = (kind == "control" and params.sent_clock) or (
+                kind == "rigctl" and params.rigctl_version == 2
+            )
             attachment_owners: set[str] = set()
             session.controller_owners[conn] = attachment_owners
             on_audio_start = None

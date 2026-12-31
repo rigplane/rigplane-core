@@ -57,3 +57,32 @@ class Connection(Protocol):
     def is_alive(self) -> bool:
         """True if the connection is open and considered healthy."""
         ...
+
+
+@runtime_checkable
+class BackpressureSource(Protocol):
+    """A connection that reports its unsent send buffer (aiortc exposes it)."""
+
+    def buffered_bytes(self) -> int:
+        """Unsent bytes currently buffered by the transport."""
+        ...
+
+    def set_buffer_low_watermark(self, value: int) -> None:
+        """Ask the transport to mark the drain-resume level (best effort)."""
+        ...
+
+
+@runtime_checkable
+class MediaBudget(Protocol):
+    """A connection whose transport queues without limit, so the sender must ask.
+
+    Only for frames that may be lost (received audio, spectrum). Text, replies
+    and commands are never refused: send them without asking.
+    """
+
+    def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
+        """False when a droppable frame of ``size`` bytes should be skipped now.
+
+        ``after_audio`` also refuses it while received audio waits (spectrum).
+        """
+        ...
