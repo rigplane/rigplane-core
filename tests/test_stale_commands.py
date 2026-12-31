@@ -54,7 +54,7 @@ _FRESH = Arrival(age_ms=20, stale=False)
 class _Peer:
     """A peer whose clock runs ``skew`` s apart; packets are sampled at 10 Hz.
 
-    A busy one is heard 30 times a second, else once.
+    A busy one gets sound and is heard 30 times a second, else once.
     """
 
     def __init__(self, *, busy: bool = True, skew: float = -900.0) -> None:
@@ -67,6 +67,8 @@ class _Peer:
     def run(self, seconds: float, *, heard: bool = True) -> None:
         for tick in range(round(seconds * 10)):
             self.now += 0.1
+            if self.busy:
+                self.link.offer_media()
             if heard:
                 self.received += 3 if self.busy else tick % 10 == 0
             self.link.sample(self.received)
@@ -104,6 +106,36 @@ def test_a_short_cut_of_a_busy_link_is_seen() -> None:
     peer = _after_a_cut(1)
     peer.run(0.7)
     assert peer.arrives(age=1).stale
+
+
+def test_a_second_cut_soon_after_the_first_is_seen() -> None:
+    peer = _after_a_cut(1)
+    peer.run(0.3)
+    peer.run(1, heard=False)
+    assert peer.arrives(age=0.8).stale
+
+
+@pytest.mark.parametrize("sound", ["never", "switched-off"])
+def test_a_last_write_lost_on_a_healthy_link_runs_when_it_is_sent_again(
+    sound: str,
+) -> None:
+    """The knob is heard often, then only the timer of the lost packet speaks."""
+    peer = _Peer(busy=sound == "switched-off")
+    peer.run(2)
+    peer.arrives(age=0)
+    peer.busy = False
+    for _ in range(10):
+        peer.received += 2
+        peer.run(0.1)
+    peer.run(1.0, heard=False)
+    assert peer.arrives(age=1.0) == Arrival(1000, stale=False)
+
+
+def test_sound_that_starts_in_a_silence_does_not_make_it_a_break() -> None:
+    peer = _after_a_cut(0.8, busy=False)
+    peer.busy = True
+    peer.run(0.2, heard=False)
+    assert not peer.arrives(age=0.9).stale
 
 
 @pytest.mark.parametrize("busy", [False, True], ids=["quiet", "busy"])

@@ -657,7 +657,10 @@ class WebRtcSessionManager:
                         channel.close()
                     return
                 first = WebRtcDataChannelConnection(
-                    channel, session.pc, media_channels=session.media_channels
+                    channel,
+                    session.pc,
+                    media_channels=session.media_channels,
+                    peer_link=session.peer_link,
                 )
                 session.unpaired[own_key] = first
                 asyncio.get_running_loop().call_later(

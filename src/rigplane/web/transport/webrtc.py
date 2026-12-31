@@ -361,6 +361,8 @@ class WebRtcDataChannelConnection(CloseNotifier):
         a link too narrow for both, spectrum would take the room the audio
         needs (MOR-6805).
         """
+        if self.peer_link is not None:
+            self.peer_link.offer_media()
         room = MEDIA_BACKLOG_BYTES
         if after_audio:
             audio = [
