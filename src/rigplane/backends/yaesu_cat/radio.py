@@ -63,7 +63,7 @@ from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
-from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, note_written
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -2673,6 +2673,7 @@ class YaesuCatRadio:
             return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
+        note_written(is_current)
         if operation is not ActuationOperation.FORCE_RECEIVE:
             return ActuationResult.ACCEPTED
         # MOR-2862: a Yaesu set is answered with silence, so ACCEPTED

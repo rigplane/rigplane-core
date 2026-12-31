@@ -283,6 +283,10 @@ def _dump_state_preamp_index(lines: list[str]) -> int | None:
 _REFUSALS = frozenset({-1, -4, -9, -11, -12})
 
 
+class RigctldReplyError(CommandError):
+    """The daemon answered a write with something that is not a status."""
+
+
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
 
@@ -862,7 +866,7 @@ class RigctldTransport:
         try:
             return raw.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError as exc:
-            raise CommandError(
+            raise RigctldReplyError(
                 f"External rigctld returned non-ASCII response to {command!r}."
             ) from exc
 
@@ -870,13 +874,13 @@ class RigctldTransport:
 def _parse_rprt(line: str, command: str) -> int:
     parts = line.split()
     if len(parts) != 2 or parts[0] != "RPRT":
-        raise CommandError(
+        raise RigctldReplyError(
             f"External rigctld returned malformed status for {command!r}: {line!r}."
         )
     try:
         return int(parts[1])
     except ValueError as exc:
-        raise CommandError(
+        raise RigctldReplyError(
             f"External rigctld returned malformed status for {command!r}: {line!r}."
         ) from exc
 

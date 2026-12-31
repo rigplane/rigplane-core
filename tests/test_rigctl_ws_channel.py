@@ -9,7 +9,7 @@ way ``tests/test_rigctld_server.py`` does: only the radio side is faked.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,10 +47,20 @@ class _FakeWs:
         self.inbox: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue()
         self.sent: list[str] = []
         self.close_code: int | None = None
+        self._on_close: Callable[[], None] | None = None
+        #: The answer to the peer's close leaves; a stalled stream holds it up.
+        self.close_answered = asyncio.Event()
+        self.close_answered.set()
+
+    def on_close(self, notice: Callable[[], None]) -> None:
+        self._on_close = notice
 
     async def recv(self) -> tuple[int, bytes]:
         item = await self.inbox.get()
         if item is None:
+            if self._on_close is not None:
+                self._on_close()
+            await self.close_answered.wait()
             raise EOFError("WebSocket closed")
         return item
 

@@ -25,7 +25,7 @@ from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority, TxChannel
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane, note_written
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -366,6 +366,45 @@ async def test_closing_the_keyer_keeps_a_siblings_waiting_press(
     assert desk.operations() == [_ON, _OFF, _ON]
 
 
+@pytest.mark.parametrize("sent", [False, True])
+async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
+    desk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, sent: bool
+) -> None:
+    now, wire = asyncio.get_running_loop().time, _Wire()
+    monkeypatch.setattr(desk.authority, "_clock", now)
+    monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    keyer, sibling = desk.cat(), desk.cat()
+    gate = wire.answered if sent else wire.free
+    gate.clear()
+    await keyer.send("T 1")
+    assert wire.written == ([_ON] if sent else [])
+    release = asyncio.create_task(sibling.send("T 0"))
+    await desk.clock.elapse(0)
+    gate.set()
+    await desk.clock.elapse(0)
+    await release
+    assert desk.holder() == (_OWNER if sent else None)
+    assert wire.written == ([_ON] if sent else [_OFF])
+    assert keyer.ws.sent == (["RPRT 0\n"] if sent else ["RPRT -9\n"])
+    if sent:
+        await (await desk.authority.submit_force_off()).wait_settlement()
+
+
+async def test_a_cat_close_releases_before_its_answer_gets_through(
+    desk: SimpleNamespace,
+) -> None:
+    keyer = desk.cat()
+    await keyer.send("T 1")
+    assert desk.holder() == _OWNER
+    keyer.ws.close_answered.clear()
+    try:
+        await keyer.close()
+        assert desk.holder() is None
+        assert desk.operations() == [_ON, _OFF]
+    finally:
+        keyer.ws.close_answered.set()
+
+
 async def test_a_tcp_client_that_quits_never_keys_afterwards(
     desk: SimpleNamespace,
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
@@ -541,11 +580,16 @@ async def test_a_closed_channel_does_not_write_its_admitted_key(
 
 
 class _Wire:
-    """A radio link that can be busy; it asks once more right before it writes."""
+    """A radio link that can be busy; it asks once more right before it writes.
+
+    The radio can also be slow to answer a key it was sent.
+    """
 
     def __init__(self) -> None:
         self.free = asyncio.Event()
         self.free.set()
+        self.answered = asyncio.Event()
+        self.answered.set()
         self.written: list[ActuationOperation] = []
 
     def abort_applicable(self, operation: AbortOperation) -> bool:
@@ -563,6 +607,9 @@ class _Wire:
             raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER)
         assert isinstance(operation, ActuationOperation)
         self.written.append(operation)
+        note_written(is_current)
+        if operation is not _OFF:
+            await self.answered.wait()
         return ActuationResult.ACCEPTED
 
 
@@ -642,6 +689,19 @@ async def test_a_key_written_in_time_outlives_its_limit(
     await link.clock.elapse(10)
     assert link.intent() is not ManagedTxIntentKind.RX
     assert link.wire.written == [operation]
+
+
+async def test_an_answer_after_the_limit_still_accepts_a_key_sent_in_time(
+    link: SimpleNamespace,
+) -> None:
+    link.wire.answered.clear()
+    receipt = await link.key(_ON, 0.5)
+    await link.clock.elapse(0.6)
+    link.wire.answered.set()
+    settled = await receipt.wait_settlement()
+    assert settled.result is ActuationResult.ACCEPTED
+    assert link.intent() is ManagedTxIntentKind.PTT
+    assert link.wire.written == [_ON]
 
 
 async def test_a_press_that_expires_at_the_write_is_answered_as_refused(

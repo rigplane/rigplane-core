@@ -15,6 +15,7 @@ from rigplane.runtime.managed_tx_effect_lane import (
     ATTEMPT_EXPIRED_ERROR,
     ManagedTxActuator,
     ManagedTxEffectLane,
+    note_written,
 )
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
@@ -144,6 +145,32 @@ async def test_a_failed_release_says_whether_it_was_sent(
     )
     assert settled.result is ActuationResult.UNCERTAIN
     assert settled.delivered is delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True])
+async def test_a_release_that_got_no_answer_in_time_says_whether_it_was_sent(
+    written: bool,
+) -> None:
+    class Unanswered:
+        async def actuate(
+            self,
+            token: EffectToken,
+            operation: ActuationOperation | AbortOperation,
+            *,
+            is_current: Callable[[], bool],
+        ) -> ActuationResult:
+            if written:
+                note_written(is_current)
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    lane = ManagedTxEffectLane(Unanswered(), clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=0.01
+    )
+    assert settled.result is ActuationResult.UNCERTAIN
+    assert settled.delivered is written
 
 
 @pytest.mark.asyncio

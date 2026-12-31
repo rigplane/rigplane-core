@@ -28,6 +28,7 @@ from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_effect_lane import (
     ManagedTxActuator,
     ManagedTxEffectLane,
+    WriteCheck,
 )
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -729,6 +730,31 @@ async def test_provider_replacement_cannot_retarget_queued_on(
         radio._commander = None
         radio._civ_transport = None
         radio._connected = False
+
+
+@pytest.mark.asyncio
+async def test_a_key_written_in_time_is_accepted_when_its_limit_passes_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio = _profile_bound_radio()
+    entered = asyncio.Event()
+    transport = _TrackedTransport(entered=entered)
+    radio._civ_transport = transport
+    fake_connected(radio)
+    radio._civ_min_interval = 0.0
+    monkeypatch.setattr(radio._civ_runtime, "start_pump", lambda: None)
+    in_time = {"yes": True}
+    check = WriteCheck(ready=lambda: in_time["yes"], holds=lambda: True)
+    on = asyncio.create_task(
+        radio.actuate(_token(), ActuationOperation.PTT_ON, is_current=check)
+    )
+    await entered.wait()
+    assert not check.written
+    in_time["yes"] = False
+    transport.release.set()
+    assert await on is ActuationResult.ACCEPTED
+    assert check.written
+    assert len(transport.sent) == 1
 
 
 @pytest.mark.asyncio

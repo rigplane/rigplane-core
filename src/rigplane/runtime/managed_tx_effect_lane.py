@@ -51,6 +51,37 @@ attempt_cancellation: contextvars.ContextVar[AttemptCancellation | None] = (
 )
 
 
+@dataclass(slots=True)
+class WriteCheck:
+    """The ``is_current`` of one attempt, told when its command was written.
+
+    ``ready`` answers before the write and before each re-send. ``holds``
+    answers afterwards: a key's own limit bounds its write, not the answer.
+    """
+
+    ready: Callable[[], bool]
+    holds: Callable[[], bool]
+    #: The check this one was built on, told of the write as well.
+    origin: Callable[[], bool] | None = None
+    written: bool = False
+
+    def __call__(self) -> bool:
+        return self.ready()
+
+
+def note_written(is_current: Callable[[], bool] | None) -> None:
+    """A backend's report that the attempt's command left for the radio."""
+    while isinstance(is_current, WriteCheck):
+        is_current.written = True
+        is_current = is_current.origin
+
+
+def holds_after_write(
+    is_current: Callable[[], bool] | None,
+) -> Callable[[], bool] | None:
+    return is_current.holds if isinstance(is_current, WriteCheck) else is_current
+
+
 @runtime_checkable
 class ManagedTxActuator(Protocol):
     """Execute one runtime-tokened semantic operation."""
@@ -119,8 +150,8 @@ class _Outcome:
     timed_out: bool = False
     refusal_reason: ManagedTxRefusalReason | None = None
     superseded: bool = False
-    #: The backend sent it and came back with a result. ``False`` when it was
-    #: never sent, or nobody can say that it was.
+    #: The backend sent it: it came back with a result, or reported the write.
+    #: ``False`` when it was never sent, or nobody can say that it was.
     delivered: bool = False
 
 
@@ -369,13 +400,18 @@ class ManagedTxEffectLane:
                 return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
             cancellation = AttemptCancellation()
+            check = WriteCheck(
+                ready=lambda: self._is_current(claim),
+                holds=lambda: self._is_current(claim, written=True),
+                origin=claim.is_current,
+            )
             context_token = attempt_cancellation.set(cancellation)
             try:
                 claim.provider = asyncio.create_task(
                     self._actuator.actuate(
                         claim.token,
                         claim.operation,
-                        is_current=lambda: self._is_current(claim),
+                        is_current=check,
                     )
                 )
             finally:
@@ -400,7 +436,12 @@ class ManagedTxEffectLane:
                     type(self._actuator).__name__,
                     self._clock() - dispatched_at,
                 )
-            return _Outcome(ActuationResult.UNCERTAIN, ATTEMPT_EXPIRED_ERROR, True)
+            return _Outcome(
+                ActuationResult.UNCERTAIN,
+                ATTEMPT_EXPIRED_ERROR,
+                True,
+                delivered=check.written,
+            )
         try:
             result = provider.result()
             if not isinstance(result, ActuationResult):
@@ -416,7 +457,7 @@ class ManagedTxEffectLane:
             return _Outcome(
                 ActuationResult.UNCERTAIN,
                 _error_text(error),
-                delivered=isinstance(error, CommandRejectedError),
+                delivered=check.written or isinstance(error, CommandRejectedError),
             )
         return _Outcome(
             result,
@@ -424,7 +465,10 @@ class ManagedTxEffectLane:
             delivered=True,
         )
 
-    def _is_current(self, claim: _Claim) -> bool:
+    def _is_current(self, claim: _Claim, *, written: bool = False) -> bool:
+        is_current = claim.is_current
+        if written:
+            is_current = holds_after_write(is_current)
         # MOR-5576: a newer key being claimed never makes an older
         # release stale — the release keeps its wire turn (the transport
         # queue orders FORCE_RECEIVE before the key), and its late
@@ -435,12 +479,12 @@ class ManagedTxEffectLane:
         if claim.operation is ActuationOperation.FORCE_RECEIVE:
             if claim.token.effect_epoch < self._settled_on_epoch:
                 return False
-            return claim.is_current is None or claim.is_current()
+            return is_current is None or is_current()
         return (
             self._claims.get((claim.token, claim.operation)) is claim
             and not claim.result.done()
             and self._clock() < claim.deadline
-            and (claim.is_current is None or claim.is_current())
+            and (is_current is None or is_current())
         )
 
     async def _finish(
