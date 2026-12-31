@@ -1339,6 +1339,34 @@ describe('A12 — batch-B projections do not fabricate defaults (MOR-1409)', () 
       );
       expect(props.afLevel).toBe(0.3);
     });
+
+    it('keeps the stored panel value for an unobserved radio zero but marks it unobserved (MOR-6872)', () => {
+      const props = toRxAudioProps(
+        makeState({
+          main: { ...makeState().main, afLevel: 0 },
+          fieldStatus: { 'main.afLevel': fieldStatus('missing', false) },
+        }),
+        { capabilities: ['audio'] } as any,
+        { muted: false, rxEnabled: false, volume: 50 },
+        true,
+      );
+      expect(props.afLevel).toBe(0);
+      expect(props.afLevelObserved).toBe(false);
+    });
+
+    it('marks an observed radio zero observed (MOR-6872)', () => {
+      const props = toRxAudioProps(
+        makeState({
+          main: { ...makeState().main, afLevel: 0 },
+          fieldStatus: { 'main.afLevel': fieldStatus('available') },
+        }),
+        { capabilities: ['audio'] } as any,
+        { muted: false, rxEnabled: false, volume: 50 },
+        true,
+      );
+      expect(props.afLevel).toBe(0);
+      expect(props.afLevelObserved).toBe(true);
+    });
   });
 
   describe('toScanProps', () => {

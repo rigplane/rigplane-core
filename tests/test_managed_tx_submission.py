@@ -228,6 +228,11 @@ async def test_tracker_forwards_before_on_only_when_set() -> None:
             "ready",
             "expires_at_monotonic",
             "before_on",
+            # MOR-6770: private, passed only for a session's rigctl channels,
+            # so this TCP-client path still makes the old call.
+            "_track_hold",
+            "_channel_closed",
+            "_if_held",
         ]
         forwarded: list[bool] = []
 

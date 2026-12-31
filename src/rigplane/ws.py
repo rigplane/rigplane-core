@@ -42,6 +42,7 @@ __all__ = [
     "WS_OP_PONG",
     "WS_KEEPALIVE_INTERVAL",
     "AllowHeaders",
+    "CloseNotifier",
     "UpgradeAccept",
     "UpgradeDecline",
     "WebSocketError",
@@ -232,7 +233,31 @@ async def _read_one_frame(
     return opcode, payload, fin, rsv1
 
 
-class WebSocketConnection:
+class CloseNotifier:
+    """Transport closure precedes both reply drains and buffered receive EOF."""
+
+    def __init__(self) -> None:
+        self._closed = False
+        self._on_close: Callable[[], None] | None = None
+
+    def on_close(self, notice: Callable[[], None]) -> None:
+        """Bind the connection's owner, including after an early peer close."""
+        if self._closed:
+            notice()
+        else:
+            self._on_close = notice
+
+    def _mark_closed(self) -> None:
+        self._closed = True
+        notice, self._on_close = self._on_close, None
+        if notice is not None:
+            try:
+                notice()
+            except Exception:
+                logger.exception("transport close callback failed")
+
+
+class WebSocketConnection(CloseNotifier):
     """An established WebSocket connection (post-handshake).
 
     Supports optional permessage-deflate compression (RFC 7692).
@@ -257,9 +282,11 @@ class WebSocketConnection:
         clock: Callable[[], float] = time.monotonic,
         mask_outgoing: bool = False,
     ) -> None:
+        super().__init__()
         self._reader = reader
         self._writer = writer
-        self._closed = False
+        self._pong_task: asyncio.Task[None] | None = None
+        self._pending_pong: bytes | None = None
         self._deflate = deflate
         self._compressor = (
             zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
@@ -325,6 +352,7 @@ class WebSocketConnection:
                     self._reader, deflate=self._deflate
                 )
             except asyncio.IncompleteReadError as exc:
+                self._mark_closed()
                 raise EOFError("connection closed") from exc
             except _FrameTooLargeError as exc:
                 # Oversize frame: respond with close 1009 and abort.
@@ -333,9 +361,15 @@ class WebSocketConnection:
 
             self._last_frame = self._clock()
             if opcode == WS_OP_PING:
-                await self._send_raw(
-                    make_frame(WS_OP_PONG, payload, mask=self._mask_outgoing)
-                )
+                pong = make_frame(WS_OP_PONG, payload, mask=self._mask_outgoing)
+                if self._on_close is None:
+                    await self._send_raw(pong)
+                else:
+                    # A PONG drain must leave the control reader free for OFF.
+                    # RFC 6455 §5.5.3 permits answering just the latest ping.
+                    self._pending_pong = pong
+                    if self._pong_task is None or self._pong_task.done():
+                        self._pong_task = asyncio.create_task(self._send_pongs())
                 continue
 
             if opcode == WS_OP_PONG:
@@ -343,7 +377,7 @@ class WebSocketConnection:
                 continue
 
             if opcode == WS_OP_CLOSE:
-                self._closed = True
+                self._mark_closed()
                 if not self._writer.is_closing():
                     try:
                         await self._send_raw(
@@ -398,6 +432,20 @@ class WebSocketConnection:
                 payload = self._decompress(payload)
             return opcode, payload
 
+    async def _send_pongs(self) -> None:
+        try:
+            while self._pending_pong is not None and not self._closed:
+                pong, self._pending_pong = self._pending_pong, None
+                await self._send_raw(pong)
+        except (OSError, EOFError):
+            self.abort()
+
+    def _mark_closed(self) -> None:
+        super()._mark_closed()
+        task = self._pong_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
     async def send_text(self, text: str) -> None:
         """Send a text frame, compressed if deflate is enabled."""
         data = text.encode("utf-8")
@@ -444,6 +492,7 @@ class WebSocketConnection:
         correctly detected (e.g. by ``keepalive_loop``'s pong timeout).
         """
         if not self._closed:
+            self._mark_closed()
             payload = struct.pack("!H", code) + reason.encode("utf-8")
             try:
                 await self._send_raw(
@@ -451,7 +500,6 @@ class WebSocketConnection:
                 )
             except OSError:
                 pass
-            self._closed = True
         try:
             self._writer.close()
         except Exception:
@@ -469,7 +517,7 @@ class WebSocketConnection:
         the watchdog teardown always reaches the real transport. Safe
         to call more than once.
         """
-        self._closed = True
+        self._mark_closed()
         try:
             self._writer.transport.abort()
         except Exception:

@@ -8,6 +8,7 @@
   import { finiteValue, valueText } from '../../primitives/reading-text';
   import { deriveRxAudioProps, getRxAudioHandlers } from '$lib/runtime/adapters/audio-adapter';
   import { getAfLevelControlFeedback } from '$lib/runtime/adapters/panel-adapters';
+  import { runtime } from '$lib/runtime/frontend-runtime';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
   import {
     createContinuousScalar,
@@ -21,12 +22,29 @@
   let rxProps = $derived(deriveRxAudioProps());
 
   let options = $derived(buildMonitorOptions(rxProps.hasLiveAudio));
-  let statusText = $derived(formatMonitorStatus(rxProps.monitorMode));
+  // MOR-6872: RADIO at AF 0 is silence with no visible way back. While LIVE
+  // is offered, the status line says how to listen again.
+  let statusText = $derived(
+    rxProps.monitorMode === 'local' && rxProps.hasLiveAudio && rxProps.afLevelObserved && rxProps.afLevel === 0
+      ? t('listening.noise.inactive')
+      : formatMonitorStatus(rxProps.monitorMode),
+  );
   const monitorShortcut = getShortcutHint('toggle_monitor');
   const afShortcut = getShortcutHint('adjust_af_level');
   let isMuted = $derived(rxProps.monitorMode === 'mute');
+  // MOR-1822: LIVE is selected and the current request has delivered no frame
+  // yet — nothing was live, so the channel is connecting, never lost. An
+  // ended attempt (refused, recovery gave up, or the close scheduled no
+  // retry) or the station's retained restore failure is over: it reads
+  // lost, never connecting — even with the browser socket still open.
+  let restoreFailed = $derived(
+    runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
+  );
+  let connecting = $derived(rxProps.monitorMode === 'live' && !runtime.rxAudioStreaming
+    && !runtime.audio.rxAttemptFailed && !restoreFailed);
   let showDisconnected = $derived(
-    rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected,
+    rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected
+    && !connecting,
   );
 
   // MOR-1409 A12 (coordinator adjudication, Core #2317, comment 5246487510):
@@ -111,7 +129,7 @@
         variant="hardware-illuminated"
       />
       <div class="output-indicator" class:audio-disconnected={showDisconnected}>
-        {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{statusText}{/if}
+        {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{connecting ? t('core.statusbar.audio.connecting') : statusText}{/if}
       </div>
       {#if rxProps.hasAudioRouting}
         <AudioRoutingControl />

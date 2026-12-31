@@ -30,6 +30,7 @@ import pytest
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
+    ObservationSource,
     SourceMetadata,
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
@@ -110,7 +111,13 @@ def _pin_clocks_to_virtual(
     monkeypatch.setattr(FreshnessClock, "now", lambda self: virtual_clock.now)
 
 
-def _observe(store: StateStore, ptt: bool, *, at: float) -> None:
+def _observe(
+    store: StateStore,
+    ptt: bool,
+    *,
+    at: float,
+    source: ObservationSource = "poll_response",
+) -> None:
     """Seed a FRESH ``global.tx_state.ptt`` observed at virtual ``at``.
 
     Virtual ``clock.now`` throughout, because the RX veto compares the
@@ -122,7 +129,7 @@ def _observe(store: StateStore, ptt: bool, *, at: float) -> None:
         Observation(
             path=_PTT,
             value=ptt,
-            source=SourceMetadata(source="test", provider="tests"),
+            source=SourceMetadata(source=source, provider="tests"),
             timestamp_monotonic=at,
             max_age=_MAX_AGE,
         )
@@ -310,6 +317,27 @@ async def test_a_pre_key_rx_observation_does_not_void_the_bound(
 
 
 @pytest.mark.timeout(30)
+async def test_an_rx_write_echo_after_the_arm_does_not_void_the_bound(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
+
+    await rig.route(True)
+    await virtual_clock.elapse(_TICK)
+    _observe(rig.store, False, at=virtual_clock.now, source="write_echo")
+    assert rig.store.snapshot().field(_PTT).source.source == "write_echo"
+    await virtual_clock.elapse(_TICK * 4)
+
+    assert rig.armed
+    await _past_the_bound(virtual_clock)
+
+    assert rig.radio.writes == [True, False]
+
+
+@pytest.mark.timeout(30)
 async def test_an_rx_observation_older_than_the_arm_never_voids(
     seat: _Make,
     virtual_clock: VirtualClock,
@@ -354,7 +382,7 @@ async def test_rf_truth_that_decays_after_the_arm_still_fires(
     _observe(rig.store, True, at=virtual_clock.now)  # the rig confirms TX
     # Not vacuous: the causal precondition the veto rests on genuinely holds,
     # so a veto written as "not TX" rather than "RX" would void below.
-    assert rig.handler._ptt_observed_after(keyed_at)  # noqa: SLF001
+    assert rig.store.snapshot().field(_PTT).last_observed_monotonic > keyed_at
     await virtual_clock.elapse(_TICK * 4)
     rig.store.mark_stale_due(now=virtual_clock.now + _MAX_AGE * 2)  # SOLE decay
     assert rig.rf is tx_interlock.RfState.UNKNOWN
@@ -580,7 +608,6 @@ def test_the_bound_is_the_shared_backend_maximum() -> None:
         inspect.getsource(member)
         for member in (
             RigctldHandler._arm_key_down_backstop,  # noqa: SLF001
-            RigctldHandler._ptt_observed_after,  # noqa: SLF001
             RigctldHandler._void_key_down_backstop,  # noqa: SLF001
             RigctldHandler._run_key_down_backstop,  # noqa: SLF001
             RigctldHandler.stop_key_down_backstop,

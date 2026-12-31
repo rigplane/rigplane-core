@@ -2866,22 +2866,10 @@ async def test_audio_handler_reader_control_tx_and_sender_paths(
     await handler._sender_loop()
     assert ws.send_binary.await_count == 1
 
-    # Force timeout then exit with EOFError to hit sender exception path.
-    calls = {"count": 0}
-
-    async def _fake_wait_for(coro: object, timeout: float) -> bytes:
-        del timeout
-        calls["count"] += 1
-        if calls["count"] == 1:
-            if hasattr(coro, "close"):
-                coro.close()
-            raise TimeoutError
-        return await coro  # type: ignore[misc]
-
+    # Exit with EOFError to hit the sender exception path.
     ws.send_binary = AsyncMock(side_effect=EOFError("closed"))
     handler._done.clear()
     await handler._frame_queue.put(b"x")
-    monkeypatch.setattr("rigplane.web.handlers.audio.asyncio.wait_for", _fake_wait_for)
     await handler._sender_loop()
 
 

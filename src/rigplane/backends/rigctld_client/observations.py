@@ -381,6 +381,7 @@ class RigctldClientObservationAdapter:
     profile: RadioAcquisitionProfile
     clock: Clock = time.monotonic
     _frequency_reader: Callable[[], Awaitable[int]] | None = None
+    _on_link_evidence_change: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -389,9 +390,11 @@ class RigctldClientObservationAdapter:
         profile: RadioAcquisitionProfile | None = None,
         clock: Clock = time.monotonic,
         frequency_reader: Callable[[], Awaitable[int]] | None = None,
+        on_link_evidence_change: Callable[[], None] | None = None,
     ) -> None:
         self.radio = radio
         self._frequency_reader = frequency_reader
+        self._on_link_evidence_change = on_link_evidence_change
         if profile is None:
             provider_profile = getattr(radio, "provider_acquisition_profile", None)
             if callable(provider_profile):
@@ -790,7 +793,12 @@ class RigctldClientObservationAdapter:
         counts = self._critical_read_timeout_counts()
         if counts is None:
             return
-        counts.pop(path, None)
+        previous = counts.pop(path, 0)
+        if (
+            previous >= _CRITICAL_READ_TIMEOUT_ATTEMPTS
+            and self._on_link_evidence_change is not None
+        ):
+            self._on_link_evidence_change()
 
     def _count_unanswered_critical_reads(
         self,
@@ -823,6 +831,11 @@ class RigctldClientObservationAdapter:
         counts[path] = count
         if count >= _CRITICAL_READ_TIMEOUT_ATTEMPTS:
             self._record_declared_defect(label, exc, path, command=command)
+        if (
+            count == _CRITICAL_READ_TIMEOUT_ATTEMPTS
+            and self._on_link_evidence_change is not None
+        ):
+            self._on_link_evidence_change()
 
     def _record_declared_defect(
         self,
@@ -844,7 +857,7 @@ class RigctldClientObservationAdapter:
             label=label,
             paths=(path,),
             command=command,
-            frame="",
+            frame=f"RPRT {exc.code}" if isinstance(exc, RigctldCommandError) else "",
             detail=str(exc),
             # MOR-4972: an unanswered read is the "timeout" member of the
             # closed abort set (same mechanism ``record_declared_read_failure``
