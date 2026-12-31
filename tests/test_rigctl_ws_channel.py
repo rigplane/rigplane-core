@@ -27,6 +27,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
     ManagedTxOutcome,
+    ManagedTxRefusalReason,
 )
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.rigctl import RigctlChannelHandler, _LineReader
@@ -441,7 +442,8 @@ async def test_unkey_at_close_preserves_the_siblings_key(
         [unkey] = retire.await_args_list
         assert unkey.kwargs["cmd"] == parse_line(b"T 0")
         receipt = unkey.kwargs["ptt_submission"].result()
-        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+        assert receipt.outcome is ManagedTxOutcome.REJECTED
+        assert receipt.transition.reason is ManagedTxRefusalReason.TX_HELD_BY_OTHER
         assert rig.authority.tx_holder_nowait() == _OWNER
         assert [effect.operation for effect in rig.lane.effects] == [
             ActuationOperation.PTT_ON,
