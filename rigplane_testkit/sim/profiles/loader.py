@@ -179,12 +179,12 @@ def _string_list(raw, path):
 
 def _identity(table, path, radio, fidelity):
     value = table.get("identity")
+    if value == "unverified" and fidelity == "C" and not radio.expected_identity_ids:
+        # Said out loud, never implied: no token is known for this radio, so its
+        # synthetic personality answers the shared unverified placeholder.
+        return None
     if value is None:
-        # Tier C is declarations only: a synthetic personality whose
-        # capability profile declares no identity token answers the shared
-        # unverified placeholder instead. Tiers A and B need a recorded or
-        # documented token, as before.
-        if not radio.expected_identity_ids and fidelity != "C":
+        if not radio.expected_identity_ids:
             _fail(f"{path}.identity: required, no expected identity ids declared")
         return None
     ids = radio.expected_identity_ids

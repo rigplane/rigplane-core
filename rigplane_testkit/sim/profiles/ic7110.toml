@@ -27,13 +27,15 @@ gaps = [
     "baud 115200 is the capability profile's default, unverified as a fixed rate; a link that reports no baud is never gated",
     "zero reply latency: no timing was ever measured, answers go out at once",
     "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
-    "receive side only: every write is refused before the wire (receive_only) or NAKed, and PTT was never keyed",
+    "receive side only: Core refuses every write before the wire (receive_only); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
     "no scope frames, no receive audio, no Wi-Fi",
 ]
 
 [transport.serial]
 baud = 115200
 echo = false
+# No reply bytes of 19 00 are known for this radio.
+identity = "unverified"
 
 [initial]
 frequency_hz = 14_074_000

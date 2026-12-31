@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -171,12 +172,15 @@ async def test_selection_dualwatch_and_meters(clock: VirtualClock) -> None:
 
 @virtual_clock
 async def test_identity_status_and_refusals(clock: VirtualClock) -> None:
-    """19 00 answers the placeholder; 1C 00 reads receiving; a transmit
-    frame and anything else get a NAK (FA). Every frame is recorded."""
+    """19 00 answers the placeholder; 1C 00 reads receiving; an undeclared
+    write gets a NAK (FA). A key-down frame keys the fake, as it would key a
+    radio: that is how a test sees one. Every frame is recorded."""
     fake = _profile_fake()
     assert await _ask(fake, "FEFEBAE01900FD") == _literal("FEFEE0BA190000FD")
     assert await _ask(fake, "FEFEBAE01C00FD") == _literal("FEFEE0BA1C0000FD")
-    assert await _ask(fake, "FEFEBAE01C0001FD") == _literal("FEFEE0BAFAFD")
+    assert fake.ptt is False
+    assert await _ask(fake, "FEFEBAE01C0001FD") == _literal("FEFEE0BAFBFD")
+    assert fake.ptt is True
     assert await _ask(fake, "FEFEBAE00700FD") == _literal("FEFEE0BAFAFD")
     assert await _ask(fake, "FEFEBAE01C01FD") == _literal("FEFEE0BAFAFD")
     bodies = {(frame.command, frame.sub, bytes(frame.data)) for frame in fake.commands}
@@ -268,6 +272,7 @@ async def _assert_ptt_refused(radio: Ic9700SerialRadio, fake: CivSerialFake) -> 
     with pytest.raises(TxInterlockRefusal):
         await radio.set_ptt(True)
     assert len(fake.commands) == before
+    assert fake.ptt is False
     assert not any(
         (frame.command, frame.sub, bytes(frame.data)) == (0x1C, 0x00, b"\x01")
         for frame in fake.commands
@@ -288,22 +293,31 @@ async def _connect(clock: VirtualClock, radio: Ic9700SerialRadio) -> None:
     assert identity.answered_model is None
 
 
-async def _assert_main_state(radio: Ic9700SerialRadio, frequency_hz: int) -> None:
+async def _read(clock: VirtualClock, read: Coroutine[Any, Any, Any]) -> Any:
+    """Run one radio read while virtual time passes (Core paces its frames)."""
+    task = asyncio.create_task(read)
+    await clock.elapse_until(task.done, limit=10.0, description="radio read")
+    return await task
+
+
+async def _assert_main_state(
+    clock: VirtualClock, radio: Ic9700SerialRadio, frequency_hz: int
+) -> None:
     """MAIN frequency, mode, filter and S-meter through the public reads."""
-    assert await radio.get_freq() == frequency_hz
-    assert await radio.get_mode() == ("USB", 1)
-    assert await radio.get_filter() == 1
-    assert await radio.get_s_meter() == 120
-    selected = await radio.read_relative_vfo(selected=True)
+    assert await _read(clock, radio.get_freq()) == frequency_hz
+    assert await _read(clock, radio.get_mode()) == ("USB", 1)
+    assert await _read(clock, radio.get_filter()) == 1
+    assert await _read(clock, radio.get_s_meter()) == 120
+    selected = await _read(clock, radio.read_relative_vfo(selected=True))
     assert (selected.freq_hz, selected.mode, selected.filter_num) == (
         frequency_hz,
         "USB",
         1,
     )
     assert selected.data_mode == 0
-    assert await radio.get_dual_watch() is False
-    assert await radio.get_s_meter_sql_status() is True
-    status = await radio.send_civ(0x1C, sub=0x00, wait_response=True)
+    assert await _read(clock, radio.get_dual_watch()) is False
+    assert await _read(clock, radio.get_s_meter_sql_status()) is True
+    status = await _read(clock, radio.send_civ(0x1C, sub=0x00, wait_response=True))
     assert status is not None and bytes(status.data) == b"\x00"
 
 
@@ -320,11 +334,11 @@ async def test_end_to_end_main_reads_then_panel_select(
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
-            await _assert_main_state(radio, _FREQ_MAIN)
+            await _assert_main_state(clock, radio, _FREQ_MAIN)
 
             fake.frequency_hz = _FREQ_2M
-            await _assert_main_state(radio, _FREQ_2M)
-            unselected = await radio.read_relative_vfo(selected=False)
+            await _assert_main_state(clock, radio, _FREQ_2M)
+            unselected = await _read(clock, radio.read_relative_vfo(selected=False))
             assert unselected.freq_hz == _FREQ_MAIN
 
             fake.sub_frequency_hz = _FREQ_SUB
@@ -333,14 +347,16 @@ async def test_end_to_end_main_reads_then_panel_select(
             fake.sub_s_meter = 241
             fake.sub_squelch_open = False
             fake.select_sub()
-            panel = await radio.send_civ(0x07, data=b"\xd2", wait_response=True)
+            panel = await _read(
+                clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
+            )
             assert panel is not None and bytes(panel.data) == b"\xd2\x01"
-            assert await radio.get_freq(receiver=0) == _FREQ_2M
-            assert await radio.get_mode(receiver=0) == ("USB", 1)
-            assert await radio.get_freq(receiver=1) == _FREQ_SUB
-            assert await radio.get_mode(receiver=1) == ("CW", 2)
-            assert await radio.get_s_meter() == 241
-            assert await radio.get_s_meter_sql_status(receiver=1) is False
+            assert await _read(clock, radio.get_freq(receiver=0)) == _FREQ_2M
+            assert await _read(clock, radio.get_mode(receiver=0)) == ("USB", 1)
+            assert await _read(clock, radio.get_freq(receiver=1)) == _FREQ_SUB
+            assert await _read(clock, radio.get_mode(receiver=1)) == ("CW", 2)
+            assert await _read(clock, radio.get_s_meter()) == 241
+            assert await _read(clock, radio.get_s_meter_sql_status(receiver=1)) is False
             store = radio._state_store.snapshot()
             assert (
                 store.field(FieldPath.receiver("0", "meters", "s_meter")).value == 120
@@ -368,9 +384,9 @@ async def test_end_to_end_with_echo_on_and_off(
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
-            await _assert_main_state(radio, _FREQ_MAIN)
+            await _assert_main_state(clock, radio, _FREQ_MAIN)
             fake.frequency_hz = _FREQ_2M
-            await _assert_main_state(radio, _FREQ_2M)
+            await _assert_main_state(clock, radio, _FREQ_2M)
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -394,7 +410,7 @@ async def test_lost_answer_then_frequency_returns(
             await clock.elapse_until(task.done, limit=2.0, description="lost read")
             with pytest.raises(TimeoutError):
                 await task
-            assert await radio.get_freq(bypass_cache=True) == _FREQ_MAIN
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -420,7 +436,7 @@ async def test_silence_then_answers_again(
             with pytest.raises(TimeoutError):
                 await task
             fake.silence(0.0)
-            assert await radio.get_freq(bypass_cache=True) == _FREQ_MAIN
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
             assert radio.connected
 
             _assert_only_reads(fake)
@@ -486,8 +502,8 @@ async def test_nak_then_frequency_returns(
             await _connect(clock, radio)
             fake.refuse_next(0x03)
             with pytest.raises(CommandRejectedError):
-                await radio.get_freq(bypass_cache=True)
-            assert await radio.get_freq(bypass_cache=True) == _FREQ_MAIN
+                await _read(clock, radio.get_freq(bypass_cache=True))
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
