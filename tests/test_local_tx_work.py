@@ -183,3 +183,26 @@ async def test_a_forced_release_stops_work_received_before_it() -> None:
     assert sent == ["cw"]
     await runner.run(work)
     assert sent == ["cw", "cw"]
+
+
+@pytest.mark.asyncio
+async def test_a_write_still_in_the_transport_stays_current_until_a_cancel() -> None:
+    """Tune returns before its bytes are written: finishing is not cancelling."""
+    fence = TxAbortFence()
+    runner = LocalTxWorkRunner(fence)
+    waiting: list[Callable[[], bool]] = []
+
+    async def hand_over(is_current: Callable[[], bool]) -> None:
+        waiting.append(is_current)
+
+    await runner.run(hand_over)
+    assert waiting[0]()
+    await fence.cancel_scope("another-owner")
+    assert waiting[0]()
+    await fence.cancel_work()
+    assert not waiting[0]()
+
+    await runner.run(hand_over)
+    assert waiting[1]()
+    await fence.force_off()
+    assert not waiting[1]()

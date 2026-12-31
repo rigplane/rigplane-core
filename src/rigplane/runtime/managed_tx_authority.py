@@ -1695,7 +1695,7 @@ class ManagedTxAuthority:
         self._pending_abort_cleanup.append(
             self._abort_fence.force_off()
             if everyone
-            else self._abort_fence.cancel(self._abort_fence.registered(None))
+            else self._abort_fence.cancel_work()
         )
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())

@@ -66,7 +66,7 @@ class LocalTxWorkRunner:
         async def invoke() -> _T:
             if keys_radio and self._on_key_start is not None:
                 self._on_key_start()
-            return await work(lambda: self._abort_fence.is_registered(token))
+            return await work(lambda: self._abort_fence.is_work_current(token))
 
         task = asyncio.create_task(invoke())
 
@@ -79,7 +79,7 @@ class LocalTxWorkRunner:
 
         try:
             result = await task
-            if not self._abort_fence.is_registered(token):
+            if not self._abort_fence.is_work_current(token):
                 raise asyncio.CancelledError
             return result
         except asyncio.CancelledError:
