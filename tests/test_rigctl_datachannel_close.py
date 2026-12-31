@@ -41,14 +41,21 @@ def _channel(server: RigctldServer, ws: _FakeDataChannel) -> asyncio.Task[None]:
     return asyncio.create_task(handler.run())
 
 
-def _hold_reads(server: RigctldServer, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The loop reads no further line until the channel is gone."""
+def _read_only(
+    server: RigctldServer, monkeypatch: pytest.MonkeyPatch, lines: int
+) -> None:
+    """After ``lines`` lines the loop gets no other before the channel is gone."""
+    readline, left = server._readline, lines  # noqa: SLF001
 
-    async def wait_for_eof(reader: Any) -> bytes | None:
-        await reader._eof.wait()  # noqa: SLF001
-        return None
+    async def limited(reader: Any) -> bytes | None:
+        nonlocal left
+        if not left:
+            await reader._eof.wait()  # noqa: SLF001
+            return None
+        left -= 1
+        return await readline(reader)
 
-    monkeypatch.setattr(server, "_readline", wait_for_eof)
+    monkeypatch.setattr(server, "_readline", limited)
 
 
 @pytest.mark.parametrize("off_arrives", [True, False], ids=["unread-off", "no-off"])
@@ -60,18 +67,7 @@ async def test_the_close_ends_what_the_channel_keyed(
 ) -> None:
     rig = managed_ingress
     ws = _FakeDataChannel()
-    # The read after ``T 1`` is the one that never gets to see the off.
-    readline, lines = rig.server._readline, 0  # noqa: SLF001
-
-    async def one_line(reader: Any) -> bytes | None:
-        nonlocal lines
-        lines += 1
-        if lines > 1:
-            await reader._eof.wait()  # noqa: SLF001
-            return None
-        return cast("bytes | None", await readline(reader))
-
-    monkeypatch.setattr(rig.server, "_readline", one_line)
+    _read_only(rig.server, monkeypatch, 1)  # the key, never the off
     run = _channel(rig.server, ws)
     try:
         _send(ws, "T 1\n")
@@ -118,7 +114,7 @@ async def test_an_unread_off_leaves_the_windows_own_transmission(
     receipt = await rig.authority.submit_ptt(True, _OWNER)
     assert receipt.outcome is ManagedTxOutcome.ACCEPTED
     await receipt.wait_settlement()
-    _hold_reads(rig.server, monkeypatch)
+    _read_only(rig.server, monkeypatch, 0)
     ws = _FakeDataChannel()
     run = _channel(rig.server, ws)
     try:
