@@ -349,9 +349,17 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
     def current():
         return True
 
-    assert await radio.actuate(
+    release = radio.actuate(
         _token(), ActuationOperation.FORCE_RECEIVE, is_current=current
-    ) is (ActuationResult.ACCEPTED if verified_rx else ActuationResult.UNCERTAIN)
+    )
+    if verified_rx:
+        assert await release is ActuationResult.ACCEPTED
+    elif error is TimeoutError:
+        assert await release is ActuationResult.UNCERTAIN
+    else:
+        # The lane tells a release that was never sent by this error.
+        with pytest.raises(StaleBeforeWireError):
+            await release
     radio.read_transmit_state.assert_awaited_once_with(
         priority=Priority.FORCE_RELEASE, is_current=current
     )

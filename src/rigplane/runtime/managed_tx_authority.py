@@ -21,11 +21,7 @@ from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
     ManagedTxTotConfigStore,
 )
-from rigplane.runtime.managed_tx_effect_lane import (
-    ATTEMPT_EXPIRED_ERROR,
-    STALE_BEFORE_DISPATCH_ERROR,
-    ManagedTxEffectLane,
-)
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
 from rigplane.runtime.managed_tx_fence import (
     TxAbortFence,
     TxAbortResult,
@@ -383,6 +379,8 @@ class ManagedTxAuthority:
         self._idle_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
+        # Whether the last attempt of the owed release was sent at all.
+        self._release_delivered = False
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
     def bind_controller(self, controller: ControllerAuthority) -> None:
@@ -1894,6 +1892,13 @@ class ManagedTxAuthority:
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
             self._release_answering_since = None
+            self._release_delivered = False
+        elif (
+            isinstance(event, ActuationSettled)
+            and event.operation is ActuationOperation.FORCE_RECEIVE
+            and transition.outcome is ManagedTxOutcome.APPLIED
+        ):
+            self._release_delivered = event.delivered
         if (
             changed
             and isinstance(event, (PttDown, TransmitOn))
@@ -2138,18 +2143,10 @@ class ManagedTxAuthority:
         if not self._radio_answered_since(now - RELEASE_SILENCE_S):
             self._release_answering_since = None
             return False
+        if not self._release_delivered:
+            # A release that never left says nothing about the radio.
+            return False
         if self._release_answering_since is None:
-            # The bound counts only from a release that reached the radio: not
-            # from a refused key, whose release was not attempted yet.
-            last = self._state.last_actuation
-            if (
-                last is not None
-                and last.operation is not ActuationOperation.FORCE_RECEIVE
-            ) or self._state.last_error in (
-                ATTEMPT_EXPIRED_ERROR,
-                STALE_BEFORE_DISPATCH_ERROR,
-            ):
-                return False
             self._release_answering_since = now
         return self._radio_answered_since(
             self._release_answering_since + RELEASE_CONFIRM_BOUND_S

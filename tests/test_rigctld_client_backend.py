@@ -679,6 +679,8 @@ async def test_managed_actuator_uses_canonical_rigctld_outcomes(
                 else ActuationResult.UNCERTAIN
             )
             assert result.result is expected
+            if operation is ActuationOperation.FORCE_RECEIVE:
+                assert result.delivered is (reply != b"malformed\n")
             # MOR-2862: a confirmed FORCE_RECEIVE also reads ``t`` back.
             expected_commands = (
                 ["T 0", "t"]

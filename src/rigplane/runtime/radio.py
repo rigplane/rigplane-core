@@ -4445,6 +4445,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             return ActuationResult.ACCEPTED
         started = time.monotonic()
+        unsent: StaleBeforeWireError | None = None
         try:
             reply = await self._send_civ_raw(
                 civ,
@@ -4452,8 +4453,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except (TimeoutError, StaleBeforeWireError):
+        except TimeoutError:
             reply = None
+        except StaleBeforeWireError as exc:
+            reply, unsent = None, exc
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
         if acknowledged is None or (
@@ -4472,6 +4475,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
+            if unsent is not None:
+                raise unsent
             return ActuationResult.UNCERTAIN
         return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 

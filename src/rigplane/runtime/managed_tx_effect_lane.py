@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
     AbortOperation,
@@ -118,6 +119,9 @@ class _Outcome:
     timed_out: bool = False
     refusal_reason: ManagedTxRefusalReason | None = None
     superseded: bool = False
+    #: The backend sent it and came back with a result. ``False`` when it was
+    #: never sent, or nobody can say that it was.
+    delivered: bool = False
 
 
 @dataclass(slots=True)
@@ -186,6 +190,7 @@ class ManagedTxEffectLane:
             outcome.error,
             outcome.refusal_reason,
             superseded=outcome.superseded,
+            delivered=outcome.delivered,
         )
 
     async def settle_abort(
@@ -349,7 +354,9 @@ class ManagedTxEffectLane:
             if repeat:
                 outcome = await self._actuate(claim)
             if error is not None:
-                outcome = _Outcome(ActuationResult.UNCERTAIN, error)
+                outcome = _Outcome(
+                    ActuationResult.UNCERTAIN, error, delivered=outcome.delivered
+                )
         await self._finish(
             claim,
             outcome,
@@ -403,12 +410,18 @@ class ManagedTxEffectLane:
                 ActuationResult.REJECTED,
                 _error_text(error),
                 refusal_reason=error.reason,
+                delivered=True,
             )
         except BaseException as error:
-            return _Outcome(ActuationResult.UNCERTAIN, _error_text(error))
+            return _Outcome(
+                ActuationResult.UNCERTAIN,
+                _error_text(error),
+                delivered=isinstance(error, CommandRejectedError),
+            )
         return _Outcome(
             result,
             None if result is ActuationResult.ACCEPTED else result.value,
+            delivered=True,
         )
 
     def _is_current(self, claim: _Claim) -> bool:

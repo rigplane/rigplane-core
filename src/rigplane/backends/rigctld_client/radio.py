@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Sequence
 
-from ...exceptions import CommandError
+from ...exceptions import CommandError, CommandRejectedError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...exceptions import TimeoutError as RadioTimeoutError
 from ...core.capabilities import CAP_FILTER_WIDTH_READBACK
@@ -1847,7 +1847,10 @@ class RigctldClientRadio:
         # demotion (``_read_ptt``): the retry that follows the reconnect
         # sends ``T 0`` and settles on ``RPRT 0`` instead of asking the
         # same silent ``t`` and retiring socket after socket.
-        await self._set_ptt(False, is_current=is_current)
+        try:
+            await self._set_ptt(False, is_current=is_current)
+        except RigctldCommandError as exc:
+            raise CommandRejectedError(str(exc)) from exc
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:
