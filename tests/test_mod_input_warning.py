@@ -53,7 +53,7 @@ from rigplane.web.web_startup import attach_managed_tx_composition
 from rigplane.ws import WebSocketConnection
 from rigplane_testkit.serial import CivSerialFake
 from support.command_consumer import run_command_consumer
-from test_web_managed_tx_ingress import KeyRegistry
+from support.key_registry import KeyRegistry
 
 _LOGGER_NAME = "rigplane.web.mod_input_warning"
 

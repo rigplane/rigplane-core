@@ -413,13 +413,19 @@ async def test_ptt_owner_idempotency_and_disconnect_force_off() -> None:
     assert await managed.ptt_down("owner-b") is ManagedTxOutcome.REJECTED
     assert await managed.ptt_up("owner-b") is ManagedTxOutcome.REJECTED
     assert (await managed.snapshot()).state == first.state
-    since = len(fence.log)
-    assert await managed.owner_disconnect("owner-a") is ManagedTxOutcome.ACCEPTED
-    _assert_force_off_precedes_provider_io(fence.log, since)
+    # One owner's end stops the unowned CW work and keeps another owner's key.
+    cw, waiting = fence.issue(), fence.issue()
+    fence.register(cw, lambda: None)
+    fence.register(waiting, lambda: None, scope="owner-b")
+    disconnect = managed.start_owner_disconnect("owner-a")
+    assert not fence.is_registered(cw) and fence.is_registered(waiting)
+    assert len(lane.effects) == 1
+    assert await disconnect is ManagedTxOutcome.ACCEPTED
+    fence.remove(waiting)
     released = await managed.snapshot()
     assert released.state.intent.kind is ManagedTxIntentKind.RX
     assert not released.state.release_required
-    assert fence.calls == 1
+    assert fence.calls == 0
     assert [item.operation for item in lane.effects] == [
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,

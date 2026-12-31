@@ -26,7 +26,6 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime._poller_types import validate_command_queue_entry_currency
 from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.runtime.managed_tx_authority import TxChannel, TxKey
-from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock
@@ -39,6 +38,7 @@ from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import WebRtcDataChannelConnection
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
 from rigplane.ws import WS_OP_CLOSE, WS_OP_TEXT, WebSocketConnection, make_frame
+from support.key_registry import KeyRegistry
 from test_managed_tx_http_route import _Writer, _reader
 from test_web_managed_ptt_rejection import _QueueStack, _drain_one, _release
 from test_webrtc_split_channel import _FakeChannel, _FakePc
@@ -51,31 +51,6 @@ class _Submission:
 
     async def wait_settlement(self) -> None:
         raise AssertionError("Web PTT admission waited for provider settlement")
-
-
-class KeyRegistry:
-    """Key registration as the real authority does it, for fakes."""
-
-    def __init__(self) -> None:
-        self.fence = TxAbortFence()
-
-    def receive_key(
-        self,
-        channel: TxChannel,
-        *,
-        expires_at_monotonic: float | None = None,
-        connection_generation: object | None = None,
-    ) -> TxKey:
-        key = TxKey(channel, 1, expires_at_monotonic, connection_generation, None)
-        key.token = self.fence.issue(key)
-        self.fence.register(key.token, lambda: None, scope=channel.owner)
-        return key
-
-    def key_is_registered(self, key: TxKey) -> bool:
-        return self.fence.is_registered(key.token)
-
-    def drop_key(self, key: TxKey) -> None:
-        self.fence.remove(key.token)
 
 
 class _Authority(KeyRegistry):
