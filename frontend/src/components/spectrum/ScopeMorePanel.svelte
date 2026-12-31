@@ -145,10 +145,13 @@
     };
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('resize', place);
-    window.addEventListener('scroll', onScroll, true);
+    // A scroll made just before the panel opened is delivered with the next frame, ahead of this callback.
+    // Listening from here on, it cannot close a panel it did not move (MOR-6564).
+    const arm = requestAnimationFrame(() => window.addEventListener('scroll', onScroll, true));
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(place);
     if (panel) observer?.observe(panel);
     return () => {
+      cancelAnimationFrame(arm);
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', onScroll, true);
@@ -209,5 +212,5 @@
   .more-note, .more-reason { display: block; }
   .more-note { color: var(--v2-text-secondary, #8e9db4); }
   .more-section summary .more-note { padding-inline-start: 1em; }
-  .more-reason { color: var(--v2-accent-amber, #c9a14a); }
+  .more-reason { color: #c9a14a; }
 </style>

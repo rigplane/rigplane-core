@@ -372,6 +372,15 @@ export type ModInputReadiness =
   | { status: 'unknown' };
 
 /**
+ * MOR-1822: `rxAudio.liveAudio` may also state that the current LIVE request
+ * has not delivered its first frame yet. `connecting` is emitted only while
+ * that is so — absent, never `false`, otherwise (the stream is up, it was
+ * live before the link dropped, or the App stated nothing): until a frame was
+ * live, a down link is a connection in progress, never a loss.
+ */
+export type LiveAudioAvailability = Availability & { readonly connecting?: true };
+
+/**
  * RX audio-chain facts (MOR-1262 decomposition slice 3A). Facts only — no
  * transport, no AudioContext, no lifetime: audio lifetime is App-owned
  * (MOR-1058, MOR-972 P0) and this group is a pure read-model over a snapshot
@@ -387,7 +396,7 @@ export interface RxAudioViewModel {
   monitorMode: MonitorMode;
   /** Structural = the radio streams audio at all; operational = the audio WS
    *  is up. Without it a surface cannot honestly offer the `live` mode. */
-  liveAudio: Availability;
+  liveAudio: LiveAudioAvailability;
   /** 0..1. In `live` mode the browser volume; otherwise the radio's AF level —
    *  and `unknown` when that field was never observed, never 0.5. */
   afLevel: RxAudioField<number>;
@@ -2056,6 +2065,18 @@ function validateModInputReadiness(value: unknown, path: string): ModInputReadin
   invalid(`${path}.status`, "'not-applicable' | 'ready' | 'mismatch' | 'unknown'");
 }
 
+/** MOR-1822: `liveAudio`'s availability admits one more optional key than
+ *  `validateAvailability` — `connecting`, literally `true` or absent. */
+function validateLiveAudio(value: unknown, path: string): LiveAudioAvailability {
+  const v = record(value, path);
+  exactKeys(v, ['structural', 'operational', 'message', 'connecting'], path);
+  const { connecting, ...availability } = v;
+  return {
+    ...validateAvailability(availability, path),
+    ...(connecting === undefined ? {} : { connecting: literalTrue(connecting, `${path}.connecting`) }),
+  };
+}
+
 /** N4 again: no speculative keys.
  *  The per-field validator is `validateTxAuxField` — `RxAudioField` IS
  *  `TxAuxField`, so sharing it is the alias's whole point, not a shortcut.
@@ -2071,7 +2092,7 @@ function validateRxAudio(value: unknown, path: string): RxAudioViewModel {
   if (afLevels !== undefined) exactKeys(afLevels, ['main', 'sub'], `${path}.receiverAfLevels`);
   return {
     monitorMode: oneOf(v.monitorMode, MONITOR_MODES, `${path}.monitorMode`),
-    liveAudio: validateAvailability(v.liveAudio, `${path}.liveAudio`),
+    liveAudio: validateLiveAudio(v.liveAudio, `${path}.liveAudio`),
     afLevel: validateTxAuxField(v.afLevel, `${path}.afLevel`, num),
     ...(afLevels === undefined ? {} : {
       receiverAfLevels: {

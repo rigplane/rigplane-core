@@ -328,7 +328,10 @@ async def _capture_capabilities(server: WebServer) -> dict[str, Any]:
                 b"Host: localhost\r\nConnection: close\r\n\r\n"
             )
             await writer.drain()
-            response = await asyncio.wait_for(reader.read(), timeout=5.0)
+            # A bound for a stuck run only: the first request imports the
+            # optional WebRTC stack, which a loaded CI host can draw out
+            # past a few seconds (MOR-5212).
+            response = await asyncio.wait_for(reader.read(), timeout=25.0)
         finally:
             writer.close()
             await writer.wait_closed()

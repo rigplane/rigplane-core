@@ -34,11 +34,26 @@
   import type { SkinId } from '../../skins/registry';
   import { getAvailableThemes, setThemeUserChoice } from '../theme/theme-switcher';
   import { t } from '$lib/i18n';
-  import { getLayoutOptions } from '$lib/local-extensions/host-ui';
+  import { getLayoutOptions, resolveLayoutDisplay } from '$lib/local-extensions/host-ui';
+  import { runtime } from '$lib/runtime';
   import UiSelect, { type UiSelectOption } from '../ui/UiSelect.svelte';
   import UiButton from '../ui/UiButton.svelte';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
-  const visibleLayouts = WORKSPACE_LAYOUT_IDS.filter(id => getLayoutOptions().some(option => option.value === id));
+  // MOR-6667: labels and tooltips come from the shared catalogue — the same
+  // source as the status-bar list and the extension API — never humanize()d
+  // ids. Order follows WORKSPACE_LAYOUT_IDS (the validator's pin); a saved
+  // 'auto' shows as the Standard entry and a saved two-receiver layout on a
+  // one-receiver radio shows its manifest fallback (`resolveLayoutDisplay`)
+  // while the stored value is untouched. Reactive so two-receiver entries
+  // leave once capabilities arrive.
+  const layoutOptions = $derived.by(() => {
+    const offered = getLayoutOptions(undefined, runtime.caps);
+    return WORKSPACE_LAYOUT_IDS.flatMap((id) => {
+      const option = offered.find((entry) => entry.value === id);
+      return option ? [option] : [];
+    });
+  });
+  const displayedLayout = $derived(resolveLayoutDisplay(getLayoutMode(), undefined, runtime.caps));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
    *  current skin's declared languages (the resolved skin, from RadioLayout). */
@@ -68,8 +83,8 @@
   }
 
   // MOR-6325: option lists for the shared selects (same ids the store accepts).
-  const layoutOptions = $derived<UiSelectOption[]>(
-    visibleLayouts.map((id) => ({ value: id, label: humanize(id) })),
+  const layoutSelectOptions = $derived<UiSelectOption[]>(
+    layoutOptions.map(({ value, label, hint }) => ({ value, label, title: hint })),
   );
   const languageOptions = $derived<UiSelectOption[]>(
     declared ? declared.supported.map((id) => ({ value: id, label: humanize(id) })) : [],
@@ -144,13 +159,13 @@
     </div>
   {/if}
 
-  <div class="ws-row">
+  <div class="ws-row" title={t('core.settings.workspace.layoutHint')}>
     <span class="ws-row-title">{t('core.settings.workspace.layoutLabel')}</span>
     <div class="ws-control">
       <UiSelect
         ariaLabel={t('core.settings.workspace.layoutLabel')}
-        options={layoutOptions}
-        value={getLayoutMode()}
+        options={layoutSelectOptions}
+        value={displayedLayout}
         testid="workspace-layout-select"
         onchange={handleLayoutChange}
       />

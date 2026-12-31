@@ -287,14 +287,15 @@ async def test_press_release_press_keeps_only_the_new_press(
 
 
 @pytest.mark.parametrize("name", ["ptt_off", "ptt"])
-async def test_release_without_pending_press_still_refused(
+async def test_release_without_a_press_is_a_no_op(
     station: tuple[_Stack, _WsKeyClient], name: str
 ) -> None:
+    """MOR-6828: a release with nothing keyed is taken, and nothing is written."""
     stack, client = station
     start = len(stack.sim.ptt_set_writes)
     await _send(client, "release", name, {"state": False} if name == "ptt" else {})
-    await _reply(client, "release", ok=False)
-    assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    await _reply(client, "release", result={"state": False} if name == "ptt" else {})
+    assert stack.sim.ptt_set_writes[start:] == []
 
 
 async def test_release_with_pending_press_still_refused_during_latched_transmit(
@@ -327,7 +328,7 @@ async def test_release_with_pending_press_still_refused_during_latched_transmit(
         await authority.force_off()
 
 
-async def test_release_after_failed_press_still_refused(
+async def test_release_after_a_failed_press_is_a_no_op(
     station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stack, client = station
@@ -346,8 +347,8 @@ async def test_release_after_failed_press_still_refused(
         await _reply(client, "press", ok=False, code="authority_unavailable")
 
     await _send(client, "release", "ptt_off")
-    await _reply(client, "release", ok=False)
-    assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    await _reply(client, "release", result={})
+    assert stack.sim.ptt_set_writes[start:] == []
 
 
 async def test_healthy_press_stays_keyed_until_release(

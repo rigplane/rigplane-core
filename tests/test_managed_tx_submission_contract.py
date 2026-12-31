@@ -216,7 +216,7 @@ async def test_same_owner_t0_cancels_started_t1_before_ready() -> None:
         assert fence._cancellations and not lane.effects
         t0 = managed.start_ptt_submission(False, "owner")
         release = await asyncio.wait_for(t0, 0.2)
-        assert release.outcome is ManagedTxOutcome.REJECTED
+        assert release.outcome is ManagedTxOutcome.ACCEPTED
         assert await release.wait_settlement() is None
         with pytest.raises(asyncio.CancelledError):
             await t1

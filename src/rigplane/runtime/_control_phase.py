@@ -542,6 +542,7 @@ class ControlPhaseRuntime:
         self._start_token_renewal()
         if h._auto_reconnect:
             self._start_watchdog()
+        await self._offer_open_command_path()
 
         # The identity read is information only (MOR-4382): it is published,
         # never gates the connect. Its reply also starts the CI-V stream the
@@ -586,6 +587,19 @@ class ControlPhaseRuntime:
             h._port,
             h._civ_port,
         )
+
+    async def _offer_open_command_path(self) -> None:
+        """Hand the open CI-V path to managed TX before any read on it.
+
+        A shutdown drain that owes a release writes it on this path at once;
+        at any other time this changes nothing and the connect's own gates
+        decide when the path is published.
+        """
+        h = self._host
+        composition = getattr(h, "_managed_tx_composition", None)
+        transport = h._civ_transport
+        if composition is not None and transport is not None:
+            await composition.command_path_open(transport)
 
     async def _cleanup_data_port_discovery_timeout(self) -> None:
         """Release startup resources after data-port discovery times out."""
@@ -1111,6 +1125,9 @@ class ControlPhaseRuntime:
         else:
             h._start_civ_worker()
             h._start_civ_data_watchdog()
+        # The open path carries a release the shutdown drain owes before the
+        # identity read wakes the stream.
+        await self._offer_open_command_path()
         # Start the identity read that wakes the rebuilt CI-V stream.
         start_identity_read = getattr(h, "_start_identity_read", None)
         if start_identity_read is not None:
@@ -1337,9 +1354,12 @@ class ControlPhaseRuntime:
         if result == self._RENEWAL_OK:
             self._renewal_answered_at = time.monotonic()
             holds = True
+            logger.info("token renewal answered: accepted")
         elif result == self._RENEWAL_REJECT:
             holds = False
+            logger.warning("token renewal answered: rejected")
         else:
+            logger.warning("token renewal answered: unknown result 0x%08X", result)
             return
         waiter = self._renewal_waiter
         if waiter is not None:

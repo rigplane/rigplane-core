@@ -52,7 +52,7 @@ import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
-  resolveFilterModeConfig,
+  resolveFilterModeConfig, isActiveRadioAfObserved,
   modeHasTwinPbt, memoryChannelTag,
 } from '$lib/runtime/props/panel-props';
 import {
@@ -456,6 +456,18 @@ function meterPresence(state: ServerState, path: MeterSourcePath): NonNullable<M
   return status.availability === 'unavailable' ? 'unavailable' : 'present';
 }
 
+/**
+ * MOR-6475: one retained-observation gate for both S-meter `stoppedBy`
+ * seats. The meters group and the receiver indicators ask the same
+ * question — does this S-meter reading still describe the radio — so
+ * they share this predicate instead of stating it twice.
+ */
+function sMeterObservationRetained(
+  observation: DisplayObservation<number>,
+): observation is Extract<DisplayObservation<number>, { state: 'current' | 'stale' }> {
+  return observation.state === 'current' || observation.state === 'stale';
+}
+
 function deriveMeters(
   state: ServerState | null, caps: Capabilities | null, tx: MetersTxAuthority | null | undefined,
   activeId: ReceiverId | null,
@@ -502,8 +514,23 @@ function deriveMeters(
       state, caps, receiver: activeId, path: `${RECEIVER_KEY[activeId]}.sMeter`,
       structural: signalStructural, value: numOrUndef(signalRaw),
     });
-  const signalStop = activeId === null
-    ? undefined : sMeterStop(caps, state[RECEIVER_KEY[activeId]]);
+  const signalBase = meterField(
+    signalPresence, signalObservation, !onTx, state,
+    activeId === null ? null : {
+      scope: 'receiver', receiver: activeId,
+      path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
+    },
+    activeId !== null && operationalReceivers.includes(activeId),
+  );
+  // MOR-6475: the "AGC off" note explains a live received-signal reading
+  // only — never a transmit meter, and never an unobserved one. The gate
+  // reads the built signal field's own admission (`availability` says the
+  // reading is retained and live, `relevant` says it is a receive reading)
+  // instead of recomputing it, so the two cannot diverge.
+  const signalStop = activeId !== null
+    && signalBase.availability.operational && signalBase.relevant
+    ? sMeterStop(caps, state[RECEIVER_KEY[activeId]])
+    : undefined;
   const compressionStructural = compressionPresence !== 'absent';
   const compressionObservation = qualifyRadioDisplayObservation({
     state, caps, path: 'compMeter', structural: compressionStructural,
@@ -522,14 +549,7 @@ function deriveMeters(
   return {
     rfState,
     signal: {
-      ...meterField(
-        signalPresence, signalObservation, !onTx, state,
-        activeId === null ? null : {
-          scope: 'receiver', receiver: activeId,
-          path: activeId === 'MAIN' ? 'main.sMeter' : 'sub.sMeter',
-        },
-        activeId !== null && operationalReceivers.includes(activeId),
-      ),
+      ...signalBase,
       ...(signalStop !== undefined ? { stoppedBy: signalStop } : {}),
     },
     power: displayTxMeter(powerMeter, 'powerMeter'),
@@ -1216,7 +1236,7 @@ function deriveReceiverIndicators(
       state, caps, receiver, path: path('sMeter'), structural: true,
       value: numOrUndef(rx?.sMeter),
     });
-    const sMeterRetained = sMeterObservation.state === 'current' || sMeterObservation.state === 'stale';
+    const sMeterRetained = sMeterObservationRetained(sMeterObservation);
     const sMeterOperational = receiverOperational && sMeterRetained;
     const providerGeneration = state?.providerGeneration;
     const stoppedBy = sMeterOperational ? sMeterStop(caps, rx) : undefined;
@@ -1994,6 +2014,16 @@ export interface RxAudioSnapshot {
   volume: number;
   /** Audio-WS link health (`runtime.connectionAudio`). */
   connected: boolean;
+  /** MOR-1822: the first RX frame of the current LIVE request has arrived
+   *  (`runtime.rxAudioStreaming`). `false` while LIVE is selected and nothing
+   *  was live yet. Absent when the caller states nothing — then no request is
+   *  called "connecting" and a down link reads as before. */
+  streaming?: boolean;
+  /** MOR-1822: the App's recorded end of the RX attempt
+   *  (`runtime.audio.rxAttemptFailed`): refused, recovery gave up, or the
+   *  close scheduled no retry — so the request is over and the link reads
+   *  lost, never connecting. Absent/false keeps the old reading. */
+  rxAttemptFailed?: boolean;
   /** MOR-2792: server RX capture is bit-exact digital silence. */
   rxSilent?: boolean;
   routing?: { focus?: AudioFocus; splitStereo?: boolean } | null;
@@ -2056,12 +2086,26 @@ function deriveRxAudio(
     : audio.rxEnabled && hasLiveAudio ? 'live' : 'local';
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
-  const afObserved = state !== null && topFieldAvailable(state, onSub ? 'sub.afLevel' : 'main.afLevel');
+  // MOR-6872: the same `isActiveRadioAfObserved` freshness check the shipped
+  // panel props use — one shared function, not a second copy of the gate.
+  const afObserved = isActiveRadioAfObserved(state);
   // In `live` mode AF is the browser volume the App already owns, so it is
   // known by construction; otherwise it is the radio's own gated field — and
   // `unknown` when unobserved, where the shipped panel substitutes 0.5.
   const live = monitorMode === 'live';
   const afLevel = live ? numOrUndef(audio.volume / 100) : (afObserved ? numOrUndef(rx?.afLevel) : undefined);
+  // MOR-1822: LIVE is selected and the App states that this request has
+  // delivered no frame yet — nothing was live, so a down link is a
+  // connection in progress. Stated only then: a stream that was live, a
+  // caller that says nothing, or an ended attempt (refused, recovery gave
+  // up, or the close scheduled no retry) keeps the plain availability —
+  // the failure reads lost, never connecting. The station's retained
+  // restore failure ends the wait the same way: the station gave up
+  // rebuilding receive audio (`core_rx_restore_failed`), so even an open
+  // socket will never deliver this request's first frame.
+  const restoreFailed = state?.audioReceive?.failure?.code === 'core_rx_restore_failed';
+  const connecting = live && audio.streaming === false && audio.rxAttemptFailed !== true
+    && !restoreFailed;
   // MOR-2579: outside `live` the AF control is the radio's own. The server
   // serves `af_level_sub` only when the radio admits `set_af_level` for
   // receiver 1 (`web/runtime_helpers.py: projected_af_level_sub_tag`), and only
@@ -2075,7 +2119,11 @@ function deriveRxAudio(
   const source = modInputSource.status === 'known' ? modInputSource.source : undefined;
   return {
     monitorMode,
-    liveAudio: { structural: hasLiveAudio, operational: hasLiveAudio && audio.connected },
+    liveAudio: {
+      structural: hasLiveAudio,
+      operational: hasLiveAudio && audio.connected,
+      ...(connecting ? { connecting: true } : {}),
+    },
     // `txAuxField` is the shared `{reading, availability}` builder — `RxAudioField`
     // IS `TxAuxField` (see the contract's alias), so there is one builder, not a fork.
     afLevel: txAuxField(hasAfLevel, live || afObserved, afLevel, fieldMessage(state, onSub ? 'sub.afLevel' : 'main.afLevel')),

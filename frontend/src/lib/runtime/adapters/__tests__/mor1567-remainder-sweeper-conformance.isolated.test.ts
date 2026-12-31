@@ -34,8 +34,7 @@
  * `power_control`), and
  * `memory_clear`. `memory_clear` alone resolves `currentMemorySnapshot()`;
  * it requires a non-null resolved snapshot but does not inspect its
- * `frequencyHz`/`mode` contents. `onStore` is the sibling that checks those
- * contents against caller values.
+ * `frequencyHz`/`mode` contents.
  *
  * MOR-1574 CONTRAST (RIT/XIT, cited per this ticket's instruction — now
  * HISTORICAL): MOR-1574 was the ADAPTER-SEAM finding that `toRitXitProps`

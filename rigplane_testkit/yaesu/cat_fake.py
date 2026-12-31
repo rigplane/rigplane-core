@@ -66,6 +66,7 @@ on each state change while on.
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,21 @@ _IF_OFFSET_HZ = 0
 _IF_NEUTRAL = "0"
 
 _REJECT = "?;"  # the Yaesu CAT "command not recognized" answer
+
+
+def _ack_at_once(writer: asyncio.StreamWriter) -> None:
+    """Send the ACK for what was just read now (Linux; a no-op elsewhere).
+
+    A serial line delivers each command as it is written. Over this TCP link a
+    SET gets no reply, so Linux delays its ACK (about 40 ms), and pyserial's
+    ``socket://`` client leaves Nagle on: it holds the next command until that
+    ACK. The held command and its reply then arrive later than the backend's
+    30 ms post-write drain, which no real radio link does (MOR-5649).
+    """
+    quickack = getattr(socket, "TCP_QUICKACK", None)
+    sock = writer.get_extra_info("socket")
+    if quickack is not None and sock is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, quickack, 1)
 
 
 class FakeCatRadio:
@@ -354,6 +370,7 @@ class FakeCatRadio:
                     raw = await reader.readuntil(b";")
                 except (asyncio.IncompleteReadError, ConnectionError):
                     break
+                _ack_at_once(writer)
                 try:
                     line = raw.decode("ascii")
                 except UnicodeDecodeError:

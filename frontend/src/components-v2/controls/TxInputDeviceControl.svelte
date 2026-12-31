@@ -379,7 +379,7 @@
     cursor: pointer;
   }
   .tx-input-device:not(.is-bare) .tx-input-device-select:hover {
-    border-color: var(--v2-border-lighter, #555);
+    border-color: #555;
   }
   .tx-input-device:not(.is-bare) .tx-input-device-select option {
     background: var(--v2-bg-input, #1a1a2e);
@@ -397,7 +397,7 @@
     cursor: pointer;
   }
   .tx-input-device-names:hover {
-    border-color: var(--v2-border-lighter, #555);
+    border-color: #555;
   }
   .tx-input-device-help {
     margin: 4px 0 0;

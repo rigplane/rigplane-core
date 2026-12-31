@@ -59,10 +59,10 @@ function clearanceScript(): Clearance {
   if (!strip) throw new Error('the .m-tuning-strip bar is missing');
   const pttRect = ptt.getBoundingClientRect();
   const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
-  // The visible button is the panel section (border and rounded background);
-  // the inner `.local-extension-pill` stays 32px even when the section is 180px.
-  const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-panel--collapsed'));
-  if (pills.length !== 2) throw new Error(`expected 2 collapsed panels, found ${pills.length}`);
+  // The visible button is the pill; a collapsed panel stays laid out but
+  // hidden (MOR-6341), so it takes no pointer and is not measured.
+  const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-pill'));
+  if (pills.length !== 2) throw new Error(`expected 2 collapsed pills, found ${pills.length}`);
   return {
     pttHitsPtt: hit instanceof Element && hit.closest('.ptt-fab') !== null,
     hitHtml: hit instanceof Element ? (hit.outerHTML ?? '').slice(0, 120) : String(hit),

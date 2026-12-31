@@ -111,7 +111,10 @@ class MockTransport:
         self.sent_packets.append(data)
 
     async def receive_packet(self, timeout: float = 5.0) -> bytes:
-        return await asyncio.wait_for(self._responses.get(), timeout=timeout)
+        # asyncio.timeout, not wait_for: on 3.11 wait_for can swallow a
+        # cancellation, and stop_pump then never returns (MOR-3575).
+        async with asyncio.timeout(timeout):
+            return await self._responses.get()
 
     def queue_response(self, data: bytes) -> None:
         self._responses.put_nowait(data)

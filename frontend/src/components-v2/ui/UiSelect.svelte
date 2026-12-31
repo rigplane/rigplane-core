@@ -2,6 +2,8 @@
   export interface UiSelectOption {
     value: string;
     label: string;
+    /** Tooltip of this one option. */
+    title?: string;
   }
 
   interface Props {
@@ -69,7 +71,7 @@
       {title}
     >
       {#each options as option (option.value)}
-        <option value={option.value}>{option.label}</option>
+        <option value={option.value} title={option.title}>{option.label}</option>
       {/each}
     </select>
     <svg

@@ -46,7 +46,8 @@ function activeDataMode(state: ServerState | null): number {
 
 /**
  * Show the auto-set toggle only for a connected radio that offers its MOD
- * inputs and whose active DATA group the backend has actually read.
+ * inputs, publishes a network source, and whose active DATA group the
+ * backend has actually read. No published network source means no toggle.
  */
 export function autoLanModInputAvailable(
   state: ServerState | null,
@@ -56,6 +57,7 @@ export function autoLanModInputAvailable(
   return (
     state !== null
     && modInputsOffered(caps)
+    && requiredLanSource(caps) !== null
     && isFieldRead(state, key)
   );
 }
