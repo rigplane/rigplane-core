@@ -40,7 +40,7 @@ afterEach(async () => {
 });
 
 describe('one phone panel open at a time (MOR-6398)', () => {
-  it('releases a keyboard claim without focus on entry and on Restore, preserving desktop choices', async () => {
+  it.each(['alpha', 'beta'])('releases the keyboard only when its owner %s is hidden', async (owner) => {
     const saved = JSON.stringify({
       version: 2,
       extensions: { alpha: { mode: 'dock-left' }, beta: { mode: 'dock-right' } },
@@ -59,14 +59,14 @@ describe('one phone panel open at a time (MOR-6398)', () => {
     }
     await vi.waitFor(() => expect(apis.size).toBe(2));
     expect(modeOf('beta')).toBe('dock-right');
-    apis.get('beta')!.setKeyboardScope('beta');
+    apis.get(owner)!.setKeyboardScope('editor');
     expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
 
     phone.current = { headerBottom: 60, bottom: 0, height: 160 };
     flushSync();
     expect(modeOf('alpha')).toBe('floating');
     expect(modeOf('beta')).toBe('collapsed');
-    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(owner === 'alpha');
 
     apis.get('alpha')!.setKeyboardScope('alpha');
     expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
@@ -77,6 +77,9 @@ describe('one phone panel open at a time (MOR-6398)', () => {
     expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
     apis.get('alpha')!.setKeyboardScope('alpha');
     expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+    apis.get('beta')!.setKeyboardScope('beta');
+    apis.get('alpha')!.setKeyboardScope(null);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
 
     phone.current = null;
     flushSync();

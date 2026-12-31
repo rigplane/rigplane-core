@@ -257,6 +257,9 @@ test('700×800 keeps both desktop panels stacked, then switches live to one phon
   send!({ type: 'event', name: 'audio_session', data: { state: 'rx_only' } });
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   await expect.poll(async () => (await panels.boundingBox())!.y).toBeCloseTo(before.y, 0);
+  await page.evaluate(async () => {
+    if (document.fullscreenElement) await document.exitFullscreen();
+  });
   await page.setViewportSize({ width: 700, height: 800 });
   await expect(panels).toHaveCount(2);
 });

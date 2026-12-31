@@ -87,6 +87,7 @@
     installLocalExtensionHostApi,
     type LocalExtensionRegistration,
   } from './host-api';
+  import { getLocalExtensionKeyboardScope } from './keyboard-scope';
   import {
     clampLocalExtensionPosition,
     clampLocalExtensionSize,
@@ -161,6 +162,7 @@
   }
 
   function disposeExtension(id: string): void {
+    releaseKeyboardScope(id);
     const dispose = disposers.get(id);
     if (dispose) {
       dispose();
@@ -201,7 +203,7 @@
     }
 
     container.replaceChildren();
-    const dispose = extension.render(container, keyboardGatedApi(() => modeFor(extension.id) !== 'collapsed'));
+    const dispose = extension.render(container, keyboardGatedApi(extension.id));
     if (typeof dispose !== 'function') {
       return;
     }
@@ -353,10 +355,8 @@
         if (place) {
           firstOpen[id] = place;
         } else if (!openedByUser.has(id)) {
-          if (section.contains(document.activeElement)) {
-            releasePanelKeyboard(id);
-          }
           firstOpen[id] = 'collapsed';
+          releasePanelKeyboard(id);
         } else {
           touch(id);
           continue;
@@ -610,13 +610,25 @@
     setDockMode(id, 'floating');
   }
 
+  const openPanels = $derived(renderedExtensions
+    .filter(({ id }) => modeFor(id) !== 'collapsed').map(({ id }) => id));
+  let keyboardScopeOwner: string | null = null;
+
+  function releaseKeyboardScope(id: string | null): void {
+    if (keyboardScopeOwner === id || (keyboardScopeOwner === null
+      && (!openPanels.length || getLocalExtensionKeyboardScope() === id))) {
+      keyboardScopeOwner = null;
+      hostApi.setKeyboardScope(null);
+    }
+  }
+
   /** Focus left in a hidden field would swallow the radio's hotkeys. */
   function releasePanelKeyboard(id: string): void {
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && panelSection(id)?.contains(focused)) {
       focused.blur();
     }
-    api.setKeyboardScope(null);
+    releaseKeyboardScope(id);
   }
 
   // A layout switch and a Restore both change which panels are visible.
@@ -624,7 +636,7 @@
   let previousOpen: string[] = [];
   let wasPhone = false;
   $effect.pre(() => {
-    const open = renderedExtensions.filter(({ id }) => modeFor(id) !== 'collapsed').map(({ id }) => id);
+    const open = openPanels;
     if (layout) layout.panels = !renderedExtensions.length ? 'none' : open.length ? 'open' : 'collapsed';
     if (phone || wasPhone) {
       untrack(() => {
@@ -678,18 +690,19 @@
   const hostApi = createDefaultLocalExtensionHostApi(registerExtension);
 
   /** A hidden panel never takes the keyboard: the radio's keys must reach Core. */
-  function keyboardGatedApi(isOpen: () => boolean): typeof hostApi {
+  function keyboardGatedApi(id: string | null): typeof hostApi {
     return {
       ...hostApi,
       setKeyboardScope: (scope) => {
-        if (scope === null || isOpen()) hostApi.setKeyboardScope(scope);
+        if (typeof scope !== 'string' || !scope.trim()) {
+          releaseKeyboardScope(id);
+        } else if (id === null ? !renderedExtensions.length || openPanels.length > 0 : openPanels.includes(id)) {
+          keyboardScopeOwner = id;
+          hostApi.setKeyboardScope(scope);
+        }
       },
     };
   }
-
-  // The window-wide handle cannot name its caller: refuse while nothing is open.
-  const api = keyboardGatedApi(() => renderedExtensions.length === 0
-    || renderedExtensions.some((extension) => modeFor(extension.id) !== 'collapsed'));
 
   async function loadExtensionAssets(list: LocalExtensionDescriptor[]): Promise<void> {
     await tick();
@@ -721,7 +734,7 @@
 
   onMount(() => {
     let disposed = false;
-    const uninstallApi = installLocalExtensionHostApi(window, api);
+    const uninstallApi = installLocalExtensionHostApi(window, keyboardGatedApi(null));
     dockLayout = loadLocalExtensionDockLayout();
     measureViewport();
     window.addEventListener('resize', measureViewport);

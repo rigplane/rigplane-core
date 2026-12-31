@@ -957,7 +957,6 @@
          directly under the bar and never on top of a key of the bar. -->
     {@render statusLine()}
   </div>
-</div>
   {#if stepPickerOpen}
     <div
       class="m-step-picker-backdrop"
@@ -977,6 +976,7 @@
       {/each}
     </div>
   {/if}
+</div>
 {:else}
 <!-- ═══ PORTRAIT: normal mobile layout ═══ -->
 <div class="m-layout" data-link-fault={linkFaultAttribute}>
@@ -1646,15 +1646,10 @@
 
   /* ── Landscape layout ── */
   .m-landscape {
-    position: fixed;
-    top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+    position: relative;
     left: 0;
     width: 100dvw;
-    height: calc(100dvh - var(--rp-chrome-top, 0px));
     background: #000;
-    z-index: 50;
-    display: flex;
-    flex-direction: column;
   }
 
   /* With a sheet open the spectrum and sheet split the space below
@@ -2019,14 +2014,18 @@
   }
 
   /* ── Base layout ── */
+  .m-landscape,
   .m-layout {
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     height: calc(100vh - var(--rp-chrome-top, 0px));
     height: calc(100dvh - var(--rp-chrome-top, 0px));
-    background: linear-gradient(180deg, var(--v2-bg-gradient-start) 0%, var(--v2-bg-darkest) 100%);
     overflow: hidden;
+  }
+
+  .m-layout {
+    background: linear-gradient(180deg, var(--v2-bg-gradient-start) 0%, var(--v2-bg-darkest) 100%);
     padding-top: env(safe-area-inset-top, 0px);
   }
 
