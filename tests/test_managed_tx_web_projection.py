@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
