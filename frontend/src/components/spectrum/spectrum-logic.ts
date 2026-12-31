@@ -10,17 +10,24 @@ export function freqTickDecimals(tickSpacingHz: number): number {
 }
 
 // --- Wheel tuning ---
+const TAIL_MIN_PACKETS = 4;
+const TAIL_RATIO = 0.75;
+const TAIL_RISE_PX = 1;
+
+type WheelRun = Readonly<{ start: number; lastY: number; length: number; tail: boolean }>;
+
 type WheelState = Readonly<{
   phase: 'idle' | 'probe' | 'x' | 'y' | 'drop';
   time: number;
   sumX: number;
   sumY: number;
+  run: WheelRun | null;
   residue: number;
   step: number;
 }>;
 
 export const idleWheel: WheelState = {
-  phase: 'idle', time: -Infinity, sumX: 0, sumY: 0, residue: 0, step: 0,
+  phase: 'idle', time: -Infinity, sumX: 0, sumY: 0, run: null, residue: 0, step: 0,
 };
 
 export function startsWheelSequence(state: WheelState, time: number): boolean {
@@ -29,7 +36,7 @@ export function startsWheelSequence(state: WheelState, time: number): boolean {
 
 export function wheelPacket(event: Pick<WheelEvent,
   'timeStamp' | 'deltaMode' | 'deltaX' | 'deltaY' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'altKey' | 'defaultPrevented'
->) {
+> & { momentum?: unknown }) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return null;
   const { deltaMode, timeStamp: time, shiftKey } = event;
   const scale = deltaMode === 0 ? 1 : deltaMode === 1 ? 40 : deltaMode === 2 ? 800 : NaN;
@@ -39,7 +46,21 @@ export function wheelPacket(event: Pick<WheelEvent,
   if (shiftKey) return { time, x: x || y, y: 0, shiftKey, notch: false };
   const notch = x === 0 && (deltaMode !== 0 || Math.abs(y) >= 32
     || (Math.abs(y) >= 4 && !Number.isInteger(y)));
-  return { time, x, y, shiftKey, notch };
+  const momentum = typeof event.momentum === 'boolean' ? event.momentum : undefined;
+  const trackDecay = momentum === undefined && deltaMode === 0 && Number.isInteger(y) && y !== 0;
+  return { time, x, y, shiftKey, notch, momentum, trackDecay };
+}
+
+function advanceWheelRun(run: WheelRun | null, y: number): WheelRun {
+  const size = Math.abs(y);
+  if (!run || run.lastY * y < 0 || size > Math.abs(run.lastY) + TAIL_RISE_PX) {
+    return { start: size, lastY: y, length: 1, tail: false };
+  }
+  const length = run.length + 1;
+  // A 4/3 px alternating scroll reaches the ratio on jitter alone.
+  const tail = run.tail || (length >= TAIL_MIN_PACKETS && size <= run.start * TAIL_RATIO
+    && run.start - size > TAIL_RISE_PX);
+  return { start: run.start, lastY: y, length, tail };
 }
 
 export function advanceWheel(previous: WheelState, packet: NonNullable<ReturnType<typeof wheelPacket>>): WheelState {
@@ -48,9 +69,12 @@ export function advanceWheel(previous: WheelState, packet: NonNullable<ReturnTyp
   const next = { ...state, time, step: 0 };
   if (state.phase === 'drop' || state.phase === 'x') return next;
   if (shiftKey) return { ...next, phase: 'x' };
+  if (state.phase === 'y' && Math.abs(x) > Math.abs(y)) return next;
+  next.run = packet.trackDecay ? advanceWheelRun(state.run, y) : null;
+  const momentum = packet.momentum ?? next.run?.tail;
   const step = y > 0 ? -1 : 1;
   if (state.phase === 'y') {
-    if (Math.abs(x) > Math.abs(y)) return next;
+    if (momentum) return next;
     if (notch) return { ...next, step };
     const residue = state.residue * y < 0 ? y : state.residue + y;
     return Math.abs(residue) >= 32 ? { ...next, residue: 0, step } : { ...next, residue };
@@ -58,10 +82,12 @@ export function advanceWheel(previous: WheelState, packet: NonNullable<ReturnTyp
   const sumX = state.sumX + Math.abs(x);
   const sumY = state.sumY + Math.abs(y);
   if (sumX >= 6 && sumX > 1.5 * sumY) return { ...next, phase: 'x' };
-  if ((notch && sumX === 0) || (sumY >= 32 && sumY >= 2.5 * sumX)) {
+  // Keep both axes for pan recognition, but count only deliberate pixels toward the first step.
+  const residue = state.residue + (momentum ? 0 : Math.abs(y));
+  if (!momentum && ((notch && sumX === 0) || (residue >= 32 && sumY >= 2.5 * sumX))) {
     return { ...next, phase: 'y', residue: 0, step };
   }
-  return { ...next, phase: 'probe', sumX, sumY };
+  return { ...next, phase: 'probe', sumX, sumY, residue };
 }
 
 // --- Drag helpers ---
