@@ -1366,7 +1366,9 @@ class TestTxBandsCoverRegionalAllocations:
 
     def test_tx_bands_cover_the_regional_allocations(self):
         tomls = sorted(p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_"))
-        assert len(tomls) == 12, "shipped rig count changed; re-run the ruling"
+        assert len(tomls) == 13, "shipped rig count changed; re-run the ruling"
+        # The IC-7110 is the receive-only profile: every one of its band
+        # rows is rx_only, so it contributes no TX band below by design.
         for toml_path in tomls:
             bands = self._tx_bands(load_rig(toml_path).to_profile())
             for name, points in self._REQUIRED_POINTS.items():
@@ -3854,6 +3856,23 @@ _SHIPPED_RX_ONLY_BANDS = {
     "ftx1.toml": (),
     "g7250.toml": (),
     "ic705.toml": ("2200m", "630m", "WFM", "Air", "Gen"),
+    # MOR-7003: the receive-only IC-7110 flags every band row (160m..70cm).
+    "ic7110.toml": (
+        "160m",
+        "80m",
+        "60m",
+        "40m",
+        "30m",
+        "20m",
+        "17m",
+        "15m",
+        "12m",
+        "10m",
+        "6m",
+        "4m",
+        "2m",
+        "70cm",
+    ),
     "ic7300.toml": (),
     "ic7300mk2.toml": (),
     "ic7610.toml": (),
@@ -4016,6 +4035,7 @@ _HAMLIB_MODEL_ID_BY_TOML = {
     "ftx1.toml": 1051,  # RIG_MODEL_FTX1
     "g7250.toml": None,  # no Hamlib entry
     "ic705.toml": 3085,  # RIG_MODEL_IC705
+    "ic7110.toml": None,  # no Hamlib entry
     "ic7300.toml": 3073,  # RIG_MODEL_IC7300
     "ic7300mk2.toml": 3094,  # RIG_MODEL_IC7300MK2
     "ic7610.toml": 3078,  # RIG_MODEL_IC7610

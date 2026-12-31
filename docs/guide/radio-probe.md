@@ -4,7 +4,7 @@ description: Record how your radio answers into one file you can send for suppor
 
 # Radio Probe
 
-**IC-7110 owners:** the [development-only USB check](#ic-7110) uses a separate profile. Skip the normal Pro and automatic scan instructions below.
+**IC-7110 owners:** the [development-only USB check](#ic-7110) uses the shipped experimental IC-7110 profile. Skip the normal Pro and automatic scan instructions below.
 
 ## Send us what your radio answers
 
@@ -19,8 +19,8 @@ one opt-in exception: if — and only if — the person who asked you adds
 read-only part, and each check you agree to changes one or more settings
 for a moment and then puts them back (see "The optional `--checks` write"
 in the Reference below). It asks you first, the answer it expects is no,
-and even those checks never transmit, never start the antenna tuner and
-never write to memory channels. It sends nothing over the internet: the
+and even those checks send no command that transmits, starts the antenna
+tuner or writes to memory channels. It sends nothing over the internet: the
 file stays on your computer until you decide to email it. Before it
 saves, it shows you what is in the file and asks you.
 
@@ -107,7 +107,7 @@ rigplane probe IC-7110 --port COM5
 
 Only if the radio already uses another address, append `--address` with its displayed hexadecimal address, for example `--address 0xB8`. This profile accepts `0x01` through `0xDF`. Do not guess or scan addresses.
 
-Read the startup warning before confirming. Leave the dial alone until the probe finishes. Review the save prompt and keep the file local. Once the port closes, turn the dial by hand to a different frequency. Note the display again, repeat the same check and compare each result with the corresponding display. Compare the before and after snapshots within a run only when the report says `completed` under `termination`: a stopped run can repeat the first snapshot as the second. A snapshot holds the raw replies, so first check that each one is a frequency or a mode: it can also be a refusal, a damaged reply or empty. After the test, close the connection, power down, disconnect USB and restore your settings with the cable disconnected.
+Read the startup warning before confirming. Leave the dial alone until the probe finishes. Review the save prompt and keep the file local. Once the port closes, turn the dial by hand to a different frequency. Note the display again, repeat the same check and compare each result with the corresponding display. Compare the before and after snapshots within a run only when the report says `completed` under `termination`: in a stopped run a value that was not read again is empty (`null`), and only values read both times are compared. A snapshot holds the raw replies, so first check that each one is a frequency or a mode: it can also be a refusal, a damaged reply or empty. After the test, close the connection, power down, disconnect USB and restore your settings with the cable disconnected.
 
 ### Read the replies
 
@@ -211,9 +211,9 @@ to then:
    radio took them.
 
 So for a short time the radio really is set differently — `--checks` is
-not read-only. The checks never transmit, never start the antenna tuner
-and never write to memory channels, and you must not transmit, turn
-knobs or close the window while a check runs (press Ctrl+C instead; the
+not read-only. The checks send no command that transmits, starts the
+antenna tuner or writes to memory channels, and you must not transmit,
+turn knobs or close the window while a check runs (press Ctrl+C instead; the
 program then tries to put the settings back before it stops). If a
 setting cannot be put back or verified, the program stops, tells you
 the values to set by hand, records the run as `restore_failed` and
