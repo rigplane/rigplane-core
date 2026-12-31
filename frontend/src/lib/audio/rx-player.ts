@@ -932,6 +932,7 @@ export class RxPlayer {
       };
       this._timed = path;
     }
+    if (pause >= TIMED_OUTAGE_SEC) path.lateSince = null;
     path.received = Math.max(path.received, position + buf.duration);
     if (position < path.end - halfSample) {
       this._droppedFrames++;
@@ -946,7 +947,7 @@ export class RxPlayer {
     if (lead < 0) {
       const age = transit - Math.min(path.leastTransit, path.previousTransit);
       if (age > limit) {
-        if (path.lateSince === null || pause >= TIMED_OUTAGE_SEC) path.lateSince = now;
+        path.lateSince ??= now;
         if (now - path.lateSince < TIMED_SLOWER_PATH_SEC) {
           this._droppedFrames++;
           return;
