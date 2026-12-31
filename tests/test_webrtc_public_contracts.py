@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import zlib
 from typing import Any
 from unittest.mock import patch
 
@@ -70,6 +71,9 @@ _PUBLIC = (
     ("RigctlAttachErrorCode", "rigplane.web.channel_attach"),
     ("RigctlAttachErrorV1", "rigplane.web.channel_attach"),
     ("decode_rigctl_attach_result", "rigplane.web.channel_attach"),
+    ("TEXT_DEFLATE_MAX_BYTES", "rigplane.web.channel_attach"),
+    ("decode_deflated_text", "rigplane.web.channel_attach"),
+    ("encode_deflated_text", "rigplane.web.channel_attach"),
     ("IceServer", "rigplane.web.transport.ice_gathering"),
     ("IceGatheringPolicy", "rigplane.web.transport.ice_gathering"),
     ("GATHER_TIMEOUT_S", "rigplane.web.transport.ice_gathering"),
@@ -107,12 +111,55 @@ def test_contract_is_public_and_is_the_producer_object(name: str, module: str) -
         rigplane.ClientChannelParams(
             "key-2", controller_role="auxiliary", state_delta=1
         ),
+        rigplane.ClientChannelParams("key-3", text_deflate=True),
     ],
 )
 def test_attach_frame_round_trips_through_the_answerer_parser(params: Any) -> None:
     frame = params.to_attach_frame()
     assert json.loads(frame)["type"] == "attach"
     assert rigplane.ClientChannelParams.from_attach_frame(frame.encode()) == params
+
+
+def test_an_attach_without_the_field_asks_for_no_compressed_text() -> None:
+    """An older client: it never gets a message it cannot read."""
+    frame = rigplane.ClientChannelParams("key-1").to_attach_frame()
+    assert "text_deflate" not in json.loads(frame)
+    assert not rigplane.ClientChannelParams.from_attach_frame(
+        frame.encode()
+    ).text_deflate
+
+
+def test_the_attach_parser_skips_a_field_it_does_not_know() -> None:
+    """A newer client's request must not cost it the channel on this station."""
+    frame = json.loads(rigplane.ClientChannelParams("key-1").to_attach_frame())
+    params = rigplane.ClientChannelParams.from_attach_frame(
+        json.dumps({**frame, "from_the_future": True}).encode()
+    )
+    assert params == rigplane.ClientChannelParams("key-1")
+
+
+def test_compressed_text_round_trips() -> None:
+    text = json.dumps({"mode": "USB", "name": "Zoë"}, ensure_ascii=False) * 500
+    payload = rigplane.encode_deflated_text(text)
+    assert len(payload) < len(text) // 10
+    assert rigplane.decode_deflated_text(payload) == text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"not zlib",
+        zlib.compress(b"cut short" * 50)[:-6],
+        zlib.compress(b"text") + b"more",
+        zlib.compress(b"\xff\xfe"),
+        zlib.compress(b"\0" * (rigplane.TEXT_DEFLATE_MAX_BYTES + 1)),
+    ],
+    ids=["empty", "not-zlib", "cut-short", "trailing", "not-utf8", "too-long"],
+)
+def test_bad_compressed_text_is_a_value_error(payload: bytes) -> None:
+    with pytest.raises(ValueError):
+        rigplane.decode_deflated_text(payload)
 
 
 def test_keyless_api_attach_frame_round_trips() -> None:

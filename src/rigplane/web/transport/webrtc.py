@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextlib import suppress
 from functools import cache
 from typing import TYPE_CHECKING, Final
@@ -42,6 +43,7 @@ from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
     data_channels_for,
+    encode_deflated_text,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +76,16 @@ _CLOSE_SENTINEL: Final = object()
 #: unread frames ends the connection instead of growing the queue.
 MAX_FRAMES_BEFORE_SERVE: Final = 64
 _RIGCTL_SEND_TIMEOUT_S: Final = 1.0
+
+#: Droppable bytes one peer may hold unsent, over its audio and scope channels
+#: together. Every channel of a peer shares one SCTP association, so what waits
+#: here also delays control (MOR-6858).
+MEDIA_BACKLOG_BYTES: Final = 32 * 1024
+#: Shorter texts go out as they are, like HTTP replies (``_send_json``).
+TEXT_DEFLATE_MIN_CHARS: Final = 1024
+#: Frames of the offered size one channel may hold unsent: 320 ms of 20 ms audio.
+#: Bounds small Opus frames in time, which the byte limit alone would not.
+MEDIA_BACKLOG_FRAMES: Final = 16
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +130,11 @@ class WebRtcDataChannelConnection(CloseNotifier):
         pc: RTCPeerConnection,
         *,
         text_channel: RTCDataChannel | None = None,
+        media_channels: Sequence[RTCDataChannel] = (),
     ) -> None:
         super().__init__()
+        # The peer's live list of lossy channels, shared by its connections.
+        self._media_channels = media_channels
         self._channel = channel
         self._text_channel = channel if text_channel is None else text_channel
         self._pc = pc
@@ -130,6 +145,8 @@ class WebRtcDataChannelConnection(CloseNotifier):
             channel.on("bufferedamountlow", self._rigctl_send_ready.set)
         # Until served, unread frames are bounded (MAX_FRAMES_BEFORE_SERVE).
         self.serving = False
+        #: The client asked for it in its attach frame (``text_deflate``).
+        self.text_deflate = False
         for source in self._channels():
             self._listen(source)
 
@@ -233,6 +250,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
                 raise OSError("rigctl send buffer stalled") from exc
             if not self.is_alive():
                 raise EOFError("rigctl data channel closed")
+        if self.text_deflate and len(text) >= TEXT_DEFLATE_MIN_CHARS:
+            self._text_channel.send(encode_deflated_text(text))
+            return
         self._text_channel.send(text)
         self._rigctl_attach_pending = False
 
@@ -296,8 +316,43 @@ class WebRtcDataChannelConnection(CloseNotifier):
         Reports aiortc's ``bufferedAmount``; anything unrecognized (a
         channel without that surface) reads as 0, i.e. no backpressure.
         """
-        amount = getattr(self._channel, "bufferedAmount", 0)
-        return amount if isinstance(amount, int) else 0
+        return _buffered_amount(self._channel)
+
+    def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
+        """Whether a droppable frame of ``size`` bytes may be queued now.
+
+        One budget for the whole peer (:class:`MediaBudget`). It counts the
+        unsent bytes of the lossy channels only. Bytes in flight are left out:
+        on a healthy path with a long delay they are normal, not a backlog.
+        Reliable messages are left out too: they are never skipped, and a long
+        API reply keeps its own 32 KB queued, which would silence the audio.
+        A closed channel counts until its bytes are gone: aiortc keeps them in
+        the send queue across the stream reset, ahead of a replacement's.
+        A frame is always admitted when nothing droppable waits, so one larger
+        than the budget still gets through.
+
+        The peer's channels are known only on a connection built with
+        ``media_channels`` (the station's session manager does); any other
+        connection answers for its own channel.
+
+        With ``after_audio`` the frame also has to leave the audio channel at
+        most one PCM16 frame of backlog: on a link too narrow for both,
+        spectrum would take the room the audio needs (MOR-6805).
+        """
+        if after_audio and any(
+            _buffered_amount(source) > MEDIA_BACKLOG_BYTES // MEDIA_BACKLOG_FRAMES
+            for source in self._media_channels
+            if source.label == "audio"
+        ):
+            return False
+        own = self.buffered_bytes()
+        if own + size > MEDIA_BACKLOG_FRAMES * size:
+            return False
+        waiting = sum(
+            _buffered_amount(source)
+            for source in self._media_channels or (self._channel,)
+        )
+        return waiting == 0 or waiting + size <= MEDIA_BACKLOG_BYTES
 
     def set_buffer_low_watermark(self, value: int) -> None:
         """Request the drain-resume mark (best effort, aiortc may ignore it)."""
@@ -305,6 +360,11 @@ class WebRtcDataChannelConnection(CloseNotifier):
             self._channel.bufferedAmountLowThreshold = value
         except (AttributeError, TypeError):
             pass
+
+
+def _buffered_amount(channel: RTCDataChannel) -> int:
+    amount = getattr(channel, "bufferedAmount", 0)
+    return amount if isinstance(amount, int) else 0
 
 
 def _create_channel(pc: RTCPeerConnection, spec: DataChannelSpec) -> RTCDataChannel:

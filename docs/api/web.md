@@ -293,7 +293,7 @@ its own attach and framing contract.
 
 | DataChannel | Reliability | Carries | Handler contract |
 |-------------|-------------|---------|------------------|
-| `control` | ordered, reliable | text and binary | Same JSON control frames as `/api/v1/ws` |
+| `control` | ordered, reliable | text; binary only for `text_deflate` clients | Same JSON control frames as `/api/v1/ws` |
 | `api` | ordered, reliable | text attach, then binary | REST requests over the `api` channel framing |
 | `scope` | unordered, `maxRetransmits=0` | binary only | Binary scope frames of `/api/v1/scope` |
 | `scope-text` | ordered, reliable | text only | Attach frame, ack and JSON frames of `/api/v1/scope` |
@@ -315,6 +315,11 @@ is served, at most 64 unread frames are queued; more closes it. On the
 four generic attach channels — `control`, `api`, `scope-text` and
 `audio-text` — the attach frame is the first text frame, in the generic
 format of `ClientChannelParams.to_attach_frame()`, and it is never resent.
+A client that adds `"text_deflate": true` to its `control` attach frame may get
+a text of 1024 characters or more as a binary message instead: read it with
+`rigplane.decode_deflated_text()` (zlib over the UTF-8 text). A station that
+does not know the field ignores it, and a client that does not send it only
+ever gets text.
 `rigctl` attaches differently: its first text frame is the versioned CAT
 attach decoded by `ClientChannelParams.from_rigctl_attach_frame()`, shown
 under [WebRTC CAT offerer](#webrtc-cat-offerer).
@@ -388,6 +393,8 @@ ID produces no event;
 offer response keeps its existing fields.
 
 On `/api/v1/ws`, subscribe with `{"type":"subscribe","streams":["events"]}`.
+This subscription sends no state: the full state goes out once when the socket
+opens. Name `"state"` in `streams` to get a full state again.
 After completed peer teardown, a correlated offer emits one event:
 
 ```json
