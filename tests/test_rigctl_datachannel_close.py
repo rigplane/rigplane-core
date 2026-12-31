@@ -53,7 +53,7 @@ def _hold_reads(
         return await readline(reader)
 
     monkeypatch.setattr(server, "_readline", held)
-    return lambda: list(readers[0]._lines)  # noqa: SLF001
+    return lambda: [line for line, _ in readers[0]._lines]  # noqa: SLF001
 
 
 async def _peer_closes(
