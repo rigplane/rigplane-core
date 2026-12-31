@@ -611,7 +611,7 @@ class WebRtcSessionManager:
             session.media_channels[:] = [
                 source
                 for source in session.media_channels
-                if source.readyState != "closed"
+                if source.readyState != "closed" or source.bufferedAmount
             ] + [channel]
         if spec.carries == "all":
             conn = WebRtcDataChannelConnection(channel, session.pc)

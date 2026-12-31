@@ -318,8 +318,14 @@ class WebRtcDataChannelConnection(CloseNotifier):
         on a healthy path with a long delay they are normal, not a backlog.
         Reliable messages are left out too: they are never skipped, and a long
         API reply keeps its own 32 KB queued, which would silence the audio.
+        A closed channel counts until its bytes are gone: aiortc keeps them in
+        the send queue across the stream reset, ahead of a replacement's.
         A frame is always admitted when nothing droppable waits, so one larger
         than the budget still gets through.
+
+        The peer's channels are known only on a connection built with
+        ``media_channels`` (the station's session manager does); any other
+        connection answers for its own channel.
         """
         own = self.buffered_bytes()
         if own + size > MEDIA_BACKLOG_FRAMES * size:
@@ -327,7 +333,6 @@ class WebRtcDataChannelConnection(CloseNotifier):
         waiting = sum(
             _buffered_amount(source)
             for source in self._media_channels or (self._channel,)
-            if source.readyState == "open"
         )
         return waiting == 0 or waiting + size <= MEDIA_BACKLOG_BYTES
 

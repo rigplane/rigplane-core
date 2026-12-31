@@ -4059,14 +4059,15 @@ class AudioHandler:
             while not self._done.is_set():
                 try:
                     async with asyncio.timeout(0.5):
-                        frame = await self._frame_queue.get()
+                        queue = self._frame_queue
+                        frame = await queue.get()
                     # A data channel takes every frame at once, so the bounded
                     # client queue never fills and a slow link would queue audio
                     # without limit in the SCTP association it shares with the
                     # control channel (MOR-6858). Skip fresh audio instead.
                     if budget is not None and not budget.admits_media(len(frame)):
                         skipped += 1
-                        self._broadcaster.count_send_skip(self._frame_queue)
+                        self._broadcaster.count_send_skip(queue)
                         if skipped == 1 or skipped % 500 == 0:
                             logger.warning(
                                 "audio: slow link, skipped frame #%d instead of "

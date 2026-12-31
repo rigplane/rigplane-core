@@ -94,8 +94,10 @@ def test_audio_and_scope_of_one_peer_share_one_budget() -> None:
     assert audio.admits_media(1000)
     assert not audio.admits_media(1001)
 
-    # A closed channel's stale count is not a backlog.
+    # aiortc keeps a closed channel's bytes queued ahead of later ones.
     scope_channel.readyState = "closed"
+    assert not audio.admits_media(1928)
+    scope_channel.bufferedAmount = 0
     assert audio.admits_media(1928)
 
 
