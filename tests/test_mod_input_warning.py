@@ -23,10 +23,11 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
-from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
+from rigplane.runtime.managed_tx_authority import ManagedTxSubmission, TxKey
 from rigplane.runtime.managed_tx_state import (
-    ActuationSettled,
     ActuationOperation,
+    ActuationResult,
+    ActuationSettled,
     EffectToken,
     ManagedTxOutcome,
     ManagedTxState,
@@ -52,6 +53,7 @@ from rigplane.web.web_startup import attach_managed_tx_composition
 from rigplane.ws import WebSocketConnection
 from rigplane_testkit.serial import CivSerialFake
 from support.command_consumer import run_command_consumer
+from test_web_managed_tx_ingress import KeyRegistry
 
 _LOGGER_NAME = "rigplane.web.mod_input_warning"
 
@@ -62,8 +64,9 @@ _SIMULATOR_ROWS = (
 )
 
 
-class _Authority:
+class _Authority(KeyRegistry):
     def __init__(self) -> None:
+        super().__init__()
         self.next_outcome = ManagedTxOutcome.ACCEPTED
         self.state = ManagedTxState()
 
@@ -74,6 +77,7 @@ class _Authority:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: TxKey,
     ) -> asyncio.Task[ManagedTxSubmission]:
         async def complete() -> ManagedTxSubmission:
             await ready
@@ -92,7 +96,12 @@ class _Authority:
             transition = ManagedTxTransition(self.state, self.next_outcome)
 
         async def settle() -> tuple[ManagedTxTransition, ActuationSettled | None]:
-            return transition, None
+            settled = None
+            for effect in transition.effects:
+                settled = ActuationSettled(
+                    effect.token, effect.operation, ActuationResult.ACCEPTED
+                )
+            return transition, settled
 
         return ManagedTxSubmission(transition, asyncio.create_task(settle()))
 

@@ -53,18 +53,11 @@ class _Submission:
         raise AssertionError("Web PTT admission waited for provider settlement")
 
 
-class _Authority:
+class KeyRegistry:
+    """Key registration as the real authority does it, for fakes."""
+
     def __init__(self) -> None:
-        self.calls: list[tuple[bool, str]] = []
-        self.next_outcome = ManagedTxOutcome.ACCEPTED
-        self.force_off_calls = 0
-        self.disconnect_calls: list[str] = []
-        self.intent: str = "rx"
-        self.tot_deadline = 120.0
-        self.disconnect_started = asyncio.Event()
-        self.disconnect_gate: asyncio.Event | None = None
         self.fence = TxAbortFence()
-        self.started_by: TxChannel | None = None
 
     def receive_key(
         self,
@@ -83,6 +76,20 @@ class _Authority:
 
     def drop_key(self, key: TxKey) -> None:
         self.fence.remove(key.token)
+
+
+class _Authority(KeyRegistry):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[bool, str]] = []
+        self.next_outcome = ManagedTxOutcome.ACCEPTED
+        self.force_off_calls = 0
+        self.disconnect_calls: list[str] = []
+        self.intent: str = "rx"
+        self.tot_deadline = 120.0
+        self.disconnect_started = asyncio.Event()
+        self.disconnect_gate: asyncio.Event | None = None
+        self.started_by: TxChannel | None = None
 
     def start_ptt_submission(
         self,
