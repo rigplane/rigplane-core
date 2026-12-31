@@ -154,7 +154,18 @@ def test_first_stamps_that_come_after_a_cut_are_stale() -> None:
     assert peer.arrives(age=1.5) == Arrival(None, stale=True)
     assert peer.arrives(age=1.5) == Arrival(None, stale=True)
     peer.run(2.1)
+    peer.link.heard()
+    assert peer.link.judge(peer.stamp(age=0)) is None
     assert peer.arrives(age=0) == Arrival(0, stale=False)
+
+
+def test_first_stamps_show_nothing_over_a_second_cut_either() -> None:
+    peer = _Peer(stamps=False)
+    peer.run(1)
+    peer.run(1.1, heard=False)
+    assert peer.arrives(age=1).stale
+    peer.run(0.7, heard=False)
+    assert peer.arrives(age=1).stale
 
 
 @pytest.mark.parametrize("pause", [1.0, 1.9])
@@ -503,6 +514,7 @@ async def test_an_api_command_is_judged_by_its_stamp(
         (False, "none", True),
         (False, "before-the-head", False),
         (True, "before-the-head", False),
+        (False, "long-before-the-end", False),
     ],
 )
 async def test_an_api_request_is_judged_with_its_head_and_its_end(
@@ -545,9 +557,11 @@ async def test_an_api_request_is_judged_with_its_head_and_its_end(
         peer.link.heard()
         await handler._handle_message(WS_OP_BINARY, ApiFrame(kind, 1, data).encode())
 
-    if cut == "before-the-head":
+    if cut in ("before-the-head", "long-before-the-end"):
         peer.run(3, heard=False)
     await receive(ApiMessageType.REQ_HEAD, head.encode())
+    if cut == "long-before-the-end":
+        peer.run(2.5)  # by now the end alone would pass
     if cut == "before-the-end":
         peer.run(3, heard=False)
     task = handler._requests[1].task

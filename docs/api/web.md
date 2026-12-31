@@ -414,6 +414,9 @@ between machines happens.
 
 A first stamp has no earlier one to compare with. The message then counts as one
 without a stamp, but within 2 s after a break it is stale: it may have waited in it.
+This is the one case in which a fresh command can be refused: a lossy link can be
+silent for over 2 s while a session is being set up, and the first commands after
+that are refused although nothing was cut.
 
 A stamped command is judged when it arrives (an `api` request when its `HEAD` and
 again when its `END` arrives: stale once is stale): `control` commands (except

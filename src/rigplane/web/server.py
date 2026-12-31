@@ -2884,7 +2884,8 @@ class WebServer:
         if queue_baseline:
             q.replace_matching_with_front(
                 {"type": "state_update", "data": baseline},
-                lambda queued: queued.get("type") == "state_update",
+                _is_state_update,
+                keep=_is_managed_tx_invalidation,
             )
         return baseline
 
@@ -2917,7 +2918,8 @@ class WebServer:
                         "type": "state_update",
                         "data": self._derive_full_state_update(encoded, body),
                     },
-                    lambda queued: queued.get("type") == "state_update",
+                    _is_state_update,
+                    keep=_is_managed_tx_invalidation,
                 )
 
     @staticmethod

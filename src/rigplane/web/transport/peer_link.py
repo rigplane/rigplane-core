@@ -89,7 +89,7 @@ class PeerLink:
         ``None`` when nothing can be told: no earlier stamp shows the offset.
         The message then counts as one without a stamp. Right after a break it
         is stale instead: it may have waited in it, and so may every stamp
-        that came with it.
+        that came with it, also over the next break.
         """
         now = self._clock()
         first = now - self._stamped_at > _OFFSET_WINDOW_S
@@ -106,6 +106,9 @@ class PeerLink:
             return None  # the peer's packets are not being noted
         ended_at = self._break_ended_at
         if self._stamped_since >= ended_at and now - ended_at <= _BURST_S:
+            # Its offset may hold the time it waited: it shows nothing for the next.
+            self._stamped_at = float("-inf")
+            self._offsets.clear()
             return Arrival(None, stale=True)
         if first:
             return None

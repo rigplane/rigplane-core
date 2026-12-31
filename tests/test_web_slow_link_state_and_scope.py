@@ -322,9 +322,11 @@ async def test_a_transmit_notice_takes_one_place_among_other_notices() -> None:
     for _ in range(2):  # the second one replaces the first
         server._managed_tx_document_seq += 1
         await server._publish_managed_tx_document(server._managed_tx_document_seq)
+    _observe(server, 14_070_000)  # a state change takes a place of theirs too
     events = [queue.get_nowait() for _ in range(queue.qsize())]
-    assert events[0]["name"] == "managed_transmit_changed"
-    assert [event["type"] for event in events[1:]] == ["notification"] * 99
+    assert events[0]["data"]["type"] == "full"
+    assert events[1]["name"] == "managed_transmit_changed"
+    assert [event["type"] for event in events[2:]] == ["notification"] * 98
 
 
 @virtual_clock

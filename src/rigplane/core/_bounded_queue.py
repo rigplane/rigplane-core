@@ -67,13 +67,18 @@ class BoundedQueue(Generic[T]):
         self._queue.put_nowait(item)
 
     def replace_matching_with_front(
-        self, item: T, predicate: Callable[[T], bool], *, then: Sequence[T] = ()
+        self,
+        item: T,
+        predicate: Callable[[T], bool],
+        *,
+        then: Sequence[T] = (),
+        keep: Callable[[T], bool] | None = None,
     ) -> None:
         """Replace queued matches with ``item``, and ``then`` behind it, at the front.
 
         Non-matching entries retain FIFO order.  When the matches leave too
         little room, only the oldest other entries are sacrificed, matching the
-        existing state-update priority.  Drained entries are accounted for
+        existing state-update priority; an entry that ``keep`` names is not.  Drained entries are accounted for
         before retained entries are re-queued, so ``join()`` still reflects
         exactly the items that can subsequently be consumed.
         """
@@ -90,7 +95,12 @@ class BoundedQueue(Generic[T]):
         entries = [item, *then]
         if self._queue.maxsize > 0:
             missing = len(entries) + len(retained) - self._queue.maxsize
-            del retained[: max(0, missing)]
+            for queued in list(retained):
+                if missing <= 0:
+                    break
+                if keep is None or not keep(queued):
+                    retained.remove(queued)
+                    missing -= 1
 
         for queued in (*entries, *retained):
             self._queue.put_nowait(queued)
