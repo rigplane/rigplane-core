@@ -229,6 +229,13 @@ async def test_cli_selection_is_separate_from_all_available_sources(
     )
 
 
+async def _receive_grant(ws, earlier):
+    """Await the grant; a queued frame of an earlier subscription may precede it."""
+    while (message := await ws.receive(timeout=2)).type == aiohttp.WSMsgType.BINARY:
+        assert decode_scope_frame_v2(message.data).source in earlier
+    assert json.loads(message.data)["type"] == "granted"
+
+
 async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries():
     attempts = 0
     available = False
@@ -284,7 +291,7 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
                             )
                         )
                     )
-                    assert (await ws.receive_json(timeout=2))["type"] == "granted"
+                    await _receive_grant(ws, {"radio"} - {source_id})
                     if source_id == "radio":
                         radio.feed_frame(
                             ScopeFrame(
@@ -306,7 +313,7 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
                         )
                     )
                 )
-                assert (await ws.receive_json(timeout=2))["type"] == "granted"
+                await _receive_grant(ws, {"radio", "audio_fft"})
                 assert provider.is_open
                 assert server._sdr_status_payload()["lastError"] is None
         await await_until(lambda: not provider.is_open)
