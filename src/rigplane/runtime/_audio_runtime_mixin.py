@@ -1071,8 +1071,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Every session end (disconnect, release, soft disconnect, audio
         teardown) runs this so a serve still discovering never outlives
         the session or publishes its transport to a torn-down radio.
-        Never cancels the calling task itself; a cancellation of the
-        caller that lands while joining still propagates.
+        Mirrors the ``_stop_audio_watchdog`` idiom: cancel the child,
+        join it, swallow ``CancelledError`` — a cancellation of the
+        caller landing while joining must not unwind the teardown that
+        still owes CI-V, control and token-remove steps.
         """
         task = getattr(self, "_audio_serve_task", None)
         if task is None or task is asyncio.current_task():
@@ -1080,9 +1082,5 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._audio_serve_task = None
         if not task.done():
             task.cancel()
-            try:
+            with _suppress(asyncio.CancelledError):
                 await task
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise

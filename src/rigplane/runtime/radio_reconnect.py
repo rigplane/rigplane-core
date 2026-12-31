@@ -266,27 +266,36 @@ async def audio_error_watchdog_loop(radio: "IcomRadio") -> None:
 
             snapshot = radio._audio_runtime.capture_snapshot()
 
-            # Tear down: stop streams, disconnect transport.
-            audio_stream = getattr(radio, "_audio_stream", None)
-            if audio_stream is not None:
-                try:
-                    await audio_stream.stop_rx()
-                    await audio_stream.stop_tx()
-                except Exception:
-                    logger.debug("audio-watchdog: stream stop failed", exc_info=True)
-                radio._audio_stream = None
+            # Tear down under the TX admission lock: stop_rx makes the
+            # stream IDLE while the slot still names it, and a start_tx in
+            # that window would re-arm held RX demand on the dying stream,
+            # which then waits forever. Holding the lock closes that
+            # window; the rebuild below runs after releasing it, since
+            # ``_ensure_audio_transport`` / ``recover`` may take it.
+            async with radio._audio_tx_admission_lock:
+                audio_stream = getattr(radio, "_audio_stream", None)
+                if audio_stream is not None:
+                    try:
+                        await audio_stream.stop_rx()
+                        await audio_stream.stop_tx()
+                    except Exception:
+                        logger.debug(
+                            "audio-watchdog: stream stop failed", exc_info=True
+                        )
+                    radio._audio_stream = None
 
-            try:
-                await audio_t.disconnect()
-            except Exception:
-                logger.debug(
-                    "audio-watchdog: transport disconnect failed", exc_info=True
-                )
-            # Audio-only recovery keeps the radio session (control and CI-V
-            # stay up): record the numbering; the ``_ensure_audio_transport``
-            # rebuild below resumes it, and a new login clears it.
-            radio._audio_resume_seq = audio_t.send_seq
-            radio._audio_transport = None
+                try:
+                    await audio_t.disconnect()
+                except Exception:
+                    logger.debug(
+                        "audio-watchdog: transport disconnect failed", exc_info=True
+                    )
+                # Audio-only recovery keeps the radio session (control and
+                # CI-V stay up): record the numbering; the
+                # ``_ensure_audio_transport`` rebuild below resumes it, and
+                # a new login clears it.
+                radio._audio_resume_seq = audio_t.send_seq
+                radio._audio_transport = None
 
             if not radio._connected:
                 break

@@ -676,6 +676,10 @@ class ControlPhaseRuntime:
         cancel_audio_serve = getattr(h, "_cancel_audio_serve", None)
         if cancel_audio_serve is not None:
             await cancel_audio_serve()
+        # A serve cancelled before its first run never consumed the
+        # reserved audio socket: close it here so neither the early
+        # return below nor the graceful teardown leaks it.
+        self._close_pending_sockets()
         self._renewal_waiter = None
         if h._conn_state != RadioConnectionState.CONNECTED:
             return
@@ -1063,13 +1067,24 @@ class ControlPhaseRuntime:
                 )
             if outcome is not AttemptOutcome.CONNECTED:
                 raise ConnectionError("Radio session not ready during recovery")
+            # Epochs for the audio tail below: ``_connect_once`` just
+            # advanced this reconnect's own generation, so capture them
+            # here — a soft_disconnect completing while the tail runs
+            # (readiness wait, initial fetch) must read as moved on.
+            reconnect_civ_epoch = h._civ_epoch
+            reconnect_owner_stop_epoch = h._owner_stop_epoch
             # A quiet login may have queued the normal connect tail. Take
             # ownership before yielding so only the recovery tail publishes.
             cancel_connect_tail = getattr(h, "_cancel_connect_tail", None)
             if cancel_connect_tail is not None:
                 cancel_connect_tail()
             await self._wait_for_reconnect_ready()
-            await self._after_reconnect_parts(audio_runtime, audio_snapshot)
+            await self._after_reconnect_parts(
+                audio_runtime,
+                audio_snapshot,
+                reconnect_civ_epoch=reconnect_civ_epoch,
+                reconnect_owner_stop_epoch=reconnect_owner_stop_epoch,
+            )
             return
 
         h._conn_state = RadioConnectionState.CONNECTING
@@ -1149,6 +1164,13 @@ class ControlPhaseRuntime:
             civ_rt.advance_generation("soft_reconnect")
         else:
             h._advance_civ_generation("soft_reconnect")
+        # Epochs for the audio tail below: captured right after this
+        # reconnect's own generation advance, so a soft_disconnect that
+        # completes while the tail runs (readiness wait, initial fetch)
+        # reads as moved on and no audio opens over the retained
+        # control session.
+        reconnect_civ_epoch = h._civ_epoch
+        reconnect_owner_stop_epoch = h._owner_stop_epoch
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
             await civ_rt.stop_pump()
@@ -1176,7 +1198,12 @@ class ControlPhaseRuntime:
             start_identity_read()
         await self._wait_for_reconnect_ready()
         logger.info("Soft reconnect to %s (civ=%d)", h._host, h._civ_port)
-        await self._after_reconnect_parts(audio_runtime, audio_snapshot)
+        await self._after_reconnect_parts(
+            audio_runtime,
+            audio_snapshot,
+            reconnect_civ_epoch=reconnect_civ_epoch,
+            reconnect_owner_stop_epoch=reconnect_owner_stop_epoch,
+        )
 
     async def _wait_for_reconnect_ready(self) -> None:
         """Require real CI-V data before running the recovery tail."""
@@ -1209,9 +1236,23 @@ class ControlPhaseRuntime:
             raise ConnectionError(str(exc)) from exc
 
     async def _after_reconnect_parts(
-        self, audio_runtime: object, audio_snapshot: object
+        self,
+        audio_runtime: object,
+        audio_snapshot: object,
+        *,
+        reconnect_civ_epoch: int | None = None,
+        reconnect_owner_stop_epoch: int | None = None,
     ) -> None:
-        """Run fail-soft re-arm, callback and audio after a recovered link."""
+        """Run fail-soft re-arm, callback and audio after a recovered link.
+
+        The audio tail is gated on the epochs the reconnect's own
+        generation advance left behind: when the caller passes them, a
+        soft_disconnect (or any owner stop / new generation) that
+        completed while the tail ran means this session no longer owns
+        the radio, and no audio rebuild may open over the retained
+        control session. Callers that pass nothing keep the previous
+        behaviour (epochs read after the initial fetch).
+        """
         h = self._host
         start_identity_read = getattr(h, "_start_identity_read", None)
         if start_identity_read is not None:
@@ -1296,14 +1337,29 @@ class ControlPhaseRuntime:
             owed = audio_snapshot is not None and getattr(
                 h, "_auto_recover_audio", False
             )
-            civ_epoch = getattr(h, "_civ_epoch", None)
-            owner_stop_epoch = getattr(h, "_owner_stop_epoch", None)
+            if reconnect_civ_epoch is None:
+                reconnect_civ_epoch = getattr(h, "_civ_epoch", None)
+            if reconnect_owner_stop_epoch is None:
+                reconnect_owner_stop_epoch = getattr(h, "_owner_stop_epoch", None)
+            civ_epoch = reconnect_civ_epoch
+            owner_stop_epoch = reconnect_owner_stop_epoch
 
             def _ownership_moved_on() -> bool:
                 return (
                     getattr(h, "_civ_epoch", None) != civ_epoch
                     or getattr(h, "_owner_stop_epoch", None) != owner_stop_epoch
                 )
+
+            if _ownership_moved_on():
+                # A soft_disconnect (or any owner stop / new CI-V
+                # generation) completed while the tail ran: this session
+                # no longer owns the radio, so no audio rebuild may open
+                # over the retained control session.
+                logger.debug(
+                    "soft_reconnect: ownership moved on during reconnect "
+                    "tail; skipping audio re-arm"
+                )
+                return
 
             rearmed = False
             for attempt in range(1, self._SOFT_AUDIO_REBUILD_ATTEMPTS + 1):

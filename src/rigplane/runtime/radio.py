@@ -1860,6 +1860,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # A background audio serve (MOR-6892) still discovering must not
         # outlive the soft teardown or publish to the slot it clears.
         await self._cancel_audio_serve()
+        # A serve cancelled before its first run never consumed the
+        # reserved audio socket: close it so the later re-arm binds the
+        # session's fixed local port instead of leaking the FD.
+        self._control_phase._close_pending_sockets()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._connection_identity = None
             self._civ_runtime._notify_change("connection_facts_changed", {})

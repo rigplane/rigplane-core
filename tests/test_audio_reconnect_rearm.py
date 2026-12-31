@@ -632,6 +632,45 @@ async def test_soft_reconnect_owner_stop_during_successful_rebuild_skips_recover
     assert host.recovery_states == []
 
 
+@pytest.mark.asyncio
+async def test_soft_reconnect_skips_audio_tail_when_disconnect_lands_during_fetch(
+    monkeypatch,
+) -> None:
+    """A soft_disconnect completing during the tail fetch opens no audio.
+
+    The audio tail is bound to the epochs this reconnect's own
+    generation advance left behind: a disconnect that advances them
+    while ``_fetch_initial_state`` runs means the session no longer
+    owns the radio, so no rebuild attempt may open audio over the
+    retained control session.
+    """
+    import rigplane.transport as _transport_mod
+
+    monkeypatch.setattr(_transport_mod, "IcomCivTransport", _FakeCivTransport)
+
+    host = _SoftReconnectHost()
+
+    async def fetch_then_disconnect() -> None:
+        # A soft_disconnect() completing while the tail fetches: a new
+        # CI-V generation and an owner stop.
+        host._civ_epoch += 1
+        host._owner_stop_epoch += 1
+
+    host._fetch_initial_state = fetch_then_disconnect  # type: ignore[method-assign]
+    runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
+
+    await runtime.soft_reconnect()
+
+    # The CI-V reconnect itself still succeeded...
+    assert host._civ_transport is not None
+    assert host._conn_state == RadioConnectionState.CONNECTED
+    # ...but the audio tail never ran: no rebuild, no recovery report.
+    assert host._teardown_calls == 1
+    assert host._ensure_calls == 0
+    assert host._audio_runtime.recovered is False
+    assert host.recovery_states == []
+
+
 def _audio_data_packet(seq: int) -> bytes:
     """A non-scope data packet, the shape the radio sends on the audio port."""
     pkt = bytearray(CONTROL_SIZE + 8)
@@ -791,14 +830,15 @@ async def test_serve_idle_switch_drains_audio_queued_during_discovery(
 
 
 @pytest.mark.asyncio
-async def test_cancel_audio_serve_propagates_caller_cancellation(
+async def test_cancel_audio_serve_absorbs_caller_cancellation(
     monkeypatch,
 ) -> None:
-    """Joining the serve must not swallow the caller's own cancel (MOR-6892).
+    """A caller cancel landing during the serve join must not escape (MOR-6892).
 
-    ``_cancel_audio_serve`` joins the child serve task; only the child's
-    own cancellation is swallowed. A cancellation of the caller landing
-    during that join propagates to the caller.
+    ``_cancel_audio_serve`` mirrors ``_stop_audio_watchdog``: cancel the
+    child, join it, swallow ``CancelledError`` — so a disconnect /
+    release teardown cancelled mid-join still runs its CI-V, control and
+    token-remove steps instead of unwinding early.
     """
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -842,9 +882,51 @@ async def test_cancel_audio_serve_propagates_caller_cancellation(
             description="serve cancellation delivered",
         )
         cancel_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancel_task
+        # The caller cancel is absorbed: the join completes normally and
+        # the serve task is done.
+        await cancel_task
+        assert serve.done()
     finally:
         release.set()
         await asyncio.gather(serve, return_exceptions=True)
         await srv._teardown_audio_transport()
+
+
+class _CancelBeforeFirstRunHost(AudioRuntimeMixin):
+    """Minimal host for the disconnect path around a never-started serve."""
+
+    def __init__(self) -> None:
+        self._conn_state = RadioConnectionState.DISCONNECTED
+        self._civ_epoch = 0
+        self._owner_stop_epoch = 0
+        self._civ_sock_pending: socket.socket | None = None
+        self._audio_sock_pending: socket.socket | None = None
+        self._audio_serve_task: asyncio.Task[None] | None = None
+        self._audio_local_port = 0
+        self._local_bind_host = "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_closes_unstarted_serve_audio_socket() -> None:
+    """A serve cancelled before its first run must not leak the socket.
+
+    The reserved audio socket was never consumed by a transport, so the
+    disconnect path must close it via ``_close_pending_sockets`` — on
+    both the early return and the graceful teardown.
+    """
+    host = _CancelBeforeFirstRunHost()
+    sock, port = _reserve_audio_socket()
+    host._audio_sock_pending = sock
+    host._audio_local_port = port
+    host._launch_audio_serve()
+    serve = host._audio_serve_task
+    assert serve is not None
+    # Cancel before the loop ever runs the serve: its body (and the
+    # transport connect that would consume the socket) never executes.
+    serve.cancel()
+    await ControlPhaseRuntime(host).disconnect()  # type: ignore[arg-type]
+    assert serve.done()
+    assert host._audio_serve_task is None
+    assert host._audio_sock_pending is None
+    with pytest.raises(OSError):
+        sock.getsockname()
