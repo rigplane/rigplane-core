@@ -887,10 +887,17 @@
     };
   });
   // MOR-5861: the memory tag names a recalled channel from the list it came from.
-  // The generation scopes the names to the publishing radio, so a later radio
-  // recalling the same group and channel never reads this radio's labels.
+  // The (control session, generation) pair — the same pair the book above is
+  // keyed on — scopes the names to the publishing radio, so a reconnected
+  // server whose generation counter restarted at the same number never reads
+  // the previous session's labels.
   $effect(() => {
-    if (!readonlyDisplay) publishMemoryNames(memoryBook.entries, runtime.state?.providerGeneration ?? null);
+    if (!readonlyDisplay) {
+      publishMemoryNames(
+        memoryBook.entries, runtime.state?.providerGeneration ?? null,
+        controlSession.epoch,
+      );
+    }
   });
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
@@ -978,7 +985,9 @@
   function publishStationMeters(): void {
     if (stationSubscriber === null || stationControl === null) return;
     const publication: StationMeterAuthorityPublication = {
-      view: projectRadioView(stationControl.state, stationControl.caps, true),
+      view: projectRadioView(
+        stationControl.state, stationControl.caps, true, stationControl.session.epoch,
+      ),
       session: stationSession(stationControl),
     };
     stationSubscriber(publication);
@@ -1083,10 +1092,10 @@
    */
   function projectRadioView(
     state: ControlAuthorityPublication['state'], caps: ControlAuthorityPublication['caps'],
-    publishCanonical = false,
+    publishCanonical = false, sessionEpoch: number | null = null,
   ): RadioViewModel | null {
     const view = guardRadioViewModel(
-      toRadioViewModel(state, caps, txState, rxAudioSnapshot, scopeDisplaySnapshot),
+      toRadioViewModel(state, caps, txState, rxAudioSnapshot, scopeDisplaySnapshot, sessionEpoch),
     );
     if (view !== lastProjectedView) {
       lastProjectedView = view;
@@ -1109,7 +1118,7 @@
   // MOR-1312 slice 12B: the scope-display snapshot is the FIFTH.
   let canonicalView: RadioViewModel | null = $derived.by(() => {
     radioViewProjectionVersion;
-    return projectRadioView(runtime.state, runtime.caps);
+    return projectRadioView(runtime.state, runtime.caps, false, runtime.controlSession.epoch);
   });
   let rxAudioInstrumentPresentation = $derived({
     state: runtime.state,
@@ -1489,7 +1498,9 @@
       // One authority publication has one immutable state/capability pair.
       // Project it once: every finite instrument below needs only a different
       // group-existence slice of the same canonical view model.
-      const authorityView = projectRadioView(publication.state, publication.caps, true);
+      const authorityView = projectRadioView(
+        publication.state, publication.caps, true, publication.session.epoch,
+      );
       const next = scopeFiniteAuthority(
         publication.state, publication.caps, publication.session, authorityView,
       );
@@ -2268,7 +2279,7 @@
   {/snippet}
   <ReceiverInstrumentHost
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     {pendingFrequencyHz}
     onTuneFrequency={tuneFrequency}
     vfoOperations={receiverVfoOperations}
@@ -2280,7 +2291,7 @@
   <RxAudioInstrumentHost
     presentation={rxAudioInstrumentPresentation}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onAfLevelChange={rxAudioIntents.onAfLevelChange}
     afLevelFeedback={afLevelFeedback}
     onReceiverAfLevelChange={rxAudioIntents.onReceiverAfLevelChange}
@@ -2298,7 +2309,7 @@
   <RfFrontEndInstrumentHost
     presentation={rfFrontEndInstrumentPresentation}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onLevelChange={(field, value) => RF_FRONT_END_LEVEL_INTENT[field](value)}
     {pendingPreamp}
     {pendingAtt}
@@ -2347,7 +2358,7 @@
   <AntennaInstrumentHost
     {view} tx={txState} readTx={() => tx.snapshot()}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onSelectPort={(port) => ANTENNA_PORT_INTENT[port]?.()}
     onToggleRxAnt={antennaIntents.onToggleRxAnt}
     finiteAppearance={selectedFiniteAppearance}

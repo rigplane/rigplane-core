@@ -25,6 +25,7 @@ import { mount, unmount, flushSync } from 'svelte';
 import { readFileSync } from 'node:fs';
 import type { ServerState } from '$lib/types/state';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 
 // MOR-2855: both faces read the App-owned managed TX controller for their TX
 // look; the harness provides it the way the LcdLayout tests do.
@@ -113,6 +114,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => {
     presentationResources: { acquire: vi.fn(() => ({})), release: vi.fn() },
     runtime: {
       send: vi.fn(),
+      controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
       scope: { stream: () => scopeStream,
         registerPresentationDriver: vi.fn(),
       },

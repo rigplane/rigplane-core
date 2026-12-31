@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 
 const txHarness = new ManagedAppTxHarness();
 import { mount, unmount, flushSync } from 'svelte';
@@ -57,6 +58,7 @@ vi.mock('$lib/runtime', () => ({
     onTxAudioDied: () => () => {},
     get state() { return rt.state; },
     caps: null,
+    controlSession: Object.freeze({ state: 'disconnected', epoch: 0 }) satisfies ControlSessionSnapshot,
     subscribeControlAuthority(handler: (publication: unknown) => void) {
       handler({
         state: rt.state, caps: null, session: { state: 'disconnected', epoch: 0 },

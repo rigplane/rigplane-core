@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { Capabilities } from '$lib/types/capabilities';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 
 // MOR-2855: AmberCockpit reads the App-owned managed TX controller for its
 // TX look; the harness provides it the way the LcdLayout tests do.
@@ -38,6 +39,7 @@ vi.mock('$lib/runtime/adapters/panel-adapters', () => ({
 vi.mock('$lib/runtime/frontend-runtime', () => ({
   presentationResources: { acquire: vi.fn(), release: vi.fn() },
   runtime: {
+    controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
     scope: { registerPresentationDriver: vi.fn(), subscribe: vi.fn(() => vi.fn()) },
   },
 }));

@@ -28,6 +28,7 @@ import {
   ManagedAppTxHarness,
   type ManagedAppTxServerSnapshot,
 } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 
 const txHarness = new ManagedAppTxHarness();
 
@@ -62,6 +63,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => {
     presentationResources: { acquire: vi.fn(() => ({})), release: vi.fn() },
     runtime: {
       send: vi.fn(),
+      controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
       scope: { stream: () => scopeStream,
         registerPresentationDriver: vi.fn(),
       },

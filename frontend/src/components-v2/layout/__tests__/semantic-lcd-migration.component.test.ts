@@ -194,22 +194,22 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', async (importOriginal) =>
   };
 });
 
-vi.mock('$lib/transport/ws-client', () => ({ sendCommand: vi.fn() }));
-vi.mock('$lib/runtime/commands/radio-intents', async () => {
-  const { sendCommand } = await import('$lib/transport/ws-client');
-  return {
-    dispatchRadioIntent: ({ name, params }: { name: string; params: Record<string, unknown> }) => {
-      sendCommand(name, params);
-      return { id: `test-${name}`, name, params, originalEpoch: h.session.epoch, status: 'pending' };
-    },
-    currentControlSessionEpoch: () => h.session.epoch,
-  };
-});
+vi.mock('$lib/transport/ws-client', () => ({
+  // The transport is a TYPED fake: `dispatchRadioIntent` and the command
+  // lifecycle records under test stay real, so a wrong intent name, a
+  // misshapen record or a drifted transport signature fails here instead
+  // of passing on a stand-in that accepts anything.
+  sendCommand: vi.fn<(typeof import('$lib/transport/ws-client'))['sendCommand']>(() => true),
+  getControlSession: () => ({ ...h.session }),
+  onCommandDelivery: () => () => {},
+  onControlSessionTransition: () => () => {},
+  emitLocalNotification: () => {},
+}));
 vi.mock('$lib/stores/radio.svelte', () => ({
   getRadioState: () => h.state,
   getActiveReceiver: () => {
     const state = h.state;
-    return state?.active === 'SUB' ? (state.sub ?? null) : (state.main ?? null);
+    return state?.active === 'SUB' ? (state?.sub ?? null) : (state?.main ?? null);
   },
 }));
 vi.mock('$lib/audio/audio-manager', () => ({
@@ -255,6 +255,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
 }));
 
 import { sendCommand } from '$lib/transport/ws-client';
+import { getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import LcdLayout from '../LcdLayout.svelte';
 import SemanticRadioSurfaces from '../../wiring/SemanticRadioSurfaces.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
@@ -327,6 +328,7 @@ function render(variant: LcdVariant = 'cockpit', context?: Map<unknown, unknown>
 beforeEach(() => {
   txHarness = new ManagedAppTxHarness();
   vi.mocked(sendCommand).mockClear();
+  resetCommandLifecycle();
   mounted = [];
   h.state = liveState();
   h.caps = capsFor('2/main_sub');
@@ -559,7 +561,8 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
 
     // MUTATION KILLED: a frequency submit that sends nothing — the enabled
     // input above would still pass. The typed value tunes the ACTIVE
-    // receiver (MAIN here), through the shipped `set_freq` vocabulary.
+    // receiver (MAIN here), through the shipped `set_freq` vocabulary,
+    // validated by the REAL `dispatchRadioIntent`.
     entry!.value = '14.260';
     entry!.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
@@ -567,14 +570,26 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     expect(set.disabled).toBe(false);
     set.click();
     flushSync();
-    expect(setFreqCalls()).toEqual([['set_freq', { freq: 14_260_000, receiver: 0 }]]);
+    expect(setFreqCalls()).toEqual([['set_freq', { freq: 14_260_000, receiver: 0 }, expect.any(String)]]);
 
     // MUTATION KILLED: a SUB select that targets MAIN (or sends nothing) —
     // the enabled button above would still pass. The shipped intent names
     // the SUB receiver explicitly.
     selectSub!.click();
     flushSync();
-    expect(setVfoCalls()).toEqual([['set_vfo', { vfo: 'SUB' }]]);
+    expect(setVfoCalls()).toEqual([['set_vfo', { vfo: 'SUB' }, expect.any(String)]]);
+
+    // The sends above went through the real intent validation into real
+    // lifecycle records — with the timestamps and deadline the removed
+    // stand-in never carried.
+    const lifecycles = getCommandLifecycles();
+    expect(lifecycles.map(({ name }) => name).sort()).toEqual(['set_freq', 'set_vfo']);
+    for (const lifecycle of lifecycles) {
+      expect(lifecycle.status).toBe('pending');
+      expect(typeof lifecycle.createdAt).toBe('number');
+      expect(typeof lifecycle.updatedAt).toBe('number');
+      expect(typeof lifecycle.timeoutMs).toBe('number');
+    }
 
     click('rx-tx-key');
     txHarness.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on' });

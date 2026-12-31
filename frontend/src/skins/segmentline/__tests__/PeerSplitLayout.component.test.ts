@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 
 let txHarness: ManagedAppTxHarness;
@@ -51,6 +52,7 @@ vi.mock('$lib/runtime', () => ({
     onTxAudioDied: () => () => {},
     get state() { return h.state; },
     get caps() { return h.caps; },
+    controlSession: Object.freeze({ state: 'disconnected', epoch: 0 }) satisfies ControlSessionSnapshot,
     subscribeControlAuthority(handler: (publication: unknown) => void) {
       handler({
         state: h.state, caps: h.caps, session: { state: 'disconnected', epoch: 0 },

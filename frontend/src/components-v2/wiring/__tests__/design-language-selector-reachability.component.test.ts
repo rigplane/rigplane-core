@@ -92,6 +92,7 @@ import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import '../../../presentation/languages/declarations';
 import { getDesignLanguage, listDesignLanguageIds } from '../../../presentation/languages/contract';
 import type { MeterField, RadioViewModel } from '../../../semantic/radio-view-model';
@@ -115,6 +116,7 @@ vi.mock('$lib/runtime', () => ({
     onTxAudioDied: () => () => {},
     get state() { return h.state; },
     get caps() { return h.caps; },
+    controlSession: Object.freeze({ state: 'connected', epoch: 1 }) satisfies ControlSessionSnapshot,
     subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
       h.authoritySubscribers.add(handler);
       handler({

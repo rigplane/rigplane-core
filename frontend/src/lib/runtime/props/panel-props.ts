@@ -229,7 +229,9 @@ const channelNumber = (value: number | null | undefined): number | null =>
  * That select belongs to the receiver it was sent to, so it is not claimed
  * while SUB is active: the tag is MAIN's.
  */
-export function tuningSourceView(state: TuningState | null): TuningSourceView | null {
+export function tuningSourceView(
+  state: TuningState | null, sessionEpoch: number | null = null,
+): TuningSourceView | null {
   if (state === null) return null;
   if (state.tuningSource != null) {
     return isTuningSource(state.tuningSource) ? {
@@ -245,10 +247,12 @@ export function tuningSourceView(state: TuningState | null): TuningSourceView | 
     source: state.lastCommandedSource,
     selectedBy: 'rigplane',
     channel,
-    // Scoped to the publishing radio: a previous radio's cached names never
-    // answer this radio's recall of the same group and channel.
+    // Scoped to the (control session, provider generation) pair the memory
+    // book is keyed on: a previous session's cached names never answer this
+    // session's recall of the same group and channel.
     name: knownMemoryName(
-      channelNumber(state.lastRecalledGroup), channel, state.providerGeneration ?? null,
+      channelNumber(state.lastRecalledGroup), channel,
+      state.providerGeneration ?? null, sessionEpoch,
     ),
   };
 }
@@ -259,8 +263,10 @@ export function tuningSourceView(state: TuningState | null): TuningSourceView | 
  * radio that reports the memory mode without a channel number. A memory mode
  * RigPlane selected without naming a channel (the V/M key) is `MEM` alone.
  */
-export function memoryChannelTag(state: TuningState | null): MemoryChannelTag | null {
-  const view = tuningSourceView(state);
+export function memoryChannelTag(
+  state: TuningState | null, sessionEpoch: number | null = null,
+): MemoryChannelTag | null {
+  const view = tuningSourceView(state, sessionEpoch);
   if (view?.source !== 'memory') return null;
   const { channel, name } = view;
   const mark = view.selectedBy === 'rigplane' ? { selectedByRigPlane: true as const } : {};
@@ -295,6 +301,7 @@ export interface VfoStateProps {
 export function toVfoProps(
   state: ServerState | null,
   receiver: 'main' | 'sub',
+  sessionEpoch: number | null = null,
 ): VfoStateProps {
   if (!state) {
     return {
@@ -368,7 +375,7 @@ export function toVfoProps(
 
   // MOR-5759: absent (not `null`) in VFO mode and on the sub receiver, so a
   // radio that never reports the fields projects exactly as before.
-  const memoryTag = receiver === 'main' ? memoryChannelTag(state) : null;
+  const memoryTag = receiver === 'main' ? memoryChannelTag(state, sessionEpoch) : null;
 
   return {
     receiver,

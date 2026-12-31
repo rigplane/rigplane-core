@@ -27,6 +27,7 @@ import type { ServerState } from '$lib/types/state';
 import { setLocale } from '$lib/i18n';
 import { toTxProps } from '$lib/runtime/props/panel-props';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import type { CommandScalarFeedback } from '../../../primitives/scalar/continuous-scalar.svelte';
 
 // ── TxPanel seam (mirrors TxPanel.isolated.test.ts) ─────────────────────────
@@ -134,6 +135,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => {
     presentationResources: { acquire: vi.fn(() => ({})), release: vi.fn() },
     runtime: {
       send: vi.fn(),
+      controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
       scope: { stream: () => scopeStream,
         registerPresentationDriver: vi.fn(),
       },

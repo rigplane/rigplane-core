@@ -2151,6 +2151,7 @@ interface RadioViewDerivation {
   readonly tx: MetersTxAuthority | null;
   readonly rxAudio: RxAudioSnapshot | null;
   readonly scopeDisplay: ScopeDisplaySnapshot | null;
+  readonly sessionEpoch: number | null;
   readonly view: RadioViewModel | null;
 }
 
@@ -2246,19 +2247,25 @@ export function toRadioViewModel(
   tx?: MetersTxAuthority | null,
   rxAudioSnapshot?: RxAudioSnapshot | null,
   scopeDisplaySnapshot?: ScopeDisplaySnapshot | null,
+  sessionEpoch?: number | null,
 ): RadioViewModel | null {
   if (!caps) return null;
   const txInput = tx ?? null;
   const rxAudioInput = rxAudioSnapshot ?? null;
   const scopeDisplayInput = scopeDisplaySnapshot ?? null;
+  const sessionEpochInput = sessionEpoch ?? null;
   const lane = argumentLane(txInput, rxAudioInput, scopeDisplayInput);
   const last = lastDerivationByLane.get(lane);
   if (last !== undefined && last.state === state && last.caps === caps && last.tx === txInput
-    && last.rxAudio === rxAudioInput && last.scopeDisplay === scopeDisplayInput) return last.view;
-  const derived = deriveRadioViewModel(state, caps, txInput, rxAudioInput, scopeDisplayInput);
+    && last.rxAudio === rxAudioInput && last.scopeDisplay === scopeDisplayInput
+    && last.sessionEpoch === sessionEpochInput) return last.view;
+  const derived = deriveRadioViewModel(
+    state, caps, txInput, rxAudioInput, scopeDisplayInput, sessionEpochInput,
+  );
   const view = last === undefined ? derived : shareUnchangedViewParts(last.view, derived);
   lastDerivationByLane.set(lane, {
-    state, caps, tx: txInput, rxAudio: rxAudioInput, scopeDisplay: scopeDisplayInput, view,
+    state, caps, tx: txInput, rxAudio: rxAudioInput, scopeDisplay: scopeDisplayInput,
+    sessionEpoch: sessionEpochInput, view,
   });
   return view;
 }
@@ -2268,6 +2275,7 @@ function deriveRadioViewModel(
   tx: MetersTxAuthority | null,
   rxAudioSnapshot: RxAudioSnapshot | null,
   scopeDisplaySnapshot: ScopeDisplaySnapshot | null,
+  sessionEpoch: number | null,
 ): RadioViewModel | null {
   const presentation = derivePresentationCapabilities(caps);
   const topology = presentation.topology;
@@ -2516,7 +2524,7 @@ function deriveRadioViewModel(
   }
   disabledReasons.push(...deriveCwKeyerReasons(cwKeyer, modeFilter));
 
-  const memoryTag = memoryChannelTag(state);
+  const memoryTag = memoryChannelTag(state, sessionEpoch);
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,
     vfoScheme: topology.scheme,

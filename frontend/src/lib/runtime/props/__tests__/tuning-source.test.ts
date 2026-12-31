@@ -17,7 +17,7 @@ const RECALLED: Tuning = {
 const entry = (group: number, channel: number, name: string): MemoryEntryDto =>
   ({ group, channel, empty: false, status: 'stored', name }) as MemoryEntryDto;
 
-afterEach(() => publishMemoryNames([], null));
+afterEach(() => publishMemoryNames([], null, null));
 
 describe('tuningSourceView (MOR-5861)', () => {
   it('answers from the acknowledged recall and says who selected it', () => {
@@ -30,26 +30,39 @@ describe('tuningSourceView (MOR-5861)', () => {
   });
 
   it('names the channel from the list of its own group only', () => {
-    publishMemoryNames([entry(0, 4, 'Bayview'), entry(12, 4, ' Harbour Net ')], null);
+    publishMemoryNames([entry(0, 4, 'Bayview'), entry(12, 4, ' Harbour Net ')], null, null);
     expect(memoryChannelTag(RECALLED)?.text).toBe('MEM 4 · Harbour Net');
-    publishMemoryNames([entry(0, 4, 'Bayview')], null);
+    publishMemoryNames([entry(0, 4, 'Bayview')], null, null);
     expect(memoryChannelTag(RECALLED)?.text).toBe('MEM 4');
   });
 
   it('scopes a rigplane-selected name to the radio that published it', () => {
     // Radio A on the interactive layout publishes its book; the tag names
     // the recalled channel from that radio's list.
-    publishMemoryNames([entry(12, 4, 'Harbour Net')], 1);
-    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 })?.text)
+    publishMemoryNames([entry(12, 4, 'Harbour Net')], 1, 10);
+    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 }, 10)?.text)
       .toBe('MEM 4 · Harbour Net');
     // The page then switches to Dual SDR Face on radio B, whose read-only
     // host publishes nothing. Radio B reports a recall of the same group
     // and channel with no name: the face must not show radio A's label.
-    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 2 })).toEqual({
+    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 2 }, 10)).toEqual({
       channel: 4, name: null, text: 'MEM 4', forms: ['MEM 4', 'M4'], selectedByRigPlane: true,
     });
     // Radio A coming back still reads its own names.
-    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 })?.text)
+    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 }, 10)?.text)
+      .toBe('MEM 4 · Harbour Net');
+  });
+
+  it('never answers a new control session that reuses the same generation', () => {
+    // The generation counter restarts from zero in every StateStore
+    // instance, so after a reconnect to another server the generation alone
+    // cannot tell the two stations apart — the control session must.
+    publishMemoryNames([entry(12, 4, 'Harbour Net')], 1, 10);
+    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 }, 11)).toEqual({
+      channel: 4, name: null, text: 'MEM 4', forms: ['MEM 4', 'M4'], selectedByRigPlane: true,
+    });
+    // The previous session still reads its own names.
+    expect(memoryChannelTag({ ...RECALLED, providerGeneration: 1 }, 10)?.text)
       .toBe('MEM 4 · Harbour Net');
   });
 

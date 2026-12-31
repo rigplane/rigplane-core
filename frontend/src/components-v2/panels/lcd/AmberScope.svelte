@@ -144,8 +144,9 @@
   let mainFreqHz = $derived(radioState?.main?.freqHz ?? 0);
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
-  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
-  let memoryTag = $derived(memoryChannelTag(radioState));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation —
+  // scoped to this control session, like the names it reads.
+  let memoryTag = $derived(memoryChannelTag(radioState, runtime.controlSession.epoch));
   // Fallback 2400 Hz matches `toFilterProps()` adapter default (codex P2 on
   // PR #916): keeps the VFO A filter badge visible with a stable width when
   // `main.filterWidth` is null (initial state or rig without filter reporting).

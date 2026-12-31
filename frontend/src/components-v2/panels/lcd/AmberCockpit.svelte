@@ -416,8 +416,9 @@
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainFilter = $derived(radioState?.main?.filter ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
-  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
-  let memoryTag = $derived(memoryChannelTag(radioState));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation —
+  // scoped to this control session, like the names it reads.
+  let memoryTag = $derived(memoryChannelTag(radioState, runtime.controlSession.epoch));
   let mainSMeter = $derived(finiteValue(radioState?.main?.sMeter));
 
   let subVfoFreqHz = $derived(radioState?.sub?.freqHz ?? 0);
