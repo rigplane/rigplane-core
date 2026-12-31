@@ -27,6 +27,7 @@ import functools
 import gzip as _gzip
 import ipaddress
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -44,6 +45,7 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
+    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -114,11 +116,13 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
+from ..runtime.local_tx_work import received_work_is_current
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
+    ManagedTxOutcome,
     ManagedTxRefusalReason,
     submission_refusal_reason,
 )
@@ -1599,6 +1603,15 @@ class _ClientTasks(dict[asyncio.Task[None], str | None]):
         return self.keys() - other
 
 
+def _is_accepted(submission: asyncio.Task[Any]) -> bool:
+    return (
+        submission.done()
+        and not submission.cancelled()
+        and submission.exception() is None
+        and submission.result().outcome is ManagedTxOutcome.ACCEPTED
+    )
+
+
 class WebServer:
     """Asyncio HTTP + WebSocket server for the rigplane Web UI.
 
@@ -2528,11 +2541,16 @@ class WebServer:
             positive_tx_submission=submission,
         )
         try:
-            await asyncio.wait_for(
-                completion,
-                timeout=max(0.0, expires_at_monotonic - loop.time()),
+            await asyncio.wait(
+                (completion,), timeout=max(0.0, expires_at_monotonic - loop.time())
             )
+            if not (completion.done() or _is_accepted(submission)):
+                raise TimeoutError
+            # The deadline is for admission. An admitted key answers with what
+            # the radio did, which the authority's attempt timeout bounds.
+            await completion
         except BaseException:
+            completion.cancel()
             if not submission.done():
                 submission.cancel()
             await asyncio.gather(submission, return_exceptions=True)
@@ -7117,6 +7135,20 @@ class WebServer:
             read_only=self._config.read_only,
             managed_tx_authority=self._managed_tx_authority(),
         )
+
+    @contextlib.contextmanager
+    def received_http_work(self) -> Iterator[None]:
+        """A forced release from here on stops CW or a tune this request asks for."""
+        authority = self._managed_tx_authority()
+        received = received_work_is_current.set(
+            authority.receive_work()
+            if isinstance(authority, ManagedTxAuthority)
+            else None
+        )
+        try:
+            yield
+        finally:
+            received_work_is_current.reset(received)
 
     async def _handle_http_commands(
         self,

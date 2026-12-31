@@ -40,6 +40,7 @@ const h = vi.hoisted(() => {
     ...box,
     audio,
     authoritySubscribers,
+    modInputGuard: { visible: false, sourceLabel: null as string | null },
     runtime: {
     onTxAudioDied: () => () => {},
       get state() { return h.state; },
@@ -86,6 +87,12 @@ vi.mock('$lib/stores/layout.svelte', () => ({
   getLayoutMode: vi.fn(() => 'standard'),
   cycleLayoutMode: vi.fn(),
   setLayoutMode: vi.fn(),
+}));
+vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
+  deriveModInputTxGuardProps: () => h.modInputGuard,
+  getModInputTxGuardHandlers: () => ({ onSetLan: vi.fn(), onDismiss: vi.fn() }),
+  armModInputTxGuard: vi.fn(),
+  dismissModInputTxGuard: vi.fn(),
 }));
 // MOR-5791 C2: only the mode-change driver is replaced. The Settings dialog's
 // spectrum preferences (mounted by every `renderAll` below) read the real step store.
@@ -1431,11 +1438,11 @@ describe("the SDR face's zones are placed as five regions (MOR-2231, batch 5)", 
     expect(root.querySelector('.desktop-controls-center .content-row')).not.toBeNull();
   });
 
-  it.each(['sdr-test', 'desktop-v2'] as const)('%s keeps failed TX recovery beside a usable unkey', async (skinId) => {
+  it.each(['sdr-test', 'desktop-v2'] as const)('%s shows failed TX recovery and keeps unkey usable', async (skinId) => {
     txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
     const root = render(skinId);
     const right = root.querySelector('.desktop-controls-right')!;
-    expect(right.querySelectorAll('[data-testid="tx-fault-recovery"]')).toHaveLength(1);
+    expect(root.querySelectorAll('.desktop-controls-center [data-testid="tx-fault-recovery"]')).toHaveLength(1);
     const unkey = right.querySelector<HTMLButtonElement>('[data-testid="rx-tx-unkey"]')!;
     expect(unkey.disabled).toBe(false);
     unkey.focus();
@@ -3079,5 +3086,42 @@ describe('scopeControls is zone-owned on desktop-v2, retiring the toolbar fact-b
   // R9: relocating the toolbar's fact-backed half adds no key/unkey authority.
   it('adds no key authority when the scope-controls zone is declared', () => {
     expect(render('desktop-v2').querySelectorAll(KEY_AUTHORITIES).length).toBe(1);
+  });
+});
+
+describe('desktop TX notice ownership (MOR-6737)', () => {
+  afterEach(() => {
+    h.modInputGuard = { visible: false, sourceLabel: null };
+  });
+
+  it.each([
+    ['.desktop-controls-right', 'rigplane:right-panel-order', 'semantic-rx-audio'],
+    ['.desktop-controls-left', 'rigplane:panel-order', 'semantic-filter'],
+    ['.standard-bottom-dock', 'rigplane:bottom-panel-order', 'semantic-meters'],
+  ])('shows both notices once outside the panel order with TX in %s', (column, storageKey, first) => {
+    localStorage.setItem('rigplane:right-panel-order', JSON.stringify(['semantic-rx-audio']));
+    localStorage.setItem(storageKey, JSON.stringify([first, 'semantic-rx-tx']));
+    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+
+    const root = render('desktop-v2');
+    expect(root.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    expect(root.querySelector(`${column} [data-panel-id="semantic-rx-tx"] [data-testid="rx-tx-unkey"]`))
+      .not.toBeNull();
+    const center = root.querySelector('.desktop-controls-center')!;
+    for (const id of ['tx-fault-recovery', 'mod-input-tx-warning', 'mod-input-set-lan', 'mod-input-dismiss']) {
+      const nodes = root.querySelectorAll(`[data-testid="${id}"]`);
+      expect(nodes, id).toHaveLength(1);
+      expect(center.contains(nodes[0]), id).toBe(true);
+    }
+    expect(center.querySelector('[data-testid="mod-input-tx-warning"]')?.textContent).toContain('MOD input is ACC');
+    expect(center.querySelector('[data-testid="mod-input-set-lan"]')?.textContent).toContain('Set LAN');
+  });
+
+  it('shows the warning independently of recovery in the default layout', () => {
+    h.modInputGuard = { visible: true, sourceLabel: 'ACC' };
+    const root = render('desktop-v2');
+    expect(root.querySelectorAll('.desktop-controls-center [data-testid="mod-input-tx-warning"]')).toHaveLength(1);
+    expect(root.querySelector('[data-testid="tx-fault-recovery"]')).toBeNull();
   });
 });

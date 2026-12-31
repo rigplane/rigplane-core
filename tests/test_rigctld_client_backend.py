@@ -54,7 +54,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane, WriteCheck
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -653,8 +653,8 @@ async def test_tokened_write_cannot_cross_replacement_during_drain(
 @pytest.mark.parametrize("operation", list(ActuationOperation), ids=lambda op: op.value)
 @pytest.mark.parametrize(
     "reply",
-    [b"RPRT 0\n", b"RPRT -6\n", b"malformed\n"],
-    ids=["accepted", "rprt_error", "malformed"],
+    [b"RPRT 0\n", b"RPRT -6\n", b"RPRT -9\n", b"malformed\n"],
+    ids=["accepted", "io_error", "refused", "malformed"],
 )
 async def test_managed_actuator_uses_canonical_rigctld_outcomes(
     operation: ActuationOperation, reply: bytes
@@ -679,6 +679,10 @@ async def test_managed_actuator_uses_canonical_rigctld_outcomes(
                 else ActuationResult.UNCERTAIN
             )
             assert result.result is expected
+            if operation is ActuationOperation.FORCE_RECEIVE:
+                # An I/O error on the daemon's side may mean the rig never got
+                # it; an unreadable status comes from a daemon that took it.
+                assert result.delivered is (reply != b"RPRT -6\n")
             # MOR-2862: a confirmed FORCE_RECEIVE also reads ``t`` back.
             expected_commands = (
                 ["T 0", "t"]
@@ -688,6 +692,34 @@ async def test_managed_actuator_uses_canonical_rigctld_outcomes(
             )
             assert server.commands_seen == expected_commands
         finally:
+            await transport.close()
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_a_command_the_daemon_does_not_answer_counts_as_sent(on: bool) -> None:
+    behavior = FakeRigctldBehavior(silent_commands={"T 1" if on else "T 0"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        transport = RigctldTransport(host=server.host, port=server.port)
+        radio = RigctldClientRadio(host=server.host, transport=transport)
+        await transport.connect()
+        check = WriteCheck(ready=lambda: True, holds=lambda: True)
+        operation = (
+            ActuationOperation.PTT_ON if on else ActuationOperation.FORCE_RECEIVE
+        )
+        attempt = asyncio.create_task(
+            radio.actuate(EffectToken(7, 3, "attempt"), operation, is_current=check)
+        )
+        try:
+            await await_until(
+                lambda: bool(server.commands_seen),
+                timeout=5.0,
+                description="the daemon has the command",
+            )
+            assert check.written
+            assert not attempt.done()
+        finally:
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
             await transport.close()
 
 

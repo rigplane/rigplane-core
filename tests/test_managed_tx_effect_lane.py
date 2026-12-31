@@ -5,9 +5,17 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
+from rigplane.core.exceptions import (
+    CommandError,
+    CommandRejectedError,
+    ConnectionError,
+    StaleBeforeWireError,
+)
 from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
     ManagedTxActuator,
     ManagedTxEffectLane,
+    note_written,
 )
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
@@ -112,7 +120,57 @@ async def test_preserves_explicit_normalized_result(result: ActuationResult) -> 
         requested.operation,
         result,
         None if result is ActuationResult.ACCEPTED else result.value,
+        delivered=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "delivered"),
+    [
+        (CommandRejectedError("the radio refused"), True),
+        (StaleBeforeWireError("no transport"), False),
+        (ConnectionError("link lost"), False),
+        (CommandError("no longer current"), False),
+    ],
+)
+async def test_a_failed_release_says_whether_it_was_sent(
+    error: Exception, delivered: bool
+) -> None:
+    actuator = FakeActuator()
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = error
+    lane = ManagedTxEffectLane(actuator, clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=1.0
+    )
+    assert settled.result is ActuationResult.UNCERTAIN
+    assert settled.delivered is delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True])
+async def test_a_release_that_got_no_answer_in_time_says_whether_it_was_sent(
+    written: bool,
+) -> None:
+    class Unanswered:
+        async def actuate(
+            self,
+            token: EffectToken,
+            operation: ActuationOperation | AbortOperation,
+            *,
+            is_current: Callable[[], bool],
+        ) -> ActuationResult:
+            if written:
+                note_written(is_current)
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    lane = ManagedTxEffectLane(Unanswered(), clock=lambda: 0.0)
+    settled = await lane.settle(
+        effect(ActuationOperation.FORCE_RECEIVE), deadline_monotonic=0.01
+    )
+    assert settled.result is ActuationResult.UNCERTAIN
+    assert settled.delivered is written
 
 
 @pytest.mark.asyncio
@@ -162,7 +220,8 @@ async def test_expired_before_entry_is_rejected_without_provider_call() -> None:
     lane = ManagedTxEffectLane(actuator, clock=lambda: 20.0)
     settled = await lane.settle(effect(), deadline_monotonic=20.0)
     assert settled.result is ActuationResult.REJECTED
-    assert settled.error == "deadline expired before dispatch"
+    assert settled.error == ATTEMPT_EXPIRED_ERROR
+    assert not settled.delivered
     assert actuator.calls == []
 
 

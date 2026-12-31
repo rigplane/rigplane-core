@@ -9,7 +9,7 @@ way ``tests/test_rigctld_server.py`` does: only the radio side is faked.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,24 +17,16 @@ import pytest
 
 from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import (
-    HamlibError,
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
 )
-from rigplane.rigctld.protocol import format_response, parse_line
+from rigplane.rigctld.protocol import parse_line
 from rigplane.rigctld.server import RigctldServer
-from rigplane.runtime._poller_types import CommandQueue
-from rigplane.runtime.managed_tx_authority import (
-    ManagedTxAuthority,
-    ManagedTxSubmission,
-)
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
     ManagedTxOutcome,
-    ManagedTxState,
-    ManagedTxTransition,
 )
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.rigctl import RigctlChannelHandler, _LineReader
@@ -55,10 +47,20 @@ class _FakeWs:
         self.inbox: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue()
         self.sent: list[str] = []
         self.close_code: int | None = None
+        self._on_close: Callable[[], None] | None = None
+        #: The answer to the peer's close leaves; a stalled stream holds it up.
+        self.close_answered = asyncio.Event()
+        self.close_answered.set()
+
+    def on_close(self, notice: Callable[[], None]) -> None:
+        self._on_close = notice
 
     async def recv(self) -> tuple[int, bytes]:
         item = await self.inbox.get()
         if item is None:
+            if self._on_close is not None:
+                self._on_close()
+            await self.close_answered.wait()
             raise EOFError("WebSocket closed")
         return item
 
@@ -170,101 +172,45 @@ async def test_close_releases_the_session_tx_only_after_the_channels_own_key(
         handler.release_session_tx.assert_not_awaited()
 
 
-@pytest.mark.parametrize("cancel_unkey", [False, True], ids=["accepted", "cancelled"])
-async def test_managed_unkey_controls_websocket_close_release(
-    rigctld: tuple[RigctldServer, MagicMock],
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("cancel_unkey", [False, True], ids=["answered", "cancelled"])
+async def test_managed_unkey_ends_the_transmission_once(
+    managed_ingress: Any,  # noqa: F811
     virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     cancel_unkey: bool,
 ) -> None:
-    server, handler = rigctld
-    proto = cast(MagicMock, server._protocol)  # noqa: SLF001
-    proto.parse_line.side_effect = _parse_ptt
-    proto.format_response.side_effect = format_response
-    authority = MagicMock(spec=ManagedTxAuthority)
-    queue = CommandQueue()
-    generation = object()
-    queue.bind_connection_generation(lambda: generation)
-    monkeypatch.setattr(server, "_managed_tx_authority", authority)
-    monkeypatch.setattr(server, "_command_queue", queue)
-    monkeypatch.setattr(server, "_clock", virtual_clock)
-    submissions: dict[bool, asyncio.Task[ManagedTxSubmission]] = {}
-    accepted = ManagedTxTransition(ManagedTxState(), ManagedTxOutcome.ACCEPTED)
-    keyed = False
+    """A lost reply cannot undo an unkey, and the close finds nothing to end."""
+    rig = managed_ingress
+    start = rig.authority.start_ptt_submission
 
-    async def settle() -> tuple[ManagedTxTransition, None]:
-        return accepted, None
-
-    def start_submission(
-        on: bool, owner: str, **kwargs: Any
-    ) -> asyncio.Task[ManagedTxSubmission]:
-        assert owner == _OWNER
-
-        async def submit() -> ManagedTxSubmission:
-            nonlocal keyed
-            if not on and cancel_unkey:
-                raise asyncio.CancelledError
-            keyed = on
-            return ManagedTxSubmission(accepted, asyncio.create_task(settle()))
-
-        if on:
-            kwargs["_track_hold"](lambda include_pending: keyed)
-        task = asyncio.create_task(submit())
-        submissions[on] = task
+    def cancel_the_unkey_reply(on: bool, owner: str, **kwargs: Any) -> Any:
+        task = start(on, owner, **kwargs)
+        if not on and cancel_unkey:
+            task.cancel()
         return task
 
-    async def execute(
-        _cmd: RigctldCommand,
-        *,
-        ptt_submission: asyncio.Task[ManagedTxSubmission],
-        **_kwargs: Any,
-    ) -> RigctldResponse:
-        try:
-            receipt = await ptt_submission
-        except asyncio.CancelledError:
-            return RigctldResponse(error=HamlibError.ERJCTED)
-        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
-        return RigctldResponse()
-
-    authority.start_ptt_submission.side_effect = start_submission
-    handler.execute.side_effect = execute
-
-    async def disconnect(owner: str, *, if_held: Any) -> None:
-        assert if_held()
-        await handler.release_session_tx(owner)
-
-    authority._disconnect_owner.side_effect = disconnect  # noqa: SLF001
-
+    monkeypatch.setattr(rig.authority, "start_ptt_submission", cancel_the_unkey_reply)
     ws = _FakeWs()
-    run = _channel(server, ws)
+    run = _channel(rig.server, ws)
     try:
-        ws.inbox.put_nowait((WS_OP_TEXT, b"T 1"))
+        _send(ws, "T 1")
         await virtual_clock.elapse(0)
-        assert ws.sent == ["RPRT 0\n"]
-
-        ws.inbox.put_nowait((WS_OP_TEXT, b"T 0"))
+        assert rig.authority.tx_holder_nowait() == _OWNER
+        _send(ws, "T 0")
         await virtual_clock.elapse(0)
-        unkey = submissions[False]
-        if cancel_unkey:
-            assert unkey.cancelled()
-            assert ws.sent == ["RPRT 0\n", "RPRT -9\n"]
-        else:
-            assert unkey.result().outcome is ManagedTxOutcome.ACCEPTED
-            assert ws.sent == ["RPRT 0\n", "RPRT 0\n"]
-        handler.release_session_tx.assert_not_awaited()
+        assert ws.sent == ["RPRT 0\n", "RPRT -9\n" if cancel_unkey else "RPRT 0\n"]
+        assert rig.authority.tx_holder_nowait() is None
 
         ws.inbox.put_nowait(None)
         await virtual_clock.elapse(0)
         assert run.done()
-        await run
-        if cancel_unkey:
-            handler.release_session_tx.assert_awaited_once_with(_OWNER)
-        else:
-            handler.release_session_tx.assert_not_awaited()
+        assert [effect.operation for effect in rig.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+        ]
     finally:
-        if not run.done():
-            run.cancel()
-            await asyncio.gather(run, return_exceptions=True)
+        ws.inbox.put_nowait(None)
+        await asyncio.gather(run)
 
 
 async def test_binary_message_closes_the_channel(
@@ -357,8 +303,6 @@ async def test_keyer_releases_while_the_siblings_write_blocks_the_queue(
     keyer_run, sibling_run = _channel(rig.server, keyer), _channel(rig.server, sibling)
     submit = MagicMock(wraps=rig.authority.start_ptt_submission)
     monkeypatch.setattr(rig.authority, "start_ptt_submission", submit)
-    disconnect = AsyncMock(wraps=rig.authority._disconnect_owner)  # noqa: SLF001
-    monkeypatch.setattr(rig.authority, "_disconnect_owner", disconnect)
     try:
         _send(keyer, "T 1")
         await virtual_clock.elapse(0)
@@ -375,7 +319,6 @@ async def test_keyer_releases_while_the_siblings_write_blocks_the_queue(
         assert [call.args[0] for call in submit.call_args_list] == (
             [True] if ending == "close" else [True, False]
         )
-        assert disconnect.await_count == (1 if ending == "close" else 0)
         assert rig.authority.tx_holder_nowait() is None
         assert [effect.operation for effect in rig.lane.effects] == [
             ActuationOperation.PTT_ON,
@@ -497,7 +440,8 @@ async def test_unkey_at_close_preserves_the_siblings_key(
         await closing_run
         [unkey] = retire.await_args_list
         assert unkey.kwargs["cmd"] == parse_line(b"T 0")
-        assert unkey.kwargs["immediate_response"].error == HamlibError.OK
+        receipt = unkey.kwargs["ptt_submission"].result()
+        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
         assert rig.authority.tx_holder_nowait() == _OWNER
         assert [effect.operation for effect in rig.lane.effects] == [
             ActuationOperation.PTT_ON,
@@ -536,26 +480,17 @@ async def test_unmanaged_channel_also_dispatches_an_unread_unkey_at_close(
     ]
 
 
-@pytest.mark.parametrize("close_pending", [False, True])
-async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
+@pytest.mark.parametrize("ending", ["none", "close", "sibling-unkey"])
+async def test_pending_key_reserves_the_session_until_it_is_released_or_closed(
     managed_ingress: Any,  # noqa: F811
     blocked_tuner: tuple[asyncio.Event, asyncio.Event],
     virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-    close_pending: bool,
+    ending: str,
 ) -> None:
     rig = managed_ingress
     entered, release = blocked_tuner
     keyer, sibling = _FakeWs(), _FakeWs()
     keyer_run, sibling_run = _channel(rig.server, keyer), _channel(rig.server, sibling)
-    start = rig.authority.start_ptt_submission
-    submissions: list[bool] = []
-
-    def observed(on: bool, owner: str, **kwargs: Any) -> Any:
-        submissions.append(on)
-        return start(on, owner, **kwargs)
-
-    monkeypatch.setattr(rig.authority, "start_ptt_submission", observed)
     try:
         _send(sibling, "U TUNER 0")
         await virtual_clock.elapse(0)
@@ -565,25 +500,30 @@ async def test_pending_key_reserves_the_channel_until_it_is_released_or_closed(
         assert rig.queue.pending_count == 1
         assert rig.authority.tx_holder_nowait() is None
 
-        _send(sibling, "T 0\n" + r"\set_ptt 1")
+        _send(sibling, r"\set_ptt 1")
         await virtual_clock.elapse(0)
-        assert submissions == [True]
-        assert not sibling.sent
-        if close_pending:
+        assert rig.queue.pending_count == 1
+        if ending == "close":
             keyer.inbox.put_nowait(None)
-            await virtual_clock.elapse(0)
-            assert keyer_run.done()
+        elif ending == "sibling-unkey":
+            _send(sibling, "T 0")
+        await virtual_clock.elapse(0)
+        assert keyer_run.done() is (ending == "close")
 
         release.set()
         await virtual_clock.elapse(0)
-        assert sibling.sent == ["RPRT 0\n", "RPRT 0\n", "RPRT -9\n"]
-        if close_pending:
-            assert not rig.lane.effects and not keyer.sent
+        answered = ["RPRT 0\n", "RPRT -9\n"]
+        if ending == "sibling-unkey":
+            answered.append("RPRT 0\n")
+        assert sibling.sent == answered
+        if ending == "none":
+            assert keyer.sent == ["RPRT 0\n"]
+        else:
+            assert not rig.lane.effects
+            assert keyer.sent == ([] if ending == "close" else ["RPRT -9\n"])
             _send(sibling, "T 1")
             await virtual_clock.elapse(0)
             assert sibling.sent[-1] == "RPRT 0\n"
-        else:
-            assert keyer.sent == ["RPRT 0\n"]
         assert rig.authority.tx_holder_nowait() == _OWNER
     finally:
         release.set()

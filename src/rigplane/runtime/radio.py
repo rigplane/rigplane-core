@@ -564,6 +564,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
+        # Session-owned until the first successful RX/TX adoption.
+        self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
@@ -1894,6 +1896,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1924,7 +1929,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
@@ -4445,6 +4450,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             return ActuationResult.ACCEPTED
         started = time.monotonic()
+        unsent: StaleBeforeWireError | None = None
         try:
             reply = await self._send_civ_raw(
                 civ,
@@ -4452,8 +4458,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except (TimeoutError, StaleBeforeWireError):
+        except TimeoutError:
             reply = None
+        except StaleBeforeWireError as exc:
+            reply, unsent = None, exc
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
         if acknowledged is None or (
@@ -4472,6 +4480,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
+            if unsent is not None:
+                raise unsent
             return ActuationResult.UNCERTAIN
         return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 

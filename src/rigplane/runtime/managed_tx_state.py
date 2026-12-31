@@ -223,6 +223,8 @@ class ActuationSettled:
     error: str | None = None
     refusal_reason: ManagedTxRefusalReason | None = None
     superseded: bool = False
+    #: The backend sent it and came back with a result.
+    delivered: bool = False
 
     @property
     def rejection_reason(self) -> ManagedTxRefusalReason:
