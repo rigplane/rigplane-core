@@ -293,6 +293,40 @@ async def test_small_events_that_keep_waiting_do_not_keep_the_state_away(
 
 
 @virtual_clock
+async def test_a_second_state_waits_until_the_initial_one_has_left(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    channel = _Channel()
+    handler = _control(server, _connection(channel))
+    register = server.register_control_event_queue
+    initial = {"type": "full", "data": {"pad": "x" * 51_000}}
+
+    def registered(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        register(*args, **kwargs)
+        return initial
+
+    def states() -> int:
+        return len([m for m in channel.sent if '"state_update"' in cast(str, m)])
+
+    monkeypatch.setattr(server, "register_control_event_queue", registered)
+    run = asyncio.create_task(handler._run_channel())
+    try:
+        await clock.elapse(3.0)
+        assert states() == 1
+        # What a client that subscribes to ``state`` gets at once.
+        handler._event_queue.put_nowait({"type": "state_update", "data": initial})
+        await clock.elapse(1.0)
+        assert states() == 1
+        channel.bufferedAmount = 5_000  # what came after it still waits
+        await clock.elapse(1.0)
+        assert states() == 2
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@virtual_clock
 async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
     clock: VirtualClock,
 ) -> None:

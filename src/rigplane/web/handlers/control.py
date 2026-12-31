@@ -1470,7 +1470,8 @@ class ControlHandler:
         in many small events never lets it run empty.
         """
         source = self._ws if isinstance(self._ws, BackpressureSource) else None
-        state_end = 0  # ``accepted_bytes`` right behind the last state sent
+        # ``accepted_bytes`` behind the last state sent, at first the initial one.
+        state_end = 0 if source is None else source.accepted_bytes()
         baseline_owed = False
         holds = 0
         try:
