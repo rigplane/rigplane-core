@@ -1081,6 +1081,13 @@ class RadioProfile:
     #: today's behaviour: no admission check. Keyword-only and appended so
     #: no positional argument shifts.
     receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
+    #: MOR-7003: an explicit-name-only profile whose hardware is unverified
+    #: (``[radio].experimental``). Selectable by model name or id like any
+    #: other profile, but never chosen from a CI-V address, offered by
+    #: discovery, used as a default, lent probe commands from, or counted
+    #: for ``preferred_serial_bauds``. Keyword-only and appended so no
+    #: positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
     #: The exact bare bodies this profile may send. ``None`` (every profile
     #: without the table) keeps today's behaviour: no admission check.
     #: Computed once in ``__post_init__`` from ``receive_only`` and the
@@ -1495,7 +1502,11 @@ def _ensure_loaded() -> dict[str, RadioProfile]:
                 _profiles[model] = profile
                 _by_normalized[_normalize(model)] = profile
                 _by_id[_normalize(profile.id)] = profile
-                _by_civ_addr.setdefault(profile.civ_addr, profile)
+                # MOR-7003: an experimental profile is selectable by
+                # explicit model name or id only — never from a CI-V
+                # address, so it must not claim one here.
+                if not profile.experimental:
+                    _by_civ_addr.setdefault(profile.civ_addr, profile)
             if rigs:
                 logger.debug(
                     "Loaded %d rig profiles from %s: %s",
@@ -1546,7 +1557,9 @@ def preferred_serial_bauds(protocol_type: str) -> tuple[int, ...]:
     bauds = {
         profile.default_baud
         for profile in _ensure_loaded().values()
-        if profile.protocol_type == protocol_type
+        # MOR-7003: an experimental profile is explicit-name-only — it
+        # must not contribute its baud to the discovery order.
+        if profile.protocol_type == protocol_type and not profile.experimental
     }
     return tuple(sorted(bauds, reverse=True))
 

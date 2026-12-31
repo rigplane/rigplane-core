@@ -1062,6 +1062,11 @@ class RigConfig:
     # Keyword-only so no positional argument shifts.
     probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
+    # MOR-7003: ``[radio].experimental`` — an explicit-name-only profile
+    # whose hardware is unverified. Implies the declared-only probe limit
+    # and keeps the profile out of address/discovery/default selection.
+    # Keyword-only so no positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
     # the declared capability set on every transport. Keyword-only so no
@@ -1338,6 +1343,7 @@ class RigConfig:
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
             receive_only=self.receive_only,
+            experimental=self.experimental,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3931,6 +3937,16 @@ def load_rig(path: Path) -> RigConfig:
     else:
         civ_addr = 0
 
+    # MOR-7003: [radio].experimental marks an explicit-name-only profile
+    # whose hardware is unverified. Strict boolean, default false: an
+    # integer 0/1 must not opt a profile in or out by accident.
+    experimental = radio.get("experimental", False)
+    if not isinstance(experimental, bool):
+        raise RigLoadError(
+            f"{filename}: [radio].experimental must be a boolean, "
+            f"got {experimental!r}"
+        )
+
     # [radio].xiegu_model_id (MOR-4352): optional integer whose big-endian
     # bytes are the radio's 0x1D 0x19 reply (0x7250 -> b"\x72\x50").
     xiegu_model_id_raw = radio.get("xiegu_model_id")
@@ -5299,7 +5315,11 @@ def load_rig(path: Path) -> RigConfig:
         usb_identity=usb_identity,
         iq_lan=iq_lan,
         probe_checks=probe_section.checks,
-        probe_declared_only=probe_section.declared_only,
+        # MOR-7003: an experimental profile is probed declared-only even
+        # without its own [probe] section — its hardware is unverified, so
+        # the probe stays limited to the declared identity/freq/mode reads.
+        probe_declared_only=probe_section.declared_only or experimental,
+        experimental=experimental,
         transport_capability_gaps=transport_capability_gaps,
         receive_only=receive_only,
     )

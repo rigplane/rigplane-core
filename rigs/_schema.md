@@ -19,6 +19,7 @@ Adding a new radio = writing one TOML file, zero Python changes.
 | `has_wifi`       | bool   | yes      | Whether the radio has built-in WiFi             |
 | `default_baud`   | int    | no       | Default serial baud rate (e.g. `115200`). Used by CLI `--model` auto-config. |
 | `hamlib_model_id` | int   | no       | Hamlib `rig_model` integer for this radio, from `rigctl -l`. A positive integer. Used by `validate --provider hamlib` (rigctld `-m`) and the rigctld `dump_state` of every radio. Omit it when Hamlib has no entry for the radio: the profile then loads `None` and Hamlib-consuming commands refuse the radio instead of inventing a number (MOR-6242). |
+| `experimental`   | bool  | no       | Explicit-name-only profile whose hardware is unverified (MOR-7003). Strict boolean, default `false`: `0`/`1` are rejected. Such a profile is selectable by model name or id exactly as any other, but never from a CI-V address, never offered by serial/network discovery, never used as a default, never lent probe commands from, and never counted for `preferred_serial_bauds`. Such a profile is probed declared-only even without its own `[probe]` section (the probe stays limited to the declared identity/frequency/mode reads) and is shown as experimental by `rigplane models`. |
 
 ## `[protocol]` — Communication Protocol
 
