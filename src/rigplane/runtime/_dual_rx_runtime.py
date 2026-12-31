@@ -105,7 +105,8 @@ def _relative_vfo_routing_available(
     if (
         selected_mode
         and profile.set_mode_via_selected
-        and _vfo_readback_for_transport(profile, transport) not in ("absolute", "unlabeled")
+        and _vfo_readback_for_transport(profile, transport)
+        not in ("absolute", "unlabeled")
     ):
         return True
     if split_tx_routes_unselected_selector(profile):
@@ -628,7 +629,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
-        previous_hz: int | None
+        # Known only when both registers were just read; a remembered slot's
+        # stored frequency may be older than the radio's own dial.
+        previous_hz: int | None = None
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
@@ -667,19 +670,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await self._restore_absolute_slot_frequency("A", slot_a)
                 slot = "B"
             previous_hz = slot_a if slot == "A" else slot_b
-        else:
-            # The absolute path: the last verified write published the
-            # slot's frequency, so a failed check puts it back with no
-            # extra read on the success path.
-            previous_hz = None
-            try:
-                previous = self._state_store.snapshot().field(
-                    FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
-                )
-            except KeyError:
-                previous = None
-            if previous is not None and type(previous.value) is int:
-                previous_hz = previous.value
         require_selection()
         ack = await self._write_absolute_slot_frequency(slot, freq_hz)
 
@@ -700,7 +690,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             observed = await FrequencyReadback.settle(freq_hz, read_selected)
             if observed != freq_hz:
                 raise mismatch(observed)
-        except CommandError:
+        except (CommandError, TimeoutError):
             # The failed write must not leave the new frequency behind:
             # put the slot back to its old value and report the failure.
             if previous_hz is not None and previous_hz != freq_hz:

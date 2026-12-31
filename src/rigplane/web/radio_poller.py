@@ -672,9 +672,7 @@ class RadioPoller:
 
     def _vfo_letter_unclaimed(self) -> bool:
         """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565)."""
-        return self._profile.vfo_letter_unclaimed(
-            control_transport_of(self._radio)
-        )
+        return self._profile.vfo_letter_unclaimed(control_transport_of(self._radio))
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees

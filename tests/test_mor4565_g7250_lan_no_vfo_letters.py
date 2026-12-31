@@ -293,7 +293,9 @@ async def test_lan_tx_target_has_no_source_so_no_key_block_waits_on_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("follows_select", [False, True], ids=["fixed", "session-relative"])
+@pytest.mark.parametrize(
+    "follows_select", [False, True], ids=["fixed", "session-relative"]
+)
 async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
     monkeypatch: pytest.MonkeyPatch, follows_select: bool
 ) -> None:
@@ -317,8 +319,12 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
 
             selector = int(slot == "B" and not follows_select)
             mark = len(fake.commands)
-            await _run(web, entries, executed, "set_freq", {"freq": target, "receiver": 0})
-            wire = [(frame.command, bytes(frame.data)) for frame in fake.commands[mark:]]
+            await _run(
+                web, entries, executed, "set_freq", {"freq": target, "receiver": 0}
+            )
+            wire = [
+                (frame.command, bytes(frame.data)) for frame in fake.commands[mark:]
+            ]
             expected = [
                 (0x03, b""),
                 (0x25, b"\x00"),
@@ -326,7 +332,9 @@ async def test_lan_tune_matches_selected_frequency_before_and_after_selecting_b(
                 (0x25, bytes([selector]) + bcd_encode(target)),
                 (0x03, b""),
             ]
-            assert [frame for frame in wire if frame[0] in (0x03, 0x05, 0x25)] == expected
+            assert [
+                frame for frame in wire if frame[0] in (0x03, 0x05, 0x25)
+            ] == expected
             state = await _wait_served(host, port, ("main", "freqHz"), target)
             _assert_no_vfo_identity(state)
             assert fake._slot_hz == (7_280_000, 14_200_000 if slot == "A" else target)
