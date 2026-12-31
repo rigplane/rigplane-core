@@ -1869,12 +1869,6 @@
     untrack(releasePan);
   });
 
-  let panEdges = $derived(panBounds && `${panBounds.startHz}|${panBounds.endHz}`);
-  $effect(() => {
-    void panEdges;
-    if (wheel.phase === 'x') dropWheel();
-  });
-
   function panPlot(dx: number, width: number, receiver: 0 | 1, frequencyHz: number): void {
     const bounds = panBounds;
     if (!dx || width <= 0 || !bounds || !scopeConnected || !scopeDemandOn || frameGeometry?.receiver !== receiver) return;

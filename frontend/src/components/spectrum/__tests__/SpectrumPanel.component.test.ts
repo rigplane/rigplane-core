@@ -1092,9 +1092,10 @@ describe('Panorama wheel pan (MOR-6998)', () => {
     expect(gates()).toMatchObject({ viewStartHz: 14_010_000, viewEndHz: 14_035_000 });
     emitFrame({ mode: 2, sequence: 3, startFreq: 14_020_000, endFreq: 14_120_000 });
     expect(gates()).toMatchObject({ viewStartHz: 14_020_000, viewEndHz: 14_045_000 });
-    expect(wheelAt(spectrum, 310, { deltaX: 100, deltaY: 0 })).toBe(false);
+    // The same gesture goes on from the new position after the radio moves its edges.
+    expect(wheelAt(spectrum, 310, { deltaX: 100, deltaY: 0 })).toBe(true);
     flushSync();
-    expect(gates().viewStartHz).toBe(14_020_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_022_500, viewEndHz: 14_047_500 });
     emitFrame({ mode: 2, sequence: 4, startFreq: 14_040_000, endFreq: 14_060_000 });
     expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_060_000 });
     emitFrame({ mode: 2, sequence: 5 });
