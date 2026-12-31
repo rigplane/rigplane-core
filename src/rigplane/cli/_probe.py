@@ -336,10 +336,10 @@ async def _declared_reply(
     Every chunk runs through the serial codec, not only chunks holding
     a collision byte, so a truncated frame followed by a valid reply
     still gives the valid reply. A chunk the codec rejected is the
-    reply as it is only when it does not parse as a CI-V frame, for
-    the runner to record as malformed; a rejected chunk that parses is
-    an oversized frame, so it is skipped and the wait continues within
-    the same deadline. Our own echo and frames from another station
+    reply as it is only when it holds no collision byte and does not
+    parse as a CI-V frame, for the runner to record as malformed; a
+    fragment cut by a collision and an oversized frame are skipped and
+    the wait continues within the same deadline. Our own echo and frames from another station
     are skipped; the deadline still ends the wait.
     """
     codec = SerialFrameCodec()
@@ -350,6 +350,8 @@ async def _declared_reply(
                 recovered = codec.feed(raw)
                 if recovered:
                     raw = recovered[-1]
+                elif b"\xfc" in raw:
+                    continue  # a transmission aborted by a collision
                 else:
                     try:
                         parse_civ_frame(raw)

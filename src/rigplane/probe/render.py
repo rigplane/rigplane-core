@@ -127,12 +127,17 @@ def probe_help(prog: str = DEFAULT_PROBE_PROG, *, core: bool = False) -> str:
     check and its USB keying precaution; the Pro sidecar entry point
     keeps the generic text and never names the model.
     """
+    promise = (
+        "It sends no command that\nchanges a setting, transmits, starts the tuner"
+        " or writes to radio memory."
+        if core
+        else "It does not\nchange any setting, does not transmit, does not start the"
+        " tuner and does not\nwrite to radio memory."
+    )
     text = f"""{prog} - record how your radio answers, into one file you can send to us.
 
 By default this only READS. It asks the radio the questions its profile lists
-(frequency, mode, settings...) and writes the replies to a file. It does not
-change any setting, does not transmit, does not start the tuner and does not
-write to radio memory. Nothing is uploaded: you decide whether to send the file.
+(frequency, mode, settings...) and writes the replies to a file. {promise} Nothing is uploaded: you decide whether to send the file.
 
 With no arguments it scans USB serial ports for your radio and asks which
 one is yours. You can also name the model and port yourself:

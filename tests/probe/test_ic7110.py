@@ -115,6 +115,12 @@ async def test_declared_returns_damaged_chunk_unchanged() -> None:
     assert await exchange(b"\x03", 1.0) == damaged
 
 
+async def test_declared_skips_fragment_cut_by_collision() -> None:
+    valid = _reply(0x03, ADDR, bytes.fromhex("0040071400"))
+    exchange, _ = await _declared(ADDR, [b"\xfe\xfe\xfc\xfd", valid])
+    assert await exchange(b"\x03", 1.0) == valid
+
+
 @pytest.mark.timeout(5)
 async def test_stream_of_foreign_frames_ends_at_deadline(
     virtual_clock: VirtualClock,
@@ -132,19 +138,23 @@ async def test_stream_of_foreign_frames_ends_at_deadline(
 
 async def test_broadcast_from_probed_radio_is_unsolicited() -> None:
     config = load_rig(_rigs_dir() / "probe" / "ic7110.toml")
-    freq = _reply(0x03, ADDR, bytes.fromhex("0040071400"))
-    mode = _reply(0x04, ADDR, b"\x01\x02")
-    ident = _reply(0x19, ADDR, b"\x12\x34", sub=0)
-    scope = build_civ_frame(0x00, ADDR, 0x27, sub=0, data=b"\x00\x02\x11\x23")
-    script = [scope, ident, freq, mode, freq, mode, ident, freq, mode]
+    replies = {
+        0x03: _reply(0x03, ADDR, bytes.fromhex("0040071400")),
+        0x04: _reply(0x04, ADDR, b"\x01\x02"),
+        0x19: _reply(0x19, ADDR, b"\x12\x34", sub=0),
+    }
+    broadcast_nak = build_civ_frame(0x00, ADDR, 0xFA)
+    reader = asyncio.StreamReader()
 
-    async def exchange(request: bytes | None, timeout: float) -> bytes | None:
-        return script.pop(0)
+    class Radio(_RecWriter):
+        def write(self, data: bytes) -> None:
+            super().write(data)
+            reader.feed_data(broadcast_nak + replies[data[4]])
 
     report = await run_probe(
         config,
         "0" * 64,
-        exchange=exchange,
+        exchange=await _civ_exchange(reader, Radio(), ADDR, declared_only=True),
         port_kind="usb",
         baud=115200,
         label="",
@@ -152,7 +162,7 @@ async def test_broadcast_from_probed_radio_is_unsolicited() -> None:
         gap_s=0,
     )
     assert [row.outcome for row in report.file.commands] == ["data"] * 3
-    assert [item.hex for item in report.file.unsolicited] == [scope.hex()]
+    assert {item.hex for item in report.file.unsolicited} == {broadcast_nak.hex()}
 
 
 async def test_short_and_non_bcd_replies_are_malformed() -> None:
@@ -234,8 +244,11 @@ async def test_declared_only_skips_undeclared_transceiver_id() -> None:
         "get_transceiver_id",
     }
 
+    sent: list[bytes] = []
+
     async def exchange(request: bytes | None, timeout: float) -> bytes:
-        assert request in (b"\x03", b"\x04")
+        assert request is not None
+        sent.append(request)
         return build_civ_frame(
             0xE0,
             config.civ_addr,
@@ -255,6 +268,8 @@ async def test_declared_only_skips_undeclared_transceiver_id() -> None:
             gap_s=0,
             items=[ReadRequest("bad", b"\x1c\x00\x01", "get")],
         )
+    # Identity sent nothing, the first snapshot its two reads, the item nothing.
+    assert sent == [b"\x03", b"\x04"]
 
 
 def _load_with_probe(tmp_path: Path, name: str, extra: str = "") -> RigConfig:
@@ -547,9 +562,16 @@ def test_sidecar_rejects_before_open(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "IC-7110" not in _probe.build_probe_parser().format_help()
 
 
-def test_core_help_names_ic7110_usb_keying() -> None:
-    core_help = render.probe_help(core=True)
+def test_core_help_names_ic7110_usb_keying(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["rigplane", "probe", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    core_help = " ".join(capsys.readouterr().out.split())
     assert "IC-7110" in core_help
+    assert "does not transmit" not in core_help
     assert "and key the radio" in core_help
     assert "DTR" in core_help and "RTS" in core_help
     assert "USB SEND" in core_help and "OFF" in core_help
