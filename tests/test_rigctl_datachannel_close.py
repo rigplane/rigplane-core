@@ -8,16 +8,15 @@ itself ends what the channel keyed.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
-from rigplane.web.handlers.rigctl import RigctlChannelHandler
-from rigplane.web.transport import Connection
-from test_rigctl_ws_channel import _OWNER, _PEER, _FakeWs, _send
+from test_rigctl_ws_channel import _OWNER, _channel, _FakeWs, _send
 from test_rigctld_managed_ingress_scheduling import managed as managed_ingress  # noqa: F401
 
 pytestmark = pytest.mark.timeout(30)
@@ -34,28 +33,37 @@ class _FakeDataChannel(_FakeWs):
         self.inbox.put_nowait(None)
 
 
-def _channel(server: RigctldServer, ws: _FakeDataChannel) -> asyncio.Task[None]:
-    handler = RigctlChannelHandler(
-        cast(Connection, ws), server.open_channel, _OWNER, _PEER, datachannel=True
-    )
-    return asyncio.create_task(handler.run())
+def _hold_reads(
+    server: RigctldServer, monkeypatch: pytest.MonkeyPatch, *, after: int
+) -> Callable[[], list[bytes]]:
+    """Hold the read that follows ``after`` lines until the channel is gone.
 
+    The held read is still the real one. Returns the lines received so far that
+    the server has not read.
+    """
+    readline, left, readers = server._readline, after, []  # noqa: SLF001
 
-def _read_only(
-    server: RigctldServer, monkeypatch: pytest.MonkeyPatch, lines: int
-) -> None:
-    """After ``lines`` lines the loop gets no other before the channel is gone."""
-    readline, left = server._readline, lines  # noqa: SLF001
-
-    async def limited(reader: Any) -> bytes | None:
+    async def held(reader: Any) -> bytes | None:
         nonlocal left
-        if not left:
+        readers[:] = [reader]
+        if left:
+            left -= 1
+        else:
             await reader._eof.wait()  # noqa: SLF001
-            return None
-        left -= 1
         return await readline(reader)
 
-    monkeypatch.setattr(server, "_readline", limited)
+    monkeypatch.setattr(server, "_readline", held)
+    return lambda: list(readers[0]._lines)  # noqa: SLF001
+
+
+async def _peer_closes(
+    ws: _FakeDataChannel, run: asyncio.Task[None], clock: VirtualClock
+) -> None:
+    ws.inbox.put_nowait(None)
+    await clock.elapse(0)
+    assert run.done()
+    # A close from the peer ends the channel's task by cancelling its session.
+    assert run.cancelled() or run.exception() is None
 
 
 @pytest.mark.parametrize("off_arrives", [True, False], ids=["unread-off", "no-off"])
@@ -67,8 +75,8 @@ async def test_the_close_ends_what_the_channel_keyed(
 ) -> None:
     rig = managed_ingress
     ws = _FakeDataChannel()
-    _read_only(rig.server, monkeypatch, 1)  # the key, never the off
-    run = _channel(rig.server, ws)
+    unread = _hold_reads(rig.server, monkeypatch, after=1)  # the key is read
+    run = _channel(rig.server, ws, datachannel=True)
     try:
         _send(ws, "T 1\n")
         await virtual_clock.elapse(0)
@@ -76,9 +84,9 @@ async def test_the_close_ends_what_the_channel_keyed(
         if off_arrives:
             _send(ws, "T 0\n")
             await virtual_clock.elapse(0)
-            assert rig.authority.tx_holder_nowait() == _OWNER
-        ws.inbox.put_nowait(None)
-        await virtual_clock.elapse(0)
+            assert unread() == [b"T 0\n"]
+        assert [effect.operation for effect in rig.lane.effects] == [_ON]
+        await _peer_closes(ws, run, virtual_clock)
         assert rig.authority.tx_holder_nowait() is None
         assert [effect.operation for effect in rig.lane.effects] == [_ON, _OFF]
     finally:
@@ -89,13 +97,17 @@ async def test_the_close_ends_what_the_channel_keyed(
 async def test_a_key_and_an_off_lost_together_key_nothing(
     managed_ingress: Any,  # noqa: F811
     virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = managed_ingress
     ws = _FakeDataChannel()
-    run = _channel(rig.server, ws)
+    unread = _hold_reads(rig.server, monkeypatch, after=0)
+    run = _channel(rig.server, ws, datachannel=True)
     try:
         _send(ws, "T 1\nT 0\n")
-        ws.inbox.put_nowait(None)
+        await virtual_clock.elapse(0)
+        assert unread() == [b"T 1\n", b"T 0\n"]
+        await _peer_closes(ws, run, virtual_clock)
         await virtual_clock.elapse(5)
         assert rig.authority.tx_holder_nowait() is None
         assert _ON not in [effect.operation for effect in rig.lane.effects]
@@ -109,23 +121,24 @@ async def test_an_unread_off_leaves_the_windows_own_transmission(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The one thing the lost line would have ended: a key of the page."""
+    """The lost line would have ended a key of the page; the close does not."""
     rig = managed_ingress
-    receipt = await rig.authority.submit_ptt(True, _OWNER)
-    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
-    await receipt.wait_settlement()
-    _read_only(rig.server, monkeypatch, 0)
+    unread = _hold_reads(rig.server, monkeypatch, after=0)
     ws = _FakeDataChannel()
-    run = _channel(rig.server, ws)
+    run = _channel(rig.server, ws, datachannel=True)
     try:
+        receipt = await rig.authority.submit_ptt(True, _OWNER)
+        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+        await receipt.wait_settlement()
         _send(ws, "T 0\n")
         await virtual_clock.elapse(0)
-        ws.inbox.put_nowait(None)
-        await virtual_clock.elapse(0)
+        assert unread() == [b"T 0\n"]
+        await _peer_closes(ws, run, virtual_clock)
         assert rig.authority.tx_holder_nowait() == _OWNER
-        # The page ends its own key as ever.
-        await (await rig.authority.submit_ptt(False, _OWNER)).wait_settlement()
-        assert rig.authority.tx_holder_nowait() is None
+        assert _OFF not in [effect.operation for effect in rig.lane.effects]
     finally:
         ws.inbox.put_nowait(None)
         await asyncio.gather(run, return_exceptions=True)
+        # The page ends its own key as ever.
+        await (await rig.authority.submit_ptt(False, _OWNER)).wait_settlement()
+    assert rig.authority.tx_holder_nowait() is None
