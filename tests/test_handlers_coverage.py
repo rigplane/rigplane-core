@@ -2326,7 +2326,10 @@ async def test_subscribe_unsubscribe_and_subscribed_streams_property() -> None:
     await handler._handle_unsubscribe({"streams": "not-a-list"})
 
 
-async def test_subscribing_to_events_alone_sends_no_second_full_state() -> None:
+@virtual_clock
+async def test_subscribing_to_events_alone_sends_no_second_full_state(
+    clock: VirtualClock,
+) -> None:
     handler = _control_handler()
     handler._send_state_snapshot = AsyncMock()  # type: ignore[method-assign]
     await handler._handle_subscribe({"streams": ["events"]})
