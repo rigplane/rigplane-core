@@ -87,7 +87,6 @@
     installLocalExtensionHostApi,
     type LocalExtensionRegistration,
   } from './host-api';
-  import { getLocalExtensionKeyboardScope } from './keyboard-scope';
   import {
     clampLocalExtensionPosition,
     clampLocalExtensionSize,
@@ -615,8 +614,7 @@
   let keyboardScopeOwner: string | null = null;
 
   function releaseKeyboardScope(id: string | null): void {
-    if (keyboardScopeOwner === id || (keyboardScopeOwner === null
-      && (!openPanels.length || getLocalExtensionKeyboardScope() === id))) {
+    if (id === null || keyboardScopeOwner === id || keyboardScopeOwner === null) {
       keyboardScopeOwner = null;
       hostApi.setKeyboardScope(null);
     }
@@ -637,6 +635,7 @@
   let wasPhone = false;
   $effect.pre(() => {
     const open = openPanels;
+    if (renderedExtensions.length && !open.length) releaseKeyboardScope(null);
     if (layout) layout.panels = !renderedExtensions.length ? 'none' : open.length ? 'open' : 'collapsed';
     if (phone || wasPhone) {
       untrack(() => {

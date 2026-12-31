@@ -40,6 +40,36 @@ afterEach(async () => {
 });
 
 describe('one phone panel open at a time (MOR-6398)', () => {
+  it('lets the window release panel claims and clears anonymous claims when panels hide or start collapsed', async () => {
+    const layout: ExtensionLayout = { phone: { headerBottom: 60, bottom: 0, height: 160 }, panels: 'none' };
+    app = mount(LocalExtensionsHost, {
+      target: document.body, context: new Map([[EXTENSION_LAYOUT, layout]]),
+    });
+    await vi.waitFor(() => expect(document.querySelectorAll('script[data-local-extension-id]')).toHaveLength(2));
+    const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost!;
+    host.setKeyboardScope('editor');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+    host.register({ id: 'alpha', render: (_, api) => api.setKeyboardScope('editor') });
+    host.register({ id: 'beta', render: vi.fn() });
+    flushSync();
+    expect(modeOf('alpha')).toBe('collapsed');
+    expect(modeOf('beta')).toBe('collapsed');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Restore ALPHA"]')!.click();
+    await vi.waitFor(() => expect(isLocalExtensionKeyboardScopeActive()).toBe(true));
+    host.setKeyboardScope(null);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+
+    host.setKeyboardScope('editor');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+    document.querySelector<HTMLButtonElement>('[aria-label="Restore BETA"]')!.click();
+    flushSync();
+    expect(modeOf('alpha')).toBe('collapsed');
+    expect(modeOf('beta')).toBe('floating');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+  });
+
   it.each(['alpha', 'beta'])('releases the keyboard only when its owner %s is hidden', async (owner) => {
     const saved = JSON.stringify({
       version: 2,
