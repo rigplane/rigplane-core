@@ -1,0 +1,746 @@
+"""MOR-6505: G7250 link-loss rows while transmitting.
+
+The same subject as ``test_tx_under_fault_matrix.py`` (the IC-7610
+TX-under-fault matrix) for the Xiegu G7250: what Core (the station)
+does when the link to a G7250 is lost mid-transmission, over LAN in
+wfview network mode and over USB serial.
+
+The LAN stack is the production stack (``WebServer`` + ``RigctldServer``
++ managed-TX authority over ``IcomRadio`` model G7250) over
+``MockIcomRadio`` with the recorded wfview knobs. The serial stack is
+the same production servers over ``XieguSerialRadio`` on the
+``CivSerialFake``. Every test keys once through the page WebSocket and
+once through rigctld ``T 1``.
+
+Rows:
+
+1. every port cut both ways while keyed, the radio holds TX: while the
+   link is cut the simulator stays keyed, the managed-transmit document
+   never claims a clean receive, and a new key is refused; after the
+   return the first PTT write is OFF, no ON is written, the simulator
+   ends in receive, and a new press works afterwards;
+2. the same cut, and the first OFF after the return is lost too: OFF is
+   sent again until the radio reads receive;
+3. the same cut with ``ptt_on_session_loss="release"``: nothing keys
+   after the return;
+4. only the audio port cut while keyed, control and CI-V alive: the
+   user's OFF still reaches the radio within 1 s, and after the audio
+   link returns no PTT ON is written;
+5. the echo of our own OFF write arrives but the radio stays keyed:
+   Core must not publish a confirmed receive (the radio-level pin is
+   ``test_civ_write_echo_lan.py`` ``echo-stays-keyed``; nothing covers
+   it at this page-document level, so the row lives here);
+6. USB serial: the device stops answering and then disappears while
+   keyed, then returns — same assertions as row 1.
+
+TX is never actuated on the bench for the G7250 (``rigs/g7250.toml``:
+the audit never keyed the radio), so the session-loss PTT behaviour is
+UNRECORDED and rows 1-3 cover both ``ptt_on_session_loss`` values the
+way the IC-7610 matrix does.
+
+FAKE RADIOS ONLY — the simulator and the serial fake; nothing here can
+key a real radio. Assertions pin the required behaviour; a row that
+fails on current code is a product defect, never a reason to weaken the
+row.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+# Make tests/ importable from tests/integration/.
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# All tests in this module use MockIcomRadio / CivSerialFake and require
+# no real hardware.
+pytestmark = pytest.mark.mock_integration
+
+from rigplane.backends.ic705.serial import XieguSerialRadio  # noqa: E402
+from rigplane.backends.icom7610.drivers.serial_civ_link import (  # noqa: E402
+    SerialCivLink,
+)
+from rigplane.profiles import get_radio_profile  # noqa: E402
+from rigplane.radio import IcomRadio  # noqa: E402
+from rigplane.runtime.managed_tx_config import (  # noqa: E402
+    ManagedTxTotConfigStore,
+)
+from rigplane.testing.timing import await_until  # noqa: E402
+from rigplane_testkit.icom import (  # noqa: E402
+    FaultPlan,
+    FaultRule,
+    MockIcomRadio,
+)
+from rigplane_testkit.serial import CivSerialFake  # noqa: E402
+from rigplane_testkit.sim.serve import (  # noqa: E402
+    DEFAULT_KEEPALIVE_HOLD_S,
+)
+from test_tx_under_fault_matrix import (  # noqa: E402
+    _GATE_TIMEOUT_S,
+    _KEY_DEADLINE_S,
+    _LEASE_BUDGET_S,
+    _LINK_FAULT_TOT_S,
+    _ONE_RECOVERY_ROUND_S,
+    _RECONNECT_DELAY_S,
+    _RECONNECT_MAX_DELAY_S,
+    _RigctldKeyClient,
+    _SETTLE_S,
+    _Stack,
+    _WATCHDOG_TIMEOUT_S,
+    _http_json,
+    _serve_radio,
+    _tear_down_stack,
+    _wait_ptt,
+    _wait_ptt_observed,
+    _wait_released,
+    _WsKeyClient,
+)
+
+_LaneClient = _WsKeyClient | _RigctldKeyClient
+
+# A CI-V PTT-OFF frame tail (``1C 00 00`` + ``FD``), matched against the
+# whole CI-V-port datagram the way ``_PTT_ON_END`` is in the matrix.
+_PTT_OFF_END = bytes.fromhex("1c0000fd")
+
+# How long the audio-port silence lasts in row 4: covers the sub-second
+# unkey with margin, then lapses on its own so the return is observed.
+_AUDIO_CUT_S = 3.0
+
+
+async def _stand_up_g7250_lan_stack(tmp_path: Path, *, loss: str) -> _Stack:
+    """The production LAN stack over the G7250 wfview-mode simulator.
+
+    Same shape as the matrix ``_stand_up_stack`` but for the G7250: the
+    client is built for model G7250 and the simulator carries the
+    recorded wfview knobs, each commented with the fact it stands for.
+    """
+    config_path = tmp_path / "managed-tx.json"
+    ManagedTxTotConfigStore(config_path).set_timeout_seconds(_LINK_FAULT_TOT_S)
+    profile = get_radio_profile("G7250")
+    sim = MockIcomRadio(
+        # 0xA0: over LAN only 0xA0 answers (rigs/g7250.toml, LIVE G7250
+        # LAN 2026-11-13 MOR-4436).
+        radio_addr=profile.civ_addr,
+        single_owner=True,
+        stateful_ptt=True,
+        ptt_on_session_loss=loss,
+        unsolicited_civ=False,
+        # wfview network mode (recorded G7250 fw V1.0.1, MOR-4436): AYT
+        # draws a ping REQUEST, every SET is echo-confirmed, and no
+        # separate LAN echo is sent (that duplicate is recorded IC-7610
+        # behaviour, not the G7250's).
+        substream_discovery="ping",
+        write_confirmation="echo",
+        lan_civ_echo=False,
+        # 05 <freq> is confirmed but NOT applied; only 25 00 moves the
+        # frequency (testkit/test_sim_wfview_mode.py).
+        ignored_civ_commands={(0x05, None)},
+        # Absolute A/B selectors over LAN (LIVE G7250 LAN, MOR-5463;
+        # rigs/g7250.toml [vfo] readback_by_transport lan=absolute).
+        vfo_ab=True,
+        absolute_vfo_selectors=True,
+        # The wfview audio port exists so row 4 can cut it.
+        enable_audio=True,
+        # The recorded dead-session hold (~85 s, MOR-5288), not the
+        # 2.0 s test instrument: no row tests the hold itself.
+        keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
+    )
+    # Recorded 19 00 answer (MOR-4436), as in the G7250 LAN journey.
+    sim.model_id = b"\xa0"
+    try:
+        await sim.start()
+        radio = IcomRadio(
+            host="127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            timeout=5.0,
+            model="G7250",
+            auto_reconnect=True,
+            reconnect_delay=_RECONNECT_DELAY_S,
+            reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
+            watchdog_timeout=_WATCHDOG_TIMEOUT_S,
+        )
+        # Production idle watchdog: the data watchdog finds the cut
+        # first (the matrix hold row does the same).
+        radio._watchdog_timeout = 30.0
+        return await _serve_radio(sim, radio, config_path)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await sim.stop()
+        raise
+
+
+async def _stand_up_g7250_serial_stack(
+    tmp_path: Path,
+) -> tuple[_Stack, CivSerialFake, list[bool]]:
+    """The production serial stack over a G7250 USB-serial fake.
+
+    Same servers as the LAN stack over ``XieguSerialRadio`` (the G7250
+    command set comes from its own profile) on ``CivSerialFake``. The
+    profile declares no ``[identity].expected_ids``, so the fake takes
+    its token explicitly: the recorded 19 00 answer ``b"\\xa0"``
+    (MOR-4436), the same token the G7250 operator-control fake uses.
+    ``opens`` records every device open attempt (``False`` = failed).
+    """
+    config_path = tmp_path / "managed-tx.json"
+    ManagedTxTotConfigStore(config_path).set_timeout_seconds(_LINK_FAULT_TOT_S)
+    fake = CivSerialFake(model="G7250", model_id=b"\xa0")
+    opens: list[bool] = []
+    real_open = fake.open_serial_connection
+
+    async def recorded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            connection = await real_open(*args, **kwargs)
+        except Exception:
+            opens.append(False)
+            raise
+        opens.append(True)
+        return connection
+
+    # Synthetic node name; no real path is opened (as in the
+    # link-returns-in-drain rows).
+    link = SerialCivLink(device="civ-serial-fake", open_serial_connection=recorded)
+    radio = XieguSerialRadio(
+        device="civ-serial-fake",
+        model="G7250",
+        civ_link=link,
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    return await _serve_radio(fake, radio, config_path), fake, opens
+
+
+# ---------------------------------------------------------------------------
+# Lane and document helpers
+# ---------------------------------------------------------------------------
+
+
+async def _connect_lane(stack: _Stack, lane: str) -> _LaneClient:
+    if lane == "ws":
+        client: _LaneClient = _WsKeyClient("127.0.0.1", stack.web.port)
+    else:
+        client = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+    await client.connect()
+    return client
+
+
+async def _key_lane(cell_id: str, client: _LaneClient) -> None:
+    if isinstance(client, _WsKeyClient):
+        keyed = await client.key(f"{cell_id}-key")
+    else:
+        keyed = await client.key()
+    assert keyed, f"{cell_id}: the lane refused the key"
+
+
+async def _unkey_lane(cell_id: str, client: _LaneClient) -> None:
+    if isinstance(client, _WsKeyClient):
+        response = await client.command(f"{cell_id}-unkey", "ptt_off")
+        assert response.get("ok"), f"{cell_id}: unkey refused: {response}"
+    else:
+        assert await client.unkey(), f"{cell_id}: T 0 refused"
+
+
+async def _refuse_new_key(cell_id: str, stack: _Stack, lane: str) -> None:
+    """A new key from a fresh client is refused while the lease stands."""
+    newcomer = await _connect_lane(stack, lane)
+    try:
+        if isinstance(newcomer, _WsKeyClient):
+            refused = not await newcomer.key(f"{cell_id}-new")
+        else:
+            refused = not await newcomer.key()
+        assert refused, f"{cell_id}: a new key was accepted on a dead link"
+    finally:
+        with contextlib.suppress(Exception):
+            await newcomer.close()
+
+
+async def _managed_doc(port: int) -> dict[str, Any]:
+    status, document = await _http_json(port, "GET", "/api/v1/managed-transmit")
+    assert status == 200, document
+    return document
+
+
+def _is_clean_receive(document: dict[str, Any]) -> bool:
+    """Whether the published document claims a clean receive.
+
+    The same combination the silent-drop row guards: intent RX, no
+    owed release, observed PTT off.
+    """
+    managed = document["managedTransmit"]
+    return (
+        managed["intent"]["kind"] == "rx"
+        and managed["releaseRequired"] is False
+        and document["txObservation"]["observedPtt"] == "off"
+    )
+
+
+async def _sample_doc_while_keyed(
+    cell_id: str,
+    port: int,
+    keyed: Callable[[], bool],
+    duration_s: float,
+) -> int:
+    """Sample the managed-transmit document; it must never claim a clean RX.
+
+    Returns the keyed sample count; fails when no sample was taken while
+    keyed so the invariant cannot pass vacuously.
+    """
+    keyed_samples = 0
+    end = time.monotonic() + duration_s
+    while time.monotonic() < end:
+        await asyncio.sleep(0.1)
+        document = await _managed_doc(port)
+        if keyed():
+            keyed_samples += 1
+            assert not _is_clean_receive(document), (
+                f"{cell_id}: clean RX published while keyed: {document}"
+            )
+    assert keyed_samples > 0, f"{cell_id}: no keyed sample was taken"
+    return keyed_samples
+
+
+async def _wait_serial_ptt(
+    fake: CivSerialFake, expected: bool, deadline_s: float
+) -> None:
+    try:
+        await await_until(
+            lambda: fake.ptt is expected,
+            timeout=deadline_s,
+            description=f"serial PTT == {expected}",
+        )
+    except AssertionError:
+        raise AssertionError(
+            f"serial PTT stayed {not expected} for {deadline_s:.1f}s"
+        ) from None
+
+
+def _serial_ptt_writes(fake: CivSerialFake, mark: int) -> list[bytes]:
+    """PTT SET payloads the serial fake recorded since ``mark``."""
+    return [
+        bytes(frame.data)
+        for frame in fake.commands[mark:]
+        if frame.command == 0x1C and frame.sub == 0 and frame.data
+    ]
+
+
+class _LoseFirstKeyOff(FaultPlan):
+    """Drop the first PTT-OFF datagram after the return, pass the rest."""
+
+    dropped_first = False
+    offs_seen = 0
+
+    def is_noop(self, port: Any, direction: Any) -> bool:
+        return (port, direction) != ("civ", "from_client")
+
+    def decide(
+        self, port: Any, direction: Any, packet: bytes, *, now: Any = None
+    ) -> list[tuple[float, bytes]] | None:
+        if (port, direction) == ("civ", "from_client") and packet.endswith(
+            _PTT_OFF_END
+        ):
+            self.offs_seen += 1
+            if not self.dropped_first:
+                self.dropped_first = True
+                return []
+        return [(0.0, packet)]
+
+
+def _cut_everything() -> FaultPlan:
+    """Drop every datagram of the control and CI-V ports, both ways."""
+    return FaultPlan(
+        control_to_client=FaultRule(drop_probability=1.0),
+        control_from_client=FaultRule(drop_probability=1.0),
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Row 1: every port cut while keyed, the radio holds TX
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 1: all datagrams dropped both ways while keyed (hold).
+
+    While the link is cut the simulator stays keyed, the published
+    document never claims a clean receive, and a new key is refused.
+    After the return the first PTT write is OFF, no PTT ON is written,
+    the simulator ends in receive, and a new press afterwards works.
+    """
+    cell_id = f"g7250-lan-hold-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        logins, writes = sim.login_count, len(sim.ptt_set_writes)
+
+        sim.fault_plan = _cut_everything()
+        await await_until(
+            stack.radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: sim.ptt_on, 2.0)
+        assert sim.ptt_on and len(sim.ptt_set_writes) == writes, (
+            f"{cell_id}: radio left TX or was written while cut: "
+            f"ptt_on={sim.ptt_on} writes={sim.ptt_set_writes[writes:]}"
+        )
+        await _refuse_new_key(cell_id, stack, lane)
+
+        sim.fault_plan = None
+        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), (
+            f"{cell_id}: PTT writes after the return: {after}"
+        )
+        assert not sim.ptt_on
+        assert sim.login_count == logins, "the held session was logged into again"
+        await _wait_released(stack.composition)
+        print(f"[{cell_id}] released first on return; session held, no re-key")
+        await _key_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        await _unkey_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 2: the first OFF after the return is lost too
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_cut_first_off_lost_is_resent_until_receive(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 2: the first OFF after the return is lost too.
+
+    OFF is sent again until the radio reads receive; nothing keys after
+    the return and the held session is not logged into again.
+    """
+    cell_id = f"g7250-lan-off-lost-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        logins, writes = sim.login_count, len(sim.ptt_set_writes)
+
+        sim.fault_plan = _cut_everything()
+        await await_until(
+            stack.radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: sim.ptt_on, 1.0)
+        assert sim.ptt_on
+
+        plan = _LoseFirstKeyOff()
+        sim.fault_plan = plan
+        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        assert plan.dropped_first, f"{cell_id}: no OFF was ever sent"
+        assert plan.offs_seen >= 2, (
+            f"{cell_id}: the lost OFF was not sent again (offs_seen={plan.offs_seen})"
+        )
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), (
+            f"{cell_id}: PTT writes after the return: {after}"
+        )
+        assert not sim.ptt_on
+        assert sim.login_count == logins, "the held session was logged into again"
+        await _wait_released(stack.composition)
+        print(f"[{cell_id}] lost OFF resent ({plan.offs_seen} seen), no re-key")
+        await _key_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        await _unkey_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 3: the same cut with ptt_on_session_loss="release"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_cut_with_release_keys_nothing_after_return(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 3: the same cut with ``ptt_on_session_loss="release"``.
+
+    Nothing keys after the return: the simulator ends in receive and no
+    PTT ON is written once the link is back.
+    """
+    cell_id = f"g7250-lan-release-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="release")
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        writes = len(sim.ptt_set_writes)
+
+        sim.fault_plan = _cut_everything()
+        await await_until(
+            stack.radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        await _refuse_new_key(cell_id, stack, lane)
+
+        sim.fault_plan = None
+        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert not any(after), f"{cell_id}: the radio keyed after the return: {after}"
+        assert not sim.ptt_on
+        await _wait_released(stack.composition)
+        print(f"[{cell_id}] nothing keyed after the return")
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 4: only the audio port is cut while keyed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real audio outage timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) -> None:
+    """Row 4: only the audio port is cut while keyed.
+
+    Control and CI-V stay alive, so the user's OFF still reaches the
+    radio within 1 s. The RX stream proves the audio port was live
+    before the cut and is back afterwards; no PTT ON is written after
+    the return. (The stall of the RX stream itself is the silence
+    seam's own contract, pinned by its simulator tests — this row pins
+    the product behaviour: the PTT path does not depend on the audio
+    port.)
+    """
+    cell_id = f"g7250-lan-audio-cut-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim, radio = stack.sim, stack.radio
+    client = await _connect_lane(stack, lane)
+    sub = None
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        sub = await radio.audio_session.subscribe_rx(f"{cell_id}-rx")
+        frames = 0
+
+        def _drain() -> int:
+            nonlocal frames
+            while True:
+                try:
+                    packet = sub.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if packet is None:
+                    break
+                frames += 1
+            return frames
+
+        await await_until(
+            lambda: _drain() > 0,
+            timeout=5.0,
+            description="RX audio frames at the client",
+        )
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        writes = len(sim.ptt_set_writes)
+
+        sim.audio_port_silence(at=0.05, for_seconds=_AUDIO_CUT_S)
+        started = time.monotonic()
+        await _unkey_lane(cell_id, client)
+        await _wait_ptt(sim, False, 1.0)
+        off_latency = time.monotonic() - started
+        before = _drain()
+        await await_until(
+            lambda: _drain() > before,
+            timeout=10.0,
+            description="RX audio resumes after the audio link returns",
+        )
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), (
+            f"{cell_id}: PTT writes around the audio cut: {after}"
+        )
+        assert not sim.ptt_on
+        print(f"[{cell_id}] unkey landed in {off_latency:.2f}s of dead audio")
+    finally:
+        if sub is not None:
+            with contextlib.suppress(Exception):
+                await sub.release()
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 5: the echo of our own OFF arrives but the radio stays keyed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real poll and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_echoed_off_without_unkey_never_publishes_receive(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 5: the echoed OFF does not unkey the radio.
+
+    The OFF write is echo-confirmed (so the write settles) but the
+    radio stays keyed; Core must not publish a confirmed receive. The
+    radio-level pin is ``test_civ_write_echo_lan.py``
+    ``echo-stays-keyed`` (echo projects OFF, the readback corrects it
+    to ON); this row covers the page document, which nothing else does.
+    """
+    cell_id = f"g7250-lan-kept-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        writes = len(sim.ptt_set_writes)
+
+        # From here the radio echoes every de-key write but stays keyed
+        # (the radio-level echo-stays-keyed shape).
+        sim.ignored_civ_commands.add((0x1C, 0x00))
+        try:
+            await _unkey_lane(cell_id, client)
+            keyed_samples = 0
+            on_samples = 0
+            end = time.monotonic() + 12.0
+            while time.monotonic() < end:
+                await asyncio.sleep(0.1)
+                document = await _managed_doc(stack.web.port)
+                if not sim.ptt_on:
+                    break
+                keyed_samples += 1
+                assert not _is_clean_receive(document), (
+                    f"{cell_id}: confirmed receive published while keyed: {document}"
+                )
+                if document["txObservation"]["observedPtt"] == "on":
+                    on_samples += 1
+            assert keyed_samples > 0 and on_samples > 0, (
+                f"{cell_id}: never observed the kept TX "
+                f"(keyed={keyed_samples}, on={on_samples})"
+            )
+            print(f"[{cell_id}] kept TX never published as receive")
+        finally:
+            sim.ignored_civ_commands.discard((0x1C, 0x00))
+
+        # The radio honours de-keys again; force_off unkeys it for real.
+        status, reply = await _http_json(
+            stack.web.port,
+            "POST",
+            "/api/v1/managed-transmit/command",
+            {"operation": "force_off"},
+        )
+        assert status == 202, reply
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+        assert sim.ptt_set_writes[writes:][0][1] is False
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 6: USB serial — the device stops answering, disappears, returns
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real serial fake, backend reconnect timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_serial_vanish_while_keyed_releases_first_on_return(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 6: the USB serial device stops answering, disappears, returns.
+
+    Same assertions as row 1 through the serial backend: while the link
+    is gone the radio holds TX, the document never claims a clean
+    receive and a new key is refused; after the return the first PTT
+    write is OFF, nothing keys, and a new press works afterwards.
+    """
+    cell_id = f"g7250-serial-{lane}"
+    stack, fake, opens = await _stand_up_g7250_serial_stack(tmp_path)
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_serial_ptt(fake, True, _KEY_DEADLINE_S)
+        mark = len(fake.commands)
+
+        # The device stops answering, then disappears.
+        fake.silence(10.0)
+        await asyncio.sleep(1.0)
+        assert fake.ptt, f"{cell_id}: silence alone unkeyed the radio"
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: fake.ptt, 1.0)
+        fake.usb_vanish()
+        await await_until(
+            lambda: not all(opens),
+            timeout=30.0,
+            description="a failed try to reopen the vanished device",
+        )
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: fake.ptt, 1.0)
+        assert fake.ptt, f"{cell_id}: the radio did not hold TX while gone"
+        await _refuse_new_key(cell_id, stack, lane)
+        await asyncio.sleep(2.0)
+
+        # It returns: the first PTT write is OFF and nothing keys.
+        fake.usb_reappear()
+        await _wait_serial_ptt(fake, False, 60.0)
+        writes = _serial_ptt_writes(fake, mark)
+        assert writes, f"{cell_id}: no PTT write reached the returned device"
+        assert writes[0] == b"\x00", (
+            f"{cell_id}: first write after the return was not OFF: {writes}"
+        )
+        await asyncio.sleep(_SETTLE_S)
+        after = _serial_ptt_writes(fake, mark)
+        assert after and all(write == b"\x00" for write in after), (
+            f"{cell_id}: PTT writes after the return: {after}"
+        )
+        assert not fake.ptt
+        await _wait_released(stack.composition)
+        print(f"[{cell_id}] released first on return; no re-key")
+        await _key_lane(f"{cell_id}-again", client)
+        await _wait_serial_ptt(fake, True, _KEY_DEADLINE_S)
+        await _unkey_lane(f"{cell_id}-again", client)
+        await _wait_serial_ptt(fake, False, _KEY_DEADLINE_S)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        # The serial fake needs no stop of its own; its missing stop()
+        # is suppressed inside the shared teardown.
+        await _tear_down_stack(stack)
