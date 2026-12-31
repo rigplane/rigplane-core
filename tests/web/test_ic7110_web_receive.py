@@ -27,11 +27,11 @@ from rigplane.web.protocol import (
     decode_scope_frame_v2,
     encode_scope_subscription,
 )
+from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
 from tests.runtime.test_scope_session_review import web
 from tests.test_ic7110_usb_audio import (
     _FREQ_MAIN,
     _SIM_AUDIO_DEVICE,
-    _SpyBackend,
     _profile_fake,
     _radio_for,
 )
@@ -84,9 +84,8 @@ def _samples(frame: bytes) -> tuple[int, ...]:
 
 async def test_one_browser_gets_state_meter_panorama_and_sound() -> None:
     fake = _profile_fake()
-    fake.hold(b"\x1a\x05\x01\x11", b"\x00")  # USB output set to AF
     fake.s_meter = 120
-    backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
+    backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
     backend.bind_usb_presence(fake)
     radio = _radio_for(fake, backend)
     await radio.connect()

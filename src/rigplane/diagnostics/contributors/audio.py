@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rigplane.core.radio_protocol import AudioCapable
-from rigplane.types import AudioCodec, UsbAudioOutput
+from rigplane.types import AudioCodec
 from rigplane.diagnostics.redaction import redact_paths
 
 if TYPE_CHECKING:
@@ -222,9 +222,6 @@ class AudioContributor:
             usb_audio = _usb_audio_contract(radio)
             if usb_audio is not None:
                 payload["usb_audio"] = usb_audio
-            usb_output = _safe_attr(radio, "usb_audio_output")
-            if isinstance(usb_output, UsbAudioOutput):
-                payload["usb_audio_output"] = usb_output.value
         # Added outside the radio branch: the no-frame transmission may have
         # happened before the radio went away.
         if ctx.browser_tx_input is not None:

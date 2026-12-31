@@ -34,7 +34,7 @@ census	frames_identical	0
 census	hardcode_only_builders	0
 census	profile_builder_map_gaps	0
 census	profiles	13
-census	public_builders	249
+census	public_builders	248
 census	sites_compared	0
 cat-only	FT-991A	73
 cat-only	FTX-1	135
@@ -54,7 +54,6 @@ requires-map	config.py:get_data2_mod_input
 requires-map	config.py:get_data3_mod_input
 requires-map	config.py:get_data_off_mod_input
 requires-map	config.py:get_lan_mod_level
-requires-map	config.py:get_usb_audio_output
 requires-map	config.py:get_usb_mod_level
 requires-map	config.py:set_acc1_mod_level
 requires-map	config.py:set_civ_output_ant

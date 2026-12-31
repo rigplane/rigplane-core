@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
-import logging
 import struct
 from collections.abc import Coroutine, Iterator
 from pathlib import Path
@@ -39,8 +37,6 @@ from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.core import civ as civ_module
 from rigplane.core.radio_protocol import RadioIdentityStatus
-from rigplane.diagnostics.contributor import BundleContext
-from rigplane.diagnostics.contributors.audio import AudioContributor
 from rigplane.profiles import get_radio_profile
 from rigplane.runtime import _civ_rx
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
@@ -50,7 +46,6 @@ from rigplane.testing.timing import (
     await_until_released,
     virtual_clock,
 )
-from rigplane.types import UsbAudioOutput
 from rigplane_testkit.serial import CivSerialFake, civ_serial
 from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
 
@@ -62,9 +57,6 @@ _FROM_CONTROLLER = 0xE0
 _DEVICE = "civ-serial-fake"  # synthetic node name; no real path is opened
 
 _FREQ_MAIN = 14_074_000
-
-# The whole 1A 05 01 11 command body, no data (G p.10).
-_AF_READ_BODY = bytes.fromhex("1A050111")
 
 _SIM_AUDIO_DEVICE = AudioDeviceInfo(
     id=AudioDeviceId(7),
@@ -96,23 +88,6 @@ def _virtual_backend_time(
             clock.scope_to(scoped, module)
             scoped.setattr(module, "asyncio", asyncio)
         yield
-
-
-class _SpyBackend(SimulatedRadioUsbAudioBackend):
-    """The simulated sound device, recording the wire at each open.
-
-    ``opens`` holds the CI-V bodies on the wire when each capture opened,
-    so a test sees whether the AF/IF read left before the device did.
-    """
-
-    def __init__(self, fake: CivSerialFake, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._fake = fake
-        self.opens: list[list[bytes]] = []
-
-    def open_rx(self, device: Any, **kwargs: Any) -> Any:
-        self.opens.append(_wire_bodies(self._fake))
-        return super().open_rx(device, **kwargs)
 
 
 def _radio_for(
@@ -172,8 +147,8 @@ async def _read(clock: VirtualClock, read: Coroutine[Any, Any, Any]) -> Any:
 
 
 async def _start(clock: VirtualClock, start: Coroutine[Any, Any, Any]) -> Any:
-    """Run one audio start: the AF/IF read waits on virtual time, the device
-    list on a real thread, so virtual time is released in small steps."""
+    """Run one audio start: its waits are on virtual time, the device list on
+    a real thread, so virtual time is released in small steps."""
     task = asyncio.create_task(start)
     await await_until_released(
         task.done, clock, timeout=20.0, step=0.02, description="audio start"
@@ -199,11 +174,6 @@ def _wire_bodies(fake: CivSerialFake) -> list[bytes]:
     return bodies
 
 
-def _af_reads(bodies: list[bytes]) -> int:
-    """How many of *bodies* are the USB AF/IF output read."""
-    return sum(1 for body in bodies if body == _AF_READ_BODY)
-
-
 async def _packets_until(packets: list[Any], count: int, description: str) -> list[Any]:
     """Real-thread frames until *count* arrived (virtual time stays put)."""
     return await await_until(
@@ -223,12 +193,10 @@ async def _packets_until(packets: list[Any], count: int, description: str) -> li
 async def test_rx_pcm_flows_then_stop_closes(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AF held: PCM frames arrive non-silent, one AF/IF read left before
-    the device opened, and the stop closes the capture."""
+    """PCM frames arrive non-silent and the stop closes the capture."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
-        fake.hold(b"\x1a\x05\x01\x11", b"\x00")
-        backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
+        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
         backend.bind_usb_presence(fake)
         radio = _radio_for(fake, backend)
         try:
@@ -238,7 +206,6 @@ async def test_rx_pcm_flows_then_stop_closes(
                 clock,
                 radio.start_audio_rx_pcm(frames.append, sample_rate=48000, channels=1),
             )
-            assert radio.usb_audio_output is UsbAudioOutput.AF
             got = await _packets_until(frames, 3, "pcm frames")
             # 20 ms at 48 kHz, mono s16le: the exact wire size.
             assert all(len(frame) == 1920 for frame in got)
@@ -246,9 +213,6 @@ async def test_rx_pcm_flows_then_stop_closes(
             samples = struct.unpack(f"<{len(got[0]) // 2}h", got[0])
             assert max(abs(sample) for sample in samples) > 1000
             assert len(set(samples)) > 10
-            assert _af_reads(_wire_bodies(fake)) == 1
-            assert backend.opens
-            assert all(_af_reads(seen) == 1 for seen in backend.opens)
             await radio.stop_audio_rx_pcm()
             assert backend.rx_streams
             assert all(not stream.running for stream in backend.rx_streams)
@@ -270,8 +234,7 @@ async def test_reads_and_panorama_go_on_while_sound_runs(
     reads all answer while the RX packets keep arriving."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
-        fake.hold(b"\x1a\x05\x01\x11", b"\x00")
-        backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
+        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
         backend.bind_usb_presence(fake)
         radio = _radio_for(fake, backend)
         try:
@@ -305,121 +268,7 @@ async def test_reads_and_panorama_go_on_while_sound_runs(
 
 
 # ---------------------------------------------------------------------------
-# (c) AF, IF, no answer, NAK and a cut answer
-# ---------------------------------------------------------------------------
-
-
-def _hold_answer(fake: CivSerialFake, shape: str) -> None:
-    """Answer (or not) the USB AF/IF read the way *shape* names."""
-    if shape == "af":
-        fake.hold(b"\x1a\x05\x01\x11", b"\x00")
-    elif shape == "if":
-        fake.hold(b"\x1a\x05\x01\x11", b"\x01")
-    elif shape == "cut":
-        # The prefix with the value byte cut off.
-        fake.hold(b"\x1a\x05\x01\x11", b"")
-    elif shape == "timeout":
-        # The radio hears the read but never answers it.
-        fake.lose_next_answer(0x1A)
-    elif shape == "nak":
-        pass  # the fake NAKs every unheld read
-    else:  # pragma: no cover - the parametrize list names every shape
-        raise AssertionError(f"unknown answer shape {shape!r}")
-
-
-def _support_report_audio(radio: Ic9700SerialRadio, tmp_path: Path) -> dict[str, Any]:
-    """``audio/audio.json`` as the support report writes it."""
-    AudioContributor().contribute(
-        BundleContext(
-            radio=radio,
-            config_dir=tmp_path,
-            log_dir=tmp_path,
-            user_description=None,
-            issue_ref=None,
-            contact_email=None,
-            contact_callsign=None,
-            submission_id="test",
-            generated_at_unix=0,
-        ),
-        tmp_path,
-    )
-    report: dict[str, Any] = json.loads(
-        (tmp_path / "audio.json").read_text(encoding="utf-8")
-    )
-    return report
-
-
-@virtual_clock
-@pytest.mark.timeout(60)
-@pytest.mark.parametrize(
-    ("shape", "expected"),
-    [
-        ("af", UsbAudioOutput.AF),
-        ("if", UsbAudioOutput.IF),
-        ("nak", None),
-        ("timeout", None),
-        ("cut", None),
-    ],
-    ids=["af", "if", "nak", "timeout", "cut"],
-)
-async def test_usb_audio_output_shapes(
-    clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    tmp_path: Path,
-    shape: str,
-    expected: UsbAudioOutput | None,
-) -> None:
-    """Every AF/IF outcome starts sound; the value, the log, the support
-    report and the single early read pin which one the radio gave."""
-    with _virtual_backend_time(monkeypatch, clock):
-        fake = _profile_fake()
-        _hold_answer(fake, shape)
-        backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
-        backend.bind_usb_presence(fake)
-        radio = _radio_for(fake, backend)
-        try:
-            await _connect(clock, radio)
-            packets: list[Any] = []
-            with caplog.at_level(
-                logging.DEBUG, logger="rigplane.backends._icom_serial_base"
-            ):
-                await _start(clock, radio.start_rx(packets.append))
-            assert radio.usb_audio_output is expected
-            report = _support_report_audio(radio, tmp_path)
-            assert report["available"] is True
-            # Named only when the radio answered; never a guess.
-            if expected is None:
-                assert "usb_audio_output" not in report
-            else:
-                assert report["usb_audio_output"] == shape
-            await _packets_until(packets, 1, f"packets for {shape}")
-            assert _af_reads(_wire_bodies(fake)) == 1
-            assert backend.opens
-            assert all(_af_reads(seen) == 1 for seen in backend.opens)
-            if_records = [
-                record
-                for record in caplog.records
-                if "event=usb_audio_if_output" in record.getMessage()
-            ]
-            if shape == "if":
-                assert len(if_records) == 1
-                assert if_records[0].levelno == logging.WARNING
-            else:
-                assert if_records == []
-            if shape in ("nak", "timeout", "cut"):
-                assert any(
-                    "serial-audio" in record.getMessage()
-                    for record in caplog.records
-                    if record.levelno == logging.DEBUG
-                ), shape
-            await radio.stop_rx()
-        finally:
-            await radio.disconnect()
-
-
-# ---------------------------------------------------------------------------
-# (d) the sound device vanishes and comes back
+# (c) the sound device vanishes and comes back
 # ---------------------------------------------------------------------------
 
 
@@ -433,8 +282,7 @@ async def test_vanish_and_reappear_returns_sound(
     on a fresh stream object."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
-        fake.hold(b"\x1a\x05\x01\x11", b"\x00")
-        backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
+        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
         backend.bind_usb_presence(fake)
         radio = _radio_for(fake, backend)
         session = radio.audio_session
@@ -469,14 +317,13 @@ async def test_vanish_and_reappear_returns_sound(
             # A new device open carried the return: the dead stream
             # object never delivers again.
             assert len(backend.rx_streams) >= 2
-            assert radio.usb_audio_output is UsbAudioOutput.AF
             await sub.release()
         finally:
             await radio.disconnect()
 
 
 # ---------------------------------------------------------------------------
-# (e) transmit stays refused while receive runs
+# (d) transmit stays refused while receive runs
 # ---------------------------------------------------------------------------
 
 
@@ -487,11 +334,10 @@ async def test_tx_stays_refused_while_rx_runs(
 ) -> None:
     """Every transmit start entry refuses before a device opens, the
     key-down refuses before a byte leaves, and every CI-V body on the
-    wire — the AF/IF read included — is in the receive-only list."""
+    wire is in the receive-only list."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
-        fake.hold(b"\x1a\x05\x01\x11", b"\x00")
-        backend = _SpyBackend(fake, _SIM_AUDIO_DEVICE)
+        backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
         backend.bind_usb_presence(fake)
         radio = _radio_for(fake, backend)
         try:
@@ -523,7 +369,6 @@ async def test_tx_stays_refused_while_rx_runs(
             assert allowed is not None
             for body in _wire_bodies(fake):
                 assert body in allowed, body.hex()
-            assert _af_reads(_wire_bodies(fake)) == 1
             await radio.stop_rx()
         finally:
             await radio.disconnect()

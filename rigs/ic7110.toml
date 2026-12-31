@@ -6,9 +6,7 @@
 # Only an explicit model name selects this profile
 # (`rigplane --model IC-7110`, `rigplane probe IC-7110`); nothing selects it
 # by CI-V address, discovery, or default. Anything the cited pages do not
-# state is left out, not guessed: no TX of any kind. Receive audio over
-# USB is declared (MOR-7005): the `1A 05 01 11` read below (G p.10) plus
-# the `audio` feature. The panorama
+# state is left out, not guessed: no TX of any kind. The panorama
 # (receive only) is declared: the shared scope path reads it, the
 # `[receive_only]` list admits those reads plus the two flag writes, and
 # every viewport write (mode, span, edge, source, dual) is refused.
@@ -54,15 +52,11 @@ span_preset_semantics = "half_width"
 
 [capabilities]
 features = [
-    # USB receive audio (MOR-7005): the `1A 05 01 11` read below (G p.10).
-    # No `[usb] audio_codec` ids and no `[audio]` network codec section
-    # are declared: the sound codec's USB ids, the sample rate and what
-    # the two channels carry while Dualwatch is on are unknown (G p.10
-    # names the AF/IF byte only), and Wi-Fi audio is another ticket. So
-    # the driver pairs by the serial-port USB topology, falls back to the
-    # sound-device name heuristic, or opens the operator's own explicit
-    # RX/TX device choice (`audio/usb_driver.py: _select_devices_bounded`
-    # and `_usb_pairing.py: pair`).
+    # USB receive sound (MOR-7005). The guide gives no USB ids of the sound
+    # device, so there is no `[usb]` section: the operator's own choice or
+    # the shared pairing by USB port and device name finds it. The radio's
+    # menu can send a 12 kHz IF signal there instead of sound (`1A 05 01 11`,
+    # G p.10); Core neither reads nor changes that. Wi-Fi sound is MOR-7006.
     "audio",
     # Two receivers with a panel-selected band (G p.5).
     "dual_rx",
@@ -237,11 +231,6 @@ get_dual_watch = [0x16, 0x59]
 get_s_meter = [0x15, 0x02]
 # 15 01 squelch state (G p.6).
 get_s_meter_sql_status = [0x15, 0x01]
-# 1A 05 01 11 USB AF/IF sound-output read (G p.10): the answer is this
-# prefix plus one byte, 00 AF (ordinary receive audio) or 01 IF (a 12 kHz
-# IF signal for external decoders, not listenable). The matching write
-# stays undeclared: Core never moves the operator's selector.
-get_usb_audio_output = [0x1A, 0x05, 0x01, 0x11]
 # 1C 00 transmit state, read only (G p.19).
 get_transceiver_status = [0x1C, 0x00]
 # 1C 00 00 PTT off: release must always work (G p.19).
@@ -289,8 +278,6 @@ allowed = [
     [0x16, 0x59],
     [0x15, 0x01],
     [0x15, 0x02],
-    # USB AF/IF sound-output read: 1A 05 01 11 with no data (G p.10).
-    [0x1A, 0x05, 0x01, 0x11],
     [0x1C, 0x00],
     # Scope flag reads: 27 10 panel, 27 11 waveform output (G p.20).
     [0x27, 0x10],

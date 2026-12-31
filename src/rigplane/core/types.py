@@ -19,7 +19,6 @@ __all__ = [
     "ctcss_booleans_for_tone_squelch_type",
     "AudioCodec",
     "AudioCapabilities",
-    "UsbAudioOutput",
     "get_audio_capabilities",
     "ScopeCompletionPolicy",
     "ScopeFixedEdge",
@@ -86,19 +85,6 @@ class AudioCodec(IntEnum):
     ULAW_2CH = 0x20
     OPUS_1CH = 0x40
     OPUS_2CH = 0x41
-
-
-class UsbAudioOutput(StrEnum):
-    """What an Icom USB radio sends on its sound output (MOR-7005).
-
-    The ``1A 05`` AF/IF output read answers the menu prefix plus one
-    byte: ``AF`` (ordinary receive audio) or ``IF`` (a 12 kHz IF signal
-    for external decoders, not listenable). The matching write exists
-    on the radio but Core never sends it.
-    """
-
-    AF = "af"
-    IF = "if"
 
 
 class Mode(IntEnum):

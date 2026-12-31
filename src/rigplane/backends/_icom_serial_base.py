@@ -38,12 +38,7 @@ from ..exceptions import (
 from ..radio import CoreRadio
 from ..runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
 from ..runtime.startup_steps import startup_step
-from ..types import (
-    AudioCodec,
-    ScopeCompletionPolicy,
-    UsbAudioOutput,
-    get_audio_capabilities,
-)
+from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
 
 if TYPE_CHECKING:
     from ..audio.backend import CaptureMode, TxOutputHealth
@@ -70,8 +65,6 @@ _TWO_CHANNEL_CODECS = {
 _ICOM_SERIAL_CIV_MIN_INTERVAL_MS = 25.0
 _NON_ICOM_SERIAL_CIV_MIN_INTERVAL_MS = 50.0
 _SERIAL_SCOPE_MIN_BAUD = 115200
-# The radio's time to say AF or IF before sound starts without knowing.
-_USB_AUDIO_OUTPUT_READ_TIMEOUT_S = 0.5
 
 # MOR-4964: CI-V wake-preamble table. A sleeping Icom answers nothing, so
 # the controller first sends a run of FE bytes so the radio can wake and
@@ -336,7 +329,6 @@ class _IcomSerialRadioBase(CoreRadio):
             backend=None,  # default PortAudioBackend
         )
         self._serial_audio_seq = 0
-        self._usb_audio_output: UsbAudioOutput | None = None
         # MOR-2465: identity of the active RX delivery callable. PCM frames
         # arriving on the PortAudio thread are marshalled onto the owning
         # event loop and re-check this identity there, so a frame scheduled
@@ -446,13 +438,6 @@ class _IcomSerialRadioBase(CoreRadio):
         """Effective OS audio contract reported by the USB audio driver."""
 
         return getattr(self._serial_audio_driver, "usb_audio_contract", None)
-
-    @property
-    def usb_audio_output(self) -> UsbAudioOutput | None:
-        """What the radio said it sends on USB sound at the last receive start;
-        ``None`` without a whole answer or without the command (MOR-7005)."""
-
-        return self._usb_audio_output
 
     @property
     def tx_output_health(self) -> tuple[TxOutputHealth, ...] | None:
@@ -2024,41 +2009,6 @@ class _IcomSerialRadioBase(CoreRadio):
     # Neutral AudioTransport surface (MOR-532 epic, MOR-540)
     # ------------------------------------------------------------------
 
-    async def _read_usb_audio_output(self) -> None:
-        """Ask once per start what the radio puts on its USB sound output.
-
-        Only where the profile declares ``get_usb_audio_output``. IF still
-        starts sound (someone may feed a decoder on purpose) with a warning.
-        Without a whole answer sound starts too: this runs on the reconnect
-        path, where the link may still be settling.
-        """
-        self._usb_audio_output = None
-        command_map = self._profile.command_map
-        if command_map is None or not command_map.has("get_usb_audio_output"):
-            return
-        try:
-            response = await self._send_civ_raw(
-                self._commands.get_usb_audio_output(to_addr=self._radio_addr),
-                key="get_usb_audio_output",
-                reply_timeout=_USB_AUDIO_OUTPUT_READ_TIMEOUT_S,
-            )
-        except (CommandError, ConnectionError, RigplaneTimeoutError):
-            logger.debug("serial-audio: USB AF/IF output read failed", exc_info=True)
-            return
-        answer = {b"\x00": UsbAudioOutput.AF, b"\x01": UsbAudioOutput.IF}
-        prefix = bytes(command_map.get("get_usb_audio_output"))[2:]
-        data = bytes(response.data) if response is not None else b""
-        if data.startswith(prefix):
-            self._usb_audio_output = answer.get(data[len(prefix) :])
-        if self._usb_audio_output is None:
-            logger.debug("serial-audio: no whole USB AF/IF output answer: %r", data)
-        elif self._usb_audio_output is UsbAudioOutput.IF:
-            logger.warning(
-                "event=usb_audio_if_output model=%s the radio sends IF on USB; "
-                "set the USB AF/IF output to AF to hear receive audio",
-                self._profile.model,
-            )
-
     async def start_rx(
         self,
         callback: Callable[[AudioPacket | None], None],
@@ -2079,7 +2029,6 @@ class _IcomSerialRadioBase(CoreRadio):
         if not callable(callback):
             raise TypeError("callback must be callable and accept AudioPacket | None.")
         self._check_connected()
-        await self._read_usb_audio_output()
 
         owner_loop = asyncio.get_running_loop()
 
@@ -2242,7 +2191,6 @@ class _IcomSerialRadioBase(CoreRadio):
             )
 
         self._check_connected()
-        await self._read_usb_audio_output()
         self._pcm_rx_user_callback = callback
         self._pcm_rx_jitter_depth = jitter_depth
 
