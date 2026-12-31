@@ -759,8 +759,7 @@ async def test_lan_echoed_off_momentarily_published_as_receive(
             await _unkey_lane(cell_id, client)
             try:
                 await await_until(
-                    lambda: watch.defect_seen.is_set()
-                    or watch.real_read_seen.is_set(),
+                    lambda: watch.defect_seen.is_set() or watch.real_read_seen.is_set(),
                     timeout=10.0,
                     description="the settled release while the echo is newest",
                 )
@@ -788,8 +787,7 @@ async def test_lan_echoed_off_momentarily_published_as_receive(
             ]
             if clean:
                 assert not _is_clean_receive(clean[0]), (
-                    f"{cell_id}: echo of our own OFF published as receive: "
-                    f"{clean[0]}"
+                    f"{cell_id}: echo of our own OFF published as receive: {clean[0]}"
                 )
             print(f"[{cell_id}] echo moment no longer published as receive")
         finally:
