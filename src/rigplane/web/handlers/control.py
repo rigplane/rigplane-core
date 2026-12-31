@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -258,6 +259,9 @@ _TX_HOLDER_CONFLICT = "another client is transmitting"
 #: state (about 51 kB on an FTX-1) and some small deltas behind it, so a link that
 #: keeps up gets every delta.
 _STATE_BACKLOG_BYTES = 64 * 1024
+#: At or below this many unsent bytes the channel counts as drained, and a state of
+#: any size is sent: small replies that keep passing must not keep the state away.
+_STATE_DRAINED_BYTES = 4 * 1024
 #: How often a held-back channel is asked whether it has drained.
 _STATE_DRAIN_POLL_S = 0.05
 
@@ -1374,15 +1378,20 @@ class ControlHandler:
         """
         source = self._ws if isinstance(self._ws, BackpressureSource) else None
         baseline_owed = False
+        holds = 0
         try:
             while True:
                 if source is not None and baseline_owed:
-                    if source.buffered_bytes() == 0:
+                    if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
                         # Goes to the front of the queue and replaces the state
-                        # updates still in it, so it is the next event read.
-                        self._server.enqueue_control_state_baseline(self._event_queue)
-                        baseline_owed = False
-                    else:
+                        # updates still in it, so it is the next event read. It
+                        # raises while the radio connection is being replaced.
+                        with contextlib.suppress(RuntimeError):
+                            self._server.enqueue_control_state_baseline(
+                                self._event_queue
+                            )
+                            baseline_owed = False
+                    if baseline_owed:
                         try:
                             async with asyncio.timeout(_STATE_DRAIN_POLL_S):
                                 event = await self._event_queue.get()
@@ -1395,8 +1404,16 @@ class ControlHandler:
                 if source is not None and event.get("type") == "state_update":
                     text = encode_json(event)
                     waiting = source.buffered_bytes()
-                    if waiting and waiting + len(text) > _STATE_BACKLOG_BYTES:
-                        logger.info("control: slow link, state updates held back")
+                    if (
+                        waiting > _STATE_DRAINED_BYTES
+                        and waiting + len(text) > _STATE_BACKLOG_BYTES
+                    ):
+                        holds += 1
+                        if holds == 1 or holds % 100 == 0:
+                            logger.warning(
+                                "control: slow link, state updates held back (#%d)",
+                                holds,
+                            )
                         baseline_owed = True
                         continue
                     await self._ws.send_text(text)

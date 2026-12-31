@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import pytest
+
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -103,7 +105,9 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
-async def test_state_is_held_back_and_replaced_by_one_current_full_state() -> None:
+async def test_state_is_held_back_and_replaced_by_one_current_full_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     server = WebServer(None, WebConfig(radio_model="IC-7610"))
     channel = _Channel()
     handler = _control(server, _connection(channel))
@@ -130,10 +134,23 @@ async def test_state_is_held_back_and_replaced_by_one_current_full_state() -> No
         assert [json.loads(cast(str, m))["type"] for m in channel.sent] == ["event"]
         channel.sent.clear()
 
-        channel.bufferedAmount = 0
+        # Drained but for a small reply, and the radio connection is being
+        # replaced at the first try: the state still comes.
+        channel.bufferedAmount = 100
+        baseline = server.enqueue_control_state_baseline
+        tries: list[object] = []
+
+        def replaced_once(queue: Any) -> None:
+            tries.append(queue)
+            if len(tries) == 1:
+                raise RuntimeError("provider generation changed")
+            baseline(queue)
+
+        monkeypatch.setattr(server, "enqueue_control_state_baseline", replaced_once)
         async with asyncio.timeout(5):
             while not channel.sent:
                 await asyncio.sleep(0.01)
+        assert len(tries) == 2
         assert len(channel.sent) == 1
         full = json.loads(cast(str, channel.sent.pop()))["data"]
         assert full["type"] == "full"
@@ -186,6 +203,23 @@ async def test_a_plain_socket_gets_every_state_update() -> None:
             _observe(server, hz)
         await _settle()
         assert len(sent) == 50
+    finally:
+        sender.cancel()
+        await sender
+
+
+async def test_a_state_larger_than_the_limit_is_sent_once_the_channel_drained() -> None:
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    channel = _Channel()
+    handler = _control(server, _connection(channel))
+    channel.bufferedAmount = 100
+    handler._event_queue.put_nowait(
+        {"type": "state_update", "data": {"pad": "x" * (2 * _STATE_BACKLOG_BYTES)}}
+    )
+    sender = asyncio.create_task(handler._event_sender_loop())
+    try:
+        await _settle()
+        assert len(channel.sent) == 1
     finally:
         sender.cancel()
         await sender
