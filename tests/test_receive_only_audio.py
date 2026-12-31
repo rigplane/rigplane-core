@@ -188,7 +188,7 @@ async def test_network_acquire_tx_refuses_beside_a_held_repair(
     radio, stream = _network_radio(tmp_path, receive_only=True)
     session = radio.audio_session
     sub = await session.subscribe_rx("test")
-    session._rx_restore_failed_at = clock.now()  # noqa: SLF001 — a failed repair
+    session._rx_restore_failed_at = clock.now  # noqa: SLF001 — a failed repair
     assert session._restoring()  # noqa: SLF001
     async with session._lock:  # noqa: SLF001 — the next repair round holds it
         with pytest.raises(TxInterlockRefusal):
