@@ -13,12 +13,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
+- A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
+
+## [3.6.14] - 2026-12-31
+
+### Added
+
+- The server's audio health now counts the silence it had to insert into playback, so a gap can be told apart from quiet audio. (MOR-6799)
+
+### Changed
+
+- When the radio's transmit audio rate is 8, 16 or 24 kHz and the browser sends uncompressed audio, the audio is now resampled continuously across 20 ms blocks instead of block by block. Default 48 kHz setups are not affected. (MOR-5849)
+- In desktop layouts, the MOD-input warning and the transmit-fault notice now float over the bottom of the spectrum instead of sitting next to the TX panel. (MOR-6737)
+
+### Fixed
+
 - Over LAN, the program now keeps the radio's audio channel alive from session start even when nobody is listening: it answers the radio's audio keep-alive pings and discards incoming audio until a listener starts, so the radio never sends to a port where nothing listens. The audio stream itself still opens on demand. (MOR-6892)
 - A PTT press that is still waiting for a slow radio or a lost link is cancelled by a release, Stop, a closed connection or its own time limit, whichever client or CAT program sent it; before, the radio could start transmitting after the release. A release takes effect as soon as it arrives, also from a TCI program that has commands waiting. CW text and tuning received before a Stop are not started. (MOR-6862)
 - RigPlane stops repeating an unconfirmed release only after one that was really sent to the radio. (MOR-6862)
-- When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
-- A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
-- While the radio is keyed, the web server's audio bridge writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; audio already queued for playback is discarded at the keying edge. To keep the receiver's echo off the air, the first 0.3 seconds of your program's audio after keying are not transmitted, whatever TX device is configured. If a program starts its audio right after PTT and loses the beginning (packet radio, for example), add 0.3 seconds to its transmit delay (TXDELAY). (MOR-4935)
+- While the radio is keyed and the web server's audio bridge runs in both directions, it writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; audio already queued for playback is discarded at the keying edge. To keep the receiver's echo off the air, when the transmit path opens at keying the first 0.3 seconds of your program's audio are not transmitted, whatever TX device is configured. If a program starts its audio right after PTT and loses the beginning (packet radio, for example), add 0.3 seconds to its transmit delay (TXDELAY). A bridge set to receive only keeps playing received audio. (MOR-4935)
+- In Firefox and Safari, transmit audio is no longer slowed down when the radio's audio rate is set to something other than 48 kHz, for example 16 kHz. (MOR-5849)
+- The MOD-input warning no longer pushes the KEY and UNKEY buttons down while you transmit. (MOR-6737)
+- Choosing OFF, AUTO or MANUAL notch now ends in exactly that state. (MOR-2633)
+- Monitor MUTE no longer fails on a radio where one receiver's volume cannot be set, such as the IC-9700. (MOR-2974)
+- A frequency reply of 0 Hz from a Yaesu radio is no longer shown as a frequency. (MOR-6818)
+- LCD Cockpit and LCD Scope no longer show NB and NR as on while they are off. (MOR-6586)
+- Light themes: pale and dim texts in the status bar, scope panels and dialogs are readable. (MOR-6436)
+- On a phone, extension panels and their buttons no longer cover controls or PTT. One extension panel is open at a time and scrolls if needed; opening another closes it. What you open on a phone is not saved, and Float, Dock and Resize are not offered there. (MOR-6398)
 
 ## [3.6.13] - 2026-12-30
 
