@@ -318,7 +318,8 @@ def test_lan_edge_sends_public_int_13_as_wire_raw_0() -> None:
     # public int through (the USB write byte); the CI-V edge sends the
     # resolved LAN byte. A public byte below the LAN floor clamps to 0.
     native, _ = resolve_power_level_target(
-        13, **_g7250_resolver_kwargs()  # type: ignore[arg-type]
+        13,
+        **_g7250_resolver_kwargs(),  # type: ignore[arg-type]
     )
     assert native == 13
     assert _G7250_LAN_SCALE.wire_raw_for_public(native) == 0
@@ -379,9 +380,7 @@ def test_degenerate_hand_built_scale_resolves_to_no_scale(
     # The loader refuses these; the edge treats a hand-built one as no
     # table, so it converts nothing instead of dividing by a bad span.
     radio = SimpleNamespace(
-        profile=SimpleNamespace(
-            power_scale_for_transport=lambda transport: scale
-        ),
+        profile=SimpleNamespace(power_scale_for_transport=lambda transport: scale),
         backend_id="rigplane",
     )
     assert power_scale_for_radio(radio) is None
