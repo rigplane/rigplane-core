@@ -167,7 +167,9 @@ class _G7250OperatorFake(CivSerialFake):
         self._after_frequency_read: Any = None
 
     def _selector_slot(self, selector: int) -> int:
-        return selector ^ self._selected if self._selectors_follow_selection else selector
+        return (
+            selector ^ self._selected if self._selectors_follow_selection else selector
+        )
 
     def _apply_slot_write(self, slot: int, hz: int) -> None:
         assert self._slot_hz is not None
@@ -263,9 +265,8 @@ class _G7250OperatorFake(CivSerialFake):
                     CONTROLLER_ADDR,
                     self._civ_addr,
                     0x25,
-                    data=bytes(parsed.data) + bcd_encode(
-                        self._slot_hz[self._selector_slot(parsed.data[0])]
-                    ),
+                    data=bytes(parsed.data)
+                    + bcd_encode(self._slot_hz[self._selector_slot(parsed.data[0])]),
                 )
             # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
             # stores the frequency (the radio applies it and answers FB,
@@ -741,7 +742,9 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         # sub-command byte, so the frame parses with sub None and the 00
         # selector rides in the payload ahead of the 5 BCD bytes.
         (written,) = [
-            frame for frame in fake.commands if frame.command == 0x25 and len(frame.data) == 6
+            frame
+            for frame in fake.commands
+            if frame.command == 0x25 and len(frame.data) == 6
         ]
         assert written.to_addr == _CIV_ADDR
         assert written.sub is None

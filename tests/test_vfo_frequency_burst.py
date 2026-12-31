@@ -65,7 +65,9 @@ def _civ_radio(
 ) -> CoreRadio:
     # The absolute tests exercise acknowledged and cached slot identity.
     profile = (
-        absolute_g7250() if rig == "g7250" else load_rig(_RIGS / f"{rig}.toml").to_profile()
+        absolute_g7250()
+        if rig == "g7250"
+        else load_rig(_RIGS / f"{rig}.toml").to_profile()
     )
     radio = CoreRadio("127.0.0.1", profile=profile)
 

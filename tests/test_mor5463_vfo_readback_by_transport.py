@@ -327,7 +327,9 @@ def _observations(radio, command: int, data: bytes):  # noqa: ANN001, ANN202
 def test_g7250_lan_selector_replies_do_not_publish_state() -> None:
     radio = IcomRadio(host="192.0.2.1", model="G7250")
     for selector in (0, 1):
-        assert _observations(radio, 0x25, bytes([selector]) + bcd_encode(7_100_000)) == ()
+        assert (
+            _observations(radio, 0x25, bytes([selector]) + bcd_encode(7_100_000)) == ()
+        )
         assert _observations(radio, 0x26, bytes([selector, 1, 0, 2])) == ()
 
 
