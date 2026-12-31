@@ -230,6 +230,7 @@ class MediaTimeline:
         if self._arrivals and now - self._arrivals[-1][0] > _OUTAGE_S:
             self._arrivals.clear()
             self._late_leads.clear()
+            self._watch_spare_anew(now)
         self._arrivals.append((now, samples, late))
         while now - self._arrivals[0][0] > _LATE_WINDOW_S:
             self._arrivals.popleft()

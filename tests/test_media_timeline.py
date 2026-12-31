@@ -259,6 +259,20 @@ def test_a_pause_in_the_middle_of_an_outage_leaves_no_delay_behind() -> None:
     assert 0 < min(after) and max(after) <= before + 21
 
 
+@pytest.mark.parametrize("start", [10.0, 10.5, 11.0, 11.5])
+def test_one_early_packet_after_an_outage_does_not_move_the_sound(start: float) -> None:
+    # The path takes 450 ms; the first packet after the outage comes in 30 ms.
+    back = start + 3
+    arrivals = [
+        (at if back <= at < back + 0.02 else at + 0.42, index)
+        for at, index in _on_time(1500)
+    ]
+    kept = [item for item in arrivals if not start <= item[0] < back]
+    played = _replay(kept, 28)
+    assert played.timeline.anchors == 1
+    assert played.silence_ms(back + 0.5) == 0
+
+
 def test_a_device_that_changes_its_rhythm_does_not_move_the_sound() -> None:
     # Five blocks at once every 100 ms, one bunch 150 ms late, then single blocks.
     bunches = [max(0.1 * n, 8.15 * (n >= 80)) for n in range(120)]
