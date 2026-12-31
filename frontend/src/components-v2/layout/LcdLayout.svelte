@@ -39,6 +39,7 @@
     unifiedInstrumentLayout,
   } from '../../presentation/layouts/segmentline-declarations';
   import { getGroup } from '../../presentation/groups/contract';
+  import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
 
   // Twin-skin variant selector (#887), widened to three by MOR-2153 PR-1.
   // Default preserves today's behavior. `scope` currently falls through to
@@ -77,6 +78,33 @@
     variant === 'unified-instrument' ? 'dominant'
       : variant === 'panadapter-first' ? 'panadapter'
         : peerSplitDisplay,
+  );
+
+  // MOR-6666: the shared right column presents the semantic band / filter /
+  // DSP / RX-audio surfaces (and their neighbors below) bare whenever the
+  // radio's view model carries them — the same bare path every plan-less
+  // mount takes. The segmentline glass stays VFO/RX-TX-only: its manifest
+  // declares exactly those two and its dual composition never renders bare
+  // optionals, so the glass needs no twin suppression. The sidebars do:
+  // without it the left BANDS panel repeats the right column's HAM buttons,
+  // and filter / DSP / RX AUDIO render twice where the radio has them.
+  //
+  // Deliberately NOT `declaredSurfaces(getLayout(...))`: the
+  // peer-split/unified-instrument/panadapter-first manifests must keep
+  // declaring exactly `vfo`+`rxTx` — declaring these zones would make
+  // `zoneOwning()` answer non-null for them inside the glass's dual
+  // composition, which renders zone-owned optionals and would grow band /
+  // filter / DSP controls on the read-only glass. The shell knows what its
+  // right column presents, so it retires the legacy twins itself through the
+  // same `declared` channel `RadioLayout` uses.
+  //
+  // Cockpit/scope keep the empty set (today's shape): their sidebar
+  // duplication predates this slice and stays out of scope.
+  const SEGMENTLINE_DECLARED: ReadonlySet<SemanticSurfaceName> = new Set([
+    'rfFrontEnd', 'filter', 'band', 'antenna', 'ritXitScan', 'rxAudio', 'dsp', 'cwKeyer',
+  ]);
+  let sidebarDeclared = $derived(
+    segmentlineStage !== undefined ? SEGMENTLINE_DECLARED : new Set<SemanticSurfaceName>(),
   );
 
   let radioState = $derived(runtime.state);
@@ -134,7 +162,7 @@
 
   <section class="content-row">
     <div class="content-left">
-      <LeftSidebar hideTxPanel />
+      <LeftSidebar hideTxPanel declared={sidebarDeclared} />
     </div>
 
     <main class="content-center">
@@ -176,7 +204,7 @@
       <div class="semantic-slot">
         <SemanticRadioSurfaces />
       </div>
-      <RightSidebar hideTxPanel />
+      <RightSidebar hideTxPanel declared={sidebarDeclared} />
     </div>
   </section>
 

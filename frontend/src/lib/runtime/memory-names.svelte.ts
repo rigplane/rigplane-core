@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import type { MemoryEntryDto } from '$lib/types/memory-list';
 
 /**
@@ -21,6 +22,13 @@ import type { MemoryEntryDto } from '$lib/types/memory-list';
 let names = $state.raw<ReadonlyMap<string, string>>(new Map());
 let namesGeneration = $state.raw<number | null>(null);
 let namesSessionEpoch = $state.raw<number | null>(null);
+/**
+ * MOR-6666: bumped on every publish, so the view-model memo
+ * (`toRadioViewModel`) can key on the names it derives the memory tag from:
+ * without it a book read that lands after the first projection never reaches
+ * the glass, because every other memo input is unchanged.
+ */
+let namesRevision = $state(0);
 
 export function publishMemoryNames(
   entries: readonly MemoryEntryDto[],
@@ -33,6 +41,14 @@ export function publishMemoryNames(
   }));
   namesGeneration = providerGeneration;
   namesSessionEpoch = sessionEpoch;
+  // Untracked read: publishers call this inside an effect, which must not
+  // subscribe to the counter it writes.
+  namesRevision = untrack(() => namesRevision) + 1;
+}
+
+/** The current publish count; a reactive read tracks every future publish. */
+export function memoryNamesRevision(): number {
+  return namesRevision;
 }
 
 export function knownMemoryName(
