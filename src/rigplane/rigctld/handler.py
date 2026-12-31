@@ -46,6 +46,7 @@ from ..runtime.controller_authority import ControllerAuthority, ControllerError
 from ..core.hamlib_identity import RIGPLANE_INFO_SUFFIX
 from ..core.radio_protocol import (
     CivCommandCapable,
+    ReceiveOnlyCapable,
     RelativeVfoFrequencyWritable,
     RelativeVfoModeWritable,
     RelativeVfoReadbackCapable,
@@ -2824,6 +2825,10 @@ class RigctldHandler:
         is bounded by that owner's own teardown and by the max key-down
         watchdog, which is exactly where MOR-1175 put it.
         """
+        if on and isinstance(self._radio, ReceiveOnlyCapable):
+            # A receive-only profile refuses the key before any owner or
+            # supervisor question (MOR-7010): PTT off keeps its present way.
+            self._radio.refuse_tx_if_receive_only("PTT on")
         managed = bind_managed_tx(self._radio, "rigctld", session_id)
         if managed is None:
             if on and refuse_key_without_owner(self._radio, "rigctld", session_id):

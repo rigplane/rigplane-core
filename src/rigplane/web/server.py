@@ -128,6 +128,7 @@ from ..runtime.managed_tx_state import (
 )
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
+    RECEIVE_ONLY_REASON_CODE,
     RfState,
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
@@ -615,10 +616,13 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(exc, TxInterlockRefusal):
-        # A TX-interlock refusal (e.g. a receive-only profile) already names
-        # its stable reason; the batch execute path reports it, not the
-        # generic failure code.
+    if (
+        isinstance(exc, TxInterlockRefusal)
+        and exc.reason_code == RECEIVE_ONLY_REASON_CODE
+    ):
+        # A receive-only refusal already names its stable reason; the batch
+        # execute path reports it, not the generic failure code. Every other
+        # interlock refusal keeps the answer it had before (command_failed).
         return str(exc.reason_code)
     if isinstance(
         exc,
@@ -729,17 +733,27 @@ class _HttpCommandExecutor:
                 data=bytes(params["data"]),
             )
             tx_family_verdict = classify_raw_civ_frame_tx_family(frame)
-            if self.server._managed_tx_authority() is not None:
+            authority = self.server._managed_tx_authority()
+            if authority is not None:
                 # Managed mode refuses a TX-family raw transaction by
-                # payload alone — regardless of the observed RF state,
-                # and without consulting the authority.  An exact raw
-                # de-key is refused with it: in managed mode PTT moves
-                # only through the authority.
+                # payload alone — regardless of the observed RF state.
+                # An exact raw de-key is refused with it: in managed mode
+                # PTT moves only through the authority. On a receive-only
+                # radio the answer carries the admission refusal instead,
+                # decided from the same authority code — never a second
+                # profile check.
                 if tx_family_verdict is not False:
+                    reason_code = "managed_tx_refused"
+                    if (
+                        isinstance(authority, ManagedTxAuthority)
+                        and authority.radio_tx_refusal_nowait()
+                        == RECEIVE_ONLY_REASON_CODE
+                    ):
+                        reason_code = RECEIVE_ONLY_REASON_CODE
                     raise TxInterlockRefusal(
                         "raw CI-V TX-family transactions are refused while the "
                         "radio is under managed TX authority",
-                        reason_code="managed_tx_refused",
+                        reason_code=reason_code,
                     )
             elif tx_family_verdict is not False and not is_exact_raw_dekey_frame(frame):
                 # Unmanaged seat: a TX-family frame, or one that cannot
@@ -8492,6 +8506,17 @@ class WebServer:
                 return
         except ControllerError as exc:
             await self._send_controller_error(writer, exc)
+            return
+        except TxInterlockRefusal as exc:
+            # Like the neighbouring command handlers: an interlock
+            # refusal (a CW send on a receive-only profile) is a 403
+            # with the stable reason, never a 500 command_failed.
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": exc.reason_code, "message": str(exc)},
+            )
             return
         except RadioSessionHeldError as exc:
             logger.warning("web: radio control %s refused: %s", path, exc)

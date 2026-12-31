@@ -89,7 +89,6 @@ from rigplane.runtime.managed_tx_state import (
 from rigplane.runtime.tx_interlock import (
     check_receive_only_frame,
     receive_only_refusal,
-    TxInterlockRefusal,
 )
 
 # Import split modules
@@ -4473,13 +4472,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             except CommandRejectedError:
                 return ActuationResult.REJECTED
-            except TxInterlockRefusal as exc:
-                # A receive-only profile refuses before the wire: carry
-                # the refusal to the lane unwrapped so the final outcome
-                # keeps its "receive_only" reason — never reworded here.
-                if getattr(exc, "reason_code", None) == "receive_only":
-                    raise
-                raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             except (StaleBeforeWireError, CommandError) as exc:
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             acknowledged = None if reply is None else parse_ack_nak(reply)

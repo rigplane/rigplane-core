@@ -792,6 +792,9 @@ class AudioBridge:
                         and getattr(exc, "reason_code", None) != "receive_only"
                     ):
                         raise
+                    if getattr(exc, "reason_code", None) == "receive_only":
+                        # The /audio status tells the user TX was refused.
+                        self._tx_refused = True
                     self._tx_enabled = self._tx_started = False
                     logger.warning(
                         "%s: radio rejected TX start; running RX-only", self._label
@@ -841,19 +844,6 @@ class AudioBridge:
                     "%s: radio rejected TX start (%s); running RX-only",
                     self._label,
                     exc,
-                )
-            except Exception as exc:
-                # A receive-only profile refuses TX audio with a CommandError
-                # the narrow clause above does not catch: RX-only, like the
-                # session path. The reason is read off the exception (the
-                # audio tier may not import the runtime refusal type).
-                if getattr(exc, "reason_code", None) != "receive_only":
-                    raise
-                self._tx_enabled = False
-                self._tx_started = False
-                logger.warning(
-                    "%s: radio profile is receive-only; running RX-only",
-                    self._label,
                 )
             else:
                 tx_armed = True

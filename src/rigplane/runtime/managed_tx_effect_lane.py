@@ -12,7 +12,6 @@ from functools import partial
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from rigplane.core.exceptions import CommandRejectedError
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
     AbortOperation,
@@ -467,21 +466,6 @@ class ManagedTxEffectLane:
                 _error_text(error),
                 refusal_reason=error.reason,
                 delivered=True,
-            )
-        except TxInterlockRefusal as error:
-            # A receive-only profile refuses before the wire: the key is
-            # REJECTED with the "receive_only" reason intact — never
-            # retried, never UNCERTAIN, never marked delivered.
-            if getattr(error, "reason_code", None) == "receive_only":
-                return _Outcome(
-                    ActuationResult.REJECTED,
-                    error.reason_code,
-                    delivered=False,
-                )
-            return _Outcome(
-                ActuationResult.UNCERTAIN,
-                _error_text(error),
-                delivered=check.written or isinstance(error, CommandRejectedError),
             )
         except BaseException as error:
             return _Outcome(

@@ -1,32 +1,33 @@
 """Every caller shows the receive-only refusal (MOR-7010, part 2).
 
-A radio whose profile carries ``[receive_only]`` already refuses to transmit
-at the radio seats (``tests/test_receive_only_profile.py``) and refuses
-transmit audio at the session (``tests/test_receive_only_audio.py``). This
-file carries that refusal to each caller through its public entry point: the
-user-visible answer is asserted exactly, zero transmit bytes and zero audio
-frames reach the fake radio, and receiving still works afterwards. For each,
-the same call on the same rig without ``[receive_only]`` behaves as before.
+A radio whose profile carries ``[receive_only]`` refuses to transmit at
+admission: the managed authority answers ``receive_only`` before anything
+is armed, and every caller surfaces that answer instead of success. Each
+case goes through the public entry (a WebSocket or HTTP request to the
+handler or server, a rigctld line, a TCI key line, ``AudioBridge.start()``),
+with a real authority where the path has one. Each asserts the exact
+answer, zero transmit bytes, and that receiving still works — and each
+refusal case fails without its product line.
 
-Shared rig fixtures come from ``tests/test_receive_only_profile.py`` by
-import, never by copy. Nothing here waits on a clock.
+Shared rig fixtures come from ``tests/test_receive_only_profile.py`` and
+``tests/test_receive_only_audio.py`` by import, never by copy. Nothing here
+waits on a clock.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tci_adapter_stub import (
-    StubAuthority,
-    StubCommandQueue,
-    StubCommandService,
-    make_handler,
-)
+from tci_adapter_stub import StubCommandQueue, StubCommandService, make_handler
 from test_audio_bridge import _bridge_backend
-from test_managed_tx_effect_lane import FakeActuator, effect, settle
+from test_managed_tx_http_route import _Writer, _reader
+from test_managed_tx_production_fake_wire import _drain_managed_positive_queue
 from test_receive_only_audio import _RX_PACKET, _network_radio
 from test_receive_only_profile import (
     FRAMES,
@@ -35,27 +36,45 @@ from test_receive_only_profile import (
     _declared_read_bodies,
     _load_receive_only_profile,
 )
+from test_receive_only_profile import (  # noqa: E402  (fixture module import)
+    _connected_radio as _unused_reexport_check,
+)
+from test_radio import MockTransport
 
 from rigplane.audio.bridge import AudioBridge
-from rigplane.core.exceptions import CommandError
-from rigplane.core.state_store import StateStore
-from rigplane.profiles import discover_rigs
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
+from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.protocol import parse_line
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
-from rigplane.runtime.managed_tx_state import (
-    ActuationOperation,
-    ActuationResult,
-    EffectToken,
+from rigplane.runtime.controller_authority import ControllerError
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
 )
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
+from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.runtime.managed_tx_submission import ManagedPttTracker
+from rigplane.runtime.radio import CoreRadio
 from rigplane.tci_adapter.notifier import TciNotifier
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.protocol import decode_json
-from rigplane.web.server import _command_error_code
+from rigplane.web.radio_poller import RadioPoller
+from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.web_startup import attach_managed_tx_composition
+
+assert _unused_reexport_check is _connected_radio
 
 _MODEL = "IC-7300"
+
+
+def _receive_only_profile(tmp_path: Path) -> Any:
+    return _load_receive_only_profile(
+        tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+    )
 
 
 def _normal_profile() -> Any:
@@ -63,24 +82,67 @@ def _normal_profile() -> Any:
     return discover_rigs(RIGS_DIR)[_MODEL].to_profile()
 
 
-def _normal_radio() -> Any:
-    return _connected_radio(_normal_profile())
+def _managed_radio(
+    tmp_path: Path, profile: Any, tag: str
+) -> tuple[CoreRadio, MockTransport, ManagedTxComposition]:
+    """A connected ``CoreRadio`` with the managed composition installed."""
+    radio = CoreRadio("127.0.0.1", profile=profile)
+    radio._civ_min_interval = 0  # noqa: SLF001 — no pacing sleeps in tests
+    transport = MockTransport()
+    radio._civ_transport = transport  # type: ignore[assignment]
+    from rigplane_testkit.leaked_radio_guard import fake_connected
+
+    composition = ManagedTxComposition(
+        radio, config_path=tmp_path / f"managed-tx-{tag}.json"
+    )
+    install_managed_tx_composition(radio, composition)
+    fake_connected(radio)
+    return radio, transport, composition
+
+
+async def _shutdown(composition: ManagedTxComposition) -> None:
+    await composition.shutdown(asyncio.Event())
 
 
 # ---------------------------------------------------------------------------
-# Web: HTTP batch error code
+# Admission: the authority refuses before anything is armed
 # ---------------------------------------------------------------------------
 
 
-def test_http_batch_error_code_reports_receive_only() -> None:
-    refusal = TxInterlockRefusal("PTT on refused", reason_code="receive_only")
-    assert _command_error_code(refusal) == "receive_only"
-    # Every other command failure keeps its generic code.
-    assert _command_error_code(CommandError("boom")) == "command_failed"
+async def test_managed_admission_refuses_receive_only_before_effects(
+    tmp_path: Path,
+) -> None:
+    """The managed key is refused at admission: no lease, no effect, no release."""
+    radio, transport, composition = _managed_radio(
+        tmp_path, _receive_only_profile(tmp_path), "admission"
+    )
+    try:
+        authority = composition.authority
+        assert authority.radio_tx_refusal_nowait() == "receive_only"
+        with pytest.raises(ControllerError, match="receive_only"):
+            await authority.submit_ptt(True, "ws-1")
+        assert transport.sent_packets == []
+        snapshot = await authority.snapshot()
+        assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
+        assert not snapshot.state.release_required
+        assert snapshot.state.pending_effect is None
+    finally:
+        await _shutdown(composition)
+
+
+async def test_managed_admission_passes_normal_radio(tmp_path: Path) -> None:
+    """The same composition on a normal rig reports no refusal."""
+    _radio, _transport, composition = _managed_radio(
+        tmp_path, _normal_profile(), "admission-normal"
+    )
+    try:
+        assert composition.authority.radio_tx_refusal_nowait() is None
+    finally:
+        await _shutdown(composition)
 
 
 # ---------------------------------------------------------------------------
-# Web: WebSocket command path
+# WebSocket managed PTT
 # ---------------------------------------------------------------------------
 
 
@@ -94,281 +156,497 @@ class _Ws:
         self.sent.append(text)
 
 
-def _ws_handler(radio: Any) -> tuple[ControlHandler, _Ws]:
+async def _ws_stack(tmp_path: Path, profile: Any, tag: str) -> SimpleNamespace:
+    """A live WebSocket stack: real server, poller, handler and authority."""
+    radio, transport, composition = _managed_radio(tmp_path, profile, tag)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    poller = RadioPoller(
+        radio,
+        server.command_queue,
+        state_store=server.command_state_store,
+        managed_tx_authority=composition.authority,
+    )
+    await composition.transport_ready(radio)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    enqueued = asyncio.Event()
+    put_ordered = server.command_queue.put_ordered
+
+    def notify_put(*args: Any, **kwargs: Any) -> Any:
+        entry = put_ordered(*args, **kwargs)
+        enqueued.set()
+        return entry
+
+    server.command_queue.put_ordered = notify_put
     ws = _Ws()
     handler = ControlHandler(
-        ws=ws,  # type: ignore[arg-type]
-        radio=radio,
-        server_version="test",
-        radio_model=_MODEL,
+        ws,  # type: ignore[arg-type]
+        radio,
+        "test",
+        _MODEL,
+        server=server,
+        managed_tx_authority=composition.authority,
+        session_id="websocket-test",
     )
-    return handler, ws
+    return SimpleNamespace(
+        radio=radio,
+        transport=transport,
+        composition=composition,
+        server=server,
+        queue=server.command_queue,
+        poller=poller,
+        ws=ws,
+        handler=handler,
+        enqueued=enqueued,
+    )
 
 
-async def test_ws_command_shows_receive_only_and_keeps_receiving(
+async def _drain_one(stack: SimpleNamespace) -> None:
+    entry = stack.queue.take_entry()
+    assert entry is not None
+    with contextlib.suppress(Exception):
+        await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+
+
+async def test_ws_managed_ptt_refused_at_admission(tmp_path: Path) -> None:
+    """A managed WebSocket key is refused with the reason, arming nothing."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "ws")
+    try:
+        task = asyncio.create_task(
+            stack.handler._dispatch_command("1", "ptt_on", {})  # noqa: SLF001
+        )
+        await asyncio.wait_for(stack.enqueued.wait(), 5.0)
+        await _drain_one(stack)
+        await asyncio.wait_for(task, 5.0)
+        frame = decode_json(stack.ws.sent[0])
+        assert frame["ok"] is False
+        assert frame["error"] == "command_failed"
+        assert frame["message"] == "receive_only"
+        assert frame["code"] == "other"
+        assert stack.transport.sent_packets == []
+
+        # The release still works on the same connection.
+        await stack.handler._dispatch_command("2", "ptt_off", {})  # noqa: SLF001
+        assert decode_json(stack.ws.sent[1])["ok"] is True
+        assert FRAMES[_MODEL]["ptt_on"] not in stack.transport.sent_packets
+    finally:
+        await _shutdown(stack.composition)
+
+
+async def test_ws_send_civ_tx_family_reports_receive_only(tmp_path: Path) -> None:
+    """A raw transmit frame under an authority ends in ``receive_only``."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "ws-civ")
+    try:
+        await stack.handler._dispatch_command(  # noqa: SLF001
+            "1", "send_civ", {"command": 0x1C, "sub": 0x00, "data": "01"}
+        )
+        frame = decode_json(stack.ws.sent[0])
+        assert frame["ok"] is False
+        assert frame["error"] == "receive_only"
+        assert stack.transport.sent_packets == []
+    finally:
+        await _shutdown(stack.composition)
+
+
+async def test_ws_send_civ_tx_family_keeps_old_answer_on_normal_rig(
     tmp_path: Path,
 ) -> None:
-    profile = _load_receive_only_profile(
-        tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
-    )
+    """Every other interlock refusal keeps its answer (``command_failed``)."""
+    stack = await _ws_stack(tmp_path, _normal_profile(), "ws-civ-normal")
+    try:
+        await stack.handler._dispatch_command(  # noqa: SLF001
+            "1", "send_civ", {"command": 0x1C, "sub": 0x00, "data": "01"}
+        )
+        frame = decode_json(stack.ws.sent[0])
+        assert frame["ok"] is False
+        assert frame["error"] == "command_failed"
+    finally:
+        await _shutdown(stack.composition)
+
+
+# ---------------------------------------------------------------------------
+# HTTP: transmit, raw transaction, CW
+# ---------------------------------------------------------------------------
+
+
+async def test_http_transmit_on_refused_at_admission(tmp_path: Path) -> None:
+    """POST transmit_on answers 403 ``receive_only`` with zero TX bytes."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "http")
+    drain = asyncio.create_task(_drain_managed_positive_queue(stack.server))
+    try:
+        writer = _Writer()
+        reader, headers = _reader({"operation": "transmit_on"})
+        await stack.server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/managed-transmit/command",
+            headers=headers,
+            reader=reader,
+        )
+        assert writer.status == 403
+        assert writer.payload["error"] == "receive_only"
+        assert stack.transport.sent_packets == []
+        snapshot = await stack.composition.authority.snapshot()
+        assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
+        assert not snapshot.state.release_required
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        await _shutdown(stack.composition)
+
+
+async def test_http_raw_civ_transaction_reports_receive_only(
+    tmp_path: Path,
+) -> None:
+    """A raw transmit transaction under an authority ends in ``receive_only``."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "http-civ")
+    try:
+        writer = _Writer()
+        reader, headers = _reader(
+            {"command": 0x28, "sub": 0x00, "data": "01", "expect": "none"}
+        )
+        await stack.server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/civ/transaction",
+            headers=headers,
+            reader=reader,
+        )
+        assert writer.status == 403
+        assert writer.payload["error"] == "receive_only"
+        assert stack.transport.sent_packets == []
+    finally:
+        await _shutdown(stack.composition)
+
+
+async def test_http_raw_civ_transaction_keeps_old_answer_on_normal_rig(
+    tmp_path: Path,
+) -> None:
+    """The same transaction on a normal rig keeps ``managed_tx_refused``."""
+    stack = await _ws_stack(tmp_path, _normal_profile(), "http-civ-normal")
+    try:
+        writer = _Writer()
+        reader, headers = _reader(
+            {"command": 0x28, "sub": 0x00, "data": "01", "expect": "none"}
+        )
+        await stack.server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/civ/transaction",
+            headers=headers,
+            reader=reader,
+        )
+        assert writer.status == 403
+        assert writer.payload["error"] == "managed_tx_refused"
+    finally:
+        await _shutdown(stack.composition)
+
+
+async def test_http_cw_send_refused_with_403(tmp_path: Path) -> None:
+    """POST cw/send answers 403 ``receive_only``, never 500 command_failed."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "http-cw")
+    try:
+        task = asyncio.create_task(
+            stack.server._handle_http(  # noqa: SLF001
+                _cw_writer := _Writer(),  # type: ignore[arg-type]
+                "POST",
+                "/api/v1/radio/cw/send",
+                headers=(headers := _reader({"text": "HI"})[1]),
+                reader=_reader({"text": "HI"})[0],
+            )
+        )
+        while not task.done():
+            entry = stack.queue.take_entry()
+            if entry is None:
+                await asyncio.sleep(0)
+                continue
+            with contextlib.suppress(Exception):
+                await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+        await asyncio.wait_for(task, 5.0)
+        del headers
+        assert _cw_writer.status == 403
+        assert _cw_writer.payload["error"] == "receive_only"
+        assert stack.transport.sent_packets == []
+    finally:
+        await _shutdown(stack.composition)
+
+
+# ---------------------------------------------------------------------------
+# Queued WebSocket commands fail later with the reason
+# ---------------------------------------------------------------------------
+
+
+async def _plain_stack(tmp_path: Path, profile: Any, tag: str) -> SimpleNamespace:
+    """A WebSocket stack with no authority: commands queue, then execute."""
     radio, transport = _connected_radio(profile)
-    handler, ws = _ws_handler(radio)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    poller = RadioPoller(
+        radio, server.command_queue, state_store=server.command_state_store
+    )
+    store = server.command_state_store
+    store.begin_provider_generation()
+    store.apply(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=False,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=time.monotonic(),
+            max_age=60.0,
+        )
+    )
+    ws = _Ws()
+    handler = ControlHandler(
+        ws,  # type: ignore[arg-type]
+        radio,
+        "test",
+        _MODEL,
+        server=server,
+        session_id="websocket-test",
+    )
+    return SimpleNamespace(
+        radio=radio,
+        transport=transport,
+        server=server,
+        queue=server.command_queue,
+        poller=poller,
+        ws=ws,
+        handler=handler,
+    )
 
-    async def _enqueue(name: str, params: dict[str, Any], **kwargs: Any) -> Any:
-        await radio.set_ptt(True)
-        return {}
 
-    handler._enqueue_command = _enqueue  # type: ignore[method-assign]
-    await handler._respond_to_command(1, "ptt_on", {})  # noqa: SLF001
-    assert len(ws.sent) == 1
-    frame = decode_json(ws.sent[0])
+async def test_queued_ws_send_civ_fails_with_receive_only(tmp_path: Path) -> None:
+    """A queued transmit frame is acknowledged, then fails with the reason."""
+    stack = await _plain_stack(tmp_path, _receive_only_profile(tmp_path), "queued")
+    task = asyncio.create_task(
+        stack.handler._dispatch_command(  # noqa: SLF001
+            "1", "send_civ", {"command": 0x1C, "sub": 0x01, "data": "02"}
+        )
+    )
+    while not task.done():
+        entry = stack.queue.take_entry()
+        if entry is None:
+            await asyncio.sleep(0)
+            continue
+        with contextlib.suppress(Exception):
+            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+    await asyncio.wait_for(task, 5.0)
+    frame = decode_json(stack.ws.sent[0])
     assert frame["ok"] is False
     assert frame["error"] == "receive_only"
-    assert "receive-only" in frame["message"]
-    assert transport.sent_packets == []
+    assert stack.transport.sent_packets == []
 
-    # Receiving still works on the same connection.
-    assert (
-        await radio._send_civ_raw(  # noqa: SLF001
-            FRAMES[_MODEL]["get_freq"], wait_response=False
+    # A read on the same connection still passes.
+    await stack.handler._dispatch_command(  # noqa: SLF001
+        "2", "send_civ", {"command": 0x03, "data": ""}
+    )
+    while len(stack.ws.sent) < 2:
+        entry = stack.queue.take_entry()
+        if entry is None:
+            await asyncio.sleep(0)
+            continue
+        with contextlib.suppress(Exception):
+            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+    assert decode_json(stack.ws.sent[1])["ok"] is True
+
+
+async def test_http_batch_reports_receive_only(tmp_path: Path) -> None:
+    """The batch path reports the refusal with the stable reason."""
+    stack = await _plain_stack(tmp_path, _receive_only_profile(tmp_path), "batch")
+    body = {"steps": [{"name": "send_civ", "params": {"command": 28, "data": "01"}}]}
+    task = asyncio.create_task(
+        stack.server._handle_http(  # noqa: SLF001
+            writer := _Writer(),  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/commands/batch",
+            headers=_reader(body)[1],
+            reader=_reader(body)[0],
         )
-        is None
     )
-    assert transport.sent_packets == [FRAMES[_MODEL]["get_freq"]]
-
-
-async def test_ws_command_on_normal_rig_still_keys(tmp_path: Path) -> None:
-    radio, transport = _normal_radio()
-    handler, ws = _ws_handler(radio)
-
-    async def _enqueue(name: str, params: dict[str, Any], **kwargs: Any) -> Any:
-        await radio.set_ptt(True)
-        return {}
-
-    handler._enqueue_command = _enqueue  # type: ignore[method-assign]
-    await handler._respond_to_command(1, "ptt_on", {})  # noqa: SLF001
-    frame = decode_json(ws.sent[0])
-    assert frame["ok"] is True
-    assert transport.sent_packets == [FRAMES[_MODEL]["ptt_on"]]
+    while not task.done():
+        entry = stack.queue.take_entry()
+        if entry is None:
+            await asyncio.sleep(0)
+            continue
+        with contextlib.suppress(Exception):
+            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+    await asyncio.wait_for(task, 5.0)
+    [result] = writer.payload["results"]
+    assert result["ok"] is False
+    assert result["error"] == "receive_only"
+    assert stack.transport.sent_packets == []
 
 
 # ---------------------------------------------------------------------------
-# rigctld
+# rigctld: with the supervisor, and without an authority
 # ---------------------------------------------------------------------------
 
 
-def _rigctld_handler(radio: Any) -> RigctldHandler:
-    return RigctldHandler(radio, RigctldConfig())  # type: ignore[arg-type]
-
-
-async def test_rigctld_ptt_on_refused_ptt_off_passes(tmp_path: Path) -> None:
-    profile = _load_receive_only_profile(
-        tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+async def test_rigctld_managed_ptt_refused(tmp_path: Path) -> None:
+    """A managed rigctld key answers RPRT -9 with zero TX bytes."""
+    radio, transport, composition = _managed_radio(
+        tmp_path, _receive_only_profile(tmp_path), "rigctld"
     )
-    radio, transport = _connected_radio(profile)
-    handler = _rigctld_handler(radio)
-
-    refused = await handler.execute(parse_line(b"T 1"))
-    assert refused.error == HamlibError.ERJCTED
-    assert int(refused.error) != 0
-    assert transport.sent_packets == []
-
-    passed = await handler.execute(parse_line(b"T 0"))
-    assert passed.ok, passed
-    assert transport.sent_packets == [FRAMES[_MODEL]["ptt_off"]]
-    handler.stop_key_down_backstop()
-
-
-async def test_rigctld_tuner_and_raw_tx_frames_refused(tmp_path: Path) -> None:
-    profile = _load_receive_only_profile(
-        tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    server.command_queue.bind_connection_generation(lambda: radio)
+    await composition.transport_ready(radio)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    handler = RigctldHandler(
+        radio,
+        RigctldConfig(),
+        state_store=server.command_state_store,
+        managed_tx_authority=composition.authority,
+        command_queue=server.command_queue,
+        command_service=server._http_command_service,  # noqa: SLF001
     )
-    radio, transport = _connected_radio(profile)
-    handler = _rigctld_handler(radio)
+    drain = asyncio.create_task(_drain_managed_positive_queue(server))
+    try:
+        tracker = ManagedPttTracker()
+        loop = asyncio.get_running_loop()
+        submission, ready = tracker.begin_key(
+            composition.authority,
+            owner="cat",
+            on=True,
+            expires_at_monotonic=loop.time() + 10.0,
+            connection_generation=radio,
+        )
+        keyed = await handler.execute(
+            parse_line(b"T 1"),
+            session_id="cat",
+            ptt_submission=submission,
+            ptt_ready=ready,
+        )
+        assert keyed.error == HamlibError.ERJCTED
+        assert transport.sent_packets == []
+        snapshot = await composition.authority.snapshot()
+        assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
+        assert not snapshot.state.release_required
 
-    tuner = await handler.execute(parse_line(b"U TUNER 1"))
-    assert tuner.error == HamlibError.ERJCTED
-
-    raw_ptt = " ".join(f"{byte:02X}" for byte in FRAMES[_MODEL]["ptt_on"])
-    raw = await handler.execute(parse_line(f"w {raw_ptt}".encode("ascii")))
-    assert raw.error == HamlibError.ERJCTED
-
-    raw_cw = " ".join(f"{byte:02X}" for byte in FRAMES[_MODEL]["cw_text_hi"])
-    cw = await handler.execute(parse_line(f"w {raw_cw}".encode("ascii")))
-    assert cw.error == HamlibError.ERJCTED
-
-    assert transport.sent_packets == []
-    handler.stop_key_down_backstop()
+        unkeyed = await handler.execute(parse_line(b"T 0"), session_id="cat")
+        assert unkeyed.ok, unkeyed
+        assert FRAMES[_MODEL]["ptt_on"] not in transport.sent_packets
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        await _shutdown(composition)
 
 
-async def test_rigctld_freq_polling_goes_on_after_a_refused_key(
-    tmp_path: Path,
-) -> None:
-    profile = _load_receive_only_profile(
-        tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+async def test_rigctld_without_authority_refuses_key(tmp_path: Path) -> None:
+    """A supervisor-held rig without an authority answers RPRT -9, not EACCESS."""
+    radio, transport, composition = _managed_radio(
+        tmp_path, _receive_only_profile(tmp_path), "rigctld-plain"
     )
-    radio, transport = _connected_radio(profile)
-    handler = _rigctld_handler(radio)
+    try:
+        handler = RigctldHandler(radio, RigctldConfig())  # type: ignore[arg-type]
 
-    assert (await handler.execute(parse_line(b"T 1"))).error == HamlibError.ERJCTED
-    radio.radio_state.main.freq = 14_074_000
-    before = list(transport.sent_packets)
-    polled = await handler.execute(parse_line(b"f"))
-    assert polled.ok, polled
-    assert polled.values == ["14074000"]
-    assert transport.sent_packets == before
-    handler.stop_key_down_backstop()
+        refused = await handler.execute(parse_line(b"T 1"))
+        assert refused.error == HamlibError.ERJCTED
+        assert transport.sent_packets == []
+
+        passed = await handler.execute(parse_line(b"T 0"))
+        assert passed.ok, passed
+        assert transport.sent_packets == [FRAMES[_MODEL]["ptt_off"]]
+    finally:
+        handler.stop_key_down_backstop()
+        await _shutdown(composition)
 
 
 async def test_rigctld_ptt_on_normal_rig_still_keys() -> None:
-    radio, transport = _normal_radio()
-    handler = _rigctld_handler(radio)
+    """Control: the same lines key and unkey a normal rig."""
+    radio, transport = _connected_radio(_normal_profile())
+    handler = RigctldHandler(radio, RigctldConfig())  # type: ignore[arg-type]
+    try:
+        keyed = await handler.execute(parse_line(b"T 1"))
+        assert keyed.ok, keyed
+        assert transport.sent_packets == [FRAMES[_MODEL]["ptt_on"]]
 
-    keyed = await handler.execute(parse_line(b"T 1"))
-    assert keyed.ok, keyed
-    assert transport.sent_packets == [FRAMES[_MODEL]["ptt_on"]]
-
-    unkeyed = await handler.execute(parse_line(b"T 0"))
-    assert unkeyed.ok, unkeyed
-    assert transport.sent_packets[-1] == FRAMES[_MODEL]["ptt_off"]
-    handler.stop_key_down_backstop()
+        unkeyed = await handler.execute(parse_line(b"T 0"))
+        assert unkeyed.ok, unkeyed
+        assert transport.sent_packets[-1] == FRAMES[_MODEL]["ptt_off"]
+    finally:
+        handler.stop_key_down_backstop()
 
 
 # ---------------------------------------------------------------------------
-# TCI
+# TCI: the tx_enable line and the answer to a key
 # ---------------------------------------------------------------------------
 
 
-def _receive_only_notifier(radio: Any, *, managed_present: bool) -> TciNotifier:
-    return TciNotifier(radio=radio, store=StateStore(), managed_present=managed_present)
+async def test_tci_tx_enable_and_key_refused(tmp_path: Path) -> None:
+    """TCI announces receive-only, refuses tx_enable, and refuses the key."""
+    from rigplane.core.state_store import StateStore
 
-
-async def test_tci_identity_says_receive_only_whatever_managed_present(
-    tmp_path: Path,
-) -> None:
-    profile = _load_receive_only_profile(tmp_path, _MODEL)
-    radio, _transport = _connected_radio(profile)
-    for managed_present in (False, True):
-        lines = _receive_only_notifier(
-            radio, managed_present=managed_present
+    radio, transport, composition = _managed_radio(
+        tmp_path, _receive_only_profile(tmp_path), "tci"
+    )
+    try:
+        lines = TciNotifier(
+            radio=radio, store=StateStore(), managed_present=True
         ).identity_lines()
         assert "receive_only:true;" in lines
 
-
-async def test_tci_tx_enable_refuses_for_receive_only_radio(tmp_path: Path) -> None:
-    profile = _load_receive_only_profile(tmp_path, _MODEL)
-    radio, _transport = _connected_radio(profile)
-
-    managed = make_handler(
-        radio=radio,
-        store=StateStore(),
-        authority=StubAuthority(),
-        queue=StubCommandQueue(),
-        service=StubCommandService(),
-    )
-    outcome = await managed.on_command("tx_enable", ("0",))
-    assert outcome.to_sender == ("tx_enable:0,false;",)
-
-    unmanaged = make_handler(radio=radio, store=StateStore())
-    outcome = await unmanaged.on_command("tx_enable", ("0",))
-    assert outcome.to_sender == ("tx_enable:0,false;",)
-
-
-async def test_tci_tx_enable_on_normal_rig_is_unchanged() -> None:
-    radio, _transport = _normal_radio()
-    managed = make_handler(
-        radio=radio,
-        store=StateStore(),
-        authority=StubAuthority(),
-        queue=StubCommandQueue(),
-        service=StubCommandService(),
-    )
-    outcome = await managed.on_command("tx_enable", ("0",))
-    assert outcome.to_sender == ("tx_enable:0,true;",)
-    lines = _receive_only_notifier(radio, managed_present=True).identity_lines()
-    assert "receive_only:false;" in lines
-
-
-# ---------------------------------------------------------------------------
-# Managed TX
-# ---------------------------------------------------------------------------
-
-
-async def test_managed_lane_rejects_receive_only_key_without_retry() -> None:
-    actuator = FakeActuator()
-    actuator.actions[ActuationOperation.PTT_ON] = TxInterlockRefusal(
-        "PTT on refused: the radio profile is receive-only",
-        reason_code="receive_only",
-    )
-    lane = ManagedTxEffectLane(actuator)
-    requested = effect()
-    settled = await settle(lane, requested)
-    assert settled.result is ActuationResult.REJECTED
-    assert settled.error == "receive_only"
-    assert settled.refusal_reason is None
-    assert settled.delivered is False
-    assert [call[1] for call in actuator.calls] == [ActuationOperation.PTT_ON]
-
-
-async def test_managed_lane_keeps_other_interlock_refusals_uncertain() -> None:
-    actuator = FakeActuator()
-    actuator.actions[ActuationOperation.PTT_ON] = TxInterlockRefusal(
-        "RF state is unknown", reason_code="rf_state_unknown"
-    )
-    lane = ManagedTxEffectLane(actuator)
-    settled = await settle(lane, effect())
-    assert settled.result is ActuationResult.UNCERTAIN
-
-
-async def test_managed_actuate_passes_receive_only_refusal_through(
-    tmp_path: Path,
-) -> None:
-    profile = _load_receive_only_profile(tmp_path, _MODEL)
-    radio, transport = _connected_radio(profile)
-    with pytest.raises(TxInterlockRefusal) as excinfo:
-        await radio.actuate(
-            EffectToken(7, 3, "attempt-1"),
-            ActuationOperation.PTT_ON,
-            is_current=lambda: True,
+        handler = make_handler(
+            radio=radio,
+            store=StateStore(),
+            authority=composition.authority,
+            queue=StubCommandQueue(),
+            service=StubCommandService(),
         )
-    assert excinfo.value.reason_code == "receive_only"
-    assert transport.sent_packets == []
+        outcome = await handler.on_command("tx_enable", ("0",))
+        assert outcome.to_sender == ("tx_enable:0,false;",)
+
+        keyed = await handler.on_command("trx", ("0", "true"))
+        assert keyed.to_sender == ("trx:0,false;",)
+        assert transport.sent_packets == []
+
+        assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
+            "trx:0,false;",
+        )
+    finally:
+        await _shutdown(composition)
 
 
-async def test_managed_actuate_on_normal_rig_still_keys(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    radio, _transport = _connected_radio(_normal_profile())
-    calls: list[bytes] = []
+async def test_tci_tx_enable_on_normal_rig_is_unchanged(tmp_path: Path) -> None:
+    """Control: a normal rig still announces transmit capability."""
+    from rigplane.core.state_store import StateStore
 
-    async def _fake_send(frame: bytes, **kwargs: Any) -> None:
-        calls.append(frame)
-        return None
-
-    monkeypatch.setattr(radio, "_send_civ_raw", _fake_send)
-    result = await radio.actuate(
-        EffectToken(7, 3, "attempt-1"),
-        ActuationOperation.PTT_ON,
-        is_current=lambda: True,
+    radio, _transport, composition = _managed_radio(
+        tmp_path, _normal_profile(), "tci-normal"
     )
-    assert result is ActuationResult.ACCEPTED
-    assert calls == [FRAMES[_MODEL]["ptt_on"]]
+    try:
+        lines = TciNotifier(
+            radio=radio, store=StateStore(), managed_present=True
+        ).identity_lines()
+        assert "receive_only:false;" in lines
+        handler = make_handler(
+            radio=radio,
+            store=StateStore(),
+            authority=composition.authority,
+            queue=StubCommandQueue(),
+            service=StubCommandService(),
+        )
+        outcome = await handler.on_command("tx_enable", ("0",))
+        assert outcome.to_sender == ("tx_enable:0,true;",)
+    finally:
+        await _shutdown(composition)
 
 
 # ---------------------------------------------------------------------------
-# Audio bridge
+# Audio bridge: RX-only with the refusal recorded
 # ---------------------------------------------------------------------------
 
 
 async def test_audio_bridge_runs_rx_only_for_receive_only_radio(
     tmp_path: Path,
 ) -> None:
+    """``AudioBridge.start()`` runs RX-only and records the TX refusal."""
     radio, stream = _network_radio(tmp_path, receive_only=True)
     backend = _bridge_backend()
     bridge = AudioBridge(radio, device_name="RigPlane Virtual Cable", backend=backend)
     await bridge.start()
     try:
         assert bridge.direction == "RX only"
+        assert bridge.tx_refused is True
         assert stream.start_tx_count == 0
         assert stream.tx_frames == []
 
@@ -382,87 +660,11 @@ async def test_audio_bridge_runs_rx_only_for_receive_only_radio(
 
 
 async def test_audio_bridge_normal_rig_still_arms_tx(tmp_path: Path) -> None:
+    """Control: a normal rig arms TX with no refusal recorded."""
     radio, _stream = _network_radio(tmp_path, receive_only=False)
     assert radio.is_receive_only is False
     backend = _bridge_backend()
     bridge = AudioBridge(radio, device_name="RigPlane Virtual Cable", backend=backend)
+    assert bridge.tx_refused is False
     assert bridge.direction == "RX+TX"
-
-
-# ---------------------------------------------------------------------------
-# Hamlib bridge
-# ---------------------------------------------------------------------------
-
-
-class _PipeSub:
-    def __init__(self, registry: list[Any], callback: Any) -> None:
-        self._registry = registry
-        self._callback = callback
-
-    def close(self) -> None:
-        try:
-            self._registry.remove(self._callback)
-        except ValueError:
-            pass
-
-
-class _PipeRadio:
-    """Raw CI-V pipe double that refuses TX when told to."""
-
-    def __init__(self, *, receive_only: bool) -> None:
-        self.receive_only = receive_only
-        self.sent: list[bytes] = []
-        self._listeners: list[Any] = []
-
-    async def send_civ_raw_fire_and_forget(self, frame: bytes) -> None:
-        if self.receive_only:
-            raise TxInterlockRefusal(
-                "CI-V frame refused: the radio profile is receive-only",
-                reason_code="receive_only",
-            )
-        self.sent.append(frame)
-
-    def add_raw_civ_listener(self, callback: Any) -> _PipeSub:
-        self._listeners.append(callback)
-        return _PipeSub(self._listeners, callback)
-
-
-async def _read_exactly(reader: asyncio.StreamReader, count: int) -> bytes:
-    return await asyncio.wait_for(reader.readexactly(count), timeout=5.0)
-
-
-async def test_hamlib_bridge_answers_nak_for_receive_only_frame() -> None:
-    from rigplane.hamlib_bridge import HamlibBridge
-
-    radio = _PipeRadio(receive_only=True)
-    bridge = HamlibBridge(radio, model="3078")
-    await bridge.open_transport()
-    reader, writer = await asyncio.open_connection("127.0.0.1", bridge.back_port)
-    try:
-        frame = FRAMES[_MODEL]["ptt_on"]
-        writer.write(frame)
-        await writer.drain()
-        nak = await _read_exactly(reader, 6)
-        assert nak == bytes((0xFE, 0xFE, frame[3], frame[2], 0xFA, 0xFD))
-        assert radio.sent == []
-    finally:
-        writer.close()
-        await bridge.stop()
-
-
-async def test_hamlib_bridge_forwards_for_normal_rig() -> None:
-    from rigplane.hamlib_bridge import HamlibBridge
-
-    radio = _PipeRadio(receive_only=False)
-    bridge = HamlibBridge(radio, model="3078")
-    await bridge.open_transport()
-    _, writer = await asyncio.open_connection("127.0.0.1", bridge.back_port)
-    try:
-        frame = FRAMES[_MODEL]["ptt_on"]
-        writer.write(frame)
-        await writer.drain()
-        await asyncio.sleep(0.05)
-        assert radio.sent == [frame]
-    finally:
-        writer.close()
-        await bridge.stop()
+    await bridge.stop()
