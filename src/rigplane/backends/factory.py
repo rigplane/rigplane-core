@@ -73,6 +73,12 @@ _SERIAL_MODEL_CLASSES: dict[str, Callable[[], type[_IcomSerialRadioBase]]] = {
     "G7250": lambda: XieguSerialRadio,
     "IC-7300MK2": lambda: Ic7300SerialRadio,
     "IC-9700": lambda: Ic9700SerialRadio,
+    # MOR-7003: the experimental receive-only IC-7110 rides the
+    # dual-receiver Icom serial class — the same two-receiver topology
+    # with no model-specific behaviour beyond the default model name
+    # (unlike Icom7610SerialRadio's RX-PCM/scope handling and
+    # XieguSerialRadio's timing).
+    "IC-7110": lambda: Ic9700SerialRadio,
     "IC-905": lambda: Ic705SerialRadio,
     "IC-7610": lambda: Icom7610SerialRadio,
 }

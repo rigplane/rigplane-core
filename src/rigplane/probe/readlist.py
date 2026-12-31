@@ -317,6 +317,10 @@ def _lending_siblings(
     for sibling in siblings:
         if sibling.protocol_type != "civ" or sibling.model == config.model:
             continue
+        # MOR-7003: an experimental profile is explicit-name-only — it is
+        # never a source of borrowed probe commands for other radios.
+        if sibling.experimental:
+            continue
         considered = True
         spec = sibling.commands.get(name)
         if isinstance(spec, CivCommandSpec):
