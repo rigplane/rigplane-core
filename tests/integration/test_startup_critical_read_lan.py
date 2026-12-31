@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import json
+import os
+import sys
 import time
 
 import pytest
@@ -51,7 +54,18 @@ class _FrequencyReplyLoss(FaultPlan):
         pytest.param("unanswered", 1, id="one-reply-lost-recovers"),
         pytest.param("unanswered", 2, id="two-replies-lost-recovers"),
         pytest.param("unanswered", 3, id="three-replies-lost-recovers"),
-        pytest.param("silence-then-refused", 3, id="three-replies-lost-then-nak"),
+        pytest.param(
+            "silence-then-refused",
+            3,
+            id="three-replies-lost-then-nak",
+            # Quarantined in the merge queue only: its event loop once stood
+            # still for 38 s with no cause found. It still runs on PRs and main,
+            # where the stack dump below names the blocker (MOR-7042).
+            marks=pytest.mark.skipif(
+                os.environ.get("GITHUB_EVENT_NAME") == "merge_group",
+                reason="MOR-7042: quarantined in the merge queue",
+            ),
+        ),
     ],
 )
 @pytest.mark.usefixtures("isolated_eibi_cache")
@@ -198,6 +212,9 @@ async def test_main_frequency_startup_failure_and_second_start(
             first_drop = loss.civ_to_client.dropped
             began = time.monotonic()
             task = asyncio.create_task(cli._run(args))
+            # A stalled loop is otherwise anonymous: print every thread's stack
+            # while it is still stuck (MOR-7042). A healthy start takes about 11 s.
+            faulthandler.dump_traceback_later(20.0, file=sys.__stderr__)
             try:
                 await await_until(
                     task.done,
@@ -206,6 +223,7 @@ async def test_main_frequency_startup_failure_and_second_start(
                 )
                 code = await task
             finally:
+                faulthandler.cancel_dump_traceback_later()
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)

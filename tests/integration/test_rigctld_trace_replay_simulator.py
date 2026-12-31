@@ -630,6 +630,10 @@ async def _replay_checked(
             if step.kind == "send":
                 op = _parse_send(step.payload, step.line_no)
                 mark = len(sim.civ_frames_received)
+                if isinstance(op, _SetOp):
+                    # A set is refused (RPRT -9) while the server's PTT reading
+                    # is stale; a stalled runner lets it age out (MOR-7041).
+                    await wait_for_known_rf_state(server, timeout=_RF_KNOWN_TIMEOUT)
                 await _send(writer, step.payload)
                 replies: list[str] = []
                 j = i + 1
