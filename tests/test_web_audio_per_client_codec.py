@@ -1476,7 +1476,8 @@ class TestRxTimeline:
             assert parsed[0] is not None and parsed[1] is not None
             assert parsed[0].generation == parsed[1].generation
             assert (parsed[0].start, parsed[1].start) == (0, 480)
-            assert (parsed[0].concealed, parsed[1].concealed) == (False, True)
+            # Concealed PCM is silence already: only native Opus carries the mark.
+            assert (parsed[0].concealed, parsed[1].concealed) == (False, False)
             assert [frame.codec for frame in parsed] == [
                 AUDIO_CODEC_PCM16,
                 AUDIO_CODEC_PCM16,
@@ -1494,7 +1495,7 @@ class TestRxTimeline:
         finally:
             await timed._stop_rx()
             await plain._stop_rx()
-        assert broadcaster._rx_timeline == set()
+        assert not broadcaster._rx_timeline
 
     async def test_plain_client_keeps_todays_bytes_with_timed_listener(self) -> None:
         """The plain client's bytes match a run where nobody asked for time."""
@@ -1548,7 +1549,7 @@ class TestRxTimeline:
             (frame,) = await _drain(handler._frame_queue, 1)
             assert frame[0] == MSG_TYPE_AUDIO_RX
             assert TimedRxReader().read(frame) is None
-            assert broadcaster._rx_timeline == set()
+            assert not broadcaster._rx_timeline
             # Control: the exact integer 1 on the same setup gives 0x12.
             await handler._handle_control(
                 {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
@@ -1585,7 +1586,6 @@ class TestRxTimeline:
             parsed = TimedRxReader().read(frame)
             assert parsed is not None
             assert parsed.start == 100
-            assert parsed.concealed is True
             assert parsed.payload == b"\x01\x02" * 600
         finally:
             await handler._stop_rx()
@@ -1663,6 +1663,42 @@ class TestRxTimeline:
             parsed = [reader.read(frame) for frame in frames]
             assert all(frame is not None for frame in parsed)
             assert [frame.start for frame in parsed] == [0, 2046]  # type: ignore[union-attr]
+        finally:
+            await handler._stop_rx()
+
+    async def test_encoder_failure_keeps_the_positions(self) -> None:
+        """The kept partial input and the packet go out as PCM16 in place."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "pcm16",
+                "rx_opus_profile": "digital",
+                "rx_timeline": 1,
+            }
+        )
+        failing = MagicMock()
+        failing.pcm_to_opus.side_effect = RuntimeError("no codec")
+        packets = [
+            _timed_payload(bytes([index + 1]) * 1364, 682, 5000 + index * 682)
+            for index in range(2)
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=failing,
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                frames = await _drain(handler._frame_queue, 2)
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in frames]
+            assert [(f.codec, f.start) for f in parsed if f is not None] == [
+                (AUDIO_CODEC_PCM16, 5000),
+                (AUDIO_CODEC_PCM16, 5682),
+            ]
         finally:
             await handler._stop_rx()
 
