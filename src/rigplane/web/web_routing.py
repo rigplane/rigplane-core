@@ -26,6 +26,7 @@ from rigplane.runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     received_in_doubt,
+    received_stamped,
 )
 from rigplane.runtime.local_tx_work import ReceivedWork, received_work_is_current
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -51,6 +52,7 @@ __all__ = [
     "ApiRoute",
     "api_channel_tx_refusal",
     "api_route_for_path",
+    "api_stale_refusal",
     "dispatch_http_request",
     "dispatch_http_with_controller_gate",
 ]
@@ -434,6 +436,31 @@ def api_channel_tx_refusal(method: str, path: str, payload: object) -> str | Non
                 return "controller_tx_unsupported"
         return None
     return None
+
+
+def api_stale_refusal(method: str, path: str, payload: object) -> str | None:
+    """Controller code refusing a stale ``api``-channel request, or None.
+
+    A request whose send stamp judged it stale (MOR-6982: sent before the
+    end of the latest break, received at or after that end, 0.3 s old or
+    more) is refused with ``controller_not_ready`` (answered as HTTP 503
+    ``{"error": code}``), with the same exemptions as the control seat:
+    ``POST /api/v1/controller`` (key acquisition must work after a break)
+    and reads are not refused, and neither is a body that only ends a
+    transmission or stops one — the CW stop route and the shared
+    per-path transmission-end classifiers (which also admit managed
+    ``force_off``), no new list.
+    """
+    if method != "POST":
+        return None
+    if path == "/api/v1/controller":
+        return None
+    if path == "/api/v1/radio/cw/stop":
+        return None
+    classifier = _transmission_end_classifier(path)
+    if classifier is not None and classifier(payload):
+        return None
+    return "controller_not_ready"
 
 
 # ---------------------------------------------------------------------------
@@ -1040,9 +1067,11 @@ async def dispatch_http_with_controller_gate(
         )
     current = received_work_is_current.set(received.is_current)
     doubt = received_in_doubt.set(received.in_doubt)
+    stamped = received_stamped.set(received.stamped)
     try:
         await _dispatch_gated(server, writer, method, path, headers, reader, query)
     finally:
+        received_stamped.reset(stamped)
         received_in_doubt.reset(doubt)
         received_work_is_current.reset(current)
 

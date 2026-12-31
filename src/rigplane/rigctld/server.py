@@ -1482,6 +1482,25 @@ class RigctldServer:
                 if closing and not ptt_off:
                     continue
 
+                # A stale line on a stamped (v2) rigctl channel: a write
+                # sent before the end of the latest break (MOR-6982). Reads
+                # and the T 0 release run as today; a write answers RPRT -9
+                # in its normal reply position and leaves no trace (a
+                # refused key never sets the close release).
+                stale = getattr(reader, "last_line_stale", False) is True
+                if stale and cmd.is_set and not ptt_off:
+                    age_ms = getattr(reader, "last_line_age_ms", None)
+                    logger.warning(
+                        "client #%d stale %s refused, age %s ms",
+                        client_id,
+                        cmd.long_cmd,
+                        "?"
+                        if type(age_ms) not in (int, float)
+                        else f"{age_ms:.0f}",
+                    )
+                    schedule_response(cmd, immediate_error=HamlibError.ERJCTED)
+                    continue
+
                 # ── quit ─────────────────────────────────────────────
                 if cmd.short_cmd == "q":
                     logger.info("client #%d quit", client_id)

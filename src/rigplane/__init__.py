@@ -138,7 +138,9 @@ if TYPE_CHECKING:
         TEXT_DEFLATE_MAX_BYTES,
         decode_deflated_text,
         decode_rigctl_attach_result,
+        decode_sent_mark,
         encode_deflated_text,
+        encode_sent_mark,
     )
     from .web.memory_api import (  # noqa: F401, TID251
         MEMORIES_QUERY_KEYS,
@@ -200,6 +202,8 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
     "TEXT_DEFLATE_MAX_BYTES": ("rigplane.web.channel_attach", "TEXT_DEFLATE_MAX_BYTES"),
     "decode_deflated_text": ("rigplane.web.channel_attach", "decode_deflated_text"),
     "encode_deflated_text": ("rigplane.web.channel_attach", "encode_deflated_text"),
+    "decode_sent_mark": ("rigplane.web.channel_attach", "decode_sent_mark"),
+    "encode_sent_mark": ("rigplane.web.channel_attach", "encode_sent_mark"),
     "decode_rigctl_attach_result": (
         "rigplane.web.channel_attach",
         "decode_rigctl_attach_result",
@@ -543,7 +547,9 @@ __all__ = [
     "TEXT_DEFLATE_MAX_BYTES",
     "decode_deflated_text",
     "decode_rigctl_attach_result",
+    "decode_sent_mark",
     "encode_deflated_text",
+    "encode_sent_mark",
     "IceServer",
     "IceGatheringPolicy",
     "GATHER_TIMEOUT_S",

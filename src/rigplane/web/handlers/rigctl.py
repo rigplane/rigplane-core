@@ -43,16 +43,25 @@ class _LineReader:
         self, limit: int = _MAX_QUEUED_LINES, *, datachannel: bool = False
     ) -> None:
         self._lines: collections.deque[bytes] = collections.deque()
+        self._stale: collections.deque[tuple[bool, float | None]] = (
+            collections.deque()
+        )
         self._limit = limit
         self._datachannel = datachannel
         self._eof = asyncio.Event()
         self._changed = asyncio.Event()
+        #: What the line the last ``readline()`` returned judged (MOR-6982):
+        #: whether its message's send mark was stale, and its age in ms.
+        self.last_line_stale = False
+        self.last_line_age_ms: float | None = None
 
     async def _wait(self) -> None:
         self._changed.clear()
         await self._changed.wait()
 
-    async def feed(self, text: str) -> None:
+    async def feed(
+        self, text: str, *, stale: bool = False, age_ms: float | None = None
+    ) -> None:
         lines = text.split("\n")
         if lines[-1] == "":
             lines.pop()
@@ -62,12 +71,14 @@ class _LineReader:
             if self._eof.is_set():
                 return
             self._lines.append(line.encode("utf-8") + b"\n")
+            self._stale.append((stale, age_ms))
             self._changed.set()
 
     def feed_eof(self) -> None:
         self._eof.set()
         if self._datachannel:
             self._lines.clear()
+            self._stale.clear()
         self._changed.set()
 
     async def readline(self) -> bytes:
@@ -76,6 +87,9 @@ class _LineReader:
                 return b""
             await self._wait()
         line = self._lines.popleft()
+        stale, _age = self._stale.popleft() if self._stale else (False, None)
+        self.last_line_stale = stale
+        self.last_line_age_ms = _age
         self._changed.set()
         return line
 
@@ -219,12 +233,20 @@ class RigctlChannelHandler:
                         await self._ws.close(1003, "rigctl channel carries text only")
                         return
                     raise ValueError("rigctl data channel carries text only")
+                # What the connection judged when this message arrived (a
+                # plain connection reads as unstamped).
+                stale = getattr(self._ws, "last_text_stale", False) is True
+                age_ms = getattr(self._ws, "last_text_age_ms", None)
+                if type(age_ms) not in (int, float):
+                    age_ms = None
                 if self._datachannel and (
                     not payload.endswith(b"\n")
                     or b"\r" in payload.replace(b"\r\n", b"")
                 ):
                     raise ValueError("rigctl data channel needs complete command lines")
-                await reader.feed(payload.decode("utf-8", "replace"))
+                await reader.feed(
+                    payload.decode("utf-8", "replace"), stale=stale, age_ms=age_ms
+                )
         except ValueError:
             self._ws.abort()
         except (EOFError, OSError, WebSocketError):

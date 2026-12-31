@@ -74,6 +74,8 @@ _PUBLIC = (
     ("TEXT_DEFLATE_MAX_BYTES", "rigplane.web.channel_attach"),
     ("decode_deflated_text", "rigplane.web.channel_attach"),
     ("encode_deflated_text", "rigplane.web.channel_attach"),
+    ("decode_sent_mark", "rigplane.web.channel_attach"),
+    ("encode_sent_mark", "rigplane.web.channel_attach"),
     ("IceServer", "rigplane.web.transport.ice_gathering"),
     ("IceGatheringPolicy", "rigplane.web.transport.ice_gathering"),
     ("GATHER_TIMEOUT_S", "rigplane.web.transport.ice_gathering"),
@@ -193,8 +195,31 @@ def test_rigctl_refusal_decodes_through_the_public_package() -> None:
     result = decode_rigctl_attach_result(RIGCTL_ATTACH_ERROR_V1)
     assert result == RigctlAttachErrorV1(code, ATTACH_ACK_VERSION, "rigctl")
     assert ATTACH_ACK_VERSION == 1
-    assert RIGCTL_VERSIONS == (1,)
+    assert RIGCTL_VERSIONS == (1, 2)
     assert RIGCTL_MAX_FRAME_BYTES == 16 * 1024
+
+
+def test_an_attach_with_the_field_asks_for_stamped_texts() -> None:
+    """A client that sends ``sent_clock`` gets its texts judged on arrival."""
+    frame = rigplane.ClientChannelParams("key-1").to_attach_frame()
+    assert "sent_clock" not in json.loads(frame)
+    stamped = rigplane.ClientChannelParams("key-1", sent_clock=True)
+    assert json.loads(stamped.to_attach_frame())["sent_clock"] is True
+    assert rigplane.ClientChannelParams.from_attach_frame(
+        stamped.to_attach_frame().encode()
+    ) == stamped
+
+
+def test_send_mark_round_trips() -> None:
+    mark = rigplane.encode_sent_mark(123456789)
+    assert len(mark) == 8
+    assert rigplane.decode_sent_mark(mark) == 123456789
+
+
+@pytest.mark.parametrize("payload", [b"", b"1234567", b"123456789", b"\x00" * 7])
+def test_a_malformed_send_mark_is_a_value_error(payload: bytes) -> None:
+    with pytest.raises(ValueError):
+        rigplane.decode_sent_mark(payload)
 
 
 @pytest.mark.parametrize(

@@ -320,6 +320,14 @@ a text of 1024 characters or more as a binary message instead: read it with
 `rigplane.decode_deflated_text()` (zlib over the UTF-8 text). A station that
 does not know the field ignores it, and a client that does not send it only
 ever gets text.
+A client that adds `"sent_clock": true` to its `control` attach frame sends,
+before each of its text messages, one binary message of 8 bytes: its
+monotonic milliseconds, unsigned big-endian (see `rigplane.encode_sent_mark`
+— it marks the NEXT text message only). The station answers commands the
+network cut delayed with `controller_not_ready` instead of running them; see
+[stale commands](#stale-commands) below. A station that does not know the
+field ignores it, and a client that does not send it keeps today's behaviour
+(including the heartbeat gap rule).
 `rigctl` attaches differently: its first text frame is the versioned CAT
 attach decoded by `ClientChannelParams.from_rigctl_attach_frame()`, shown
 under [WebRTC CAT offerer](#webrtc-cat-offerer).
@@ -328,11 +336,11 @@ under [WebRTC CAT offerer](#webrtc-cat-offerer).
 
 1. Parse the `webrtc` block from `GET /api/v1/capabilities` with
    `WebRtcTransportStatus.from_json()` and call `select_rigctl_version()`.
-   Proceed only if it returns a version. RigPlane 3.5.1 advertises version
-   `1` when WebRTC CAT is available and omits `rigctl_versions` when CAT is
-   unavailable, including on a read-only server with WebRTC enabled. The
-   offerer also needs a live primary control channel for the same controller
-   session on this peer connection.
+   Proceed only if it returns a version. The station advertises versions
+   `1` and `2` when WebRTC CAT is available and omits `rigctl_versions`
+   when CAT is unavailable, including on a read-only server with WebRTC
+   enabled. The offerer also needs a live primary control channel for the
+   same controller session on this peer connection.
 2. Open the ordered, reliable `rigctl` DataChannel and send its first text
    frame using `ClientChannelParams.to_attach_frame()` with
    the selected version, the auxiliary role and `state_delta=2`. With
@@ -345,7 +353,12 @@ under [WebRTC CAT offerer](#webrtc-cat-offerer).
    `{"type":"attach_error","v":1,"channel":"rigctl","code":"..."}`.
 4. Send one or more complete rigctld command lines per text message, with a
    final newline. Replies arrive as text in command order. Binary commands
-   and text without a final newline are rejected.
+   and text without a final newline are rejected. With version `2`,
+   send one 8-byte binary message carrying the client's monotonic
+   milliseconds (unsigned big-endian, see `rigplane.encode_sent_mark`)
+   before each text message; commands the network cut delayed then answer
+   `RPRT -9` instead of running (see [stale commands](#stale-commands)).
+   Version `1` behaves exactly as before.
 
 The codecs are in `rigplane.web.channel_attach`. The tagged
 `tests/test_webrtc_attach_path.py` and `tests/test_api_channel_wire_json.py`
@@ -380,6 +393,34 @@ radio has audio); it does not show whether the routes are enabled.
 `/api/v1/capabilities` includes a `webrtc` block whose `available` (aiortc
 importable) and `enabled` (`WebConfig.webrtc_enabled`) fields are the two
 conditions the `/api/v1/transport/webrtc/*` routes check.
+
+#### Stale commands
+
+After a network cut of 1-5 s, everything that waited in the data channels
+arrives in one burst. Frequency, mode and PTT commands up to seconds old
+must not run; a fresh command must never be refused on a healthy, lossy or
+quiet link. The rule is per peer connection. It is a break when nothing was
+received from the peer for 0.5 s while at least 10 packets went to it, or
+for 2.0 s; the break ends when something is received again. A command is
+stale when its send time is before the end of the latest break, it was
+received at or after that end, and its age is 0.3 s or more. Age is
+`(arrival - stamp) - offset`, where `stamp` is the client's own monotonic
+milliseconds and `offset` the smallest `(arrival - stamp)` seen from the
+peer in the last 60 s (a window, because clocks drift). No clock comparison
+between machines happens.
+
+A stamped command is judged when it arrives: `control` commands (except
+reads, transmission ends and stops) are refused with `controller_not_ready`
+(a stale `ptt_on` registers no waiting key, cancels nothing and ends
+nothing); `api` POST commands are refused with HTTP 503
+`controller_not_ready`, except `POST /api/v1/controller` and reads, and
+except a body that only ends a transmission or stops one; `rigctl` v2
+writes (including `T 1`) answer `RPRT -9`. Releases and stops are never
+refused, delayed or dropped, and a held PTT that survives a break stays
+held. Each refusal is logged once as a warning with the command name and
+its age in ms. A message that carries a stamp replaces the heartbeat gap
+rule for itself; without a stamp nothing is judged by this rule, and HTTP
+over TCP keeps the heartbeat gap rule.
 
 #### Optional session-ended observation
 

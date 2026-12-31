@@ -270,6 +270,7 @@ _WIRE_FIELD_TYPES: Final[Mapping[str, str]] = {
     "ControllerRole": "string",
     "str | None": "string | null",
     "int": "integer",
+    "int | None": "integer | null",
     "bool": "boolean",
     "list[str]": "array of strings",
     "dict[str, str]": "object: name -> value",
@@ -360,7 +361,12 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
             ApiRequestHead,
             "REQ_HEAD frame payload (UTF-8 JSON object)",
             optional=frozenset({"query", "headers"}),
-            notes={"method": "non-empty HTTP method", "path": "origin-form, no query"},
+            notes={
+                "method": "non-empty HTTP method",
+                "path": "origin-form, no query",
+                "sent_ms": "client monotonic ms at send; "
+                "absent or null when unstamped",
+            },
         ),
         "response_head": _payload_contract(
             ApiResponseHead,
@@ -394,6 +400,8 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
                 "state_delta": "1 | 2; 2 (leaf deltas) when absent",
                 "text_deflate": "control only: long texts may come as binary "
                 "messages, zlib over UTF-8; false when absent",
+                "sent_clock": "control only: an 8-byte binary send mark "
+                "before each text; false when absent",
             },
         ),
         "attach_ack": _payload_contract(
@@ -511,6 +519,10 @@ class ApiRequestHead:
     path: str
     query: dict[str, list[str]]
     headers: dict[str, str]
+    #: The client's monotonic milliseconds at send time (MOR-6982). A
+    #: mistyped value is malformed like any other field; absent means the
+    #: request carries no stamp and is never judged stale.
+    sent_ms: int | None = None
 
     @classmethod
     def parse(cls, payload: bytes) -> ApiRequestHead:
@@ -519,9 +531,9 @@ class ApiRequestHead:
         Raises :class:`ValueError` on anything malformed: undecodable or
         non-object JSON, a missing or mistyped ``method``/``path``, a
         ``path`` that is not an origin-form path (it must start with
-        ``/`` and carries no query — the query travels in ``query``), or
-        mistyped ``query``/``headers`` entries. Unknown fields are
-        ignored (forward compatibility).
+        ``/`` and carries no query — the query travels in ``query``),
+        mistyped ``query``/``headers`` entries, or a mistyped ``sent_ms``.
+        Unknown fields are ignored (forward compatibility).
         """
         try:
             obj = json.loads(payload.decode("utf-8"))
@@ -557,18 +569,24 @@ class ApiRequestHead:
             if type(key) is not str or type(value) is not str:
                 raise ValueError("api request head 'headers' maps strings to strings")
             headers[key] = value
-        return cls(method=method, path=path, query=query, headers=headers)
+        sent_ms = obj.get("sent_ms")
+        if sent_ms is not None and type(sent_ms) is not int:
+            raise ValueError("api request head 'sent_ms' must be an integer")
+        return cls(
+            method=method, path=path, query=query, headers=headers, sent_ms=sent_ms
+        )
 
     def encode(self) -> bytes:
         """Encode as the JSON payload of a REQ_HEAD frame (the client side)."""
-        return json.dumps(
-            {
-                "method": self.method,
-                "path": self.path,
-                "query": self.query,
-                "headers": self.headers,
-            }
-        ).encode("utf-8")
+        head: dict[str, Any] = {
+            "method": self.method,
+            "path": self.path,
+            "query": self.query,
+            "headers": self.headers,
+        }
+        if self.sent_ms is not None:
+            head["sent_ms"] = self.sent_ms
+        return json.dumps(head).encode("utf-8")
 
 
 class ApiPayloadError(ValueError):
@@ -865,7 +883,9 @@ class _RequestState:
 
     The retained body is one bytearray bounded by bytes: every chunk —
     empty or 1 byte — is accounted by its length, so no sequence of
-    chunks can retain more than ``MAX_REQUEST_BODY_BYTES``.
+    chunks can retain more than ``MAX_REQUEST_BODY_BYTES``. ``stale`` is
+    judged when REQ_HEAD arrives (MOR-6982); ``stamped`` says the head
+    carried a send stamp at all.
     """
 
     __slots__ = (
@@ -875,6 +895,9 @@ class _RequestState:
         "end_event",
         "head",
         "received",
+        "stale",
+        "stale_age_ms",
+        "stamped",
         "task",
     )
 
@@ -884,6 +907,9 @@ class _RequestState:
     cancelled: bool
     dispatched: bool
     received: ReceivedWork | None
+    stale: bool
+    stale_age_ms: float | None
+    stamped: bool
     task: asyncio.Task[None] | None
 
     def __init__(self, head: ApiRequestHead) -> None:
@@ -893,6 +919,9 @@ class _RequestState:
         self.cancelled = False
         self.dispatched = False
         self.received = None
+        self.stale = False
+        self.stale_age_ms = None
+        self.stamped = False
         self.task: asyncio.Task[None] | None = None
 
 
@@ -1025,9 +1054,28 @@ class ApiChannelHandler:
             return
         self._highest_id = request_id
         state = _RequestState(head)
+        self._judge_arrival(state)
         self._requests[request_id] = state
         self._in_flight += 1
         state.task = asyncio.ensure_future(self._serve_request(request_id, state))
+
+    def _judge_arrival(self, state: _RequestState) -> None:
+        """Judge a request when its REQ_HEAD arrives (MOR-6982).
+
+        A head carrying ``sent_ms`` is judged against the peer's break
+        memory at once; the verdict rides the request to dispatch. A head
+        without a stamp is never judged by this rule.
+        """
+        sent_ms = state.head.sent_ms
+        if sent_ms is None:
+            return
+        link = getattr(self._conn, "peer_link", None)
+        if link is None:
+            return
+        state.stamped = True
+        link.note_stamp(sent_ms)
+        state.stale = link.is_stale(sent_ms)
+        state.stale_age_ms = link.age_ms(sent_ms)
 
     def _on_body(self, request_id: int, payload: bytes) -> None:
         """Append one body chunk; past 1 MB the request fails ``too_large``.
@@ -1060,11 +1108,17 @@ class ApiChannelHandler:
         state.dispatched = True
         # Now, not in the request's own task: a heartbeat or a forced release
         # on another channel may be handled before that task runs.
-        state.received = self._server.note_received_work(
+        received = self._server.note_received_work(
             {name.lower(): value for name, value in state.head.headers.items()}.get(
                 "x-rigplane-controller"
             )
         )
+        if state.stamped:
+            # Stamps replace the heartbeat gap rule for their message.
+            received = received._replace(
+                stale=state.stale, in_doubt=False, stamped=True
+            )
+        state.received = received
         state.end_event.set()
 
     def _on_cancel(self, request_id: int) -> None:
@@ -1131,18 +1185,42 @@ class ApiChannelHandler:
     ) -> tuple[int, dict[str, str], bytes]:
         """Answer one assembled request: 404 off-list, else shared HTTP.
 
-        The TX classifier refuses bodies before shared dispatch with 403
+        A request whose send stamp judged it stale is refused with 503
+        ``controller_not_ready`` (MOR-6982). The TX classifier refuses
+        bodies before shared dispatch with 403
         ``controller_tx_unsupported``. Dedicated CW send and transmission
         ends pass through to the shared dispatch.
         """
         if not api_path_allowed(head.method, head.path):
             return 404, {}, b"404 Not Found"
-        from .web_routing import api_channel_tx_refusal  # noqa: TID251
+        from .web_routing import api_channel_tx_refusal, api_stale_refusal  # noqa: TID251
 
         try:
             payload = json.loads(body) if body else None
         except (ValueError, RecursionError):
             payload = None
+        if (
+            received is not None
+            and received.stale
+            and api_stale_refusal(head.method, head.path, payload) is not None
+        ):
+            link = getattr(self._conn, "peer_link", None)
+            age: float | None = None
+            if link is not None and head.sent_ms is not None:
+                age = link.age_ms(head.sent_ms)
+            logger.warning(
+                "api: stale %s %s refused, age %s ms",
+                head.method,
+                head.path,
+                "?" if age is None else f"{age:.0f}",
+            )
+            return (
+                503,
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {"error": "controller_not_ready"}, separators=(",", ":")
+                ).encode(),
+            )
         refusal = api_channel_tx_refusal(head.method, head.path, payload)
         if refusal is not None:
             return (

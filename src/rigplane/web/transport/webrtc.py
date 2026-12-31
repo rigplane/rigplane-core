@@ -43,8 +43,10 @@ from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
     data_channels_for,
+    decode_sent_mark,
     encode_deflated_text,
 )
+from .peer_link import PeerLink  # noqa: TID251
 
 if TYPE_CHECKING:
     from aiortc import (  # type: ignore[import-not-found]
@@ -138,7 +140,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
         self._channel = channel
         self._text_channel = channel if text_channel is None else text_channel
         self._pc = pc
-        self._queue: asyncio.Queue[tuple[int, bytes] | object] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, bytes, bool, bool, float | None] | object] = (
+            asyncio.Queue()
+        )
         self._rigctl_attach_pending = False
         self._rigctl_send_ready = asyncio.Event() if channel.label == "rigctl" else None
         if self._rigctl_send_ready is not None:
@@ -147,6 +151,21 @@ class WebRtcDataChannelConnection(CloseNotifier):
         self.serving = False
         #: The client asked for it in its attach frame (``text_deflate``).
         self.text_deflate = False
+        #: The peer session's break memory; every channel of a peer shares
+        #: one (``None`` on an offerer-side connection, which never judges).
+        self.peer_link: PeerLink | None = None
+        #: The client sends stamped texts: an 8-byte binary send mark before
+        #: each text message (``control`` with ``sent_clock``, ``rigctl``
+        #: with version 2). The mark never reaches a handler.
+        self.sent_clock = False
+        self._pending_mark: int | None = None
+        #: What ``recv()`` just returned: whether its text carried a mark
+        #: that judged stale, whether it carried a mark at all, and its age
+        #: in ms (``None`` when it carried no mark). Set inside ``recv()``
+        #: from the dequeued item, so a queued burst cannot shift them.
+        self.last_text_stale = False
+        self.last_text_stamped = False
+        self.last_text_age_ms: float | None = None
         for source in self._channels():
             self._listen(source)
 
@@ -156,6 +175,21 @@ class WebRtcDataChannelConnection(CloseNotifier):
         def _on_message(message: str | bytes) -> None:
             if self._closed:
                 return
+            if self.sent_clock and isinstance(message, bytes):
+                try:
+                    self._pending_mark = decode_sent_mark(message)
+                except ValueError:
+                    # Not the 8-byte mark: on a stamped channel no other
+                    # binary arrives client to server, so it is ignored
+                    # instead of closing the channel.
+                    logger.debug(
+                        "WebRTC: ignoring malformed send mark on %r", source.label
+                    )
+                    return
+                else:
+                    # A send mark, not a message: it never reaches a
+                    # handler and counts against no queue limit.
+                    return
             rigctl = self._rigctl_send_ready is not None
             if rigctl and (
                 self._rigctl_attach_pending or len(message) > RIGCTL_MAX_FRAME_BYTES
@@ -177,7 +211,24 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if rigctl and len(payload) > RIGCTL_MAX_FRAME_BYTES:
                 self.abort()
                 return
-            self._queue.put_nowait((opcode, payload))
+            stale, stamped, age_ms = self._judge_text(opcode)
+            self._queue.put_nowait((opcode, payload, stale, stamped, age_ms))
+
+    def _judge_text(self, opcode: int) -> tuple[bool, bool, float | None]:
+        """Judge the text message arriving now against the pending mark.
+
+        Only a text message consumes the mark (it marks the NEXT text
+        message only). Without a mark — or without the peer link —
+        nothing is judged by this rule.
+        """
+        mark, self._pending_mark = self._pending_mark, None
+        if opcode != WS_OP_TEXT or mark is None:
+            return False, False, None
+        link = self.peer_link
+        if link is None:
+            return False, False, None
+        link.note_stamp(mark)
+        return link.is_stale(mark), True, link.age_ms(mark)
 
         def _on_close() -> None:
             self._mark_closed()
@@ -225,6 +276,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
         Blocks until a message is available. Raises :class:`EOFError` on
         clean close (channel/PC closed), matching ``WebSocketConnection``.
+        What this message judged is visible afterwards on
+        :attr:`last_text_stale`, :attr:`last_text_stamped` and
+        :attr:`last_text_age_ms`.
         """
         if self._closed and self._queue.empty():
             raise EOFError("data channel closed")
@@ -233,7 +287,10 @@ class WebRtcDataChannelConnection(CloseNotifier):
             self._closed and self._rigctl_send_ready is not None
         ):
             raise EOFError("data channel closed")
-        opcode, payload = item  # type: ignore[misc]
+        opcode, payload, stale, stamped, age_ms = item  # type: ignore[misc]
+        self.last_text_stale = stale
+        self.last_text_stamped = stamped
+        self.last_text_age_ms = age_ms
         return opcode, payload
 
     async def send_text(self, text: str) -> None:

@@ -430,7 +430,11 @@ without a major version.
   (`ClientChannelParams.to_attach_frame` / `from_attach_frame`,
   `ChannelAttachedAck.encode` / `from_frame`, `ChannelKind`); compressed
   control texts for a client that asks (`encode_deflated_text` /
-  `decode_deflated_text`, `TEXT_DEFLATE_MAX_BYTES`); the K5
+  `decode_deflated_text`, `TEXT_DEFLATE_MAX_BYTES`); stamped texts for a
+  client that sends them (`encode_sent_mark` / `decode_sent_mark`: the
+  client's monotonic ms, 8 bytes big-endian before each `control` text
+  with `sent_clock`, or each `rigctl` v2 text; `REQ_HEAD.sent_ms` on
+  `api`); the K5
   data-channel set (`DATA_CHANNELS` of `DataChannelSpec`, `DataChannelLabel`:
   `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`, `rigctl`
   — `rigctl` is ordered, reliable and text-only); the

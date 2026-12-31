@@ -3491,7 +3491,7 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
             "127.0.0.1", stack.web.port, "/api/v1/capabilities"
         )
         assert status == 200
-        assert json.loads(body)["webrtc"]["rigctl_versions"] == [1]
+        assert json.loads(body)["webrtc"]["rigctl_versions"] == [1, 2]
         await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         await other.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)
