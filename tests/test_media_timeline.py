@@ -1,0 +1,256 @@
+"""Playback by media position (MOR-6858): replayed arrivals on a simulated clock.
+
+The source sound is a ramp that names its own millisecond, so the output itself
+tells which moment of the radio it carries. Nothing here waits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from collections.abc import Callable, Iterable
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from rigplane.audio.backend import AudioDeviceId, PortAudioBackend
+from rigplane.audio.media_clock import MediaSpan
+from rigplane.audio.media_timeline import MediaTimeline
+
+RATE = 48_000
+FRAME = RATE // 50
+MS = RATE // 1000
+NETWORK_S = 0.03
+
+
+def _sound(start: int, count: int) -> np.ndarray:
+    return (1 + np.arange(start, start + count) // MS % 32_000).astype(np.int16)
+
+
+class Played:
+    """What came out: for every millisecond the source millisecond, or 0."""
+
+    def __init__(self, output: np.ndarray, timeline: MediaTimeline, ppm: float) -> None:
+        self.timeline = timeline
+        self.marks = output[MS // 2 :: MS].astype(int)
+        # Output time on the source's clock.
+        self.at_ms = np.arange(len(self.marks)) / (1 + ppm * 1e-6)
+        self.heard = self.marks > 0
+        self.first = int(np.argmax(self.heard))
+
+    def silence_ms(self, start_s: float = 0.0) -> int:
+        after = np.arange(len(self.marks)) >= max(self.first, start_s * 1000)
+        return int((after & ~self.heard).sum())
+
+    def delay_ms(self, start_s: float = 0.0, end_s: float = 1e9) -> tuple[float, float]:
+        part = self.heard & (self.at_ms >= start_s * 1000) & (self.at_ms < end_s * 1000)
+        delay = (self.at_ms - (self.marks - 1) + 16_000) % 32_000 - 16_000
+        return float(delay[part].min()), float(delay[part].max())
+
+
+def _replay(
+    arrivals: Iterable[tuple[float, int]],
+    seconds: float,
+    *,
+    ppm: float = 0.0,
+    generation: Callable[[int], int] = lambda _index: 1,
+) -> Played:
+    """Play ``(arrival time, frame number)``; the device clock runs ``ppm`` fast."""
+    timeline = MediaTimeline(np, RATE, 1)
+    queue = sorted(arrivals)
+    blocks: list[np.ndarray] = []
+    step = 0.02 / (1 + ppm * 1e-6)
+    place = 0
+    for block in range(int(seconds / step)):
+        now = block * step
+        while place < len(queue) and queue[place][0] <= now:
+            at, index = queue[place]
+            place += 1
+            span = MediaSpan(generation(index), index * FRAME, FRAME)
+            timeline.write(at, span, _sound(index * FRAME, FRAME).reshape(-1, 1))
+        out = timeline.read(now, FRAME)
+        blocks.append(np.zeros(FRAME, np.int16) if out is None else out[:, 0])
+    return Played(np.concatenate(blocks), timeline, ppm)
+
+
+def _on_time(count: int) -> list[tuple[float, int]]:
+    return [((index + 1) * 0.02 + NETWORK_S, index) for index in range(count)]
+
+
+def test_an_undisturbed_stream_plays_unbroken_at_one_delay() -> None:
+    played = _replay(_on_time(1500), 30)
+    assert played.silence_ms() == 0
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert 300 <= low <= 360
+
+
+def test_a_lost_frame_is_silence_of_its_own_length_and_moves_nothing() -> None:
+    chance = random.Random(11)
+    arrivals = [
+        item for item in _on_time(3000) if item[1] < 50 or chance.random() >= 0.03
+    ]
+    lost = 3000 - len(arrivals)
+    assert lost > 50
+    played = _replay(arrivals, 60)
+    assert played.silence_ms() == 20 * lost
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+def test_repeated_and_reordered_frames_play_once_in_their_place() -> None:
+    arrivals = _on_time(1000)
+    arrivals += [(at + 0.005, index) for at, index in arrivals[::7]]
+    arrivals = [(at + 0.05 * (index % 11 == 0), index) for at, index in arrivals]
+    played = _replay(arrivals, 20)
+    assert played.silence_ms() == 0
+    low, high = played.delay_ms()
+    assert high - low <= 1
+
+
+def test_an_old_first_burst_does_not_set_the_delay() -> None:
+    arrivals = [(max(at, 0.53), index) for at, index in _on_time(1000)]
+    clean = _replay(_on_time(1000), 20)
+    played = _replay(arrivals, 20)
+    assert played.delay_ms(2)[1] <= clean.delay_ms(2)[1] + 1
+
+
+def test_sound_held_back_by_a_cut_is_not_played_afterwards() -> None:
+    """Lead D's rows: today's player starts with 0.3-0.5 s of sound that is 5 s old."""
+    arrivals = [
+        (15.0 + (index - 500) * 0.001 if 10 <= at < 15 else at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    # Silent only while nothing on time was there: the cut less the buffer.
+    assert 4600 <= played.silence_ms() <= 5000
+    assert played.silence_ms(15.4) == 0
+    assert played.timeline.anchors == 1
+
+
+def test_a_path_that_stays_slower_is_followed_once() -> None:
+    arrivals = [(at + 0.45 * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(33) == 0
+    low, high = played.delay_ms(33)
+    assert high - low <= 1
+    assert played.silence_ms() <= 11_000
+
+
+def test_a_short_slow_spell_does_not_move_the_cursor() -> None:
+    arrivals = [(at + 0.45 * (20 < at < 22), index) for at, index in _on_time(2000)]
+    played = _replay(arrivals, 40)
+    assert played.timeline.anchors == 1
+    low, high = played.delay_ms()
+    assert high - low <= 1
+
+
+def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
+    """The source went on while the consumer stood still, for example asleep."""
+    arrivals = [(at, index + 250 * (index >= 500)) for at, index in _on_time(1000)]
+    played = _replay(arrivals, 20)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(11.5) == 0
+
+
+@pytest.mark.parametrize("ppm", [150.0, -150.0])
+def test_a_device_clock_that_drifts_keeps_the_delay_without_breaks(ppm: float) -> None:
+    played = _replay(_on_time(15_000), 299, ppm=ppm)
+    assert played.silence_ms() == 0
+    low, high = played.delay_ms()
+    assert high - low <= 12
+
+
+def test_a_newer_generation_starts_anew_and_the_older_one_is_over() -> None:
+    arrivals = [*_on_time(1000), (10.5, 480)]  # a straggler of the first generation
+    played = _replay(arrivals, 20, generation=lambda index: 1 + (index >= 500))
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(10.5) == 0
+    assert played.timeline.late_samples >= FRAME
+
+
+def test_waiting_audio_stays_bounded_while_the_device_does_not_ask() -> None:
+    timeline = MediaTimeline(np, RATE, 1)
+    for at, index in _on_time(5000):
+        timeline.write(
+            at, MediaSpan(1, index * FRAME, FRAME), np.ones((FRAME, 1), np.int16)
+        )
+    assert len(timeline._waiting) <= 16
+
+
+# -- the output stream ------------------------------------------------------
+
+
+class _Device:
+    def __init__(self) -> None:
+        self.callback: Any = None
+        self.OutputStream = self._open
+
+    def _open(self, **kwargs: Any) -> SimpleNamespace:
+        self.callback = kwargs["callback"]
+        return SimpleNamespace(
+            start=lambda: None, stop=lambda: None, close=lambda: None
+        )
+
+
+def test_the_output_stream_plays_stereo_by_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(
+        "rigplane.audio.backend.time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    device = _Device()
+    stream = PortAudioBackend(dependency_loader=lambda: (device, np)).open_tx(
+        AudioDeviceId(0), sample_rate=RATE, channels=2, playout="timeline"
+    )
+
+    def play() -> np.ndarray:
+        block = np.full((FRAME, 2), 7, np.int16)
+        device.callback(block, FRAME, None, None)
+        return block
+
+    async def run() -> None:
+        await stream.start()
+        assert not play().any()
+        for index in range(100):
+            clock[0] += 0.02
+            if index != 60:
+                mono = _sound(index * FRAME, FRAME)
+                frame = np.stack([mono, -mono], axis=1).tobytes()
+                # A concealed unit can hold more than its position covers.
+                await stream.write_media(
+                    frame + frame[:400], MediaSpan(1, index * FRAME, FRAME)
+                )
+            block = play()
+            if index > 20:
+                assert (block[:, 1] == -block[:, 0]).all()
+        health = stream.write_health
+        assert health.callback_silence_audio_ms == 20.0
+        assert (health.callback_underrun_events, health.refill_events) == (1, 0)
+        assert health.fill_target_ms == 300.0
+        with pytest.raises(RuntimeError, match="write_media"):
+            await stream.write(b"\x00\x00\x00\x00")
+        await stream.discard_queued()
+        assert not play().any()
+        await stream.stop()
+
+    asyncio.run(run())
+
+
+def test_other_streams_refuse_positions() -> None:
+    stream = PortAudioBackend(dependency_loader=lambda: (_Device(), np)).open_tx(
+        AudioDeviceId(0), sample_rate=RATE, channels=1
+    )
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="timeline"):
+            await stream.write_media(b"\x00\x00", MediaSpan(1, 0, 1))
+
+    asyncio.run(run())

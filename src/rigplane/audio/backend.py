@@ -38,6 +38,8 @@ from ._usb_holder import (
     find_holder,
     holder_info,
 )
+from .media_clock import MediaSpan
+from .media_timeline import TARGET_S, MediaTimeline
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +82,13 @@ TxPlayoutPolicy = Literal["adaptive", "immediate"]
 device clock drift — the RX playback sinks (radio → speakers / virtual cable).
 ``"immediate"`` keeps the free-running ring so a freshly written frame
 plays on the very next callback — the host-to-radio TX paths.
+"""
+
+OutputPlayoutPolicy = TxPlayoutPolicy | Literal["timeline"]
+"""Playback policy of an output stream from ``open_tx`` (MOR-6858).
+
+``"timeline"`` plays every sample at the position its source gave it, see
+:mod:`rigplane.audio.media_timeline`. Such a stream takes ``write_media`` only.
 """
 
 CaptureMode = Literal["shared", "exclusive-preferred"]
@@ -478,7 +487,7 @@ class AudioBackend(Protocol):
         sample_rate: int = 48_000,
         channels: int = 1,
         frame_ms: int = 20,
-        playout: TxPlayoutPolicy = "adaptive",
+        playout: OutputPlayoutPolicy = "adaptive",
     ) -> TxStream: ...
 
     def open_duplex(
@@ -1427,6 +1436,10 @@ class _PortAudioTxStream:
       overflowing enqueue drops the oldest queued frames one at a time. A
       freshly written frame plays on the next callback, which TX paths
       (PTT release promptness) require.
+
+    ``"timeline"`` (MOR-6858) replaces the ring by a :class:`MediaTimeline`: the
+    producer gives positions through :meth:`write_media`, and what is missing or
+    late plays as silence of the same length instead of moving the rest.
     """
 
     def __init__(
@@ -1438,7 +1451,7 @@ class _PortAudioTxStream:
         channels: int,
         blocksize: int,
         *,
-        playout: TxPlayoutPolicy = "adaptive",
+        playout: OutputPlayoutPolicy = "adaptive",
         capture_policy: _CapturePolicy | None = None,
     ) -> None:
         self._sd = sd
@@ -1515,6 +1528,9 @@ class _PortAudioTxStream:
             self._adaptive_dry_frames = 0
             self._adaptive_dry_report: tuple[int, int] | None = None
             self._reset_adaptive_window()
+        self._timeline = (
+            MediaTimeline(_np, sample_rate, channels) if playout == "timeline" else None
+        )
 
     @property
     def running(self) -> bool:
@@ -1523,6 +1539,8 @@ class _PortAudioTxStream:
     @property
     def write_health(self) -> TxStreamHealth:
         with self._lock:
+            if self._timeline is not None:
+                return self._timeline_health_locked(self._timeline)
             buffered_audio_ms = self._audio_ms_for_bytes(self._buffered_bytes)
             return TxStreamHealth(
                 queued_frames=len(self._frame_lengths),
@@ -1559,6 +1577,31 @@ class _PortAudioTxStream:
                     else None
                 ),
             )
+
+    def _timeline_health_locked(self, timeline: MediaTimeline) -> TxStreamHealth:
+        def ms(samples: int) -> float:
+            return round(1000.0 * samples / self._sample_rate, 3)
+
+        return TxStreamHealth(
+            frames_queued=self._frames_queued,
+            write_attempts=self._write_attempts,
+            writes_completed=self._writes_completed,
+            write_failures=self._write_failures,
+            enqueued_audio_ms=round(self._queued_audio_ms, 3),
+            buffered_audio_ms=ms(timeline.buffered),
+            callback_output_audio_ms=round(self._written_audio_ms, 3),
+            dropped_audio_ms=ms(timeline.late_samples + timeline.early_samples),
+            callback_underrun_audio_ms=ms(timeline.silent_samples),
+            callback_underrun_events=timeline.gaps,
+            callback_errors=self._callback_errors,
+            callback_status_flags=dict(self._callback_status_flags),
+            last_error=self._last_error,
+            discard_events=self._discard_events,
+            refill_events=max(0, timeline.anchors - 1),
+            playback_read_ratio=round(timeline.ratio, 6),
+            fill_target_ms=1000.0 * TARGET_S,
+            callback_silence_audio_ms=ms(timeline.silent_samples),
+        )
 
     async def start(self) -> None:
         if self.running or self._stream is not None:
@@ -1637,6 +1680,8 @@ class _PortAudioTxStream:
                 else ""
             )
             raise RuntimeError(f"TX stream is not running.{detail}")
+        if self._timeline is not None:
+            raise RuntimeError("A timeline stream takes audio through write_media()")
         if not frame:
             return
 
@@ -1756,6 +1801,34 @@ class _PortAudioTxStream:
                 total_dropped,
             )
 
+    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
+        """Queue PCM s16le audio for playback at its position.
+
+        ``span`` counts samples per channel at this stream's rate. A frame may
+        hold more than its span covers (a concealed unit that reaches into the
+        next one); the rest is not played.
+        """
+        timeline = self._timeline
+        if timeline is None:
+            raise RuntimeError("Only a timeline stream plays by position")
+        if not self.running:
+            raise RuntimeError("TX stream is not running.")
+        pcm = self._np.frombuffer(frame, self._np.int16).reshape(-1, self._channels)
+        pcm = pcm[: span.samples]
+        with self._lock:
+            anchors = timeline.anchors
+            timeline.write(time.monotonic(), span, pcm)
+            self._frames_queued += 1
+            self._queued_audio_ms += 1000.0 * len(pcm) / self._sample_rate
+            moved = timeline.anchors != anchors
+            buffered = timeline.buffered
+        if moved:
+            logger.info(
+                "portaudio-tx: timeline set again anchors=%d buffered_ms=%.1f",
+                anchors + 1,
+                1000.0 * buffered / self._sample_rate,
+            )
+
     async def discard_queued(self) -> int:
         """Drop every playback frame queued but not yet handed to the device.
 
@@ -1767,6 +1840,10 @@ class _PortAudioTxStream:
         if not self.running:
             return 0
         with self._lock:
+            if self._timeline is not None:
+                self._timeline.clear()
+                self._discard_events += 1
+                return 0
             dropped_writes = len(self._frame_lengths)
             dropped_bytes = self._buffered_bytes
             if not dropped_writes and not dropped_bytes:
@@ -1795,7 +1872,11 @@ class _PortAudioTxStream:
                     f"output buffer is {len(dest)} bytes, expected {byte_count}"
                 )
             with self._lock:
-                if self._playout == "adaptive":
+                if self._timeline is not None:
+                    block = self._timeline.read(time.monotonic(), frames)
+                    dest[:] = b"\x00" * byte_count if block is None else block.tobytes()
+                    consumed_bytes = 0 if block is None else byte_count
+                elif self._playout == "adaptive":
                     fill_before = self._buffered_bytes
                     consumed_bytes = self._playback_block_locked(dest, frames)
                     # Interpolation fills the entire output even when the
@@ -2101,6 +2182,8 @@ class _PortAudioTxStream:
     def _clear_buffer(self) -> None:
         with self._lock:
             self._discard_locked()
+            if self._timeline is not None:
+                self._timeline.clear()
             if self._playout == "adaptive":
                 self._adaptive_dry_fill_bytes = None
                 self._adaptive_dry_frames = 0
@@ -2522,7 +2605,7 @@ class PortAudioBackend:
         sample_rate: int = 48_000,
         channels: int = 1,
         frame_ms: int = 20,
-        playout: TxPlayoutPolicy = "adaptive",
+        playout: OutputPlayoutPolicy = "adaptive",
     ) -> TxStream:
         sd, np = self._ensure_deps()
         blocksize = (sample_rate * frame_ms) // 1000
@@ -2741,7 +2824,7 @@ class FakeTxStream:
         device: int | None = None,
         exclusive: dict[int, object] | None = None,
         block_open: Callable[[], None] | None = None,
-        playout: TxPlayoutPolicy = "adaptive",
+        playout: OutputPlayoutPolicy = "adaptive",
     ) -> None:
         self._running = False
         self._device = device
@@ -3088,7 +3171,7 @@ class FakeAudioBackend:
         sample_rate: int = 48_000,
         channels: int = 1,
         frame_ms: int = 20,
-        playout: TxPlayoutPolicy = "adaptive",
+        playout: OutputPlayoutPolicy = "adaptive",
     ) -> FakeTxStream:
         if not any(d.id == device for d in self._devices):
             raise ValueError(f"Unknown device id {device}")
@@ -3167,6 +3250,7 @@ __all__ = [
     "portaudio_native_access",
     "RxStreamHealth",
     "RxStream",
+    "OutputPlayoutPolicy",
     "TxPlayoutPolicy",
     "TxStream",
     "TxOutputHealth",
