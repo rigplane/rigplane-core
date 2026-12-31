@@ -66,6 +66,36 @@ rigplane probe
 
 Then follow steps 5 to 8 above.
 
+### Experimental IC-7110 USB probe (Core)
+
+This profile records CI-V replies only. It has been tested with simulated
+frames and still needs a physical IC-7110 check. It is available by explicit
+name in `rigplane probe` only. It does not enable automatic detection,
+the control UI, LAN, audio, tuning, PTT or transmission.
+
+Use the RF unit or controller **Serial Port A (CI-V)** over USB-C. For the
+controller choose **COM** under **USB (Controller)** on FUNCTION screen 2.
+Check that the radio uses its default CI-V address `0xBA` and that USB
+control lines are not assigned to keying. Close other radio software.
+Replace `COM5` with your local serial port.
+
+```shell
+rigplane probe IC-7110 --port COM5
+```
+
+The probe requests the transceiver ID (`19 00`), current frequency (`03`)
+and mode with filter (`04`). Some reads repeat for the before and after
+snapshots. It skips receiver switching, unknown commands and memory reads.
+The `--checks` and `--include-private` options are unavailable. The JSON
+records raw replies. The guide gives no expected model ID bytes, so
+`identity_matches_profile` remains false even if the radio responds.
+For hardware acceptance, compare the frequency, mode and filter replies
+with the display, record the firmware and USB connection used, and check
+that the station remained in receive throughout.
+
+Source: [Icom IC-7110 CI-V Reference Guide](https://www.icomjapan.com/support/manual/4823/),
+pp. 3–5, command table and p. 21.
+
 ### If something goes wrong
 
 - **"No radio found":** check the radio is on, the USB cable is firmly connected and that RigPlane Pro is closed. If it still finds nothing, tell us your radio model and send us what the window says.

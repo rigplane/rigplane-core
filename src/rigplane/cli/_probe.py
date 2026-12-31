@@ -31,7 +31,7 @@ from rigplane.backends.discovery import RadioDiscoveryResult, discover_serial_ra
 from rigplane.cli._models import match_rig
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, command_carries_sub
 from rigplane.core.serial_open import open_serial_port
-from rigplane.profiles.rig_loader import RigConfig
+from rigplane.profiles.rig_loader import RigConfig, discover_rigs
 from rigplane.probe import render
 from rigplane.probe.checks import ASK_TIMEOUT_S, ChecksRequest
 from rigplane.probe.journal import (
@@ -67,6 +67,10 @@ __all__ = [
 ]
 
 _SUPPORTED = ("civ", "yaesu_cat")
+
+# Probe-only profiles never join the runtime model registry. Limit all phases,
+# including snapshots and identity, to the documented CI-V read bodies.
+_USB_READS = frozenset((b"\x03", b"\x04", b"\x19\x00"))
 
 
 class UnknownProfileError(ValueError):
@@ -302,12 +306,16 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
     return _OwnedExchange(exchange, writer)
 
 
-async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
+async def _civ_exchange(
+    reader: Any, writer: Any, radio_addr: int, *, probe_only: bool = False
+) -> Exchange:
     last_sent: bytes | None = None
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
         nonlocal last_sent
         if request:
+            if probe_only and request not in _USB_READS:
+                raise OSError("Refusing undocumented probe request")
             command, rest = request[0], request[1:]
             if command_carries_sub(command) and rest:
                 sub, data = rest[0], rest[1:]
@@ -319,11 +327,18 @@ async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
             writer.write(last_sent)
             await writer.drain()
         try:
-            while True:
-                raw: bytes = await asyncio.wait_for(reader.readuntil(b"\xfd"), timeout)
-                if raw == last_sent:
-                    continue  # USB echo of our own frame, not the answer
-                return raw
+            # One deadline for the whole reply, including echoes or traffic
+            # from another station on the same CI-V bus.
+            async with asyncio.timeout(timeout):
+                while True:
+                    raw: bytes = await reader.readuntil(b"\xfd")
+                    if raw == last_sent:
+                        continue
+                    if probe_only and not raw.startswith(
+                        bytes((0xFE, 0xFE, CONTROLLER_ADDR, radio_addr))
+                    ):
+                        continue
+                    return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -575,6 +590,7 @@ async def execute(
     open_folder: Callable[[Path], None] | None = None,
     documents_dir: Callable[[], Path] | None = None,
     checks: bool = False,
+    probe_only: bool = False,
     check_lines: Lines | None = None,
 ) -> int:
     """Run the probe end to end; return the process exit code.
@@ -613,6 +629,9 @@ async def execute(
         config, include_private=include_private, siblings=sibling_configs
     )
     items = list(plan.asked)
+    if probe_only:
+        # Omit synthetic unknown-command probes and dual-receiver wrappers.
+        items = [item for item in items if item.body in _USB_READS]
     window = timeout_s
     if window is None:
         window = CIV_TIMEOUT_S if config.protocol_type == "civ" else CAT_TIMEOUT_S
@@ -855,7 +874,8 @@ def add_probe_arguments(p: argparse.ArgumentParser) -> None:
         "profile",
         nargs="?",
         default=None,
-        help="Radio model from `rigplane models` (omit to scan USB for it)",
+        help="Radio model from `rigplane models` (omit to scan USB for it) "
+        "or experimental IC-7110 (read-only, requires --port)",
     )
     p.add_argument(
         "--port",
@@ -953,6 +973,38 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
     if port is not None and profile is None:
         print(render.port_without_profile_message(prog))
         return 2
+    rigs_dir = _rigs_dir()
+    probe_only = False
+    if profile is not None and match_rig(rigs, profile) is None:
+        # Only an explicit name can select a probe-only profile. Never offer
+        # it to auto-discovery or as a source of commands for other radios.
+        try:
+            candidates = discover_rigs(rigs_dir / "probe")
+        except RigLoadError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        candidate = match_rig(candidates, profile)
+        if candidate is not None:
+            if (
+                not port
+                or not port.strip()
+                or "://" in port
+                or args.address not in (None, candidate.civ_addr)
+                or getattr(args, "checks", False)
+                or args.include_private
+                or candidate.protocol_type != "civ"
+            ):
+                print(
+                    f"{candidate.model}: use --port with a local USB serial device "
+                    f"at CI-V 0x{candidate.civ_addr:02X}. No --checks or --include-private."
+                )
+                return 2
+            print(
+                f"{candidate.model}: experimental read-only USB probe. Hardware unverified."
+            )
+            probe_only = True
+            rigs_dir = rigs_dir / "probe"
+            rigs = candidates
     if profile is not None and port is not None:
         try:
             config = resolve_config(profile, rigs)
@@ -964,7 +1016,6 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
             return 2
         baud = args.baud if args.baud is not None else config.default_baud
         device = port
-        rigs_dir = _rigs_dir()
         toml_bytes = profile_source_bytes(rigs_dir, config)
 
         async def factory() -> Exchange:
@@ -973,7 +1024,7 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
                 return await _yaesu_exchange(reader, writer)
             addr = args.address if args.address is not None else config.civ_addr
             reader, writer = await open_serial_port(device, baudrate=baud)
-            return await _civ_exchange(reader, writer, addr)
+            return await _civ_exchange(reader, writer, addr, probe_only=probe_only)
 
         return asyncio.run(
             execute(
@@ -988,6 +1039,7 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
                 is_tty=sys.stdin.isatty(),
                 ask=lambda prompt: input(prompt),
                 exchange_factory=factory,
+                probe_only=probe_only,
                 sibling_configs=list(rigs.values()),
                 checks=getattr(args, "checks", False),
             )
