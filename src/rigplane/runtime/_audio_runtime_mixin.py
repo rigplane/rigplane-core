@@ -112,14 +112,15 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def stop_rx(self) -> None:
         """Stop receiving audio from the radio (codec-neutral)."""
         self._opus_rx_user_callback = None
-        if self._audio_stream is not None:
-            await self._audio_stream.stop_rx()
-        # The RX loop was the only reader of this queue. Incoming data
-        # packets are RX audio; discard them so an idle stream cannot fill
-        # the queue. Pings and retransmits are still handled.
+        # Close the queue before awaiting the RX reader: the stream turns
+        # IDLE first, so a concurrent start_rx in the await window would
+        # otherwise inherit the discard flag set by this stale stop.
         audio_transport = getattr(self, "_audio_transport", None)
         if audio_transport is not None:
             audio_transport._discard_data_packets = True
+            audio_transport.discard_pending_audio()
+        if self._audio_stream is not None:
+            await self._audio_stream.stop_rx()
 
     async def start_tx(self) -> None:
         """Open the TX path, resolving format from the negotiated contract.
@@ -132,6 +133,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
+        self.refuse_tx_if_receive_only("start_tx")
         if self.audio_tx_codec == AudioCodec.PCM_1CH_16BIT:
             await self.start_audio_tx_pcm()
         else:
@@ -191,6 +193,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             await self._start_tx_stream_locked()
 
     async def _start_tx_stream_locked(self) -> None:
+        self.refuse_tx_if_receive_only("start_tx")
         self._check_connected()
         previous_stream = self._audio_stream
         await self._ensure_audio_transport(reestablish=False)
@@ -473,6 +476,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             AudioCodecBackendError: If TX codec is Opus and backend is unavailable.
             AudioFormatError: If PCM format is unsupported.
         """
+        self.refuse_tx_if_receive_only("start_audio_tx_pcm")
         contract = getattr(self, "_audio_stream_contract", None)
         if sample_rate is None:
             sample_rate = getattr(contract, "tx_sample_rate_hz", None) or getattr(
@@ -584,6 +588,9 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
+        if tx_enabled:
+            # Refused before the receive half starts, not after it.
+            self.refuse_tx_if_receive_only("start_audio_opus")
         async with self._audio_tx_admission_lock:
             await self.start_audio_rx_opus(rx_callback, jitter_depth=jitter_depth)
             if tx_enabled:
