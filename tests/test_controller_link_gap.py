@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -24,7 +25,11 @@ from test_web_controller import Writer, request, station  # noqa: F401
 from test_web_managed_tx_ingress import heartbeat_channel  # noqa: F401
 
 from rigplane.capabilities import CAP_CW, CAP_TUNER
-from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.controller_authority import (
+    ControllerAuthority,
+    received_in_doubt,
+)
+from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.api_channel import (
@@ -254,6 +259,37 @@ async def test_a_heartbeat_handled_before_the_request_runs_does_not_admit_it(
     assert payload["error"] == "controller_not_ready"
     radio.send_cw_text.assert_not_awaited()
     assert managed.tx_holder_nowait() is None
+
+
+async def test_a_session_opened_by_an_offer_sent_in_a_gap_does_not_keep_the_doubt(
+    station: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, _ = station
+    controller = server._controller
+    now = [100.0]
+    monkeypatch.setattr(controller, "_clock", lambda: now[0])
+    monkeypatch.setattr(server, "_config", replace(server._config, webrtc_enabled=True))
+    monkeypatch.setattr("rigplane.web.server.webrtc_available", lambda: True)
+    key, ticket = open_session(controller, "a")
+    controller.heartbeat(ticket)
+    now[0] += 5
+    assert controller.link_in_doubt(ticket)
+    seen: list[tuple[bool, object]] = []
+
+    async def channel_task() -> None:
+        seen.append((received_in_doubt.get(), received_work_is_current.get()))
+
+    async def negotiate(*_: Any, **__: Any) -> dict[str, str]:
+        await asyncio.create_task(channel_task())
+        return {"sdp": "answer", "type": "answer"}
+
+    monkeypatch.setattr(
+        server, "_webrtc_session_manager", lambda: SimpleNamespace(negotiate=negotiate)
+    )
+    offer = "/api/v1/transport/webrtc/offer"
+    await request(server, "POST", offer, {"sdp": "offer"}, key=key)
+    assert seen == [(False, None)]
 
 
 @pytest.mark.parametrize("sender", ["new-session", "no-session", "proved-link"])

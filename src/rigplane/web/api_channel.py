@@ -806,7 +806,7 @@ async def _serve_one_http(
     headers: dict[str, str],
     body: bytes,
     peer: tuple[str, int],
-    received: ReceivedWork | None,
+    received: ReceivedWork | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Run one request through the shared HTTP dispatch, in-process.
 

@@ -115,7 +115,7 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
-from ..runtime.local_tx_work import ReceivedWork
+from ..runtime.local_tx_work import ReceivedWork, running_received_work
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
@@ -8658,9 +8658,13 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            # The session outlives this request: negotiate without its
-            # ticket, so no session task ever starts with it.
-            with without_controller_ticket():
+            # The session outlives this request: negotiate without its ticket
+            # and what was judged on its arrival, so no session task ever
+            # starts with them.
+            with (
+                without_controller_ticket(),
+                running_received_work(ReceivedWork(None, False)),
+            ):
                 result = await self._webrtc_session_manager().negotiate(
                     offer.sdp,
                     offer.type,
