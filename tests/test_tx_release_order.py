@@ -143,6 +143,8 @@ async def desk(
     for channel in opened:
         channel.ws.inbox.put_nowait(None)
     await asyncio.gather(*(channel.run for channel in opened))
+    if rig.authority.tx_holder_nowait() is not None:
+        await (await rig.authority.submit_force_off()).wait_settlement()
 
 
 async def test_sibling_cat_release_revokes_a_key_waiting_in_the_queue(
