@@ -622,6 +622,31 @@ async def test_lan_failed_check_is_undone_before_anything_else_happens(
         assert undone in wire
 
 
+@pytest.mark.asyncio
+async def test_lan_select_is_not_resent_after_it_is_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard of a VFO select ends with it, so a late resend is dropped.
+
+    A select that reached the radio after a later one would move the frequency
+    registers under a running write.
+    """
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        guards: list[Any] = []
+        send = radio._send_civ_expect  # noqa: SLF001
+
+        async def record_the_guard(civ: bytes, **kwargs: Any) -> Any:
+            if civ[4] == 0x07:
+                guards.append(kwargs["is_current"])
+                assert guards[-1]()
+            return await send(civ, **kwargs)
+
+        monkeypatch.setattr(radio, "_send_civ_expect", record_the_guard)
+        await radio.set_vfo_slot("B")
+        assert (None, b"\x01") in _frames(fake, 0x07)
+        assert [guard() for guard in guards] == [False]
+
+
 # ── The G7250 over USB serial: unchanged ──────────────────────────────
 
 

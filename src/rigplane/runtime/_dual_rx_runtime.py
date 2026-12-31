@@ -1538,7 +1538,15 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         async def emit() -> None:
             response: CivFrame | None = None
             if confirmed:
-                response = await self._send_civ_expect(civ, label=operation)
+                # As in `_write_absolute_slot_frequency`: no late resend of a
+                # selection that is over.
+                waiting = True
+                try:
+                    response = await self._send_civ_expect(
+                        civ, label=operation, is_current=lambda: waiting
+                    )
+                finally:
+                    waiting = False
                 if parse_ack_nak(response) is not True:
                     raise CommandError(f"Radio rejected VFO slot {norm_slot}")
             else:
