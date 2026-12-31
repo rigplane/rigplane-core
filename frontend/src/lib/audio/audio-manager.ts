@@ -522,6 +522,10 @@ class AudioManager {
       direction: 'rx',
       preferred_rx_codec: preferredRxCodec(),
       client_id: this.clientId,
+      // MOR-6858: this page plays the positioned 0x12 frames at their
+      // position. The station ignores it; Pro's proxy for a remote station
+      // reads it. Never send `rx_timeline` from the page.
+      rx_timeline_player: 1,
       ...this.rxNoiseRequest(),
       ...(getCapabilities()?.capabilities.includes(RX_NOISE_SUPPRESSION_TAG)
         ? { focus: this.rxPlayer.focus } : {}),
