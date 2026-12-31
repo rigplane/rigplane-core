@@ -15,6 +15,8 @@ class TxAbortToken:
     epoch: int
     _fence: object = field(repr=False, compare=False)
     _number: int = field(repr=False, compare=False)
+    #: What was received and waits for admission (a ``TxKey``), if anything.
+    key: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,8 +45,8 @@ class TxAbortFence:
     def epoch(self) -> int:
         return self._epoch
 
-    def issue(self) -> TxAbortToken:
-        token = TxAbortToken(self._epoch, self, self._next_number)
+    def issue(self, key: Any = None) -> TxAbortToken:
+        token = TxAbortToken(self._epoch, self, self._next_number, key)
         self._next_number += 1
         return token
 
@@ -69,8 +71,24 @@ class TxAbortFence:
     def remove(self, token: TxAbortToken) -> bool:
         return self._cancellations.pop(token, None) is not None
 
-    def _is_pending(self, token: TxAbortToken) -> bool:
+    def is_registered(self, token: TxAbortToken) -> bool:
+        """Whether ``token`` is neither cancelled nor removed yet."""
         return token in self._cancellations
+
+    def attach(self, token: TxAbortToken, cancellation: Cancellation) -> bool:
+        """Give a registered token its cancellation; ``False`` once it is gone."""
+        if token not in self._cancellations:
+            return False
+        self._cancellations[token] = (cancellation, self._cancellations[token][1])
+        return True
+
+    def registered(self, *scopes: str | None) -> tuple[TxAbortToken, ...]:
+        """The registered tokens of ``scopes``."""
+        return tuple(
+            token
+            for token, (_cancellation, scope) in self._cancellations.items()
+            if scope in scopes
+        )
 
     def force_off(self) -> Coroutine[Any, Any, TxAbortResult]:
         """Invalidate immediately; await the returned coroutine to finish cleanup."""
@@ -85,13 +103,17 @@ class TxAbortFence:
     def cancel_scope(self, scope: str) -> Coroutine[Any, Any, TxAbortResult]:
         if type(scope) is not str:
             raise TypeError("scope must be a built-in str")
+        return self.cancel(self.registered(scope))
+
+    def cancel(
+        self, tokens: tuple[TxAbortToken, ...]
+    ) -> Coroutine[Any, Any, TxAbortResult]:
+        """Take ``tokens`` out at once; await the coroutine to finish cleanup."""
         cancellations = tuple(
-            (token, cancellation)
-            for token, (cancellation, registered_scope) in self._cancellations.items()
-            if registered_scope == scope
+            (token, self._cancellations.pop(token)[0])
+            for token in tokens
+            if token in self._cancellations
         )
-        for token, _cancellation in cancellations:
-            del self._cancellations[token]
         return self._cancel(self._epoch, cancellations)
 
     @staticmethod

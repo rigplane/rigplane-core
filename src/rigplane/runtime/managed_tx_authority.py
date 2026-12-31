@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import partial
 from typing import Any, Protocol
@@ -26,7 +26,11 @@ from rigplane.runtime.managed_tx_effect_lane import (
     STALE_BEFORE_DISPATCH_ERROR,
     ManagedTxEffectLane,
 )
-from rigplane.runtime.managed_tx_fence import TxAbortFence, TxAbortResult
+from rigplane.runtime.managed_tx_fence import (
+    TxAbortFence,
+    TxAbortResult,
+    TxAbortToken,
+)
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
     ActuationDiagnostic,
@@ -58,7 +62,32 @@ from rigplane.runtime.tx_interlock import RfState
 logger = logging.getLogger(__name__)
 
 ManagedTxChangeListener = Callable[[], None]
-_PttHold = Callable[[bool], bool]
+
+
+@dataclass(eq=False, slots=True)
+class TxChannel:
+    """One connection that can key as ``owner``; compared by identity."""
+
+    owner: str
+    #: A rigctl channel: a sibling's ``T 0`` does not end what it keyed.
+    cat: bool = False
+    #: Set once the transport is gone; its keys no longer count.
+    closed: asyncio.Event | None = None
+
+
+@dataclass(eq=False, slots=True)
+class TxKey:
+    """A received key, registered in the abort fence until it is admitted."""
+
+    channel: TxChannel
+    token: TxAbortToken = field(init=False)
+    provider_generation: int | None
+    expires_at_monotonic: float | None
+    connection_generation: object | None
+    ticket: ControllerTicket | None
+    #: Its owner released after it was received.
+    superseded: bool = False
+    worker: asyncio.Task[Any] | None = None
 
 
 class RadioTxProbe(Protocol):
@@ -340,6 +369,9 @@ class ManagedTxAuthority:
         # Owner of a latched TRANSMIT intent (MOR-3534): the controller session
         # that sent transmit_on, or None for a sessionless one.
         self._transmit_owner: str | None = None
+        # The key that started the current PTT transmission and the effect
+        # epoch it was admitted with; stale once either moved on.
+        self._started_by: tuple[TxKey, int] | None = None
         # MOR-3537: the radio's PTT readback, and the clock reading at which
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
@@ -411,14 +443,18 @@ class ManagedTxAuthority:
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
-        _track_hold: Callable[[_PttHold], None] | None = None,
-        _channel_closed: asyncio.Event | None = None,
-        _if_held: Callable[[], bool] | None = None,
+        channel: TxChannel | None = None,
+        key: TxKey | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
-        """Start a managed-ingress submission with membership installed.
+        """Start one managed key, or release at once.
 
-        Unlike :meth:`submit_ptt`, this synchronous seam guarantees that the
-        authority's canonical fence membership exists before it returns.
+        A release takes effect before this returns (:meth:`_release_ptt`);
+        the returned task only hands out its receipt, so cancelling it leaves
+        the release in flight.
+
+        A key continues ``key``, which its ingress registered with
+        :meth:`receive_key` when the frame arrived; without one it counts as
+        received now.
 
         ``before_on`` (MOR-3821, spec 7.3a) runs inside the admitted key:
         after the intent commits to ``PTT(owner)`` and before the PTT_ON
@@ -432,24 +468,184 @@ class ManagedTxAuthority:
         """
         if before_on is not None and not on:
             raise ValueError("before_on applies only to a key-down")
+        if not on:
+            return self._start_release(channel or TxChannel(owner))
         started = asyncio.get_running_loop().create_future()
-        worker, admitted = (
-            self._begin_positive_operation(
-                "ptt_down",
-                owner,
-                ready=ready,
-                started=started,
-                expires_at_monotonic=expires_at_monotonic,
-                before_on=before_on,
-                track_hold=_track_hold,
-                channel_closed=_channel_closed,
-            )
-            if on
-            else self._begin_ptt_operation(
-                False, owner, ready=ready, _started=started, if_held=_if_held
-            )
+        worker, admitted = self._begin_positive_operation(
+            "ptt_down",
+            owner,
+            ready=ready,
+            started=started,
+            expires_at_monotonic=expires_at_monotonic,
+            before_on=before_on,
+            channel=channel,
+            key=key,
         )
         return self._publish_started_submission(worker, admitted, started)
+
+    def receive_key(
+        self,
+        channel: TxChannel,
+        *,
+        expires_at_monotonic: float | None = None,
+        connection_generation: object | None = None,
+    ) -> TxKey:
+        """Register a key the moment its frame is received (MOR-6862).
+
+        From here on every release of the owner and every forced release
+        cancels it, wherever the frame still waits. Nothing is decided yet:
+        the key is admitted or refused through :meth:`start_ptt_submission`,
+        or given back with :meth:`drop_key`.
+        """
+        ticket = None
+        if self._controller is not None:
+            with contextlib.suppress(ControllerError):
+                ticket = self._controller.capture()
+        key = TxKey(
+            channel,
+            self._provider_generation,
+            expires_at_monotonic,
+            connection_generation,
+            ticket,
+        )
+        key.token = self._abort_fence.issue(key)
+        self._abort_fence.register(key.token, lambda: None, scope=channel.owner)
+        return key
+
+    def drop_key(self, key: TxKey) -> None:
+        """Give back a received key that will not be submitted."""
+        self._abort_fence.remove(key.token)
+
+    def key_is_registered(self, key: TxKey) -> bool:
+        return self._abort_fence.is_registered(key.token)
+
+    def _key_is_live(self, key: TxKey) -> bool:
+        closed, worker = key.channel.closed, key.worker
+        return (
+            self._abort_fence.is_registered(key.token)
+            and (
+                key.expires_at_monotonic is None
+                or self._clock() < key.expires_at_monotonic
+            )
+            and (closed is None or not closed.is_set())
+            and (worker is None or not (worker.done() or worker.cancelling()))
+        )
+
+    def _live_cat_keys(self, owner: str) -> list[TxKey]:
+        return [
+            token.key
+            for token in self._abort_fence.registered(owner)
+            if isinstance(token.key, TxKey)
+            and token.key.channel.cat
+            and self._key_is_live(token.key)
+        ]
+
+    def _transmitting_key(self, owner: str) -> TxKey | None:
+        """The key that started ``owner``'s current PTT transmission."""
+        if self._started_by is None or not self._key_intact_locked(owner):
+            return None
+        key, epoch = self._started_by
+        return key if epoch == self._state.effect_epoch else None
+
+    def sibling_cat_key(self, channel: TxChannel) -> bool:
+        """Whether another CAT channel of the owner keys or is about to."""
+        current = self._transmitting_key(channel.owner)
+        keys = self._live_cat_keys(channel.owner)
+        if current is not None and current.channel.cat:
+            keys.append(current)
+        return any(key.channel is not channel for key in keys)
+
+    def _release_spares(self, channel: TxChannel) -> bool:
+        """Whether a release from ``channel`` leaves the transmission alone.
+
+        Only a CAT release can: it never ends what another CAT channel keyed,
+        and while a CAT key of the owner waits it cancels that key instead.
+        """
+        current = self._transmitting_key(channel.owner)
+        if not channel.cat or current is None or current.channel is channel:
+            return False
+        return current.channel.cat or bool(self._live_cat_keys(channel.owner))
+
+    def _start_release(self, channel: TxChannel) -> asyncio.Task[ManagedTxSubmission]:
+        receipt: ManagedTxSubmission | None = None
+        error: RuntimeError | None = None
+        try:
+            receipt = self._release_ptt(channel)
+        except RuntimeError as exc:  # closed or shutting down
+            error = exc
+
+        async def submit() -> ManagedTxSubmission:
+            if receipt is None:
+                assert error is not None
+                raise error
+            return receipt
+
+        submission = asyncio.create_task(submit())
+        submission.add_done_callback(
+            lambda task: None if task.cancelled() else task.exception()
+        )
+        return submission
+
+    def _release_ptt(self, channel: TxChannel) -> ManagedTxSubmission:
+        """Release at once: cancel older keys, end the transmission if allowed.
+
+        Synchronous on purpose, and safe without ``self._lock``: no block
+        under that lock contains an await, so a call on the event loop never
+        lands inside one (``tests/test_tx_release_order.py`` pins that).
+        """
+        if type(channel.owner) is not str:
+            raise TypeError("PTT requires a bool and a builtin str owner")
+        if not channel.owner:
+            raise ValueError("PTT intent requires an owner token")
+        spares = self._release_spares(channel)
+        for token in self._abort_fence.registered(channel.owner):
+            if isinstance(token.key, TxKey):
+                token.key.superseded = True
+        self.cancel_received(channel.owner)
+        self._require_ingress_open_locked(release=True)
+        if spares:
+            transition = ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
+        else:
+            if (current := self._transmitting_key(channel.owner)) is not None:
+                current.superseded = True
+            ended, _full_force = self._transition_locked("ptt_up", channel.owner)
+            transition = ended or ManagedTxTransition(
+                self._state, ManagedTxOutcome.REJECTED
+            )
+            self._wakeup.wake()
+        return ManagedTxSubmission(
+            transition, self._start_release_effects(transition, full_force=False)
+        )
+
+    def _start_release_effects(
+        self, transition: ManagedTxTransition, *, full_force: bool
+    ) -> _SubmissionCompletion:
+        """Write a committed release in a task no caller can cancel."""
+
+        async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
+            try:
+                return transition, await self._execute(
+                    transition.effects, full_force=full_force
+                )
+            except Exception as exc:
+                logger.exception("managed TX release failed; it will be repeated")
+                settled = None
+                async with self._lock:
+                    for effect in transition.effects:
+                        settled = ActuationSettled(
+                            effect.token,
+                            effect.operation,
+                            ActuationResult.UNCERTAIN,
+                            repr(exc),
+                        )
+                        self._reduce_locked(settled)
+                    self._refresh_retry_locked()
+                    self._wakeup.wake()
+                return transition, settled
+
+        worker = asyncio.create_task(run())
+        self._own_submission(worker)
+        return worker
 
     def _publish_started_submission(
         self,
@@ -490,15 +686,17 @@ class ManagedTxAuthority:
         started: asyncio.Future[None] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
-        track_hold: Callable[[_PttHold], None] | None = None,
-        channel_closed: asyncio.Event | None = None,
+        channel: TxChannel | None = None,
+        key: TxKey | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
         """Register one cancellable positive transition before it can admit."""
         if action not in ("ptt_down", "transmit_on"):
             raise ValueError("positive managed TX action is invalid")
         controller_ticket = None
         if self._controller is not None:
-            controller_ticket = self._controller.capture()
+            controller_ticket = (
+                key.ticket if key is not None else None
+            ) or self._controller.capture()
             self._controller.validate_positive(controller_ticket)
             if controller_ticket.remote and (
                 action != "ptt_down" or controller_ticket.session_id != owner
@@ -518,33 +716,28 @@ class ManagedTxAuthority:
                 raise ValueError("PTT intent requires an owner token")
         if ready is not None and not isinstance(ready, asyncio.Future):
             raise TypeError("positive TX readiness must be an existing Future or Task")
-        generation = self._provider_generation
-        token = self._abort_fence.issue()
-        key_epoch: int | None = None
-
-        def holds(include_pending: bool) -> bool:
-            # Fence membership ends synchronously, including on an external
-            # unkey while admission is still waiting for the command queue.
-            if (
-                include_pending
-                and self._abort_fence._is_pending(token)
-                and not worker.done()
-                and not worker.cancelling()
-                and (channel_closed is None or not channel_closed.is_set())
-            ):
-                return True
-            # An idempotent key has no effect of its own. The epoch also
-            # distinguishes a later key from the same controller session.
-            return key_epoch == self._state.effect_epoch and self._key_intact_locked(
-                owner
+        if action == "ptt_down" and key is None:
+            assert owner is not None
+            key = self.receive_key(
+                channel or TxChannel(owner),
+                expires_at_monotonic=expires_at_monotonic,
             )
+        if key is None:
+            token = self._abort_fence.issue()
+            generation = self._provider_generation
+            channel_closed = None
+        else:
+            token = key.token
+            generation = key.provider_generation
+            channel_closed = key.channel.closed
+            if expires_at_monotonic is None:
+                expires_at_monotonic = key.expires_at_monotonic
 
         admitted: asyncio.Future[ManagedTxTransition] = (
             asyncio.get_running_loop().create_future()
         )
 
         async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
-            nonlocal key_epoch
             execution: asyncio.Task[ActuationSettled | None] | None = None
             try:
                 if started is not None:
@@ -589,9 +782,8 @@ class ManagedTxAuthority:
                                 ManagedTxOutcome.REJECTED,
                                 reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
                             )
-                        if track_hold is not None and transition.effects:
-                            key_epoch = transition.state.effect_epoch
-                    hook_ran = False
+                        if key is not None and transition.effects:
+                            self._started_by = (key, transition.state.effect_epoch)
                     if (
                         before_on is not None
                         and transition.outcome is ManagedTxOutcome.ACCEPTED
@@ -603,17 +795,19 @@ class ManagedTxAuthority:
                         # push can interleave, only this lock's readers and
                         # writers (admission, snapshots, an unkey).
                         transition = await self._prepare_key_inside_admission(
-                            transition, before_on
+                            transition, before_on, expires_at_monotonic
                         )
-                        hook_ran = True
                     async with self._lock:
-                        if (
-                            hook_ran
-                            and transition.outcome is ManagedTxOutcome.ACCEPTED
-                            and not self._key_intact_locked(owner)
+                        if transition.outcome is ManagedTxOutcome.ACCEPTED and (
+                            self._state.intent,
+                            self._state.effect_epoch,
+                        ) != (
+                            transition.state.intent,
+                            transition.state.effect_epoch,
                         ):
-                            # An unkey or force-off committed while the hook
-                            # ran: the stale PTT_ON must not dispatch. The
+                            # A release committed since the block above, while
+                            # the hook ran or this one waited its turn for the
+                            # lock: the stale ON must not dispatch. The
                             # teardown already settled, so report the
                             # rejection without further effects.
                             transition = ManagedTxTransition(
@@ -665,13 +859,13 @@ class ManagedTxAuthority:
         def cancel_pending() -> None:
             worker.cancel()
 
-        try:
+        if key is not None:
+            # A key cancelled since its receipt stays cancelled: ``run`` finds
+            # its token gone and refuses it.
+            self._abort_fence.attach(token, cancel_pending)
+            key.worker = worker
+        else:
             self._abort_fence.register(token, cancel_pending, scope=owner)
-            if track_hold is not None:
-                track_hold(holds)
-        except BaseException:
-            worker.cancel()
-            raise
         return worker, admitted
 
     def _key_intact_locked(self, owner: str | None) -> bool:
@@ -689,6 +883,7 @@ class ManagedTxAuthority:
         self,
         transition: ManagedTxTransition,
         before_on: Callable[[], Awaitable[bool]],
+        expires_at_monotonic: float | None = None,
     ) -> ManagedTxTransition:
         """Run the keying preparation inside the admitted key (spec 7.3a).
 
@@ -696,8 +891,9 @@ class ManagedTxAuthority:
         awaits routing writes whose admission takes it — after the
         admission block committed the intent to ``PTT(owner)`` (so no
         other owner can key meanwhile) and before the PTT_ON effect is
-        dispatched. Bounded by the attempt timeout; a hook the worker's
-        own cancellation interrupts propagates as cancellation, anything
+        dispatched. Bounded by the attempt timeout and the key's deadline;
+        a hook the worker's own cancellation interrupts propagates as
+        cancellation, anything
         else (a falsy return, an exception, a timeout) takes the existing
         "ON rejected before effect" path: the PTT_ON settlement is
         reduced as rejected (intent back to RX, release debt, scheduled
@@ -714,8 +910,11 @@ class ManagedTxAuthority:
         if on_effect is None:
             return transition
         owner = transition.state.intent.owner_token
+        budget = self._attempt_timeout
+        if expires_at_monotonic is not None:
+            budget = min(budget, max(0.0, expires_at_monotonic - self._clock()))
         try:
-            async with asyncio.timeout(self._attempt_timeout):
+            async with asyncio.timeout(budget):
                 prepared = await before_on()
         except TimeoutError:
             error = "before_on timed out"
@@ -775,121 +974,71 @@ class ManagedTxAuthority:
         Production ingress must use :meth:`submit_ptt`; this returns the private
         operation task which the abort fence may cancel before admission.
         """
-        worker, admitted = self._begin_ptt_operation(on, owner, ready=ready)
-        if not on:
-            try:
-                await asyncio.shield(admitted)
-            except asyncio.CancelledError:
-                worker.cancel()
-                await self._drain_cancelled(worker)
-                raise
-        return worker
-
-    def _begin_ptt_operation(
-        self,
-        on: bool,
-        owner: str,
-        *,
-        ready: asyncio.Future[Any] | None = None,
-        _started: asyncio.Future[None] | None = None,
-        if_held: Callable[[], bool] | None = None,
-    ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
-        """Build the one cancellable operation and its admission signal."""
         if type(on) is not bool or type(owner) is not str:
             raise TypeError("PTT requires a bool and a builtin str owner")
-        if not owner:
-            raise ValueError("PTT intent requires an owner token")
         if on:
-            return self._begin_positive_operation(
-                "ptt_down", owner, ready=ready, started=_started
-            )
-        if ready is not None and not isinstance(ready, asyncio.Future):
-            raise TypeError("PTT readiness must be an existing Future or Task")
-        generation = self._provider_generation
-        token = self._abort_fence.issue() if on else None
-        admitted: asyncio.Future[ManagedTxTransition] = (
-            asyncio.get_running_loop().create_future()
-        )
-        if not on:
-            self.cancel_pending_ptt(owner)
+            return self._begin_positive_operation("ptt_down", owner, ready=ready)[0]
+        return self._release_ptt(TxChannel(owner))._completion
 
-        async def run() -> tuple[ManagedTxTransition, ActuationSettled | None]:
-            execution: asyncio.Task[ActuationSettled | None] | None = None
-            try:
-                if _started is not None:
-                    await asyncio.wait((_started,))
-                if on and ready is not None:
-                    await asyncio.wait((ready,))
-                async with self._lock:
-                    # MOR-6828: an unkey is a release; closed ingress stops
-                    # new keying only.
-                    self._require_ingress_open_locked(release=not on)
-                    if if_held is not None and not if_held():
-                        # Acknowledge the unkey while preserving any newer
-                        # hold in the same session.
-                        return ManagedTxTransition(
-                            self._state, ManagedTxOutcome.ACCEPTED
-                        ), None
-                    if token is not None and not (
-                        self._provider_generation == generation
-                        and self._abort_fence.is_current(token)
-                        and self._abort_fence.remove(token)
-                    ):
-                        return ManagedTxTransition(
-                            self._state, ManagedTxOutcome.REJECTED
-                        ), None
-                    transition, full_force = self._transition_locked(
-                        "ptt_down" if on else "ptt_up", owner
-                    )
-                    if transition is None:
-                        transition = ManagedTxTransition(
-                            self._state, ManagedTxOutcome.REJECTED
-                        )
-                    self._wakeup.wake()
-                    execution = asyncio.create_task(
-                        self._execute(transition.effects, full_force=full_force)
-                    )
-                    if not admitted.done():
-                        admitted.set_result(transition)
-                return transition, await asyncio.shield(execution)
-            except asyncio.CancelledError:
-                if execution is not None:
-                    await self._drain_cancelled(execution)
-                raise
-
-        def finished(
-            task: asyncio.Task[tuple[ManagedTxTransition, ActuationSettled | None]],
-        ) -> None:
-            if token is not None:
-                self._abort_fence.remove(token)
-            error = None if task.cancelled() else task.exception()
-            if not admitted.done():
-                if task.cancelled():
-                    admitted.cancel()
-                elif error is not None:
-                    admitted.set_exception(error)
-                else:
-                    admitted.set_result(task.result()[0])
-
-        worker = asyncio.create_task(run())
-        self._own_submission(worker)
-        worker.add_done_callback(finished)
-        if token is not None:
-
-            def cancel_pending() -> None:
-                worker.cancel()
-
-            try:
-                self._abort_fence.register(token, cancel_pending, scope=owner)
-            except BaseException:
-                worker.cancel()
-                raise
-        return worker, admitted
-
-    def cancel_pending_ptt(self, owner: str) -> None:
-        """Revoke this owner's not-yet-admitted keys without waiting."""
+    def cancel_received(self, owner: str) -> None:
+        """Cancel ``owner``'s received, not yet admitted keys; end nothing."""
         self._pending_abort_cleanup.append(self._abort_fence.cancel_scope(owner))
         self._start_abort_cleanup()
+
+    def close_channel(self, channel: TxChannel) -> asyncio.Task[ManagedTxOutcome]:
+        """Cancel the keys of a gone channel and end only what it keyed.
+
+        In effect when this returns; the task only reports the outcome.
+        """
+        self._pending_abort_cleanup.append(
+            self._abort_fence.cancel(
+                tuple(
+                    token
+                    for token in self._abort_fence.registered(channel.owner)
+                    if isinstance(token.key, TxKey) and token.key.channel is channel
+                )
+            )
+        )
+        self._start_abort_cleanup()
+        current = self._transmitting_key(channel.owner)
+        ends = current is not None and current.channel is channel
+        return self._start_owner_end(channel.owner, ends=ends)
+
+    def start_owner_disconnect(self, owner: str) -> asyncio.Task[ManagedTxOutcome]:
+        """End everything ``owner`` keyed or is about to key.
+
+        In effect when this returns; the task only reports the outcome.
+        """
+        self.cancel_received(owner)
+        return self._start_owner_end(owner, ends=self.tx_holder_nowait() == owner)
+
+    def _start_owner_end(
+        self, owner: str, *, ends: bool
+    ) -> asyncio.Task[ManagedTxOutcome]:
+        """Force off for one owner's end, unless shutdown already owns that.
+
+        Unlike the forced release of everything it leaves other owners' keys
+        registered. CW and tune work has no owner and is cancelled as well.
+        """
+        release: _SubmissionCompletion | None = None
+        if ends and not (
+            self._shutdown_requested
+            or self._shutting_down
+            or self._closing
+            or self._closed
+            or self._terminated
+        ):
+            transition = self._force_off_locked(owner)
+            self._wakeup.wake()
+            release = self._start_release_effects(transition, full_force=True)
+
+        async def report() -> ManagedTxOutcome:
+            if release is None:
+                return ManagedTxOutcome.REJECTED
+            ended, _settlement = await asyncio.shield(release)
+            return ended.outcome
+
+        return asyncio.create_task(report())
 
     def _own_submission(self, task: _SubmissionCompletion) -> None:
         self._settlement_tasks.add(task)
@@ -1028,31 +1177,8 @@ class ManagedTxAuthority:
         )
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
-        return await self._disconnect_owner(owner)
-
-    async def _disconnect_owner(
-        self, owner: str, *, if_held: Callable[[], bool] | None = None
-    ) -> ManagedTxOutcome:
-        if if_held is None:
-            self.cancel_pending_ptt(owner)
-        async with self._lock:
-            if (
-                self._shutdown_requested
-                or self._shutting_down
-                or self._closing
-                or self._closed
-                or self._terminated
-            ):
-                return ManagedTxOutcome.REJECTED
-            self._require_ingress_open_locked()
-            if self.tx_holder_nowait() != owner or (
-                if_held is not None and not if_held()
-            ):
-                return ManagedTxOutcome.REJECTED
-            transition = self._force_off_locked()
-            self._wakeup.wake()
-        await self._execute(transition.effects, full_force=True)
-        return transition.outcome
+        """:meth:`start_owner_disconnect`, drained."""
+        return await self.start_owner_disconnect(owner)
 
     async def get_tot_config(self) -> ManagedTxTotConfig:
         async with self._lock:
@@ -1555,9 +1681,13 @@ class ManagedTxAuthority:
                 self._transmit_owner = owner
         return self._reduce_locked(event), False
 
-    def _force_off_locked(self) -> ManagedTxTransition:
+    def _force_off_locked(self, owner: str | None = None) -> ManagedTxTransition:
         self._retry_due = None
-        self._pending_abort_cleanup.append(self._abort_fence.force_off())
+        self._pending_abort_cleanup.append(
+            self._abort_fence.force_off()
+            if owner is None
+            else self._abort_fence.cancel(self._abort_fence.registered(owner, None))
+        )
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())
         )

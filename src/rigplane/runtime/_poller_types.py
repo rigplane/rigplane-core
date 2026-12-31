@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
 from rigplane.core.exceptions import CommandError
@@ -23,13 +23,11 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerTicket
 from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
     ActuationResult,
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
-
-if TYPE_CHECKING:
-    from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
 
 __all__ = [
     "Command",
@@ -1218,6 +1216,12 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     if getattr(outcome, "value", outcome) != "accepted":
         raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     settlement = await receipt.wait_settlement()
+    if settlement is None and any(
+        effect.operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON)
+        for effect in receipt.transition.effects
+    ):
+        # A release displaced this key before its write: nothing was keyed.
+        raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
     if (
@@ -1348,10 +1352,9 @@ def is_tuner_stop(name: object, value: object) -> bool:
 
 @dataclass(slots=True)
 class ControlReleases:
-    """Latest release of each kind, shared by one TX owner's live channels."""
+    """Latest CW and tune stops, shared by one TX owner's live channels."""
 
     owner: str
-    ptt: asyncio.Task[ManagedTxSubmission] | None = None
     stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
 
 

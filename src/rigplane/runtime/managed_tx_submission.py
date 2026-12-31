@@ -27,7 +27,7 @@ from typing import Any
 from ..core.command_dispatch import prepare_command_intent
 from ..core.state_pipeline_contracts import CommandSource
 from ._poller_types import CommandQueue
-from .managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission, _PttHold
+from .managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission, TxChannel
 from .managed_tx_state import ManagedTxOutcome
 
 logger = logging.getLogger(__name__)
@@ -141,9 +141,7 @@ class ManagedPttTracker:
         expires_at_monotonic: float,
         connection_generation: object | None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
-        _track_hold: Callable[[_PttHold], None] | None = None,
-        _channel_closed: asyncio.Event | None = None,
-        _if_held: Callable[[], bool] | None = None,
+        channel: TxChannel | None = None,
     ) -> tuple[asyncio.Task[ManagedTxSubmission], ManagedPttReady | None]:
         """Start one managed key/unkey submission with membership installed.
 
@@ -154,6 +152,9 @@ class ManagedPttTracker:
         queue-captured ``connection_generation`` — an unkey passes None
         and never touches the queue — so a missing generation fails
         closed at execution (``ManagedKeySetupError``), never here.
+
+        ``channel`` names the connection when several key as one owner; a
+        release has taken effect when this returns.
         """
         if not on:
             self._revocation.set()
@@ -169,11 +170,8 @@ class ManagedPttTracker:
         extra: dict[str, Any] = {}
         if before_on is not None:
             extra["before_on"] = before_on
-        if _track_hold is not None:
-            extra["_track_hold"] = _track_hold
-            extra["_channel_closed"] = _channel_closed
-        if _if_held is not None:
-            extra["_if_held"] = _if_held
+        if channel is not None:
+            extra["channel"] = channel
         submission = authority.start_ptt_submission(
             on,
             owner,

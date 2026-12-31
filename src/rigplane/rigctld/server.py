@@ -20,8 +20,7 @@ import inspect
 import logging
 import re
 import time
-from collections.abc import Callable, Coroutine, Sequence
-from functools import partial
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from ..core.acquisition_drain import AcquisitionDrain
@@ -59,7 +58,11 @@ from ..runtime._state_queries import (
     wire_parts_for_query,
 )
 from ..runtime._poller_types import CommandQueue, _rigctl_channel_closed
-from ..runtime.managed_tx_authority import ATTEMPT_TIMEOUT_S, RETRY_DELAY_S
+from ..runtime.managed_tx_authority import (
+    ATTEMPT_TIMEOUT_S,
+    RETRY_DELAY_S,
+    TxChannel,
+)
 from ..runtime.managed_tx_submission import (
     ManagedPttTracker,
     release_managed_session_tx,
@@ -87,7 +90,7 @@ from .utils import get_mode_reader  # noqa: TID251
 if TYPE_CHECKING:
     from ..core.command_service import CommandService
     from ..radio_protocol import Radio
-    from ..runtime.managed_tx_authority import ManagedTxAuthority, _PttHold
+    from ..runtime.managed_tx_authority import ManagedTxAuthority
 
 logger = logging.getLogger(__name__)
 
@@ -147,10 +150,6 @@ def _mode_to_name(mode: object) -> str:
     if isinstance(value, int):
         return getattr(mode, "name", "USB").upper()
     return str(mode).upper()
-
-
-def _holds_ptt(keys: Sequence[_PttHold]) -> bool:
-    return any(holds(False) for holds in keys)
 
 
 def _settle_retirement(
@@ -242,9 +241,6 @@ class RigctldServer:
         # Per-client sliding window for rate limiting: client_id → timestamps
         self._rate_windows: dict[int, list[float]] = {}
         self._channel_owners: dict[str, int] = {}
-        # Holds are live authority checks. The list may still contain keys
-        # that lapsed since the last rigctl command.
-        self._channel_ptt: dict[str, list[_PttHold]] = {}
         # MOR-2890: peer host → monotonic time of its last logged HTTP
         # refusal; throttles the per-connection WARNING below.
         self._http_refusal_logged_at: dict[str, float] = {}
@@ -304,9 +300,12 @@ class RigctldServer:
         )
 
     async def _release_session_tx(
-        self, session_id: str, *, if_held: Callable[[], bool] | None = None
+        self, session_id: str, *, channel: TxChannel | None = None
     ) -> None:
         """Give a departing client's managed TX lease back at teardown.
+
+        With ``channel`` only what that channel keyed ends: the session it
+        joined lives on in its other channels.
 
         The connection id is the owner identity the handler keys under
         (MOR-1014), and this is the teardown hook that makes it releasable: a
@@ -341,10 +340,16 @@ class RigctldServer:
         # ``SESSION_TX_HANDBACK_TIMEOUT_S`` is read at call time so tests
         # pinning the bound keep patching this module.
         release = getattr(self._rig_handler, "release_session_tx", None)
-        if if_held is not None:
+        if channel is not None:
             authority = self._managed_tx_authority
             assert authority is not None
-            release = partial(authority._disconnect_owner, if_held=if_held)
+            close_channel = authority.close_channel
+
+            def close(_session_id: str) -> Awaitable[Any]:
+                return close_channel(channel)
+
+            release = close
+
         await release_managed_session_tx(
             release,
             session_id,
@@ -1259,7 +1264,6 @@ class RigctldServer:
         previous_retirement.set_result(None)
         response_tasks: set[asyncio.Task[None]] = set()
         ptt_submissions: set[asyncio.Task[Any]] = set()
-        channel_unkeys: set[asyncio.Task[Any]] = set()
         # On WebSocket EOF, keep unkey execution alive and cancel reply I/O.
         websocket_unkeys: dict[asyncio.Task[None], asyncio.Future[None]] = {}
         close_waiter = (
@@ -1271,10 +1275,10 @@ class RigctldServer:
         ptt_tracker = ManagedPttTracker()
         abort_link_hold: asyncio.Future[None] = loop.create_future()
         authority = self._managed_tx_authority
-        channel_keys: list[_PttHold] = []
+        tx_channel = TxChannel(session_id, cat=True, closed=channel_closed)
         graceful_quit = False
-        # A TCP client always hands back its own owner. Managed channels
-        # qualify handback against the specific key below.
+        # A TCP client always hands back its own owner. A managed channel
+        # hands back only what it keyed itself.
         release_on_close = owner is None and wire_protocol is None
         # MOR-2890: the HTTP guard inspects only the first non-blank line.
         first_command_line = True
@@ -1296,7 +1300,6 @@ class RigctldServer:
 
         def submission_done(task: asyncio.Task[Any]) -> None:
             ptt_submissions.discard(task)
-            channel_unkeys.discard(task)
             if not task.cancelled():
                 task.exception()
 
@@ -1503,29 +1506,13 @@ class RigctldServer:
                     else:
                         assert self._command_queue is not None
                         assert authority is not None
-                        track_hold = None
-                        if_held = None
-                        if owner is not None:
-                            keys = self._channel_ptt.get(owner)
-                            if keys is not None:
-                                keys[:] = [holds for holds in keys if holds(True)]
-                            if keys:
-                                if keys is not channel_keys:
-                                    schedule_response(
-                                        cmd,
-                                        immediate_response=RigctldResponse(
-                                            error=(
-                                                HamlibError.ERJCTED
-                                                if ptt_on
-                                                else HamlibError.OK
-                                            )
-                                        ),
-                                    )
-                                    continue
-                                if not ptt_on:
-                                    if_held = partial(_holds_ptt, tuple(keys))
-                            if ptt_on:
-                                track_hold = channel_keys.append
+                        if (
+                            ptt_on
+                            and owner is not None
+                            and authority.sibling_cat_key(tx_channel)
+                        ):
+                            schedule_response(cmd, immediate_error=HamlibError.ERJCTED)
+                            continue
                         # Only a key-down captures the connection generation:
                         # an unkey never touches the queue, so it must keep
                         # working after the consumer unbinds (MOR-3821).
@@ -1541,14 +1528,8 @@ class RigctldServer:
                                 if ptt_on
                                 else None
                             ),
-                            _track_hold=track_hold,
-                            _channel_closed=channel_closed,
-                            _if_held=if_held,
+                            channel=tx_channel if owner is not None else None,
                         )
-                        if owner is not None and ptt_on:
-                            self._channel_ptt[owner] = channel_keys
-                        if if_held is not None:
-                            channel_unkeys.add(ptt_submission)
 
                 schedule_response(
                     cmd,
@@ -1592,33 +1573,29 @@ class RigctldServer:
                 self._retire_client_connection(
                     session_id=session_id,
                     release_tx=release_on_close,
-                    channel_hold=partial(_holds_ptt, channel_keys),
-                    unkeys=(
-                        tuple(channel_unkeys)
-                        if graceful_quit
-                        else tuple(closing_unkeys.values())
+                    tx_channel=(
+                        tx_channel
+                        if owner is not None and authority is not None
+                        else None
                     ),
+                    unkeys=tuple(closing_unkeys.values()),
                     client_id=client_id,
                     tasks=tasks,
                     writer=writer,
                 )
             )
             try:
-                try:
-                    await asyncio.shield(retirement)
-                except asyncio.CancelledError:
-                    await retirement
-                    raise
-            finally:
-                if owner is not None and self._channel_ptt.get(owner) is channel_keys:
-                    del self._channel_ptt[owner]
+                await asyncio.shield(retirement)
+            except asyncio.CancelledError:
+                await retirement
+                raise
 
     async def _retire_client_connection(
         self,
         *,
         session_id: str,
         release_tx: bool,
-        channel_hold: Callable[[], bool],
+        tx_channel: TxChannel | None,
         unkeys: tuple[asyncio.Future[Any], ...],
         client_id: int,
         tasks: tuple[asyncio.Task[Any], ...],
@@ -1631,12 +1608,12 @@ class RigctldServer:
         the peer.
         """
         try:
-            # Finish explicit unkeys before deciding whether handback is needed.
-            # Neither managed unkeys nor handback wait for queued writes.
+            # First: an explicit unkey already took effect when it was read,
+            # so nothing here has to wait for one or for queued writes.
+            if tx_channel is not None:
+                await self._release_session_tx(session_id, channel=tx_channel)
             if unkeys:
                 await asyncio.gather(*unkeys, return_exceptions=True)
-            if channel_hold():
-                await self._release_session_tx(session_id, if_held=channel_hold)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             if release_tx:

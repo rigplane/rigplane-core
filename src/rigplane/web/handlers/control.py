@@ -8,7 +8,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
 from ..._bounded_queue import BoundedQueue
 from ...commands._frame import build_civ_frame
@@ -77,7 +77,12 @@ from ...runtime.tx_interlock import (
     resolve_rf_state,
     send_civ_frame,
 )
-from ...runtime.managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission
+from ...runtime.managed_tx_authority import (
+    ManagedTxAuthority,
+    ManagedTxSubmission,
+    TxChannel,
+    TxKey,
+)
 from ...runtime.managed_tx_state import (
     ActuationOperation,
     ManagedTxActuationRefused,
@@ -845,7 +850,7 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
 
 _PttRelease = asyncio.Task[ManagedTxSubmission]
 _Stop = asyncio.Task[dict[str, Any]]
-_PendingControlCommand = tuple[dict[str, Any], _PttRelease | None, _Stop | None]
+_PendingControlCommand = tuple[dict[str, Any], TxKey | None, _Stop | None]
 
 
 class ControlHandler:
@@ -1104,11 +1109,11 @@ class ControlHandler:
         # Managed-TX owner (MOR-3534): the controller session this channel is
         # attached to, else the socket itself.
         self._tx_owner = tx_owner if tx_owner is not None else self._session_id
-        # MOR-3562: closing a session's channel releases the session's TX only
-        # when this channel's last PTT request was a key; the session's end
-        # releases the rest. A sessionless socket is the owner and always does.
+        # MOR-3562: closing a session's channel ends only what this channel
+        # keyed; the session's end releases the rest. A sessionless socket is
+        # the owner and always releases everything.
         self._session_attached = tx_owner is not None
-        self._last_ptt_on = False
+        self._tx_channel = TxChannel(self._tx_owner)
         self._releases = ControlReleases(self._tx_owner)
         self._stops: set[_Stop] = set()
         self._heartbeat_ack: asyncio.Task[None] | None = None
@@ -1343,7 +1348,7 @@ class ControlHandler:
                 if pending_flushes:
                     await asyncio.gather(*pending_flushes, return_exceptions=True)
                 return
-            msg, ptt_release, stop = item
+            msg, ptt_key, stop = item
             name = msg.get("name")
             if msg.get("type") == "cmd" and name in (
                 "send_cw_text",
@@ -1354,7 +1359,11 @@ class ControlHandler:
                 if self._closing or stop is not self._releases.stops.get(name):
                     await self._send_superseded(msg.get("id", ""))
                     continue
-            await self._handle_message(msg, ptt_release=ptt_release)
+            try:
+                await self._handle_message(msg, ptt_key=ptt_key)
+            finally:
+                if ptt_key is not None and self._managed_tx_authority is not None:
+                    self._managed_tx_authority.drop_key(ptt_key)
 
     async def _event_sender_loop(self) -> None:
         """Drain event queue and forward events to WebSocket."""
@@ -1550,17 +1559,48 @@ class ControlHandler:
         elif commands is None:
             await self._handle_message(msg)
         else:
-            commands.put_nowait((msg, self._releases.ptt, stop))
+            commands.put_nowait((msg, self._receive_ptt_key(msg), stop))
+
+    def _receive_ptt_key(self, msg: dict[str, Any]) -> TxKey | None:
+        """Register a press before it waits behind older commands.
+
+        A release that arrives while it waits cancels it there (MOR-6862).
+        """
+        name, params = msg.get("name"), msg.get("params")
+        if msg.get("type") != "cmd" or not (
+            name == "ptt_on"
+            or (
+                name == "ptt"
+                and isinstance(params, dict)
+                and params.get("state") is True
+            )
+        ):
+            return None
+        return self._register_ptt_key()
+
+    def _register_ptt_key(self) -> TxKey | None:
+        authority = self._managed_tx_authority
+        if authority is None or self._server is None or self._read_only:
+            return None
+        try:
+            generation = self._server.command_queue.capture_connection_generation()
+        except RuntimeError:  # no radio connection yet; dispatch answers that
+            generation = None
+        return authority.receive_key(
+            self._tx_channel,
+            expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
+            connection_generation=generation,
+        )
 
     async def _handle_message(
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
+        ptt_key: TxKey | None = None,
     ) -> None:
         msg_type = msg.get("type")
         if msg_type == "cmd":
-            await self._handle_command(msg, ptt_release=ptt_release)
+            await self._handle_command(msg, ptt_key=ptt_key)
         elif msg_type == "ping":
             await self._send_direct(encode_json({"type": "pong"}))
         else:
@@ -1706,7 +1746,7 @@ class ControlHandler:
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
+        ptt_key: TxKey | None = None,
     ) -> None:
         cmd_id = msg.get("id", "")
         name = msg.get("name", "")
@@ -1796,7 +1836,7 @@ class ControlHandler:
                 return
             self._cmd_last[key] = now
 
-        await self._dispatch_command(cmd_id, name, params, ptt_release=ptt_release)
+        await self._dispatch_command(cmd_id, name, params, ptt_key=ptt_key)
 
     def _coalesce_key(self, name: str, params: dict[str, Any]) -> str:
         """Coalescing-bucket key for a SET command (MOR-1499).
@@ -1958,7 +1998,7 @@ class ControlHandler:
         name: str,
         params: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
+        ptt_key: TxKey | None = None,
         ingress_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         """Validate, enqueue, and ACK a single command."""
@@ -1968,16 +2008,15 @@ class ControlHandler:
 
         early = ingress_reply_failed is not None
         queued = None
+        ptt_release = None
         stop = None
         if early and self._radio is not None:
             if name in self._MANAGED_PTT_COMMANDS:
                 authority = self._managed_tx_authority
                 if authority is not None and not self._read_only:
-                    # Revoke registered presses and stamp all older FIFO
-                    # presses of this owner before yielding, even on refusal.
+                    # In effect before this yields: it cancels every older
+                    # press of this owner, wherever it waits.
                     ptt_release = authority.start_ptt_submission(False, self._tx_owner)
-                    self._releases.ptt = ptt_release
-                    self._last_ptt_on = False
             else:
                 # Keep the radio operation alive independently of its reply.
                 stop = asyncio.create_task(
@@ -1998,6 +2037,7 @@ class ControlHandler:
             name,
             params,
             recall_queued=queued,
+            ptt_key=ptt_key,
             ptt_release=ptt_release,
             stop=stop,
         )
@@ -2051,6 +2091,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         recall_queued: asyncio.Event | None = None,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
         stop: _Stop | None = None,
     ) -> None:
@@ -2082,6 +2123,7 @@ class ControlHandler:
                     command_id=str(cmd_id),
                     source="websocket",
                     recall_queued=recall_queued,
+                    ptt_key=ptt_key,
                     ptt_release=ptt_release,
                 )
         except Exception as exc:
@@ -2182,19 +2224,11 @@ class ControlHandler:
 
     def _start_managed_ptt_disconnect(self) -> asyncio.Task[ManagedTxOutcome] | None:
         authority = self._managed_tx_authority
-        if authority is None or (self._session_attached and not self._last_ptt_on):
+        if authority is None:
             return None
-        # Revoke before the release task first runs.
-        authority.cancel_pending_ptt(self._tx_owner)
-        release = authority.owner_disconnect(self._tx_owner)
-        server = self._server
-        spawn = None if server is None else getattr(type(server), "_spawn", None)
-        if callable(spawn):
-            return cast(asyncio.Task[ManagedTxOutcome], spawn(server, release))
-        explicit_spawn = None if server is None else vars(server).get("_spawn")
-        if callable(explicit_spawn):
-            return cast(asyncio.Task[ManagedTxOutcome], explicit_spawn(release))
-        return asyncio.create_task(release)
+        if self._session_attached:
+            return authority.close_channel(self._tx_channel)
+        return authority.start_owner_disconnect(self._tx_owner)
 
     def _publish_session_liveness(self, *, live: bool) -> None:
         """Publish this session's liveness on the queue the poller drains.
@@ -2291,6 +2325,7 @@ class ControlHandler:
         command_id: str | None = None,
         source: CommandSource = "websocket",
         recall_queued: asyncio.Event | None = None,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
         if self._closing and starts_transmission(name, params):
@@ -2298,7 +2333,11 @@ class ControlHandler:
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
             return await self._enqueue_managed_ptt(
-                name, params, source=source, ptt_release=ptt_release
+                name,
+                params,
+                source=source,
+                ptt_key=ptt_key,
+                ptt_release=ptt_release,
             )
         intent_params = dict(params)
         # MOR-3537: the executor re-checks a TX start as this owner. Server
@@ -2377,6 +2416,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         source: CommandSource,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
         if self._read_only:
@@ -2404,28 +2444,25 @@ class ControlHandler:
             if on:
                 if self._server is None:
                     raise RuntimeError("no command queue available")
-                if (
-                    ptt_release is not None
-                    and ptt_release is self._releases.ptt
-                    and not ptt_release.done()
-                ):
-                    # A new press follows the previous release's admission.
-                    await asyncio.wait((ptt_release,))
-                loop = asyncio.get_running_loop()
-                ready: asyncio.Future[None] = loop.create_future()
-                expires_at = loop.time() + 10.0
-                connection_generation = (
-                    self._server.command_queue.capture_connection_generation()
-                )
-                if self._closing or ptt_release is not self._releases.ptt:
+                if ptt_key is None:
+                    ptt_key = self._register_ptt_key()
+                    assert ptt_key is not None
+                if self._closing or not authority.key_is_registered(ptt_key):
                     raise CommandError("positive TX admission was revoked")
-                # Set before submission so EOF releases a key still in flight.
-                self._last_ptt_on = True
+                connection_generation = ptt_key.connection_generation
+                if connection_generation is None:
+                    connection_generation = (
+                        self._server.command_queue.capture_connection_generation()
+                    )
+                ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                expires_at = ptt_key.expires_at_monotonic
+                assert expires_at is not None
                 pending = authority.start_ptt_submission(
                     True,
                     self._tx_owner,
                     ready=ready,
                     expires_at_monotonic=expires_at,
+                    key=ptt_key,
                 )
                 submission = await self._server.enqueue_managed_positive_tx(
                     ready=ready,
@@ -2436,7 +2473,6 @@ class ControlHandler:
                     connection_generation=connection_generation,
                 )
             elif ptt_release is None:
-                self._last_ptt_on = False
                 submission = await authority.submit_ptt(False, self._tx_owner)
             else:
                 # Cancelling the reply task must leave the release in flight.
@@ -2465,9 +2501,9 @@ class ControlHandler:
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
             if (
-                on
+                ptt_key is not None
+                and ptt_key.superseded
                 and reason is ManagedTxRefusalReason.OTHER
-                and ptt_release is not self._releases.ptt
             ):
                 # A press revoked before admission may have no receipt.
                 # Preserve the holder refusal if another owner still holds TX.
@@ -2495,9 +2531,9 @@ class ControlHandler:
                 )
             reason = submission_refusal_reason(submission, self._tx_owner)
             if (
-                on
+                ptt_key is not None
+                and ptt_key.superseded
                 and reason is ManagedTxRefusalReason.OTHER
-                and ptt_release is not self._releases.ptt
             ):
                 return {"superseded": True}
             raise _ManagedPttRefused("managed PTT admission rejected", reason)
