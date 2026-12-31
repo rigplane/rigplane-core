@@ -4070,9 +4070,9 @@ class AudioHandler:
                     # without limit in the SCTP association it shares with the
                     # control channel (MOR-6858). Skip fresh audio instead. The
                     # frame count bounds small Opus frames in time as well.
-                    if source is not None and source.buffered_bytes() > min(
-                        SEND_HIGH_WATER_BYTES, _SEND_BACKLOG_FRAMES * len(frame)
-                    ):
+                    if source is not None and source.buffered_bytes() + len(
+                        frame
+                    ) > min(SEND_HIGH_WATER_BYTES, _SEND_BACKLOG_FRAMES * len(frame)):
                         skipped += 1
                         self._broadcaster.count_send_skip(self._frame_queue)
                         if skipped == 1 or skipped % 500 == 0:

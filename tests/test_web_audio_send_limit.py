@@ -57,9 +57,11 @@ async def test_a_stalled_data_channel_holds_a_bounded_backlog(size: int) -> None
 
     await _send_all(handler, _frames(0, 100, size))
 
-    assert channel.buffered <= SEND_HIGH_WATER_BYTES + size
+    assert channel.buffered <= SEND_HIGH_WATER_BYTES
     sent = len(channel.sent)
-    assert sent <= 17  # 340 ms, whatever the codec
+    assert sent == min(
+        16, SEND_HIGH_WATER_BYTES // size
+    )  # at most 320 ms, whatever the codec
     assert broadcaster._client_queue_drops[id(queue)] == 100 - sent
 
     # The link drains: the next frames go out, the skipped ones never do.
