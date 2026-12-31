@@ -26,9 +26,11 @@ from rigplane.testing.timing import await_until  # noqa: E402
 from test_release_repeats_end import (  # noqa: E402, F401
     _GATE_TIMEOUT_S,
     _PTT_OFF,
+    _LEASE_BUDGET_S,
     _KeyClient,
     _Stack,
     _unkey,
+    _wait_ptt,
     keyed,
 )
 
@@ -71,5 +73,11 @@ async def test_the_record_follows_the_radio_not_the_accepted_command(
             else ReleaseVerdict.CONFIRMED
         )
         assert sim.ptt_on is stays_keyed
+        if stays_keyed:
+            # MOR-7023: still ours, so the next off reaches the radio.
+            assert authority.snapshot_nowait().state.notice == "release_unconfirmed"
+            monkeypatch.setattr(sim, "_dispatch_civ", dispatch)
+            await _unkey(client)
+            await _wait_ptt(sim, False, _LEASE_BUDGET_S)
     finally:
         sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001

@@ -667,7 +667,7 @@ async def test_tot_expiry_uses_the_single_scheduler_and_force_off() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
-async def test_ptt_up_after_unconfirmed_tot_release_is_rejected(
+async def test_ptt_up_after_unconfirmed_tot_release_is_sent(
     virtual_clock: VirtualClock,
 ) -> None:
     lane, fence = FakeLane(), FakeFence()
@@ -690,9 +690,11 @@ async def test_ptt_up_after_unconfirmed_tot_release_is_rejected(
         state = (await managed.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert not state.release_required
-        written = list(lane.effects)
-        assert await managed.ptt_up("owner") is ManagedTxOutcome.REJECTED
-        assert lane.effects == written
+        # MOR-7023: the radio still transmits our key, so the off goes out.
+        written = _force_receives(lane)
+        lane.results.clear()
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+        assert _force_receives(lane) == written + 1
     finally:
         lane.results.clear()
         await managed.force_off()

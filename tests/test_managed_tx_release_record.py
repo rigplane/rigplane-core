@@ -5,6 +5,7 @@ About a second after a release settled, the existing readback says one of
 three things: the radio reads receive (confirmed), it still reads transmit, or
 it cannot be known (unverified). The record only reports. It never sends,
 refuses or blocks anything, and an accepted command alone confirms nothing.
+What still follows from a transmit reading is ``test_managed_tx_released_key``.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from rigplane.runtime.managed_tx_authority import (
 )
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.managed_tx_state import (
+    RELEASE_UNCONFIRMED_NOTICE,
     TX_STATE_UNKNOWN_LAST_ERROR,
     ActuationOperation,
     ActuationResult,
@@ -143,10 +145,16 @@ async def test_the_radios_own_reading_decides(
             if verdict is ReleaseVerdict.STILL_TRANSMITTING
             else logging.INFO
         ]
-        # A report, not an action: nothing sent, owed or shown as a fault.
+        # Nothing sent, owed or shown as a fault; a notice only for a radio
+        # that still transmits (MOR-7023).
         assert len(lane.effects) == sent
         assert after.state.release_required is False
-        assert (after.state.last_error, after.state.notice) == (None, None)
+        assert after.state.last_error is None
+        assert after.state.notice == (
+            RELEASE_UNCONFIRMED_NOTICE
+            if verdict is ReleaseVerdict.STILL_TRANSMITTING
+            else None
+        )
     finally:
         await managed.close()
 
@@ -371,7 +379,8 @@ async def test_the_scheduler_wakes_for_the_check() -> None:
         assert managed._next_due_locked() == pytest.approx(CHECK_AT)
         clock.now = CHECK_AT
         await managed._process_due()
-        assert managed._next_due_locked() is None
+        # Only the key's own time limit is left (MOR-7023).
+        assert managed._next_due_locked() == pytest.approx(KEYED_AT + 10.0)
     finally:
         await managed.close()
 

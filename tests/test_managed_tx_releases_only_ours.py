@@ -24,13 +24,18 @@ from test_mor4186_startup_unkey import _YaesuStartupFake
 from test_web_controller import remote
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import (
     OBSERVED_PTT_PATH,
     ObservedPtt,
     TxStateReading,
 )
+from rigplane.runtime.managed_tx_authority import RELEASE_CHECK_DELAY_S
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -44,6 +49,7 @@ from rigplane.runtime.managed_tx_state import (
     ReleaseGivenUp,
 )
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -400,6 +406,69 @@ async def test_key_whose_release_was_given_up_is_released(rig: _Rig, act: _Act) 
         before = rig.offs()
         await act(rig)
         _assert_left_alone(rig, before)
+
+
+def _radio_reports(rig: _Rig, *, transmit: bool) -> None:
+    rig.store.apply_current(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=transmit,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=rig.store._freshness_clock.now(),  # noqa: SLF001
+            max_age=60,
+        )
+    )
+
+
+async def _release_accepted_but_ignored(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The radio takes our PTT-off and keeps transmitting (MOR-7023)."""
+    authority = rig.composition.authority
+    assert await authority.ptt_down("client") is ManagedTxOutcome.ACCEPTED
+
+    async def accept(*_: object, **__: object) -> ActuationResult:
+        return ActuationResult.ACCEPTED
+
+    with monkeypatch.context() as ignoring:
+        ignoring.setattr(rig.composition._actuator, "actuate", accept)  # noqa: SLF001
+        assert await authority.ptt_up("client") is ManagedTxOutcome.ACCEPTED
+    assert rig.transmitting()
+    assert not rig.composition.release_required
+
+
+async def _release_checked(rig: _Rig) -> None:
+    await await_until(
+        lambda: rig.composition.authority.snapshot_nowait().last_release is not None,
+        timeout=RELEASE_CHECK_DELAY_S + 5,
+        description="the release to be checked",
+    )
+
+
+@_AUTOMATIC
+async def test_key_still_on_after_an_accepted_release_is_released(
+    rig: _Rig, act: _Act, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _release_accepted_but_ignored(rig, monkeypatch)
+    _radio_reports(rig, transmit=True)
+    await _release_checked(rig)
+    before = rig.offs()
+    await act(rig)
+    _assert_released(rig, before)
+
+
+@_AUTOMATIC
+async def test_transmission_after_a_receive_reading_is_left_alone(
+    rig: _Rig, act: _Act, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Our key ended; the operator took the microphone before the check."""
+    await _release_accepted_but_ignored(rig, monkeypatch)
+    _radio_reports(rig, transmit=False)
+    _radio_reports(rig, transmit=True)
+    await _release_checked(rig)
+    before = rig.offs()
+    await act(rig)
+    _assert_left_alone(rig, before)
 
 
 async def _remote_station(rig: _Rig) -> tuple[WebServer, str, object]:

@@ -15,6 +15,7 @@ from rigplane.core.radio_protocol import (
     ReceiveOnlyCapable,
     TransmitStateReadable,
 )
+from rigplane.core.state_pipeline_contracts import FieldPath, Observation
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_safety import (
     RadioTx,
@@ -42,6 +43,8 @@ from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 
 logger = logging.getLogger(__name__)
+
+_PTT_PATH = FieldPath.global_("tx_state", "ptt")
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +210,7 @@ class ManagedTxComposition:
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
         self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribe_readings: Callable[[], None] | None = None
         self._observation_generation: int | None = None
         self._live_transport_identity: object | None = None
         self._retirement_deadline: tuple[object, float] | None = None
@@ -299,7 +303,14 @@ class ManagedTxComposition:
             self._unsubscribe = store.subscribe_provider_generation(
                 self._provider_generation_changed
             )
+            self._unsubscribe_readings = store.subscribe_observations(
+                self._on_observation
+            )
             await self._ensure_current_locked()
+
+    def _on_observation(self, observation: Observation) -> None:
+        if observation.path == _PTT_PATH:
+            self._authority.note_radio_reading()
 
     def radio_tx_since(self, since: float) -> bool:
         """Whether the radio reported TX in an observation newer than ``since``."""
@@ -913,9 +924,10 @@ class ManagedTxComposition:
             if recovery is not None:
                 recovery.cancel()
                 await asyncio.gather(recovery, return_exceptions=True)
-            unsubscribe, self._unsubscribe = self._unsubscribe, None
-            if unsubscribe is not None:
-                unsubscribe()
+            for unsubscribe in (self._unsubscribe, self._unsubscribe_readings):
+                if unsubscribe is not None:
+                    unsubscribe()
+            self._unsubscribe = self._unsubscribe_readings = None
 
 
 @asynccontextmanager
