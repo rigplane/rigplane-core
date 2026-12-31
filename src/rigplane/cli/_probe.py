@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -297,13 +298,12 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
             writer.write(request)
             await writer.drain()
         try:
-            if request is not None:
-                return await asyncio.wait_for(reader.readuntil(b";"), timeout)
-            while True:
-                raw: bytes = await asyncio.wait_for(reader.readuntil(b";"), timeout)
-                if raw == last_sent:
-                    continue  # USB echo of our own request, not the answer
-                return raw
+            async with asyncio.timeout(timeout):  # one deadline for every echo
+                while True:
+                    raw: bytes = await reader.readuntil(b";")
+                    if request is None and raw == last_sent:
+                        continue  # USB echo of our own request, not the answer
+                    return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -396,11 +396,12 @@ async def _civ_exchange(
             # failure.
             return await _declared_reply(reader, last_sent, radio_addr, timeout)
         try:
-            while True:
-                raw: bytes = await asyncio.wait_for(reader.readuntil(b"\xfd"), timeout)
-                if raw == last_sent:
-                    continue  # USB echo of our own frame, not the answer
-                return raw
+            async with asyncio.timeout(timeout):  # one deadline for every echo
+                while True:
+                    raw: bytes = await reader.readuntil(b"\xfd")
+                    if raw == last_sent:
+                        continue  # USB echo of our own frame, not the answer
+                    return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -1133,7 +1134,8 @@ async def _run_with_selection(
         yes=args.yes,
         is_tty=is_tty,
         ask=lambda prompt: input(prompt),
-        emit=print,
+        # Flushed: the keying precaution must be out before the scan opens a port.
+        emit=partial(print, flush=True),
         prog=prog,
     )
     if isinstance(selection, int):

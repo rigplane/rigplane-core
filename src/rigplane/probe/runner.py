@@ -243,7 +243,11 @@ async def _ask(
             chunk = await exchange(None, remaining)
     except (OSError, asyncio.IncompleteReadError) as error:
         kept = list(strays)
-        if isinstance(error, asyncio.IncompleteReadError) and error.partial:
+        if (
+            isinstance(error, asyncio.IncompleteReadError)
+            and error.partial
+            and len(kept) < _MAX_STRAYS
+        ):
             kept.append(_Stray(bytes(error.partial), time.monotonic()))
         return _Answer(None, tuple(kept), _elapsed_ms(started), error, False)
     if chunk is not None and garbled(chunk):

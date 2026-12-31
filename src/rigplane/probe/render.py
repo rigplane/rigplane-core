@@ -542,7 +542,7 @@ def checks_block_start(n: int) -> str:
         f"Next there {count}. Each one CHANGES one or more settings on your radio "
         "for a moment, asks the radio what it now says, then sets them back and reads "
         "them again to confirm. If the radio does not take a setting back, this "
-        "program tells you what to set by hand. None of them transmits, starts the antenna tuner or writes to the radio's "
+        "program tells you what to set by hand. None of them sends a command that transmits, starts the antenna tuner or writes to the radio's "
         "memory channels. You can say no to any check.\n"
         'Do not touch the knobs or buttons of the radio until this program says "done".\n'
         "Do not transmit while a check runs: no PTT, no CW key, no VOX, "

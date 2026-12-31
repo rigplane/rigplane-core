@@ -1269,18 +1269,19 @@ async def test_answer_after_many_strays_is_found() -> None:
 
 async def test_endless_strays_end_at_the_deadline() -> None:
     # MOR-7013 A: pushes that never stop end the wait at the reply
-    # deadline; the row is unsolicited and the run goes on. The fake
-    # clock reaches the short window after a few exchange calls, so
-    # no real time passes.
+    # deadline, not at a count; the row is unsolicited and the run goes
+    # on. The fake clock moves 1/64 s (an exact float) per exchange call,
+    # so a window of 1/4 s takes the request and 15 more reads.
     from unittest.mock import patch
 
     config = _load("ftx1")
     now = [1000.0]
     freq_calls = 0
+    more_reads = 0
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
-        nonlocal freq_calls
-        now[0] += 0.01
+        nonlocal freq_calls, more_reads
+        now[0] += 1 / 64
         if request == b"ID;":
             return b"ID0840;"
         if request == b"FA;":
@@ -1289,6 +1290,7 @@ async def test_endless_strays_end_at_the_deadline() -> None:
                 return b"TX0;"
             return b"FA14074000;"
         if request is None:
+            more_reads += 1
             return b"TX0;"
         return b"?;"
 
@@ -1302,13 +1304,14 @@ async def test_endless_strays_end_at_the_deadline() -> None:
             label="",
             include_private=False,
             gap_s=GAP,
-            timeout_s=SHORT_TIMEOUT,
+            timeout_s=1 / 4,
             items=_subset(config, "get_freq"),
         )
     assert [row.outcome for row in report.file.commands] == ["unsolicited"]
     assert report.file.commands[0].reply_hex is None
     assert report.aborted is None
-    assert [row.hex for row in report.file.unsolicited] == [b"TX0;".hex()] * 5
+    assert [row.hex for row in report.file.unsolicited] == [b"TX0;".hex()] * 8
+    assert more_reads == 15
 
 
 async def test_broken_link_leaves_after_snapshot_unobserved() -> None:
@@ -1354,15 +1357,20 @@ async def test_broken_link_leaves_after_snapshot_unobserved() -> None:
     assert file.snapshot.changed == []
 
 
-async def test_completed_run_after_snapshot_stays_observed() -> None:
-    # MOR-7013 B: a run that reads the second snapshot keeps its
-    # values; equal values are a match, neither a change nor unobserved.
+async def test_value_missing_from_the_first_snapshot_is_not_a_change() -> None:
+    # MOR-7013 B: a value the radio gave only the second time was not
+    # compared with anything, so it is kept but not listed as changed.
     config = _load("ftx1")
+    freq_calls = 0
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
+        nonlocal freq_calls
         if request == b"ID;":
             return b"ID0840;"
         if request == b"FA;":
+            freq_calls += 1
+            if freq_calls == 1:
+                return None
             return b"FA14074000;"
         if request is None:
             return None
@@ -1381,7 +1389,6 @@ async def test_completed_run_after_snapshot_stays_observed() -> None:
         items=_subset(config, "get_freq"),
     )
     assert report.aborted is None
-    assert report.file.snapshot.before["get_freq"] == "FA14074000;"
+    assert report.file.snapshot.before["get_freq"] is None
     assert report.file.snapshot.after["get_freq"] == "FA14074000;"
-    assert all(value is not None for value in report.file.snapshot.after.values())
     assert report.file.snapshot.changed == []

@@ -8,6 +8,7 @@ opener. Discovery selection through the real parser + dispatch lives in
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import io
 import re
@@ -242,32 +243,24 @@ def test_discovery_announcement_carries_keying_precaution() -> None:
 
 
 async def test_scan_prints_precaution_before_opening_ports(
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # MOR-7013 C: with no port the scan opens every USB port itself,
-    # so the DTR/RTS precaution must print before discovery runs.
-    from rigplane.cli._probe import select_radio
+    # MOR-7013 C: with no port the scan opens every USB port itself, so the
+    # DTR/RTS precaution must be out before discovery runs, also into a file.
+    written = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(written, encoding="utf-8"))
+    seen: list[str] = []
 
-    emitted: list[str] = []
-
-    async def discover_after_precaution() -> list:
-        assert any("DTR" in line and "RTS" in line for line in emitted)
+    async def discover() -> list:
+        seen.append(written.getvalue().decode())
         return []
 
-    result = await select_radio(
-        rigs=RIGS,
-        rigs_dir=tmp_path,
-        profile_name=None,
-        baud_override=None,
-        address_override=None,
-        yes=True,
-        is_tty=True,
-        ask=lambda prompt: "y",
-        emit=emitted.append,
-        discover=discover_after_precaution,
-    )
-    assert result == 3
-    assert any("switch that off first" in line for line in emitted)
+    monkeypatch.setattr(probe_cli, "discover_serial_radios", discover)
+    args = argparse.Namespace(yes=True, out=None, include_private=False, label="")
+    assert await probe_cli._run_with_selection(args, RIGS) == 3
+    [before_the_scan] = seen
+    assert "DTR or RTS" in before_the_scan
+    assert "switch that off first" in before_the_scan
 
 
 def test_found_line_format() -> None:

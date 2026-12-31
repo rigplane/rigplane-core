@@ -243,8 +243,10 @@ def test_no_probe_text_promises_never_transmits() -> None:
             declared_only=True,
         ),
         render.discovery_announcement(),
+        render.checks_block_start(2),
     ]
     for text in texts:
+        assert "None of them transmits" not in text
         assert "never transmits" not in text
         assert "does not transmit" not in text
 
