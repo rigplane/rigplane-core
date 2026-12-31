@@ -82,8 +82,9 @@ const STALL_CEILING_MARGIN_SEC = 0.25;
 // nothing else is left, because a short delay is better than silence: 1 s, more
 // while the page is unfocused (STALL_MAX_SEC) or hidden (BACKGROUND_CEILING_SEC).
 const TIMED_LATE_LIMIT_SEC = 1.0;
-// Audio further ahead than this is not scheduled.
-const TIMED_AHEAD_SEC = 1.5;
+// Audio that came late in one burst reaches this limit ahead of the clock; what is
+// further ahead by this much more is not scheduled.
+const TIMED_AHEAD_MARGIN_SEC = 0.5;
 // Lateness counts from the fastest transit in the last one or two of these,
 // measured in received media, so that an outage does not forget it.
 const TIMED_TRANSIT_SEC = 15;
@@ -934,10 +935,10 @@ export class RxPlayer {
 
     const hidden = typeof document !== 'undefined' && document.hidden;
     const unfocused = typeof document !== 'undefined' && !document.hasFocus();
+    const limit = hidden ? BACKGROUND_CEILING_SEC : unfocused ? STALL_MAX_SEC : TIMED_LATE_LIMIT_SEC;
     const lead = position + path.offset - now;
     if (lead < 0) {
       const age = transit - Math.min(path.leastTransit, path.previousTransit);
-      const limit = hidden ? BACKGROUND_CEILING_SEC : unfocused ? STALL_MAX_SEC : TIMED_LATE_LIMIT_SEC;
       if (age > limit) {
         path.lateSince ??= now;
         if (now - path.lateSince < TIMED_SLOWER_PATH_SEC) {
@@ -948,7 +949,7 @@ export class RxPlayer {
       }
       this._underruns++;
       this._moveTimed(path, earliest - position, now);
-    } else if (lead > TIMED_AHEAD_SEC + (hidden ? BACKGROUND_CEILING_SEC : 0)) {
+    } else if (lead > limit + TIMED_AHEAD_MARGIN_SEC) {
       if (this.nextPlayTime > now) {
         this._droppedFrames++;
         return;

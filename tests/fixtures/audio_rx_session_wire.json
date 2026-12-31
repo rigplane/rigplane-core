@@ -5,7 +5,8 @@
     "description": "Exact JSON the browser sends to subscribe to RX. Fields that vary per browser/session are listed in variableKeys and filled in by each consumer; both sides compare the stable subset for equality AND the key set (stable keys + variableKeys).",
     "stable": {
       "type": "audio_start",
-      "direction": "rx"
+      "direction": "rx",
+      "rx_timeline_player": 1
     },
     "variableKeys": ["preferred_rx_codec", "client_id", "rx_noise_suppression"],
     "exampleVariables": {

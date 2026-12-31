@@ -215,6 +215,8 @@ function setHiddenTimed(hidden: boolean, focused = !hidden): void {
 }
 
 describe('RxPlayer timed frames (MOR-6858)', () => {
+  beforeEach(() => setHiddenTimed(false));  // jsdom's page has no focus
+
   it('plays timed frames at one latency', () => {
     const { latencyMs, backward, gapAfterMs, dropped } = replayTimed(steadyTimed(500));
     expect(spread(latencyMs)).toBe(0);
@@ -243,7 +245,7 @@ describe('RxPlayer timed frames (MOR-6858)', () => {
     const { latencyMs, backward, dropped } = replayTimed(arrivals);
     expect(backward).toBe(0);
     expect(dropped).toBe(2);
-    expect(scheduled).toHaveLength(500);
+    expect(scheduled).toHaveLength(499);  // the reordered one is a hole
     expect(spread(latencyMs)).toBe(0);
   });
 
