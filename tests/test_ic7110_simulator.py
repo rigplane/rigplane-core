@@ -28,7 +28,6 @@ from rigplane.backends.factory import create_radio
 from rigplane.backends.ic9700.serial import Ic9700SerialRadio
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
-from rigplane.commands import parse_civ_frame
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import CommandRejectedError, TimeoutError
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -253,33 +252,36 @@ def _radio_for(fake: CivSerialFake) -> Ic9700SerialRadio:
 # Every read the end-to-end tests below may send, by hand: the 12 reads the
 # capability profile's [receive_only] list admits (command, sub, data).
 _ALLOWED_READS = {
-    (0x19, 0x00, b""),
-    (0x03, None, b""),
-    (0x04, None, b""),
-    (0x25, None, b"\x00"),
-    (0x25, None, b"\x01"),
-    (0x26, None, b"\x00"),
-    (0x26, None, b"\x01"),
-    (0x07, None, b"\xd2"),
-    (0x16, 0x59, b""),
-    (0x15, 0x01, b""),
-    (0x15, 0x02, b""),
-    (0x1C, 0x00, b""),
+    bytes.fromhex(body)
+    for body in (
+        "1900",
+        "03",
+        "04",
+        "2500",
+        "2501",
+        "2600",
+        "2601",
+        "07D2",
+        "1659",
+        "1501",
+        "1502",
+        "1C00",
+    )
 }
 assert len(_ALLOWED_READS) == 12  # the profile's whole admitted read set
 
 
 def _assert_only_reads(fake: CivSerialFake) -> None:
     """Every frame Core put on the wire is one of the 12 reads above, the
-    frames a silent radio never heard included. The session's own bytes are
-    parsed here, so a frame to any other address would show too."""
+    frames a silent radio never heard included. Whole bodies are compared, so
+    a wrapped read or a frame to any other address would show too."""
     sent = set()
     for raw in fake.wire_frames:
-        frame = parse_civ_frame(raw)
-        assert (frame.to_addr, frame.from_addr) == (_ADDR, _FROM_CONTROLLER), raw.hex()
-        sent.add((frame.command, frame.sub, bytes(frame.data)))
+        assert raw[:4] == bytes([0xFE, 0xFE, _ADDR, _FROM_CONTROLLER]), raw.hex()
+        assert raw[-1:] == b"\xfd", raw.hex()
+        sent.add(raw[4:-1])
     assert sent, "the radio was never asked anything"
-    assert sent <= _ALLOWED_READS, sent - _ALLOWED_READS
+    assert sent <= _ALLOWED_READS, [body.hex() for body in sent - _ALLOWED_READS]
 
 
 async def _assert_ptt_refused(radio: Ic9700SerialRadio, fake: CivSerialFake) -> None:
