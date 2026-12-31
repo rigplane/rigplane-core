@@ -2294,10 +2294,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         :class:`ReceiverNotSelectedError` instead of reaching the other
         receiver (MOR-3591).
         """
-        check_receive_only_frame(self._profile, self._radio_addr, civ_frame)
         admission = RECEIVER_ADMISSION.get()
+        # Consume the admission even when the frame refuses: a refused
+        # selection leaves no stale admission for a later send.
+        RECEIVER_ADMISSION.set(None)
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ_frame
+        )
         if admission is not None:
-            RECEIVER_ADMISSION.set(None)
             frame = parse_civ_frame(civ_frame)
             if frame.receiver is not None or not admission.matches(
                 frame.command, frame.sub
@@ -4337,13 +4341,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             on: True for TX, False for RX.
         """
         self._check_connected()
-        if on and self._profile.receive_only is not None:
+        if on and self._profile.receive_only_bodies is not None:
             # A receive-only profile admits no TX actuation, even one its
             # command map does not declare: run the one admission check on
             # the canonical PTT-on bytes so the refusal is the same
             # receive-only refusal the raw seats raise.
             check_receive_only_frame(
-                self._profile,
+                self._profile.receive_only_bodies,
                 self._radio_addr,
                 build_civ_frame(
                     self._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0x00, data=b"\x01"
@@ -4835,6 +4839,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"profile {self._profile.model} declares no VFO select code for {name}"
             )
         civ = self._commands.set_vfo(code, to_addr=self._radio_addr)
+        # A refused selection changes no state: admit before the in-flight
+        # count, the cached selection, or the selection epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         # Fail closed (MOR-3591): while the select is in flight, and after
         # it fails, times out or is cancelled (it may still have switched),
         # the selection is unknown and receiver-scoped plain commands are

@@ -510,17 +510,35 @@ reason = "DIGI-SEL overrides preamp"
 
 Optional top-level table. Its presence makes the profile receive only:
 Core sends only an exact, closed set of CI-V frames for it, whoever
-asks — the declared body of every `get_*` command of the profile, every
-`allowed_writes` entry, and the four stops (PTT off `1C 00 00`, tuner
-off `1C 01 00`, voice memory stop `28 00 00`, CW stop `17 FF`).
-Everything else is refused with `TxInterlockRefusal` (`reason_code`
-`"receive_only"`) before a byte reaches the transport. Matching is
-byte-for-byte on the frame body: an extra byte after a read, a `0x29`
-wrapper, two frames in one buffer, an embedded `FE`/`FD`/`FC`, another
+asks — the declared body of every `get_*` command that stays a plain
+read (see below), every `allowed_writes` entry, and the four stops
+(PTT off `1C 00 00`, tuner off `1C 01 00`, voice memory stop `28 00 00`,
+CW stop `17 FF`). The four stops also pass inside a `0x29` receiver
+wrapper around exactly that stop; a `0x29` wrapper around anything else
+is refused. Everything else is refused with `TxInterlockRefusal`
+(`reason_code` `"receive_only"`) before a byte reaches the transport.
+Matching is byte-for-byte on the frame body: an extra byte after a read,
+two frames in one buffer, an embedded `FE`/`FD`/`FC`, another
 destination, or an unparseable frame is refused — including a serial
 power-on wake preamble (repeated `FE`), which is refused for a
 receive-only profile. A profile without this table behaves exactly as
-today.
+today. A receive-only radio with CI-V address `00` (broadcast) sends
+nothing except the stops: admitted reads and allowed writes to `00`
+are refused.
+
+Bodies that start or arm a transmission refuse before any list is
+consulted, bare or inside a `0x29` wrapper: `1C 00` or `1C 01` with data
+other than exactly `00`, `17` with anything but exactly `FF`, `28 00`
+with data other than exactly `00`, `22 00` with or without data, `16 46`
+or `16 47` with data other than exactly `00`. A status read without data
+(`1C 00`, `1C 01`, `16 46`, `16 47`) starts nothing.
+
+Actions named like reads are never admitted because a `get_*` name
+declares them: bodies with command `07` other than exactly `07 D2` or
+`07 C2`, and commands `08`, `09`, `0A`, `0B`, `0E`, `13` and `18`, pass
+only through an explicit `allowed_writes` entry (the IC-705 declares
+`get_vfo = [0x07]` this way). No load error for them: existing profiles
+carry such declarations.
 
 | Field           | Type     | Required | Description                                  |
 |-----------------|----------|----------|----------------------------------------------|
@@ -528,9 +546,13 @@ today.
 
 Validation (load errors): unknown keys, a missing or non-list
 `allowed_writes`, an empty or non-integer body, a byte outside
-`0x00`–`0xFF`, or `FE`/`FD`/`FC` inside a body. A profile with this
-table that also lists the `tx` capability is a load error, as is the
-table on a non-CI-V protocol.
+`0x00`–`0xFF`, `FE`/`FD`/`FC` inside a body, a `get_*` command or an
+`allowed_writes` entry whose body starts or arms a transmission, a
+missing `ptt_off` or one that is not exactly `[0x1C, 0x00, 0x00]` (release
+must always work), and a declared `stop_cw` or `set_tuner_status` whose
+abort frame is not an admitted stop. A profile with this table that also
+lists the `tx` capability is a load error, as is the table on a non-CI-V
+protocol.
 
 ```toml
 [receive_only]

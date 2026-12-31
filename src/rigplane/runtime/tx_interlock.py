@@ -10,17 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
-from typing import TYPE_CHECKING
 
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.core.tx_interlock_contract import (
+    RECEIVE_ONLY_STOP_BODIES,
     TX_INTERLOCK_COMMAND_FAMILY_METADATA,
     TxInterlockCommandFamily,
     TxInterlockCommandFamilyMetadata,
     TxInterlockDisposition,
+    civ_body_starts_or_arms_transmission,
 )
 from rigplane.core.tx_observation import RADIO_READBACK_SOURCES
 from rigplane.runtime._poller_types import (
@@ -58,9 +59,6 @@ from rigplane.runtime._poller_types import (
     VfoEqualize,
     VfoSwap,
 )
-
-if TYPE_CHECKING:
-    from rigplane.profiles import RadioProfile
 
 __all__ = [
     "DeferredTxCommandLane",
@@ -640,39 +638,39 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     return _is_exact_dekey_triple(command, sub, data)
 
 
-#: Bare CI-V bodies a receive-only profile may still send (MOR-7002): the
-#: PTT-off actuation (``1C 00 00``), the tuner-off actuation (``1C 01 00``),
-#: the voice TX memory stop (``28 00 00``), and the CW stop (``17 FF``).
-_RECEIVE_ONLY_STOP_BODIES = frozenset(
-    {b"\x1c\x00\x00", b"\x1c\x01\x00", b"\x28\x00\x00", b"\x17\xff"}
-)
-
-
 def check_receive_only_frame(
-    profile: RadioProfile, radio_addr: int, frame: bytes
+    admitted_bodies: frozenset[bytes] | None, radio_addr: int, frame: bytes
 ) -> None:
     """Admit one raw CI-V frame for a receive-only profile, else refuse.
 
-    Pure admission beside the TX-interlock policy: on a profile whose
-    ``receive_only`` value is set (the ``[receive_only]`` TOML table), the
-    frame is admitted only if it is one well-formed envelope addressed to
-    this radio and its body equals, byte for byte, one of: the declared
-    body of a ``get_*`` command of the profile, an ``allowed_writes``
-    entry, or a stop (PTT off, tuner off, voice memory stop, CW stop —
-    bare or, for parity with :func:`is_exact_raw_dekey_frame`, a ``0x29``
-    receiver wrapper around exactly that actuation). Everything else is
-    refused with the existing :class:`TxInterlockRefusal`
-    (``reason_code="receive_only"``): extra bytes after a read, a ``0x29``
-    wrapper, two frames in one buffer, an embedded ``FE``/``FD``/``FC``,
-    another destination, an unparseable frame — and the serial power-on
-    wake preamble (repeated ``FE``), which fails the single-envelope
-    check and is refused for a receive-only profile.
+    Pure admission beside the TX-interlock policy. ``admitted_bodies`` is
+    the profile's exact admitted bare bodies
+    (``RadioProfile.receive_only_bodies``: declared ``get_*`` reads that
+    stay plain reads, ``allowed_writes`` entries, the four stops) —
+    ``None`` (every profile without the ``[receive_only]`` table) keeps
+    today's behaviour: one ``None`` test, no parsing, no profile import.
+    The frame is admitted only if it is one well-formed envelope addressed
+    to this radio and:
 
-    A profile without the table behaves exactly as today: one ``None``
-    test, no parsing.
+    * its bare (or ``0x29``-wrapped inner) body does not start or arm a
+      transmission — checked first, before any list is consulted;
+    * its bare body is one of the four stops (PTT off, tuner off, voice
+      memory stop, CW stop), bare or inside a ``0x29`` receiver wrapper
+      around exactly that stop;
+    * the radio address is not the ``00`` broadcast address, which sends
+      nothing except stops;
+    * its bare body is in ``admitted_bodies``, byte for byte.
+
+    Everything else is refused with the existing
+    :class:`TxInterlockRefusal` (``reason_code="receive_only"``): extra
+    bytes after a read, a ``0x29`` wrapper around anything but a stop, two
+    frames in one buffer, an embedded ``FE``/``FD``/``FC``, another
+    destination, an unparseable frame — and the serial power-on wake
+    preamble (repeated ``FE``), which fails the single-envelope check and
+    is refused for a receive-only profile.
     """
 
-    if profile.receive_only is None:
+    if admitted_bodies is None:
         return
     message = (
         "CI-V frame refused: receive-only profile admits only declared "
@@ -682,26 +680,29 @@ def check_receive_only_frame(
     def refuse() -> TxInterlockRefusal:
         return TxInterlockRefusal(message, reason_code="receive_only")
 
-    if frame[2:3] == bytes((radio_addr,)) and is_exact_raw_dekey_frame(frame):
-        return
-    if _unwrap_civ_frame(frame) is None or frame[2] != radio_addr:
+    unwrapped = _unwrap_civ_frame(frame)
+    if unwrapped is None:
         raise refuse()
+    if frame[2] != radio_addr:
+        raise refuse()
+    command, _sub, data = unwrapped
+    if command == _CIV_RECEIVER_PREFIX_COMMAND:
+        # Only the four stops pass wrapped; a wrapped body that starts or
+        # arms a transmission refuses before any list is consulted.
+        inner = bytes(data[1:])
+        if len(data) < 2 or civ_body_starts_or_arms_transmission(inner):
+            raise refuse()
+        if inner not in RECEIVE_ONLY_STOP_BODIES:
+            raise refuse()
+        return
     body = bytes(frame[4:-1])
-    if body in _RECEIVE_ONLY_STOP_BODIES:
+    if civ_body_starts_or_arms_transmission(body):
+        raise refuse()
+    if body in RECEIVE_ONLY_STOP_BODIES:
         return
-    if (
-        len(body) == 4
-        and body[0] == _CIV_RECEIVER_PREFIX_COMMAND
-        and body[2:] == b"\x17\xff"
-    ):
-        return
-    allowed = {bytes(entry) for entry in profile.receive_only.allowed_writes}
-    command_map = profile.command_map
-    if command_map is not None:
-        for name in command_map:
-            if name.startswith("get_"):
-                allowed.add(bytes(command_map.get(name)))
-    if body not in allowed:
+    if radio_addr == 0x00:
+        raise refuse()
+    if body not in admitted_bodies:
         raise refuse()
 
 

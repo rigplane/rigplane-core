@@ -41,6 +41,10 @@ from rigplane.core.state_acquisition_policy import (
     UnavailableReason,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.tx_interlock_contract import (
+    RECEIVE_ONLY_STOP_BODIES,
+    civ_body_starts_or_arms_transmission,
+)
 from rigplane.core.types import (
     ScopeFixedEdgeRange,
     MEMORY_WRITE_CLEAR_FORMS,
@@ -3766,6 +3770,7 @@ def _parse_receive_only(
     *,
     protocol_type: str,
     features: list[str],
+    commands: dict[str, CommandSpec],
 ) -> ReceiveOnlySpec | None:
     """Parse the optional top-level ``[receive_only]`` table (MOR-7002).
 
@@ -3777,6 +3782,13 @@ def _parse_receive_only(
     frame markers (FE/FD/FC) inside a body are load errors. A profile
     with this table that also lists the ``tx`` capability is a load
     error, as is the table on a non-CI-V protocol.
+
+    A wrong profile must not key the radio: a ``get_*`` command or an
+    ``allowed_writes`` entry whose bare body starts or arms a transmission
+    is a load error. Release must always work: the profile must declare
+    ``ptt_off`` with exactly ``1C 00 00``, and when it declares
+    ``stop_cw`` or ``set_tuner_status`` the abort frames built from them
+    must be stops the admission check admits.
     """
     if raw is None:
         return None
@@ -3817,6 +3829,46 @@ def _parse_receive_only(
                 f"{where} must not contain frame markers FE/FD/FC, got {entry!r}"
             )
         bodies.append(bytes(entry))
+    for index, body in enumerate(bodies):
+        if civ_body_starts_or_arms_transmission(body):
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed_writes[{index}] "
+                f"{body.hex(' ')} starts or arms a transmission: a receive-only "
+                "profile must not admit it"
+            )
+    for name, spec in commands.items():
+        if name.startswith("get_") and isinstance(spec, CivCommandSpec):
+            declared = bytes(spec.bytes)
+            if civ_body_starts_or_arms_transmission(declared):
+                raise RigLoadError(
+                    f"{filename}: [receive_only] refuses a profile whose {name} "
+                    f"command {declared.hex(' ')} starts or arms a transmission"
+                )
+    ptt_off = commands.get("ptt_off")
+    if (
+        not isinstance(ptt_off, CivCommandSpec)
+        or bytes(ptt_off.bytes) != b"\x1c\x00\x00"
+    ):
+        raise RigLoadError(
+            f"{filename}: [receive_only] requires ptt_off = [0x1C, 0x00, 0x00] "
+            "so release always works"
+        )
+    stop_cw = commands.get("stop_cw")
+    if isinstance(stop_cw, CivCommandSpec):
+        abort_body = bytes(stop_cw.bytes) + b"\xff"
+        if abort_body not in RECEIVE_ONLY_STOP_BODIES:
+            raise RigLoadError(
+                f"{filename}: [receive_only] stop_cw builds "
+                f"{abort_body.hex(' ')}, which the admission check does not admit"
+            )
+    set_tuner_status = commands.get("set_tuner_status")
+    if isinstance(set_tuner_status, CivCommandSpec):
+        abort_body = bytes(set_tuner_status.bytes) + b"\x00"
+        if abort_body not in RECEIVE_ONLY_STOP_BODIES:
+            raise RigLoadError(
+                f"{filename}: [receive_only] set_tuner_status builds "
+                f"{abort_body.hex(' ')}, which the admission check does not admit"
+            )
     return ReceiveOnlySpec(allowed_writes=tuple(bodies))
 
 
@@ -4180,6 +4232,7 @@ def load_rig(path: Path) -> RigConfig:
         data.get("receive_only"),
         protocol_type=protocol_type,
         features=features,
+        commands=commands,
     )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no

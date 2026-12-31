@@ -24,11 +24,20 @@ import pathlib
 
 import pytest
 
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
-from rigplane.commands.command_map import CommandMap
+from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
+from rigplane.commands.commander import IcomCommander
+from rigplane.commands.cw import stop_cw
+from rigplane.commands.system import set_tuner_status
 from rigplane.core.exceptions import CommandError
+from rigplane.core.tx_interlock_contract import civ_body_starts_or_arms_transmission
 from rigplane.profiles import RadioProfile, ReceiveOnlySpec
 from rigplane.profiles.rig_loader import RigLoadError, discover_rigs, load_rig
+from rigplane.runtime._dual_rx_runtime import (
+    RECEIVER_ADMISSION,
+    ReceiverAdmission,
+)
 from rigplane.runtime.radio import CoreRadio
 from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -108,6 +117,19 @@ def _hex_body(body: bytes) -> str:
     return "[" + ", ".join(f"0x{byte:02X}" for byte in body) + "]"
 
 
+# Actions named like reads: a ``get_*`` name declaring one of these bodies
+# never admits it — hand-pinned per profile from rigs/*.toml.
+ACTION_NAMED_GETS: dict[str, dict[str, bytes]] = {
+    "IC-705": {
+        "get_vfo": b"\x07",
+        "get_scan": b"\x0e",
+        "get_speech": b"\x13",
+    },
+    "IC-9700": {"get_vfo": b"\x07"},
+    "IC-7300": {},
+}
+
+
 def _receive_only_toml(model: str, *, allowed: tuple[bytes, ...] = ()) -> str:
     """The shipped TOML with ``tx`` removed and the table added."""
     filename, _ = MODEL_FILES[model]
@@ -171,12 +193,13 @@ class TestReceiveOnlyPureAdmission:
         assert profile.receive_only is None
         _, addr = MODEL_FILES[model]
         for frame in _refusal_frames(model).values():
-            assert check_receive_only_frame(profile, addr, frame) is None, frame.hex(
-                " "
-            )
+            assert (
+                check_receive_only_frame(profile.receive_only_bodies, addr, frame)
+                is None
+            ), frame.hex(" ")
 
     @pytest.mark.parametrize("model", sorted(MODEL_FILES))
-    def test_every_declared_read_passes(
+    def test_every_plain_declared_read_passes(
         self, tmp_path: pathlib.Path, model: str
     ) -> None:
         profile = _load_receive_only_profile(tmp_path, model)
@@ -184,10 +207,47 @@ class TestReceiveOnlyPureAdmission:
         assert profile.command_map is not None
         get_names = [name for name in profile.command_map if name.startswith("get_")]
         assert get_names, "fixture assumption: the profile declares reads"
+        action_named = set(ACTION_NAMED_GETS[model])
+        assert action_named <= set(get_names), "fixture assumption: pinned names exist"
         for name in get_names:
+            if name in action_named:
+                continue
             body = bytes(profile.command_map.get(name))
             frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + body + b"\xfd"
-            assert check_receive_only_frame(profile, addr, frame) is None, name
+            assert (
+                check_receive_only_frame(profile.receive_only_bodies, addr, frame)
+                is None
+            ), name
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    def test_action_named_reads_refuse(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        """Bodies that act without data pass only through allowed_writes."""
+        profile = _load_receive_only_profile(tmp_path, model)
+        _, addr = MODEL_FILES[model]
+        assert profile.command_map is not None
+        pinned = ACTION_NAMED_GETS[model]
+        for name, body in pinned.items():
+            assert bytes(profile.command_map.get(name)) == body, name
+            frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + body + b"\xfd"
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                check_receive_only_frame(profile.receive_only_bodies, addr, frame)
+            assert excinfo.value.reason_code == "receive_only", name
+        # The 07 D2 dual-watch answer stays a plain read on the IC-9700.
+        if model == "IC-9700":
+            frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + b"\x07\xd2\xfd"
+            assert (
+                check_receive_only_frame(profile.receive_only_bodies, addr, frame)
+                is None
+            )
+        # An action body passes when an allowed_writes entry names it.
+        write_profile = _load_receive_only_profile(tmp_path, model, allowed=(b"\x07",))
+        frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + b"\x07\xfd"
+        assert (
+            check_receive_only_frame(write_profile.receive_only_bodies, addr, frame)
+            is None
+        )
 
     @pytest.mark.parametrize("model", sorted(MODEL_FILES))
     def test_stops_pass_bare_and_wrapped(
@@ -206,7 +266,10 @@ class TestReceiveOnlyPureAdmission:
             "voice_stop_cmd29",
             "cw_stop_cmd29",
         ):
-            assert check_receive_only_frame(profile, addr, frames[key]) is None, key
+            assert (
+                check_receive_only_frame(profile.receive_only_bodies, addr, frames[key])
+                is None
+            ), key
 
     @pytest.mark.parametrize("model", sorted(MODEL_FILES))
     def test_allowed_write_passes_only_byte_for_byte(
@@ -217,10 +280,15 @@ class TestReceiveOnlyPureAdmission:
         )
         _, addr = MODEL_FILES[model]
         frames = FRAMES[model]
-        assert check_receive_only_frame(profile, addr, frames["allowed_write"]) is None
+        assert (
+            check_receive_only_frame(
+                profile.receive_only_bodies, addr, frames["allowed_write"]
+            )
+            is None
+        )
         for key in ("allowed_write_extra", "allowed_write_prefix", "ptt_on_cmd29"):
             with pytest.raises(TxInterlockRefusal) as excinfo:
-                check_receive_only_frame(profile, addr, frames[key])
+                check_receive_only_frame(profile.receive_only_bodies, addr, frames[key])
             assert excinfo.value.reason_code == "receive_only", key
 
     @pytest.mark.parametrize("model", sorted(MODEL_FILES))
@@ -242,7 +310,7 @@ class TestReceiveOnlyPureAdmission:
         rows["truncated"] = b"\xfe\xfe" + bytes((addr,))
         for key, frame in rows.items():
             with pytest.raises(TxInterlockRefusal) as excinfo:
-                check_receive_only_frame(profile, addr, frame)
+                check_receive_only_frame(profile.receive_only_bodies, addr, frame)
             assert excinfo.value.reason_code == "receive_only", key
 
 
@@ -614,8 +682,495 @@ class TestReceiveOnlyLoader:
         with pytest.raises(RigLoadError, match="CI-V protocol only"):
             load_rig(path)
 
+    def test_tx_starting_get_is_load_error(self, tmp_path: pathlib.Path) -> None:
+        base = _receive_only_toml("IC-7300").replace(
+            "get_transceiver_id = [0x19, 0x00]",
+            "get_transceiver_id = [0x1C, 0x00, 0x01]",
+        )
+        path = _write_loader_variant(tmp_path, base, "", "rx-tx-get.toml")
+        with pytest.raises(RigLoadError, match="starts or arms a transmission"):
+            load_rig(path)
+
+    def test_tx_starting_allowed_write_is_load_error(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        base = _receive_only_toml("IC-7300").replace(
+            "allowed_writes = []", "allowed_writes = [[0x1C, 0x00, 0x01]]"
+        )
+        path = _write_loader_variant(tmp_path, base, "", "rx-tx-write.toml")
+        with pytest.raises(RigLoadError, match="starts or arms a transmission"):
+            load_rig(path)
+
+    def test_missing_ptt_off_is_load_error(self, tmp_path: pathlib.Path) -> None:
+        filename, _ = MODEL_FILES["IC-7300"]
+        lines = (RIGS_DIR / filename).read_text().splitlines(keepends=True)
+        kept = [
+            line
+            for line in lines
+            if line.strip() not in ('"tx",', '"tx"')
+            and not line.startswith("ptt_off = ")
+        ]
+        assert len(kept) == len(lines) - 2, "fixture assumption: one tx, one ptt_off"
+        path = _write_loader_variant(
+            tmp_path,
+            "".join(kept) + "\n[receive_only]\nallowed_writes = []\n",
+            "",
+            "rx-no-ptt-off.toml",
+        )
+        with pytest.raises(RigLoadError, match="requires ptt_off"):
+            load_rig(path)
+
+    def test_wrong_ptt_off_is_load_error(self, tmp_path: pathlib.Path) -> None:
+        base = _receive_only_toml("IC-7300").replace(
+            "ptt_off = [0x1C, 0x00, 0x00]", "ptt_off = [0x1C, 0x00, 0x01]"
+        )
+        path = _write_loader_variant(tmp_path, base, "", "rx-bad-ptt-off.toml")
+        with pytest.raises(RigLoadError, match="requires ptt_off"):
+            load_rig(path)
+
+    def test_wrong_stop_cw_is_load_error(self, tmp_path: pathlib.Path) -> None:
+        base = _receive_only_toml("IC-7300").replace(
+            "stop_cw = [0x17]", "stop_cw = [0x17, 0x02]"
+        )
+        assert "stop_cw = [0x17, 0x02]" in base, "fixture assumption: stop_cw row"
+        path = _write_loader_variant(tmp_path, base, "", "rx-bad-stop-cw.toml")
+        with pytest.raises(RigLoadError, match="does not admit"):
+            load_rig(path)
+
     def test_refusal_is_the_existing_exception(self) -> None:
         assert issubclass(TxInterlockRefusal, CommandError)
         refusal = TxInterlockRefusal("plain message", reason_code="receive_only")
         assert refusal.reason_code == "receive_only"
         assert isinstance(refusal, CommandError)
+
+
+class TestTxStartPredicate:
+    """The pure transmission-start rule, body by body (hand-written)."""
+
+    @pytest.mark.parametrize(
+        ("body_hex", "expected"),
+        [
+            ("", False),
+            ("03", False),
+            ("07", False),
+            ("0700", False),
+            ("1A050116", False),
+            # PTT: data other than exactly 00 starts one; the bare read not.
+            ("1C00", False),
+            ("1C0000", False),
+            ("1C0001", True),
+            ("1C00FF", True),
+            ("1C01", False),
+            ("1C0100", False),
+            ("1C0102", True),
+            ("1C02", False),
+            ("1C0201", False),
+            # CW: anything but exactly FF, the bare 17 included.
+            ("17", True),
+            ("17FF", False),
+            ("174849", True),
+            # Voice memory: data other than exactly 00, the bare 28 00 in.
+            ("28", False),
+            ("2800", True),
+            ("280000", False),
+            ("280001", True),
+            ("2801", False),
+            # DV data: 22 00 with or without data.
+            ("2200", True),
+            ("220001", True),
+            ("2201", False),
+            # VOX / anti-VOX: data other than exactly 00; bare read not.
+            ("1646", False),
+            ("164600", False),
+            ("164601", True),
+            ("1647", False),
+            ("164700", False),
+            ("164701", True),
+            ("1645", False),
+        ],
+    )
+    def test_bare_bodies(self, body_hex: str, expected: bool) -> None:
+        assert civ_body_starts_or_arms_transmission(bytes.fromhex(body_hex)) is expected
+
+
+class TestReceiveOnlyAbortRelease:
+    """Release must always work: the abort frames stay admitted (MOR-7002)."""
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    def test_abort_frames_are_admitted_stops(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        profile = _load_receive_only_profile(tmp_path, model)
+        assert profile.command_map is not None
+        _, addr = MODEL_FILES[model]
+        assert profile.supports_command("stop_cw")
+        assert profile.supports_command("set_tuner_status")
+        # The abort operations build these exact hand-written frames.
+        assert (
+            stop_cw(to_addr=addr, cmd_map=profile.command_map)
+            == FRAMES[model]["cw_stop"]
+        )
+        assert (
+            set_tuner_status(0, to_addr=addr, cmd_map=profile.command_map)
+            == FRAMES[model]["tuner_off"]
+        )
+        for key in ("cw_stop", "tuner_off"):
+            assert (
+                check_receive_only_frame(
+                    profile.receive_only_bodies, addr, FRAMES[model][key]
+                )
+                is None
+            ), key
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_abort_operations_reach_transport(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        _, addr = MODEL_FILES[model]
+        # stop_cw_text waits for the ACK: the pump routes the canned one.
+        ack = bytes.fromhex(f"FEFEE0{addr:02X}FBFD")
+        radio._civ_runtime.start_pump()  # noqa: SLF001
+        try:
+            transport.queue_response_on_send(1, ack)
+            await radio.stop_cw_text()
+        finally:
+            await radio._civ_runtime.stop_pump()  # noqa: SLF001
+        assert transport.sent_packets[-1].endswith(FRAMES[model]["cw_stop"])
+        await radio.set_tuner_status(0)
+        assert transport.sent_packets[-1].endswith(FRAMES[model]["tuner_off"])
+
+
+def _poisoned_identity_profile(tmp_path: pathlib.Path, model: str) -> RadioProfile:
+    """A receive-only profile whose identity read is TX-shaped (loader-bypass)."""
+    profile = _load_receive_only_profile(tmp_path, model)
+    assert profile.command_map is not None
+    entries = {
+        name: tuple(profile.command_map.get(name)) for name in profile.command_map
+    }
+    entries["get_transceiver_id"] = (0x1C, 0x00, 0x01)
+    poisoned_map = CommandMap(entries)
+    return dataclasses.replace(
+        profile,
+        command_map=poisoned_map,
+        reverse_index=ReverseCommandIndex(poisoned_map),
+    )
+
+
+class TestReceiveOnlyPoisonedIdentity:
+    """A wrong profile cannot key the radio, even for the identity read."""
+
+    async def test_poisoned_identity_read_sends_nothing_over_network(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        profile = _poisoned_identity_profile(tmp_path, "IC-7300")
+        _, addr = MODEL_FILES["IC-7300"]
+        # The poisoned read really is PTT-on shaped (hand-written bytes).
+        assert profile.command_map is not None
+        assert profile.command_map.get("get_transceiver_id") == (0x1C, 0x00, 0x01)
+        radio, transport = _connected_radio(profile)
+        assert (
+            radio._commands.get_transceiver_id(to_addr=addr)  # noqa: SLF001
+            == bytes.fromhex(f"FEFE{addr:02X}E01C0001FD")
+        )
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._read_lan_identity_payload()  # noqa: SLF001
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+
+    async def test_poisoned_identity_read_sends_nothing_over_usb(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        profile = _poisoned_identity_profile(tmp_path, "IC-7300")
+        _, addr = MODEL_FILES["IC-7300"]
+        radio = Ic7300SerialRadio(device="/dev/ttyUSB0", profile=profile)
+        radio._civ_min_interval = 0  # noqa: SLF001 — no pacing sleeps in tests
+        transport = MockTransport()
+        radio._civ_transport = transport  # type: ignore[assignment]
+        fake_connected(radio)
+        assert (
+            radio._commands.get_transceiver_id(to_addr=addr)  # noqa: SLF001
+            == bytes.fromhex(f"FEFE{addr:02X}E01C0001FD")
+        )
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._read_serial_identity_payload()
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+
+
+class TestReceiveOnlyEarlyRefusal:
+    """The early seats refuse before the commander queues anything.
+
+    A REAL running commander sits over the fake transport: the refusal
+    below must raise and leave the commander queue empty. Without the
+    early check the frame would enqueue (no raise here) and only the
+    last seat would refuse it — so this test fails exactly when the
+    early line is removed.
+    """
+
+    @staticmethod
+    def _tx_start_rows(model: str) -> dict[str, bytes]:
+        frames = FRAMES[model]
+        return {
+            "ptt_on": frames["ptt_on"],
+            "cw_text": frames["cw_text_hi"],
+            "vox_on": frames["vox_on"],
+            "tuner_start": frames["tuner_start"],
+            "voice_start": frames["voice_start"],
+            "dv_data": frames["dv_data"],
+            "ptt_on_cmd29": frames["ptt_on_cmd29"],
+        }
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_early_rows_queue_nothing(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        commander = IcomCommander(radio._civ_runtime.execute_civ_raw)  # noqa: SLF001
+        radio._commander = commander  # noqa: SLF001
+        commander.start()
+        try:
+            for key, frame in self._tx_start_rows(model).items():
+                with pytest.raises(TxInterlockRefusal) as excinfo:
+                    await radio._send_civ_raw(  # noqa: SLF001
+                        frame, wait_response=False, wait_dispatch=False
+                    )
+                assert excinfo.value.reason_code == "receive_only", key
+                assert transport.sent_packets == [], key
+                assert commander._queue is not None  # noqa: SLF001
+                assert commander._queue.qsize() == 0, key  # noqa: SLF001
+                assert commander._pending_by_key == {}, key  # noqa: SLF001
+        finally:
+            await commander.stop()
+            radio._commander = None  # noqa: SLF001
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_listed_tx_body_still_refuses_early(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        """A TX-starting body refuses even when a list admits it."""
+        profile = _load_receive_only_profile(tmp_path, model)
+        listed = dataclasses.replace(
+            profile, receive_only=ReceiveOnlySpec(allowed_writes=(b"\x1c\x00\x01",))
+        )
+        assert listed.receive_only_bodies is not None
+        assert b"\x1c\x00\x01" in listed.receive_only_bodies
+        radio, transport = _connected_radio(listed)
+        commander = IcomCommander(radio._civ_runtime.execute_civ_raw)  # noqa: SLF001
+        radio._commander = commander  # noqa: SLF001
+        commander.start()
+        try:
+            _, addr = MODEL_FILES[model]
+            frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + b"\x1c\x00\x01\xfd"
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio._send_civ_raw(  # noqa: SLF001
+                    frame, wait_response=False, wait_dispatch=False
+                )
+            assert excinfo.value.reason_code == "receive_only"
+            assert transport.sent_packets == []
+            assert commander._queue is not None  # noqa: SLF001
+            assert commander._queue.qsize() == 0  # noqa: SLF001
+            # The 0x29-wrapped twin refuses early too, although the
+            # identical body sits in the allowed list of no profile.
+            wrapped = dataclasses.replace(
+                profile,
+                receive_only=ReceiveOnlySpec(
+                    allowed_writes=(bytes.fromhex("29001C0001"),)
+                ),
+            )
+            assert wrapped.receive_only_bodies is not None
+            assert bytes.fromhex("29001C0001") in wrapped.receive_only_bodies
+            radio2, transport2 = _connected_radio(wrapped)
+            radio2._commander = commander  # noqa: SLF001
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio2._send_civ_raw(  # noqa: SLF001
+                    FRAMES[model]["ptt_on_cmd29"],
+                    wait_response=False,
+                    wait_dispatch=False,
+                )
+            assert excinfo.value.reason_code == "receive_only"
+            assert transport2.sent_packets == []
+            assert commander._queue.qsize() == 0  # noqa: SLF001
+        finally:
+            await commander.stop()
+            radio._commander = None  # noqa: SLF001
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_refused_read_queues_nothing(
+        self,
+        tmp_path: pathlib.Path,
+        model: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The read seat refuses before the receipt exists or anything queues."""
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        commander = IcomCommander(radio._civ_runtime.execute_civ_raw)  # noqa: SLF001
+        radio._commander = commander  # noqa: SLF001
+        commander.start()
+        # Without the early line the read still raises at the late seat but
+        # only after commander.send queued it: the spy catches the queueing.
+        queued: list[bytes] = []
+        original_send = commander.send
+
+        async def spy_send(payload: bytes, **kwargs: object) -> object:
+            queued.append(payload)
+            return await original_send(payload, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(commander, "send", spy_send)
+        try:
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio._civ_runtime.read_civ_after_dispatch(  # noqa: SLF001
+                    FRAMES[model]["get_freq_extra"]
+                )
+            assert excinfo.value.reason_code == "receive_only"
+            assert transport.sent_packets == []
+            assert queued == []
+            assert commander._queue is not None  # noqa: SLF001
+            assert commander._queue.qsize() == 0  # noqa: SLF001
+            assert commander._pending_by_key == {}  # noqa: SLF001
+        finally:
+            await commander.stop()
+            radio._commander = None  # noqa: SLF001
+
+
+class TestReceiveOnlyAddressing:
+    """Address 00 sends nothing but stops; a moved address moves the seat."""
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_foreign_address_refuses_read_and_stop(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        profile = _load_receive_only_profile(tmp_path, model)
+        _, addr = MODEL_FILES[model]
+        radio, transport = _connected_radio(profile)
+        other_addr = next(a for m, (_, a) in MODEL_FILES.items() if m != model)
+        for key, body in (
+            ("foreign_read", b"\x03"),
+            ("foreign_stop", b"\x1c\x00\x00"),
+        ):
+            frame = bytes((0xFE, 0xFE, other_addr, CONTROLLER_ADDR)) + body + b"\xfd"
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio._send_civ_raw(frame, wait_response=False)  # noqa: SLF001
+            assert excinfo.value.reason_code == "receive_only", key
+            assert transport.sent_packets == [], key
+        assert addr != other_addr
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_action_named_bodies_refuse_at_runtime_seat(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        """A get_*-named action reaches no wire: only allowed_writes admit it."""
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        _, addr = MODEL_FILES[model]
+        pinned = ACTION_NAMED_GETS[model]
+        if not pinned:
+            pytest.skip("no action-named reads on this profile")
+        for name, body in pinned.items():
+            frame = bytes((0xFE, 0xFE, addr, CONTROLLER_ADDR)) + body + b"\xfd"
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio._send_civ_raw(frame, wait_response=False)  # noqa: SLF001
+            assert excinfo.value.reason_code == "receive_only", name
+            assert transport.sent_packets == [], name
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_changed_address_moves_admission(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        profile = _load_receive_only_profile(tmp_path, model)
+        _, default_addr = MODEL_FILES[model]
+        moved = dataclasses.replace(profile, civ_addr=0x66)
+        assert moved.receive_only_bodies == profile.receive_only_bodies
+        radio, transport = _connected_radio(moved)
+        assert radio._radio_addr == 0x66  # noqa: SLF001
+        admitted = bytes((0xFE, 0xFE, 0x66, CONTROLLER_ADDR)) + b"\x03\xfd"
+        assert (
+            await radio._send_civ_raw(admitted, wait_response=False)  # noqa: SLF001
+            is None
+        )
+        assert transport.sent_packets[-1].endswith(admitted)
+        stale = bytes((0xFE, 0xFE, default_addr, CONTROLLER_ADDR)) + b"\x03\xfd"
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._send_civ_raw(stale, wait_response=False)  # noqa: SLF001
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets[-1].endswith(admitted)
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_broadcast_address_sends_only_stops(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        profile = _load_receive_only_profile(
+            tmp_path, model, allowed=(bytes.fromhex("271001"),)
+        )
+        broadcast = dataclasses.replace(profile, civ_addr=0x00)
+        radio, transport = _connected_radio(broadcast)
+        assert radio._radio_addr == 0x00  # noqa: SLF001
+        read = bytes((0xFE, 0xFE, 0x00, CONTROLLER_ADDR)) + b"\x03\xfd"
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._send_civ_raw(read, wait_response=False)  # noqa: SLF001
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+        write = bytes((0xFE, 0xFE, 0x00, CONTROLLER_ADDR)) + b"\x27\x10\x01\xfd"
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._send_civ_raw(write, wait_response=False)  # noqa: SLF001
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+        stop = bytes((0xFE, 0xFE, 0x00, CONTROLLER_ADDR)) + b"\x1c\x00\x00\xfd"
+        assert (
+            await radio._send_civ_raw(stop, wait_response=False)  # noqa: SLF001
+            is None
+        )
+        assert transport.sent_packets[-1].endswith(stop)
+
+
+class TestReceiveOnlySelectionState:
+    """A refused selection changes no state and consumes the admission."""
+
+    async def test_refused_sub_selection_changes_nothing(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        radio, transport = _connected_radio(
+            _load_receive_only_profile(tmp_path, "IC-9700")
+        )
+        last_vfo = radio._last_vfo  # noqa: SLF001
+        inflight = radio._receiver_select_inflight  # noqa: SLF001
+        epoch = radio._vfo_selection_epoch  # noqa: SLF001
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio.select_receiver("SUB")
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+        assert radio._last_vfo == last_vfo  # noqa: SLF001
+        assert radio._receiver_select_inflight == inflight  # noqa: SLF001
+        assert radio._vfo_selection_epoch == epoch  # noqa: SLF001
+
+    async def test_refused_swap_equalize_change_nothing(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        radio, transport = _connected_radio(
+            _load_receive_only_profile(tmp_path, "IC-9700")
+        )
+        epoch = radio._vfo_selection_epoch  # noqa: SLF001
+        for operation in (radio.swap_main_sub, radio.equalize_main_sub):
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await operation()
+            assert excinfo.value.reason_code == "receive_only"
+            assert radio._vfo_selection_epoch == epoch  # noqa: SLF001
+        assert transport.sent_packets == []
+
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_refusal_consumes_receiver_admission(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        RECEIVER_ADMISSION.set(
+            ReceiverAdmission(receiver=0, command=0x1C, sub=0x00, operation="probe")
+        )
+        try:
+            with pytest.raises(TxInterlockRefusal) as excinfo:
+                await radio._send_civ_raw(  # noqa: SLF001
+                    FRAMES[model]["ptt_on"], wait_response=False
+                )
+            assert excinfo.value.reason_code == "receive_only"
+            assert RECEIVER_ADMISSION.get() is None
+            assert transport.sent_packets == []
+        finally:
+            RECEIVER_ADMISSION.set(None)

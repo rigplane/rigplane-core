@@ -34,6 +34,7 @@ from rigplane.commands._codec import (
 )
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.exceptions import CommandError
+from rigplane.core.tx_interlock_contract import RECEIVE_ONLY_STOP_BODIES
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
@@ -416,6 +417,61 @@ class ReceiveOnlySpec:
     """
 
     allowed_writes: tuple[bytes, ...] = ()
+
+
+#: CI-V commands whose bodies act on the radio even without data (MOR-7002):
+#: the VFO family (``0x07``) and the write/menu families (``0x08``, ``0x09``,
+#: ``0x0A``, ``0x0B``, ``0x0E``, ``0x13``, ``0x18``). A body under one of
+#: them is never admitted because a ``get_*`` name declares it — only an
+#: explicit ``allowed_writes`` entry admits it.
+_RECEIVE_ONLY_ACTION_COMMANDS = frozenset({0x08, 0x09, 0x0A, 0x0B, 0x0E, 0x13, 0x18})
+
+#: The ``0x07`` bodies that stay plain reads (MOR-7002): the selected-VFO
+#: answer (``07 D2``) and the dual-watch answer (``07 C2``). Every other
+#: ``0x07`` body selects or moves a VFO and is action-like.
+_RECEIVE_ONLY_PLAIN_VFO_READS = frozenset({b"\x07\xd2", b"\x07\xc2"})
+
+
+def _receive_only_get_body_admitted(body: bytes) -> bool:
+    """True when a declared ``get_*`` body stays admitted (MOR-7002).
+
+    Bodies under an action-like command (the ``0x07`` VFO family and the
+    ``0x08``/``0x09``/``0x0A``/``0x0B``/``0x0E``/``0x13``/``0x18`` write and
+    menu families) act on the radio even without data, so a ``get_*`` name
+    declaring one never admits it — only an explicit ``allowed_writes``
+    entry does. ``0x07 D2`` and ``0x07 C2`` stay plain reads.
+    """
+    if not body:
+        return False
+    if body[0] in _RECEIVE_ONLY_ACTION_COMMANDS:
+        return False
+    if body[0] == 0x07 and bytes(body) not in _RECEIVE_ONLY_PLAIN_VFO_READS:
+        return False
+    return True
+
+
+def _compute_receive_only_bodies(
+    receive_only: ReceiveOnlySpec | None, command_map: CommandMap | None
+) -> frozenset[bytes] | None:
+    """The exact bare bodies a receive-only profile may send (MOR-7002).
+
+    ``None`` when the profile carries no ``[receive_only]`` table: no
+    admission check. Otherwise the declared body of every ``get_*`` command
+    that stays a plain read, every ``allowed_writes`` entry, and the four
+    stops (PTT off, tuner off, voice memory stop, CW stop) — as one
+    immutable set, computed once per profile, never per frame.
+    """
+    if receive_only is None:
+        return None
+    bodies = set(receive_only.allowed_writes)
+    bodies.update(RECEIVE_ONLY_STOP_BODIES)
+    if command_map is not None:
+        for name in command_map:
+            if name.startswith("get_"):
+                body = bytes(command_map.get(name))
+                if _receive_only_get_body_admitted(body):
+                    bodies.add(body)
+    return frozenset(bodies)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1025,6 +1081,23 @@ class RadioProfile:
     #: today's behaviour: no admission check. Keyword-only and appended so
     #: no positional argument shifts.
     receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
+    #: The exact bare bodies this profile may send. ``None`` (every profile
+    #: without the table) keeps today's behaviour: no admission check.
+    #: Computed once in ``__post_init__`` from ``receive_only`` and the
+    #: profile's own ``command_map`` — never per frame — so the runtime
+    #: admission check takes this value and never reads the profile.
+    #: Keyword-only and appended so no positional argument shifts; excluded
+    #: from equality so a profile still compares like the fields above.
+    receive_only_bodies: frozenset[bytes] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "receive_only_bodies",
+            _compute_receive_only_bodies(self.receive_only, self.command_map),
+        )
 
     @property
     def vfo_swap_code(self) -> int | None:

@@ -835,7 +835,11 @@ class CivRuntime:
         profiles without the table cost one ``None`` test inside
         :func:`check_receive_only_frame`.
         """
-        check_receive_only_frame(self._host._profile, self._host._radio_addr, civ_frame)
+        check_receive_only_frame(
+            self._host._profile.receive_only_bodies,
+            self._host._radio_addr,
+            civ_frame,
+        )
 
     async def _send_ptt_accounted(
         self,
@@ -5220,6 +5224,9 @@ class CivRuntime:
     async def read_civ_after_dispatch(self, civ_frame: bytes) -> CivFrame:
         """Queue a read's send, then collect its tracked answer off the worker."""
         self._check_connected()
+        # Refuse before the receipt exists or anything is queued: a refused
+        # read must leave no waiter behind for a later answer to settle.
+        self._admit_receive_only_frame(civ_frame)
         if self._host._civ_transport is None or not self._host._connected:
             await self._wait_for_civ_transport_recovery()
         self._ensure_civ_runtime()
