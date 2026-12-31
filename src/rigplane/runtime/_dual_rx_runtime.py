@@ -507,13 +507,23 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         is_current: Callable[[], bool] | None = None,
     ) -> CivFrame:
         opcode, sub, prefix = self._absolute_slot_command("set", slot)
-        response = await self.send_civ(
-            opcode,
-            sub,
-            data=prefix + bcd_encode(freq_hz),
-            wait_response=True,
-            is_current=is_current,
-        )
+        # The LAN transport asks this guard again before it resends a packet:
+        # a write that is over must not reach the radio after a later selection.
+        waiting = True
+
+        def still_wanted() -> bool:
+            return waiting and (is_current is None or is_current())
+
+        try:
+            response = await self.send_civ(
+                opcode,
+                sub,
+                data=prefix + bcd_encode(freq_hz),
+                wait_response=True,
+                is_current=still_wanted,
+            )
+        finally:
+            waiting = False
         ack = None if response is None else parse_ack_nak(response)
         if ack is False:
             raise CommandRejectedError(

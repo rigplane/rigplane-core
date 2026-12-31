@@ -579,6 +579,16 @@ async def test_lan_failed_check_is_undone_before_anything_else_happens(
             elif event == "select" and not selects:
                 selects.append(asyncio.create_task(radio.set_vfo_slot("B")))
 
+        guards: list[Any] = []
+        send_civ = radio.send_civ
+
+        async def record_the_guard(command: int, *args: Any, **kwargs: Any) -> Any:
+            if command == 0x25 and kwargs.get("is_current") is not None:
+                guards.append(kwargs["is_current"])
+                assert guards[-1]()
+            return await send_civ(command, *args, **kwargs)
+
+        monkeypatch.setattr(radio, "send_civ", record_the_guard)
         fake._after_frequency_read = during_the_final_check
         answer = fake._answer
 
@@ -599,6 +609,9 @@ async def test_lan_failed_check_is_undone_before_anything_else_happens(
             await write
         await asyncio.gather(*selects)
         assert fake._slot_hz == (old, old)
+        # The LAN transport drops a late resend of a write that is over.
+        assert len(guards) == 4
+        assert not any(guard() for guard in guards)
         wire = [
             (frame.command, bytes(frame.data))
             for frame in fake.commands
