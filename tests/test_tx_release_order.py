@@ -1,0 +1,437 @@
+"""MOR-6862: a key that was received before a release never keys after it.
+
+The rows run the real rigctld server, web control handler, command queue and
+managed TX authority; only the radio lane is faked. A web press is *received*
+when the channel's reader hands it to the channel's FIFO and *dispatched* when
+the FIFO's worker reaches it; rows control the two moments separately.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from functools import partial
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
+
+import pytest
+
+from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
+from rigplane.tci.server import TciServer, TciSession
+from rigplane.testing.timing import VirtualClock
+from rigplane.web.handlers.control import ControlHandler
+from rigplane.web.server import WebServer
+from rigplane.web.transport import Connection
+from rigplane.ws import WS_OP_TEXT
+from test_rigctl_ws_channel import (
+    _OWNER,
+    _channel,
+    _FakeWs,
+    _send,
+    blocked_tuner,  # noqa: F401
+    managed_ingress,  # noqa: F401
+)
+from test_tci_adapter_tx import _program_digu, _seam
+
+pytestmark = pytest.mark.timeout(30)
+
+_OTHER_OWNER = "controller-session-other"
+_ON = ActuationOperation.PTT_ON
+_OFF = ActuationOperation.FORCE_RECEIVE
+
+
+class _Web:
+    """One web control channel of ``owner`` on the rig's queue and authority."""
+
+    def __init__(
+        self, rig: Any, clock: VirtualClock, name: str, owner: str = _OWNER
+    ) -> None:
+        self.ws = _FakeWs()
+        self._clock = clock
+        self._commands: asyncio.Queue[Any] = asyncio.Queue()
+        server = SimpleNamespace(
+            command_queue=rig.queue,
+            _command_queue=rig.queue,
+            command_state_store=rig.store,
+        )
+        server.enqueue_managed_positive_tx = partial(
+            WebServer.enqueue_managed_positive_tx, cast(WebServer, server)
+        )
+        self.handler = ControlHandler(
+            cast(Connection, self.ws),
+            rig.radio,
+            "test",
+            rig.radio.model,
+            server=server,
+            session_id=name,
+            tx_owner=owner,
+            managed_tx_authority=rig.authority,
+            clock=clock,
+        )
+        self.handler._publish_session_liveness(live=True)  # noqa: SLF001
+
+    async def receive(self, name: str, **params: Any) -> None:
+        frame = {"type": "cmd", "id": name, "name": name, "params": params}
+        await self.handler._handle_text(  # noqa: SLF001
+            json.dumps(frame),
+            commands=self._commands,
+            ingress_reply_failed=lambda: None,
+        )
+        await self._clock.elapse(0)
+
+    async def dispatch(self) -> None:
+        """Let the channel's worker reach everything received so far."""
+        self._commands.put_nowait(None)
+        worker = asyncio.create_task(
+            self.handler._run_commands(self._commands)  # noqa: SLF001
+        )
+        await self._clock.elapse(0)
+        assert worker.done(), "the channel worker is stuck"
+        await worker
+
+    async def key(self) -> None:
+        await self.receive("ptt_on")
+        await self.dispatch()
+
+    async def close(self) -> None:
+        release = self.handler._start_managed_ptt_disconnect()  # noqa: SLF001
+        if release is not None:
+            await release
+        self.handler._publish_session_liveness(live=False)  # noqa: SLF001
+
+    @property
+    def replies(self) -> list[dict[str, Any]]:
+        return [json.loads(text) for text in self.ws.sent]
+
+
+class _Cat:
+    """One rigctl channel of ``owner``."""
+
+    def __init__(self, rig: Any, clock: VirtualClock, owner: str = _OWNER) -> None:
+        self.ws = _FakeWs()
+        self._clock = clock
+        self.run = _channel(rig.server, self.ws, owner)
+
+    async def send(self, lines: str) -> None:
+        _send(self.ws, lines)
+        await self._clock.elapse(0)
+
+    async def close(self) -> None:
+        self.ws.inbox.put_nowait(None)
+        await self._clock.elapse(0)
+
+
+@pytest.fixture
+async def desk(
+    managed_ingress: Any,  # noqa: F811
+    virtual_clock: VirtualClock,
+) -> AsyncIterator[SimpleNamespace]:
+    rig = managed_ingress
+    opened: list[_Cat] = []
+
+    def cat(owner: str = _OWNER) -> _Cat:
+        opened.append(_Cat(rig, virtual_clock, owner))
+        return opened[-1]
+
+    yield SimpleNamespace(
+        rig=rig,
+        clock=virtual_clock,
+        authority=rig.authority,
+        cat=cat,
+        web=partial(_Web, rig, virtual_clock),
+        operations=lambda: [effect.operation for effect in rig.lane.effects],
+        holder=rig.authority.tx_holder_nowait,
+    )
+    for channel in opened:
+        channel.ws.inbox.put_nowait(None)
+    await asyncio.gather(*(channel.run for channel in opened))
+    if rig.authority.tx_holder_nowait() is not None:
+        await (await rig.authority.submit_force_off()).wait_settlement()
+
+
+async def test_sibling_cat_release_revokes_a_key_waiting_in_the_queue(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    entered, free = blocked_tuner
+    keyer, sibling = desk.cat(), desk.cat()
+    try:
+        await sibling.send("U TUNER 0")
+        assert entered.is_set()
+        await keyer.send("T 1")
+        assert desk.rig.queue.pending_count == 1
+        await sibling.send("T 0")
+    finally:
+        free.set()
+    await desk.clock.elapse(0)
+    assert _ON not in desk.operations()
+    assert desk.holder() is None
+    assert keyer.ws.sent == ["RPRT -9\n"]
+
+
+async def test_cat_release_revokes_a_received_web_press(desk: SimpleNamespace) -> None:
+    web, cat = desk.web("web-a"), desk.cat()
+    await web.receive("ptt_on")
+    await cat.send("T 0")
+    assert cat.ws.sent == ["RPRT 0\n"]
+    await web.dispatch()
+    assert _ON not in desk.operations()
+
+
+@pytest.mark.parametrize("release", ["submit_force_off", "submit_release_ours"])
+async def test_forced_release_revokes_a_received_web_press(
+    desk: SimpleNamespace, release: str
+) -> None:
+    web = desk.web("web-a")
+    await web.receive("ptt_on")
+    receipt = await getattr(desk.authority, release)()
+    assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+    await web.dispatch()
+    assert _ON not in desk.operations()
+
+
+async def test_a_press_received_before_a_link_loss_never_keys_the_new_link(
+    desk: SimpleNamespace,
+) -> None:
+    web = desk.web("web-a")
+    await web.receive("ptt_on")
+    await desk.authority.provider_unavailable()
+    await desk.authority.provider_available(8)
+    await web.dispatch()
+    assert _ON not in desk.operations()
+
+
+async def test_a_press_expires_from_its_receipt(desk: SimpleNamespace) -> None:
+    web = desk.web("web-a")
+    await web.receive("ptt_on")
+    await desk.clock.elapse(30)
+    await web.dispatch()
+    assert _ON not in desk.operations()
+
+
+async def test_forced_release_revokes_received_cw_text(desk: SimpleNamespace) -> None:
+    web = desk.web("web-a")
+    ran: list[Any] = []
+
+    async def record(msg: dict[str, Any], **_: Any) -> None:
+        ran.append(msg["name"])
+
+    web.handler._handle_message = record
+    await web.receive("send_cw_text", text="CQ")
+    await desk.authority.submit_force_off()
+    await web.dispatch()
+    assert ran == []
+
+
+async def test_repeated_sibling_release_answers_and_acts_alike(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    # core#5672/#5674 counterexample: web holds, a CAT key is pending.
+    entered, free = blocked_tuner
+    web, keyer, sibling = desk.web("web-a"), desk.cat(), desk.cat()
+    await web.key()
+    assert desk.holder() == _OWNER
+    try:
+        await sibling.send("U TUNER 0")
+        assert entered.is_set()
+        await keyer.send("T 1")
+        await sibling.send("T 0")
+        first = desk.holder()
+        await sibling.send("T 0")
+        second = desk.holder()
+    finally:
+        free.set()
+    await desk.clock.elapse(0)
+    assert first == second, (first, second)
+    assert desk.operations().count(_ON) == 1
+
+
+async def test_a_stalled_reply_neither_shields_nor_blocks_the_session(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    # core#5674 counterexample: a key admitted without a hold of its own.
+    entered, free = blocked_tuner
+    web, stalled, sibling = desk.web("web-a"), desk.cat(), desk.cat()
+    await web.key()
+    gate = asyncio.Event()
+
+    async def stalled_send(text: str) -> None:
+        await gate.wait()
+        stalled.ws.sent.append(text)
+
+    stalled.ws.send_text = stalled_send
+    try:
+        await stalled.send("T 1")
+        assert not stalled.ws.sent
+        await sibling.send("T 0")
+        assert desk.holder() is None
+        await sibling.send("T 1")
+        assert sibling.ws.sent == ["RPRT 0\n", "RPRT 0\n"]
+        assert desk.holder() == _OWNER
+    finally:
+        gate.set()
+        free.set()
+    await desk.clock.elapse(0)
+
+
+async def test_closing_an_auxiliary_channel_keeps_the_siblings_newer_key(
+    desk: SimpleNamespace,
+) -> None:
+    # MOR-6926: A ON, B OFF, B ON, A closes.
+    first, second = desk.web("web-a"), desk.web("web-b")
+    await first.key()
+    await second.receive("ptt_off")
+    assert desk.holder() is None
+    await second.key()
+    assert desk.holder() == _OWNER
+    await first.close()
+    assert desk.holder() == _OWNER
+
+
+async def test_release_does_not_wait_for_stalled_replies(desk: SimpleNamespace) -> None:
+    # MOR-6926: 65 unanswered lines, then the release of a held key.
+    web, cat = desk.web("web-a"), desk.cat()
+    gate = asyncio.Event()
+
+    async def stalled_send(text: str) -> None:
+        await gate.wait()
+        cat.ws.sent.append(text)
+
+    cat.ws.send_text = stalled_send
+    try:
+        for _ in range(64):
+            await cat.send("T 0")
+        await cat.send("T 0")
+        await web.key()
+        assert desk.holder() == _OWNER
+        await cat.send("T 0")
+        assert desk.holder() is None
+    finally:
+        gate.set()
+    await desk.clock.elapse(0)
+
+
+async def test_release_leaves_another_owners_press_and_hold(
+    desk: SimpleNamespace,
+) -> None:
+    web, stranger = desk.web("web-a"), desk.cat(_OTHER_OWNER)
+    await web.receive("ptt_on")
+    await stranger.send("T 0")
+    await web.dispatch()
+    assert desk.holder() == _OWNER
+    await stranger.send("T 0")
+    assert desk.holder() == _OWNER
+    assert desk.operations() == [_ON]
+
+
+async def test_a_press_received_after_the_release_keys(desk: SimpleNamespace) -> None:
+    web, cat = desk.web("web-a"), desk.cat()
+    await web.receive("ptt_on")
+    await cat.send("T 0")
+    await web.receive("ptt_off")
+    await web.receive("ptt_on")
+    await web.dispatch()
+    assert desk.holder() == _OWNER
+    assert desk.operations() == [_ON]
+
+
+async def test_closing_the_holder_keeps_another_owners_pending_key(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    entered, free = blocked_tuner
+    holder, waiting = desk.cat(_OTHER_OWNER), desk.cat()
+    try:
+        await holder.send("T 1")
+        assert desk.holder() == _OTHER_OWNER
+        await waiting.send("U TUNER 0")
+        assert entered.is_set()
+        await waiting.send("T 1")
+        await holder.close()
+        assert desk.holder() is None
+    finally:
+        free.set()
+    await desk.clock.elapse(0)
+    assert waiting.ws.sent == ["RPRT 0\n", "RPRT 0\n"]
+    assert desk.holder() == _OWNER
+
+
+@pytest.fixture
+async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
+    """A real TCI session loop and adapter behind a command that can park."""
+    handler, authority, lane, _queue = _seam()
+    await _program_digu(handler)
+    gate = asyncio.Event()
+    on_command = handler.on_command
+
+    async def parked(name: str, args: tuple[str, ...]) -> Any:
+        if name == "vfo":
+            await gate.wait()
+        return await on_command(name, args)
+
+    handler.on_command = parked
+    server = cast(TciServer, SimpleNamespace(_fanout=lambda *_, **__: None))
+    session = TciSession(
+        handler.owner,
+        asyncio.StreamReader(),
+        cast(asyncio.StreamWriter, SimpleNamespace()),
+        handler,
+        server,
+        virtual_clock,
+    )
+    session.finish = AsyncMock()  # type: ignore[method-assign]
+    loop = asyncio.create_task(session._dispatch_loop())  # noqa: SLF001
+
+    async def receive(line: str) -> None:
+        session._inbox.put_nowait((WS_OP_TEXT, line.encode()))  # noqa: SLF001
+        await virtual_clock.elapse(0)
+
+    yield SimpleNamespace(
+        authority=authority,
+        lane=lane,
+        gate=gate,
+        clock=virtual_clock,
+        receive=receive,
+        operations=lambda: [effect.operation for effect in lane.effects],
+    )
+    gate.set()
+    await virtual_clock.elapse(0)
+    loop.cancel()
+    await asyncio.gather(loop, return_exceptions=True)
+    await (await authority.submit_force_off()).wait_settlement()
+    await authority.close()
+
+
+async def test_tci_release_does_not_wait_for_a_parked_command(
+    tci: SimpleNamespace,
+) -> None:
+    await tci.receive("trx:0,true;")
+    assert tci.operations() == [_ON]
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,false;")
+    assert not tci.gate.is_set()
+    assert tci.operations() == [_ON, _OFF]
+
+
+async def test_forced_release_revokes_a_received_tci_key(tci: SimpleNamespace) -> None:
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,true;")
+    await (await tci.authority.submit_force_off()).wait_settlement()
+    tci.gate.set()
+    await tci.clock.elapse(0)
+    assert _ON not in tci.operations()
+
+
+async def test_tci_release_revokes_the_key_received_before_it(
+    tci: SimpleNamespace,
+) -> None:
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,true;")
+    await tci.receive("trx:0,false;")
+    tci.gate.set()
+    await tci.clock.elapse(0)
+    assert _ON not in tci.operations()
