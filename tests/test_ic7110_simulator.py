@@ -1174,9 +1174,9 @@ async def test_ic9700_old_firmware_first_read_after_connect(
             # With the usual 2 s answer window the first read still leaves
             # rigctld's 2 s command most of its time.
             radio._civ_get_timeout = 2.0
-            started = clock.now()
+            started = clock.now
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
-            assert clock.now() - started < 1.0
+            assert clock.now - started < 1.0
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             before = len(fake.wire_frames)
