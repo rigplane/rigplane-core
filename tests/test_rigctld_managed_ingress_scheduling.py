@@ -134,7 +134,7 @@ def _observe_starts(rig, on_start=None):
             else start(on, owner, **kwargs)
         )
         if on:
-            submissions.append((task, ready))
+            submissions.append((task, kwargs["ready"]))
         else:
             off_started.set()
         return task
