@@ -2547,6 +2547,10 @@ class CivRuntime:
             ),
             record_response=record_response,
         )
+        if write_echo and frame.command == 0x1C and frame.sub == 0x00:
+            # MOR-7035: the mirrors below never age, so an echoed PTT write
+            # must not reach them: they keep the radio's own last answer.
+            return
 
         host = self._host
         _rs = getattr(host, "_radio_state", None)

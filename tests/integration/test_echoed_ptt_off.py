@@ -63,17 +63,18 @@ async def test_an_echoed_off_shows_receive_from_the_radios_answer_only(
                 assert await client.key()
             await _wait_ptt(stack.sim, True, 5)
             assert ("write_echo", ObservedPtt.ON) in seen
-            seen.clear()
             if isinstance(client, _WsKeyClient):
                 assert (await client.command(f"{press}-off", "ptt_off")).get("ok")
             else:
                 assert await client.unkey()
             await _wait_ptt(stack.sim, False, 5)
+        seen_before = len(seen)
         await await_until(
-            lambda: ("poll_response", ObservedPtt.OFF) in seen,
+            lambda: ("poll_response", ObservedPtt.OFF) in seen[seen_before:],
             timeout=5,
             description="the radio's own receive answer",
         )
+        # Over both releases.
         assert ("write_echo", ObservedPtt.OFF) not in seen
     finally:
         unsubscribe()

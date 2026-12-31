@@ -257,6 +257,37 @@ async def test_ptt_write_confirmation_and_readback_have_distinct_sources(
 
 
 @pytest.mark.asyncio
+async def test_the_old_ptt_mirror_takes_the_radios_answers_only() -> None:
+    """MOR-7035: ``RadioState.ptt`` never ages, so no echoed write may set it.
+
+    rigctld falls back to it, and the scope session waits for its receive.
+    """
+    profile = get_radio_profile("G7250")
+    sim = MockIcomRadio(
+        radio_addr=profile.civ_addr,
+        write_confirmation="echo",
+        stateful_ptt=True,
+        unsolicited_civ=False,
+    )
+    sim.model_id = bytes([profile.civ_addr])
+    await sim.start()
+    try:
+        radio = await _connect(sim, model="G7250")
+        try:
+            for on in (True, False):
+                await radio.send_civ(0x1C, 0x00, data=bytes([on]))
+                assert sim.ptt_on is on
+                assert radio.radio_state.ptt is not on
+                assert (await radio.read_transmit_state()).value is on
+                assert radio.radio_state.ptt is on
+        finally:
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await radio.disconnect()
+    finally:
+        await sim.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stays_keyed", [False, True], ids=["releases", "stays-keyed"])
 async def test_a_lost_echo_of_the_off_never_shows_receive_early(
     stays_keyed: bool, monkeypatch: pytest.MonkeyPatch
