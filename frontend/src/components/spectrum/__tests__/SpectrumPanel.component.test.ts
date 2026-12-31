@@ -934,11 +934,12 @@ function prepareGeometry(target: HTMLElement, width = 200): {
   return { spectrum, waterfall };
 }
 
-function wheelAt(target: Element, time: number, init: WheelEventInit = {}): boolean {
+function wheelAt(target: Element, time: number, init: WheelEventInit & { momentum?: boolean } = {}): boolean {
   const event = new WheelEvent('wheel', {
     bubbles: true, cancelable: true, clientX: 100, clientY: 50, deltaY: -100, ...init,
   });
   Object.defineProperty(event, 'timeStamp', { value: time });
+  Object.defineProperty(event, 'momentum', { value: init.momentum });
   target.dispatchEvent(event);
   return event.defaultPrevented;
 }
@@ -1077,6 +1078,16 @@ describe('Panorama wheel pan (MOR-6998)', () => {
     pointer(spectrum, 'pointerdown', 1, 400);
     pointer(spectrum, 'pointerup', 1, 400);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_053_000, 0);
+  });
+
+  it('keeps panning during horizontal momentum', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom(); zoom(); zoom();
+    pan(50);
+    expect(wheelAt(spectrum, 10, { deltaX: 40, deltaY: 0, momentum: true })).toBe(true);
+    flushSync();
+    expect(gates().viewStartHz).toBe(14_044_875);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
   });
 
   it('clamps to coverage, reverses without overshoot and keeps fractional Hz', () => {
@@ -1240,6 +1251,38 @@ describe('Panorama wheel tuning (MOR-6998)', () => {
       }
       expect(tune).toHaveBeenCalledTimes(notches.length + 1);
       expect(tune).toHaveBeenLastCalledWith(7_192_000, 0, 'step');
+    });
+
+    it.each([
+      { flick: 'hard', pixels: [80, 64, 51, 41, 33, 26, 21, 17, 13, 11, 9, 7, 5, 4, 4, 3, 2, 2, 1, 1], leaks: 3 },
+      { flick: 'gentle', pixels: [12, 11, 10, 9, 8, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1], leaks: 1 },
+    ])('cuts the $flick tail and resumes on a push', ({ pixels, leaks }) => {
+      const plot = plots()[surface];
+      for (const [i, y] of pixels.entries()) {
+        expect(wheelAt(plot, i * 10, { deltaY: -y })).toBe(true);
+        if (i >= 2) expect(tune).toHaveBeenCalledTimes(leaks);
+      }
+      expect(wheelAt(plot, pixels.length * 10, { deltaY: -32 })).toBe(true);
+      expect(tune).toHaveBeenCalledTimes(leaks + 1);
+    });
+
+    it('uses the browser flag for both deliberate and coasting packets', () => {
+      const plot = plots()[surface];
+      for (const [i, deltaY] of [-64, -56, -48, -40, -32, -100, -24, -8].entries()) {
+        expect(wheelAt(plot, i * 10, { deltaY, momentum: i === 5 || i === 6 })).toBe(true);
+      }
+      expect(tune).toHaveBeenCalledTimes(5);
+    });
+
+    it('keeps slow jittery scrolling and mouse notch trains working', () => {
+      const plot = plots()[surface];
+      for (let i = 0; i < 50; i++) wheelAt(plot, i * 10, { deltaY: i % 2 ? 3 : 4 });
+      expect(tune).toHaveBeenCalledTimes(5);
+      const counts = [5, 4, 3, 2, 1];
+      for (let i = 0; i < 5; i++) wheelAt(plot, 800 + i * 10, { deltaY: 100 });
+      for (const [i, n] of counts.entries()) wheelAt(plot, 1_100 + i * 10, { deltaY: n * 4.000244 });
+      for (const [i, n] of counts.entries()) wheelAt(plot, 1_400 + i * 10, { deltaY: n, deltaMode: 1 });
+      expect(tune).toHaveBeenCalledTimes(20);
     });
 
     it('keeps ambiguous and horizontal sequences from tuning', () => {
