@@ -114,6 +114,7 @@ from rigplane_testkit.icom import (
     _level_bcd_encode,
 )
 from rigplane_testkit.icom.replay import RecordedAnswerTable
+from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
 from rigplane_testkit.sim.profiles import SimProfile, load_sim_profile
 from rigplane_testkit.usb_audio import UsbPresenceListeners
 
@@ -136,6 +137,9 @@ _CMD_CTL_MEM = 0x1A
 _SUB_DATA_MODE = 0x06
 _CMD_PTT = 0x1C  # transceiver status
 _SUB_PTT = 0x00
+_CMD_DUAL_WATCH = 0x16  # dual watch read; the 07 C2 shape is not modelled
+_SUB_DUAL_WATCH = 0x59  # IC-9700/IC-7110 shape ([0x16, 0x59])
+_SUB_SQUELCH = 0x01  # 15 01 squelch state (15 02 is the S-meter)
 _CMD_SCOPE = 0x27  # scope: 00 wave packet, 10 panel on/off, 11 wave output on/off
 _SUB_SCOPE_WAVE = 0x00
 _SUB_SCOPE_PANEL = 0x10
@@ -294,6 +298,32 @@ class CivSerialFake(UsbPresenceListeners):
             and command_map is not None
             and command_map.has("get_main_sub_band")
         )
+        # A dual-receiver panel with MAIN/SUB banks (scheme "main_sub" with
+        # 07 D2 selection): 03/04/15 01/15 02 read the panel-selected
+        # receiver, 25 01/26 01 read MAIN's other VFO, and the 16 59 shape
+        # reads dualwatch. Single-receiver and A/B profiles keep their exact
+        # current answers: every branch below also needs this flag.
+        self._dual_band = (
+            profile.receiver_count > 1
+            and profile.vfo_scheme == "main_sub"
+            and command_map is not None
+            and command_map.has("get_main_sub_band")
+            and profile.supports_command("get_main_sub_band")
+        )
+        self._dual_band_unselected = self._dual_band and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("get_unselected_freq", "get_unselected_mode")
+        )
+        self._dual_band_squelch = (
+            self._dual_band
+            and command_map.has("get_s_meter_sql_status")
+            and profile.supports_command("get_s_meter_sql_status")
+        )
+        self._serves_dual_watch = (
+            command_map is not None
+            and command_map.has("get_dual_watch")
+            and command_map.get("get_dual_watch") == (_CMD_DUAL_WATCH, _SUB_DUAL_WATCH)
+        )
         self._accepts_selected_mode = profile.set_mode_via_selected
         # MOR-5463: the unselected VFO and the A/B selection, for a profile
         # that declares the 0x25/0x26 selector-01 pair and the 07 select
@@ -357,6 +387,19 @@ class CivSerialFake(UsbPresenceListeners):
         self._selected_slot = 0
         self._ptt = False
         self._s_meter = s_meter
+        # The SUB receiver and the panel selection (dual-band profiles only;
+        # single-receiver answers never read these). SUB starts as a copy of
+        # MAIN, the panel on MAIN, dualwatch off, squelch open on both — the
+        # radio is receiving.
+        self._selected_receiver = 0
+        self._dualwatch = False
+        self._squelch_open = True
+        self._sub_frequency_hz = frequency_hz
+        self._sub_mode = mode
+        self._sub_data_mode = 0
+        self._sub_filter_width = filter_width
+        self._sub_s_meter = s_meter
+        self._sub_squelch_open = True
 
         self._held: dict[bytes, bytes] = {}
         # Fault surface (all off by default).
@@ -415,6 +458,7 @@ class CivSerialFake(UsbPresenceListeners):
         *,
         baud: int | None = None,
         reply_latency_s: float | None = None,
+        echo: bool | None = None,
     ) -> CivSerialFake:
         """Build the fake from the simulation profile under *root* (MOR-3597).
 
@@ -423,21 +467,30 @@ class CivSerialFake(UsbPresenceListeners):
         table and scope sweeps named by its ``[answers] recorded`` entry, and
         applies ``[initial]``, ``[transport.serial]`` (echo; the baud the
         radio answers at) and ``[timing]``. *baud* overrides the profile's
-        baud (a radio set to another CI-V USB baud) and *reply_latency_s* its
-        reply latency. Identity comes from ``rigs/ic7300.toml``, never from
-        the profile.
+        baud (a radio set to another CI-V USB baud), *reply_latency_s* its
+        reply latency, and *echo* its echo flag. Identity comes from the
+        capability profile's ``[identity].expected_ids``; a tier-C profile
+        whose radio declares none answers the shared unverified placeholder
+        instead, never a guessed token. A tier-C profile may also name no
+        recorded answer file at all (tiers A and B still need exactly one).
         """
         root = Path(root)
         path = Path(profile_path) if profile_path is not None else root / _PROFILE_REL
         profile = load_sim_profile(path, root=root)
         if profile.transport.kind != "serial":
             raise ValueError(f"{path.name}: not a serial CI-V profile")
-        if len(profile.answers.recorded) != 1:
+        recorded = profile.answers.recorded
+        if len(recorded) > 1 or (not recorded and profile.sim.fidelity != "C"):
             raise ValueError(
                 f"{path.name}: exactly one [answers] recorded entry is required"
             )
-        file, transport = profile.answers.recorded[0]
-        rows = read_civ_rows(root / file)
+        rows: list[CivPairRow] = []
+        table: RecordedAnswerTable | None = None
+        transport = ""
+        if recorded:
+            file, transport = recorded[0]
+            rows = read_civ_rows(root / file)
+            table = RecordedAnswerTable.from_civ_pairs(rows, transport)
         initial = profile.initial
         mode = _CIV_MODE_CODES.get(initial.mode) if initial.mode is not None else 0x01
         if mode is None:
@@ -472,10 +525,22 @@ class CivSerialFake(UsbPresenceListeners):
             return None if value is None else value / 1000.0
 
         timing = profile.timing
+        # A tier-C profile whose capability profile declares no identity
+        # token answers the shared unverified placeholder; tiers A and B
+        # keep the constructor's own rule (derive from expected_ids or
+        # refuse rather than guess).
+        model_id = None
+        if (
+            profile.transport.identity is None
+            and profile.sim.fidelity == "C"
+            and not resolve_radio_profile(model=profile.sim.radio).expected_identity_ids
+        ):
+            model_id = UNVERIFIED_IDENTITY_TOKEN
         fake = cls(
             model=profile.sim.radio,
-            echo=profile.transport.echo,
-            recorded_answers=RecordedAnswerTable.from_civ_pairs(rows, transport),
+            model_id=model_id,
+            echo=profile.transport.echo if echo is None else echo,
+            recorded_answers=table,
             mode=mode,
             answers_at_baud=baud if baud is not None else profile.transport.baud,
             reply_latency_s=reply_latency_s,
@@ -490,14 +555,14 @@ class CivSerialFake(UsbPresenceListeners):
         )
         fake._sim_profile = profile
         # The native S-meter read must say what the radio said, not the default.
-        assert fake._recorded_answers is not None
-        meter = fake._recorded_answers.answer(
-            build_civ_frame(
-                fake._civ_addr, CONTROLLER_ADDR, _CMD_METER, sub=_SUB_S_METER
+        if fake._recorded_answers is not None:
+            meter = fake._recorded_answers.answer(
+                build_civ_frame(
+                    fake._civ_addr, CONTROLLER_ADDR, _CMD_METER, sub=_SUB_S_METER
+                )
             )
-        )
-        if meter is not None:
-            fake._s_meter = int(parse_civ_frame(meter).data.hex())
+            if meter is not None:
+                fake._s_meter = int(parse_civ_frame(meter).data.hex())
         return fake
 
     # ------------------------------------------------------------------
@@ -534,9 +599,17 @@ class CivSerialFake(UsbPresenceListeners):
     def mode(self) -> int:
         return self._mode
 
+    @mode.setter
+    def mode(self, value: int) -> None:
+        self._mode = int(value)
+
     @property
     def filter_width(self) -> int:
         return self._filter_width
+
+    @filter_width.setter
+    def filter_width(self, value: int) -> None:
+        self._filter_width = int(value)
 
     @property
     def ptt(self) -> bool:
@@ -570,6 +643,77 @@ class CivSerialFake(UsbPresenceListeners):
     @s_meter.setter
     def s_meter(self, value: int) -> None:
         self._s_meter = int(value)
+
+    @property
+    def selected_receiver(self) -> int:
+        """The panel-selected receiver: 0 MAIN, 1 SUB (dual-band only)."""
+        return self._selected_receiver
+
+    def select_main(self) -> None:
+        """Test setup: the operator's hand selects MAIN on the panel."""
+        self._selected_receiver = 0
+
+    def select_sub(self) -> None:
+        """Test setup: the operator's hand selects SUB on the panel."""
+        self._selected_receiver = 1
+
+    @property
+    def dualwatch(self) -> bool:
+        return self._dualwatch
+
+    @dualwatch.setter
+    def dualwatch(self, value: bool) -> None:
+        self._dualwatch = bool(value)
+
+    @property
+    def squelch_open(self) -> bool:
+        """MAIN squelch state: True reads back 15 01 01 under MAIN."""
+        return self._squelch_open
+
+    @squelch_open.setter
+    def squelch_open(self, value: bool) -> None:
+        self._squelch_open = bool(value)
+
+    @property
+    def sub_frequency_hz(self) -> int:
+        return self._sub_frequency_hz
+
+    @sub_frequency_hz.setter
+    def sub_frequency_hz(self, value: int) -> None:
+        self._sub_frequency_hz = int(value)
+
+    @property
+    def sub_mode(self) -> int:
+        return self._sub_mode
+
+    @sub_mode.setter
+    def sub_mode(self, value: int) -> None:
+        self._sub_mode = int(value)
+
+    @property
+    def sub_filter_width(self) -> int:
+        return self._sub_filter_width
+
+    @sub_filter_width.setter
+    def sub_filter_width(self, value: int) -> None:
+        self._sub_filter_width = int(value)
+
+    @property
+    def sub_s_meter(self) -> int:
+        return self._sub_s_meter
+
+    @sub_s_meter.setter
+    def sub_s_meter(self, value: int) -> None:
+        self._sub_s_meter = int(value)
+
+    @property
+    def sub_squelch_open(self) -> bool:
+        """SUB squelch state: True reads back 15 01 01 under SUB."""
+        return self._sub_squelch_open
+
+    @sub_squelch_open.setter
+    def sub_squelch_open(self, value: bool) -> None:
+        self._sub_squelch_open = bool(value)
 
     @property
     def open_count(self) -> int:
@@ -875,14 +1019,14 @@ class CivSerialFake(UsbPresenceListeners):
                 CONTROLLER_ADDR,
                 self._civ_addr,
                 _CMD_VFO,
-                data=bytes([_SUB_SELECTED_RECEIVER, 0x00]),
+                data=bytes([_SUB_SELECTED_RECEIVER, self._selected_receiver]),
             )
         if cmd == _CMD_FREQ_GET and not parsed.data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
                 _CMD_FREQ_GET,
-                data=bcd_encode(self._frequency_hz),
+                data=bcd_encode(self._panel_frequency_hz()),
             )
         if cmd == _CMD_SEL_FREQ_GET and parsed.data == b"\x00":
             return build_civ_frame(
@@ -933,11 +1077,12 @@ class CivSerialFake(UsbPresenceListeners):
                 return self._ack()
             return self._nak()
         if cmd == _CMD_MODE_GET and not parsed.data:
+            mode, filt = self._panel_mode_filter()
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
                 _CMD_MODE_GET,
-                data=bytes([self._mode, self._filter_width]),
+                data=bytes([mode, filt]),
             )
         if cmd == _CMD_MODE_SET:
             if parsed.data:
@@ -959,13 +1104,39 @@ class CivSerialFake(UsbPresenceListeners):
                 self._schedule_ptt_switch(bool(parsed.data[0]))
                 return self._ack()
             return self._nak()
+        if (
+            cmd == _CMD_DUAL_WATCH
+            and parsed.sub == _SUB_DUAL_WATCH
+            and not parsed.data
+            and self._serves_dual_watch
+        ):
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_DUAL_WATCH,
+                sub=_SUB_DUAL_WATCH,
+                data=bytes([int(self._dualwatch)]),
+            )
+        if (
+            cmd == _CMD_METER
+            and parsed.sub == _SUB_SQUELCH
+            and not parsed.data
+            and self._dual_band_squelch
+        ):
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_METER,
+                sub=_SUB_SQUELCH,
+                data=bytes([int(self._panel_squelch_open())]),
+            )
         if cmd == _CMD_METER and parsed.sub == _SUB_S_METER and not parsed.data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
                 _CMD_METER,
                 sub=_SUB_S_METER,
-                data=_level_bcd_encode(self._s_meter),
+                data=_level_bcd_encode(self._panel_s_meter()),
             )
         if cmd == _CMD_MEMORY and self._memory is not None and parsed.receiver is None:
             return self._memory_select(parsed.data)
@@ -1004,12 +1175,47 @@ class CivSerialFake(UsbPresenceListeners):
             self._filter_width,
         )
 
+    def _uses_sub_bank(self) -> bool:
+        """Whether panel-routed reads address SUB (dual-band panels only)."""
+        return self._dual_band and self._selected_receiver == 1
+
+    def _panel_frequency_hz(self) -> int:
+        """The frequency 03 reads: SUB's when the panel has SUB selected."""
+        if self._uses_sub_bank():
+            return self._sub_frequency_hz
+        return self._frequency_hz
+
+    def _panel_mode_filter(self) -> tuple[int, int]:
+        """The (mode, filter) 04 reads: SUB's when the panel has it selected."""
+        if self._uses_sub_bank():
+            return self._sub_mode, self._sub_filter_width
+        return self._mode, self._filter_width
+
+    def _panel_s_meter(self) -> int:
+        """The S-meter 15 02 reads: SUB's when the panel has it selected."""
+        if self._uses_sub_bank():
+            return self._sub_s_meter
+        return self._s_meter
+
+    def _panel_squelch_open(self) -> bool:
+        """The squelch 15 01 reads: SUB's when the panel has it selected."""
+        if self._uses_sub_bank():
+            return self._sub_squelch_open
+        return self._squelch_open
+
     def _relative_vfo_answer(self, parsed: CivFrame) -> bytes | None:
         """``25 01`` / ``26 01`` reads, ``25 0x`` writes and ``07 00/01``.
 
+        The reads also serve dual-band panels (scheme "main_sub"): 25 01 /
+        26 01 address MAIN's other VFO there, never the SUB receiver. The
+        write and select branches stay A/B-only through their own flags, so
+        a dual-band panel keeps NAKing them.
+
         ``None``: not one of these requests (the caller NAKs it).
         """
-        if not self._answers_unselected_vfo or parsed.sub is not None:
+        if parsed.sub is not None or not (
+            self._answers_unselected_vfo or self._dual_band_unselected
+        ):
             return None
         cmd, data = parsed.command, bytes(parsed.data)
         if cmd == _CMD_SEL_FREQ_GET and data == b"\x01":

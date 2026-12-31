@@ -177,10 +177,14 @@ def _string_list(raw, path):
     return tuple(out)
 
 
-def _identity(table, path, radio):
+def _identity(table, path, radio, fidelity):
     value = table.get("identity")
     if value is None:
-        if not radio.expected_identity_ids:
+        # Tier C is declarations only: a synthetic personality whose
+        # capability profile declares no identity token answers the shared
+        # unverified placeholder instead. Tiers A and B need a recorded or
+        # documented token, as before.
+        if not radio.expected_identity_ids and fidelity != "C":
             _fail(f"{path}.identity: required, no expected identity ids declared")
         return None
     ids = radio.expected_identity_ids
@@ -276,7 +280,7 @@ def load_sim_profile(
             _fail(f"{p}.control_port: must be an integer in 1..65535, got {port!r}")
         hold = _scalar(t, "keepalive_hold_s", p, float, strict=True)
         owner = _scalar(t, "single_owner", p, bool)
-    ident = _identity(t, p, radio) if kind != "yaesu_cat" else None
+    ident = _identity(t, p, radio, fidelity) if kind != "yaesu_cat" else None
     transport = Transport(kind, baud, echo, port, hold, owner, ident)
     initial_t = _section(data.get("initial", {}), "initial", _K_INITIAL)
     frequency = initial_t.get("frequency_hz")
